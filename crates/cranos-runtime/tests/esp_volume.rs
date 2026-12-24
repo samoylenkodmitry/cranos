@@ -1,5 +1,6 @@
 //! Runs the FAT32 writer of the kernel on a model of a drive with a write cache. The tests cut the
-//! power before each command. The drive may have kept any part of its cache.
+//! power before each command. The drive may have kept any part of its cache. The clock of the model shows
+//! how long the caller waits for the drive.
 extern crate alloc;
 
 #[path = "../../cranos-kernel/src/fat32.rs"]
@@ -35,7 +36,15 @@ struct Drive {
     /// The controller starts again before this request.
     reset: Option<usize>,
     off: bool,
+    /// The drive needs this time for a flush. Each other request takes 0.1 ms.
+    flush_ns: u64,
+    now: u64,
 }
+
+const REQUEST_NS: u64 = 100_000;
+const MS: u64 = 1_000_000;
+/// The other work of the desktop core between two polls of the writer.
+const PASS_NS: u64 = 4 * MS;
 
 static DRIVE: Mutex<Option<Drive>> = Mutex::new(None);
 static TEST: Mutex<()> = Mutex::new(());
@@ -93,9 +102,18 @@ impl Drive {
     }
 }
 
+mod cpu {
+    pub fn now_nanos() -> u64 {
+        super::drive(|d| d.now)
+    }
+}
+
 /// The part of the driver that the writer uses.
 mod nvme {
-    use super::{SECTOR, drive};
+    use super::{REQUEST_NS, SECTOR, drive};
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
     type Result<T> = core::result::Result<T, &'static str>;
 
     #[derive(Clone, Copy)]
@@ -115,6 +133,27 @@ mod nvme {
             if drive(|d| d.resets) == self.resets { Ok(()) } else { Err("the controller started again") }
         }
         pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            drive(|d| d.now += REQUEST_NS);
+            self.send_write(offset, data)
+        }
+        pub fn flush(&mut self) -> Result<()> {
+            drive(|d| d.now += d.flush_ns);
+            self.send_flush()
+        }
+        pub async fn read_later(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+            later(REQUEST_NS).await;
+            self.check()?;
+            read(offset, data)
+        }
+        pub async fn write_later(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            later(REQUEST_NS).await;
+            self.send_write(offset, data)
+        }
+        pub async fn flush_later(&mut self) -> Result<()> {
+            later(drive(|d| d.flush_ns)).await;
+            self.send_flush()
+        }
+        fn send_write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
             drive(|d| d.command())?;
             self.check()?;
             self.dirty = true;
@@ -124,7 +163,7 @@ mod nvme {
             });
             Ok(())
         }
-        pub fn flush(&mut self) -> Result<()> {
+        fn send_flush(&mut self) -> Result<()> {
             drive(|d| d.command())?;
             self.check()?;
             self.dirty = false;
@@ -136,7 +175,22 @@ mod nvme {
         }
     }
 
+    /// The request ends in a later turn of the desktop core.
+    async fn later(time: u64) {
+        let end = drive(|d| d.now) + time;
+        poll_fn(|_| if drive(|d| d.now) < end { Poll::Pending } else { Poll::Ready(()) }).await;
+    }
+
+    pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, _: u64) -> Poll<T> {
+        work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+
     pub fn read_bytes(_: usize, offset: u64, data: &mut [u8]) -> Result<()> {
+        drive(|d| d.now += REQUEST_NS);
+        read(offset, data)
+    }
+
+    fn read(offset: u64, data: &mut [u8]) -> Result<()> {
         drive(|d| {
             d.request()?;
             for (i, byte) in data.chunks_mut(SECTOR).enumerate() {
@@ -170,6 +224,9 @@ mod nvme {
     }
 
     pub mod background {
+        pub fn poll() {
+            super::drive(|d| d.now += super::REQUEST_NS);
+        }
         pub async fn transfer(
             _: &super::OpenDisk,
             offset: usize,
@@ -184,6 +241,7 @@ mod nvme {
 /// A new filesystem on a new drive.
 fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
+    while fat32::take_failure().is_some() {}
     let data = RESERVED + 2 * FAT_SECTORS;
     let mut boot = [0u8; SECTOR];
     boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
@@ -311,12 +369,26 @@ fn cut_everywhere(name: &str, change: impl Fn() -> Result<(), &'static str>, che
     change().unwrap();
 }
 
+/// The caller waits for the drive.
+fn wait_for_write(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    fat32::write_file_safe(path, data).map(|_| ())
+}
+
+/// The desktop core goes on. Here it has nothing else to do.
+fn write_later(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    fat32::save(path, data)?;
+    assert!(fat32::is_saving() && fat32::finish(u64::MAX / 2));
+    fat32::result(fat32::number()).unwrap()
+}
+
+const WRITERS: [fn(&str, &[u8]) -> Result<(), &'static str>; 2] = [wait_for_write, write_later];
+
 /// The writer of the kernel changes the file. After each cut the name has the old or the new contents.
-fn cut_write(path: &str, backup: &str, new: Vec<u8>) {
+fn cut_write(path: &str, backup: &str, new: Vec<u8>, write: fn(&str, &[u8]) -> Result<(), &'static str>) {
     let (old, older) = (read(path), read(backup));
     cut_everywhere(
         path,
-        || fat32::write_file_safe(path, &new).map(|_| ()),
+        || write(path, &new),
         |done| {
             let (now, saved) = (read(path), read(backup));
             assert!(now.as_ref() == Some(&new) || !done && now == old, "{path}, done={done}");
@@ -331,16 +403,16 @@ fn cut_write(path: &str, backup: &str, new: Vec<u8>) {
 
 #[test]
 fn a_power_loss_leaves_the_old_or_the_new_file() {
-    for cluster_sectors in [1, 8] {
+    for (cluster_sectors, write) in [(1, WRITERS[0]), (8, WRITERS[0]), (1, WRITERS[1]), (8, WRITERS[1])] {
         let _guard = format(cluster_sectors);
         cut_everywhere("a folder", || fat32::ensure_dir("/esp/EFI/cranos"), |_| {});
         for (letter, len) in [(b'a', 32), (b'f', 6000), (b'k', 700), (b'p', 0), (b'a', 9000)] {
-            cut_write("/esp/EFI/cranos/SETTINGS.CFG", "/esp/EFI/cranos/SETTINGS.BAK", contents(letter, len));
+            cut_write("/esp/EFI/cranos/SETTINGS.CFG", "/esp/EFI/cranos/SETTINGS.BAK", contents(letter, len), write);
         }
         // A long name needs several entries. The folder gets another cluster for them.
         for number in 0..8 {
             let name = format!("/esp/EFI/cranos/a long name of file {number}");
-            cut_write(&format!("{name}.cfg"), &format!("{name}.BAK"), contents(b'A' + number, 600));
+            cut_write(&format!("{name}.cfg"), &format!("{name}.BAK"), contents(b'A' + number, 600), write);
         }
         assert_eq!(read("/esp/EFI/cranos/SETTINGS.CFG").unwrap(), contents(b'a', 9000));
     }
@@ -387,5 +459,187 @@ fn a_reset_during_a_change_gives_an_error() {
         // The next change opens the disk again.
         fat32::write_file_safe("/esp/SETTINGS.CFG", &contents(b'k', 5000)).unwrap();
         assert_eq!(read("/esp/SETTINGS.CFG").unwrap(), contents(b'k', 5000));
+    }
+}
+
+/// The desktop core works on other things and polls the writer. Returns the longest time inside of the writer.
+fn work_until(end: impl Fn() -> bool) -> u64 {
+    let mut longest = 0;
+    while !end() {
+        let start = drive(|d| d.now);
+        fat32::poll();
+        longest = longest.max(drive(|d| d.now) - start);
+        drive(|d| d.now += PASS_NS);
+    }
+    longest
+}
+
+#[test]
+fn a_slow_drive_does_not_stop_the_desktop() {
+    const PATH: &str = "/esp/SOUND.CFG";
+    let _guard = format(8);
+    fat32::write_file_safe(PATH, b"start").unwrap();
+    drive(|d| (d.flush_ns, d.flushes) = (2_000 * MS, 0));
+    // A person drags the volume. Each step is a change.
+    let mut longest = 0;
+    for volume in 0..50 {
+        let (start, next) = drive(|d| (d.now, d.now + 30 * MS));
+        fat32::save(PATH, format!("volume {volume}").as_bytes()).unwrap();
+        longest = longest.max(drive(|d| d.now) - start);
+        assert_eq!(read(PATH).unwrap(), format!("volume {volume}").into_bytes(), "readers get the newest contents");
+        longest = longest.max(work_until(|| drive(|d| d.now) >= next));
+    }
+    assert!(fat32::is_saving());
+    longest = longest.max(work_until(|| !fat32::is_saving()));
+    assert_eq!(longest, 0, "the desktop stood still");
+    assert_eq!(fat32::take_failure(), None);
+    // The first step and the last one are on the disk. The steps between them were one write.
+    assert_eq!(drive(|d| d.flushes), 2 * 4);
+    assert_eq!((read(PATH).unwrap(), read("/esp/SOUND.BAK").unwrap()), (b"volume 49".to_vec(), b"volume 0".to_vec()));
+    check_filesystem();
+    // The control: a caller that waits stands still for each flush.
+    let start = drive(|d| d.now);
+    fat32::write_file_safe(PATH, b"volume 50").unwrap();
+    assert!(drive(|d| d.now) - start > 4 * 2_000 * MS);
+}
+
+/// A record names an image. After a power loss the image of each record is there.
+#[test]
+fn a_power_loss_keeps_the_order_of_the_files() {
+    let _guard = format(8);
+    let (image, record) = ("/esp/IMAGE.DAT", "/esp/RECORD.DAT");
+    write_later(image, &contents(1, 5000)).unwrap();
+    write_later(record, &[1]).unwrap();
+    cut_everywhere(
+        "an image and its record",
+        || {
+            for number in 2..5 {
+                fat32::save(image, &contents(number, 5000))?;
+                fat32::save(record, &[number])?;
+            }
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(fat32::number()).unwrap()
+        },
+        |done| {
+            let (record, image) = (read(record).unwrap()[0], read(image).unwrap());
+            assert!((record..=record + 1).any(|number| image == contents(number, 5000)), "record {record}");
+            assert!(!done || record == 4);
+        },
+    );
+}
+
+/// Both changes take free clusters and entries of the same folder. The second one starts after each step of
+/// the first one.
+#[test]
+fn a_direct_write_waits_for_a_half_written_file() {
+    let mut steps = 0;
+    loop {
+        let _guard = format(1);
+        drive(|d| d.flush_ns = 10 * MS);
+        fat32::save("/esp/a long name of a setting.cfg", &contents(1, 5000)).unwrap();
+        for _ in 0..steps {
+            fat32::poll();
+            drive(|d| d.now += PASS_NS);
+        }
+        let half = fat32::is_saving();
+        fat32::write_file_safe("/esp/another long name of a lock.dat", &contents(2, 5000)).unwrap();
+        assert!(!fat32::is_saving(), "step {steps}");
+        assert_eq!(read("/esp/a long name of a setting.cfg").unwrap(), contents(1, 5000), "step {steps}");
+        assert_eq!(read("/esp/another long name of a lock.dat").unwrap(), contents(2, 5000), "step {steps}");
+        check_filesystem();
+        if !half {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps > 3, "the change had {steps} steps");
+}
+
+#[test]
+fn a_reader_finds_a_file_before_it_is_on_the_disk() {
+    let _guard = format(8);
+    fat32::ensure_dir("/esp/EFI/cranos").unwrap();
+    fat32::write_file_safe("/esp/EFI/cranos/LINUX.CFG", b"old").unwrap();
+    let list = || {
+        let items = fat32::list_dir("/esp/EFI/cranos").unwrap();
+        items.into_iter().map(|(name, _, size)| format!("{name} {size}")).collect::<Vec<_>>()
+    };
+    fat32::save("/esp0/efi/cranos/linux.cfg", b"newer").unwrap();
+    fat32::save("esp:EFI//cranos/a new file.txt", b"text").unwrap();
+    let expected = ["LINUX.CFG 5", "a new file.txt 4"];
+    assert_eq!(list(), expected);
+    assert_eq!(fat32::read_file("/esp/EFI/cranos/LINUX.CFG", 3).unwrap(), b"new");
+    assert_eq!(fat32::read_complete("/esp/EFI/cranos/LINUX.CFG", 3), Err("ESP file exceeds size limit"));
+    assert_eq!(read("/esp/EFI/cranos/A NEW FILE.TXT").unwrap(), b"text");
+    // A change that waits for the drive goes after the others.
+    fat32::write_file_safe("/esp/EFI/cranos/LINUX.CFG", b"newest").unwrap();
+    assert!(!fat32::is_saving());
+    assert_eq!(read("/esp/EFI/cranos/LINUX.CFG").unwrap(), b"newest");
+    assert_eq!(read("/esp/EFI/cranos/LINUX.BAK").unwrap(), b"newer");
+    assert_eq!(list(), ["LINUX.BAK 5", "LINUX.CFG 6", "a new file.txt 4"]);
+    for bad in ["/esp", "/esp/..", "/esp9/A.CFG"] {
+        assert!(fat32::save(bad, b"x").is_err(), "{bad}");
+    }
+    assert!(fat32::save("/esp/A.CFG", &[0; 600_000]).is_err());
+}
+
+#[test]
+fn a_reset_costs_one_try() {
+    let _guard = format(8);
+    write_later("/esp/SETTINGS.CFG", &contents(b'a', 5000)).unwrap();
+    let start = drive(|d| {
+        d.flush();
+        d.clone()
+    });
+    drive(|d| d.requests = 0);
+    write_later("/esp/SETTINGS.CFG", &contents(b'f', 5000)).unwrap();
+    for at in 0..drive(|d| d.requests) {
+        drive(|d| *d = Drive { reset: Some(at), requests: 0, ..start.clone() });
+        write_later("/esp/SETTINGS.CFG", &contents(b'f', 5000)).unwrap();
+        assert_eq!(read("/esp/SETTINGS.CFG").unwrap(), contents(b'f', 5000), "reset {at}");
+        check_filesystem();
+    }
+}
+
+#[test]
+fn a_disk_that_does_not_take_a_file_gives_a_message() {
+    let _guard = format(8);
+    fat32::write_file_safe("/esp/SETTINGS.CFG", b"old").unwrap();
+    drive(|d| d.off = true);
+    fat32::save("/esp/SETTINGS.CFG", b"new").unwrap();
+    let number = fat32::number();
+    assert_eq!(fat32::result(number), None);
+    assert!(fat32::finish(u64::MAX / 2));
+    assert_eq!(fat32::result(number), Some(Err(OFF)));
+    assert_eq!(fat32::take_failure(), Some(("/esp0/SETTINGS.CFG".into(), OFF)));
+    assert_eq!(fat32::take_failure(), None);
+    drive(|d| d.off = false);
+    assert_eq!(read("/esp/SETTINGS.CFG").unwrap(), b"old");
+}
+
+/// A fault stops the writer in the middle of a change. The report about the fault still gets a place.
+#[test]
+fn a_report_after_a_fault_waits_only_a_short_time() {
+    let _guard = format(8);
+    fat32::write_file_safe("/esp/SETTINGS.CFG", &contents(b'a', 5000)).unwrap();
+    for passes in 0..60 {
+        drive(|d| d.flush_ns = 30_000 * MS);
+        fat32::save("/esp/SETTINGS.CFG", &contents(b'f', 5000)).unwrap();
+        for _ in 0..passes {
+            fat32::poll();
+            drive(|d| d.now += PASS_NS);
+        }
+        let start = drive(|d| {
+            d.flush_ns = d.flush_ns.min(20_000 * MS);
+            d.now
+        });
+        fat32::write_after_fault("/esp/CRASH.TXT", b"report").unwrap();
+        assert!(!fat32::is_saving());
+        // Three seconds for the change, then the flushes of the report.
+        assert!(drive(|d| d.now) - start < 3_100 * MS + 4 * 20_000 * MS);
+        assert_eq!(read("/esp/CRASH.TXT").unwrap(), b"report");
+        let now = read("/esp/SETTINGS.CFG").unwrap();
+        assert!(now == contents(b'a', 5000) || now == contents(b'f', 5000));
+        check_filesystem();
     }
 }

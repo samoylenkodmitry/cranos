@@ -1,6 +1,6 @@
 //! Persistent CranOS system configuration, storage inventory, and live sync.
 //!
-//! Backs `/esp/CRANCFG.DAT` via `fat32::write_file_safe` (CoW + `.BAK` + readback verify)
+//! Backs `/esp/CRANCFG.DAT` via `fat32::save` (CoW + `.BAK` + readback verify, in the background)
 //! and bridges container persistence defaults, verified `CRANVOL1` home volumes, and CranVR
 //! streaming/floor settings between the desktop UI, `/config` HTTP API, and `vr_host`.
 
@@ -248,7 +248,7 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
 
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
-    fat32::write_file_safe(STORE_PATH, &bytes)
+    fat32::save(STORE_PATH, &bytes)
         .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
     *CONFIG.lock() = next.clone();
     Ok(next)
@@ -374,7 +374,7 @@ fn share_folders() -> Vec<ContainerMount> {
 
 /// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
 /// and installed `vol0:/cranos/*.img` container images cross-referenced against `LINUX.CFG`.
-pub fn discover_storage_snapshot() -> StorageSnapshot {
+pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes: fat32::Sizes) -> StorageSnapshot {
     let count = nvme::disk_count();
     let mut disks = Vec::with_capacity(count);
     for idx in 0..count {
@@ -419,26 +419,13 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
     StorageSnapshot {
         disks,
         volumes,
-        discovered_images: container_images(),
-        writable_volumes: fat32::data_volume_infos(),
-        esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
+        discovered_images,
+        esp_free_mib: sizes.esp_free.map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
-        captures_root: crate::vr_captures::active_storage_root(),
+        captures_root: crate::vr_captures::storage_root(&sizes),
+        writable_volumes: sizes.data,
         shares: share_folders(),
     }
-}
-
-/// The images that a person copied to the disk and the images of the App Installer.
-fn container_images() -> Vec<DiscoveredContainerImage> {
-    let mut images = ext4::discover_container_images();
-    for entry in live_window::catalog().iter() {
-        if images.iter().all(|known| known.image != entry.image())
-            && let Ok(Some(found)) = ext4::inspect_installed_image(entry.image())
-        {
-            images.push(found);
-        }
-    }
-    images
 }
 
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)
@@ -516,7 +503,7 @@ pub fn register_installed_in_container(
             let _ = reconcile_promoted_container_config(cfg, &old_id, &added_for_cfg);
             Ok(())
         })?;
-        let _ = crate::app_registry::refresh();
+        crate::app_registry::refresh();
     }
     Ok(added)
 }
@@ -540,7 +527,7 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
 
 pub fn status_json() -> String {
     let cfg = snapshot();
-    let storage = discover_storage_snapshot();
+    let storage = storage_snapshot(ext4::discover_container_images(), fat32::sizes());
     let catalog = live_window::catalog();
 
     let disks_json: Vec<serde_json::Value> = storage

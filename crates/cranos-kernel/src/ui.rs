@@ -252,6 +252,10 @@ pub enum UiAction {
     ShowWaiting(u64),
     /// Goes on without the programs and the disks on this panel.
     EndAnyway(u64),
+    /// Closes the panel of a program that ended. See [`crate::ended_programs::panels`].
+    CloseEnded(u64),
+    /// Starts the program of this panel.
+    OpenAgain(u64),
     LockScreen,
     /// Opens the screen that sets, changes or removes the password.
     Password(crate::lock_screen::Task),

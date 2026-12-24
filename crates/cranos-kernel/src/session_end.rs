@@ -185,6 +185,15 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     }
 }
 
+/// Returns true when the person ends this guest, or this launch in it.
+pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
+    is_active()
+        || QUITS.lock().iter().any(|quit| match quit.one_of {
+            Some(one) => Some(one) == launch.map(|launch| (guest, launch)),
+            None => quit.id == guest.surface,
+        })
+}
+
 /// Starts a program that does not run without its kept memory. Returns the answer of
 /// [`tools::start_guest`].
 pub fn start_fresh(app: usize) -> String {
@@ -378,7 +387,11 @@ pub fn poll() -> Option<Goal> {
     }
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
-        storage_bridge::poll_last_eject()
+        match storage_bridge::poll_last_eject() {
+            // The last changes of the settings go to the boot partition.
+            Disks::Clean if crate::fat32::is_saving() => Disks::Saving,
+            disks => disks,
+        }
     } else {
         Disks::InUse
     };

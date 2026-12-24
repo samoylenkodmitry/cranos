@@ -52,6 +52,12 @@ pub(super) struct ApiConn {
     pub(super) rx_buf: Vec<u8>,
     pub(super) tx_buf: Vec<u8>,
     pub(super) close_after_tx: bool,
+    /// The number of the newest change of a file before this request.
+    pub(super) changes_before: u64,
+    /// The answer leaves after this change is on the disk.
+    pub(super) waits_for_change: Option<u64>,
+    /// The body of the answer for a disk that did not take the change. `None`: the request failed.
+    pub(super) without_disk: Option<String>,
     pub(super) last_ns: u64,
     pub(super) last_tx_ns: u64,
     pub(super) vnc: Option<crate::kvm::VncSession>,
@@ -79,6 +85,9 @@ impl ApiConn {
             rx_buf: Vec::new(),
             tx_buf: Vec::new(),
             close_after_tx: false,
+            changes_before: 0,
+            waits_for_change: None,
+            without_disk: None,
             last_ns: 0,
             last_tx_ns: 0,
             vnc: None,
@@ -96,6 +105,8 @@ impl ApiConn {
         self.tx_acked = 0;
         self.tx_sent = 0;
         self.close_after_tx = false;
+        self.waits_for_change = None;
+        self.without_disk = None;
         self.vnc = None;
         self.vr_conn_id = 0;
     }
@@ -332,6 +343,9 @@ impl NetStack {
                 rx_buf: Vec::new(),
                 tx_buf: Vec::new(),
                 close_after_tx: false,
+                changes_before: 0,
+                waits_for_change: None,
+                without_disk: None,
                 last_ns: now,
                 last_tx_ns: now,
                 vnc: if kind == ConnKind::Vnc {

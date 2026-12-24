@@ -1053,7 +1053,7 @@ pub fn stats_json() -> String {
 async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
     use crate::fat32;
     for _ in 0..3 {
-        let revision = fat32::revision();
+        let revision = fat32::settled().await;
         let result = async {
             let mut dir = fat32::Snapshot::open("/esp/EFI/cranos").await?;
             dir.file(elf_name, WORKER_IMAGE_LIMIT).await

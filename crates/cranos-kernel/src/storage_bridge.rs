@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::storage_rpc::{
@@ -198,7 +199,8 @@ pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChann
 
 static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
 static RPC: RpcMailbox = RpcMailbox::new();
-/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`.
+/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`. Lock
+/// `LEASES` after both.
 static OPENING: SpinMutex<Option<Opening>> = SpinMutex::new(None);
 
 fn wake_service_vcpu0() {
@@ -608,41 +610,85 @@ pub fn submit_message(
     op: u16,
     request: VfsMessage,
 ) -> Result<RpcTicket, i16> {
-    let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
-    submit_until(vol_name, require_rw, op, request, deadline_ns)
+    submit_while(vol_name, require_rw, op, request, None).unwrap_or(Err(STATUS_EIO))
 }
 
-fn submit_until(
+/// Like [`submit_message`]. The processor of a guest gives `go_on`, because another core can hold the
+/// broker. Returns `None` without a request when `go_on` ends the wait.
+pub fn submit_while(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    request: VfsMessage,
+    go_on: Option<&mut dyn FnMut() -> bool>,
+) -> Option<Result<RpcTicket, i16>> {
+    let mut broker = match go_on {
+        None => RPC_BROKER.lock(),
+        Some(go_on) => loop {
+            if let Some(broker) = RPC_BROKER.try_lock() {
+                break broker;
+            }
+            if !go_on() {
+                return None;
+            }
+            core::hint::spin_loop();
+        },
+    };
+    let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+    let sent = enqueue(&mut broker, vol_name, require_rw, op, request, deadline_ns);
+    drop(broker);
+    Some(wake_for(sent))
+}
+
+/// Puts a request into the locked broker. The second value tells if the service needs a wake.
+///
+/// An eject on the desktop core closes the volume first and sends its request after that. This looks
+/// at the volume under the lock of the broker, so no request of a guest comes behind the eject.
+fn enqueue(
+    broker: &mut StorageRpcBroker,
     vol_name: &str,
     require_rw: bool,
     op: u16,
     request: VfsMessage,
     deadline_ns: u64,
-) -> Result<RpcTicket, i16> {
-    let generation = if op == OP_SYNC_UNMOUNT {
-        if !SERVICE_READY.load(Ordering::Acquire) {
-            return Err(STATUS_EIO);
-        }
-        ACTIVE_GEN.load(Ordering::Acquire)
-    } else {
-        let Some((generation, rw)) = active_service_vol(vol_name) else {
-            return Err(STATUS_EIO);
-        };
-        if require_rw && !rw {
-            return Err(STATUS_EROFS);
-        }
-        generation
-    };
-    let (ticket, need_wake) = {
-        let mut broker = RPC_BROKER.lock();
-        let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
-        let wake = broker.advance(crate::cpu::now_nanos(), &RPC);
-        (ticket, wake)
-    };
+) -> Result<(RpcTicket, bool), i16> {
+    let generation = generation_for(vol_name, require_rw, op)?;
+    let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
+    Ok((ticket, broker.advance(crate::cpu::now_nanos(), &RPC)))
+}
+
+/// Call this without the lock of the broker.
+fn wake_for(sent: Result<(RpcTicket, bool), i16>) -> Result<RpcTicket, i16> {
+    let (ticket, need_wake) = sent?;
     if need_wake {
         wake_service_vcpu0();
     }
     Ok(ticket)
+}
+
+fn generation_for(vol_name: &str, require_rw: bool, op: u16) -> Result<u64, i16> {
+    if op == OP_SYNC_UNMOUNT {
+        if !SERVICE_READY.load(Ordering::Acquire) {
+            return Err(STATUS_EIO);
+        }
+        return Ok(ACTIVE_GEN.load(Ordering::Acquire));
+    }
+    let (generation, rw) = active_service_vol(vol_name).ok_or(STATUS_EIO)?;
+    if require_rw && !rw { Err(STATUS_EROFS) } else { Ok(generation) }
+}
+
+/// Looks for the answer to `ticket` from the processor of a guest. Unlike [`poll_vfs2_rpc`] it waits
+/// for no lock and does nothing for [`STORAGE_PART_BLK_CHANNEL`], because only the desktop core uses
+/// the disks.
+pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
+    let mut broker = RPC_BROKER.try_lock()?;
+    let need_wake = broker.advance(crate::cpu::now_nanos(), &RPC);
+    let reply = broker.take_completed(ticket);
+    drop(broker);
+    if need_wake {
+        wake_service_vcpu0();
+    }
+    reply
 }
 
 /// Pumps `STORAGE_PART_BLK_CHANNEL` and advances the single-owner broker, returning `Some(result)`
@@ -725,11 +771,20 @@ pub fn execute_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
+    // A reader that runs beside the desktop only reads.
+    if !require_rw
+        && matches!(op, OP_READ | OP_READDIR | OP_STAT | OP_STATFS)
+        && let Some(reply) =
+            crate::read_later::ask(|| Question { vol: vol_name.into(), op, arg0, arg1, aux0, aux1, payload: payload.clone() })
+    {
+        return reply;
+    }
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
     let mut last_power_ns = crate::cpu::now_nanos();
     loop {
@@ -846,7 +901,9 @@ pub fn poll_last_eject() -> Disks {
             let _ = LEASES.lock().begin_unmount(generation);
             let request =
                 VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
-            eject.ticket = submit_until("", false, OP_SYNC_UNMOUNT, request, u64::MAX).ok();
+            let sent =
+                enqueue(&mut RPC_BROKER.lock(), "", false, OP_SYNC_UNMOUNT, request, u64::MAX);
+            eject.ticket = wake_for(sent).ok();
         }
         None => pump_rpc_broker(),
         Some(ticket) => {
@@ -1434,7 +1491,7 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"partitions\":[{}]}}",
+        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"file_requests\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
         // The side that a request of the storage guest waits for.
@@ -1446,6 +1503,7 @@ pub(crate) fn status_json() -> String {
             "none"
         },
         guests_stay_in_folder(),
+        crate::svm_smp::direct_vfs::counts_json(),
         parts_json
     )
 }

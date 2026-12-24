@@ -2,7 +2,7 @@
 //!
 //! Stores `/ram/` files and validated custom CranScript tools using a compact
 //! length-prefixed binary format protected by a magic header and IEEE CRC32.
-//! Writes go exclusively through `fat32::write_file_safe`, which performs
+//! Writes go exclusively through `fat32::save`, which performs
 //! copy-on-write cluster allocation, writes `CRANOS.BAK` before overwriting,
 //! and verifies byte-for-byte readback. Host `ext4` and `NTFS` volumes remain
 //! strictly read-only.
@@ -137,12 +137,12 @@ pub fn save_ram_state() -> Result<PersistSummary, String> {
     let files = cranscript::ram_snapshot();
     let tools = cranscript::custom_tools();
     let blob = encode(&files, &tools)?;
-    let note = fat32::write_file_safe(STORE_PATH, &blob).map_err(String::from)?;
+    fat32::save(STORE_PATH, &blob).map_err(String::from)?;
     Ok(PersistSummary {
         files: files.len(),
         tools: tools.len(),
         bytes: blob.len(),
-        note,
+        note: String::from("the older file goes to CRANOS.BAK"),
     })
 }
 

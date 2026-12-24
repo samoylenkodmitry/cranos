@@ -5,6 +5,7 @@
 #include <linux/input-event-codes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 #define CRANOS_X11_CALL_TEST
@@ -30,12 +31,40 @@ static Display *client;
 static unsigned step, sent, waits;
 static uint64_t offered;
 
+// The desktop sends no repeats to a Linux program, because the X server makes them.
+static uint64_t hold_a_key(void) {
+    static int down, presses;
+    static time_t start;
+    if (!down) {
+        down = 1;
+        start = time(NULL);
+        return 3ULL << 48 | (uint64_t)KEY_A << 24 | 1;
+    }
+    XEvent ev;
+    XSync(client, False);
+    while (XPending(client)) {
+        XNextEvent(client, &ev);
+        presses += ev.type == KeyPress;
+    }
+    if (presses > 3) {
+        puts("PASS an X11 program gets the repeats of a held key");
+        exit(0);
+    }
+    if (time(NULL) - start > 20) {
+        fprintf(stderr, "a held key gave %d presses\n", presses);
+        exit(1);
+    }
+    return 0;
+}
+
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)dims, (void)stride;
     if (op == HC_SURFACE_META)
         offered = ptr;
     if (op != 0xc4a00002ULL)
         return 0;
+    if (step == sizeof(steps) / sizeof(*steps))
+        return hold_a_key();
     const struct step *now = &steps[step];
     switch (sent++) {
     case 0:
@@ -67,7 +96,6 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     if (++step == sizeof(steps) / sizeof(*steps)) {
         assert(offered & SURFACE_META_LAYOUTS);
         puts("PASS an X11 program gets the letters of the layouts, Caps Lock and the number block");
-        exit(0);
     }
     return 0;
 }

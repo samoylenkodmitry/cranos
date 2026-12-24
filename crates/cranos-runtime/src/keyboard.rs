@@ -238,12 +238,19 @@ fn join(mark: char, letter: char) -> Option<char> {
 pub struct Modifiers(pub u8);
 
 impl Modifiers {
+    const SHIFT: u8 = 0x22;
+
+    /// The left keys.
+    pub fn new(shift: bool, ctrl: bool, alt: bool, meta: bool) -> Self {
+        Self(u8::from(ctrl) | u8::from(shift) << 1 | u8::from(alt) << 2 | u8::from(meta) << 3)
+    }
+
     pub fn ctrl(self) -> bool {
         self.0 & 0x11 != 0
     }
 
     pub fn shift(self) -> bool {
-        self.0 & 0x22 != 0
+        self.0 & Self::SHIFT != 0
     }
 
     pub fn meta(self) -> bool {
@@ -390,6 +397,144 @@ impl Keyboard {
             self.caps_held = false;
         }
         self.held[usize::from(usage)].take().filter(|&c| !is_dead(c))
+    }
+}
+
+/// The key that a person holds, for the readers in CranOS.
+///
+/// A USB keyboard reports only the press and the release, so CranOS makes the repeats. The repeats of
+/// a PS/2 keyboard count as nothing, so both keyboards have the same speed. It is the speed of
+/// `wl_keyboard_send_repeat_info` in `wl_headless.c`, where the Linux programs repeat by themselves.
+#[derive(Default)]
+pub struct Repeat {
+    held: [u32; 8],
+    key: Option<u8>,
+    next_ns: u64,
+}
+
+impl Repeat {
+    pub const DELAY_NS: u64 = 400_000_000;
+    pub const STEP_NS: u64 = 40_000_000;
+
+    pub const fn new() -> Self {
+        Self { held: [0; 8], key: None, next_ns: 0 }
+    }
+
+    /// Takes a press. Returns false when the key is down already.
+    pub fn press(&mut self, usage: u8, now_ns: u64) -> bool {
+        let (word, bit) = Self::place(usage);
+        if self.held[word] & bit != 0 {
+            return false;
+        }
+        self.held[word] |= bit;
+        self.key = Some(usage).filter(|&usage| repeats(usage));
+        self.next_ns = now_ns.saturating_add(Self::DELAY_NS);
+        true
+    }
+
+    pub fn release(&mut self, usage: u8) {
+        let (word, bit) = Self::place(usage);
+        self.held[word] &= !bit;
+        if self.key == Some(usage) {
+            self.key = None;
+        }
+    }
+
+    /// The held key gives no event until its next press.
+    pub fn stop(&mut self) {
+        self.key = None;
+    }
+
+    /// Ctrl, Alt or Super turn a letter into a shortcut and back, so their change ends the repeat.
+    /// With Shift an arrow key goes on and selects.
+    pub fn change_modifiers(&mut self, old: Modifiers, new: Modifiers) {
+        if (old.0 ^ new.0) & !Modifiers::SHIFT != 0 {
+            self.key = None;
+        }
+    }
+
+    /// The key whose next repeat is due. A late reader gets one repeat and not all that it missed.
+    pub fn due(&mut self, now_ns: u64) -> Option<u8> {
+        let key = self.key.filter(|_| now_ns >= self.next_ns)?;
+        self.next_ns = now_ns.saturating_add(Self::STEP_NS);
+        Some(key)
+    }
+
+    fn place(usage: u8) -> (usize, u32) {
+        (usize::from(usage / 32), 1 << (usage % 32))
+    }
+}
+
+/// Keys that type, delete or move. Escape, the function keys and Print Screen do their work once.
+fn repeats(usage: u8) -> bool {
+    matches!(usage, 0x04..=0x28 | 0x2A..=0x38 | 0x4A..=0x52 | 0x54..=0x64)
+}
+
+/// Lights of a keyboard for the state of Caps Lock, as in the report of a USB keyboard.
+pub fn usb_lights(caps_lock: bool) -> u8 {
+    u8::from(caps_lock) << 1
+}
+
+/// Light of Caps Lock on a PS/2 keyboard. The keyboard answers a command byte before it takes the state,
+/// so [`Self::next`] never waits. A keyboard that gives no answer gets no more bytes.
+#[derive(Default)]
+pub struct Ps2Light {
+    shown: bool,
+    step: LightStep,
+    since_ns: u64,
+    tries: u8,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LightStep {
+    #[default]
+    Idle,
+    Asked,
+    Ready,
+    Sent(bool),
+}
+
+impl Ps2Light {
+    const COMMAND: u8 = 0xED;
+    const TAKEN: u8 = 0xFA;
+    const AGAIN: u8 = 0xFE;
+    const WAIT_NS: u64 = 500_000_000;
+    const TRIES: u8 = 3;
+
+    pub const fn new() -> Self {
+        Self { shown: false, step: LightStep::Idle, since_ns: 0, tries: 0 }
+    }
+
+    /// The next byte for the keyboard. The controller must have room for it.
+    pub fn next(&mut self, caps_lock: bool, now_ns: u64) -> Option<u8> {
+        let (step, byte) = match self.step {
+            LightStep::Idle if self.tries < Self::TRIES && caps_lock != self.shown => (LightStep::Asked, Self::COMMAND),
+            LightStep::Ready => (LightStep::Sent(caps_lock), u8::from(caps_lock) << 2),
+            LightStep::Asked | LightStep::Sent(_) if now_ns >= self.since_ns.saturating_add(Self::WAIT_NS) => {
+                (self.step, self.tries) = (LightStep::Idle, Self::TRIES);
+                return None;
+            }
+            _ => return None,
+        };
+        (self.step, self.since_ns) = (step, now_ns);
+        Some(byte)
+    }
+
+    /// Takes a byte from the keyboard. Returns false for the byte of a key.
+    pub fn answer(&mut self, byte: u8) -> bool {
+        self.step = match (self.step, byte) {
+            (LightStep::Asked, Self::TAKEN) => LightStep::Ready,
+            (LightStep::Sent(state), Self::TAKEN) => {
+                (self.shown, self.tries) = (state, 0);
+                LightStep::Idle
+            }
+            (LightStep::Asked | LightStep::Sent(_), Self::AGAIN) => {
+                self.tries += 1;
+                LightStep::Idle
+            }
+            _ => return false,
+        };
+        true
     }
 }
 

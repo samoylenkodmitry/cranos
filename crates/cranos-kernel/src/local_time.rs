@@ -55,6 +55,14 @@ pub fn unix_now() -> Option<i64> {
         .or_else(rtc_unix_now)
 }
 
+/// Current Unix time in seconds without touching hardware CMOS ports (safe from any core).
+pub fn unix_now_fast() -> Option<i64> {
+    NETWORK_CLOCK
+        .lock()
+        .unix_secs(cpu::now_nanos())
+        .or_else(|| power::unix_secs_fast().map(|secs| secs as i64))
+}
+
 /// Applies a validated SNTP time sample without modifying the hardware RTC.
 pub fn apply_network_sample(sample: SntpSample, server: String) {
     NETWORK_CLOCK.lock().apply_sample(sample, server);

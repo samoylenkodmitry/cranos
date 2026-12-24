@@ -52,7 +52,6 @@ enum Phase {
 
 struct Job {
     entry: Entry,
-    index: usize,
     key: String,
     version: u64,
     instance: u64,
@@ -116,11 +115,11 @@ pub fn status_json() -> String {
     format!("{{\"now\":{now},\"tried\":[{}]}}", tried.join(","))
 }
 
-/// A person starts the program with this number and nothing else. Returns its surface when it already
-/// starts or waits. It then has its window.
-pub fn click(index: usize) -> Option<u64> {
+/// A person starts this program and nothing else. Returns its surface when it already starts or waits.
+/// It then has its window.
+pub fn click(entry: &Entry) -> Option<u64> {
     let mut slot = JOB.lock();
-    let job = slot.take_if(|job| job.index == index && matches!(job.phase, Phase::Starts))?;
+    let job = slot.take_if(|job| job.entry == *entry && matches!(job.phase, Phase::Starts))?;
     drop(slot);
     let shown = live_window::reveal(job.surface);
     crate::svm_smp::set_background(job.surface, false);
@@ -295,7 +294,7 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
 
 fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
     // The list of programs can be another one now.
-    if catalog().get(index).is_none_or(|now| crate::session_end::memory_name(now) != key) {
+    if catalog().get(index) != Some(&entry) {
         return;
     }
     TRIED.lock().push((key.clone(), version));
@@ -304,7 +303,6 @@ fn start(Candidate { entry, index, key, version }: Candidate, now: u64) {
             crate::kprintln!("[prepare] '{}' starts without a window", entry.label);
             *JOB.lock() = Some(Job {
                 entry,
-                index,
                 key,
                 version,
                 instance,
@@ -330,6 +328,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     match &mut job.phase {
         Phase::Starts => {
             let needed = job.wanted
+                || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
                 || crate::app_installer::snapshot().active_install.is_some()
                 || crate::file_ops::is_busy()

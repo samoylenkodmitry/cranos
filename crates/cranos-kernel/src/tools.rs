@@ -3428,7 +3428,7 @@ fn start_guest_inner(
         && handoff.is_none()
         && profile_id.is_none()
         && catalog_target
-        && let Some(surface) = crate::prepare::click(index)
+        && let Some(surface) = crate::prepare::click(&target)
     {
         return format!("surface_id={surface}");
     }

@@ -223,6 +223,7 @@ def types_with_each_layout(d):
     d.tap("ctrl", "shift", "v")
     d.state(clipboard_open=False)
     d.field(lambda: (d.type("fsd"), d.tap("ctrl", "a"), d.type("b")), "и")
+    d.field(lambda: (d.type("fsd"), d.tap("ctrl", "a"), d.type("b"), d.tap("ctrl", "z")), "фыв")
     print("PASS Shortcuts work while a layout without Latin letters is active", flush=True)
 
     d.tap(*SWITCH)

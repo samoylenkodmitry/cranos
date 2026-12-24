@@ -192,6 +192,20 @@ def exercise(port, capture):
     d.shows("line 1x")
     print("PASS The page of the editor follows its cursor", flush=True)
 
+    # A press on the text of a field brings its window to the front.
+    for app, zone in ("triage", "left"), ("editor", "right"):
+        d.post("/desktop", dict(action="snap", app=app, zone=zone))
+    for tag, app, field, typed in (("installer:query", "System", "installer_query", "alpha beta gamma!"),
+                                   ("editor:line:1", "Editor", "editor_body", "line 1x!")):
+        assert d.get("/desktop")["focused"] != app
+        d.press(tag=tag)
+        wait(lambda: (now := d.get("/desktop"))["focused"] == app and now["active_input"] == field, f"no focus: {tag}")
+        d.key("End")
+        d.text("!")
+        d.shows(typed)
+    d.screen("two-windows")
+    print("PASS A press on a field behind another window brings its window to the front", flush=True)
+
     d.post("/desktop", dict(action="launcher"))
     query = lambda: d.get("/desktop")["launcher_query"]
     d.text("eded")

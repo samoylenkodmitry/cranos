@@ -23,8 +23,9 @@
  * A click looks like [click] or [ctrl+shift+click] and a turn of the wheel like [ctrl+wheel].
  *
  * With the argument "keep" this window stays open after a close request, like a program that asks
- * about unsaved work. Only the key Q ends it. After the key H it hangs. The key C crashes the
- * program. The key W kills the display process of its session. */
+ * about unsaved work. Only the key Q ends it. After the key H it hangs. After the key J it answers
+ * the desktop once more and then hangs at the next question. The key C crashes the program. The key W
+ * kills the display process of its session. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -229,8 +230,14 @@ static void open_window(struct twin *t, struct twin *owner) {
     show_counts(t);
 }
 
+/* The program hangs at this question of the desktop. 0: never. */
+static int hangs_at;
+
 static void ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
     (void)data;
+    if (hangs_at && !--hangs_at)
+        for (;;)
+            pause();
     xdg_wm_base_pong(base, serial);
 }
 static const struct xdg_wm_base_listener shell_listener = {.ping = ping};
@@ -311,6 +318,8 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
     if (keep && code == KEY_H)
         for (;;)
             pause();
+    if (keep && code == KEY_J)
+        hangs_at = 2;
     if (keep && code == KEY_C)
         abort();
     if (keep && code == KEY_W)

@@ -166,6 +166,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
             app_key: String::new(),
             image: SnapshotImage::default(),
             home_write_seq: 0,
+            group: None,
         }),
     };
 

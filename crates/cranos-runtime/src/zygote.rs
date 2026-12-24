@@ -476,8 +476,9 @@ impl ZygoteGroupTable {
     }
 
     /// The guest continues with these programs. A launch that waits for the guest gets a number after them.
-    /// A launch without a file ends here when its program runs already.
-    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64) {
+    /// A launch without a file ends here when its program runs already. `prepared`: nothing of a person is in
+    /// the programs, so the ones that nobody asked for end.
+    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64, prepared: bool) {
         let mut next = saved.next_app_id;
         let mut apps: Vec<ZygoteAppRecord> = saved
             .apps
@@ -494,6 +495,7 @@ impl ZygoteGroupTable {
             })
             .collect();
         let old = apps.len();
+        let mut asked = Vec::new();
         // The number of each waiting launch before and after.
         let mut numbers = Vec::new();
         for mut command in core::mem::take(&mut self.queue) {
@@ -503,6 +505,7 @@ impl ZygoteGroupTable {
                     let mut record = self.apps.swap_remove(at);
                     let running = apps[..old].iter_mut().find(|app| app.program == *program && open_file.is_empty());
                     if let Some(running) = running {
+                        asked.push(running.app_id);
                         numbers.push((*app_id, running.app_id));
                         running.catalog_index = record.catalog_index;
                         running.label = record.label;
@@ -522,6 +525,11 @@ impl ZygoteGroupTable {
                 ZygoteCommand::Shutdown => {}
             }
             self.queue.push(command);
+        }
+        if prepared {
+            // The new programs start first, because the guest ends with its last program.
+            let others = apps[..old].iter().map(|app| app.app_id).filter(|id| !asked.contains(id));
+            self.queue.extend(others.map(|app_id| ZygoteCommand::Kill { app_id }));
         }
         self.apps = apps;
         self.next_app_id = next;

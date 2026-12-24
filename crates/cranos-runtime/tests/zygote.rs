@@ -345,7 +345,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     // The person opens a program of the copy. The guest gets no command.
     let mut table = fresh();
     assert_eq!(launch(&mut table, "two", ""), 1);
-    table.continue_from(&saved, 9);
+    table.continue_from(&saved, 9, false);
     assert!(table.ready && !table.has_pending_commands());
     assert_eq!(table.active_app_count(), 2);
     assert!(table.apps().iter().all(|app| app.surface_id == 9));
@@ -364,7 +364,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     assert_eq!(launch(&mut table, "three", ""), 1);
     assert_eq!(launch(&mut table, "one", "/grants/a.txt"), 2);
     assert_eq!(launch(&mut table, "one", ""), 3);
-    table.continue_from(&saved, 9);
+    table.continue_from(&saved, 9, false);
     let spawned = spawns(&mut table);
     assert_eq!(spawned, [(3, "three".into(), String::new()), (4, "one".into(), "/grants/a.txt".into())]);
     assert_eq!(table.active_app_count(), 4);
@@ -373,8 +373,34 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     let mut table = fresh();
     launch(&mut table, "three", "");
     table.enqueue_kill(1).unwrap();
-    table.continue_from(&saved, 9);
+    table.continue_from(&saved, 9, false);
     assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 3, .. })));
     assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 3 }));
     assert_eq!(table.pop_command(), None);
+}
+
+#[test]
+fn a_program_that_nobody_asked_for_ends_after_the_new_one_has_started() {
+    let mut one = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 1);
+    one.on_demand = true;
+    launch(&mut one, "one", "");
+    one.mark_ready(CAP_X11);
+    one.pop_command().unwrap();
+    one.apply_event(&ZygoteEvent::Spawned { app_id: 1, guest_pid: 41, spawn_us: 9 });
+    let saved = one.saved().unwrap();
+    let open = |program| {
+        let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 2);
+        table.on_demand = true;
+        launch(&mut table, program, "");
+        table.continue_from(&saved, 9, true);
+        table
+    };
+    assert!(!open("one").has_pending_commands());
+
+    let mut table = open("two");
+    assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 2, .. })));
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 1 }));
+    table.apply_event(&ZygoteEvent::Spawned { app_id: 2, guest_pid: 42, spawn_us: 9 });
+    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 143 });
+    assert!(!table.is_closing() && table.is_running("two") && !table.is_running("one"));
 }

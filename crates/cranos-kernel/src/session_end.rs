@@ -206,7 +206,7 @@ pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
 pub fn start_fresh(app: usize) -> String {
     if let Some(entry) = live_window::catalog().get(app) {
         let name = memory_name(entry);
-        crate::prepare::start_fresh(&name);
+        crate::prepare::start_fresh(entry);
         delete_memory(&name);
     }
     tools::start_guest(Some(app), false)
@@ -217,8 +217,13 @@ pub fn memory_name(entry: &Entry) -> String {
     if crate::app_registry::shares_home(entry)
         && let Some(host) = entry.group_host()
     {
-        return memory_name(&host);
+        return own_name(&host);
     }
+    own_name(entry)
+}
+
+/// The name of one program, also when it shares its guest with others.
+pub fn own_name(entry: &Entry) -> String {
     use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
     let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
     let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));

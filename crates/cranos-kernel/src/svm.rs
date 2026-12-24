@@ -5791,7 +5791,9 @@ pub async fn run_installed_with_handoff(
             let mut ws_disk = alloc::vec![0u8; 8 << 20];
             let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
             let group = snap.manifest.platform.as_ref().and_then(|p| p.group.as_ref());
-            let before = group.and_then(|group| crate::zygote_bridge::continue_from(id, group));
+            let before = group.and_then(|group| {
+                crate::zygote_bridge::continue_from(id, group, snap.prepared.load(Ordering::Acquire))
+            });
             if let Some((handoff, path)) = handoff.zip(open_path_arg).filter(|_| !is_group) {
                 crate::live_window::expect_kept_open(id, handoff, path);
             }
@@ -7996,7 +7998,7 @@ pub async fn run_zygote_group_vm(
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
     let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&entry);
-    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false)?;
+    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false, false)?;
     run_installed_with_handoff(&entry, id, None).await
 }
 

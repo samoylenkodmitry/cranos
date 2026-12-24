@@ -3096,6 +3096,11 @@ pub fn start_custom_guest_entry_for_profile(
 /// its applications at the end.
 const GROUP_HOME_MARKER: &str = "cran-group-home-v1";
 
+async fn has_group_home(target: &cranos_runtime::linux_app::Entry) -> bool {
+    let disk = target.disk();
+    crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await
+}
+
 /// Starts an application that shares its saved home with others. All of them run in one guest: the
 /// first launch starts it and the last exit ends it. No failure starts a second guest.
 fn start_with_shared_home(
@@ -3148,6 +3153,7 @@ fn start_with_shared_home(
         binding,
         cranos_runtime::zygote::ZygoteHostCaps::from_entry(&host),
         true,
+        false,
     )?;
     let open_file = match &handoff {
         Some(OpenHandoff::LiveGrant(grant)) => Some(grant.guest_path()),
@@ -3165,8 +3171,7 @@ fn start_with_shared_home(
             let mut programs = alloc::vec![(target.label.clone(), Some(target.clone()))];
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
-                let disk = target.disk();
-                if crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await {
+                if has_group_home(&target).await {
                     // The command for the application holds the link. The supervisor must not
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));
@@ -3382,14 +3387,37 @@ pub fn prepare_guest(
     index: usize,
     target: cranos_runtime::linux_app::Entry,
 ) -> Result<(u64, u64), String> {
+    let host = target.group_host().filter(|_| crate::app_registry::shares_home(&target));
     let mut jobs = guests();
     let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = crate::live_window::Lease::hidden(id, index, target.has_persistent_home())?;
-    let surface = lease.0.surface;
+    let title = host.as_ref().map(|host| host.label.clone());
+    let mut lease = crate::live_window::Lease::hidden(id, index, target.has_persistent_home(), title)?;
+    let (binding, surface) = (lease.0, lease.0.surface);
+    let group = match &host {
+        Some(host) => {
+            let group = crate::zygote_bridge::register_group_vm(
+                host.share_group.as_deref().unwrap_or_default(),
+                host.image(),
+                binding,
+                cranos_runtime::zygote::ZygoteHostCaps::from_entry(host),
+                true,
+                true,
+            )?;
+            crate::zygote_bridge::enqueue_spawn_entry_on_binding(binding, Some(index), &target, None)?;
+            Some(group)
+        }
+        None => None,
+    };
     slot.start(|| (id, async move {
-        let run = crate::svm::run_installed_with_handoff(&target, lease.0, None);
-        if let Err(reason) = run.await {
+        let _group = group;
+        let result = async {
+            if host.is_some() && !has_group_home(&target).await {
+                return Err("The container image is too old for two applications.".into());
+            }
+            crate::svm::run_installed_with_handoff(host.as_ref().unwrap_or(&target), binding, None).await
+        };
+        if let Err(reason) = result.await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             if !crate::live_window::is_hidden(surface) {
                 lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
@@ -3434,7 +3462,7 @@ fn start_guest_inner(
         && handoff.is_none()
         && profile_id.is_none()
         && catalog_target
-        && let Some(surface) = crate::prepare::click(&target)
+        && let Some(surface) = crate::prepare::click(index, &target)
     {
         return format!("surface_id={surface}");
     }

@@ -2,7 +2,7 @@
 //! of the synchronous GPU queue. The transport supplies the client grant.
 //! The little-endian header is "CVRB", version u16, kind u16, length u32.
 //! Only the host handles pairing and network packets.
-use crate::gpu_service::{ClientGrant, HOST_NVENC_GEN_MIN};
+use crate::gpu_service::{ClientGrant, HOST_CARD_GEN};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
 pub const HEADER_BYTES: usize = 12;
@@ -594,7 +594,7 @@ impl VrBus {
     }
     pub fn register_client(&mut self, grant: ClientGrant) -> Result<(), BusError> {
         if grant.service_generation == 0
-            || !(1..u64::from(HOST_NVENC_GEN_MIN)).contains(&grant.client_generation)
+            || !(1..u64::from(HOST_CARD_GEN)).contains(&grant.client_generation)
         {
             return Err(BusError::UnknownClient);
         }

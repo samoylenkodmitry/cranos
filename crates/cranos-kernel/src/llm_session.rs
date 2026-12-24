@@ -361,7 +361,9 @@ impl LlmSession {
 
         let compute = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
             Compute::CpuOnly
-        } else if crate::nvgpu_exec::is_compute_ready() {
+        } else if crate::nvgpu_exec::is_llm_compute_ready()
+            || crate::nvgpu_exec::try_attach_shared_compute()
+        {
             upload_model(&model)
         } else {
             Compute::Unavailable
@@ -1430,15 +1432,31 @@ impl LlmSession {
     /// GPU leaves only a position in the CPU cache. Neither device can reuse
     /// the other device's attention or recurrent state at that position.
     fn reconcile_compute(&mut self) -> Result<(), &'static str> {
+        if crate::nvgpu_exec::is_shared_compute_lost() {
+            crate::nvgpu_llm::unload_active();
+            crate::nvgpu_exec::teardown_shared();
+            crate::nvgpu_card::mark_shared_card_unsupported();
+        }
         let previous = self.inference.compute;
         let rebuild = self.inference.compute.reconcile(
             crate::nvgpu_llm::is_active(),
             || {
-                // Use only an existing native engine with a free arena. Never
-                // take the display or start a driver to resume inference.
-                crate::nvgpu_exec::is_compute_ready()
+                // Native reattachment: use only an existing native engine with a free arena.
+                // Never take the display or start a bare-metal GSP driver to resume inference.
+                let native_ok = crate::nvgpu_exec::is_compute_ready()
                     && !crate::iommu::is_gpu_assigned()
                     && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
+                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                if native_ok {
+                    return true;
+                }
+                // Shared GPU-service compute worker: attach when a healthy service runs and
+                // its compute arena is empty (works for CPU rejoin and Venus-first order).
+                if crate::nvgpu_exec::is_shared_compute_ready() {
+                    return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                }
+                !crate::nvgpu_exec::is_compute_ready()
+                    && crate::nvgpu_exec::try_attach_shared_compute()
                     && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false)
             },
             || upload_model(&self.model),
@@ -1478,6 +1496,46 @@ impl LlmSession {
             is_tool: self.prefill_is_tool,
         };
         Ok(())
+    }
+
+    /// Recovers cleanly when the shared compute worker dies mid-step: tears down the dead worker,
+    /// triggers `#552` KV rebuild onto CPU (preserving any already-sampled `preserve_next` token),
+    /// or ends the turn with an error under a strict GPU-only boot profile.
+    fn recover_lost_shared_gpu(
+        &mut self,
+        piece: String,
+        preserve_next: Option<u32>,
+        from_prefill: bool,
+    ) -> StepResult {
+        crate::nvgpu_llm::unload_active();
+        crate::nvgpu_exec::teardown_shared();
+        crate::nvgpu_card::mark_shared_card_unsupported();
+        if let Some(tok) = preserve_next {
+            self.next_token = tok;
+            self.phase = SessionPhase::Generating;
+        } else if !from_prefill {
+            self.prompt = Prompt::default();
+            self.phase = SessionPhase::Prefilling {
+                done: 0,
+                total: 0,
+                kv_base: 0,
+                is_tool: self.prefill_is_tool,
+            };
+        }
+        if self.reconcile_compute().is_err() {
+            self.stop();
+            self.kv_tokens.clear();
+            let mut text = piece;
+            text.push_str("\n[This model requires GPU acceleration.]");
+            return StepResult {
+                piece: Some(text),
+                finished: true,
+            };
+        }
+        StepResult {
+            piece: if piece.is_empty() { None } else { Some(piece) },
+            finished: false,
+        }
     }
 
     /// Advances inference by one cooperative step (a batched prefill slice or one
@@ -1535,6 +1593,11 @@ impl LlmSession {
                 piece: Some(String::from("\n[This model requires GPU acceleration.]")),
                 finished: true,
             };
+        }
+        // Normal batch-boundary pause: stop new GPU submissions while preserving the channel,
+        // weights, KV cache, and expert cache so resume continues with zero replay cost.
+        if self.is_busy() && self.inference.gpu_attached() && crate::nvgpu_exec::is_compute_paused() {
+            return StepResult::empty();
         }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
@@ -1607,6 +1670,10 @@ impl LlmSession {
                         }
                         Err(e) => {
                             kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
+                            if crate::nvgpu_exec::is_shared_compute_lost() {
+                                self.waiting_busy_cores = false;
+                                return self.recover_lost_shared_gpu(String::new(), None, true);
+                            }
                             Err("nvgpu-qwen4 prefill failed")
                         }
                     };
@@ -1620,6 +1687,10 @@ impl LlmSession {
                         let tok = self.prompt.tokens[i];
                         let need_logits = is_final_slice && i + 1 == slice_end;
                         if let Err(e) = self.forward_one_token_sync(tok, need_logits) {
+                            if crate::nvgpu_exec::is_shared_compute_lost() {
+                                self.waiting_busy_cores = false;
+                                return self.recover_lost_shared_gpu(String::new(), None, true);
+                            }
                             res = Err(e);
                             break;
                         }
@@ -1819,6 +1890,10 @@ impl LlmSession {
                         &self.decode_runner,
                     ) {
                         kprintln!("[nvgpu-qwen4] verify forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens.push(tok);
+                            return self.recover_lost_shared_gpu(piece, None, false);
+                        }
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -1880,6 +1955,12 @@ impl LlmSession {
 
                     if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
                         kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens
+                                .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                            let preserve = (!hit_stop && !hit_tool).then_some(final_next);
+                            return self.recover_lost_shared_gpu(piece, preserve, false);
+                        }
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -2081,6 +2162,10 @@ impl LlmSession {
         if !self.use_cpu_backend() {
             let res = self.forward_one_token_sync(tok, true);
             self.waiting_busy_cores = false;
+            if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
+                self.kv_tokens.push(tok);
+                return self.recover_lost_shared_gpu(piece, None, false);
+            }
             return self.finish_decode_single(tok, tool_ready, piece, res);
         }
         self.gpu_greedy_tok = None;

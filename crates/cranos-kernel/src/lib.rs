@@ -84,6 +84,7 @@ mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
+mod nvgpu_card;
 mod nvgpu_dflash2;
 mod nvgpu_exec;
 mod nvgpu_kernels;

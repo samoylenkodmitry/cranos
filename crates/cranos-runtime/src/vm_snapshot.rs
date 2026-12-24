@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-use crate::guest_tools::GuestTools;
 use crate::kept_memory::Rules;
 use crate::time_zone::Zone;
 
@@ -344,19 +343,6 @@ impl SnapshotImage {
         self.size != 0 && self.superblock_sha256 != [0; 32]
     }
 
-    /// The identity of a template. It has the guest tools of the kernel in its memory, so other
-    /// tools make another template. The kept memory of a program does not use this identity: it can
-    /// hold work that the person did not save, and it runs on with its own tools.
-    pub fn with_tools(self, tools: &GuestTools) -> Self {
-        if !self.has_identity() || tools.is_empty() {
-            return self;
-        }
-        let mut both = [0; 64];
-        both[..32].copy_from_slice(&self.superblock_sha256);
-        both[32..].copy_from_slice(&tools.digest());
-        Self { superblock_sha256: sha256_chunk(&both), ..self }
-    }
-
     /// The disk is reopened after loading the boot assets. A normal app can
     /// still start without snapshot support. A template job exists only to capture.
     pub fn capture_after_open(
@@ -682,6 +668,7 @@ impl SnapshotManifest {
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
     /// `home` is `None` for a program without a home. 0 stands for a home without proof.
+    /// 0 for `mem_mib` fits every size. A guest continues with the size in its manifest.
     pub fn matches_guest(
         &self,
         key: &str,
@@ -696,10 +683,20 @@ impl SnapshotManifest {
                 && p.image == image
                 && home != Some(0)
                 && p.home_write_seq == home.unwrap_or(0)
-                && self.mem_mib as usize == mem_mib
+                && kept_size_fits(self.mem_mib as usize, mem_mib)
                 && self.vcpus.len() == vcpus as usize
         })
     }
+}
+
+/// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
+/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
+pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
+    if configured_mib == 0 { 0 } else { today_mib }
+}
+
+fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
+    kept_mib == expected_mib || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {

@@ -19,8 +19,8 @@ pub use inkling2::{
     LogitsMode, LoopCdMode,
 };
 pub use model::{
-    DenseQ8LayerView, DenseQ8View, InferenceState, KvCache, Model, ModelConfig, ParallelRunner,
-    Sampler, SerialRunner,
+    CANCELLED_ERR, DenseQ8LayerView, DenseQ8View, InferenceState, KvCache, Model, ModelConfig,
+    ParallelRunner, Sampler, SerialRunner,
 };
 pub use quant::SimdCaps;
 pub use qwen4exp::{

@@ -2,8 +2,11 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::clock_rate::{self, Clock, Rate, Reading};
+
 use crate::kprintln;
 use crate::serial::{inb, outb};
+use crate::sync::SpinMutex;
 
 static REBOOTING: AtomicBool = AtomicBool::new(false);
 
@@ -272,8 +275,53 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
 pub const PAT_WC_BITS: u64 = 1 << 3; // PWT=1, PCD=0, PAT=0 -> PAT1 = WC
 pub const PAT_UC_BITS: u64 = (1 << 3) | (1 << 4); // PWT=1, PCD=1, PAT=0 -> PAT3 = UC
 
-static TSC_HZ: AtomicU64 = AtomicU64::new(2_500_000_000);
-static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// The time since the boot. The second line replaces the first one after the measurement of the rate.
+/// Nothing changes a line in use, so every core reads three numbers that belong together.
+static CLOCK: [ClockLine; 2] = [ClockLine::new(), ClockLine::new()];
+static CORRECTED: AtomicBool = AtomicBool::new(false);
+static RATE: SpinMutex<Measurement> =
+    SpinMutex::new(Measurement { source: "", port: None, start: None, next_ns: 0, result: "waits" });
+/// The first readings can already be good enough after this time.
+const RATE_STEP_NS: u64 = 50_000_000;
+/// The measurement ends at this time. A guest waits for its end, so all guests of a boot know one rate.
+const RATE_END_NS: u64 = 2_000_000_000;
+
+struct ClockLine {
+    tsc: AtomicU64,
+    ns: AtomicU64,
+    hz: AtomicU64,
+}
+
+impl ClockLine {
+    const fn new() -> Self {
+        Self { tsc: AtomicU64::new(0), ns: AtomicU64::new(0), hz: AtomicU64::new(2_500_000_000) }
+    }
+
+    #[inline]
+    fn get(&self) -> Clock {
+        Clock {
+            tsc: self.tsc.load(Ordering::Relaxed),
+            ns: self.ns.load(Ordering::Relaxed),
+            hz: self.hz.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set(&self, clock: Clock) {
+        self.tsc.store(clock.tsc, Ordering::Relaxed);
+        self.ns.store(clock.ns, Ordering::Relaxed);
+        self.hz.store(clock.hz, Ordering::Relaxed);
+    }
+}
+
+/// See [`cranos_runtime::clock_rate`].
+struct Measurement {
+    /// The origin of the first rate.
+    source: &'static str,
+    port: Option<u16>,
+    start: Option<Reading>,
+    next_ns: u64,
+    result: &'static str,
+}
 static HYPERVISOR_LAPIC_DIV16_HZ: AtomicU64 = AtomicU64::new(0);
 
 const MSR_AMD_PSTATE_DEF_0: u32 = 0xC001_0064;
@@ -396,8 +444,8 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
         }
     }
 
-    TSC_HZ.store(hz, Ordering::Relaxed);
-    BOOT_TSC.store(unsafe { _rdtsc() }, Ordering::Relaxed);
+    CLOCK[0].set(Clock { tsc: unsafe { _rdtsc() }, ns: 0, hz });
+    RATE.lock().source = source;
     (hz, source)
 }
 
@@ -465,17 +513,93 @@ pub fn reboot() -> ! {
 }
 
 #[inline]
+fn clock() -> Clock {
+    CLOCK[CORRECTED.load(Ordering::Acquire) as usize].get()
+}
+
+#[inline]
 pub fn tsc_hz() -> u64 {
-    TSC_HZ.load(Ordering::Relaxed)
+    clock().hz
+}
+
+fn read_timer(port: u16) -> Reading {
+    Reading::best(|| {
+        let before = unsafe { _rdtsc() };
+        let timer = unsafe { crate::pci::inl(port) };
+        Reading { before, timer, after: unsafe { _rdtsc() } }
+    })
+}
+
+/// Starts the measurement of the rate. `port` belongs to the timer of ACPI.
+pub fn begin_rate(port: Option<u16>) {
+    let mut rate = RATE.lock();
+    rate.start = port.map(read_timer);
+    rate.port = port;
+    rate.next_ns = now_nanos() + RATE_STEP_NS;
+    rate.result = if port.is_some() { "runs" } else { "no ACPI timer" };
+}
+
+/// Corrects the rate as soon as the measurement is good enough. The main loop calls it in each pass.
+pub fn poll_rate() {
+    let now = now_nanos();
+    let mut rate = RATE.lock();
+    let (Some(port), Some(start)) = (rate.port, rate.start) else { return };
+    if now < rate.next_ns {
+        return;
+    }
+    rate.next_ns = now + RATE_STEP_NS;
+    let first = tsc_hz();
+    match clock_rate::measure(first, start, read_timer(port), now > RATE_END_NS) {
+        Rate::Early => return,
+        Rate::Found(hz) => {
+            CLOCK[1].set(clock().with_rate(unsafe { _rdtsc() }, hz));
+            CORRECTED.store(true, Ordering::Release);
+            rate.result = "corrected";
+            kprintln!(
+                "[clock] TSC {:.3} MHz by the ACPI timer after {} ms, {} gave {:.3} MHz, {:+} ppm",
+                hz as f64 / 1e6,
+                now / 1_000_000,
+                rate.source,
+                first as f64 / 1e6,
+                clock_rate::difference_ppm(first, hz)
+            );
+        }
+        Rate::Unusable(hz) => {
+            rate.result = "unusable";
+            kprintln!(
+                "[clock] the ACPI timer gives {hz} Hz for the TSC. CranOS keeps {first} Hz from {}",
+                rate.source
+            );
+        }
+    }
+    rate.start = None;
+}
+
+/// Waits until the rate is final. A guest keeps the rate of its start.
+pub async fn final_rate() {
+    while RATE.lock().start.is_some() {
+        poll_rate();
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Both rates for `GET /health`.
+pub fn clock_json() -> alloc::string::String {
+    let rate = RATE.lock();
+    let first = CLOCK[0].get().hz;
+    alloc::format!(
+        "{{\"now_ns\":{},\"source\":\"{}\",\"first_hz\":{first},\"hz\":{},\"first_error_ppm\":{},\"state\":\"{}\"}}",
+        now_nanos(),
+        rate.source,
+        tsc_hz(),
+        clock_rate::difference_ppm(first, tsc_hz()),
+        rate.result
+    )
 }
 
 #[inline]
 pub fn now_nanos() -> u64 {
-    let now = unsafe { _rdtsc() };
-    let boot = BOOT_TSC.load(Ordering::Relaxed);
-    let delta = now.saturating_sub(boot) as u128;
-    let hz = TSC_HZ.load(Ordering::Relaxed).max(1) as u128;
-    ((delta * 1_000_000_000u128) / hz) as u64
+    clock().now(unsafe { _rdtsc() })
 }
 
 pub fn busy_wait_us(us: u64) {

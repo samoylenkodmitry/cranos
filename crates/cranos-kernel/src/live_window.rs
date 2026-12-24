@@ -203,6 +203,17 @@ pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Op
         .map(|w| w.channel.id)
 }
 
+/// A person starts a program again while its last run still ends after a Quit. The kept memory goes with
+/// this run, so the new run starts after it. Returns false when the program is not in this state, and for
+/// a temporary session beside the saved home of the program.
+pub fn open_after_quit(app: usize, temporary: bool) -> bool {
+    if temporary && catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home) {
+        return false;
+    }
+    let last = windows().items.iter().rev().find(|w| w.app == Some(app)).map(|w| (w.channel.id, w.is_open()));
+    matches!(last, Some((id, false)) if crate::session_end::start_after_quit(id.surface, app))
+}
+
 /// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
 pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
     windows()
@@ -2875,6 +2886,15 @@ impl Window {
 
     fn has_shown(&self) -> bool {
         self.channel.frames > 0 || self.asked_windows().next().is_some()
+    }
+
+    /// The program has a window for the person.
+    fn is_open(&self) -> bool {
+        match self.asks {
+            Asks::Nothing => self.channel.frames > 0,
+            Asks::EachWindow => self.asked_windows().next().is_some(),
+            Asks::AllAtOnce { windows } => windows > 0,
+        }
     }
 
     /// The windows that take a request. A popup closes with its window.

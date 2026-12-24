@@ -51,6 +51,15 @@ impl Drop for OtherInterface {
     }
 }
 
+/// The look for the programs of a guest, with the numbers of the desktop portal: 1 is dark and 2 is light.
+/// This runs on each core. It reads no state of the user interface.
+pub fn guest_answer() -> u64 {
+    match current_appearance() {
+        Appearance::Dark => 1,
+        Appearance::Light => 2,
+    }
+}
+
 fn current_appearance() -> Appearance {
     if APPEARANCE.load(Ordering::Relaxed) == Appearance::Light as u8 {
         Appearance::Light
@@ -404,6 +413,16 @@ mod tests {
     fn contrast(a: Color, b: Color) -> f32 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_guest_gets_the_look_with_the_numbers_of_the_portal() {
+        let before = current_appearance();
+        for (appearance, number) in [(Appearance::Light, 2), (Appearance::Dark, 1)] {
+            set_look(DesktopLook { appearance, ..Default::default() });
+            assert_eq!(guest_answer(), number);
+        }
+        set_look(DesktopLook { appearance: before, ..Default::default() });
     }
 
     #[test]

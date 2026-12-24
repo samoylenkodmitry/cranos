@@ -18,8 +18,9 @@ import subprocess
 import sys
 import tempfile
 
-from build import (CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY, MESSAGE_SERVICE,
-                   NO_BUTTONS, build_compositor, build_notify)
+from build import (BACKEND_SERVICE, CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY,
+                   LOOK_SERVICE, MESSAGE_SERVICE, NO_BUTTONS, PORTAL, PORTAL_BACKEND, PORTALS, build_compositor,
+                   build_look, build_notify)
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
@@ -32,7 +33,8 @@ COMMANDS = ("chroot", "insmod", "rm", "umount")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
-DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS}
+GIO = "usr/lib/libgio-2.0.so.0"
+DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS, "cranos_look": GIO}
 # Each file of the image with its source. An image without the last entry does not get the file.
 SCRIPTS = {
     "launch.sh": ("launch.sh", "launch.sh"),
@@ -78,6 +80,19 @@ TITLE_BARS = {
     "cranos/window/dconf-profile": b"user-db:user\nfile-db:/mnt/cranos/window/dconf\n",
     "cranos/window/dconf": dconf_file("/org/gnome/desktop/wm/preferences/button-layout", NO_BUTTONS),
 }
+# The session bus starts these programs. A portal of the image keeps its name, so the service of CranOS for
+# this name goes only into an image without the file after the "!". Both services need their tool.
+REAL_PORTAL = "usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service"
+SERVICES = {
+    "org.freedesktop.Notifications": (MESSAGE_SERVICE, BUS),
+    "org.freedesktop.portal.Desktop": (LOOK_SERVICE, f"cranos_look !{REAL_PORTAL}"),
+    PORTAL_BACKEND: (BACKEND_SERVICE, "cranos_look"),
+}
+# launch.sh shows this folder to a portal of the image.
+PORTAL_FILES = {
+    "cranos/window/xdg-desktop-portal/portals/cranos.portal": PORTAL.encode(),
+    "cranos/window/xdg-desktop-portal/portals.conf": PORTALS.encode(),
+}
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
@@ -112,6 +127,7 @@ def compile_tools(temp):
     run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
+    build_look(temp, FLAGS)
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:
@@ -151,12 +167,12 @@ def entries(programs):
     for path, text in LINKS.items():
         files[f"tools/{path}"] = (text.encode(), 0o100644)
         lines.append(f"{path} launch.sh")
-    for path, data in TITLE_BARS.items():
+    for path, data in (TITLE_BARS | PORTAL_FILES).items():
         files[f"tools/{path}"] = (data, 0o100644)
-        lines.append(f"{path} launch.sh")
-    service = "cranos/bus/org.freedesktop.Notifications.service"
-    files[f"tools/{service}"] = (MESSAGE_SERVICE.encode(), 0o100644)
-    lines.append(f"{service} {BUS}")
+        lines.append(f"{path} {'cranos_look' if path in PORTAL_FILES else 'launch.sh'}")
+    for name, (text, need) in SERVICES.items():
+        files[f"tools/cranos/bus/{name}.service"] = (text.encode(), 0o100644)
+        lines.append(f"cranos/bus/{name}.service {need}")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

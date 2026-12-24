@@ -1,6 +1,6 @@
 //! Draws the desktop parts into PNG files on the host.
 //!
-//! `cargo run -p cranos-shell --example gallery -- <folder>`
+//! `cargo run -p cranos-shell --example gallery -- <folder> [<folder with icon files of programs>]`
 use std::io::Write;
 use std::rc::Rc;
 
@@ -15,6 +15,7 @@ use cranos_shell::files::{Browser, BrowserView, Item, Notice, OnRow, Place, Prev
 use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
+use cranos_shell::picture::Picture;
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
 use cranos_shell::shell::*;
@@ -299,6 +300,8 @@ fn Launch(query: &'static str) {
     let mut items = vec![
         item(apps, "Google Chrome", "Linux app, Venus GPU, Saved", AppIcon::Letter("Google Chrome".into()), true),
         item(apps, "Calculator", "Process", AppIcon::Letter("Calculator".into()), false),
+        item(apps, "Picture Editor for Animation", "Linux app", AppIcon::Letter("Picture".into()), true),
+        item(apps, "Reader of long documents with notes and pictures", "Linux app", AppIcon::Letter("Reader".into()), false),
         item(apps, "App Installer", "Arch and AUR packages", AppIcon::Installer, false),
     ];
     for (name, icon) in [
@@ -437,6 +440,23 @@ fn Desktop() {
 }
 
 const DOCK_TOP: f32 = H as f32 - DOCK_H - 6.0;
+
+/// Pictures of programs in the sizes of the launcher, of the dock and of a list, beside built-in icons.
+#[composable]
+fn Pictures() {
+    let mut icons = vec![AppIcon::Files, AppIcon::Letter("Program".into())];
+    if let Some(folder) = std::env::args().nth(2) {
+        let mut files: Vec<_> = std::fs::read_dir(folder).expect("icon folder").flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        let read = |file| Picture::from_file(&std::fs::read(file).expect("icon file")).expect("a picture");
+        icons.extend(files.into_iter().map(read).map(AppIcon::Picture));
+    }
+    for (row, side) in [58.0, metric::DOCK_ICON, 32.0].into_iter().enumerate() {
+        for (at, icon) in icons.iter().cloned().enumerate() {
+            place(20.0 + at as f32 * 68.0, 30.0 + row as f32 * 80.0, move || AppIconView(icon.clone(), side, String::new()));
+        }
+    }
+}
 
 /// Dock with programs that run and programs that do not run. The pointer can pull them.
 #[composable]
@@ -631,6 +651,9 @@ fn main() {
     std::fs::create_dir_all(&folder).expect("folder");
     for look in [Appearance::Dark, Appearance::Light] {
         theme::set_look(DesktopLook { appearance: look, ..Default::default() });
+        save(folder.join(format!("pictures-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), Pictures);
+        });
         save(folder.join(format!("icons-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
         });

@@ -154,6 +154,7 @@ pub fn save_catalog_edit(
     // Refresh the app registry snapshot after releasing CATALOG and window locks so newly
     // installed, edited, or removed catalog entries appear immediately in `/apps` and Apps UI.
     let _ = crate::app_registry::refresh();
+    crate::program_icons::look_again();
     Ok(next)
 }
 

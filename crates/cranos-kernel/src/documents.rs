@@ -7,12 +7,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::document::hidden_start;
+use cranos_runtime::document::{SECRET_FILE_NAME, grant_number, hidden_start};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
-    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, unpack_readdir_page,
+    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, parse_host_path, unpack_readdir_page,
 };
 
 use crate::cpu::now_nanos;
@@ -65,6 +65,34 @@ pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, wai
         Some((_, true)) => taken(target, guest).map_or(Access::Change, Access::Read),
         _ => read("The volume is read-only."),
     }
+}
+
+/// The number in the address of this file in a guest. See `grant_number`.
+pub fn number_of(host_path: &str) -> u64 {
+    let target = parse_host_path(host_path).ok().and_then(|target| target.service_path());
+    let secret = secret();
+    match target {
+        Some((vol, path)) => grant_number(&secret, &storage_bridge::volume_id(&vol), &path),
+        None => grant_number(&secret, &[], host_path),
+    }
+}
+
+/// The secret of this installation. A boot partition that takes no file gives a new one at each start.
+fn secret() -> [u8; 32] {
+    static SECRET: SpinMutex<Option<[u8; 32]>> = SpinMutex::new(None);
+    *SECRET.lock().get_or_insert_with(|| {
+        let path = format!("/esp/EFI/cranos/{SECRET_FILE_NAME}");
+        if let Some(stored) = crate::fat32::read_file(&path, 33).ok().and_then(|file| file.try_into().ok()) {
+            return stored;
+        }
+        let mut secret = [0; 32];
+        if getrandom::fill(&mut secret).is_ok()
+            && let Err(reason) = crate::fat32::write_file_safe(&path, &secret)
+        {
+            crate::kprintln!("[documents] the secret for addresses is new after each start: {reason}");
+        }
+        secret
+    })
 }
 
 /// Tells the person what the program can do with the file.

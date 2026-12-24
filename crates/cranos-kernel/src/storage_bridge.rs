@@ -385,6 +385,14 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// The number that the format of this volume gave to it, or nothing. It stays when the disks change
+/// their order. This reads the disk.
+pub fn volume_id(vol_name: &str) -> Vec<u8> {
+    let part = LEASES.lock().snapshot().into_iter().map(|(desc, _)| desc).find(|desc| desc.vol_name == vol_name);
+    part.map(|p| crate::block::probe_partition(p.disk_idx, p.byte_start, p.byte_len).volume_id().to_vec())
+        .unwrap_or_default()
+}
+
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
 pub fn linux_is_asleep() -> bool {
     LEASES.lock().linux_is_asleep

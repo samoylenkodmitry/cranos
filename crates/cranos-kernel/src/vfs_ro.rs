@@ -38,6 +38,8 @@ const O_EXCL: u32 = 0o200;
 pub struct PendingGrant {
     pub host_path: String,
     pub is_dir: bool,
+    /// The number in its address. See `documents::number_of`.
+    pub number: u64,
     /// The program can change this file. See `documents::access`.
     pub change: bool,
 }
@@ -45,7 +47,7 @@ pub struct PendingGrant {
 impl PendingGrant {
     /// The path of this file in the guest that starts with it.
     pub fn guest_path(&self) -> String {
-        format!("/grants/1/{}", sanitize_grant_display_name(&self.host_path, self.is_dir))
+        format!("/grants/{}/{}", self.number, sanitize_grant_display_name(&self.host_path, self.is_dir))
     }
 }
 
@@ -55,7 +57,6 @@ struct SessionLease {
     allow_grants: bool,
     dir_home: Option<HostVfsTarget>,
     mounts: Vec<ContainerMount>,
-    next_grant_id: u64,
     grants: Vec<DynamicGrant>,
     documents: Vec<OpenDocument>,
     /// The file bridge of this guest came from an earlier CranOS. It cannot save a document.
@@ -135,7 +136,6 @@ impl Lease {
     ) -> Result<(Self, Option<String>), String> {
         let change = initial_grant.as_ref().is_some_and(|g| g.change);
         let mut grants = Vec::new();
-        let mut next_grant_id = 1u64;
         let mut initial_guest_path = None;
         if let Some(pending) = initial_grant {
             if !allow_grants {
@@ -146,10 +146,9 @@ impl Lease {
             if matches!(target, HostVfsTarget::VirtualRoot) {
                 return Err(String::from("cannot grant virtual filesystem root"));
             }
-            next_grant_id += 1;
             initial_guest_path = Some(pending.guest_path());
             grants.push(DynamicGrant {
-                id: 1,
+                id: pending.number,
                 display_name: sanitize_grant_display_name(&pending.host_path, pending.is_dir),
                 target,
                 is_dir: pending.is_dir,
@@ -176,13 +175,12 @@ impl Lease {
             allow_grants,
             dir_home,
             mounts,
-            next_grant_id,
             grants,
             documents: Vec::new(),
             old_bridge: false,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
-            session.allow_changes(1);
+            session.allow_changes(session.grants[0].id);
         }
         guard.push(session);
         Ok((Self(id), initial_guest_path))
@@ -290,7 +288,7 @@ pub fn stop_changes(guest: Binding, grant: u64) {
 /// Mints a new live file or directory grant for a running container, returning its
 /// zero-copy guest path (`/grants/<id>/<name>`).
 pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, String> {
-    let PendingGrant { host_path, is_dir, change } = grant;
+    let PendingGrant { host_path, is_dir, change, number } = grant;
     let (host_path, is_dir) = (host_path.as_str(), *is_dir);
     let target = parse_host_path(host_path)
         .map_err(|_| String::from("invalid or restricted host grant path"))?;
@@ -318,8 +316,11 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         }
         return Ok(path);
     }
-    let gid = sess.next_grant_id;
-    sess.next_grant_id = sess.next_grant_id.saturating_add(1);
+    // Two files never share one address.
+    let mut gid = *number;
+    while sess.grants.iter().any(|g| g.id == gid) {
+        gid += 1;
+    }
     if sess.grants.len() >= MAX_DYNAMIC_GRANTS {
         // The oldest file that the program cannot change goes first.
         let at = sess.grants.iter().position(|g| !g.writable).unwrap_or(0);

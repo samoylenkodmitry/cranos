@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cranos_runtime::document::{Document, HIDDEN, Plan, Step, grant_place, hidden_start};
+use cranos_runtime::document::{Document, HIDDEN, Plan, Step, grant_number, grant_place, hidden_start};
 use cranos_runtime::vfs_bridge::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
 };
@@ -372,4 +372,25 @@ fn hidden_names_belong_to_one_document_and_one_session() {
     for path in ["/grants", "/grants/x/a", "/grants/1/a/b", "/mounts/1/a", "/"] {
         assert_eq!(grant_place(path), None, "{path}");
     }
+}
+
+#[test]
+fn a_file_has_the_same_address_after_each_start() {
+    let (secret, disk) = ([7; 32], [1; 16]);
+    let number = grant_number(&secret, &disk, "/docs/letter.odt");
+    assert_eq!(number, grant_number(&secret, &disk, "/docs/letter.odt"));
+    // Another file, volume or installation gives another number.
+    let others = [
+        grant_number(&secret, &disk, "/docs/letter2.odt"),
+        grant_number(&secret, &[2; 16], "/docs/letter.odt"),
+        grant_number(&[8; 32], &disk, "/docs/letter.odt"),
+        grant_number(&secret, &[], "/docs/letter.odt"),
+    ];
+    assert!(!others.contains(&number), "{number} {others:?}");
+    // The end of a volume number is not the start of a path.
+    assert_ne!(grant_number(&secret, b"ab", "c"), grant_number(&secret, b"a", "bc"));
+    // An address in a guest takes this number.
+    assert!((1..1 << 53).contains(&number));
+    assert_eq!(grant_place(&format!("/grants/{number}/letter.odt")), Some((number, "letter.odt")));
+    assert!(cranos_runtime::linux_app::is_safe_grant_open_path(&format!("/grants/{number}/letter.odt")));
 }

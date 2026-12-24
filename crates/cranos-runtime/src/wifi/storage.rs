@@ -101,8 +101,9 @@ fn normalize_esp_components(path: &str) -> Vec<&str> {
 }
 
 /// Returns `true` if `path` refers to a private Wi-Fi credential store file (`WIFI.KEY`,
-/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`) or to the HTTP token
-/// of a boot volume (`EFI/cranos/token` and its backup).
+/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`), or to another secret of a
+/// boot volume: the HTTP token (`EFI/cranos/token`) and the secret for the addresses of opened files
+/// (`document::SECRET_FILE_NAME`), each with its backup.
 ///
 /// Used on reads, directory listings, and writes across all public file surfaces.
 pub fn is_restricted_secret_path(path: &str) -> bool {
@@ -116,13 +117,13 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
             return true;
         }
     }
-    is_http_token_path(path)
+    is_boot_secret_path(path)
 }
 
 /// The boot loader reads the HTTP token from `EFI/cranos/token` of a boot volume. Another file
-/// with the name `token` stays open, so this test needs the folder. Linux removes dots and spaces
-/// at the end of a FAT name.
-fn is_http_token_path(path: &str) -> bool {
+/// with the name `token` stays open, so this test needs the folder. The same holds for the secret of
+/// the opened files. Linux removes dots and spaces at the end of a FAT name.
+fn is_boot_secret_path(path: &str) -> bool {
     let parts = normalize_esp_components(path);
     let [.., efi, cranos, name] = parts.as_slice() else {
         return false;
@@ -130,7 +131,7 @@ fn is_http_token_path(path: &str) -> bool {
     let name = name.trim_end_matches(['.', ' ']);
     efi.eq_ignore_ascii_case("EFI")
         && cranos.eq_ignore_ascii_case("cranos")
-        && ["token", "token.bak"].iter().any(|secret| name.eq_ignore_ascii_case(secret))
+        && ["token", "token.bak", crate::document::SECRET_FILE_NAME, "OPENED.BAK"].iter().any(|secret| name.eq_ignore_ascii_case(secret))
 }
 
 /// Returns `true` if writing to `path` would touch a private credential file directly OR create

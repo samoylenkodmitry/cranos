@@ -325,6 +325,7 @@ fn dispatch(
             let grant = PendingGrant {
                 host_path: String::from(p),
                 is_dir,
+                number: documents::number_of(p),
                 change: matches!(access, Access::Change),
             };
             let status = documents::status(p, &entry.label, &access);

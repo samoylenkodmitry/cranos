@@ -10,6 +10,8 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+use sha2::{Digest, Sha256};
+
 use crate::vfs_bridge::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
 };
@@ -368,6 +370,24 @@ pub fn hidden_start(real: &str) -> String {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     });
     format!("{HIDDEN}{hash:016x}-")
+}
+
+/// CranOS makes this file once. No program can read it.
+pub const SECRET_FILE_NAME: &str = "OPENED.KEY";
+
+/// The number in the address of an opened file, `/grants/<number>/<name>`. The same file gets the same
+/// number after each start, so a program finds the files of its last session. The number tells nothing
+/// about the path. The caller takes the next number when another file in this guest has it.
+pub fn grant_number(secret: &[u8; 32], volume_id: &[u8], path: &str) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(secret);
+    hash.update([volume_id.len() as u8]);
+    hash.update(volume_id);
+    hash.update(path.as_bytes());
+    let hash: [u8; 32] = hash.finalize().into();
+    let [a, b, c, d, e, f, g, h, ..] = hash;
+    // A guest reads the number in decimal digits. A number with 53 bits is exact in every program.
+    (u64::from_le_bytes([a, b, c, d, e, f, g, h]) >> 11).max(1)
 }
 
 /// Splits `/grants/<number>/<name>`. The name is empty for the folder itself.

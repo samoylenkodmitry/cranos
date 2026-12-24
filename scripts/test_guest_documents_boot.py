@@ -5,7 +5,7 @@ The name of the document tells the program how to save it: in place, through a n
 or with a backup file. Other documents meet a full volume, a second program, a volume that is
 read-only, a guest with an older file bridge and a power cut in the middle of a save. The disk loses its
 write cache at the power cut, so a document counts only when it reached the disk. A second boot opens
-the interrupted document again.
+the interrupted document again. A document keeps its address in the guests after this start.
 
 Both images come from an earlier builder. One takes the file bridge of the EFI, the other one keeps its
 own. So the EFI needs the guest tools that only a build on Linux has.
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).with_name("linux_app")))
 
@@ -47,6 +48,7 @@ report() { echo "REPORT $name $*" | tr "\n\047" "  " >&2; exit 3; }
 # The first program already adds text to the held document when the second one opens it.
 [[ $name == hold* || $(< "$f") == "the old text" ]] || report "wrong text"
 case $name in
+address*) report "path=$f" ;;
 in-place*) { printf '%s' "$new" > "$f"; } 2>/tmp/e; report "code=$? $(< /tmp/e)" ;;
 rename*)
     t=$(mktemp "$d/.saveXXXXXX") && printf '%s' "$new" > "$t" && sync "$t" && mv "$t" "$f"
@@ -169,6 +171,15 @@ class Test:
         text = self.open(name, *args, **place)
         return text, self.report(name)
 
+    def address(self, name):
+        """The address of the document in a program that starts for it."""
+        reports = lambda: re.findall(rf"REPORT {name} path=(\S+)", self.log.read_text(errors="replace"))
+        before = len(reports())
+        self.open(name)
+        path = self.wait(f"the address of {name}", lambda: reports()[before:])[0]
+        self.wait("end of the guest", lambda: not self.d.get("/vm/window")["active"], 30)
+        return path
+
     def start_service(self):
         self.d.client.post_json("/storage/service/start", {})
         self.wait("storage service", lambda: self.d.get("/storage/service")["state"] == "ready")
@@ -181,10 +192,10 @@ class Test:
         return [e["name"] for e in listing["entries"] if e["name"].startswith(".cran-save-")]
 
 
-def first_boot(t, disk):
+def first_boot(t, disk, addresses):
     can = "It can change this file until its session ends."
     # The storage service does not run yet. The document waits for it.
-    assert "opens when the volume is ready" in t.open("in-place.txt")
+    assert "as soon as the storage service runs" in t.open("in-place.txt")
     assert t.report("in-place.txt").startswith("code=0"), "a save in place failed"
     text, report = t.save("rename.txt")
     assert can in text and report == "code=0 files=1", (text, report)
@@ -193,6 +204,11 @@ def first_boot(t, disk):
     text, report = t.save("other.txt")
     assert report == "names=neighbour other.txt", report
     print("PASS programs saved the document in three ways and saw no other file", flush=True)
+
+    first, other = t.address("address.txt"), t.address("address-2.txt")
+    assert t.address("address.txt") == first and first.rsplit("/", 1)[0] != other.rsplit("/", 1)[0], (first, other)
+    addresses.update({"address.txt": first, "address-2.txt": other})
+    print(f"PASS a program finds a file at the same address each time: {first}", flush=True)
 
     t.open("full.txt")
     # The program writes until the volume has no space.
@@ -237,8 +253,16 @@ def first_boot(t, disk):
     print(f"  the disk lost {disk.cut_power()} sectors", flush=True)
 
 
-def second_boot(t):
+def second_boot(t, addresses):
     t.start_service()
+    found = {name: t.address(name) for name in addresses}
+    assert found == addresses, (found, addresses)
+    try:
+        t.d.client.get("/esp/read?path=/EFI/cranos/OPENED.KEY")
+        raise AssertionError("the secret for the addresses is public")
+    except HTTPError as error:
+        assert error.code == 403, error
+    print("PASS the addresses are the same after a new start of the computer", flush=True)
     before = set(t.hidden())
     assert before, "the power cut left no hidden file, so this test shows nothing"
     t.open("half.txt")
@@ -266,7 +290,7 @@ def main():
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     saved = ["in-place.txt", "rename.txt", "backup.txt", "full.txt"]
-    kept = ["half.txt", "other.txt", "in-place-old.txt"]
+    kept = ["half.txt", "other.txt", "in-place-old.txt", "address.txt", "address-2.txt"]
     with tempfile.TemporaryDirectory(prefix="cranos-documents-") as directory:
         tmp = Path(directory)
         service = tmp / "service"
@@ -280,9 +304,11 @@ def main():
         files = [(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")]
         data, fixed = build_disk(tmp, args, [*saved, *kept, "hold.txt"])
 
+        # Both starts use one boot volume, because it holds the secret for the addresses.
+        esp, addresses = tmp / "esp.img", {}
+        build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG, extra_esp_files=files)
+
         def boot(name, exercise, disk):
-            esp = tmp / f"{name}.esp"
-            build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG, extra_esp_files=files)
             try:
                 probe(tmp, esp, model_disk=disk, volumes=[fixed], memory_mib=8192, cpus=8,
                       exercise=lambda port: exercise(Test(CranosClient("127.0.0.1", port), tmp / "serial.log",
@@ -295,7 +321,7 @@ def main():
             assert read_ext4(data, "/letters/in-place.txt") == OLD
             return
         disk = FaultDisk(data, tmp / "disk")
-        boot("first", lambda t: first_boot(t, disk), disk.uri)
+        boot("first", lambda t: first_boot(t, disk, addresses), disk.uri)
         disk.close()
         replay_journal(data)
         for index, name in enumerate([*saved, *kept]):
@@ -304,7 +330,7 @@ def main():
             assert owner(data, path) == ("1234", "567"), (name, owner(data, path))
             assert mode(data, path) == ("0600" if index % 2 else "0644"), (name, mode(data, path))
         print("PASS each document is on the disk after the power cut, with its owner and its mode", flush=True)
-        boot("second", second_boot, data)
+        boot("second", lambda t: second_boot(t, addresses), data)
         replay_journal(data)
         left = names(data) - {*saved, *kept, "hold.txt"}
         assert not left, left

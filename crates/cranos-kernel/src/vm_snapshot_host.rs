@@ -620,6 +620,9 @@ pub fn tell_removed(slot: &str) {
 
 /// The disk has no copy of `slot`. `full`: it has no place. Otherwise it gave an error.
 pub fn tell_unsaved(slot: &str, full: bool) {
+    if crate::session_end::runs(slot) {
+        return;
+    }
     let loss = if full { Loss::DiskFull } else { Loss::NotWritten };
     if crate::session_end::is_active() {
         crate::reopen::note_lost(slot, loss);
@@ -722,11 +725,11 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
 
 /// Names the closed programs that a restart starts new, because their copy has no place on a disk.
 pub fn only_in_ram() -> Vec<String> {
-    let list = SNAPSHOTS.lock();
-    list.iter()
-        .map(|snap| snap.store_key())
+    let keys: Vec<String> = SNAPSHOTS.lock().iter().map(|snap| snap.store_key().into()).collect();
+    keys.iter()
         .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
-        .filter_map(program_label)
+        .filter(|key| !crate::session_end::runs(key))
+        .filter_map(|key| program_label(key))
         .collect()
 }
 

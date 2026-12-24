@@ -60,6 +60,10 @@ LISTED = "[reopen] the list on the disk: Ok"
 class Desk(Person):
     """One start of CranOS."""
 
+    def __init__(self, client, log_path, capture):
+        super().__init__(client, log_path, capture)
+        self.sessions = {}
+
     def log(self):
         return self.log_path.read_text(errors="replace")
 
@@ -81,7 +85,7 @@ class Desk(Person):
             time.sleep(0.2)
 
     def open(self, name):
-        start_entry(self, list(NAMES).index(name), saved=name == "notes")
+        self.sessions[name] = start_entry(self, list(NAMES).index(name), saved=name == "notes")
 
     def type(self, title, letters, at=None):
         """Type into the window with this title. Then move it."""
@@ -103,9 +107,13 @@ class Desk(Person):
         [host] = [host for host, w in windows(self).items() if w["title"] == title]
         return host, self.center(self.control(tag="window:title", window_id=host))
 
-    def close(self, title):
-        self.press(tag="window:close", window_id=self.title_bar(title)[0])
-        self.wait("the copy", lambda: title not in self.titles() and not self.get("/vm/snapshots")["saving"], 60)
+    def close(self, name):
+        """Close like the menu of the Dock. The program keeps its memory."""
+        self.post("/desktop", dict(action="close", app="guest", surface_id=self.sessions.pop(name)))
+
+    def saves(self, count):
+        """The disk has this number of copies, and nothing waits for it."""
+        self.wait("the copies", lambda: len(self.copies()) == count and not self.get("/vm/snapshots")["saving"], 60)
 
     def two_programs(self):
         self.open("notes")
@@ -415,8 +423,10 @@ def room(pc):
 
     def case(d):
         d.two_programs()
-        d.close("Typed abc")
-        d.close("Typed xy")
+        d.close("notes")
+        d.shows("Typed xy")
+        d.saves(1)
+        d.close("letters")
         d.told("The disk has no place for the memory of Notes. "
                "Open Notes and save your text before you restart the computer.")
         by_hand(d, "notes", "Typed abc")
@@ -504,10 +514,10 @@ def layout(pc):
 def closes(d):
     """Close both programs. Their copies go to the disk."""
     d.two_programs()
-    for host in list(windows(d)):
-        d.press(tag="window:close", window_id=host)
+    d.close("notes")
+    d.close("letters")
     d.shows()
-    d.wait("the copies", lambda: len(d.copies()) == 2 and not d.get("/vm/snapshots")["saving"], 60)
+    d.saves(2)
     assert d.new_starts() == 1
     d.post("/storage/service/stop", {})
 

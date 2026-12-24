@@ -218,6 +218,16 @@ pub fn temporary_memory_name(entry: &Entry) -> String {
     memory_name(&entry)
 }
 
+/// The program with this memory runs now, so nobody needs the copy any more.
+pub fn runs(name: &str) -> bool {
+    let catalog = live_window::catalog();
+    live_window::running().iter().any(|guest| {
+        guest.entry.and_then(|entry| catalog.get(entry)).is_some_and(|entry| {
+            name == if guest.saved { memory_name(entry) } else { temporary_memory_name(entry) }
+        })
+    })
+}
+
 pub fn forget_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);

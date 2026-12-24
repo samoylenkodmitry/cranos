@@ -215,7 +215,7 @@ struct InstallerState {
     /// An install that reads its images. [`WORK`] does it.
     reads: Option<Reads>,
     /// These clients get the state after the look at the images.
-    status_clients: Vec<HttpClient>,
+    status_clients: Vec<(HttpClient, Option<Found>)>,
     probe_epoch: u64,
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
     target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
@@ -608,7 +608,12 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
 
 /// Gives a remote client the state after the next look at the images.
 pub fn answer_status(client: HttpClient) {
-    STATE.lock().status_clients.push(client);
+    STATE.lock().status_clients.push((client, None));
+}
+
+/// Gives a remote client the packages for its search, together with the state.
+pub fn answer_search(client: HttpClient, query: String, hits: Vec<PackageSearchHit>, errors: Vec<String>) {
+    STATE.lock().status_clients.push((client, Some(Found { query, hits, errors })));
 }
 
 fn answer_status_clients() {
@@ -623,9 +628,36 @@ fn answer_status_clients() {
         }
         core::mem::take(&mut st.status_clients)
     };
-    let body = format_snapshot_json(&state);
-    for client in clients {
-        client.answer("200 OK", &body);
+    for (client, found) in clients {
+        let state = match found {
+            Some(found) => found.shown_in(state.clone()),
+            None => state.clone(),
+        };
+        client.answer("200 OK", &format!("{}\n", format_snapshot_json(&state)));
+    }
+}
+
+/// The packages for the search of a remote client. The page keeps its own search.
+struct Found {
+    query: String,
+    hits: Vec<PackageSearchHit>,
+    errors: Vec<String>,
+}
+
+impl Found {
+    fn shown_in(self, mut s: InstallerSnapshot) -> InstallerSnapshot {
+        s.searching = false;
+        if self.query.is_empty() {
+            s.results = featured_packages();
+            s.error = None;
+            s.status = String::from("Showing featured Arch & AUR packages");
+        } else {
+            s.status = format!("Found {} Arch/AUR package(s) for '{}'", self.hits.len(), self.query);
+            s.results = self.hits;
+            s.error = (!self.errors.is_empty()).then(|| self.errors.join("; "));
+        }
+        s.query = self.query;
+        s
     }
 }
 
@@ -1596,26 +1628,6 @@ fn answer(client: HttpClient, started: Result<String, String>) {
             client.answer("400 Bad Request", &format!("{}\n", serde_json::json!({ "ok": false, "error": error })));
         }
     }
-}
-
-pub fn http_search_json(
-    query: &str,
-    hits: &[PackageSearchHit],
-    errors: &[String],
-) -> String {
-    let mut s = snapshot_now();
-    s.searching = false;
-    s.query = String::from(query);
-    if query.is_empty() {
-        s.results = featured_packages();
-        s.error = None;
-        s.status = String::from("Showing featured Arch & AUR packages");
-    } else {
-        s.results = hits.to_vec();
-        s.error = (!errors.is_empty()).then(|| errors.join("; "));
-        s.status = format!("Found {} Arch/AUR package(s) for '{}'", hits.len(), query);
-    }
-    format_snapshot_json(&s)
 }
 
 fn format_snapshot_json(s: &InstallerSnapshot) -> String {

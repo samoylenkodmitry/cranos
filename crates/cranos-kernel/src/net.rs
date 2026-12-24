@@ -6002,8 +6002,8 @@ pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
 /// A client that waits for an answer. A later client on the same connection never gets it.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpClient {
-    conn_idx: usize,
-    token: u64,
+    pub conn_idx: usize,
+    pub token: u64,
 }
 
 impl HttpClient {

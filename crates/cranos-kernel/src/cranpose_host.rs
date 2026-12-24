@@ -44,8 +44,6 @@ const DECOR_RESIZE_EDGE: f32 = 6.0;
 const DECOR_CLOSE_W: f32 = 24.0;
 /// Least width and height of a window that a person can resize.
 const MIN_SURFACE_DIM: f32 = 32.0;
-/// Width of the line at the edge of a window. The window content draws it.
-const EDGE_LINE: u32 = 1;
 
 /// Geometry snapshot of one visible declarative window surface in back-to-front order.
 #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
@@ -1108,6 +1106,16 @@ impl WindowRouter {
         }
     }
 
+    /// Tells if the window shows the picture of a guest.
+    fn is_guest(&self, root: RootId) -> bool {
+        let RootId::Window(id) = root else { return false };
+        let state = self.window_index(id).and_then(|index| self.windows[index].window.state());
+        state.is_some_and(|state| {
+            crate::live_window::v2_host_id_for_state(state).is_some()
+                || crate::desktop_apps::is_builtin_window_state(crate::desktop::AppId::Guest, state)
+        })
+    }
+
     pub fn pointer_wheel<R: Renderer<Error: core::fmt::Debug>>(
         &mut self,
         shell: &mut AppShell<R>,
@@ -1120,7 +1128,11 @@ impl WindowRouter {
             return false;
         };
         let mods = self.modifiers;
-        let wheel = WheelScroll::new(Point::new(dx, dy), uptime_ms).with_modifiers(mods);
+        let mut wheel = WheelScroll::new(Point::new(dx, dy), uptime_ms).with_modifiers(mods);
+        // Ctrl makes a zoom of the wheel and Alt a turn to the side. A guest decides this itself.
+        if self.is_guest(target) {
+            wheel.modifiers = Modifiers::default();
+        }
         self.window_host.in_scope(|| {
             shell.set_modifiers(mods);
             let Some(mut surface) = shell.surface(target) else {
@@ -1674,6 +1686,128 @@ impl CranposeHost {
         true
     }
 
+    /// Puts the pictures of the desktop and of its windows together in one area of the screen.
+    fn draw_area(&mut self, hw_fb: &mut fb::Framebuffer, d: PixelRect, scale: f32) {
+        let (sw, sh) = (self.width_px, self.height_px);
+        let active_root = self.router.active_root;
+        hw_fb.composite_rgba_rect(
+            d.x as i32,
+            d.y as i32,
+            d.width,
+            d.height,
+            d.x,
+            d.y,
+            self.primary.width,
+            &self.primary.rgba,
+            false,
+        );
+
+        for win in &self.router.windows {
+            if !win.visible {
+                continue;
+            }
+            let Some(wdmg) = win.damage_rect(scale, sw, sh) else {
+                continue;
+            };
+            if intersect_rect(wdmg, d).is_none() {
+                continue;
+            }
+            let ox = libm::roundf(win.outer_x * scale) as i32;
+            let oy = libm::roundf(win.outer_y * scale) as i32;
+            let (ow_f, oh_f) = win.outer_size();
+            let ow = libm::roundf(ow_f * scale) as i32;
+            let oh = libm::roundf(oh_f * scale) as i32;
+            if win.shadow {
+                let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
+                let body = (ox, oy, ox + ow, oy + oh);
+                self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
+            }
+            if win.decorations {
+                let focused = active_root == RootId::Window(win.id);
+                let th = libm::roundf(DECOR_TITLE_H * scale) as i32;
+                let (tr, tg, tb) = if focused { (26, 38, 62) } else { (16, 24, 40) };
+                let (br, bg, bb) = if focused { (56, 189, 248) } else { (48, 62, 88) };
+                fill_clipped(hw_fb, ox, oy, ow, oh, d, br, bg, bb, 255);
+                fill_clipped(hw_fb, ox + 1, oy + 1, ow - 2, th - 1, d, tr, tg, tb, 255);
+                let close_w = libm::roundf(DECOR_CLOSE_W * scale) as i32;
+                let close_x = ox + ow - close_w - 1;
+                fill_clipped(hw_fb, close_x, oy + 3, close_w - 3, th - 6, d, 225, 29, 72, 235);
+                let dx0 = d.x as i32;
+                let dy0 = d.y as i32;
+                let dx1 = (d.x + d.width) as i32;
+                let dy1 = (d.y + d.height) as i32;
+                hw_fb.draw_shadow_text(
+                    ox + 8,
+                    oy + (th - 7) / 2,
+                    dx0.max(ox + 4),
+                    dy0.max(oy),
+                    dx1.min(close_x - 4),
+                    dy1.min(oy + th),
+                    &win.title,
+                    241,
+                    245,
+                    249,
+                );
+                hw_fb.draw_shadow_text(
+                    close_x + (close_w - 8) / 2,
+                    oy + (th - 7) / 2,
+                    dx0.max(close_x),
+                    dy0.max(oy),
+                    dx1.min(ox + ow - 1),
+                    dy1.min(oy + th),
+                    "X",
+                    255,
+                    255,
+                    255,
+                );
+            }
+            let (cx, cy) = win.content_origin();
+            let cx_px = libm::roundf(cx * scale) as i32;
+            let cy_px = libm::roundf(cy * scale) as i32;
+            let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
+            else {
+                continue;
+            };
+            let Some(crect) = clip_rect(
+                cx_px,
+                cy_px,
+                cx_px + cached.width as i32,
+                cy_px + cached.height as i32,
+                sw,
+                sh,
+            ) else {
+                continue;
+            };
+            let Some(vis) = intersect_rect(crect, d) else {
+                continue;
+            };
+            // Only the corner rows of an opaque window need the slower blend.
+            let corner = cached.corners.radius() as i32;
+            let bottom = cy_px + cached.height as i32;
+            for (y0, y1, blend) in [
+                (cy_px, cy_px + corner, true),
+                (cy_px + corner, bottom - corner, win.transparent),
+                (bottom - corner, bottom, true),
+            ] {
+                let (y0, y1) = (y0.max(vis.y as i32), y1.min((vis.y + vis.height) as i32));
+                if y1 <= y0 {
+                    continue;
+                }
+                hw_fb.composite_rgba_rect(
+                    vis.x as i32,
+                    y0,
+                    vis.width,
+                    (y1 - y0) as u32,
+                    (vis.x as i32 - cx_px) as u32,
+                    (y0 - cy_px) as u32,
+                    cached.width,
+                    &cached.rgba,
+                    blend,
+                );
+            }
+        }
+    }
+
     /// Fast-blits a 1:1 RGBA8 body frame below `body_top_px` straight into the window's cached surface,
     /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window matching `state` is
     /// unobstructed, skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
@@ -1750,27 +1884,16 @@ impl CranposeHost {
             return false;
         }
 
-        // The edge line and the round corners keep their pixels. A row near a corner is shorter.
+        // The picture lies below the edge line and inside the round corners.
         let corner = cached.corners.radius();
-        if frame_w <= 2 * corner.max(EDGE_LINE) || frame_h <= 2 * corner.max(EDGE_LINE) {
+        if cw < 2 * corner.max(1) || ch < 2 * corner.max(1) || frame_h <= corner {
             return false;
         }
-        let stride_bytes = (frame_w as usize) * 4;
-        let mut inset_of = |row: u32| {
-            let from_top = body_top_px + row;
-            let from_bottom = frame_h - 1 - row;
-            cached.corners.inset(from_top.min(from_bottom), EDGE_LINE)
-        };
-        let insets: Vec<u32> = (0..frame_h).map(&mut inset_of).collect();
-        let first = if body_top_px == 0 { EDGE_LINE } else { 0 };
-        let rows = first..frame_h - EDGE_LINE;
-        for row in rows.clone() {
-            let inset = insets[row as usize] as usize * 4;
-            let src = row as usize * stride_bytes;
-            let dst = (body_top_px + row) as usize * stride_bytes;
-            cached.rgba[dst + inset..dst + stride_bytes - inset]
-                .copy_from_slice(&rgba[src + inset..src + stride_bytes - inset]);
-        }
+        let stride_bytes = (cw as usize) * 4;
+        cached.rgba[body_top_px as usize * stride_bytes..].copy_from_slice(rgba);
+        let line = cranos_shell::theme::palette().outline;
+        cached.corners.line(&mut cached.rgba, cw, ch, body_top_px..ch, line);
+        cached.corners.cut(&mut cached.rgba, cw, ch);
         cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
 
         // When the RTX GPU compositor is active, present through its atomic 3-slot swapchain
@@ -1785,37 +1908,31 @@ impl CranposeHost {
             }
         }
 
+        let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win_id) else {
+            return false;
+        };
         hw_fb.hide_cursor();
-        let mut row = rows.start;
-        while row < rows.end {
-            let inset = insets[row as usize];
-            let mut last = row + 1;
-            while last < rows.end && insets[last as usize] == inset {
-                last += 1;
+        let top = body_top_px.max(corner);
+        let copy = |hw_fb: &mut fb::Framebuffer, x: u32, y: u32, w: u32, h: u32| {
+            let (dst_x, dst_y) = (cx_px + x as i32, cy_px + y as i32);
+            hw_fb.composite_rgba_rect(dst_x, dst_y, w, h, x, y, cw, &cached.rgba, false);
+        };
+        copy(hw_fb, 0, top, cw, ch - corner - top);
+        copy(hw_fb, corner, ch - corner, cw - 2 * corner, corner);
+        if body_top_px < corner {
+            copy(hw_fb, corner, body_top_px, cw - 2 * corner, corner - body_top_px);
+        }
+        // The desktop shows through the round corners.
+        for (x, y) in [(0, 0), (cw - corner, 0), (0, ch - corner), (cw - corner, ch - corner)] {
+            let (x, y0) = (cx_px + x as i32, cy_px + y as i32);
+            if y >= body_top_px
+                && let Some(area) = clip_rect(
+                    x, y0, x + corner as i32, y0 + corner as i32, self.width_px, self.height_px)
+            {
+                self.draw_area(hw_fb, area, 1.0);
             }
-            hw_fb.composite_rgba_rect(
-                cx_px + inset as i32,
-                body_y_px + row as i32,
-                frame_w - inset * 2,
-                last - row,
-                inset,
-                row,
-                frame_w,
-                rgba,
-                false,
-            );
-            row = last;
         }
-        if let Some(flush) = clip_rect(
-            cx_px + EDGE_LINE as i32,
-            body_y_px + rows.start as i32,
-            cx_px + (frame_w - EDGE_LINE) as i32,
-            body_y_px + rows.end as i32,
-            self.width_px,
-            self.height_px,
-        ) {
-            hw_fb.flush_shadow_rect(flush.x, flush.y, flush.width, flush.height);
-        }
+        hw_fb.flush_shadow_rect(body_screen.x, body_screen.y, body_screen.width, body_screen.height);
         if show_cursor || fb::is_live_cursor_active() {
             let (cur_x, cur_y) = fb::live_cursor_pos();
             hw_fb.draw_cursor(cur_x, cur_y);
@@ -2180,122 +2297,7 @@ impl CranposeHost {
         crate::gpu_compositor::count_cpu_redrawn_px(u64::from(d.width) * u64::from(d.height));
 
         hw_fb.hide_cursor();
-        hw_fb.composite_rgba_rect(
-            d.x as i32,
-            d.y as i32,
-            d.width,
-            d.height,
-            d.x,
-            d.y,
-            self.primary.width,
-            &self.primary.rgba,
-            false,
-        );
-
-        for win in &self.router.windows {
-            if !win.visible {
-                continue;
-            }
-            let Some(wdmg) = win.damage_rect(scale, sw, sh) else {
-                continue;
-            };
-            if intersect_rect(wdmg, d).is_none() {
-                continue;
-            }
-            let ox = libm::roundf(win.outer_x * scale) as i32;
-            let oy = libm::roundf(win.outer_y * scale) as i32;
-            let (ow_f, oh_f) = win.outer_size();
-            let ow = libm::roundf(ow_f * scale) as i32;
-            let oh = libm::roundf(oh_f * scale) as i32;
-            if win.shadow {
-                let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-                let body = (ox, oy, ox + ow, oy + oh);
-                self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
-            }
-            if win.decorations {
-                let focused = active_root == RootId::Window(win.id);
-                let th = libm::roundf(DECOR_TITLE_H * scale) as i32;
-                let (tr, tg, tb) = if focused { (26, 38, 62) } else { (16, 24, 40) };
-                let (br, bg, bb) = if focused { (56, 189, 248) } else { (48, 62, 88) };
-                fill_clipped(hw_fb, ox, oy, ow, oh, d, br, bg, bb, 255);
-                fill_clipped(hw_fb, ox + 1, oy + 1, ow - 2, th - 1, d, tr, tg, tb, 255);
-                let close_w = libm::roundf(DECOR_CLOSE_W * scale) as i32;
-                let close_x = ox + ow - close_w - 1;
-                fill_clipped(hw_fb, close_x, oy + 3, close_w - 3, th - 6, d, 225, 29, 72, 235);
-                let dx0 = d.x as i32;
-                let dy0 = d.y as i32;
-                let dx1 = (d.x + d.width) as i32;
-                let dy1 = (d.y + d.height) as i32;
-                hw_fb.draw_shadow_text(
-                    ox + 8,
-                    oy + (th - 7) / 2,
-                    dx0.max(ox + 4),
-                    dy0.max(oy),
-                    dx1.min(close_x - 4),
-                    dy1.min(oy + th),
-                    &win.title,
-                    241,
-                    245,
-                    249,
-                );
-                hw_fb.draw_shadow_text(
-                    close_x + (close_w - 8) / 2,
-                    oy + (th - 7) / 2,
-                    dx0.max(close_x),
-                    dy0.max(oy),
-                    dx1.min(ox + ow - 1),
-                    dy1.min(oy + th),
-                    "X",
-                    255,
-                    255,
-                    255,
-                );
-            }
-            let (cx, cy) = win.content_origin();
-            let cx_px = libm::roundf(cx * scale) as i32;
-            let cy_px = libm::roundf(cy * scale) as i32;
-            let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
-            else {
-                continue;
-            };
-            let Some(crect) = clip_rect(
-                cx_px,
-                cy_px,
-                cx_px + cached.width as i32,
-                cy_px + cached.height as i32,
-                sw,
-                sh,
-            ) else {
-                continue;
-            };
-            let Some(vis) = intersect_rect(crect, d) else {
-                continue;
-            };
-            // Only the corner rows of an opaque window need the slower blend.
-            let corner = cached.corners.radius() as i32;
-            let bottom = cy_px + cached.height as i32;
-            for (y0, y1, blend) in [
-                (cy_px, cy_px + corner, true),
-                (cy_px + corner, bottom - corner, win.transparent),
-                (bottom - corner, bottom, true),
-            ] {
-                let (y0, y1) = (y0.max(vis.y as i32), y1.min((vis.y + vis.height) as i32));
-                if y1 <= y0 {
-                    continue;
-                }
-                hw_fb.composite_rgba_rect(
-                    vis.x as i32,
-                    y0,
-                    vis.width,
-                    (y1 - y0) as u32,
-                    (vis.x as i32 - cx_px) as u32,
-                    (y0 - cy_px) as u32,
-                    cached.width,
-                    &cached.rgba,
-                    blend,
-                );
-            }
-        }
+        self.draw_area(hw_fb, d, scale);
 
         hw_fb.flush_shadow_rect(d.x, d.y, d.width, d.height);
         crate::gpu_compositor::record_cpu_frame_us(

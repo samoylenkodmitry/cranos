@@ -240,6 +240,8 @@ pub struct Notice {
     pub at_ns: u64,
     /// The end of the banner. 0 means that the message has no banner.
     banner_until_ns: u64,
+    /// The desktop showed this message while nobody could see it.
+    missed: bool,
 }
 
 impl Notice {
@@ -269,7 +271,7 @@ impl NoticeList {
     }
 
     /// Keeps a message of the desktop. The desktop shows its own banner.
-    pub fn add_own(&mut self, text: &str, now_ns: u64) {
+    pub fn add_own(&mut self, text: &str, now_ns: u64, missed: bool) {
         let text = plain(text, MAX_TEXT_LETTERS, MAX_TEXT_LINES);
         if text.is_empty() {
             return;
@@ -280,6 +282,9 @@ impl NoticeList {
         }
         self.make_room(|n| n.source == Source::Desktop);
         self.push(Source::Desktop, String::from("CranOS"), String::new(), text, None, now_ns, 0);
+        if let Some(notice) = self.kept.back_mut() {
+            notice.missed = missed;
+        }
     }
 
     /// Keeps a message of a program. `name` comes from the desktop. A `quiet` program gets no banner.
@@ -314,7 +319,7 @@ impl NoticeList {
         if self.kept.len() >= MAX_KEPT {
             self.kept.pop_front();
         }
-        self.kept.push_back(Notice { id: self.next, source, name, title, text, picture, at_ns, banner_until_ns });
+        self.kept.push_back(Notice { id: self.next, source, name, title, text, picture, at_ns, banner_until_ns, missed: false });
         self.next += 1;
     }
 
@@ -357,7 +362,7 @@ impl NoticeList {
 
     /// Counts the new messages of programs. The person saw the own banners of the desktop.
     pub fn unseen(&self) -> usize {
-        self.kept.iter().filter(|n| n.id >= self.seen && n.source != Source::Desktop).count()
+        self.kept.iter().filter(|n| n.id >= self.seen && (n.source != Source::Desktop || n.missed)).count()
     }
 
     /// The person opens the list. The banners say nothing new after that.

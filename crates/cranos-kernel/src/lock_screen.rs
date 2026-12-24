@@ -39,6 +39,7 @@ static SCREEN: SpinMutex<Screen> = SpinMutex::new(Screen::new());
 /// The two answers of the screen for other parts of the kernel, without its lock.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static COVERS: AtomicBool = AtomicBool::new(false);
 
 struct Files;
 
@@ -205,6 +206,17 @@ pub struct Cover {
     _look: OtherInterface,
 }
 
+/// Nobody can see the desktop. The lock screen is open or the display is off.
+pub fn covers_desktop() -> bool {
+    COVERS.load(Ordering::Acquire)
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        COVERS.store(false, Ordering::Release);
+    }
+}
+
 impl Cover {
     pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]], dark: bool) -> Self {
         let state = Rc::new(State {
@@ -218,6 +230,7 @@ impl Cover {
         let host = CranposeHost::new(width, height, scale, SystemTheme::Dark, fonts, move || {
             LockApp(&shown, area);
         });
+        COVERS.store(true, Ordering::Release);
         Self { host, state, clock_ns: 0, _look: look }
     }
 

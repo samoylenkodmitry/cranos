@@ -118,6 +118,7 @@ def held_keys(d):
     d.tap("alt", "spc")
     d.state(launcher=True)
     d.type("x")
+    wait(lambda: query() == "x", query)
     d.key("a", True)
     wait(lambda: len(query()) > 4, query)
     d.key("a", False)
@@ -150,7 +151,6 @@ def unplugged_keyboard(d):
     wait(lambda: len(query()) > 2, query)
     qmp_exec(d.monitor, "device_del", {"id": "keys"})
     wait(lambda: (text := query(), time.sleep(1))[0] == query(), "the key of a keyboard that is gone repeats")
-    d.key("a", False)
     qmp_exec(d.monitor, "device_add", {"driver": "usb-kbd", "id": "keys", "bus": "usb.0"})
     wait(lambda: d.tap("ctrl", "a") or d.tap("backspace") or not query(), "the new keyboard does not work", 60)
     d.tap("esc")
@@ -161,8 +161,13 @@ def unplugged_keyboard(d):
 def shortcuts_with_one_letter(d):
     """R reads the state of the computer again and shows the top of the page."""
     d.layouts("us,ru")
-    d.post("/desktop", {"action": "system_tab", "tab": "keyboard"})
-    place = lambda: d.controls(tag="keyboard:add")[0]["y"]
+    d.post("/desktop", {"action": "system_tab", "tab": "triage"})
+    # The report of the hardware is longer than a small window.
+    d.post("/desktop", {"action": "snap", "app": "system", "zone": "top_left"})
+    d.control(tag="diagnostics:refresh")
+    time.sleep(1)
+    # A control outside of the window has no place.
+    place = lambda: next((c["y"] for c in d.controls(tag="diagnostics:refresh")), -1)
     top = place()
     for layout in ("us", "ru"):
         d.state(keyboard_layout=layout)

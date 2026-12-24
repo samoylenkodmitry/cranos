@@ -93,6 +93,7 @@ class Person:
     def with_ctrl(self, key):
         """Hold Ctrl on the emulated keyboard and press a key, like a person."""
         self.monitor.call("send-key", keys=[{"type": "qcode", "data": name} for name in ("ctrl", key)])
+        time.sleep(0.5)  # The keys stay down for 0.1 s.
 
     def keyboard(self, text):
         """Press the keys of a US keyboard on the emulated hardware."""

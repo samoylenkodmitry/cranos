@@ -164,6 +164,13 @@ def second_boot(s, record, limit):
     wait_for(f"new copy of {HOME}", lambda: s.copies().get(HOME), 120, 0.3)
     print("PASS CranOS prepared the program again after Quit", flush=True)
 
+    # A prepared copy runs with the settings of its own start.
+    s.end(talks, "quit")
+    s.d.post("/config/containers", dict(action="upsert", index=list(COLORS).index(TALKS), vcpus=3))
+    talks, _, lines = s.click(TALKS)
+    assert "forked 'base:" in lines and "forked 'app:" not in lines, lines[-3000:]
+    print("PASS changed settings make a prepared copy worthless", flush=True)
+
     # The memory of a closed program belongs to the person.
     s.end(talks, "close")
     wait_for("kept program", lambda: s.copies().get(TALKS) is False, 60)

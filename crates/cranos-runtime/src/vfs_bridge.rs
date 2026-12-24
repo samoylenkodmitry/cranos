@@ -193,7 +193,9 @@ pub enum Vfs2Request {
     Symlink { link_path: String, target: String },
     Readlink { path: String },
     StatFs { path: String },
-    Fsync { path: String },
+    /// `written_in` is the start of the storage service that took the last write, from the answer to this
+    /// write. An older bridge sends 0.
+    Fsync { path: String, written_in: u32 },
     Utimens { path: String, mtime_sec: u64, mtime_nsec: u32 },
     Fallocate { path: String, offset: u64, len: u64, mode: u32 },
 }
@@ -1106,6 +1108,7 @@ pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Req
         },
         OP_FSYNC => Vfs2Request::Fsync {
             path: single_path()?,
+            written_in: aux0 as u32,
         },
         OP_UTIMENS => Vfs2Request::Utimens {
             path: single_path()?,

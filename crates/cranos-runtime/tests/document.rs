@@ -106,7 +106,7 @@ impl Folder {
     }
 
     fn flush(&mut self, name: &str) -> Result<(), i16> {
-        let plan = self.doc.plan(name, &Vfs2Request::Fsync { path: String::new() });
+        let plan = self.doc.plan(name, &Vfs2Request::Fsync { path: String::new(), written_in: 0 });
         self.run(plan, |_, _| {})
     }
 

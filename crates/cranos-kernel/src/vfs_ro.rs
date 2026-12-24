@@ -28,6 +28,7 @@ use cranos_runtime::vfs_bridge::{
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
 
+use crate::storage_bridge::{Direct, active_service_vol, direct_read, lost_writes};
 use crate::sync::SpinMutex;
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 
@@ -378,7 +379,7 @@ impl SessionSnapshot {
 
 /// Returns the path of a target on a volume of `storage-service`.
 fn live_service_path(acc: &ScopedAccess) -> Option<ServicePath> {
-    acc.service_path().filter(|p| crate::storage_bridge::active_service_vol(&p.vol).is_some())
+    acc.service_path().filter(|p| active_service_vol(&p.vol).is_some())
 }
 
 /// Checks a target before the kernel reads it from the disk. That reader follows links, so the file
@@ -449,6 +450,8 @@ impl VfsReply {
 #[derive(Clone, Copy)]
 enum StorageReplyKind {
     Raw,
+    /// A change of the content of a file. The answer names the start of the service that took it.
+    Written { generation: u64 },
     Stat { writable: bool },
     Read,
 }
@@ -519,6 +522,9 @@ impl PendingStorageReply {
         }
         match self.kind {
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
+            StorageReplyKind::Written { generation } => {
+                VfsReply { aux1: generation as u32, ..VfsReply::from_raw(self.op, res) }
+            }
             StorageReplyKind::Stat { writable } => match res {
                 Ok(r) if r.status == STATUS_OK => {
                     let mut flags = r.arg1 & !FLAG_WRITABLE;
@@ -669,6 +675,16 @@ impl LocalRequest {
 /// Requests backed by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests
 /// can submit and poll them without blocking BSP.
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
+    let written_in = if let Vfs2Request::Fsync { written_in, .. } = req { u64::from(written_in) } else { 0 };
+    match prepare_request(id, req, max_payload) {
+        VfsRpcDispatch::StorageService(save) if written_in != 0 && lost_writes(&save.vol, written_in) => {
+            VfsRpcDispatch::Immediate(VfsReply::error(save.op, STATUS_EIO))
+        }
+        dispatch => dispatch,
+    }
+}
+
+fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
     if let Some(out) = prepare_document(id, &req, max_pay) {
@@ -713,8 +729,12 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
                 Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
                 _ => false,
             };
-            if reads_disk && acc.service_path().is_some_and(|place| crate::storage_bridge::is_unmounting(&place.vol)) {
-                return VfsRpcDispatch::Later { op };
+            if reads_disk && let Some(place) = acc.service_path() {
+                match direct_read(&place.vol) {
+                    Direct::Now => {}
+                    Direct::Later => return VfsRpcDispatch::Later { op },
+                    Direct::Never => return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EIO)),
+                }
             }
             let request = LocalRequest { snap, acc, req, max_pay };
             if reads_disk { VfsRpcDispatch::Local(request) } else { VfsRpcDispatch::Immediate(request.run()) }
@@ -780,7 +800,7 @@ fn one_path(req: &Vfs2Request) -> &str {
         | Vfs2Request::Chmod { path, .. }
         | Vfs2Request::Readlink { path }
         | Vfs2Request::StatFs { path }
-        | Vfs2Request::Fsync { path }
+        | Vfs2Request::Fsync { path, .. }
         | Vfs2Request::Utimens { path, .. }
         | Vfs2Request::Fallocate { path, .. }
         | Vfs2Request::Symlink { link_path: path, .. }
@@ -794,9 +814,14 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
     let mut payload = place.path.into_bytes();
     let path_len = payload.len() as u32;
     let mut kind = StorageReplyKind::Raw;
+    if let Vfs2Request::Write { .. } | Vfs2Request::Truncate { .. } | Vfs2Request::Fallocate { .. } = req {
+        // Another service can take the request later. A bridge with the older number gets one error too many.
+        let generation = active_service_vol(&place.vol).map_or(0, |(generation, _)| generation);
+        kind = StorageReplyKind::Written { generation };
+    }
     let (arg0, arg1, aux0) = match req {
         Vfs2Request::Stat { .. } => {
-            let rw = crate::storage_bridge::active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
+            let rw = active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
             kind = StorageReplyKind::Stat { writable: writable && rw };
             (0, 0, 0)
         }
@@ -971,7 +996,7 @@ fn writable_place(snap: &SessionSnapshot, guest_path: &str, op: u16) -> Result<S
         OP_CREATE | OP_MKDIR | OP_UNLINK | OP_RMDIR | OP_SYMLINK => acc.entry_path()?,
         _ => acc.writable_path()?,
     };
-    match crate::storage_bridge::active_service_vol(&place.vol) {
+    match active_service_vol(&place.vol) {
         Some((_, true)) => Ok(place),
         _ => Err(STATUS_EROFS),
     }
@@ -1011,7 +1036,7 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
     for prefix in ["btrfs", "xfs", "vfat", "f2fs"] {
         for idx in 0..8usize {
             let name = format!("{prefix}{idx}");
-            if crate::storage_bridge::active_service_vol(&name).is_some()
+            if active_service_vol(&name).is_some()
                 && !out.iter().any(|e| e.name == name)
             {
                 out.push(VfsDirEntry {

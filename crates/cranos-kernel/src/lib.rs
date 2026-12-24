@@ -2837,6 +2837,7 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        storage_bridge::poll_restart();
         let storage_ui_changed = storage_bridge::take_ui_changed();
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();

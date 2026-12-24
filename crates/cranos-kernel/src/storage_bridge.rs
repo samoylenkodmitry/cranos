@@ -23,8 +23,8 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
-    StorageLeaseTable,
+    CLAIMED_WRITE, DirectRead, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
+    Restarts, StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
@@ -61,6 +61,10 @@ pub fn take_ui_changed() -> bool {
     UI_CHANGED.swap(false, Ordering::AcqRel)
 }
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
+/// Programs wait so long for their files after a crash of the service.
+const RESTART_NS: u64 = 30_000_000_000;
+const CRASHED: &str = "The file service of CranOS ended and starts again. Look at the files that you saved in the last minute.";
+const CRASHES: &str = "The file service of CranOS ended several times and stays off. Restart the computer to use your files.";
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
@@ -80,6 +84,11 @@ pub struct Service {
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
+    began_ns: AtomicU64,
+    restarts: SpinMutex<Restarts>,
+    restart_wanted: AtomicBool,
+    /// The programs wait for the start after a crash until this time.
+    back_until_ns: AtomicU64,
     /// Generation currently being ejected by a UI button or HTTP caller (0 = none).
     eject_gen: AtomicU64,
     polling: AtomicBool,
@@ -251,6 +260,10 @@ impl Service {
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
+            began_ns: AtomicU64::new(0),
+            restarts: SpinMutex::new(Restarts::new()),
+            restart_wanted: AtomicBool::new(false),
+            back_until_ns: AtomicU64::new(0),
             eject_gen: AtomicU64::new(0),
             polling: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
@@ -493,7 +506,39 @@ impl Service {
         self.disks.open(generation, slots);
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
+        self.began_ns.store(crate::cpu::now_nanos(), Ordering::Release);
         UI_CHANGED.store(true, Ordering::Release);
+    }
+
+    /// The service starts again after a crash. Its volumes are there in a moment.
+    fn comes_back(&self) -> bool {
+        let runs = self.generation() != 0 && self.is_ready();
+        !runs && crate::cpu::now_nanos() < self.back_until_ns.load(Ordering::Acquire)
+    }
+
+    /// A program can wait for its files, so the service must not wait for the next click of a person.
+    fn plan_restart(&self) {
+        let now = crate::cpu::now_nanos();
+        let ran_ns = now.saturating_sub(self.began_ns.load(Ordering::Acquire));
+        let again = self.restarts.lock().after_crash(ran_ns);
+        crate::kprintln!("[storage-service] ended without an unmount after {} s, starts again: {again}", ran_ns / 1_000_000_000);
+        crate::zygote_bridge::set_notice(String::from(if again { CRASHED } else { CRASHES }));
+        if again {
+            self.back_until_ns.store(now.saturating_add(RESTART_NS), Ordering::Release);
+            self.restart_wanted.store(true, Ordering::Release);
+        }
+    }
+
+    fn poll_restart(&self) {
+        // The place of the ended guest is free one moment later.
+        if !self.restart_wanted.load(Ordering::Acquire) || crate::tools::is_storage_service_running() {
+            return;
+        }
+        self.restart_wanted.store(false, Ordering::Release);
+        if let Err(why) = crate::tools::start_storage_service_vm() {
+            crate::kprintln!("[storage-service] no start after the crash: {why}");
+            self.back_until_ns.store(0, Ordering::Release);
+        }
     }
 
     /// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
@@ -504,7 +549,16 @@ impl Service {
         self.set_pooled_slot(None);
         self.disks.abort();
         self.rpc.abort(generation);
-        let _ = LEASES.lock().release_service_generation(generation);
+        let crashed = {
+            let mut leases = LEASES.lock();
+            let crashed = leases.is_at_work(generation);
+            leases.release_service_generation(generation);
+            crashed
+        };
+        self.back_until_ns.store(0, Ordering::Release);
+        if crashed {
+            self.plan_restart();
+        }
         let _ = self.generation.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
         UI_CHANGED.store(true, Ordering::Release);
     }
@@ -523,9 +577,29 @@ pub fn writable_volumes() -> Vec<String> {
     volumes.into_iter().filter(|(disk, owner)| !disk.is_esp && can_write(*owner)).map(|(disk, _)| disk.vol_name).collect()
 }
 
-/// The service writes the last changes of this volume. Its files are on the disk after that.
-pub fn is_unmounting(vol_name: &str) -> bool {
-    LEASES.lock().is_unmounting(vol_name)
+/// If CranOS may go past the service to the disk of a volume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direct {
+    Now,
+    /// The service writes its last changes, or it starts again after a crash.
+    Later,
+    /// The journal of the disk has changes, and no service brings them to their place.
+    Never,
+}
+
+pub fn direct_read(vol_name: &str) -> Direct {
+    let state = LEASES.lock().direct_read(vol_name);
+    match state {
+        DirectRead::Allowed => Direct::Now,
+        DirectRead::AfterUnmount => Direct::Later,
+        DirectRead::AfterMount if main_service().comes_back() => Direct::Later,
+        DirectRead::AfterMount => Direct::Never,
+    }
+}
+
+/// The service of this start ended without an unmount, so a write that it took can be gone.
+pub fn lost_writes(vol_name: &str, generation: u64) -> bool {
+    LEASES.lock().lost_writes(vol_name, generation)
 }
 
 /// The volumes that the running service mounted, with their file systems.
@@ -1139,6 +1213,9 @@ impl Service {
         if done.cancel_unmount {
             LEASES.lock().cancel_unmount(generation);
         }
+        if done.result.is_ok() {
+            LEASES.lock().unmounted(generation);
+        }
         if done.stop_service {
             self.stopping.store(true, Ordering::Release);
             self.wake();
@@ -1148,6 +1225,11 @@ impl Service {
         }
         done.result
     }
+}
+
+/// Starts the service again after a crash. The desktop loop calls this.
+pub fn poll_restart() {
+    main_service().poll_restart();
 }
 
 /// Starts the last eject. [`poll_last_eject`] tells how it goes.
@@ -1401,9 +1483,21 @@ pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, boo
     Some((vol, svc_path, rw))
 }
 
+/// Refuses a read of a disk whose last changes are not at their place yet.
+pub fn may_read_direct(host_path: &str) -> Result<(), String> {
+    let vol = host_path.trim().trim_start_matches('/').split([':', '/']).next().unwrap_or_default();
+    match direct_read(vol) {
+        Direct::Now => Ok(()),
+        Direct::Later => Err(String::from("CranOS opens this disk again. Try again in a moment.")),
+        Direct::Never => Err(String::from("This disk needs a repair by the storage service, and the service does not run.")),
+    }
+}
+
 /// Lists a directory live via `storage-service` when `host_path` lives on a service-owned volume.
 pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDirEntry>, String>> {
-    let (vol, svc_path, _) = parse_live_service_target(host_path)?;
+    let Some((vol, svc_path, _)) = parse_live_service_target(host_path) else {
+        return may_read_direct(host_path).err().map(Err);
+    };
     let mut out = Vec::new();
     let mut cursor = 0u64;
     for _ in 0..64 {
@@ -1463,7 +1557,9 @@ pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDi
 
 /// Reads UTF-8 text preview live via `storage-service` when `host_path` lives on a service-owned volume.
 pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<String, String>> {
-    let (vol, svc_path, _) = parse_live_service_target(host_path)?;
+    let Some((vol, svc_path, _)) = parse_live_service_target(host_path) else {
+        return may_read_direct(host_path).err().map(Err);
+    };
     let want = max_bytes.min(MAX_VFS_BULK_PAYLOAD_BYTES) as u32;
     let rep = match execute_vfs2_rpc(
         &vol,

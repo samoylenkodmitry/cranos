@@ -337,6 +337,28 @@ pub enum FileMap {
     ReadOnly,
 }
 
+/// Decides if the storage service starts again by itself after a crash.
+#[derive(Debug, Default)]
+pub struct Restarts {
+    count: u32,
+}
+
+impl Restarts {
+    /// So many crashes shortly after each other mean that one more start does not help.
+    const LIMIT: u32 = 3;
+    const SHORT_NS: u64 = 60_000_000_000;
+
+    pub const fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    /// `ran_ns` is the time from the start of the service to its crash.
+    pub fn after_crash(&mut self, ran_ns: u64) -> bool {
+        self.count = if ran_ns > Self::SHORT_NS { 1 } else { self.count + 1 };
+        self.count <= Self::LIMIT
+    }
+}
+
 /// Returns true when each change of an ext4 file system is in its place. After a loss of power the
 /// journal can hold newer places of files. `superblock` starts at byte 1024 of the partition.
 pub fn ext4_is_settled(superblock: &[u8; 1024]) -> bool {

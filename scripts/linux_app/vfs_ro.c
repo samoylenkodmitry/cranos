@@ -554,6 +554,9 @@ typedef struct {
     int writable;
     int dirty;
     int created;
+    /* The start of the storage service that took the last write. When this service crashed, the write can
+     * be gone, and the next save to the drive gets an error. */
+    uint32_t written_in;
     int used;
     /* Open files of this node. The kernel sends a release after the last close and unmap. */
     uint32_t opens;
@@ -1068,10 +1071,11 @@ static int build_child_path(const char *parent, const char *name, char *out,
 }
 
 static int flush_node(VfsInode *node) {
-    int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
+    int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, node->written_in, node->path, NULL, 0,
                          NULL, NULL, NULL, NULL, NULL, 0, NULL);
     if (err == 0) {
         node->dirty = node->created = 0;
+        node->written_in = 0;
     }
     return err;
 }
@@ -1415,7 +1419,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         if (wants_write && (op.flags & O_TRUNC) != 0) {
             int terr = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_TRUNCATE, 0, 0, 0, node->path,
-                                  NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+                                  NULL, 0, NULL, NULL, NULL, &node->written_in, NULL, 0, NULL);
             if (terr < 0) {
                 write_reply(resp_buf, resp_cap, in.unique, terr, NULL, 0,
                             resp_len_out);
@@ -1579,7 +1583,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         uint64_t written = 0;
         int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags,
                              (uint32_t)path_len, node->path, src, wr.size,
-                             &written, NULL, NULL, NULL, NULL, 0, NULL);
+                             &written, NULL, NULL, &node->written_in, NULL, 0, NULL);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
@@ -1809,7 +1813,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         memcpy(&sa, body, sizeof(sa));
         if ((sa.valid & FATTR_SIZE) != 0) {
             int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_TRUNCATE, sa.size, 0, 0, node->path,
-                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+                                 NULL, 0, NULL, NULL, NULL, &node->written_in, NULL, 0, NULL);
             if (err < 0) {
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
                 return;
@@ -1961,7 +1965,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         put_le64(len_le, fa.length);
         int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
                              (uint32_t)strlen(node->path), node->path, len_le, 8u,
-                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
+                             NULL, NULL, NULL, &node->written_in, NULL, 0, NULL);
         node->dirty |= err == 0;
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;

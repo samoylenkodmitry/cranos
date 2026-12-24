@@ -193,7 +193,7 @@ def crash(d):
     must(json.loads(d.client.post_json("/storage/service/stop", {}, timeout=60)[1]))
     wait("end of the storage service", 60, lambda: d.get("/storage/service")["state"] == "stopped")
     wait_storage_ready(d)
-    surface = start_entry(d, 2, saved=False)
+    surface = start_entry(d, 2, saved=True)
     wait_present(d, surface, max_rtt_ms=5000)
     must(vfs(d, "write", f"{home}/go", "now"))
     wait("new text on the drive", 20, lambda: text(d, f"{home}/saved"))

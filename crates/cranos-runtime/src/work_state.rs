@@ -83,11 +83,12 @@ pub enum SaveOutcome {
     Failed,
 }
 
-/// Ties a save completion back to the exact participant launch instance and document revision.
+/// Ties a save completion back to the exact participant launch instance, revision, and attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveToken {
     pub instance_id: u64,
     pub revision: u64,
+    pub attempt_id: u64,
 }
 
 /// Revision-aware durable-save tracker for one native document or capture participant.
@@ -97,9 +98,11 @@ pub struct DocumentWork {
     revision: u64,
     durable_revision: Option<u64>,
     volatile_revision: Option<u64>,
-    pending_save: Option<u64>,
+    next_attempt_id: u64,
+    pending_saves: Vec<SaveToken>,
     known_baseline: bool,
     crashed: bool,
+    crashed_unsaved: bool,
 }
 
 impl DocumentWork {
@@ -110,9 +113,11 @@ impl DocumentWork {
             revision: 1,
             durable_revision: None,
             volatile_revision: None,
-            pending_save: None,
+            next_attempt_id: 1,
+            pending_saves: Vec::new(),
             known_baseline: false,
             crashed: false,
+            crashed_unsaved: false,
         }
     }
 
@@ -123,9 +128,11 @@ impl DocumentWork {
             revision: 1,
             durable_revision: Some(1),
             volatile_revision: None,
-            pending_save: None,
+            next_attempt_id: 1,
+            pending_saves: Vec::new(),
             known_baseline: true,
             crashed: false,
+            crashed_unsaved: false,
         }
     }
 
@@ -136,9 +143,11 @@ impl DocumentWork {
             revision: 1,
             durable_revision: None,
             volatile_revision: None,
-            pending_save: None,
+            next_attempt_id: 1,
+            pending_saves: Vec::new(),
             known_baseline: true,
             crashed: false,
+            crashed_unsaved: false,
         }
     }
 
@@ -169,23 +178,28 @@ impl DocumentWork {
         self.revision
     }
 
-    /// Starts a save for the current revision and returns a token matching this instance+revision.
+    /// Starts a save attempt for the current revision and returns a unique one-shot [`SaveToken`].
     pub fn begin_save(&mut self) -> SaveToken {
-        self.pending_save = Some(self.revision);
-        SaveToken { instance_id: self.instance_id, revision: self.revision }
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1).max(1);
+        let token = SaveToken { instance_id: self.instance_id, revision: self.revision, attempt_id };
+        self.pending_saves.push(token);
+        token
     }
 
-    /// Applies the completion of `token`.
+    /// Applies the completion of `token`, consuming the exact pending attempt once.
     ///
-    /// Returns `false` and ignores the completion when `token.instance_id` does not match this
-    /// participant (e.g. a delayed reply from an earlier launch with a reused app ID).
+    /// Returns `false` and ignores the completion when `token` does not match an active pending
+    /// attempt on this participant (e.g. a delayed reply from an earlier launch with a reused app
+    /// ID, or a duplicate/late completion for an attempt that was already cancelled or failed).
     pub fn finish_save(&mut self, token: SaveToken, outcome: SaveOutcome) -> bool {
         if token.instance_id != self.instance_id {
             return false;
         }
-        if self.pending_save == Some(token.revision) {
-            self.pending_save = None;
-        }
+        let Some(idx) = self.pending_saves.iter().position(|&pending| pending == token) else {
+            return false;
+        };
+        self.pending_saves.swap_remove(idx);
         match outcome {
             SaveOutcome::Durable => {
                 if token.revision <= self.revision {
@@ -198,6 +212,10 @@ impl DocumentWork {
                 if token.revision <= self.revision {
                     let prev = self.volatile_revision.unwrap_or(0);
                     self.volatile_revision = Some(prev.max(token.revision));
+                    // Retargeting/saving to a volatile RAM-only destination invalidates any prior
+                    // durable proof until a fresh durable save confirms the current revision.
+                    self.durable_revision = None;
+                    self.known_baseline = true;
                 }
             }
             SaveOutcome::Cancelled | SaveOutcome::Failed => {}
@@ -205,15 +223,19 @@ impl DocumentWork {
         true
     }
 
-    /// Marks abnormal termination; preserves any earlier `Unsaved` state and never proves `Saved`.
+    /// Marks abnormal termination; preserves any earlier `Unsaved` state (including in-flight
+    /// saves) and never proves `Saved`.
     pub fn mark_crashed(&mut self) {
+        if self.state() == WorkState::Unsaved {
+            self.crashed_unsaved = true;
+        }
         self.crashed = true;
-        self.pending_save = None;
+        self.pending_saves.clear();
     }
 
     /// Computes the current [`WorkState`] for this document.
-    pub const fn state(&self) -> WorkState {
-        if self.pending_save.is_some() {
+    pub fn state(&self) -> WorkState {
+        if self.crashed_unsaved || !self.pending_saves.is_empty() {
             return WorkState::Unsaved;
         }
         if !self.crashed
@@ -279,13 +301,13 @@ pub struct CapturedWork {
 pub struct ContainerWork {
     participants: Vec<Participant>,
     group_revision: u64,
-    crashed_unsaved: bool,
+    crashed_state: Option<WorkState>,
 }
 
 impl ContainerWork {
     /// Creates an empty container tracker (starts [`WorkState::Unknown`]).
     pub const fn new() -> Self {
-        Self { participants: Vec::new(), group_revision: 0, crashed_unsaved: false }
+        Self { participants: Vec::new(), group_revision: 0, crashed_state: None }
     }
 
     fn bump(&mut self) {
@@ -297,14 +319,18 @@ impl ContainerWork {
         self.group_revision
     }
 
-    /// Registers a new launch with a unique `instance_id` (safe when `app_id` is reused).
+    /// Registers a new launch with a unique active `instance_id` (safe when `app_id` is reused).
+    ///
+    /// Returns `false` without altering state if `instance_id` is already active in this container.
     pub fn register_launch(
         &mut self,
         app_id: impl Into<String>,
         instance_id: u64,
         init: ParticipantInit,
-    ) {
-        self.participants.retain(|p| p.instance_id != instance_id);
+    ) -> bool {
+        if self.participants.iter().any(|p| p.instance_id == instance_id) {
+            return false;
+        }
         let kind = match init {
             ParticipantInit::Opaque => ParticipantKind::Opaque { unsaved_observed: false },
             ParticipantInit::ExplicitUnknown => {
@@ -319,6 +345,7 @@ impl ContainerWork {
         };
         self.participants.push(Participant { app_id: app_id.into(), instance_id, kind });
         self.bump();
+        true
     }
 
     /// Records an edit on an explicit participant identified by `instance_id`.
@@ -374,18 +401,27 @@ impl ContainerWork {
     /// Handles participant termination.
     ///
     /// Clean exit removes the participant from the group. Abnormal exit (`clean == false`)
-    /// preserves any earlier `Unsaved` warning on the container even after the participant is gone.
+    /// preserves any earlier `Unsaved` warning (including in-flight saves) and prevents a crash
+    /// from upgrading the container to `Saved`.
     pub fn exit_participant(&mut self, instance_id: u64, clean: bool) -> bool {
         let Some(idx) = self.participants.iter().position(|p| p.instance_id == instance_id) else {
             return false;
         };
         if !clean {
+            let before = self.participants[idx].state();
             if let ParticipantKind::Explicit(doc) = &mut self.participants[idx].kind {
                 doc.mark_crashed();
             }
-            if self.participants[idx].state() == WorkState::Unsaved {
-                self.crashed_unsaved = true;
-            }
+            let after = self.participants[idx].state();
+            // A crash never proves Saved: record at least Unknown, or Unsaved if observed.
+            let crashed = match before.join(after) {
+                WorkState::Unsaved => WorkState::Unsaved,
+                WorkState::Unknown | WorkState::Saved => WorkState::Unknown,
+            };
+            self.crashed_state = Some(match self.crashed_state {
+                Some(prev) => prev.join(crashed),
+                None => crashed,
+            });
         }
         self.participants.remove(idx);
         self.bump();
@@ -403,10 +439,12 @@ impl ContainerWork {
 
     /// Aggregate [`WorkState`] across all current participants (empty group -> `Unknown`).
     pub fn state(&self) -> WorkState {
-        if self.crashed_unsaved {
-            return WorkState::Unsaved;
+        let live = WorkState::combine(self.participants.iter().map(Participant::state));
+        match self.crashed_state {
+            None => live,
+            Some(crashed) if self.participants.is_empty() => crashed,
+            Some(crashed) => live.join(crashed),
         }
-        WorkState::combine(self.participants.iter().map(Participant::state))
     }
 
     /// Captures an immutable [`CapturedWork`] bound to the current `group_revision`.
@@ -426,10 +464,15 @@ struct ActiveHold {
 /// Neither holding nor releasing a logout hold proves whether documents are dirty or saved.
 /// Guest-supplied reasons stay transient in memory and must not be written to persistent logs or
 /// unencrypted snapshot metadata.
-#[derive(Default)]
 pub struct LogoutHold {
     next_cookie: u32,
     holds: Vec<ActiveHold>,
+}
+
+impl Default for LogoutHold {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LogoutHold {

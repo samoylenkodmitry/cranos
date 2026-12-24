@@ -64,11 +64,12 @@ fn pending_cancelled_failed_and_volatile_ram_saves_never_prove_saved() {
     assert!(doc.finish_save(t2, SaveOutcome::Failed));
     assert_eq!(doc.state(), WorkState::Unsaved);
 
-    // RAM-only volatile save tracks volatile_revision but never proves Saved.
+    // RAM-only volatile save retargets the document to volatile RAM, clearing any prior durable
+    // proof so a fresh durable save is required before reporting Saved again.
     let t3 = doc.begin_save();
     assert!(doc.finish_save(t3, SaveOutcome::Volatile));
     assert_eq!(doc.volatile_revision(), Some(2));
-    assert_eq!(doc.durable_revision(), Some(1));
+    assert_eq!(doc.durable_revision(), None);
     assert_eq!(doc.state(), WorkState::Unsaved);
 
     // Even a pending save on an already-clean document cannot prove Saved while in flight.
@@ -224,7 +225,87 @@ fn second_open_does_not_erase_earlier_ram_only_document_from_summary() {
     assert_eq!(group.state(), WorkState::Unsaved);
 
     // Opening a second clean document must NOT erase the earlier volatile /ram document.
-    group.register_launch("template.cs", 2, ParticipantInit::ExplicitClean);
+    assert!(group.register_launch("template.cs", 2, ParticipantInit::ExplicitClean));
     assert_eq!(group.state(), WorkState::Unsaved);
     assert_eq!(group.unsaved_app_ids(), vec!["/ram/first.cs"]);
+}
+
+#[test]
+fn save_tokens_are_unique_per_attempt_and_consumed_once() {
+    // Case A: Cancelled attempt cannot later succeed as Durable with the same token.
+    let mut doc = DocumentWork::new_unsaved(30);
+    let t1 = doc.begin_save();
+    assert!(doc.finish_save(t1, SaveOutcome::Cancelled));
+    assert_eq!(doc.state(), WorkState::Unsaved);
+    assert!(!doc.finish_save(t1, SaveOutcome::Durable));
+    assert_eq!(doc.state(), WorkState::Unsaved);
+
+    // Case B: Failed attempt -> retry begin_save at same revision -> late Durable for attempt 1
+    // must be rejected while attempt 2 stays pending.
+    let mut retry_doc = DocumentWork::new_unsaved(31);
+    let attempt1 = retry_doc.begin_save();
+    assert!(retry_doc.finish_save(attempt1, SaveOutcome::Failed));
+    let attempt2 = retry_doc.begin_save();
+    assert_ne!(attempt1.attempt_id, attempt2.attempt_id);
+    assert_eq!(attempt1.revision, attempt2.revision);
+    assert!(!retry_doc.finish_save(attempt1, SaveOutcome::Durable));
+    assert_eq!(retry_doc.state(), WorkState::Unsaved);
+    assert!(retry_doc.finish_save(attempt2, SaveOutcome::Durable));
+    assert_eq!(retry_doc.state(), WorkState::Saved);
+    // Replaying the already-consumed token is also rejected.
+    assert!(!retry_doc.finish_save(attempt2, SaveOutcome::Durable));
+}
+
+#[test]
+fn crash_during_pending_save_preserves_unsaved_and_duplicate_launch_id_is_rejected() {
+    let mut group = ContainerWork::new();
+    assert!(group.register_launch("clean-app", 1, ParticipantInit::ExplicitClean));
+    assert!(group.register_launch("unknown-app", 2, ParticipantInit::ExplicitUnknown));
+    assert_eq!(group.state(), WorkState::Unknown);
+
+    // Pending save moves B (and group) to Unsaved. Crashing B must preserve Unsaved, never Saved.
+    let _tok = group.begin_save(2).unwrap();
+    assert_eq!(group.state(), WorkState::Unsaved);
+    assert!(group.exit_participant(2, false));
+    assert_eq!(group.state(), WorkState::Unsaved);
+
+    // Crashing an Unknown participant (without pending save) must never upgrade group to Saved.
+    let mut group2 = ContainerWork::new();
+    assert!(group2.register_launch("clean-app", 10, ParticipantInit::ExplicitClean));
+    assert!(group2.register_launch("unknown-app", 11, ParticipantInit::ExplicitUnknown));
+    assert_eq!(group2.state(), WorkState::Unknown);
+    assert!(group2.exit_participant(11, false));
+    assert_eq!(group2.state(), WorkState::Unknown);
+
+    // Duplicate active instance_id must be rejected without replacing the Unsaved participant.
+    let mut group3 = ContainerWork::new();
+    assert!(group3.register_launch("editor", 50, ParticipantInit::ExplicitUnsaved));
+    let rev_before = group3.group_revision();
+    assert!(!group3.register_launch("editor", 50, ParticipantInit::ExplicitClean));
+    assert_eq!(group3.group_revision(), rev_before);
+    assert_eq!(group3.state(), WorkState::Unsaved);
+}
+
+#[test]
+fn logout_hold_default_uses_nonzero_cookies_and_volatile_save_on_clean_doc_requires_durable() {
+    let mut holds = LogoutHold::default();
+    let cookie = holds.acquire(7, None);
+    assert_eq!(cookie, 1);
+    assert!(holds.release(cookie));
+    assert!(!holds.is_held());
+
+    // Saving a clean document to a volatile RAM-only target at the same revision must report
+    // Unsaved until a fresh durable completion confirms persistent storage.
+    let mut doc = DocumentWork::new_clean(60);
+    assert_eq!(doc.state(), WorkState::Saved);
+    let vtok = doc.begin_save();
+    assert!(doc.finish_save(vtok, SaveOutcome::Volatile));
+    assert_eq!(doc.durable_revision(), None);
+    assert_eq!(doc.volatile_revision(), Some(1));
+    assert_eq!(doc.state(), WorkState::Unsaved);
+
+    let dtok = doc.begin_save();
+    assert!(doc.finish_save(dtok, SaveOutcome::Durable));
+    assert_eq!(doc.durable_revision(), Some(1));
+    assert_eq!(doc.state(), WorkState::Saved);
 }

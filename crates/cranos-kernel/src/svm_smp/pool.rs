@@ -125,6 +125,19 @@ pub fn shared_pool_capacity_aps() -> usize {
 }
 
 /// Returns JSON telemetry for `/vm/status`.
+/// Time that all processors of the pool spent in guests, and time that they were awake without one.
+static GUEST_TICKS: AtomicU64 = AtomicU64::new(0);
+static LOOK_TICKS: AtomicU64 = AtomicU64::new(0);
+/// How often a processor of the pool woke up and found nothing to run.
+static EMPTY_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the ticks since `since` to `total` and returns the time of now.
+fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    total.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
 pub(crate) fn vcpu_pool_stats_json() -> String {
     let stats = {
         let guard = POOL.lock();
@@ -132,14 +145,19 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
             .as_ref()
             .map_or_else(Default::default, |inner| inner.sched.stats())
     };
+    let mhz = (crate::cpu::tsc_hz() / 1_000_000).max(1);
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / mhz;
     format!(
-        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{}}}",
+        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"guest_us\":{},\"look_us\":{},\"empty_looks\":{}}}",
         stats.active_workers,
         stats.pooled_vms,
         stats.runnable_vcpus,
         stats.preemptions,
         stats.wakeups,
         stats.migrations,
+        us(&GUEST_TICKS),
+        us(&LOOK_TICKS),
+        EMPTY_LOOKS.load(Ordering::Relaxed),
     )
 }
 
@@ -635,6 +653,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, ap.hsave_pa);
 
+        let mut awake_since = core::arch::x86_64::_rdtsc();
         loop {
             let now = core::arch::x86_64::_rdtsc();
             let (pick, extra_wake): (
@@ -700,7 +719,10 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             expired_possible: true,
                         };
                     }
+                    count_ticks(&LOOK_TICKS, awake_since);
+                    EMPTY_LOOKS.fetch_add(1, Ordering::Relaxed);
                     crate::smp::enter_deep_idle_sti();
+                    awake_since = core::arch::x86_64::_rdtsc();
                 }
                 (
                     PickDecision::Run {
@@ -716,7 +738,9 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     if force_tlb_flush {
                         vc.force_tlb_flush = true;
                     }
+                    awake_since = count_ticks(&LOOK_TICKS, awake_since);
                     let slice_res = run_vcpu_slice(vc, shared, &mut ap, Some(ap_idx));
+                    awake_since = count_ticks(&GUEST_TICKS, awake_since);
                     let outcome = match slice_res {
                         VcpuSliceResult::Preempted => YieldOutcome::Preempted,
                         VcpuSliceResult::Halted {

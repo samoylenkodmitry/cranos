@@ -243,6 +243,34 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Returns a place for a new guest. No guest starts while the computer restarts or shuts down.
+fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
+    crate::session_end::may_start()?;
+    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("all Linux application slots are in use")
+}
+
+/// Returns true while the compiler works for the desktop.
+pub fn is_building() -> bool {
+    guests().build.busy()
+}
+
+pub fn stop_build() {
+    let mut guests = guests();
+    if let Some(id) = guests.build.running_id() {
+        guests.build.cancel(id, || cancelled(id));
+    }
+}
+
+/// Ends the guests that prepare an image in the background. They hold nothing for the person.
+pub fn stop_background_guests() {
+    let shown: Vec<u64> = crate::live_window::running().iter().map(|g| g.id.instance).collect();
+    for slot in &mut guests().apps {
+        if let Some(id) = slot.running_id().filter(|id| !shown.contains(id)) {
+            slot.cancel(id, || ());
+        }
+    }
+}
+
 fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -262,6 +290,7 @@ pub fn start_storage_service_vm() -> Result<(), String> {
     if slot.busy() {
         return Ok(());
     }
+    crate::session_end::may_use_disks()?;
     let id = cranos_runtime::lifecycle::allocate_id();
     slot.start(|| {
         (id, async move {
@@ -3098,11 +3127,7 @@ fn start_with_shared_home(
     }
 
     let host = target.group_host().ok_or("The container is not shared.")?;
-    let slot = jobs
-        .apps
-        .iter_mut()
-        .find(|s| !s.busy())
-        .ok_or("all Linux application slots are in use")?;
+    let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = crate::live_window::Lease::shared_group(id, host.label.clone(), true)?;
     let binding = lease.0;
@@ -3208,8 +3233,9 @@ fn start_entry(
         );
     }
     let mut jobs = guests();
-    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
-        return "error: all Linux application slots are in use".into();
+    let slot = match free_slot(&mut jobs) {
+        Ok(slot) => slot,
+        Err(reason) => return format!("error: {reason}"),
     };
     let id = cranos_runtime::lifecycle::allocate_id();
     let lease = match profile_id {
@@ -3272,9 +3298,7 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
         return Ok(format!("base:{image} already warm"));
     }
     let mut jobs = guests();
-    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
-        return Err(String::from("all Linux application slots are in use"));
-    };
+    let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
     let image_s = String::from(image);
     slot.start(|| {
@@ -3302,9 +3326,7 @@ pub fn start_zygote_group_vm(
         return Ok(existing.surface);
     }
     let mut jobs = guests();
-    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
-        return Err(String::from("all Linux application slots are in use"));
-    };
+    let slot = free_slot(&mut jobs)?;
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = crate::live_window::Lease::shared_group(id, format!("Shared: {group}"), false)
         .map_err(String::from)?;
@@ -3393,8 +3415,9 @@ fn start_guest_inner(
         }
     }
     let mut jobs = guests();
-    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
-        return "error: all Linux application slots are in use".into();
+    let slot = match free_slot(&mut jobs) {
+        Ok(slot) => slot,
+        Err(reason) => return format!("error: {reason}"),
     };
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = match crate::live_window::Lease::application_for_profile(
@@ -3481,6 +3504,7 @@ fn submit_build(json: &str) -> ToolOutcome {
         }
         "run" | "start" | "window" => {
             if slot.busy() { return error("builder busy"); }
+            if let Err(reason) = crate::session_end::may_start() { return error(reason); }
             let interactive = action == "window";
             let backend = match parse_build_backend(json) {
                 Ok(backend) => backend,

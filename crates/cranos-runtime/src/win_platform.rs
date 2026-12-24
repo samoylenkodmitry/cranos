@@ -891,6 +891,17 @@ impl FixedGuestFit {
         }
     }
 
+    /// Notes that the floating window `cur` shows a frame of its own size. A later
+    /// mismatch then means that the frame or the chrome changed, or that the person
+    /// gave the window another size.
+    pub fn settled(&mut self, frame_w: u32, frame_h: u32, ws: FixedGuestWorkspace) {
+        if ws.floating_unmaximized {
+            self.last_eligible = Some((frame_w, frame_h, ws.top_chrome as u32));
+            self.observed_size = Some((ws.cur.w, ws.cur.h));
+            self.user_resized = false;
+        }
+    }
+
     /// Evaluates whether the host guest window should resize to match the presented
     /// fixed-mode frame `(frame_w, frame_h)` plus `ws.top_chrome`.
     ///

@@ -3112,6 +3112,14 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     shutdown_reason = String::from("the sign-in of Windows did not end");
                     break;
                 }
+                Next::StandsStill => {
+                    shutdown_reason = String::from(windows_base::STANDS_STILL);
+                    kprintln!(
+                        "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}",
+                        hlt_ctrl.is_halted()
+                    );
+                    break;
+                }
             }
         }
         for rel_key in agent_host.take_desktop_key_releases() {

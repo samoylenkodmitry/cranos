@@ -40,6 +40,8 @@ pub struct Preparation {
     ready_ns: Option<u64>,
     /// The time, the requests to the disks and the halts at the last look.
     last: (u64, u64, u64),
+    /// The last look at which Windows had done something.
+    worked_ns: u64,
     quiet_looks: u32,
 }
 
@@ -51,6 +53,8 @@ pub enum Next {
     Store { quiet: bool },
     /// The agent does not come. The sign-in can wait for a password.
     GiveUp,
+    /// Windows does nothing more, and its agent does not answer.
+    StandsStill,
 }
 
 impl Preparation {
@@ -63,6 +67,9 @@ impl Preparation {
     /// Some computers always work. Then CranOS stores Windows this long after the sign-in.
     pub const LONGEST_WORK_NS: u64 = 900_000_000_000;
     pub const LONGEST_START_NS: u64 = 1_200_000_000_000;
+    /// A Windows without work halts at each tick of its clock, and a Windows with work reads its disk. One that
+    /// does neither for this time does not go on.
+    pub const LONGEST_STILL_NS: u64 = 60_000_000_000;
     /// The clock service asks for the time once in a second. Windows can restart itself before the sign-in, so
     /// an older question says nothing about the service.
     const CLOCK_NS: u64 = 5_000_000_000;
@@ -75,7 +82,7 @@ impl Preparation {
     }
 
     pub fn new(now_ns: u64) -> Self {
-        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), quiet_looks: 0 }
+        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), worked_ns: now_ns, quiet_looks: 0 }
     }
 
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
@@ -90,9 +97,15 @@ impl Preparation {
             return Next::Wait;
         }
         self.last = (now_ns, requests, halts);
+        if ready || (requests, halts) != (old_requests, old_halts) {
+            self.worked_ns = now_ns;
+        }
         if !ready {
             self.ready_ns = None;
             self.quiet_looks = 0;
+            if now_ns - self.worked_ns > Self::LONGEST_STILL_NS {
+                return Next::StandsStill;
+            }
             let too_long = now_ns - self.begin_ns > Self::LONGEST_START_NS;
             return if too_long { Next::GiveUp } else { Next::Wait };
         }
@@ -368,6 +381,17 @@ mod tests {
             });
             assert_eq!(stored, Some(limit + 2));
         }
+    }
+
+    #[test]
+    fn a_windows_that_stands_still_does_not_hold_the_waiting_program() {
+        // It stops before the sign-in, or after it, when the agent does not answer any more.
+        assert_eq!(answers(&[(30, false, 900, 0), (100, false, 0, 0)]), (Next::StandsStill, 91));
+        assert_eq!(answers(&[(30, true, 900, 0), (100, false, 0, 0)]), (Next::StandsStill, 91));
+        // Work on the processor alone is no fault while the agent answers.
+        assert_eq!(answers(&[(300, true, 0, 0)]).0, Next::Wait);
+        assert_eq!(answers(&[(300, false, 0, 64)]).0, Next::Wait);
+        assert_eq!(answers(&[(300, false, 2, 0)]).0, Next::Wait);
     }
 
     #[test]

@@ -17,6 +17,7 @@ const AGAIN_NS: u64 = 600_000_000_000;
 const STOP_LOOK_NS: u64 = 10_000_000;
 /// A container without a window and without a waiting program ends after this time.
 const EMPTY_NS: u64 = 60_000_000_000;
+pub(super) const STANDS_STILL: &str = "Windows stands still";
 
 struct Base {
     next_look_ns: u64,
@@ -28,6 +29,8 @@ struct Base {
     ended: Option<(Role, Result<(), String>)>,
     /// The copy did not fit the wanted container, for example after a change of its disk.
     refused: bool,
+    /// The last preparation stood still.
+    stood_still: bool,
     empty_since_ns: Option<u64>,
     /// Why Windows programs cannot open.
     problem: String,
@@ -40,6 +43,7 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     last: None,
     ended: None,
     refused: false,
+    stood_still: false,
     empty_since_ns: None,
     problem: String::new(),
 });
@@ -190,6 +194,15 @@ impl Base {
 
     fn after(&mut self, role: Role, result: Result<(), String>, now: u64) {
         self.empty_since_ns = None;
+        // The programs wait for one more start. A second one that stands still is a fault.
+        let still = role == Role::Preparation && result.is_ok() && UEFI_STATUS.lock().shutdown_reason == STANDS_STILL;
+        let again = still && !self.stood_still && !stored::is_there();
+        self.stood_still = again;
+        if again {
+            kprintln!("[windows-base] Windows stood still, CranOS starts it again");
+            self.next_try_ns = now;
+            return;
+        }
         let why = match (role, result) {
             (Role::Preparation, result) if stored::is_there() => {
                 // Without a better copy the early one stays, so a person hears nothing about it.

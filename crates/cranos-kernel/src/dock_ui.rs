@@ -78,7 +78,7 @@ impl Program {
 
     fn open(&self) -> UiAction {
         match self {
-            Self::Builtin(id) => UiAction::WinOpen(*id),
+            Self::Builtin(id) => UiAction::open(*id),
             Self::Linux { index, .. } => UiAction::OpenOrResumeContainer(*index),
             Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, dock: false },
         }
@@ -229,7 +229,7 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
         open: false,
         movable: false,
         on_click: Action::new(move || {
-            shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
+            shared.borrow_mut().actions.push(UiAction::dock_click(id));
         }),
     }
 }
@@ -453,7 +453,7 @@ fn dock_groups(shared: &Shared, s: &UiShared) -> Vec<Vec<DockItem>> {
         last.push(DockItem {
             tag: "dock:more".into(),
             name: format!("{hidden} more"),
-            icon: AppIcon::Launcher,
+            icon: AppIcon::More,
             badge: format!("+{hidden}"),
             running: false,
             open: d.dock_overflow_open,
@@ -570,8 +570,9 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
         let label = if window.is_some() { "Close Window" } else { "Quit" };
         let (menu, shared) = (shared, Rc::clone(shared));
         let close = move || {
-            for &host in &hosts {
-                live_window::request_v2_window_close(host);
+            match window {
+                Some(window) => live_window::request_v2_window_close(window),
+                None => live_window::quit_programs(&hosts),
             }
             let mut s = shared.borrow_mut();
             for guest in &guests {
@@ -624,7 +625,7 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
                 } else {
                     String::new()
                 };
-                let click = move || shared.borrow_mut().actions.push(UiAction::WinDockClick(id));
+                let click = move || shared.borrow_mut().actions.push(UiAction::dock_click(id));
                 Command::new(id.name(), click).hint(state)
             }
             Program::Linux { label, .. } | Program::Guest(CommonGuest { label, .. }) => {

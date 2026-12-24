@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
-use crate::vm_snapshot_store::save;
+use crate::vm_snapshot_store::{Expected, save};
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -30,12 +30,9 @@ use crate::svm::{
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
-use cranos_runtime::linux_app::Entry;
-use cranos_runtime::system_config::container_key;
-use cranos_runtime::vfs_bridge::parse_host_path;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
-    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, app_slot, cache_name,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
     cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
     encode_manifest, memory_of_closed_programs, sha256_chunk, verify_disk_chunk,
 };
@@ -158,6 +155,7 @@ impl LiveVmSnapshot {
                         PAGE_2M as usize,
                     );
                 }
+                crate::smp::between_pieces(worker);
             }
         });
         mem::keep_guest_frames(sparse_vm_id, &chunk_frames);
@@ -290,6 +288,7 @@ impl LiveVmSnapshot {
                         );
                     }
                     i += total;
+                    crate::smp::between_pieces(worker);
                 }
             });
         } else {
@@ -467,7 +466,7 @@ pub fn has_base_snapshot(image: &str) -> bool {
 
 /// A base template predates the app and its home volume. It belongs to one image and to the guest
 /// tools of this kernel.
-pub fn load_or_get_base_snapshot_checked(
+pub async fn load_or_get_base_snapshot_checked(
     image: &str,
     expected_image: SnapshotImage,
     mem_mib: usize,
@@ -475,16 +474,22 @@ pub fn load_or_get_base_snapshot_checked(
 ) -> Option<Arc<LiveVmSnapshot>> {
     let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
     let slot = format!("base:{image}");
-    let found = load_checked(&slot, None, expected, None, mem_mib, vcpus);
-    if found.is_none() && REJECTED_IMAGE.swap(false, Ordering::Relaxed) {
+    let old = AtomicBool::new(false);
+    let found = load_checked(&slot, None, expected, None, mem_mib, vcpus, &old).await;
+    if found.is_none() && old.load(Ordering::Relaxed) {
         let _ = crate::vm_snapshot_store::delete_slot(&slot);
         add_old_template(image);
     }
     found
 }
 
-/// Set when the last check met a template of another image or of other guest tools.
-static REJECTED_IMAGE: AtomicBool = AtomicBool::new(false);
+/// Returns true when the RAM has the template of this image for the guest tools of this kernel.
+pub fn base_in_ram(image: &str, expected_image: SnapshotImage, mem_mib: usize, vcpus: u8) -> bool {
+    let expected = expected_image.with_tools(&crate::svm::GUEST_TOOLS);
+    let slot = format!("base:{image}");
+    in_ram(&slot, |manifest| manifest.matches_guest(&slot, expected, None, mem_mib, vcpus)).is_some()
+}
+
 static OLD_TEMPLATES: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 
 pub fn add_old_template(image: &str) {
@@ -508,7 +513,7 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
     Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
 }
 
-pub fn load_or_get_app_snapshot_checked(
+pub async fn load_or_get_app_snapshot_checked(
     app_key: &str,
     program: &str,
     image: SnapshotImage,
@@ -516,45 +521,74 @@ pub fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, Some(program), image, home, mem_mib, vcpus)
+    load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &AtomicBool::new(false)).await
 }
 
-/// Check the manifest even when the slot index or the RAM cache has the right name.
-fn load_checked(
+/// Returns the memory of a program or template from the RAM. The name alone proves nothing.
+fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<LiveVmSnapshot>> {
+    let snap = get_snapshot(&cache_name(slot))?;
+    if accept(&snap.manifest) {
+        return Some(snap);
+    }
+    let _ = delete_snapshot(&snap.name);
+    None
+}
+
+/// Sets `old` when it meets a memory of another image or of other guest tools.
+async fn load_checked(
     slot: &str,
     program: Option<&str>,
     image: SnapshotImage,
     home: Option<u64>,
     mem_mib: usize,
     vcpus: u8,
+    old: &AtomicBool,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let key = cache_name(slot);
-    REJECTED_IMAGE.store(false, Ordering::Relaxed);
     let accept = |manifest: &SnapshotManifest| {
         if manifest.platform.as_ref().is_some_and(|p| p.image != image) {
-            REJECTED_IMAGE.store(true, Ordering::Relaxed);
+            old.store(true, Ordering::Relaxed);
         }
         manifest.matches_guest(slot, image, home, mem_mib, vcpus)
     };
-    if let Some(snap) = get_snapshot(&key) {
-        if accept(&snap.manifest) {
-            return Some(snap);
-        }
-        let _ = delete_snapshot(&key);
+    if let Some(snap) = in_ram(slot, accept) {
+        return Some(snap);
     }
-    let mut snap = crate::vm_snapshot_store::load_snapshot(
-        slot, image.size, home.unwrap_or(0), mem_mib, vcpus, accept,
-    )
-    .or_else(|| {
-        // Nobody deletes this file. A program with a home could continue from it again and again.
-        let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
-        LiveVmSnapshot::from_disk_file(&path, accept).ok()
-    })?;
+    let expected =
+        Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
+    let mut snap = match crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await {
+        Some(snap) => snap,
+        None => {
+            // Nobody deletes this file. A program with a home could continue from it again and again.
+            let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
+            LiveVmSnapshot::from_disk_file(&path, accept).ok()?
+        }
+    };
     if let Some(inner) = Arc::get_mut(&mut snap) {
-        inner.name = key;
+        inner.name = cache_name(slot);
     }
     insert_snapshot(Arc::clone(&snap));
     Some(snap)
+}
+
+/// Tells the person why a program starts new.
+pub fn tell_unreadable(slot: &str) {
+    if let Some(label) = program_label(slot) {
+        tell(format!("CranOS cannot read the saved memory of {label}. It starts new."));
+    }
+}
+
+/// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
+pub fn tell_removed(slot: &str) {
+    if get_snapshot(&cache_name(slot)).is_none()
+        && let Some(label) = program_label(slot)
+    {
+        tell(format!("The disk was not large enough to keep {label}. It starts new next time."));
+    }
+}
+
+fn tell(text: String) {
+    crate::kprintln!("[vm-snapshot] {text}");
+    crate::zygote_bridge::set_notice(text);
 }
 
 /// A start of another program waits this long for the disk copy of a closed one.
@@ -628,11 +662,10 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     let was_there = list.len() < count;
     drop(list);
     if was_there && !save::is_saved(snap.store_key()) {
-        save::cancel(snap.store_key());
+        // The disk can have an older copy. The program must not go back to it.
+        let _ = crate::vm_snapshot_store::forget(snap.store_key());
         if let Some(label) = program_label(snap.store_key()) {
-            let text = format!("The memory was not enough to keep {label}. It starts new next time.");
-            crate::kprintln!("[vm-snapshot] {text}");
-            crate::zygote_bridge::set_notice(text);
+            tell(format!("The memory was not enough to keep {label}. It starts new next time."));
         }
     }
 }
@@ -650,12 +683,7 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let slot = |entry: &Entry| {
-        let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok()?.service_path());
-        let home = home.map(|(volume, path)| format!("/{volume}{path}"));
-        app_slot(&container_key(entry), home.as_deref())
-    };
-    let entry = catalog.iter().find(|entry| slot(entry) == key)?;
+    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
     Some(entry.label.clone())
 }
 
@@ -712,12 +740,13 @@ pub fn status_json() -> String {
         })
         .collect();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"only_in_ram\":{:?},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
         mem::free_guest_ram_bytes(),
         items.join(","),
         saving.join(","),
+        crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
         only_in_ram(),
         store,
     )

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Change, Place as DiskPlace, Seen, names, trash_files};
+use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{Action, ButtonKind};
@@ -76,6 +76,8 @@ pub enum FilesSearch {
 enum Bar {
     /// The Trash loses this number of items for good.
     Delete(usize),
+    /// The target folder has some of the names already. The text says which.
+    Taken(Change, String),
     Said(String),
 }
 
@@ -102,6 +104,8 @@ pub struct FilesUiState {
     rename: Option<(String, String)>,
     level: Level,
     bar: Option<Bar>,
+    /// Items that wait for Paste. A cut item stays in its folder until then.
+    clip: Option<(Way, Vec<Seen>)>,
     /// The change that runs for some time already.
     work: Option<Running>,
     /// Change that runs, and the time when the window saw it first.
@@ -143,6 +147,7 @@ impl Default for FilesUiState {
             rename: None,
             level: Level::Folder,
             bar: None,
+            clip: None,
             work: None,
             work_since: (0, 0),
             closed: None,
@@ -340,8 +345,9 @@ impl FilesUiState {
     }
 
     fn visible(&self) -> impl Iterator<Item = &FsDirEntry> {
-        // Empty Trash deletes hidden files too, so the Trash shows them.
-        self.entries.iter().filter(|e| self.show_hidden || self.level == Level::Trash || !e.name.starts_with('.'))
+        // Empty Trash deletes hidden files too, so the Trash shows them. The rest of a copy takes space.
+        let all = self.show_hidden || self.level == Level::Trash;
+        self.entries.iter().filter(move |e| all || !e.name.starts_with('.') || is_unfinished(&e.name))
     }
 
     /// Action that opens the selected row.
@@ -551,6 +557,11 @@ fn these(count: usize) -> String {
     if count > 1 { format!("{count} Items") } else { String::new() }
 }
 
+/// Command with the number of its items, like "Copy 3 Items".
+fn with_count(command: &str, count: usize) -> String {
+    if count > 1 { format!("{command} {}", these(count)) } else { command.into() }
+}
+
 /// Adds the reason to a block of commands that nobody can use.
 fn with_reason(mut items: Vec<MenuItem>, why: Option<String>) -> Vec<MenuItem> {
     if let Some(why) = why {
@@ -573,13 +584,22 @@ fn item_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
     }
     match state.level {
         Level::Folder => {
+            let closed_here = closed.clone().or_else(|| state.place().and_then(|folder| file_ops::refuses_new(&folder)));
             let why = closed.or_else(|| file_ops::refusal(&places));
             items.push(
                 command(shared, "files:menu:rename", "Rename", start_rename).hint("F2").enabled(why.is_none() && count == 1).into(),
             );
+            let source = places.first().map_or_else(|| state.closed.clone(), |place| file_ops::closed_source(place.vol()));
+            let copy = command(shared, "files:menu:copy", with_count("Copy", count), |s| keep(s, Way::Copy));
+            items.push(copy.hint("Ctrl+C").enabled(source.is_none()).into());
+            let cut = command(shared, "files:menu:cut", with_count("Cut", count), |s| keep(s, Way::Move));
+            items.push(cut.hint("Ctrl+X").enabled(why.is_none() && source.is_none()).into());
+            let double = command(shared, "files:menu:duplicate", with_count("Duplicate", count), duplicate);
+            items.push(double.hint("Ctrl+D").enabled(closed_here.is_none() && source.is_none()).into());
+            items.push(MenuItem::Separator);
             let label = if count > 1 { format!("Move {} to Trash", these(count)) } else { "Move to Trash".into() };
             items.push(command(shared, "files:menu:trash", label, move_to_trash).hint("Del").enabled(why.is_none()).into());
-            with_reason(items, why)
+            with_reason(items, why.or(source))
         }
         Level::Trash => {
             let label = if count > 1 { format!("Put Back {}", these(count)) } else { "Put Back".into() };
@@ -605,7 +625,10 @@ fn space_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
                 None => state.closed.clone(),
             };
             let new = command(shared, "files:menu:new", "New Folder", new_folder).hint("Ctrl+Shift+N").enabled(why.is_none());
-            with_reason(vec![new.into()], why)
+            let clip = state.clip.as_ref();
+            let label = with_count("Paste", clip.map_or(0, |(_, items)| items.len()));
+            let paste = command(shared, "files:menu:paste", label, paste).hint("Ctrl+V").enabled(why.is_none() && clip.is_some());
+            with_reason(vec![new.into(), paste.into()], why)
         }
         Level::Trash => with_reason(vec![empty_command(shared, state.closed.is_none() && !state.entries.is_empty())], state.closed.clone()),
         Level::InTrash => Vec::new(),
@@ -655,6 +678,59 @@ fn move_to_trash(s: &mut UiShared) {
     if !items.is_empty() {
         s.files.begin(Change::Trash { items, date: file_ops::date() });
     }
+}
+
+/// Keeps the selected items for Paste. The disk does not change yet.
+fn keep(s: &mut UiShared, way: Way) {
+    let items = take_chosen(s);
+    let Some(first) = items.first() else { return };
+    let mut why = file_ops::closed_source(first.place.vol());
+    if way == Way::Move {
+        let places: Vec<DiskPlace> = items.iter().map(|item| item.place.clone()).collect();
+        why = why.or_else(|| file_ops::closed(first.place.vol())).or_else(|| file_ops::refusal(&places));
+    }
+    if let Some(why) = why {
+        s.files.bar = Some(Bar::Said(why));
+        return;
+    }
+    let names = ui_kit::counted(items.len(), "item", "items");
+    let done = if way == Way::Copy { "copied" } else { "cut" };
+    s.files.status = format!("{names} {done}. Open a folder and paste.");
+    s.files.clip = Some((way, items));
+}
+
+/// Puts the copied or cut items into the folder of the window.
+fn paste(s: &mut UiShared) {
+    let (Some((way, items)), Some(to)) = (s.files.clip.clone(), s.files.place()) else { return };
+    s.files.begin(Change::Transfer { items, to, way, clash: None, date: file_ops::date() });
+}
+
+/// Makes a second item beside each selected one.
+fn duplicate(s: &mut UiShared) {
+    let (items, Some(to)) = (take_chosen(s), s.files.place()) else { return };
+    if !items.is_empty() {
+        s.files.begin(Change::Transfer { items, to, way: Way::Copy, clash: None, date: file_ops::date() });
+    }
+}
+
+/// Buttons for a folder that has some of the names already.
+fn answers(change: &Change, shared: &UiHandle) -> Vec<(&'static str, String, ButtonKind, Action)> {
+    let Change::Transfer { items, .. } = change else { return Vec::new() };
+    let answer = |answer: Clash| {
+        let mut change = change.clone();
+        if let Change::Transfer { clash, .. } = &mut change {
+            *clash = Some(answer);
+        }
+        edit(shared, move |s| s.files.begin(change.clone()))
+    };
+    let mut buttons = vec![("files:cancel", "Cancel".into(), ButtonKind::Normal, edit(shared, |s| s.files.bar = None))];
+    // Without the only item nothing is left to do. Cancel does the same.
+    if items.len() > 1 {
+        buttons.push(("files:skip", "Skip".into(), ButtonKind::Normal, answer(Clash::Skip)));
+    }
+    buttons.push(("files:replace", "Replace".into(), ButtonKind::Normal, answer(Clash::Replace)));
+    buttons.push(("files:both", "Keep Both".into(), ButtonKind::Primary, answer(Clash::KeepBoth)));
+    buttons
 }
 
 fn put_back(s: &mut UiShared) {
@@ -737,10 +813,18 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
 fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
     let dismiss = || edit(shared, |s| s.files.bar = None);
     if let Some(work) = &state.work {
-        let done = if work.progress.done == 0 { String::new() } else { format!("{} done. ", work.progress.done) };
+        let progress = &work.progress;
+        let size = cranos_shell::files::bytes_text;
+        let done = match (progress.all, progress.done) {
+            (0, 0) => String::new(),
+            (0, done) => format!("{done} done. "),
+            // A file can grow during its copy.
+            (all, _) => format!("{} of {}. ", size(progress.bytes), size(all.max(progress.bytes))),
+        };
         return Some(Notice {
             text: work.doing.into(),
-            detail: format!("{done}{}", work.progress.name),
+            detail: format!("{done}{}", progress.name),
+            part: (progress.all > 0).then(|| progress.bytes as f32 / progress.all as f32),
             buttons: vec![("files:stop", "Stop".into(), ButtonKind::Normal, Action::new(file_ops::stop))],
         });
     }
@@ -752,18 +836,29 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
             Some(Notice {
                 text: format!("Delete {} for good? You cannot bring {} back.", ui_kit::counted(*count, "item", "items"), if one { "it" } else { "them" }),
                 detail: String::new(),
+                part: None,
                 buttons: vec![
                     ("files:keep", "Cancel".into(), ButtonKind::Normal, dismiss()),
                     ("files:delete", "Delete".into(), ButtonKind::Destructive, empty),
                 ],
             })
         }
-        Some(Bar::Said(text)) => {
-            Some(Notice { text: text.clone(), detail: String::new(), buttons: vec![("files:dismiss", "OK".into(), ButtonKind::Normal, dismiss())] })
-        }
+        Some(Bar::Taken(change, text)) => Some(Notice {
+            text: format!("{text}."),
+            detail: "Replace moves the old item to the Trash.".into(),
+            part: None,
+            buttons: answers(change, shared),
+        }),
+        Some(Bar::Said(text)) => Some(Notice {
+            text: text.clone(),
+            detail: String::new(),
+            part: None,
+            buttons: vec![("files:dismiss", "OK".into(), ButtonKind::Normal, dismiss())],
+        }),
         None if state.level == Level::Trash && !state.entries.is_empty() && state.closed.is_none() => Some(Notice {
             text: "Items stay here until you empty the Trash.".into(),
             detail: String::new(),
+            part: None,
             buttons: vec![("files:empty", "Empty Trash...".into(), ButtonKind::Normal, edit(shared, ask_empty))],
         }),
         None => None,
@@ -842,7 +937,7 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
             Item {
                 name: entry.name.clone(),
                 kind: kind_of(media),
-                kind_name: media.category(),
+                kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
                 bytes: (!entry.is_dir).then_some(entry.size),
                 selected: state.selection.has(&entry.name) || (state.selection.names().is_empty() && state.path_of(entry) == state.selected_path),
                 edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name)),
@@ -1114,9 +1209,13 @@ pub fn key(shared: &Rc<RefCell<UiShared>>, key: KeyCode, ctrl: bool, alt: bool, 
         KeyCode::Delete if s.files.level == Level::Folder => move_to_trash(&mut s),
         KeyCode::Char('n' | 'N') if ctrl && shift && s.files.level == Level::Folder => new_folder(&mut s),
         KeyCode::Char('a' | 'A') if ctrl => select_all(&mut s),
+        KeyCode::Char('c' | 'C') if ctrl && s.files.level == Level::Folder => keep(&mut s, Way::Copy),
+        KeyCode::Char('x' | 'X') if ctrl && s.files.level == Level::Folder => keep(&mut s, Way::Move),
+        KeyCode::Char('v' | 'V') if ctrl && s.files.level == Level::Folder => paste(&mut s),
+        KeyCode::Char('d' | 'D') if ctrl && s.files.level == Level::Folder => duplicate(&mut s),
         KeyCode::Escape if s.files.bar.is_some() => s.files.bar = None,
-        // No key answers the question, because the answer deletes files for good.
-        KeyCode::Enter | KeyCode::Char(' ') if matches!(s.files.bar, Some(Bar::Delete(_))) => {}
+        // No key answers these questions. One answer deletes files for good.
+        KeyCode::Enter | KeyCode::Char(' ') if matches!(s.files.bar, Some(Bar::Delete(_) | Bar::Taken(..))) => {}
         _ => return false,
     }
     s.notify();
@@ -1132,6 +1231,13 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         let mine = s.files.waits == Some(report.id);
         let shown = s.desktop.is_visible(AppId::Files);
         let here = s.files.place();
+        // The cut items are at their new place, so nobody can paste them again.
+        if let (Ok(done), Change::Transfer { way: Way::Move, items, .. }) = (&report.result, &report.change)
+            && done.asks.is_empty()
+            && s.files.clip.as_ref().is_some_and(|(way, clip)| *way == Way::Move && clip == items)
+        {
+            s.files.clip = None;
+        }
         if mine {
             s.files.waits = None;
             if let (Ok(done), Some(here)) = (&report.result, &here) {
@@ -1141,7 +1247,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         }
         let text = match report.result {
             Ok(done) => {
-                if mine {
+                if mine && !done.asks.is_empty() {
+                    s.files.bar = Some(Bar::Taken(report.change.clone(), done.message.clone()));
+                } else if mine {
                     s.files.status = done.message.clone();
                 }
                 done.message
@@ -1156,7 +1264,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         if mine && !shown {
             s.desktop.show_toast(text, now);
         }
-        if let Some(here) = here.filter(|here| here.vol() == report.change.vol()) {
+        if let Some(here) = here.filter(|here| report.change.touches(here.vol())) {
             file_ops::ask_look(here, true);
         }
         s.notify();

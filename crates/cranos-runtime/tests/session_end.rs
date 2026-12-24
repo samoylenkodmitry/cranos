@@ -22,7 +22,8 @@ impl Desk {
     }
 
     fn start(&mut self, id: u64, name: &str, way: Way) {
-        self.programs.push(Program { id, name: name.into(), way, alive_ns: self.now, open: true });
+        let (name, alive_ns) = (name.into(), self.now);
+        self.programs.push(Program { id, name, way, alive_ns, open: true, picture: None });
     }
 
     fn program(&mut self, id: u64) -> &mut Program {
@@ -316,6 +317,19 @@ fn a_program_that_comes_back_needs_no_click() {
 }
 
 #[test]
+fn a_program_that_cannot_be_kept_after_all_runs_on() {
+    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: true })]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Save(1)]);
+    // The storage service cannot watch its folder, so a copy has no use.
+    desk.program(1).way = Way::Snapshot { kept: false };
+    assert_eq!(desk.wait(100, 0), []);
+    let view = desk.view();
+    assert!(view.lines[0].contains("cannot ask it to save its work") && view.cancel, "{view:?}");
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+}
+
+#[test]
 fn a_program_that_shows_its_first_window_after_the_request_is_saved() {
     let mut desk = Desk::new(&[(1, "Old", ASKS)]);
     desk.program(1).open = false;
@@ -330,7 +344,7 @@ fn a_program_that_does_not_come_back_needs_a_click_and_saves_its_files() {
     let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: false })]);
     assert_eq!(desk.begin(RESTART, Origin::Person), []);
     assert_eq!(desk.wait(100, 0), []);
-    assert!(desk.view().lines[0].contains("cannot ask it to end"));
+    assert!(desk.view().lines[0].contains("cannot ask it to save its work"));
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
     assert!(desk.view().lines[0].contains("saves its files"));
@@ -441,4 +455,169 @@ fn a_remote_request_reports_a_failed_disk() {
         desk.end.outcome(),
         &Outcome::OutOfTime(vec!["The volume Data did not save every change.".into()])
     );
+}
+
+/// One program that a person quits.
+fn quit(way: Way) -> Desk {
+    let mut desk = Desk::new(&[(1, "Notes", way)]);
+    desk.disks = Disks::Clean;
+    desk
+}
+
+#[test]
+fn a_program_quits_without_a_panel() {
+    let mut desk = quit(ASKS);
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(2, 0), [Step::End(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+    desk.ends(1);
+    assert_eq!(desk.wait(1, 0), [Step::Finish(Goal::Quit)]);
+}
+
+#[test]
+fn a_program_with_a_question_gets_time_for_the_answer() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    assert_eq!(desk.wait(8, 0), []);
+    let view = desk.view();
+    assert_eq!((view.title.as_str(), view.cancel, view.anyway), ("Notes", true, Some("Force Quit")));
+    assert!(view.lines[0].contains("your answer in its window"));
+    // The person answered "Cancel" in the window. No force and no new request follows.
+    assert_eq!(desk.wait(100, 0), [Step::GoOn(1)]);
+    assert!(!desk.end.is_active());
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+}
+
+#[test]
+fn force_quit_needs_a_click() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.wait(8, 0);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+    assert_eq!((desk.view().cancel, desk.view().anyway), (false, None));
+    // The guest gets its time to save, also when it needs longer than the wish to quit lives.
+    assert_eq!(desk.wait(100, 0), []);
+    assert_eq!(desk.view().anyway, Some("Force Quit"));
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+
+    let mut hangs = quit(ASKS);
+    hangs.begin(Goal::Quit, Origin::Person);
+    hangs.wait(10, 1);
+    assert!(hangs.view().lines[0].contains("does not answer"));
+    hangs.end.anyway(hangs.now);
+    assert_eq!(hangs.wait(1, 1), [Step::Write(1)]);
+    assert!(hangs.view().lines[0].contains("time to write its files"));
+    // It stays silent. The first click was enough.
+    assert_eq!(hangs.wait(30, 1), [Step::Stop(1)]);
+}
+
+#[test]
+fn a_program_that_takes_no_request_needs_the_person_at_once() {
+    let mut desk = quit(Way::Snapshot { kept: false });
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), []);
+    assert!(desk.view().lines[0].contains("loses the unsaved work"));
+    assert!(desk.end.cancel().is_empty() && !desk.end.is_active());
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+}
+
+#[test]
+fn a_guest_that_still_saves_is_not_forgotten() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(100, 0), [Step::End(1)]);
+    assert!(desk.end.is_active());
+    assert_eq!(desk.view().anyway, Some("Force Quit"));
+}
+
+/// Each program has a window that the desktop can show.
+fn with_windows(programs: &[(u64, &str, Way)]) -> Desk {
+    let mut desk = Desk::new(programs);
+    desk.programs.iter_mut().for_each(|program| program.picture = Some(1));
+    desk
+}
+
+#[test]
+fn programs_that_stay_open_come_to_the_front_one_by_one() {
+    let mut desk = with_windows(&[(1, "Editor", ASKS), (2, "Browser", ASKS), (3, "Mail", ASKS)]);
+    desk.begin(RESTART, Origin::Person);
+    assert_eq!(desk.wait(2, 0), []);
+    desk.ends(1);
+    assert_eq!(desk.wait(2, 0), [Step::Show(2)], "a program that closes at once stays where it is");
+    assert_eq!(desk.wait(20, 0), [], "the person can bring another window to the front");
+    desk.ends(2);
+    assert_eq!(desk.wait(1, 0), [Step::Show(3)]);
+    assert_eq!(desk.end.cancel(), [Step::GoOn(3)]);
+}
+
+#[test]
+fn the_button_shows_the_next_program() {
+    let mut desk = with_windows(&[(1, "Editor", ASKS), (2, "Browser", ASKS), (3, "Install", Way::Nothing)]);
+    desk.program(3).picture = None;
+    desk.begin(RESTART, Origin::Person);
+    assert_eq!(desk.wait(4, 0), [Step::Show(1)]);
+    assert_eq!(desk.view().show.as_deref(), Some("Browser"));
+    assert_eq!(desk.end.show_next(), Some(2));
+    assert_eq!(desk.wait(4, 0), []);
+    assert_eq!(desk.view().show.as_deref(), Some("Editor"));
+    assert_eq!(desk.end.show_next(), Some(1));
+    desk.ends(2);
+    desk.wait(1, 0);
+    assert_eq!(desk.end.show_next(), Some(1), "the only one that is left");
+    desk.end.anyway(desk.now);
+    desk.wait(1, 0);
+    assert_eq!((desk.end.show_next(), desk.view().show), (None, None), "it saves its work");
+}
+
+#[test]
+fn a_program_that_draws_nothing_after_its_request_does_not_answer() {
+    let mut desk = with_windows(&[(1, "Editor", ASKS), (2, "Browser", ASKS)]);
+    desk.begin(RESTART, Origin::Person);
+    desk.wait(5, 0);
+    desk.program(2).picture = Some(2);
+    desk.wait(4, 0);
+    assert!(desk.view().lines.iter().all(|line| line.contains("has not closed yet")));
+    desk.wait(2, 0);
+    let view = desk.view();
+    assert!(view.lines[0].contains("Editor does not answer"), "{view:?}");
+    assert!(view.lines[1].contains("Browser has not closed yet"), "{view:?}");
+    // It was only slow.
+    desk.program(1).picture = Some(2);
+    desk.wait(1, 0);
+    assert!(desk.view().lines[0].contains("Editor has not closed yet"));
+    assert_eq!(desk.view().anyway, Some("Restart Anyway"));
+}
+
+#[test]
+fn a_program_that_takes_only_the_signal_waits_for_the_person() {
+    let mut desk = with_windows(&[(1, "Browser", Way::Signal)]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), [], "the log must not say that CranOS asked it");
+    assert_eq!(desk.wait(100, 0), [Step::Show(1)]);
+    assert!(desk.view().lines[0].contains("cannot ask it to save its work"));
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+
+    let mut desk = quit(Way::Signal);
+    desk.begin(Goal::Quit, Origin::Person);
+    assert!(desk.view().lines[0].contains("loses the unsaved work"), "at once");
+}
+
+#[test]
+fn the_panel_leaves_the_window_with_the_question_free() {
+    let desk = Area { x: 12.0, y: 40.0, w: 1896.0, h: 960.0 };
+    let corner = |x, y, w, h| panel_corner(desk, (344.0, 115.0), Some(Area { x, y, w, h }));
+    let usual = (1564.0, 40.0);
+    assert_eq!(panel_corner(desk, (344.0, 115.0), None), usual);
+    assert_eq!(corner(400.0, 136.0, 1120.0, 763.0), usual);
+    assert_eq!(corner(700.0, 40.0, 1200.0, 700.0), (12.0, 40.0));
+    assert_eq!(corner(0.0, 0.0, 1920.0, 700.0), (1564.0, 885.0));
+    assert_eq!(corner(600.0, 0.0, 1320.0, 1080.0), (12.0, 40.0));
+    assert_eq!(corner(0.0, 0.0, 1920.0, 1080.0), usual, "a window over the whole screen");
 }

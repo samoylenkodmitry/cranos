@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from build import CHROME_TYPES, LINK_DEFAULTS, LINK_ENTRY, build_compositor
+from build import CHROME_TYPES, LINK_DEFAULTS, LINK_ENTRY, MESSAGE_SERVICE, build_compositor, build_notify
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
@@ -25,7 +25,9 @@ IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
 STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
-DYNAMIC = ("x11", "wl_headless")
+# Each one goes into an image that has the second file.
+BUS = "usr/bin/dbus-daemon"
+DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS}
 # Each file of the image with its source. An image without the last entry does not get the file.
 SCRIPTS = {
     "launch.sh": ("launch.sh", "launch.sh"),
@@ -38,7 +40,7 @@ SCRIPTS = {
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
 # launch.sh gives this file to an image with the font settings of an earlier builder.
-TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh")}
+TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh"), "cranos/bus.conf": ("bus.conf", BUS)}
 # A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
 # of CranOS for links.
 LINKS = {
@@ -52,6 +54,7 @@ MARKERS = {
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
     "etc/cran-init-v1": "cranos_init",
     "etc/cran-restored-windows-v1": "wl_headless",
+    "etc/cran-x11-randr-v1": "x11",
 }
 FLAGS = ("-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-s")
 
@@ -70,6 +73,7 @@ def compile_tools(temp):
     run("cc", *FLAGS, "-static", "-Wl,--gc-sections", "cranos_tools.c", *objects, "-o", temp / "cranos_tools")
     run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
     build_compositor(temp, FLAGS)
+    build_notify(temp, FLAGS)
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:
@@ -93,9 +97,9 @@ def entries(programs):
         files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)
         if name != "guest_tools":
             lines.append(f"{path} {'launch.sh' if name == 'xdg_open' else name}")
-    for name in DYNAMIC:
+    for name, need in DYNAMIC.items():
         files[f"tools/{name}"] = (programs[name], 0o100755)
-        lines.append(f"{name} {name} test")
+        lines.append(f"{name} {need} test")
     for path, (source, need) in SCRIPTS.items():
         files[f"tools/{path}"] = ((HERE / source).read_bytes(), 0o100755)
         lines.append(f"{path} {need}")
@@ -108,6 +112,9 @@ def entries(programs):
     for path, text in LINKS.items():
         files[f"tools/{path}"] = (text.encode(), 0o100644)
         lines.append(f"{path} launch.sh")
+    service = "cranos/bus/org.freedesktop.Notifications.service"
+    files[f"tools/{service}"] = (MESSAGE_SERVICE.encode(), 0o100644)
+    lines.append(f"{service} {BUS}")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

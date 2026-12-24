@@ -1,11 +1,15 @@
 #![no_std]
 extern crate alloc;
+pub mod acpi_events;
+pub mod acpi_fields;
 pub mod acpi_sleep;
 pub mod ap_service;
 pub mod app_model;
 pub mod application;
 pub mod audio;
 pub mod bar1_console;
+pub mod battery;
+pub mod brightness;
 pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
@@ -60,6 +64,7 @@ pub mod guest_user;
 pub mod hid_mouse;
 pub mod home_mark;
 pub mod hotkeys;
+pub mod idle;
 pub mod image_lease;
 pub mod installer;
 pub mod intent;
@@ -70,6 +75,7 @@ pub mod kernel_guest;
 pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
+pub mod lock;
 #[cfg(all(
     any(
         target_os = "zkvm",
@@ -82,6 +88,7 @@ pub mod memory_check;
 pub mod mp_table;
 pub mod net_iface;
 pub mod net_tasks;
+pub mod notices;
 pub mod npt_plan;
 pub mod nvme_recovery;
 pub mod pci_passthrough;

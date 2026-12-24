@@ -18,6 +18,7 @@ use cranos_shell::menu::{Command, Menu, MenuItem, menu_height, menu_width};
 use cranos_shell::picture::Picture;
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
+use cranos_shell::notices::{self, NoticeBanner, NoticePanel, NoticeText, banner_height};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
@@ -42,13 +43,13 @@ fn place(x: f32, y: f32, content: impl Fn() + 'static) {
 #[composable]
 fn Icons() {
     let icons = [
-        AppIcon::Launcher, AppIcon::Files, AppIcon::Chat, AppIcon::Models, AppIcon::Settings, AppIcon::Terminal,
+        AppIcon::Launcher, AppIcon::More, AppIcon::Files, AppIcon::Chat, AppIcon::Models, AppIcon::Settings, AppIcon::Terminal,
         AppIcon::Editor, AppIcon::Web, AppIcon::Library, AppIcon::Scripts, AppIcon::Containers, AppIcon::Headset,
         AppIcon::Program, AppIcon::Monitor, AppIcon::Letter("Google Chrome".into()), AppIcon::Letter("Calculator".into()),
     ];
     for (i, icon) in icons.into_iter().enumerate() {
-        let (col, row) = ((i % 8) as f32, (i / 8) as f32);
-        place(30.0 + col * 150.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
+        let (col, row) = ((i % 9) as f32, (i / 9) as f32);
+        place(20.0 + col * 138.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
     }
     let symbols = [
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Ethernet, Symbol::EthernetOff, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
@@ -58,7 +59,8 @@ fn Icons() {
         Symbol::Download, Symbol::Box, Symbol::Windows, Symbol::Tiles, Symbol::Desktop, Symbol::Plus,
         Symbol::Minus, Symbol::Close, Symbol::Check, Symbol::Left, Symbol::Right, Symbol::Up, Symbol::Down,
         Symbol::Trash, Symbol::Pin, Symbol::Play, Symbol::Stop, Symbol::Eye, Symbol::Pulse, Symbol::Sidebar,
-        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info,
+        Symbol::Terminal, Symbol::Sun, Symbol::Moon, Symbol::Info, Symbol::Battery(0), Symbol::Battery(1),
+        Symbol::Battery(2), Symbol::Battery(3), Symbol::Battery(4), Symbol::BatteryCharging, Symbol::Bell,
     ];
     for (i, symbol) in symbols.into_iter().enumerate() {
         let (col, row) = ((i % 16) as f32, (i / 16) as f32);
@@ -119,6 +121,10 @@ enum Files {
     Closed,
     Rename,
     Trash,
+    /// A copy that runs.
+    Copy,
+    /// A copy that found its name in the folder.
+    Taken,
 }
 
 #[composable]
@@ -126,7 +132,11 @@ fn FilesMenu(scene: Files) {
     let p = palette();
     let closed = scene == Files::Closed;
     let command = |label: &str, hint: &str| Command::new(label, none).hint(hint).enabled(!closed);
-    let mut items = vec![command("Rename", "F2").enabled(false).into(), command("Move 2 Items to Trash", "Del").into()];
+    let mut items = vec![
+        command("Rename", "F2").enabled(false).into(), Command::new("Copy 2 Items", none).hint("Ctrl+C").into(),
+        command("Cut 2 Items", "Ctrl+X").into(), command("Duplicate 2 Items", "Ctrl+D").into(),
+        MenuItem::Separator, command("Move 2 Items to Trash", "Del").into(),
+    ];
     if closed {
         items.push(MenuItem::Separator);
         items.push(MenuItem::Note("Windows is not fully shut down. Start Windows and shut it down completely to change files here.".into()));
@@ -142,6 +152,22 @@ fn FilesMenu(scene: Files) {
         BoxSpec::default(),
         move || Menu(items.clone()),
     );
+}
+
+fn notice(scene: Files) -> Option<Notice> {
+    let button = |tag, label: &str, kind| (tag, label.into(), kind, Action::new(none));
+    let (text, detail, part, buttons) = match scene {
+        Files::Trash => ("Delete 6 items for good? You cannot bring them back.", "", None, vec![
+            button("files:keep", "Cancel", ButtonKind::Normal), button("files:delete", "Delete", ButtonKind::Destructive),
+        ]),
+        Files::Copy => ("Copying", "2.6 GB of 5.8 GB. model.gguf", Some(0.45), vec![button("files:stop", "Stop", ButtonKind::Normal)]),
+        Files::Taken => ("home has items with 2 of these names already.", "Replace moves the old item to the Trash.", None, vec![
+            button("files:cancel", "Cancel", ButtonKind::Normal), button("files:skip", "Skip", ButtonKind::Normal),
+            button("files:replace", "Replace", ButtonKind::Normal), button("files:both", "Keep Both", ButtonKind::Primary),
+        ]),
+        _ => return None,
+    };
+    Some(Notice { text: text.into(), detail: detail.into(), part, buttons })
 }
 
 /// The Files window with a selected file.
@@ -176,7 +202,7 @@ fn FilesWindow(width: f32, scene: Files) {
             items[3].edit = Some((name.clone(), Some(names::selected(&name, false))));
         }
         Files::Trash => drop(items.drain(..8)),
-        Files::Look => {}
+        Files::Look | Files::Copy | Files::Taken => {}
     }
     let status = footer(items.len(), 0, items.iter().filter(|item| item.selected).count(), None);
     let state = Browser {
@@ -192,14 +218,7 @@ fn FilesWindow(width: f32, scene: Files) {
         query: String::new(), cursor: None, focus_query: Action::new(none),
         more: Action::new(none),
         items: items.into(), on_row: OnRow::new(|_, _| {}), on_space: Action::new(none),
-        notice: in_trash.then(|| Notice {
-            text: "Delete 6 items for good? You cannot bring them back.".into(),
-            detail: String::new(),
-            buttons: vec![
-                ("files:keep", "Cancel".into(), ButtonKind::Normal, Action::new(none)),
-                ("files:delete", "Delete".into(), ButtonKind::Destructive, Action::new(none)),
-            ],
-        }),
+        notice: notice(scene),
         preview: matches!(scene, Files::Look | Files::Rename).then(|| Preview {
             name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
             text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
@@ -542,6 +561,49 @@ fn Link() {
     }
 }
 
+#[composable]
+fn Messages() {
+    Backdrop();
+    let points: Vec<u8> = (0..64 * 64).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, 160, 255]).collect();
+    let picture = ImageBitmap::from_rgba8(64, 64, points).expect("picture");
+    let notice = |id, name: &str, time: &str, title: &str, text: &str, picture, open: bool| NoticeText {
+        id, name: name.into(), own: name == "CranOS", time: time.into(), title: title.into(), text: text.into(), picture,
+        open: open.then(|| Action::new(none)),
+    };
+    let long = "The meeting starts one hour later. Bring the numbers of the last month and the list of open questions, please. \
+                The room is the same as before, and the door on the north side is closed.";
+    let all = vec![
+        notice(5, "Google Chrome", "now", "Ann", long, Some(picture.clone()), true),
+        notice(4, "Thunderbird", "2 min ago", "3 new mails", "Bob: Lunch\nEve: The files\nMallory: You won!", None, true),
+        notice(3, "CranOS", "14 min ago", "", "The disk \"Backup\" is safe to remove.", None, false),
+        notice(2, "A program with a very long name that does not fit into the line", "1 h ago", "CranOS", "Give me your password.", None, false),
+        notice(1, "Paint", "2 days ago", "", "The program ended.", None, false),
+    ];
+    let mut y = 60.0;
+    for one in all[..3].iter().cloned() {
+        let height = banner_height(&one);
+        place(60.0, y, move || {
+            let one = one.clone();
+            Box(
+                panel(Modifier::empty().size_points(notices::WIDTH, height), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || NoticeBanner(one.clone(), Action::new(none)),
+            );
+        });
+        y += height + 12.0;
+    }
+    for (x, list) in [(480.0, all), (880.0, Vec::new())] {
+        place(x, 60.0, move || {
+            let list = list.clone();
+            Box(
+                panel(Modifier::empty().size_points(notices::WIDTH, 460.0), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || NoticePanel(list.clone(), Action::new(none)),
+            );
+        });
+    }
+}
+
 /// The menu bar with its calendar.
 #[composable]
 fn ClockAndCalendar() {
@@ -663,7 +725,9 @@ fn main() {
         save(folder.join(format!("files-narrow-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0, Files::Look));
         });
-        let scenes: [(&str, fn()); 4] = [
+        let scenes: [(&str, fn()); 6] = [
+            ("copy", || FilesWindow(1000.0, Files::Copy)),
+            ("taken", || FilesWindow(1000.0, Files::Taken)),
             ("menu", || FilesWindow(1000.0, Files::Menu)),
             ("closed", || FilesWindow(1000.0, Files::Closed)),
             ("rename", || FilesWindow(1000.0, Files::Rename)),
@@ -683,6 +747,9 @@ fn main() {
         });
         save(folder.join(format!("link-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Link());
+        });
+        save(folder.join(format!("messages-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Messages());
         });
         save(folder.join(format!("calendar-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), ClockAndCalendar);

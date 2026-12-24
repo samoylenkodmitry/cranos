@@ -971,6 +971,7 @@ static void prewarm_base_runtime(void) {
         "/usr/lib/libX11.so.6",
         "/usr/lib/libXtst.so.6",
         "/usr/lib/libXdamage.so.1",
+        "/usr/lib/libXrandr.so.2",
         "/usr/lib/libxcb.so.1",
     };
     const size_t buf_sz = 65536U;

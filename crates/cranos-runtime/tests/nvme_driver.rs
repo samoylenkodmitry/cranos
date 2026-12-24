@@ -34,7 +34,7 @@ mod queue;
 mod sync;
 use blk_channel::{ApBlkChannel, Request};
 use controller::NvmeController;
-use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+use disk::{OpenDisk, read_bytes, read_bytes_phys};
 use guest_volume::Volume;
 use svm_mmio::GuestDiskFile;
 use job::Job;
@@ -536,6 +536,12 @@ fn transfer(disk: &OpenDisk, at: usize, data: &mut [u8], write: bool) -> (Result
         background::poll();
         device().now += MS / 4;
     }
+}
+
+fn write_bytes(index: usize, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+    let mut disk = OpenDisk::new(index)?;
+    disk.write(offset, data)?;
+    disk.flush()
 }
 
 /// A write of a page and its flush.

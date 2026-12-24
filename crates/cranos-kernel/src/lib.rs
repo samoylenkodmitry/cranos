@@ -8,10 +8,13 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod battery;
 mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;
+mod brightness;
+mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
@@ -65,12 +68,14 @@ mod iommu;
 mod iso9660;
 mod kvm;
 mod llm_session;
+mod lock_screen;
 mod mem;
 mod memory_check;
 mod net;
 mod net_tasks;
 mod npt;
 mod ntfs;
+mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
@@ -162,6 +167,8 @@ use core::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
+use cranos_runtime::acpi_events::Event;
+use cranos_runtime::idle::Idle;
 use cranos_runtime::session_end::{Goal, Origin};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
@@ -221,7 +228,8 @@ trait InteractiveHost {
     fn pointer_move(&mut self, x: f32, y: f32) -> bool;
     fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool;
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool;
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool;
+    /// `shortcut` is the same key with its Latin letter.
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool;
 }
 
 impl InteractiveHost for CranposeHost {
@@ -240,8 +248,8 @@ impl InteractiveHost for CranposeHost {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         CranposeHost::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        CranposeHost::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        CranposeHost::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -262,8 +270,8 @@ impl InteractiveHost for demo_host::DemoSession {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         demo_host::DemoSession::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        demo_host::DemoSession::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        demo_host::DemoSession::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -284,8 +292,8 @@ impl InteractiveHost for wgpu_host::CranposeWgpuHost {
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
         wgpu_host::CranposeWgpuHost::pointer_wheel(self, dx, dy, uptime_ms)
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
-        wgpu_host::CranposeWgpuHost::key_event(self, key, event_type)
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
+        wgpu_host::CranposeWgpuHost::key_event(self, key, shortcut, event_type)
     }
 }
 
@@ -302,7 +310,7 @@ enum RoutedInput {
 #[allow(clippy::too_many_arguments)]
 fn route_host_input<H: InteractiveHost>(
     host: &mut H,
-    ev: InputEvent,
+    keyed: &input::KeyedEvent,
     fb_w: u32,
     fb_h: u32,
     ui_scale: f32,
@@ -311,7 +319,7 @@ fn route_host_input<H: InteractiveHost>(
     cursor_moved: &mut bool,
     pointer_dirty: &mut bool,
 ) -> RoutedInput {
-    match ev {
+    match keyed.event {
         InputEvent::MouseMove { dx, dy } => {
             *cursor_x = (*cursor_x + dx as f32).clamp(0.0, (fb_w - 1) as f32);
             *cursor_y = (*cursor_y + dy as f32).clamp(0.0, (fb_h - 1) as f32);
@@ -383,14 +391,14 @@ fn route_host_input<H: InteractiveHost>(
                 alt,
                 meta: cur.meta,
             });
-            if host.key_event(key, KeyEventType::KeyDown) {
+            if host.key_event(key, keyed.shortcut(key), KeyEventType::KeyDown) {
                 RoutedInput::Consumed(true)
             } else {
                 RoutedInput::UnhandledKeyDown { key, ctrl, alt }
             }
         }
         InputEvent::KeyUp { key } => {
-            RoutedInput::Consumed(host.key_event(key, KeyEventType::KeyUp))
+            RoutedInput::Consumed(host.key_event(key, keyed.shortcut(key), KeyEventType::KeyUp))
         }
     }
 }
@@ -409,6 +417,33 @@ fn render_cranpose_frame(
         live_window::presented();
     }
     painted
+}
+
+/// Opens or closes the lock screen or the black picture over the desktop. Returns `true` after a change.
+fn sync_cover(
+    cover: &mut Option<lock_screen::Cover>,
+    ui: &mut CranposeHost,
+    fb: &fb::Framebuffer,
+    ui_scale: f32,
+    fonts: &[&'static [u8]],
+    dark: bool,
+) -> bool {
+    let shown = dark || lock_screen::is_shown();
+    if shown == cover.is_some() {
+        return false;
+    }
+    if shown {
+        // A click that began on the desktop ends here. Events from before the lock reach nobody.
+        for button in [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle] {
+            ui.pointer_button(button, false);
+        }
+        while input::pop().is_some() {}
+    }
+    input::stop_repeat();
+    keyboard::apply();
+    *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts, dark));
+    ui.set_hidden(shown);
+    true
 }
 
 /// `GET /desktop/controls`: the visible controls, front to back, in desktop units.
@@ -472,11 +507,14 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         net::poll();
         vr_host::poll();
         let mut exit = false;
-        while let Some(ev) = input::pop() {
-            match ev {
+        while let Some(keyed) = input::pop_key(polled_ns) {
+            match keyed.event {
+                // The key that opened the picture can still be down.
+                InputEvent::KeyDown { .. } if keyed.repeat => {}
                 InputEvent::KeyDown { .. }
                 | InputEvent::MouseButton { pressed: true, .. } => {
                     exit = true;
@@ -1142,6 +1180,16 @@ enum KeyReader {
     Nobody,
 }
 
+/// Return opens, sends and presses only once, like Space on a control with the ring. In the editor Return
+/// makes a new line for each repeat.
+fn takes_repeat(s: &ui::UiShared, key: KeyCode) -> bool {
+    match key {
+        KeyCode::Enter => s.desktop.active_input == desktop::InputTarget::EditorBody,
+        KeyCode::Char(' ') => !cranpose_ui::keyboard_focus_visible(),
+        _ => true,
+    }
+}
+
 /// Finds the reader of `key`.
 ///
 /// Cranpose would move its own focus with an arrow key. It would press the control that the Tab key
@@ -1191,6 +1239,30 @@ fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::Wi
 
 fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
     ui.raise_window_matching(|title, state| is_builtin_window(id, title, state))
+}
+
+/// Opens the window of a built-in app and brings it to the front.
+fn open_builtin_window(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
+    let opened = {
+        let mut s = shared.borrow_mut();
+        let opened = s.desktop.open_or_focus(id);
+        s.notify();
+        opened
+    };
+    if opened {
+        let _ = raise_builtin_window(ui, id);
+    }
+}
+
+/// Opens the page with all containers in the common window of the guests.
+fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>) {
+    live_window::show_containers();
+    {
+        let mut s = shared.borrow_mut();
+        s.desktop.bring_to_front(desktop::AppId::Guest);
+        s.notify();
+    }
+    let _ = raise_builtin_window(ui, desktop::AppId::Guest);
 }
 
 fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
@@ -1371,12 +1443,7 @@ impl BootAutostart {
                             res,
                             now / 1_000_000
                         );
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(ui, desktop::AppId::Guest);
+                        open_builtin_window(ui, shared, desktop::AppId::Guest);
                         triggered_render = true;
                     }
                 }
@@ -1871,11 +1938,11 @@ impl InteractiveHost for ExternalHost {
             Self::Gpu(h) => h.pointer_wheel(dx, dy, uptime_ms),
         }
     }
-    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
+    fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
         match self {
-            Self::Cpu(h) => h.key_event(key, event_type),
+            Self::Cpu(h) => h.key_event(key, shortcut, event_type),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(h) => h.key_event(key, event_type),
+            Self::Gpu(h) => h.key_event(key, shortcut, event_type),
         }
     }
 }
@@ -1955,11 +2022,12 @@ fn run_external_app(
     loop {
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         let mut pointer_dirty = false;
-        while let Some(ev) = input::pop() {
+        while let Some(keyed) = input::pop_key(polled_ns) {
             let _ = route_host_input(
                 &mut host,
-                ev,
+                &keyed,
                 hw_fb.width,
                 hw_fb.height,
                 ui_scale,
@@ -2182,6 +2250,7 @@ fn kernel_main(
     if esp_vols > 0 {
         persist::auto_load_if_present();
         system_config::restore();
+        lock_screen::restore();
         tasks::restore();
         interactive::restore();
         native::restore();
@@ -2438,7 +2507,10 @@ fn kernel_main(
     }
 
     trace.mark("ui_tests");
-    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    let mut cover = None;
+    let (mut idle, mut dark) = (Idle::new(), false);
+    sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, idle.is_dark());
+    repaint_full_cranpose(cover.as_mut().map_or(&mut ui, lock_screen::Cover::host), &mut hw_fb, cursor_moved);
     trace.mark("frame");
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
@@ -2543,13 +2615,15 @@ fn kernel_main(
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     // The panel of a restart on the screen.
-    let mut end_view = None;
+    let mut end_panels = Vec::new();
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
     let mut last_temp_disk_rev = svm_uefi::temp_disk_revision();
     let mut check_windows_notices = true;
     let mut last_net_rev = net::interfaces_revision();
+    buttons::init();
+    let mut brightness_key = None;
     let mut last_host_diag = if power::snapshot().is_hypervisor {
         ui.debug_summary()
     } else {
@@ -2585,6 +2659,7 @@ fn kernel_main(
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
+        let polled_ns = cpu::now_nanos();
         // Start DHCP + BootAutostart (including GPU-service pre-warm) as soon as core
         // NVMe/SATA volumes, audio, and wired Ethernet are up, overlapping them with slow
         // xHCI USB enumeration and Wi-Fi firmware load. Keep external API/VR listeners gated
@@ -3134,9 +3209,10 @@ fn kernel_main(
                             .and_then(|a| desktop::AppId::parse(&a));
                         let surface = tools::extract_json_u64(&payload, "surface_id").unwrap_or(0);
                         if app_opt == Some(desktop::AppId::Guest)
-                            && surface != live_window::surface()
                             // Only a focus request may name a guest behind the current one.
-                            && !(act == "focus" && live_window::focus_surface(surface))
+                            && !(act == "focus" && live_window::focus_session(surface))
+                            && surface != live_window::surface()
+                            && surface != live_window::common_surface()
                         {
                             net::finish_http_response(conn_idx, "409 Conflict", "application/json",
                                 br#"{"error":"missing or expired surface_id"}"#);
@@ -3146,9 +3222,12 @@ fn kernel_main(
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
                                     refresh_app_open_state(&shared, id);
+                                    if id == desktop::AppId::Guest && surface == 0 {
+                                        open_containers(&mut ui, &shared);
+                                    } else {
+                                        open_builtin_window(&mut ui, &shared, id);
+                                    }
                                     let mut s = shared.borrow_mut();
-                                    s.desktop.open_or_focus(id);
-                                    let _ = raise_builtin_window(&mut ui, id);
                                     if let (Some(x), Some(y), Some(w), Some(h)) = (
                                         tools::extract_json_u64(&payload, "x"),
                                         tools::extract_json_u64(&payload, "y"),
@@ -3160,12 +3239,13 @@ fn kernel_main(
                                     s.notify();
                                 }
                             }
-                            "close" => {
+                            "close" | "quit" => {
                                 if let Some(id) = app_opt {
+                                    let close = if act == "quit" { live_window::quit } else { live_window::close };
                                     let mut s = shared.borrow_mut();
-                                    if id != desktop::AppId::Guest
-                                        || !live_window::close_and_show_next(live_window::surface())
-                                    {
+                                    if id == desktop::AppId::Guest && surface != 0 {
+                                        live_window::close_and_show_next(surface, close);
+                                    } else {
                                         s.desktop.close(id);
                                     }
                                     s.notify();
@@ -3409,7 +3489,8 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::DesktopControls { conn_idx } => {
                     // List what is on the screen, not what the last request changed.
-                    render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+                    let ui = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                    render_cranpose_frame(ui, &mut hw_fb, cursor_moved);
                     let body = controls_json(&ui.controls());
                     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                 }
@@ -4213,7 +4294,7 @@ fn kernel_main(
         if let Some(ws) = live_window::take_pending_guest_raise() {
             let _ = ui.raise_window_by_state(ws);
         }
-        let v2_active_wid = if !shared.borrow().desktop.has_popover() {
+        let v2_active_wid = if cover.is_none() && !shared.borrow().desktop.has_popover() {
             ui.top_normal_window()
                 .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
                 .and_then(|wid| {
@@ -4230,9 +4311,8 @@ fn kernel_main(
         };
         let now_guest_target = if let Some(v2_wid) = v2_active_wid {
             Some(v2_wid)
-        } else if ui
-            .active_window_state()
-            .is_some_and(live_window::is_dedicated_guest_window)
+        } else if cover.is_none()
+            && ui.active_window_state().is_some_and(live_window::is_dedicated_guest_window)
             && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
             && !shared.borrow().desktop.has_popover()
         {
@@ -4261,8 +4341,9 @@ fn kernel_main(
         }
         let mut first_action = None;
         let mut pointer_dirty = false;
-        while let Some((ev, usage)) = input::pop_key() {
-            let guest_key = input::guest_key(ev, usage);
+        while let Some(keyed) = input::pop_key(polled_ns) {
+            let (ev, repeat) = (keyed.event, keyed.repeat);
+            let guest_key = input::guest_key(&keyed);
             let key_code = guest_key.as_ref().map_or(0, |key| key.id());
             if first_action.is_none()
                 && matches!(
@@ -4273,6 +4354,32 @@ fn kernel_main(
                 first_action = Some(cranos_boot_info::timing::stamp());
             }
             watchdog_activity_ns = cpu::now_nanos();
+            // The first key or click only turns the display on.
+            let presses = matches!(ev, InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. });
+            if idle.used(cpu::now_nanos()) && presses {
+                input::stop_repeat();
+                continue;
+            }
+            if let Some(cover) = &mut cover {
+                if cover.takes(&keyed) {
+                    input_triggered_render = true;
+                    continue;
+                }
+                if let RoutedInput::Consumed(true) | RoutedInput::WheelConsumed(true) = route_host_input(
+                    cover.host(),
+                    &keyed,
+                    boot_info.fb.width,
+                    boot_info.fb.height,
+                    ui_scale,
+                    &mut cursor_x,
+                    &mut cursor_y,
+                    &mut cursor_moved,
+                    &mut pointer_dirty,
+                ) {
+                    input_triggered_render = true;
+                }
+                continue;
+            }
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
                 if matches!(
@@ -4293,7 +4400,7 @@ fn kernel_main(
                 }
                 match route_host_input(
                     d_ui,
-                    ev,
+                    &keyed,
                     boot_info.fb.width,
                     boot_info.fb.height,
                     ui_scale,
@@ -4323,7 +4430,8 @@ fn kernel_main(
                     let next = match asked {
                         Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
                         None if session_end::is_active() => {
-                            Some(UiAction::EndAnyway).filter(|_| !delete_was_held && session_end::panel_was_read())
+                            let next = UiAction::EndAnyway(session_end::SESSION);
+                            Some(next).filter(|_| !delete_was_held && session_end::panel_was_read())
                         }
                         None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
                     };
@@ -4343,6 +4451,9 @@ fn kernel_main(
                 }
                 let recording_hk = shared.borrow().hotkey_recording_id.clone();
                 if let Some(rec_id) = recording_hk {
+                    if repeat {
+                        continue;
+                    }
                     if key == KeyCode::Escape {
                         shared.borrow_mut().actions.push(UiAction::HotkeyCancelRecord);
                         input_triggered_render = true;
@@ -4421,6 +4532,10 @@ fn kernel_main(
                     let matched = system_config::effective_hotkeys()
                         .into_iter()
                         .find(|h| h.chord.matches(mods, &key_tok));
+                    // The press of a repeat can be the end of the record of this shortcut.
+                    if matched.is_some() && repeat && !key_tracker.is_held(key_code) {
+                        continue;
+                    }
                     if let Some(binding) = matched {
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
@@ -4452,6 +4567,9 @@ fn kernel_main(
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::SwitchKeyboard => {
                                     input::next_layout();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::LockScreen => {
+                                    s.actions.push(UiAction::LockScreen);
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
                                     s.actions.push(UiAction::WinOpen(
@@ -4571,6 +4689,7 @@ fn kernel_main(
             }
             // The open launcher takes the keys before every window.
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev
+                && !(repeat && key == KeyCode::Enter)
                 && launcher::key(&shared, key, shift, ctrl, alt)
             {
                 input_triggered_render = true;
@@ -4605,6 +4724,15 @@ fn kernel_main(
                 {
                     continue;
                 }
+            }
+            if let InputEvent::KeyDown { key, .. } = ev
+                && repeat
+                && !takes_repeat(&shared.borrow(), key)
+            {
+                continue;
+            }
+            if let InputEvent::ModifiersChanged { .. } = ev {
+                live_window::change_modifiers(ui.pressed_window_state().is_some());
             }
             if let InputEvent::KeyDown {
                 key: KeyCode::Char('t' | 'T'),
@@ -4677,7 +4805,7 @@ fn kernel_main(
                 InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => RoutedInput::Consumed(false),
                 _ => route_host_input(
                     &mut ui,
-                    ev,
+                    &keyed,
                     boot_info.fb.width,
                     boot_info.fb.height,
                     ui_scale,
@@ -4726,11 +4854,14 @@ fn kernel_main(
                         )
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
-                    match key {
+                    let moves = matches!(key, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown);
+                    // A field gets the typed letter. The shortcuts below compare the Latin one.
+                    match keyed.shortcut(key) {
                         // Files knows Enter and Escape for a name.
-                        _ if files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
+                        _ if (moves || !repeat) && files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
                         // The field with the focus comes first. The page gets Home and End only without one.
                         _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
+                        _ if repeat && !moves => {}
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
@@ -4920,14 +5051,14 @@ fn kernel_main(
         if pointer_dirty {
             let lx = cursor_x / ui_scale;
             let ly = cursor_y / ui_scale;
+            let top_ui = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
             #[cfg(feature = "desktop-demo")]
-            let moved_dirty = if let Some(ref mut d_ui) = demo_ui {
-                d_ui.pointer_move(lx, ly)
-            } else {
-                ui.pointer_move(lx, ly)
+            let moved_dirty = match &mut demo_ui {
+                Some(demo) if !lock_screen::is_shown() => demo.pointer_move(lx, ly),
+                _ => top_ui.pointer_move(lx, ly),
             };
             #[cfg(not(feature = "desktop-demo"))]
-            let moved_dirty = ui.pointer_move(lx, ly);
+            let moved_dirty = top_ui.pointer_move(lx, ly);
             input_triggered_render |= moved_dirty;
         }
         if cursor_moved || fb::is_live_cursor_active() {
@@ -5769,31 +5900,31 @@ fn kernel_main(
                 }
                 UiAction::WinOpen(id) => {
                     refresh_app_open_state(&shared, id);
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.open_or_focus(id);
-                        s.notify();
+                    open_builtin_window(&mut ui, &shared, id);
+                }
+                UiAction::ShowContainers { dock } => {
+                    let id = desktop::AppId::Guest;
+                    let top = ui
+                        .top_normal_window()
+                        .is_some_and(|(title, state)| is_builtin_window(id, title, state));
+                    if live_window::shows_guest() || !(dock && top && shared.borrow().desktop.is_focused(id)) {
+                        open_containers(&mut ui, &shared);
+                    } else {
+                        shared.borrow_mut().actions.push(UiAction::WinMinimize(id));
                     }
-                    let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinDockClick(id) => {
                     refresh_app_open_state(&shared, id);
                     let top_builtin = ui
                         .top_normal_window()
                         .is_some_and(|(title, state)| is_builtin_window(id, title, state));
-                    let now_focused = {
+                    if shared.borrow().desktop.is_focused(id) && top_builtin {
                         let mut s = shared.borrow_mut();
-                        if s.desktop.is_focused(id) && top_builtin {
-                            s.desktop.minimize(id);
-                            s.desktop.close_popovers();
-                        } else {
-                            s.desktop.open_or_focus(id);
-                        }
+                        s.desktop.minimize(id);
+                        s.desktop.close_popovers();
                         s.notify();
-                        s.desktop.is_focused(id)
-                    };
-                    if now_focused {
-                        let _ = raise_builtin_window(&mut ui, id);
+                    } else {
+                        open_builtin_window(&mut ui, &shared, id);
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
@@ -5802,13 +5933,7 @@ fn kernel_main(
                         && let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.launcher = None;
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
                     let result = tools::start_guest(entry, temporary);
@@ -5831,13 +5956,7 @@ fn kernel_main(
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
-                        {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.launcher = None;
-                            s.desktop.open_or_focus(desktop::AppId::Guest);
-                            s.notify();
-                        }
-                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                     } else {
                         let catalog = live_window::catalog();
                         let temporary = catalog
@@ -5849,13 +5968,7 @@ fn kernel_main(
                             s.desktop.show_toast(result, cpu::now_nanos());
                             s.notify();
                         } else {
-                            {
-                                let mut s = shared.borrow_mut();
-                                s.desktop.launcher = None;
-                                s.desktop.open_or_focus(desktop::AppId::Guest);
-                                s.notify();
-                            }
-                            let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                            open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         }
                     }
                 }
@@ -5864,20 +5977,17 @@ fn kernel_main(
                         shared.borrow_mut().notify();
                     }
                 }
-                UiAction::CloseGuest(surface) => {
-                    let front = surface == live_window::surface();
-                    let stays = live_window::close_and_show_next(surface);
-                    let mut s = shared.borrow_mut();
-                    if front && !stays {
-                        s.desktop.close(desktop::AppId::Guest);
-                    }
-                    s.notify();
+                action @ (UiAction::CloseGuest(surface) | UiAction::QuitGuest(surface)) => {
+                    let quits = matches!(action, UiAction::QuitGuest(_));
+                    live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
+                    shared.borrow_mut().notify();
                 }
                 UiAction::ShowGuest { binding, dock } => {
                     let shown = live_window::common_guests()
                         .iter()
                         .any(|guest| guest.binding == binding && guest.shown);
                     let next = if dock && shown {
+                        live_window::use_guest(binding);
                         UiAction::WinDockClick(desktop::AppId::Guest)
                     } else if live_window::focus_live_surface(binding) {
                         UiAction::WinOpen(desktop::AppId::Guest)
@@ -5888,6 +5998,8 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
+                UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close(id);
@@ -6542,8 +6654,16 @@ fn kernel_main(
                     }
                     s.notify();
                 }
-                UiAction::CancelEnd => session_end::cancel(),
-                UiAction::EndAnyway => session_end::anyway(),
+                UiAction::CancelEnd(panel) => session_end::cancel(panel),
+                UiAction::ShowWaiting(panel) => session_end::show(panel),
+                UiAction::EndAnyway(panel) => session_end::anyway(panel),
+                // Without a password the page says how to set one.
+                UiAction::LockScreen => {
+                    if !lock_screen::lock() {
+                        shell_ui::open_settings(&shared, system_ui::SystemTab::LockScreen)();
+                    }
+                }
+                UiAction::Password(task) => lock_screen::open(task),
             }
         }
 
@@ -6838,7 +6958,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
@@ -6888,6 +7008,37 @@ fn kernel_main(
                 force_render = true;
             }
         }
+        let button = buttons::poll(cpu::now_nanos());
+        if button.is_some() {
+            idle.used(cpu::now_nanos());
+        }
+        match button {
+            Some(Event::Brighter) => brightness_key = Some(true),
+            Some(Event::Darker) => brightness_key = Some(false),
+            Some(Event::PowerButton) if !lock_screen::is_shown() => {
+                shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
+            }
+            Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
+        }
+        let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
+        let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness, dark);
+        // The first press waits until the GPU has told its brightness.
+        if let Some(percent) = brightness_key.and_then(brightness::step) {
+            brightness_key = None;
+            let mut s = shared.borrow_mut();
+            s.desktop.show_toast(format!("Brightness {percent} %"), cpu::now_nanos());
+            s.notify();
+        }
+        if new_brightness {
+            shared.borrow_mut().notify();
+        }
+        if let Some(change) = battery::poll(cpu::now_nanos()) {
+            let mut s = shared.borrow_mut();
+            if let Some(warning) = change.warning {
+                s.desktop.show_toast_for(warning, cpu::now_nanos(), 12_000_000_000);
+            }
+            s.notify();
+        }
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
         if power::tick(busy_streaming) {
             let pill = power::format_header_pill();
@@ -6900,6 +7051,22 @@ fn kernel_main(
             }
         }
 
+        let checks_password = lock_screen::work();
+        let when = system_config::idle();
+        // A person with a film or a headset does not use the keyboard.
+        let watches = hda::is_playing() || vr_host::is_busy() || live_window::has_fullscreen_v2_window();
+        if idle.poll(cpu::now_nanos(), when, watches) && when.lock {
+            lock_screen::lock();
+        }
+        if core::mem::replace(&mut dark, idle.is_dark()) != dark {
+            kprintln!("[idle] display {}", if dark { "off" } else { "on" });
+            fb::set_dark(dark);
+        }
+        if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+            need_full_repaint = true;
+            key_tracker.forget_host_keys();
+            delete_held = false;
+        }
         #[cfg(feature = "desktop-demo")]
         let active_demo = demo_ui.is_some();
         #[cfg(not(feature = "desktop-demo"))]
@@ -6927,6 +7094,10 @@ fn kernel_main(
             && let Some(ws) = live_window::v2_window_state(v2_hid)
             && ui.start_move_drag_by_state(ws)
         {
+            force_render = true;
+        }
+        if vm_snapshot_store::load_percent_changed() {
+            shared.borrow_mut().notify();
             force_render = true;
         }
         if let Some(msg) = svm_uefi::take_temp_disk_fatal_notice()
@@ -6996,7 +7167,14 @@ fn kernel_main(
         hda::poll();
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
-        if active_demo {
+        if let Some(cover) = &mut cover {
+            cover.poll(dark);
+            if need_full_repaint {
+                repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+            } else {
+                render_cranpose_frame(cover.host(), &mut hw_fb, cursor_moved);
+            }
+        } else if active_demo {
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
                 match d_ui {
@@ -7111,7 +7289,13 @@ fn kernel_main(
         }
 
         // Only a completed input pass after startup may certify this boot.
-        live_window::poll_pending_closes(cpu::now_nanos());
+        for surface in live_window::poll_pending_closes(cpu::now_nanos()) {
+            // The program can show a question now. The next pass opens the common window for it.
+            if live_window::focus_surface(surface) {
+                shared.borrow_mut().notify();
+            }
+        }
+        session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
             kprintln!("[cranos] Clean teardown and {how}...");
@@ -7121,9 +7305,14 @@ fn kernel_main(
             }
             cpu::finish(goal);
         }
-        let view = session_end::view();
-        if view != end_view {
-            end_view = view;
+        if let Some(action) = session_end::take_show() {
+            let mut s = shared.borrow_mut();
+            s.actions.push(action);
+            s.notify();
+        }
+        let panels = session_end::panels();
+        if panels != end_panels {
+            end_panels = panels;
             shared.borrow_mut().notify();
         }
         if certify_trial && deferred.is_none() {
@@ -7143,6 +7332,7 @@ fn kernel_main(
                 }
             }
         } else if !guest_busy
+            && !checks_password
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()

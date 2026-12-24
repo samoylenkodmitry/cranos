@@ -20,7 +20,9 @@ pub(crate) use kprintln;
 mod sync;
 #[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
 mod vm_snapshot_store;
-use vm_snapshot_store::{delete_slot, forget, load_snapshot, reset_probe, save, status_json, step_prefetch};
+use vm_snapshot_store::{
+    Expected, delete_slot, forget, load_percent, load_snapshot, reset_probe, save, status_json, step_prefetch,
+};
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 64 * MIB;
@@ -56,6 +58,12 @@ struct Disk {
     service_starts: usize,
     /// The first byte of each program in the memory cache.
     cached: Vec<(String, u8)>,
+    /// The person read so often that CranOS cannot read a saved memory.
+    unreadable: usize,
+    /// The person read that the copies of these programs left the disk.
+    removed: Vec<String>,
+    /// The time for a read of one chunk.
+    read_ns: u64,
     now: u64,
     /// Simulated storage-service state for `/cranos/snapshots.img` auto-creation tests.
     svc_enabled: bool,
@@ -99,6 +107,9 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     service_thinks: false,
     service_starts: 0,
     cached: Vec::new(),
+    unreadable: 0,
+    removed: Vec::new(),
+    read_ns: 0,
     now: 0,
     svc_enabled: false,
     svc_running: false,
@@ -138,6 +149,7 @@ mod smp {
     pub fn parallel_run(_: usize, work: &(dyn Fn(usize, usize) + Sync)) {
         work(0, 1);
     }
+    pub fn between_pieces(_: usize) {}
 }
 
 mod mem {
@@ -444,6 +456,9 @@ mod nvme {
                 disk.resets += disk.broken_resets as usize;
                 return Err("the NVMe controller is in recovery");
             }
+            if dst.len() == 2 * super::MIB {
+                disk.now += disk.read_ns;
+            }
             dst.copy_from_slice(&disk.data[at as usize..at as usize + dst.len()]);
             Ok(())
         }
@@ -557,6 +572,12 @@ mod vm_snapshot_host {
     pub fn get_snapshot(_: &str) -> Option<Arc<LiveVmSnapshot>> {
         None
     }
+    pub fn tell_unreadable(_: &str) {
+        super::disk().unreadable += 1;
+    }
+    pub fn tell_removed(key: &str) {
+        super::disk().removed.push(key.into());
+    }
     pub fn insert_snapshot(snapshot: Arc<LiveVmSnapshot>) {
         let first = unsafe { *(snapshot.chunk_frames[0].1 as *const u8) };
         super::disk().cached.push((snapshot.manifest.name.clone(), first));
@@ -618,8 +639,32 @@ fn save_large(key: &str, fill: u8, chunks: usize) -> Result<(), ()> {
 
 /// The first byte of a saved snapshot. The store has checked its SHA-256.
 fn load(key: &str) -> Option<u8> {
-    let snapshot = load_snapshot(key, 0, 0, 0, 0, |_| true)?;
-    Some(unsafe { *(snapshot.chunk_frames[0].1 as *const u8) })
+    let mut start = begin_start(key);
+    loop {
+        if let Some(memory) = start.pass() {
+            return memory;
+        }
+    }
+}
+
+/// A start that reads its memory in some passes of the main loop.
+struct Start(std::pin::Pin<Box<dyn Future<Output = Option<u8>>>>);
+
+fn begin_start(key: &str) -> Start {
+    let key = key.to_string();
+    Start(Box::pin(async move {
+        let snapshot = load_snapshot(&key, Expected::default(), |_| true).await?;
+        Some(unsafe { *(snapshot.chunk_frames[0].1 as *const u8) })
+    }))
+}
+
+impl Start {
+    fn pass(&mut self) -> Option<Option<u8>> {
+        match self.0.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(memory) => Some(memory),
+            std::task::Poll::Pending => None,
+        }
+    }
 }
 
 /// The store has global state. One test uses it at a time.
@@ -636,6 +681,8 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
     disk.broken_resets = false;
+    (disk.unreadable, disk.read_ns) = (0, 0);
+    disk.removed.clear();
     disk.cached.clear();
     disk.svc_enabled = false;
     disk.svc_running = false;
@@ -889,6 +936,25 @@ fn a_deleted_copy_never_comes_back() {
 }
 
 #[test]
+fn an_older_copy_does_not_count_as_the_newest_one() {
+    let _lock = boot();
+    save("one", 1).unwrap();
+    // The store opens again and does not find its file in time.
+    disk().resets += 1;
+    disk().service_thinks = true;
+    start("one", 2);
+    while pass() {
+        disk().now += 100_000_000;
+    }
+    disk().service_thinks = false;
+    idle(5);
+    assert_eq!(entries().len(), 1);
+    assert!(!save::is_saved("one"), "the disk has only the older copy");
+    save("one", 3).unwrap();
+    assert_eq!(load("one"), Some(3));
+}
+
+#[test]
 fn a_newer_copy_replaces_a_running_one() {
     for steps in 0.. {
         let _lock = boot();
@@ -1135,8 +1201,99 @@ fn a_damaged_copy_does_not_continue() {
         restart();
         idle(20);
         assert!(cached().is_empty());
+        assert_eq!(disk().unreadable, 0);
         assert_eq!(load("one"), None);
+        assert_eq!(disk().unreadable, 1);
     }
+}
+
+#[test]
+fn a_start_reads_its_memory_in_short_steps() {
+    let _lock = boot();
+    save_large("one", 1, 20).unwrap();
+    disk().read_ns = 500_000;
+    let mut start = begin_start("one");
+    let mut last = 0;
+    for steps in 1.. {
+        let began = disk().now;
+        let done = start.pass();
+        assert!(disk().now - began < 1_500_000);
+        if let Some(memory) = done {
+            assert_eq!((memory, steps, last, load_percent()), (Some(1), 12, 95, None));
+            break;
+        }
+        assert!(load_percent().unwrap() >= last);
+        last = load_percent().unwrap();
+    }
+}
+
+#[test]
+fn a_start_takes_over_the_preparation_after_the_boot() {
+    let _lock = boot();
+    // The preparation begins with the newest program.
+    save_large("three", 3, 1).unwrap();
+    save_large("one", 1, 20).unwrap();
+    save_large("two", 2, 1).unwrap();
+    restart();
+    disk().read_ns = 500_000;
+    let began = disk().now;
+    for _ in 0..4 {
+        let _ = step_prefetch();
+    }
+    assert_eq!(cached(), [("two".into(), 2)]);
+    let mut start = begin_start("one");
+    assert!(start.pass().is_none());
+    // The start has the disk for itself.
+    let before = disk().now;
+    assert!(step_prefetch().is_none() && disk().now - before < 500_000);
+    while start.pass().is_none() {}
+    // The disk read each of the 21 blocks once.
+    assert_eq!((disk().now - began) / 500_000, 21);
+}
+
+#[test]
+fn a_copy_never_takes_the_place_of_a_starting_program() {
+    let _lock = boot();
+    save_large("one", 1, 20).unwrap();
+    // The store has 62 MiB, so this copy needs the place of the first one.
+    start_large("two", 2, 20);
+    let mut start = begin_start("one");
+    let memory = loop {
+        if let Some(memory) = start.pass() {
+            break memory;
+        }
+        // The copy would overtake the start if it did not wait.
+        for _ in 0..200 {
+            assert!(pass());
+        }
+    };
+    assert_eq!(memory, Some(1));
+    drop(start);
+    while pass() {}
+    assert_eq!(disk().removed, ["one"]);
+    assert_eq!((load("one"), load("two")), (None, Some(2)));
+    // A cancelled start holds nothing back.
+    let mut start = begin_start("two");
+    assert!(start.pass().is_none() && load_percent().is_some());
+    drop(start);
+    assert_eq!(load_percent(), None);
+    save_large("one", 1, 20).unwrap();
+}
+
+#[test]
+fn a_start_goes_on_after_a_reset_of_the_disk() {
+    let _lock = boot();
+    save_large("one", 1, 6).unwrap();
+    disk().read_ns = 1_000_000;
+    let mut start = begin_start("one");
+    assert!(start.pass().is_none());
+    disk().resets += 1;
+    let memory = loop {
+        if let Some(memory) = start.pass() {
+            break memory;
+        }
+    };
+    assert_eq!(memory, Some(1));
 }
 
 #[test]

@@ -11,6 +11,7 @@
 static const char *test_path(const char *name);
 #define CRANOS_DISKSTATS_PATH test_path("diskstats")
 #define CRANOS_VFS_CHANGES_PATH test_path("vfs-changes")
+#define CRANOS_BLOCK_DIR getenv("HOME")
 #include "cranos_init.c"
 
 #include <assert.h>
@@ -228,6 +229,7 @@ static void fill_session_cfg(
     cfg->wl_headless_bin = p->wl;
     cfg->xwayland_bin = p->xwl;
     cfg->x11_sock_path = p->sock;
+    cfg->x11_randr_lib = getenv("CRANOS_TEST_XRANDR_LIB");
     cfg->ctl_fifo_path = p->ctl;
     cfg->first_present_path = p->fp;
     cfg->output_path = p->out;

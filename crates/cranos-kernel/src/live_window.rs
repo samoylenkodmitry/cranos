@@ -22,6 +22,7 @@ use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
+use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
@@ -64,7 +65,7 @@ pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState)
 /// Consumes a pending raise of the dedicated `AppId::Guest` window (for example, when explicit
 /// Windows Recovery Desktop surfaces the GOP window) once its `WindowState` is mounted.
 pub fn take_pending_guest_raise() -> Option<cranpose::WindowState> {
-    if !PENDING_GUEST_RAISE.load(Ordering::Relaxed) || foreground_uses_v2() {
+    if !PENDING_GUEST_RAISE.load(Ordering::Relaxed) || !shows_guest() {
         return None;
     }
     let ws = dedicated_guest_window_state()?;
@@ -217,10 +218,15 @@ pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Bi
 /// Sentinel `total_len` returned over `HC_OPEN_INBOX_POLL` for zero-copy live VFS grant paths.
 pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 
+/// The guest takes the clicks on its messages.
+const INBOX_NOTICES: u64 = 4;
+
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
     Link(String),
+    /// The number of the message that the person opened.
+    Notice(String),
 }
 
 /// The last click or key of the person in a guest. The window can close before the guest answers,
@@ -251,16 +257,61 @@ pub fn trusted_label(id: Binding, launch_id: u32) -> String {
         .unwrap_or_else(|| String::from("A program"))
 }
 
+/// The containers of the programs that can have this number. A guest can claim a wrong one.
+pub fn containers_of(id: Binding, launch_id: u32) -> Vec<String> {
+    let app = windows().items.iter().find(|w| w.channel.id == id).and_then(|w| w.app);
+    let catalog = catalog();
+    let key = |e: &linux_app::Entry| cranos_runtime::system_config::container_key(e);
+    if let Some(entry) = app.and_then(|app| catalog.get(app)) {
+        return vec![key(entry)];
+    }
+    let programs = crate::zygote_bridge::programs_of(&catalog, id);
+    let named = programs.iter().any(|(launch, _, _)| *launch == launch_id);
+    let entries = programs.iter().filter(|(launch, _, _)| !named || *launch == launch_id);
+    entries.filter_map(|(_, _, entry)| catalog.get((*entry)?)).map(key).collect()
+}
+
+pub fn is_running(id: Binding) -> bool {
+    windows().items.iter().any(|w| w.channel.id == id)
+}
+
+/// Shows the program of a message and tells it that the person opened the message. Returns `true`
+/// for a program inside of the shared Linux window.
+pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
+    if let Some(w) = windows().find(id)
+        && w.notices_supported
+        && w.open_inbox.len() < 4
+    {
+        w.open_inbox.push_back(OpenInboxItem::Notice(format!("{number}")));
+    }
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    let own = {
+        let st = V2_HOST_WINDOWS.lock();
+        let of_guest = |w: &&V2HostWindow| w.binding == id && matches!(w.kind, WindowKind::Normal);
+        let of_program = st.windows.iter().rev().filter(of_guest).find(|w| w.launch_id == launch_id);
+        of_program.or_else(|| st.windows.iter().rev().find(of_guest)).map(|w| w.host_id)
+    };
+    match own {
+        Some(host_id) => {
+            activate_v2_dock_task(host_id);
+            false
+        }
+        None => focus_surface(id.surface),
+    }
+}
+
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
 /// recording whether the guest supports live `/grants` paths (`caps & 1 != 0`).
 pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     let mut slot = windows();
     let w = slot.find(id)?;
-    w.inbox_supported = true;
+    // A program without a handler for files can still take the clicks on its messages.
+    w.inbox_supported |= caps != INBOX_NOTICES;
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
     w.links_supported = (caps & 2) != 0;
+    w.notices_supported = (caps & INBOX_NOTICES) != 0;
     if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
         return None;
     }
@@ -277,6 +328,7 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
         OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
         OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
+        OpenInboxItem::Notice(number) => (String::from("@notice"), number.len() as u32),
     };
     w.kept_open = None;
     Some(found)
@@ -294,7 +346,7 @@ pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &s
         }
     };
     if let Some(w) = windows().find(id) {
-        w.kept_open = Some(kept_open_of(&item));
+        w.kept_open = kept_open_of(&item);
         w.open_inbox.push_front(item);
     }
 }
@@ -303,11 +355,13 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+/// A click on a message is no file. Nobody needs a text when the program does not take it.
+fn kept_open_of(item: &OpenInboxItem) -> Option<KeptOpen> {
     match item {
-        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
-        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
-        OpenInboxItem::Link(_) => KeptOpen::address(),
+        OpenInboxItem::Copied { name, .. } => Some(KeptOpen::file(name)),
+        OpenInboxItem::DirectPath(path) => Some(KeptOpen::file(file_name(path))),
+        OpenInboxItem::Link(_) => Some(KeptOpen::address()),
+        OpenInboxItem::Notice(_) => None,
     }
 }
 
@@ -346,11 +400,10 @@ pub fn take_lost_open(now_ns: u64) -> Option<String> {
     let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
     let open = w.kept_open.take()?;
     w.open_inbox.pop_front();
-    w.kept_open = w.open_inbox.front().map(|item| {
-        let mut next = kept_open_of(item);
+    w.kept_open = w.open_inbox.front().and_then(kept_open_of);
+    if let Some(next) = &mut w.kept_open {
         next.wake(now_ns);
-        next
-    });
+    }
     let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
     Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
@@ -367,6 +420,7 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     let bytes = match w.open_inbox.front()? {
         OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
         OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::Notice(number) => number.as_bytes(),
         OpenInboxItem::DirectPath(_) => {
             w.open_inbox.pop_front();
             return Some((Vec::new(), true));
@@ -402,28 +456,11 @@ fn push_inbox_item(
         }) else {
             return Err(item);
         };
-        let last = slot.items.len() - 1;
-        if pos != last {
-            slot.blur();
-            let mut target = slot.items.remove(pos);
-            target.opening = true;
-            target.drawn = 0;
-            target.open_inbox.push_back(item);
-            let binding = target.channel.id;
-            slot.items.push(target);
-            slot.menu = false;
-            binding
-        } else {
-            let was_menu = slot.menu;
-            slot.menu = false;
-            let target = &mut slot.items[pos];
-            target.open_inbox.push_back(item);
-            if was_menu {
-                target.opening = true;
-                target.drawn = 0;
-            }
-            target.channel.id
-        }
+        let target = &mut slot.items[pos];
+        target.open_inbox.push_back(item);
+        let binding = target.channel.id;
+        slot.bring_to_front(pos);
+        binding
     };
     crate::gpu_bridge::wake_smp_client_vcpu();
     Ok(binding)
@@ -490,16 +527,21 @@ pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
 }
 
 struct Windows {
-    // Last entry owns the desktop viewport. The other channels keep only
-    // their last displayed image and the newest pending frame.
+    /// All guests, the last used one at the end. The common window shows the last one without
+    /// windows of its own. The other channels keep only their last displayed image and the newest
+    /// pending frame.
     items: Vec<Window>,
+    /// The common window shows the page with all containers in place of a guest.
     menu: bool,
+    /// The guest in the common window at the last [`sync`].
+    shown: Option<Binding>,
     closed: Option<String>,
 }
 
 static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     items: Vec::new(),
     menu: false,
+    shown: None,
     closed: None,
 });
 
@@ -545,11 +587,12 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
-    fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
+    fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
     kept_open: Option<KeptOpen>,
     links_supported: bool,
+    notices_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
@@ -559,8 +602,12 @@ struct Window {
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
     asks: Asks,
+    /// See [`SURFACE_META_RESTORES`].
+    restores: bool,
     /// The display program ends at its next poll.
     ending: bool,
+    /// The number of new pictures of its own windows.
+    pictures: u64,
 }
 
 /// The way of a close request to the windows of a guest.
@@ -742,6 +789,8 @@ pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
 pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
 /// The guest knows the event `CLOSE`. The number of its windows is exact, also zero.
 pub const SURFACE_META_ASKS: u64 = 1 << 3;
+/// The display server shows each window once after the start from saved memory.
+pub const SURFACE_META_RESTORES: u64 = 1 << 4;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -883,6 +932,7 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     match w.v2.present(desc, pixels) {
         PresentResultV2::Accepted { .. } => {
             w.meta_dirty = true;
+            w.pictures += 1;
             drop(slot);
             crate::smp::wake_bsp();
             0
@@ -959,7 +1009,6 @@ pub fn focus_v2_window(host_id: HostWindowId) -> bool {
         let target = slot.items.remove(pos);
         slot.items.push(target);
     }
-    slot.menu = false;
     let ok = slot.items.last_mut().is_some_and(|w| {
         let layouts = w.v2_keys.focus(&crate::input::layouts());
         w.push_v2_keys(host_id, layouts);
@@ -1049,20 +1098,22 @@ pub fn purge_v2_binding(binding: Binding) -> bool {
     removed_any
 }
 
-/// Returns `true` when the active foreground guest session (and not the catalog picker or
-/// explicit Windows Recovery Desktop) uses v2.
-pub fn foreground_uses_v2() -> bool {
+/// The last used guest has windows of its own. The common window has nothing to show for it.
+pub fn last_guest_has_own_windows() -> bool {
+    let recovery = crate::win_agent_host::recovery_desktop_binding();
+    windows().items.last().is_some_and(|w| !w.uses_common_window(recovery))
+}
+
+/// The common window shows a guest, not the page with all containers.
+pub fn shows_guest() -> bool {
+    windows().shown_guest().is_some()
+}
+
+/// The guest in the common window got windows of its own. The next [`sync`] closes this window, so
+/// nothing takes the place of the guest until then.
+pub fn common_window_ends() -> bool {
     let slot = windows();
-    if slot.menu {
-        return false;
-    }
-    let Some(w) = slot.items.last() else {
-        return false;
-    };
-    if crate::win_agent_host::recovery_desktop_binding() == Some(w.channel.id) {
-        return false;
-    }
-    !w.v2.windows().is_empty()
+    slot.shown.is_some() && !slot.menu && slot.common().is_none()
 }
 
 /// Program in a guest without windows of its own. All these guests share one window.
@@ -1081,20 +1132,17 @@ pub struct CommonGuest {
 /// Programs that use the common window, the guest in front last. A guest leaves the list when a
 /// person closes it. It can need seconds for its end.
 pub fn common_guests() -> Vec<CommonGuest> {
-    let recovery = crate::win_agent_host::recovery_desktop_binding();
     let catalog = catalog();
     let guests: Vec<_> = {
         let slot = windows();
-        let front = slot.items.last().filter(|_| !slot.menu).map(|w| w.channel.id);
-        slot.items
-            .iter()
-            .filter(|w| w.uses_common_window(recovery) && !w.leaves)
+        let shown = slot.shown_guest().map(|w| w.channel.id);
+        slot.commons()
             .map(|w| CommonGuest {
                 binding: w.channel.id,
                 launch: None,
                 label: w.label(&catalog),
                 entry: w.app,
-                shown: front == Some(w.channel.id),
+                shown: shown == Some(w.channel.id),
             })
             .collect()
     };
@@ -1121,8 +1169,8 @@ pub fn common_window_name() -> Option<String> {
     let catalog = catalog();
     let (binding, label) = {
         let slot = windows();
-        let front = slot.items.last().filter(|_| !slot.menu)?;
-        (front.channel.id, front.label(&catalog))
+        let shown = slot.shown_guest()?;
+        (shown.channel.id, shown.label(&catalog))
     };
     let programs = crate::zygote_bridge::programs_of(&catalog, binding);
     let names: Vec<String> = programs.into_iter().map(|program| program.1).collect();
@@ -1544,7 +1592,6 @@ fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
 }
 
 /// Returns `true` while any visible, non-minimized v2 guest window is in full screen.
-#[allow(dead_code)] // Power management uses this to keep the display on during full-screen playback.
 pub fn has_fullscreen_v2_window() -> bool {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     V2_HOST_WINDOWS
@@ -1956,10 +2003,30 @@ fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKe
         w.note_person(Some(host_id));
     }
     let events = change(&mut w.v2_keys);
+    let wake = !events.is_empty();
     w.push_v2_keys(host_id, events);
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    if wake {
+        crate::gpu_bridge::wake_smp_client_vcpu();
+    }
     true
+}
+
+/// Tells the guest about a change of Shift, Ctrl or Alt, see [`GuestKeyboard::hold`]. During a `drag` the
+/// guest in front gets each change.
+pub fn change_modifiers(drag: bool) {
+    let held = crate::input::held_modifiers();
+    let focused = V2_HOST_WINDOWS.lock().focused;
+    if let Some(host_id) = focused {
+        v2_key(host_id, false, |keys| keys.hold(held, drag));
+    }
+    let mut wake = false;
+    for w in &mut windows().items {
+        wake |= w.hold_modifiers(drag && w.focused && focused.is_none());
+    }
+    if wake {
+        crate::gpu_bridge::wake_smp_client_vcpu();
+    }
 }
 
 /// Routes a pointer event from Cranpose directly to v2 window `host_id`.
@@ -2061,6 +2128,10 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
+    let needs_modifiers = kind == PointerEventKind::Scroll || matches!(button, Some((_, 1)));
+    if needs_modifiers && V2_HOST_WINDOWS.lock().focused == Some(host_id) {
+        v2_key(host_id, false, |keys| keys.hold(crate::input::held_modifiers(), true));
+    }
     let _ = push_v2_event_by_host_id(host_id, MOTION, x, y, 0);
     if kind == PointerEventKind::Scroll {
         for (delta, positive, negative) in [(scroll.y, 4, 5), (scroll.x, 6, 7)] {
@@ -2343,7 +2414,7 @@ fn sync_v2_windows(
                     && st.focused == Some(sn.host_id)
                     && !is_overlay
                     && !s.desktop.has_popover()
-                    && s.desktop.toast_text.is_empty();
+                    && !s.desktop.has_banner();
                 frames_to_build.push((
                     sn.host_id,
                     frame.commit_seq,
@@ -2662,24 +2733,27 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         if (flags & SURFACE_META_ASKS) != 0 {
             w.asks = Asks::AllAtOnce { windows: active_windows };
         }
+        w.restores |= (flags & SURFACE_META_RESTORES) != 0;
     }
 }
 
-/// Returns `true` when the currently visible foreground guest surface draws its own client-side decorations.
+/// False for a guest whose own windows come back twice from saved memory.
+pub fn comes_back_whole(surface: u64) -> bool {
+    let slots = windows();
+    let window = slots.items.iter().find(|w| w.channel.id.surface == surface);
+    window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
+}
+
+/// Returns `true` when the guest in the common window draws its own client-side decorations.
 pub fn is_client_decorated() -> bool {
-    let slot = windows();
-    if slot.menu {
-        return false;
-    }
-    slot.items
-        .last()
-        .is_some_and(|w| w.front.is_some() && w.client_decorations)
+    windows().shown_guest().is_some_and(|w| w.front.is_some() && w.client_decorations)
 }
 
-/// Returns `true` and clears any pending `xdg_toplevel.move` drag request from the foreground guest.
+/// Returns `true` and clears any pending `xdg_toplevel.move` drag request of the guest in the
+/// common window.
 pub fn take_move_drag_request() -> bool {
     let mut slot = windows();
-    if let Some(w) = slot.items.last_mut()
+    if let Some(w) = slot.common_mut()
         && w.pending_move_drag
     {
         w.pending_move_drag = false;
@@ -2688,13 +2762,14 @@ pub fn take_move_drag_request() -> bool {
     false
 }
 
-/// Returns active container metadata for the Global System Menu Bar's `Container` menu.
-pub fn focused_container_info() -> Option<FocusedContainerInfo> {
+/// The guest of `window`, or the guest in the common window, for the `Container` menu of the
+/// menu bar.
+pub fn container_info(window: Option<HostWindowId>) -> Option<FocusedContainerInfo> {
     let slot = windows();
-    if slot.menu {
-        return None;
-    }
-    let w = slot.items.last()?;
+    let w = match window {
+        Some(host_id) => slot.items.iter().find(|w| w.v2.by_host_id(host_id).is_some()),
+        None => slot.shown_guest(),
+    }?;
     let cat = catalog();
     let entry = w.app.and_then(|i| cat.get(i));
     Some(FocusedContainerInfo {
@@ -2719,6 +2794,10 @@ impl Window {
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
     }
 
+    fn has_shown(&self) -> bool {
+        self.channel.frames > 0 || self.asked_windows().next().is_some()
+    }
+
     /// The windows that take a request. A popup closes with its window.
     fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
         self.v2
@@ -2739,6 +2818,8 @@ pub struct Running {
     pub asks_windows: bool,
     pub open: bool,
     pub alive_ns: u64,
+    /// A number that changes with each new picture.
+    pub picture: u64,
 }
 
 /// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
@@ -2759,8 +2840,37 @@ pub fn running() -> Vec<Running> {
                 Asks::AllAtOnce { windows } => windows > 0,
             },
             alive_ns: w.alive_ns,
+            picture: w.channel.frames + w.pictures,
         })
         .collect()
+}
+
+/// The windows of a guest or of one of its programs that take a request, the last used one last.
+fn windows_of(st: &V2HostWindowsState, id: Binding, launch: Option<u32>) -> impl Iterator<Item = &V2HostWindow> {
+    st.windows
+        .iter()
+        .filter(move |w| w.binding == id && launch.is_none_or(|launch| w.launch_id == launch))
+        .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+}
+
+/// A number that changes with each new window and each new picture of one program.
+pub fn program_picture(id: Binding, launch: u32) -> u64 {
+    windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id.0 + w.bitmap_seq).sum()
+}
+
+/// The window with the question of a program: its last dialog, otherwise its last used window.
+/// `None`: the program uses the common window.
+pub fn front_window(id: Binding, launch: Option<u32>) -> Option<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    windows_of(&st, id, launch).max_by_key(|w| w.kind == WindowKind::Dialog).map(|w| w.host_id)
+}
+
+/// The place of a window with its title bar on the screen: left, top, width and height.
+pub fn window_place(id: HostWindowId) -> Option<[f32; 4]> {
+    let st = V2_HOST_WINDOWS.lock();
+    let window = st.windows.iter().find(|w| w.host_id == id)?;
+    let (x, y) = window.screen_pos();
+    Some([x, y, window.rect.w, window.rect.h])
 }
 
 /// Asks each window of a guest to close. The program can show a question and stay.
@@ -2796,15 +2906,9 @@ pub fn end_display(id: Binding) -> bool {
 }
 
 /// Lists all currently active running container sessions `(surface_id, label, is_foreground)`.
-pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
-    let slot = windows();
+pub fn active_sessions_info() -> Vec<(u64, String)> {
     let cat = catalog();
-    let last_idx = slot.items.len().saturating_sub(1);
-    slot.items
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (w.channel.id.surface, w.label(&cat), !slot.menu && i == last_idx))
-        .collect()
+    windows().items.iter().map(|w| (w.channel.id.surface, w.label(&cat))).collect()
 }
 
 fn windows() -> SpinMutexGuard<'static, Windows> {
@@ -2852,6 +2956,17 @@ impl Window {
         }
     }
 
+    /// Gives Shift, Ctrl and Alt to the common window, see [`GuestKeyboard::hold`]. Returns true when the
+    /// guest gets an event.
+    fn hold_modifiers(&mut self, pointer: bool) -> bool {
+        let (id, now) = (self.channel.id, cpu::now_nanos());
+        let events = self.keys.hold(crate::input::held_modifiers(), pointer);
+        for &(kind, a, b) in &events {
+            self.channel.push(id, kind, a, b, now);
+        }
+        !events.is_empty()
+    }
+
     fn push_v2_keys(&mut self, host_id: HostWindowId, events: impl IntoIterator<Item = Event>) {
         for (kind, a, b) in events {
             let _ = self.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, 0);
@@ -2864,53 +2979,96 @@ impl Windows {
         self.items.iter_mut().find(|w| w.channel.id == id)
     }
 
-    fn blur(&mut self) {
-        if let Some(w) = self.items.last_mut() {
-            w.focus(false, cpu::now_nanos());
+    /// Gives the keys of the common window to this guest only.
+    fn focus_only(&mut self, id: Option<Binding>) {
+        let now = cpu::now_nanos();
+        for w in &mut self.items {
+            w.focus(Some(w.channel.id) == id, now);
         }
     }
 
-    /// Shows this guest in the common window, also after a close.
-    fn bring_to_front(&mut self, at: usize) {
-        self.blur();
-        let mut next = self.items.remove(at);
-        next.leaves = false;
-        next.opening = true;
-        next.drawn = 0;
-        self.items.push(next);
-        self.menu = false;
+    fn blur(&mut self) {
+        self.focus_only(None);
     }
 
-    /// The guest that the common window shows when the one in front is gone.
-    fn next_common(&self) -> Option<usize> {
+    /// Makes this guest the last used one.
+    fn use_guest(&mut self, id: Binding) {
+        if let Some(at) = self.items.iter().position(|w| w.channel.id == id) {
+            let used = self.items.remove(at);
+            self.items.push(used);
+        }
+    }
+
+    /// Shows this guest, also after a close. The common window opens for a guest without windows of
+    /// its own.
+    fn bring_to_front(&mut self, at: usize) {
+        let mut next = self.items.remove(at);
+        self.blur();
+        next.leaves = false;
+        next.opening = true;
+        if next.uses_common_window(crate::win_agent_host::recovery_desktop_binding()) {
+            self.menu = false;
+        }
+        self.items.push(next);
+    }
+
+    /// Guests for the common window, the last used one at the end. A closed guest is not one of them.
+    fn commons(&self) -> impl DoubleEndedIterator<Item = &Window> {
         let recovery = crate::win_agent_host::recovery_desktop_binding();
-        self.items.iter().rposition(|w| w.uses_common_window(recovery) && !w.leaves)
+        self.items.iter().filter(move |w| w.uses_common_window(recovery) && !w.leaves)
+    }
+
+    /// The guest that the common window shows. The page with all containers can cover it.
+    fn common(&self) -> Option<&Window> {
+        self.commons().next_back()
+    }
+
+    fn common_mut(&mut self) -> Option<&mut Window> {
+        let id = self.common()?.channel.id;
+        self.find(id)
+    }
+
+    /// The guest that a person sees in the common window.
+    fn shown_guest(&self) -> Option<&Window> {
+        self.common().filter(|_| !self.menu)
     }
 }
 
-/// A zero target toggles the session picker. A stale action cannot switch
-/// a replacement surface or revive a cancelled instance.
+/// Shows the guest `to`. A zero target toggles the page with all containers. `from` is the last
+/// used guest or the one in the common window. A stale action cannot switch a replacement surface
+/// or revive a cancelled instance.
 pub fn select(from: u64, to: u64) -> bool {
-    let mut slots = windows();
-    let Some(w) = slots.items.last() else { return false };
-    if w.channel.id.surface != from || !w.is_app_window() { return false; }
-    if to == 0 {
-        slots.blur();
-        slots.menu = !slots.menu;
-        if !slots.menu
-            && let Some(cur) = slots.items.last_mut()
-        {
-            cur.drawn = 0;
+    let target = {
+        let mut slots = windows();
+        let surface = |w: Option<&Window>| w.map_or(0, |w| w.channel.id.surface);
+        if from != surface(slots.common()) && from != surface(slots.items.last()) {
+            return false;
         }
-    } else {
-        let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == to) else { return false };
-        slots.bring_to_front(i);
-    }
-    true
+        if slots.items.last().is_none_or(|w| !w.is_app_window()) {
+            return false;
+        }
+        if to == 0 {
+            slots.menu = !slots.menu;
+            return true;
+        }
+        slots.items.iter().find(|w| w.channel.id.surface == to).map(|w| w.channel.id)
+    };
+    target.is_some_and(focus_live_surface)
+}
+
+/// Shows the page with all containers in the common window.
+pub fn show_containers() {
+    let mut slot = windows();
+    slot.menu = !slot.items.is_empty();
 }
 
 pub fn has_apps() -> bool {
     windows().items.last().is_some_and(Window::is_app_window)
+}
+
+/// The common window has a guest that can give its place to the page with all containers.
+pub fn has_common_app() -> bool {
+    windows().common().is_some_and(Window::is_app_window)
 }
 
 /// Brings an existing live guest surface (e.g. a shared Zygote group host) to the foreground, also
@@ -2922,6 +3080,12 @@ pub fn focus_surface(target_surface: u64) -> bool {
     };
     slots.bring_to_front(i);
     true
+}
+
+/// Shows the guest of this surface. See [`focus_live_surface`].
+pub fn focus_session(surface: u64) -> bool {
+    let binding = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    binding.is_some_and(focus_live_surface)
 }
 
 /// Metadata for one live Linux or remote window surface, keyed by its monotonic [`Binding`].
@@ -2981,20 +3145,7 @@ pub fn focus_live_surface(binding: Binding) -> bool {
     let Some(i) = slot.items.iter().position(|w| w.channel.id == binding) else {
         return false;
     };
-    let last = slot.items.len() - 1;
-    if i != last {
-        slot.bring_to_front(i);
-    } else {
-        let was_menu = slot.menu;
-        if let Some(w) = slot.items.last_mut() {
-            w.leaves = false;
-            w.opening = true;
-            if was_menu {
-                w.drawn = 0;
-            }
-        }
-    }
-    slot.menu = false;
+    slot.bring_to_front(i);
     drop(slot);
     if crate::win_agent_host::recovery_desktop_binding() != Some(binding) {
         let window = {
@@ -3219,6 +3370,7 @@ impl Lease {
         };
         // Windows and other systems with an own start have their own layout setting.
         let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
+        let fixed_fit = if slots.common().is_some() { FixedGuestFit::in_place() } else { FixedGuestFit::new() };
         slots.items.push(Window {
             saved,
             app,
@@ -3260,11 +3412,12 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
-            fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
+            fixed_fit,
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
             kept_open: None,
             links_supported: false,
+            notices_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
@@ -3272,7 +3425,9 @@ impl Lease {
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
             asks: Asks::Nothing,
+            restores: false,
             ending: false,
+            pictures: 0,
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -3313,10 +3468,6 @@ impl Drop for Lease {
         let mut slots = windows();
         let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
         slots.items.remove(i);
-        if i == slots.items.len() {
-            slots.menu = false;
-            if let Some(next) = slots.next_common() { slots.bring_to_front(next); }
-        }
         slots.closed = Some(self.1.take().unwrap_or_default());
         drop(slots);
         let _ = purge_v2_binding(self.0);
@@ -3324,124 +3475,158 @@ impl Drop for Lease {
     }
 }
 
+/// The last used guest.
 pub fn surface() -> u64 {
     windows().items.last().map_or(0, |w| w.channel.id.surface)
 }
 
-/// Returns the active (frontmost) live guest container binding, if any.
+/// The guest in the common window, also below the page with all containers.
+pub fn common_binding() -> Option<Binding> {
+    windows().common().map(|w| w.channel.id)
+}
+
+pub fn common_surface() -> u64 {
+    common_binding().map_or(0, |id| id.surface)
+}
+
+/// Binding of the last used guest, if any.
 pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, bool, CloseWait)>> =
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, CloseWait)>> =
     crate::sync::SpinMutex::new(Vec::new());
 
-/// The supervisor of a group gives its applications 5 seconds to end.
-const GROUP_CLOSE_NS: u64 = 10_000_000_000;
-
-fn close_after(id: Binding, app: bool, wait: CloseWait) {
-    let mut q = PENDING_CLOSES.lock();
-    if !q.iter().any(|entry| entry.0 == id) {
-        q.push((id, app, wait));
-    }
-}
-
-/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`].
-pub fn poll_pending_closes(now_ns: u64) {
+/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`]. Returns the surfaces
+/// of programs without a copy. Such a program needs its window again, because it can show a question.
+pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     let cannot_save = crate::home_mark::poll(now_ns);
     let mut steps = Vec::new();
-    PENDING_CLOSES.lock().retain_mut(|(id, app, wait)| {
+    PENDING_CLOSES.lock().retain_mut(|(id, wait)| {
         let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else { return false };
         if cannot_save.contains(&id.surface) {
             wait.cannot_save(now_ns);
         }
         let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
         if step != Step::Wait {
-            steps.push((*id, *app, step, label));
+            steps.push((*id, step, label));
         }
-        step != Step::Force
+        step != Step::Quit
     });
-    for (id, app, step, label) in steps {
+    let mut stay = Vec::new();
+    for (id, step, label) in steps {
         crate::kprintln!("[close] {label}: {step:?}");
         match step {
             Step::TellSlow => {
                 crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
             }
-            Step::End if end_display(id) => {}
-            Step::End | Step::Force => crate::tools::close_guest(id.instance, app),
+            Step::Quit => {
+                crate::session_end::quit(id.surface);
+                stay.push(id.surface);
+            }
             Step::Wait => {}
+        }
+    }
+    stay
+}
+
+/// Closes a guest. CranOS keeps a copy of its memory, so the program comes back where it was. A program
+/// without a copy quits. Returns true when the window can go away now.
+pub fn close(surface: u64) -> bool {
+    end_guest(surface, |id| {
+        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
+        if save {
+            let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
+            let mut closes = PENDING_CLOSES.lock();
+            if closes.iter().all(|(old, _)| *old != id) {
+                closes.push((id, wait));
+            }
+        }
+        save
+    })
+}
+
+/// See [`crate::session_end::quit`]. Returns true when the window can go away now.
+pub fn quit(surface: u64) -> bool {
+    end_guest(surface, |_| false)
+}
+
+/// Quits the programs of these windows in order. The other programs of a shared guest go on.
+pub fn quit_programs(hosts: &[HostWindowId]) {
+    let mut programs = Vec::new();
+    for window in V2_HOST_WINDOWS.lock().windows.iter().filter(|w| hosts.contains(&w.host_id)) {
+        let program = (window.binding, window.launch_id);
+        if !programs.contains(&program) {
+            programs.push(program);
+        }
+    }
+    let catalog = catalog();
+    for (id, launch) in programs {
+        if windows().find(id).is_none_or(|w| w.fixed_mode) {
+            // A program of Windows.
+            ask_program_to_close(id, launch);
+        } else if crate::zygote_bridge::programs_of(&catalog, id).iter().any(|other| other.0 != launch) {
+            crate::session_end::quit_one_of(id, launch);
+        } else {
+            quit(id.surface);
         }
     }
 }
 
-pub fn close(surface: u64) {
+/// Asks the windows of one program to close. The program can show a question and stay.
+pub fn ask_program_to_close(id: Binding, launch: u32) {
+    let own: Vec<HostWindowId> =
+        windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id).collect();
+    for window in own {
+        request_v2_window_close(window);
+    }
+}
+
+/// `closes`: tries another way than the ordinary end and returns true when it works.
+fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     let target = windows()
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.is_app_window(), w.channel.frames));
-    if let Some((id, app, frames)) = target {
-        let now = crate::cpu::now_nanos();
-        if id.instance == 0 {
-            crate::remote_window::close_active(true);
-        } else if crate::zygote_bridge::request_shutdown(id) {
-            close_after(id, app, CloseWait::end(now, GROUP_CLOSE_NS));
-        } else if app
-            && frames > 0
-            && !crate::zygote_bridge::is_zygote_host(id)
-            && crate::home_mark::save(surface, true)
-        {
-            close_after(id, app, CloseWait::save(now, crate::home_mark::wait_ns()));
-        } else {
-            crate::tools::close_guest(id.instance, app);
-        }
+        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown()));
+    let Some((id, app, shown)) = target else { return true };
+    if id.instance == 0 {
+        crate::remote_window::close_active(true);
+    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+        // A build, or a program without any work yet.
+        crate::tools::close_guest(id.instance, app);
+    } else if !closes(id) {
+        crate::session_end::quit(surface);
+        return false;
+    }
+    true
+}
+
+/// Closes a guest with [`close`] or [`quit`]. The common window shows the next one, or it closes at
+/// the next [`sync`]. A guest can need seconds for its end, so it leaves the window first. It stays
+/// while its program can still show a question.
+pub fn close_and_show_next(surface: u64, close: fn(u64) -> bool) {
+    if !close(surface) {
+        return;
+    }
+    let mut slot = windows();
+    if let Some(at) = slot.items.iter().position(|w| w.channel.id.surface == surface) {
+        let mut closed = slot.items.remove(at);
+        closed.leaves = true;
+        closed.focus(false, cpu::now_nanos());
+        slot.items.insert(0, closed);
     }
 }
 
-/// Closes a guest and shows the next one in the common window of the guests. Returns `false` when
-/// the window shows nothing else. A guest can need seconds for its end, so it leaves the window
-/// first.
-pub fn close_and_show_next(surface: u64) -> bool {
-    close(surface);
-    let mut slot = windows();
-    let Some(at) = slot.items.iter().position(|w| w.channel.id.surface == surface) else {
-        return slot.menu || slot.next_common().is_some();
-    };
-    let shown = at + 1 == slot.items.len() && !slot.menu;
-    if shown {
-        slot.blur();
-    }
-    let mut closed = slot.items.remove(at);
-    closed.leaves = true;
-    slot.items.insert(0, closed);
-    if !shown {
-        return true;
-    }
-    let Some(next) = slot.next_common() else {
-        return false;
-    };
-    slot.bring_to_front(next);
-    true
+/// Makes the guest of `binding` the last used one. A person asked for the common window that shows
+/// it.
+pub fn use_guest(binding: Binding) {
+    windows().use_guest(binding);
 }
 
 /// Closes a live guest surface only if its generation-checked [`Binding`] is still active.
 pub fn close_binding(binding: Binding) -> bool {
-    let target = windows()
-        .items
-        .iter()
-        .find(|w| w.channel.id == binding)
-        .map(Window::is_app_window);
-    let Some(app) = target else {
-        return false;
-    };
-    if binding.instance == 0 {
-        crate::remote_window::close_active(true);
-    } else if crate::zygote_bridge::request_shutdown(binding) {
-        close_after(binding, app, CloseWait::end(crate::cpu::now_nanos(), GROUP_CLOSE_NS));
-    } else {
-        crate::tools::close_guest(binding.instance, app);
-    }
-    true
+    windows().find(binding).is_some() && close(binding.surface)
 }
 
 pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {
@@ -3574,6 +3759,13 @@ fn focused(d: &DesktopState) -> bool {
     d.is_focused(AppId::Guest) && !d.has_popover()
 }
 
+/// No other window is above the common window, and none is on its way there. The order of the
+/// built-in windows does not know the windows of the guests.
+fn in_front(ui: &crate::cranpose_host::CranposeHost) -> bool {
+    let top = ui.top_normal_window().and_then(|(_, state)| state);
+    top.is_some_and(is_dedicated_guest_window) && V2_HOST_WINDOWS.lock().pending_raise.is_none()
+}
+
 /// Sends an in-container control event (`CTL = 8`) to relaunch an app (`app_idx_1based = 0` for
 /// primary or `1..=N` for sorted `/mnt/apps/*.sh`) or cycle windows (`cycle_window = true`).
 pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: bool) {
@@ -3604,7 +3796,7 @@ fn guest_key(pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event
         return false;
     }
     // CRNW input requires an explicit /remote/input command.
-    let Some(w) = slot.items.last_mut().filter(|w| w.channel.id.instance != 0) else {
+    let Some(w) = slot.common_mut().filter(|w| w.channel.id.instance != 0) else {
         return false;
     };
     if pressed {
@@ -3630,7 +3822,7 @@ pub fn has_guest(layouts: GuestLayouts) -> bool {
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     let mut slot = windows();
     if slot.menu { return; }
-    let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) else {
+    let Some(w) = slot.common_mut().filter(|w| w.channel.id == id) else {
         return;
     };
     if id.instance == 0 {
@@ -3697,6 +3889,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
+    if kind == PointerEventKind::Scroll || matches!(button, Some((_, 1))) {
+        w.hold_modifiers(true);
+    }
     w.channel.push(id, MOTION, x, y, now);
     if kind == PointerEventKind::Scroll {
         // X11 uses discrete up/down/left/right wheel button pairs.
@@ -3740,7 +3935,6 @@ const FOLLOW_NS: u64 = 700_000_000;
 
 fn guest_workspace(
     d: &crate::desktop::DesktopState,
-    menu: bool,
     top_chrome: f32,
 ) -> cranos_runtime::win_platform::FixedGuestWorkspace {
     let host = d.windows[AppId::Guest.index()];
@@ -3758,7 +3952,6 @@ fn guest_workspace(
         min_h: MIN_WIN_H,
         floating_unmaximized: d.layout == crate::desktop::LayoutMode::Floating
             && !host.maximized
-            && !menu
             && d.is_visible(AppId::Guest),
     }
 }
@@ -3781,42 +3974,64 @@ pub fn sync(
         s.desktop.show_toast(message.clone(), cpu::now_nanos());
     }
     let menu = slot.menu;
-    let sessions_len = slot.items.len();
-    let Some(w) = slot.items.last_mut() else {
-        drop(slot);
-        let v2_changed = sync_v2_windows(s, hw_fb, ui, show_cursor, allow_fast_blit);
-        if closed.is_none() && !v2_changed && !recovery_changed {
-            return false;
+    let shown = slot.shown_guest().map(|w| w.channel.id);
+    let switched = slot.shown != shown;
+    slot.shown = shown;
+    let mut changed = closed.is_some() || recovery_changed || switched;
+    let mut open = false;
+    for w in &mut slot.items {
+        let is_shown = Some(w.channel.id) == shown;
+        if core::mem::take(&mut w.opening) {
+            changed = true;
+            open |= is_shown;
         }
-        if closed.is_some() {
+        if switched && is_shown {
+            w.drawn = 0;
+        }
+    }
+    let left = closed.is_some() && slot.items.is_empty();
+    let Some(id) = shown else {
+        slot.blur();
+        drop(slot);
+        PENDING_GUEST_RAISE.store(false, Ordering::Relaxed);
+        if !menu && (switched || left) {
             s.desktop.close(AppId::Guest);
         }
-        s.notify();
-        return true;
-    };
-    let id = w.channel.id;
-    let fg_uses_v2 = !menu
-        && crate::win_agent_host::recovery_desktop_binding() != Some(id)
-        && !w.v2.windows().is_empty();
-    let now = cpu::now_nanos();
-    w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
-    w.last_tick = now;
-    let mut changed = w.opening || closed.is_some() || recovery_changed;
-    let d = &mut s.desktop;
-    if closed.is_some() && (w.leaves || fg_uses_v2) && !menu {
-        d.close(AppId::Guest);
-    }
-    if w.opening {
-        if !fg_uses_v2 {
-            d.open_or_focus(AppId::Guest);
+        let v2_changed = sync_v2_windows(s, hw_fb, ui, show_cursor, allow_fast_blit);
+        if changed || v2_changed {
+            s.notify();
         }
-        w.opening = false;
+        return changed || v2_changed;
+    };
+    if open {
+        slot.use_guest(id);
     }
-    w.focus(!menu && !fg_uses_v2 && focused(d), now);
+    drop(slot);
+    let d = &mut s.desktop;
+    if open {
+        d.open_or_focus(AppId::Guest);
+        PENDING_GUEST_RAISE.store(true, Ordering::Relaxed);
+    }
+    let keys = focused(d) && (open || in_front(ui));
+    let mut slot = windows();
+    slot.focus_only(keys.then_some(id));
+    if keys {
+        slot.use_guest(id);
+    }
+    let guests = slot.commons().count();
+    let now = cpu::now_nanos();
     let mut pending_frame = None;
     let mut can_fast_blit = false;
-    let prev_size = w.size;
-    let top_chrome_px = if !menu && !fg_uses_v2 && d.is_visible(AppId::Guest) {
+    let mut prev_size = (0, 0);
+    let mut top_chrome_px = TITLE_BAR_H + 1.0;
+    if let Some(w) = slot.find(id) {
+        w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
+        w.last_tick = now;
+        prev_size = w.size;
+    }
+    if let Some(w) = slot.find(id)
+        && d.is_visible(AppId::Guest)
+    {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
             host.rect
@@ -3830,18 +4045,17 @@ pub fn sync(
             w.meta_dirty = false;
             changed = true;
         }
-        let show_strip = !menu && (w.active_windows >= 2 || sessions_len >= 2);
+        let show_strip = w.active_windows >= 2 || guests >= 2;
         let strip_h = if show_strip { ACTIVE_STRIP_H } else { 0.0 };
-        let csd_active = !menu
-            && w.front.is_some()
+        let csd_active = w.front.is_some()
             && w.client_decorations
             && d.layout == crate::desktop::LayoutMode::Floating
             && !host.maximized;
         let title_h = if csd_active { 0.0 } else { TITLE_BAR_H + 1.0 };
-        let top_chrome = title_h + strip_h;
+        top_chrome_px = title_h + strip_h;
         let size = (
             rect.w as u32,
-            (rect.h - top_chrome).max(64.0) as u32,
+            (rect.h - top_chrome_px).max(64.0) as u32,
         );
         if size != w.viewport {
             w.viewport = size;
@@ -3858,12 +4072,9 @@ pub fn sync(
             && w.focused
             && d.is_focused(AppId::Guest)
             && !d.has_popover()
-            && d.toast_text.is_empty();
+            && !d.has_banner();
         pending_frame = w.channel.take();
-        top_chrome
-    } else {
-        TITLE_BAR_H + 1.0
-    };
+    }
     drop(slot);
     if let Some(frame) = pending_frame {
         if can_fast_blit
@@ -3881,7 +4092,7 @@ pub fn sync(
         {
             {
                 let mut slot = windows();
-                if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) {
+                if let Some(w) = slot.find(id) {
                     w.raw_rgba = Some(frame.pixels);
                     w.seq = frame.seq;
                     w.drawn = frame.seq;
@@ -3896,7 +4107,7 @@ pub fn sync(
         // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
         let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels.clone());
         let mut slot = windows();
-        if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) {
+        if let Some(w) = slot.find(id) {
             if let Ok(image) = built {
                 if let Some((x, y)) = w.origin.take() {
                     s.desktop.set_rect(
@@ -3907,7 +4118,7 @@ pub fn sync(
                         frame.height as f32 + top_chrome_px,
                     );
                 } else if w.fixed_mode {
-                    let fit_ws = guest_workspace(&s.desktop, menu, top_chrome_px);
+                    let fit_ws = guest_workspace(&s.desktop, top_chrome_px);
                     if let Some(fit) = w.fixed_fit.on_frame(frame.width, frame.height, fit_ws) {
                         s.desktop.set_rect(AppId::Guest, fit.x, fit.y, fit.w, fit.h);
                     }
@@ -3924,14 +4135,10 @@ pub fn sync(
             }
         }
     }
-    if !menu && !fg_uses_v2 && s.desktop.is_visible(AppId::Guest) {
+    if s.desktop.is_visible(AppId::Guest) {
         let mut slot = windows();
-        if let Some(w) = slot
-            .items
-            .last_mut()
-            .filter(|w| w.channel.id == id && !w.fixed_mode && w.front.is_some())
-        {
-            let fit_ws = guest_workspace(&s.desktop, menu, top_chrome_px);
+        if let Some(w) = slot.find(id).filter(|w| !w.fixed_mode && w.front.is_some()) {
+            let fit_ws = guest_workspace(&s.desktop, top_chrome_px);
             if w.size == w.viewport {
                 w.fixed_fit.settled(w.size.0, w.size.1, fit_ws);
             } else if now.saturating_sub(w.viewport_ns) > FOLLOW_NS
@@ -3955,7 +4162,7 @@ pub fn sync(
 }
 
 pub fn presented() {
-    if let Some(w) = windows().items.last_mut()
+    if let Some(w) = windows().common_mut()
         && w.seq != w.presented
         && w.drawn == w.seq
         && w.focused
@@ -4145,7 +4352,7 @@ pub fn status_json() -> String {
 /// Detail next to the name of the program in the title bar of the common window.
 pub fn subtitle() -> String {
     let slot = windows();
-    match slot.items.last().filter(|_| !slot.menu) {
+    match slot.shown_guest() {
         None => "Linux applications".into(),
         Some(w) if w.channel.id.instance == 0 => String::new(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
@@ -4163,11 +4370,10 @@ pub fn GuestView(
     let _ = revision;
     let (mut view, running, from, stale_raw) = {
         let slot = windows();
-        let current = slot.items.last();
-        let from = current.map_or(0, |w| w.channel.id.surface);
-        let view = current.filter(|_| !slot.menu).map(|w| (w.channel.id, w.seq, w.front.clone()));
-        let stale_raw = current
-            .filter(|_| !slot.menu)
+        let from = slot.common().map_or(0, |w| w.channel.id.surface);
+        let shown = slot.shown_guest();
+        let view = shown.map(|w| (w.channel.id, w.seq, w.front.clone()));
+        let stale_raw = shown
             .filter(|w| w.seq > w.front_seq && w.size.0 > 0 && w.size.1 > 0)
             .and_then(|w| w.raw_rgba.as_ref().map(|r| (w.channel.id, w.seq, w.size, r.clone())));
         let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface, w.saved))).collect();
@@ -4177,18 +4383,20 @@ pub fn GuestView(
         && let Ok(image) = ImageBitmap::from_rgba8(fw, fh, raw)
     {
         let mut slot = windows();
-        if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id && w.seq == seq) {
+        if let Some(w) = slot.find(id).filter(|w| w.seq == seq) {
             w.front = Some(image.clone());
             w.front_seq = seq;
         }
         view = Some((id, seq, Some(image)));
     }
     if let Some((id, seq, Some(image))) = view {
-        let active_wins = {
-            let slot = windows();
-            slot.items.last().map_or(1, |w| w.active_windows)
+        let (active_wins, active_sessions) = {
+            let catalog = catalog();
+            let mut slot = windows();
+            let guests: Vec<_> =
+                slot.commons().map(|w| (w.channel.id.surface, w.label(&catalog))).collect();
+            (slot.find(id).map_or(1, |w| w.active_windows), guests)
         };
-        let active_sessions = active_sessions_info();
         let show_active_strip = active_wins >= 2 || active_sessions.len() >= 2;
         Column(
             Modifier::empty().fill_max_size(),
@@ -4208,9 +4416,10 @@ pub fn GuestView(
                             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            for (surface, name, active) in &sessions {
+                            for (surface, name) in &sessions {
                                 let surface = *surface;
-                                ToggleButton(format!("guest:session:{surface}"), name.clone(), *active, move || {
+                                let active = surface == from;
+                                ToggleButton(format!("guest:session:{surface}"), name.clone(), active, move || {
                                     select(from, surface);
                                 });
                             }
@@ -4232,7 +4441,7 @@ pub fn GuestView(
                         .weight(1.0)
                         .draw_behind(move |scope| {
                             scope.draw_image(img.clone());
-                            if let Some(w) = windows().items.last_mut().filter(|w| w.channel.id == id) {
+                            if let Some(w) = windows().find(id) {
                                 w.drawn = seq;
                             }
                         })
@@ -4284,5 +4493,6 @@ pub fn GuestView(
         })
         .collect();
     let names = entries.iter().map(|entry| entry.label.clone()).collect();
-    ContainersView(ContainersState { busy, free, names, sessions, containers }, scroll, shared);
+    let loaded_percent = crate::vm_snapshot_store::load_percent();
+    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, containers }, scroll, shared);
 }

@@ -49,7 +49,7 @@ A native process runs on the desktop core, so an idle core covers it. While soun
 
 Virtual machines take the cores from the top down. The lowest one goes last. When all cores run guests, or while this core works on one long piece of a job, only the desktop core and the packets of guests refill the device, as before.
 
-`spare_core` in `GET /audio` counts since the boot: `turns` are the wakes of the idle core, `refills` its steps for a late desktop core, `locked` the turns that found a lock taken, and `missed` the steps of the desktop core that came more than 20 ms after the last step of any core. `longest_us` is the longest time for which the idle core held the locks. `longest_packet_us` is the same for the packet of a guest.
+`spare_core` in `GET /audio` counts since the boot: `turns` are the wakes of the idle core, `refills` its steps for a late desktop core, `locked` the turns that found a lock taken, and `missed` the steps of any core that came more than 20 ms after the step before. `longest_us` is the longest time for which the idle core held the locks. `longest_packet_us` is the same for the packet of a guest.
 
 A guest that waits for its disk has no such cover either. The desktop core serves the disks of the guests, so a blocked desktop core can stop all CPUs of a guest during a read. The launch of an application then silences another one that still loads its files. An emulator run showed gaps of up to 166 ms.
 

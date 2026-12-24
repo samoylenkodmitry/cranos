@@ -96,7 +96,7 @@ def layer_image(tmp, name, files):
     root = tmp / name
     image = GuestImage(root)
     image.base(tmp)
-    add_tools(image, tmp, {name: LAYERS})
+    add_tools(image, tmp, {"new": LAYERS, "old": LAYERS})
     for command in ("rm", "rmdir", "mv", "sync"):
         image.binary(f"/usr/bin/{command}")
     for file, body in files.items():
@@ -272,7 +272,7 @@ def main():
         build_storage_initrd(tmp / "STORAGE.CPO")
         images = [layer_image(tmp, "one", IMAGE), layer_image(tmp, "two", UPDATE)]
         # The home and its program, before and after the update of the image.
-        catalogs = [{"new": "one one", "old": "one one"}, {"new": "two two"}]
+        catalogs = [{"new": "one new", "old": "one old"}, {"new": "two new"}]
         boots = [[layers], [layers_after_update]]
         if args.wine:
             images += wine_images(tmp)

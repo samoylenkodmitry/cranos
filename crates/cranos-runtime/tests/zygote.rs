@@ -415,4 +415,5 @@ fn a_person_gets_a_window_only_from_a_guest_that_still_runs() {
     assert!(!table.has_pending_commands());
     // The guest took the order and then ended.
     assert!(keep_only(None, "two", Ok(())).is_err());
+    assert!(keep_only(None, "two", Err(String::from("no place"))).is_err());
 }

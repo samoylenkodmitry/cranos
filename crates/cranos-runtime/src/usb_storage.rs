@@ -51,6 +51,8 @@ pub enum Fault {
     Broken,
     /// The request does not lie on the stick.
     Bounds,
+    /// The stick refuses changes. Some sticks and cards have a switch for this.
+    Locked,
 }
 
 impl Fault {
@@ -60,6 +62,7 @@ impl Fault {
             Self::Changed => "the USB disk has another card",
             Self::Broken => "the USB disk reported an error",
             Self::Bounds => "USB request past the end of the disk",
+            Self::Locked => "the USB disk is locked against changes",
         }
     }
 }
@@ -74,15 +77,32 @@ pub struct Shape {
     pub sectors: u64,
 }
 
+/// The bytes of a command.
+#[derive(Clone, Copy)]
+enum Data<'a> {
+    /// The stick sends so many bytes.
+    From(usize),
+    To(&'a [u8]),
+}
+
 struct Command<'a> {
     block: &'a [u8],
-    /// The bytes that the stick sends.
-    len: usize,
+    data: Data<'a>,
     /// The stick can use this time for the data and once more for the status.
     limit_ns: u64,
 }
 
+impl Command<'_> {
+    const fn len(&self) -> usize {
+        match self.data {
+            Data::From(len) => len,
+            Data::To(data) => data.len(),
+        }
+    }
+}
+
 enum Answer {
+    /// The bytes from the stick.
     Good(Vec<u8>),
     /// The stick has an error report.
     Check,
@@ -98,6 +118,7 @@ struct Sense {
 const NOT_READY: u8 = 2;
 const ILLEGAL_REQUEST: u8 = 5;
 const UNIT_ATTENTION: u8 = 6;
+const DATA_PROTECT: u8 = 7;
 const NO_MEDIUM: u8 = 0x3A;
 const MEDIUM_CHANGED: u8 = 0x28;
 
@@ -114,21 +135,27 @@ async fn exchange(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> 
 
 async fn steps(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
     let tag = wire.tag();
-    let len = command.len;
+    let len = command.len();
     let mut wrapper = [0; COMMAND];
     wrapper[..4].copy_from_slice(b"USBC");
     wrapper[4..8].copy_from_slice(&tag.to_le_bytes());
     wrapper[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-    wrapper[12] = u8::from(len != 0) << 7;
+    wrapper[12] = u8::from(matches!(command.data, Data::From(1..))) << 7;
     wrapper[14] = command.block.len() as u8;
     wrapper[15..15 + command.block.len()].copy_from_slice(command.block);
     if wire.output(&wrapper, 5_000 * MS).await? != COMMAND {
         return Err(Broken::Failed);
     }
     let mut data = Vec::new();
-    if len != 0 {
-        data = wire.input(len, command.limit_ns).await?;
-    }
+    // A stick that takes less bytes says why in its status.
+    let moved = match command.data {
+        Data::From(0) | Data::To(&[]) => 0,
+        Data::From(len) => {
+            data = wire.input(len, command.limit_ns).await?;
+            data.len()
+        }
+        Data::To(data) => wire.output(data, command.limit_ns).await?,
+    };
     let mut status = wire.input(STATUS, command.limit_ns).await?;
     if status.is_empty() {
         // Some sticks put a stall or an empty packet before the status.
@@ -137,6 +164,9 @@ async fn steps(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
     let answers = status.len() == STATUS && status[..4] == *b"USBS" && status[4..8] == tag.to_le_bytes();
     let missing = if answers { u32::from_le_bytes([status[8], status[9], status[10], status[11]]) as usize } else { 0 };
     match status.get(12) {
+        Some(0) if matches!(command.data, Data::To(_)) => {
+            if answers && moved == len && missing == 0 { Ok(Answer::Good(data)) } else { Err(Broken::Failed) }
+        }
         // The caller decides whether less bytes are enough.
         Some(0) if answers && missing <= len => {
             data.truncate(len - missing);
@@ -149,7 +179,7 @@ async fn steps(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
 
 async fn sense(wire: &mut impl Wire) -> Moved<Sense> {
     let block = [0x03, 0, 0, 0, SENSE as u8, 0];
-    let command = Command { block: &block, len: SENSE, limit_ns: 5_000 * MS };
+    let command = Command { block: &block, data: Data::From(SENSE), limit_ns: 5_000 * MS };
     Ok(match exchange(wire, &command).await? {
         Answer::Good(report) if report.len() >= 13 && report[0] & 0x7E == 0x70 => {
             Sense { key: report[2] & 0xF, code: report[12] }
@@ -171,9 +201,10 @@ async fn run(wire: &mut impl Wire, command: Command<'_>, opening: bool) -> Resul
         match sense {
             Err(Broken::Gone) => return Err(Fault::Gone),
             // The stick finished the command.
-            Ok(Sense { key: 0 | 1, .. }) if command.len == 0 => return Ok(Some(Vec::new())),
+            Ok(Sense { key: 0 | 1, .. }) if command.len() == 0 => return Ok(Some(Vec::new())),
             Ok(Sense { key: NOT_READY | UNIT_ATTENTION, code: NO_MEDIUM }) => return Err(Fault::Changed),
             Ok(Sense { key: UNIT_ATTENTION, code: MEDIUM_CHANGED }) if !opening => return Err(Fault::Changed),
+            Ok(Sense { key: DATA_PROTECT, .. }) => return Err(Fault::Locked),
             Ok(Sense { key: ILLEGAL_REQUEST, .. }) => return Ok(None),
             // The stick starts.
             Ok(Sense { key: NOT_READY | UNIT_ATTENTION, .. }) if waits < 50 => waits += 1,
@@ -190,7 +221,7 @@ fn be32(bytes: &[u8]) -> u32 {
 
 /// Asks a new stick for its name and its size.
 pub async fn open(wire: &mut impl Wire) -> Result<Shape> {
-    let ask = |block, len| Command { block, len, limit_ns: 5_000 * MS };
+    let ask = |block, len| Command { block, data: Data::From(len), limit_ns: 5_000 * MS };
     let about = run(wire, ask(&[0x12, 0, 0, 0, 36, 0], 36), true).await?.unwrap_or_default();
     let text: String = about.get(8..32).unwrap_or_default().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { ' ' }).collect();
     let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -210,16 +241,19 @@ pub async fn open(wire: &mut impl Wire) -> Result<Shape> {
     Ok(Shape { name, sector, sectors: last + 1 })
 }
 
-/// The command that reads whole sectors, and its length.
-fn read_command(first: u64, count: usize) -> ([u8; 16], usize) {
+const READ: [u8; 2] = [0x28, 0x88];
+const WRITE: [u8; 2] = [0x2A, 0x8A];
+
+/// The command for whole sectors, and its length. `codes` has the short form and the long one.
+fn sector_command(codes: [u8; 2], first: u64, count: usize) -> ([u8; 16], usize) {
     let mut block = [0; 16];
     if let (Ok(short), true) = (u32::try_from(first), first + count as u64 <= u64::from(u32::MAX)) {
-        block[0] = 0x28;
+        block[0] = codes[0];
         block[2..6].copy_from_slice(&short.to_be_bytes());
         block[7..9].copy_from_slice(&(count as u16).to_be_bytes());
         (block, 10)
     } else {
-        block[0] = 0x88;
+        block[0] = codes[1];
         block[2..10].copy_from_slice(&first.to_be_bytes());
         block[10..14].copy_from_slice(&(count as u32).to_be_bytes());
         (block, 16)
@@ -227,9 +261,9 @@ fn read_command(first: u64, count: usize) -> ([u8; 16], usize) {
 }
 
 async fn read_sectors(wire: &mut impl Wire, shape: &Shape, first: u64, count: usize) -> Result<Vec<u8>> {
-    let (block, size) = read_command(first, count);
+    let (block, size) = sector_command(READ, first, count);
     let len = count * shape.sector;
-    let command = Command { block: &block[..size], len, limit_ns: 10_000 * MS };
+    let command = Command { block: &block[..size], data: Data::From(len), limit_ns: 10_000 * MS };
     run(wire, command, false).await?.filter(|data| data.len() == len).ok_or(Fault::Broken)
 }
 
@@ -256,4 +290,51 @@ pub async fn read(wire: &mut impl Wire, shape: &Shape, mut offset: u64, len: usi
         offset += part.len() as u64;
     }
     Ok(data)
+}
+
+/// Writes whole sectors. The stick can keep them in its memory until [`flush`].
+///
+/// A command that failed is sent again. It has the same bytes and the same place, so the stick has the
+/// new bytes or the old ones in each sector.
+pub async fn write(wire: &mut impl Wire, shape: &Shape, mut offset: u64, mut data: &[u8]) -> Result<()> {
+    if !data.len().is_multiple_of(shape.sector) || !offset.is_multiple_of(shape.sector as u64) {
+        return Err(Fault::Bounds);
+    }
+    while !data.is_empty() {
+        let (first, count, _) = piece(shape, offset, data.len())?;
+        let (now, later) = data.split_at(count * shape.sector);
+        let (block, size) = sector_command(WRITE, first, count);
+        let command = Command { block: &block[..size], data: Data::To(now), limit_ns: 30_000 * MS };
+        run(wire, command, false).await?.ok_or(Fault::Broken)?;
+        offset += now.len() as u64;
+        data = later;
+    }
+    Ok(())
+}
+
+const fn plain(block: &[u8], limit_ns: u64) -> Command<'_> {
+    Command { block, data: Data::From(0), limit_ns }
+}
+
+/// Lets the stick write its memory to the flash. All bytes before this call are safe after `Ok`.
+pub async fn flush(wire: &mut impl Wire) -> Result<()> {
+    // A stick that does not know the command keeps nothing in its memory.
+    run(wire, plain(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 60_000 * MS), false).await.map(|_| ())
+}
+
+/// Stops a disk that turns before a person pulls it out.
+pub async fn stop(wire: &mut impl Wire) -> Result<()> {
+    run(wire, plain(&[0x1B, 0, 0, 0, 0, 0], 20_000 * MS), false).await.map(|_| ())
+}
+
+/// Returns true for a stick that refuses changes. A stick that does not know the question can take
+/// them.
+pub async fn is_locked(wire: &mut impl Wire) -> Result<bool> {
+    // Many sticks answer this question only for the length that Windows uses.
+    let command = Command { block: &[0x1A, 0, 0x3F, 0, 192, 0], data: Data::From(192), limit_ns: 5_000 * MS };
+    match run(wire, command, false).await {
+        Ok(reply) => Ok(reply.is_some_and(|reply| reply.get(2).is_some_and(|flags| flags & 0x80 != 0))),
+        Err(Fault::Broken) => Ok(false),
+        Err(fault) => Err(fault),
+    }
 }

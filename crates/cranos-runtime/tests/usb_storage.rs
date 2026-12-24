@@ -1,6 +1,6 @@
 //! A stick in memory answers the requests of [`cranos_runtime::usb_storage`] with the bytes of the
 //! Bulk-Only Transport.
-use cranos_runtime::usb_storage::{Broken, Fault, Moved, PIECE, Shape, Wire, open, read};
+use cranos_runtime::usb_storage::{Broken, Fault, Moved, PIECE, Shape, Wire, flush, is_locked, open, read, stop, write};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -28,6 +28,8 @@ enum Trouble {
     Short,
     /// No answer comes to the command.
     Silence,
+    /// The stick takes half of the data and says so.
+    TakesHalf,
 }
 
 struct Stick {
@@ -48,12 +50,20 @@ struct Stick {
     resets: usize,
     /// The stick does not come back from a reset.
     wedged: bool,
+    /// The bytes of the next output belong to this command. The status follows them.
+    takes: Option<(u64, usize, Vec<u8>)>,
+    /// The bytes that are in the memory of the stick. `flash` has the ones that are safe.
+    flash: Vec<u8>,
+    locked: bool,
 }
 
 impl Stick {
     fn new(sectors: usize, sector: usize) -> Self {
         let disk: Vec<u8> = (0..sectors * sector).map(|at| (at / 7 + at / sector) as u8).collect();
         Self {
+            takes: None,
+            flash: disk.clone(),
+            locked: false,
             disk,
             base: 0,
             sector,
@@ -106,6 +116,8 @@ impl Stick {
             }
             0x28 => sectors(number(2, 4), number(7, 2)),
             0x88 => sectors(number(2, 8), number(10, 4)),
+            0x1A => vec![3, 0, u8::from(self.locked) << 7, 0],
+            0x1B | 0x35 => Vec::new(),
             other => panic!("unknown command {other:#x}"),
         }
     }
@@ -114,6 +126,14 @@ impl Stick {
 impl Wire for Stick {
     async fn output(&mut self, data: &[u8], _: u64) -> Moved<usize> {
         self.step()?;
+        if let Some((at, len, status)) = self.takes.take() {
+            assert_eq!(data.len(), len, "the length of the data and in the command");
+            let taken = if status[8] != 0 || status[9] != 0 { len / 2 } else { len };
+            let at = at as usize;
+            self.disk[at..at + taken].copy_from_slice(&data[..taken]);
+            self.replies.push_back(status);
+            return Ok(taken);
+        }
         assert_eq!((data.len(), &data[..4]), (31, b"USBC".as_slice()), "a command block");
         assert!(self.replies.is_empty(), "the last command did not end");
         let len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
@@ -121,8 +141,30 @@ impl Wire for Stick {
         self.commands.push(block[0]);
         // The report about an error has no error of its own.
         let trouble = if block[0] == 0x03 { None } else { self.trouble.pop_front() };
+        let place = match block[0] {
+            0x2A => Some(u64::from(u32::from_be_bytes(block[2..6].try_into().unwrap()))),
+            0x8A => Some(u64::from_be_bytes(block[2..10].try_into().unwrap())),
+            _ => None,
+        };
+        assert_eq!(data[12] == 0x80, len != 0 && place.is_none(), "the direction");
+        if let Some(first) = place {
+            let mut status = [b"USBS".as_slice(), &data[4..8], &[0; 5]].concat();
+            match trouble {
+                Some(Trouble::Silence) => return Ok(31),
+                Some(Trouble::Sense(key, code)) => (self.sense, status[12]) = ((key, code), 1),
+                Some(Trouble::OldStatus) => status[4] ^= 1,
+                Some(Trouble::TakesHalf) => status[8..12].copy_from_slice(&((len / 2) as u32).to_le_bytes()),
+                None => {}
+                _ => panic!("no trouble of a write"),
+            }
+            self.takes = Some(((first - self.base) * self.sector as u64, len, status));
+            return Ok(31);
+        }
+        if block[0] == 0x35 && trouble.is_none() {
+            self.flash = self.disk.clone();
+        }
         let mut answer = self.data(block);
-        assert_eq!(answer.len(), len, "the length in the block and in the command");
+        assert!(answer.len() == len || block[0] == 0x1A, "the length in the block and in the command");
         let mut status = [b"USBS".as_slice(), &data[4..8], &[0; 5]].concat();
         match trouble {
             Some(Trouble::Silence) => return Ok(31),
@@ -163,6 +205,7 @@ impl Wire for Stick {
         self.step()?;
         self.resets += 1;
         self.replies.clear();
+        self.takes = None;
         if self.wedged { Err(Broken::Failed) } else { Ok(()) }
     }
 
@@ -289,4 +332,105 @@ fn a_stick_that_does_not_come_back_ends_the_read() {
     stick.wedged = true;
     assert_eq!(now(read(&mut stick, &SMALL, 0, 512)), Err(Fault::Broken));
     assert_eq!(stick.resets, 3);
+}
+
+fn text(len: usize) -> Vec<u8> {
+    (0..len).map(|at| (at / 3 + at / 512 * 5) as u8 | 1).collect()
+}
+
+#[test]
+fn written_bytes_come_back() {
+    for sector in [512, 4096] {
+        let mut stick = Stick::new(4096 * 512 / sector, sector);
+        let shape = Shape { name: String::new(), sector, sectors: stick.sectors };
+        let mut expected = stick.disk.clone();
+        let end = expected.len();
+        for (at, len) in [(0, sector), (3 * sector, 2 * PIECE + sector), (end - PIECE, PIECE), (sector, 0)] {
+            let data = text(len);
+            now(write(&mut stick, &shape, at as u64, &data)).unwrap();
+            expected[at..at + len].copy_from_slice(&data);
+            assert!(stick.disk == expected, "{at} {len}");
+            assert_eq!(now(read(&mut stick, &shape, at as u64, len)).unwrap(), data);
+        }
+        for (at, len) in [(1, sector), (0, sector - 1), (end, sector), (end - sector, 2 * sector)] {
+            assert_eq!(now(write(&mut stick, &shape, at as u64, &text(len))), Err(Fault::Bounds));
+        }
+        assert!(stick.disk[..end - sector] == expected[..end - sector], "a wrong request changes nothing");
+        // A stick can lose its memory until the flush.
+        assert!(stick.flash != stick.disk);
+        now(flush(&mut stick)).unwrap();
+        assert!(stick.flash == stick.disk);
+    }
+}
+
+#[test]
+fn a_write_past_2_tib_needs_the_long_command() {
+    let mut stick = Stick::new(4096, 512);
+    stick.base = u64::from(u32::MAX) - 1000;
+    let shape = Shape { sectors: 1 << 40, ..SMALL };
+    now(write(&mut stick, &shape, stick.base * 512, &text(2000 * 512))).unwrap();
+    assert!(stick.disk[..2000 * 512] == text(2000 * 512));
+    assert_eq!((stick.commands[0], stick.commands.last()), (0x2A, Some(&0x8A)));
+}
+
+#[test]
+fn a_write_is_complete_or_an_error() {
+    let troubles = [
+        Trouble::Sense(3, 0x0C),
+        Trouble::Sense(6, 0x29),
+        Trouble::OldStatus,
+        Trouble::Silence,
+        Trouble::TakesHalf,
+    ];
+    for trouble in troubles {
+        let data = text(2 * PIECE);
+        let mut stick = Stick::with(&[trouble]);
+        now(write(&mut stick, &SMALL, 1024, &data)).unwrap();
+        assert!(stick.disk[1024..1024 + data.len()] == data, "after one error");
+        let mut stick = Stick::with(&[trouble; 60]);
+        assert_eq!(now(write(&mut stick, &SMALL, 1024, &data)), Err(Fault::Broken));
+        stick.trouble.clear();
+        now(write(&mut stick, &SMALL, 1024, &data)).unwrap();
+        assert!(stick.disk[1024..1024 + data.len()] == data, "the next request works");
+    }
+}
+
+#[test]
+fn a_locked_stick_takes_no_change() {
+    let mut stick = Stick::with(&[Trouble::Sense(7, 0x27)]);
+    assert_eq!(now(write(&mut stick, &SMALL, 0, &text(512))), Err(Fault::Locked));
+    assert_eq!(stick.commands, [0x2A, 0x03], "no second try");
+    for locked in [false, true] {
+        let mut stick = Stick { locked, ..Stick::new(8, 512) };
+        assert_eq!(now(is_locked(&mut stick)), Ok(locked));
+    }
+    // This stick does not know the question.
+    assert_eq!(now(is_locked(&mut Stick::with(&[Trouble::Sense(5, 0x20)]))), Ok(false));
+    assert_eq!(now(is_locked(&mut Stick::with(&[Trouble::Silence; 3]))), Ok(false));
+}
+
+#[test]
+fn a_flush_reports_its_error() {
+    assert_eq!(now(flush(&mut Stick::with(&[Trouble::Sense(3, 0x0C); 3]))), Err(Fault::Broken));
+    assert_eq!(now(flush(&mut Stick::with(&[Trouble::Silence; 3]))), Err(Fault::Broken));
+    // Many sticks have no memory to flush and do not know the command.
+    assert_eq!(now(flush(&mut Stick::with(&[Trouble::Sense(5, 0x20)]))), Ok(()));
+    assert_eq!(now(stop(&mut Stick::with(&[Trouble::Sense(5, 0x24)]))), Ok(()));
+}
+
+#[test]
+fn a_stick_can_go_away_at_each_step_of_a_write() {
+    let data = text(3 * PIECE);
+    let work = async |stick: &mut Stick| {
+        write(stick, &SMALL, 0, &data).await?;
+        flush(stick).await
+    };
+    let mut whole = Stick::new(4096, 512);
+    now(work(&mut whole)).unwrap();
+    for last in 0..whole.steps {
+        let mut stick = Stick::new(4096, 512);
+        stick.leaves = Some(last);
+        assert_eq!(now(work(&mut stick)), Err(Fault::Gone), "after {last} steps");
+        assert_eq!(stick.steps, last + 1, "no step after the end");
+    }
 }

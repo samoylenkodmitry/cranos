@@ -89,6 +89,7 @@ static CFG_MTP_ENABLED: AtomicBool = AtomicBool::new(true);
 static CFG_MTP_DRAFT_MAX: AtomicUsize = AtomicUsize::new(2);
 static CFG_CPU_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static CFG_QMD_PROF: AtomicBool = AtomicBool::new(false);
+static CFG_CACHE_MIB: AtomicUsize = AtomicUsize::new(0);
 
 fn eff_cpu_runner() -> crate::llm_session::SmpRunner {
     let cfg = CFG_CPU_WORKERS.load(Ordering::Relaxed);
@@ -116,6 +117,8 @@ pub struct Qwen4ConfigSnapshot {
     pub mtp_draft_max: usize,
     pub cpu_workers: usize,
     pub qmd_prof: bool,
+    /// The memory for the experts on the card. 0: all of it.
+    pub cache_mib: usize,
 }
 
 #[derive(Default)]
@@ -135,6 +138,7 @@ pub struct Qwen4ConfigUpdate {
     pub mtp_draft_max: Option<usize>,
     pub cpu_workers: Option<usize>,
     pub qmd_prof: Option<bool>,
+    pub cache_mib: Option<usize>,
 }
 
 pub fn get_config() -> Qwen4ConfigSnapshot {
@@ -154,6 +158,7 @@ pub fn get_config() -> Qwen4ConfigSnapshot {
         mtp_draft_max: CFG_MTP_DRAFT_MAX.load(Ordering::Relaxed),
         cpu_workers: CFG_CPU_WORKERS.load(Ordering::Relaxed),
         qmd_prof: CFG_QMD_PROF.load(Ordering::Relaxed),
+        cache_mib: CFG_CACHE_MIB.load(Ordering::Relaxed),
     }
 }
 
@@ -208,12 +213,18 @@ pub fn set_config(u: Qwen4ConfigUpdate) {
     if let Some(v) = u.qmd_prof {
         CFG_QMD_PROF.store(v, Ordering::Relaxed);
     }
+    if let Some(v) = u.cache_mib {
+        CFG_CACHE_MIB.store(v, Ordering::Relaxed);
+    }
     if let Some(g) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() } {
         g.cache.set_tuning(
             CFG_PROMOTE_MIN_FREQ.load(Ordering::Relaxed),
             CFG_MAX_PROMOTE.load(Ordering::Relaxed),
             CFG_MAX_INFLIGHT_CE.load(Ordering::Relaxed),
         );
+        if u.cache_mib.is_some() {
+            g.cache.set_limit(CFG_CACHE_MIB.load(Ordering::Relaxed) as u64);
+        }
     }
 }
 
@@ -2787,6 +2798,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             arena_gpu_va,
         )?;
         cache.set_tuning(cfg.promote_min_freq, cfg.max_promote_per_layer, cfg.max_inflight_ce);
+        cache.set_limit(cfg.cache_mib as u64);
         cache.last_ce_sem = 0;
         for (il, lg) in lgpus.iter_mut().enumerate() {
             lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;

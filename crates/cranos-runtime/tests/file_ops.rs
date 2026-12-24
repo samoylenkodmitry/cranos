@@ -8,7 +8,7 @@ use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{
-    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, run,
+    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, cause, is_unfinished, names, run,
 };
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
@@ -1452,4 +1452,16 @@ fn the_api_copies_and_moves_too() {
     assert_eq!(ask("move", Some("/vol1/to"), Some("replace")), Ok(change(Way::Move, Some(Clash::Replace))));
     assert_eq!(ask("move", None, None).unwrap_err(), "move needs the folder \"to\"");
     assert_eq!(ask("copy", Some("/vol1/to"), Some("yes")).unwrap_err(), "CranOS does not know the answer yes");
+}
+
+/// A person sees these texts, so they hold no number.
+#[test]
+fn a_full_disk_and_a_changed_file_have_a_text() {
+    for (status, text) in [
+        (STATUS_ENOSPC, "the disk is full"),
+        (STATUS_EDQUOT, "the disk is full"),
+        (STATUS_ESTALE, "it changed in the meantime"),
+    ] {
+        assert_eq!(cause(status), text);
+    }
 }

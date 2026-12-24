@@ -3619,7 +3619,12 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
 /// without a copy quits. Returns true when the window can go away now.
 pub fn close(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
+        let mut why = crate::home_mark::why_not(surface);
+        let save = why.is_none() && crate::home_mark::save(surface, true);
+        if !save {
+            let why = why.get_or_insert("the order did not reach it");
+            crate::kprintln!("[close] {}: CranOS keeps no memory, because {why}", guest_label(id));
+        }
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
@@ -3633,7 +3638,10 @@ pub fn close(surface: u64) -> bool {
 
 /// See [`crate::session_end::quit`]. Returns true when the window can go away now.
 pub fn quit(surface: u64) -> bool {
-    end_guest(surface, |_| false)
+    end_guest(surface, |id| {
+        crate::kprintln!("[close] {}: CranOS keeps no memory after Quit", guest_label(id));
+        false
+    })
 }
 
 /// The name of the program or of the container in the log.
@@ -3685,7 +3693,7 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     } else if fixed_mode {
         crate::session_end::quit_windows();
         return false;
-    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+    } else if !app || !shown && crate::zygote_bridge::cancel_before_ready(id) {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);
     } else if !closes(id) {

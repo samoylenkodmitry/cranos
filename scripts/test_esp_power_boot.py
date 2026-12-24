@@ -25,10 +25,12 @@ from test_task_boot import probe
 # The firmware reads the boot loader from this folder at the next start.
 FOLDER = "/esp/EFI/BOOT"
 FILE, BACKUP = f"{FOLDER}/POWER.CFG", f"{FOLDER}/POWER.BAK"
-# A power loss can leave clusters without a file. It can also stop between the two copies of the table.
+# A power loss can leave clusters without a file. It can also stop between the two copies of the table. A
+# torn write of a folder can leave the first parts of a name. Readers skip them.
 HARMLESS = re.compile(r"fsck\.fat |Reclaimed|unused cluster|Free cluster summary|Dirty bit|differences between boot"
                       r"|Not automatically|Auto-correcting|Leaving filesystem unchanged|files, \d+/\d+ clusters|FATs differ but appear"
-                      r"|^\s*$|^  ?(\d+:|\d\) |Automatically|No action)|Using first FAT")
+                      r"|^\s*$|^  ?(\d+:|\d\) |Automatically|No action)|Using first FAT"
+                      r"|Orphaned long file name part|^  Auto-deleting\.$")
 
 
 class StepDisk(FaultDisk):

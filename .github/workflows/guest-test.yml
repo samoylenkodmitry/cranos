@@ -1,0 +1,265 @@
+# One test with real Linux programs in CranOS on a GitHub runner. A person or an agent starts it by
+# hand. No pull request and no push starts it. docs/linux-window.md describes it.
+name: Guest test
+run-name: ${{ inputs.test }} on ${{ inputs.branch }}
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch or commit with the test and with the source of the EFI
+        type: string
+        required: true
+      test:
+        description: Script in the folder scripts, for example test_guest_windows_boot.py
+        type: string
+        required: true
+      args:
+        description: Arguments of the script
+        type: string
+        default: --efi dist/cranos.efi --kernel guest/vmlinuz --initrd guest/CRANOSBL.CPO --bundle guest --capture result/pictures
+permissions:
+  contents: read
+  actions: read
+# At most four of these runs work at a time, so the checks of the pull requests still get runners. Each
+# run has one job at a time. The last digit of its number chooses one of four queues.
+concurrency:
+  group: guest-test-${{ (endsWith(github.run_number, '0') || endsWith(github.run_number, '4') || endsWith(github.run_number, '8')) && 'a' || (endsWith(github.run_number, '1') || endsWith(github.run_number, '5') || endsWith(github.run_number, '9')) && 'b' || (endsWith(github.run_number, '2') || endsWith(github.run_number, '6')) && 'c' || 'd' }}
+  queue: max
+
+jobs:
+  efi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
+      CARGO_BUILD_FINGERPRINT: content
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+      run: ${{ steps.find.outputs.run || github.run_id }}
+      image: ${{ steps.find.outputs.image }}
+      image-exists: ${{ steps.image.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+      - name: Look for the EFI of an earlier run
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=guest-test-efi-$sha" \
+            --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          # The programs of the image come from Arch Linux. A new week gets a new image.
+          printf '%s\n' "sha=$sha" "run=$run" "image=guest-image-v1-$(date -u +%G-%V)" | tee -a "$GITHUB_OUTPUT"
+          sed -n 's/^  CRANOS_BUILD_TOOLCHAIN: /CRANOS_BUILD_TOOLCHAIN=/p' .github/workflows/cranos.yml >> "$GITHUB_ENV"
+      - id: image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.find.outputs.image }}
+          path: guest
+          lookup-only: true
+      # The next steps build the EFI like the job "kernel" of cranos.yml and take its cache from main.
+      - name: Install the kernel toolchain
+        if: steps.find.outputs.run == ''
+        id: toolchain
+        run: |
+          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+          sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
+          echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
+          lock=$(python3 .github/scripts/cargo-cache.py --key)
+          echo "deps-prefix=kernel-v3-${{ runner.os }}-${{ runner.arch }}-$CRANOS_BUILD_TOOLCHAIN-$lock-${{ hashFiles('Cargo.toml', 'crates/cranos-web-time/**', 'scripts/build.sh', 'x86_64-cranos.json', 'crates/cranos-kernel/linker.ld') }}-" >> "$GITHUB_OUTPUT"
+      - name: Reuse kernel dependencies
+        if: steps.find.outputs.run == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.toolchain.outputs.deps-prefix }}${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: ${{ steps.toolchain.outputs.deps-prefix }}
+          path: |
+            ${{ steps.toolchain.outputs.library }}
+            ~/.cargo/registry/src
+            target/release/build
+            target/x86_64-cranos/release/build
+      # The job "guest-kernel" of cranos.yml fills this cache on main. Without it, build.sh compiles the kernel.
+      - name: Reuse the kernel of the guests
+        if: steps.find.outputs.run == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          path: dist/guest-kernel
+      - name: Build the EFI
+        if: steps.find.outputs.run == ''
+        run: |
+          kernel="$PWD/dist/guest-kernel/bzImage"
+          if [ -s "$kernel" ]; then export CRANOS_GUEST_KERNEL="$kernel"; fi
+          bash .github/scripts/install-ubuntu.sh flex bison bc libelf-dev libssl-dev kmod libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
+          bash scripts/build.sh
+      - if: steps.find.outputs.run == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-test-efi-${{ steps.find.outputs.sha }}
+          path: dist/cranos.efi
+          if-no-files-found: error
+          retention-days: 2
+
+  # An image with programs of several toolkits and the kernel for the guests. The source of main builds
+  # it, so all branches can use it.
+  image:
+    needs: efi
+    if: needs.efi.outputs.image-exists != 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - name: Install the programs and the tools of the builder
+        run: |
+          pacman -Syu --noconfirm --needed git base-devel cpio zstd e2fsprogs python linux-lts \
+            gtk3-demos gtk4-demos keepassxc firefox chromium adwaita-icon-theme ttf-dejavu \
+            dbus dconf gsettings-desktop-schemas glib2-devel shared-mime-info librsvg libpng libdrm mesa \
+            wayland wayland-protocols libxkbcommon xkeyboard-config vulkan-headers vulkan-icd-loader vulkan-tools \
+            libx11 libxtst libxdamage xorg-xwayland xorg-server-xvfb xorg-xkbcomp xorg-xprop xfwm4 xfconf fuse3 iproute2 kmod
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Build the image
+        run: |
+          python3 -B scripts/linux_app/arch_pkg.py --out out --image desktop --label Demo \
+            --pkg gtk3-demos --pkg gtk4-demos --pkg keepassxc --pkg firefox --pkg chromium --pkg dbus --pkg dconf \
+            --pkg adwaita-icon-theme --pkg gsettings-desktop-schemas --pkg libxkbcommon --pkg wayland \
+            --member gtk3=gtk3-demo --member gtk4=gtk4-demo --member qt=keepassxc --member firefox=firefox \
+            --member chromium=chromium
+          release=$(basename /usr/lib/modules/*-lts)
+          mkdir -p "guest/modules/$release"
+          mv out/desktop.img guest/
+          install -m 644 "/usr/lib/modules/$release/vmlinuz" guest/vmlinuz
+          cp /usr/lib/modules/"$release"/modules.* "guest/modules/$release/"
+          # render_initrd.sh takes these modules.
+          (cd "/usr/lib/modules/$release"
+           for name in virtio_mmio virtio_dma_buf virtio_gpu; do
+               file=$(modinfo -k "$release" -F filename "$name")
+               cp --parents "${file#*/"$release"/}" "$GITHUB_WORKSPACE/guest/modules/$release/"
+           done)
+          find guest -type f -exec ls -l {} +
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ needs.efi.outputs.image }}
+          path: guest
+
+  # CranOS starts a guest only on an AMD processor with SVM. A runner has AMD or Intel by chance. A job on
+  # Intel ends after some seconds, and the next one starts.
+  test:
+    needs: [efi, image]
+    if: ${{ !cancelled() && needs.efi.result == 'success' && needs.image.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPEATS: 0
+    outputs: &outputs
+      amd: ${{ steps.cpu.outputs.amd }}
+    steps: &steps
+      - name: Look at the processor
+        id: cpu
+        run: |
+          lscpu | grep 'Model name'
+          if grep -q -w svm /proc/cpuinfo; then
+              echo amd=yes >> "$GITHUB_OUTPUT"
+          elif (( REPEATS < 4 )); then
+              echo amd=no >> "$GITHUB_OUTPUT"
+              echo "::notice::This runner has no AMD processor. The next job tries another one."
+          else
+              echo "::error::Five runners had no AMD processor. Start the workflow again."
+              exit 1
+          fi
+      - if: steps.cpu.outputs.amd == 'yes'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.efi.outputs.sha }}
+          persist-credentials: false
+      - if: steps.cpu.outputs.amd == 'yes'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ needs.efi.outputs.image }}
+          path: guest
+          fail-on-cache-miss: true
+      - if: steps.cpu.outputs.amd == 'yes'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-test-efi-${{ needs.efi.outputs.sha }}
+          path: dist
+          run-id: ${{ needs.efi.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Install QEMU and the libraries of the test programs
+        if: steps.cpu.outputs.amd == 'yes'
+        run: |
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf cpio kmod zstd e2fsprogs dosfstools ntfs-3g \
+            exfatprogs btrfs-progs xfsprogs libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libx11-dev \
+            libxtst-dev libxdamage-dev libvulkan-dev libdbus-1-dev libpng-dev
+          test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
+          release=$(ls guest/modules)
+          sudo cp -r "guest/modules/$release" /usr/lib/modules/
+          bash scripts/linux_app/render_initrd.sh "$release" "$PWD/guest/CRANOSBL.CPO"
+      - name: Run the test
+        if: steps.cpu.outputs.amd == 'yes'
+        shell: bash
+        env:
+          TEST: ${{ inputs.test }}
+          ARGS: ${{ inputs.args }}
+          TMPDIR: ${{ github.workspace }}/work
+        run: |
+          [[ $TEST =~ ^[A-Za-z0-9_/]+\.py$ && -f scripts/$TEST ]] || { echo "::error::There is no script scripts/$TEST"; exit 2; }
+          mkdir "$TMPDIR" result
+          # The test deletes its folder at the end. A second name keeps the log of CranOS.
+          while sleep 1; do
+              for log in "$TMPDIR"/*/serial.log; do
+                  name=$(basename "$(dirname "$log")").log
+                  [[ ! -f $log || -e result/$name ]] || ln "$log" "result/$name"
+              done
+          done &
+          read -r -a args <<< "$ARGS"
+          python3 -B "scripts/$TEST" "${args[@]}" 2>&1 | tee result/output.txt
+      - if: always() && steps.cpu.outputs.amd == 'yes'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ github.run_attempt }}
+          path: result
+          if-no-files-found: ignore
+          retention-days: 3
+
+  repeat-1:
+    needs: [efi, image, test]
+    if: ${{ !cancelled() && needs.test.outputs.amd == 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPEATS: 1
+    outputs: *outputs
+    steps: *steps
+  repeat-2:
+    needs: [efi, image, repeat-1]
+    if: ${{ !cancelled() && needs.repeat-1.outputs.amd == 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPEATS: 2
+    outputs: *outputs
+    steps: *steps
+  repeat-3:
+    needs: [efi, image, repeat-2]
+    if: ${{ !cancelled() && needs.repeat-2.outputs.amd == 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPEATS: 3
+    outputs: *outputs
+    steps: *steps
+  repeat-4:
+    needs: [efi, image, repeat-3]
+    if: ${{ !cancelled() && needs.repeat-3.outputs.amd == 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPEATS: 4
+    outputs: *outputs
+    steps: *steps

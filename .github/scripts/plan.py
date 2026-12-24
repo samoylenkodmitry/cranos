@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/test_", "scripts/guest_windows/",
          "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/", "tools/cranos-win-agent/")
+# A person starts this workflow by hand, so a change of it needs as few jobs as a document.
+MANUAL = ".github/workflows/guest-test.yml"
 GPU = ("scripts/gpu_service/", "scripts/venus_test/", ".github/")
 BUILDER = ("scripts/linux_app/", ".github/")
 
@@ -66,6 +68,7 @@ def guest_tools():
 
 
 def plan(files, draft=False):
+    files = ["README.md" if name == MANUAL else name for name in files]
     used, tools = job_scripts(), guest_tools()
 
     def guest_only(name):
@@ -116,7 +119,8 @@ def self_test():
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], {**kernel, "builder": True}),
         (["scripts/guest_kernel/linux.config"], kernel), (["scripts/guest_kernel/build.py"], kernel),
         (["scripts/guest_kernel/test_builder.py"], host),
-        (["docs/audio.md", "README.md"], host), ([".github/workflows/cranos.yml"], every),
+        (["docs/audio.md", "README.md"], host), ([MANUAL], host), ([MANUAL, "docs/audio.md"], host),
+        ([MANUAL, "crates/cranos-kernel/src/ui.rs"], kernel), ([".github/workflows/cranos.yml"], every),
         (["scripts/gpu_service/build.py"], {**host, "gpu": True}),
     ]
     for files, expected in cases:

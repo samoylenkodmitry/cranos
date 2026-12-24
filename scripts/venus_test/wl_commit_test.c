@@ -51,6 +51,7 @@ static int old_desktop;
 static CranosPresentV2 shown[16];
 static unsigned shown_count;
 static uint64_t surface_flags;
+static uint64_t desktop_scale = SCALE_ONE;
 
 static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
     unsigned at = 0;
@@ -91,6 +92,8 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
         shown[shown_count++] = *(const CranosPresentV2 *)ptr;
     if (op == HC_SURFACE_META)
         surface_flags = ptr;
+    if (op == HC_CLOCK)
+        return dims == CLOCK_ASKS_SCALE ? desktop_scale : 0;
     return 0;
 }
 
@@ -1330,9 +1333,10 @@ static void request(int to, const uint32_t *words, size_t count, int fd) {
     assert(sendmsg(to, &message, 0) == (ssize_t)text.iov_len);
 }
 
-/* A program on a large screen sends a picture through shared memory. The desktop takes 3840 x 2160. */
+/* A program on a large screen sends a picture through shared memory. The desktop takes 3840 x 2160. A
+ * program with whole scales can send more. */
 static void check_large_picture(void) {
-    enum { W = MAX_PICTURE_W, H = MAX_PICTURE_H, DISPLAY = 1, REGISTRY, SHM, POOL, FITS, TOO_WIDE };
+    enum { W = MAX_BUFFER_W, H = MAX_BUFFER_H, DISPLAY = 1, REGISTRY, SHM, POOL, FITS, TOO_WIDE };
     const uint32_t bytes = W * H * 4, color = 0x00336699, format = WL_SHM_FORMAT_XRGB8888;
     struct wl_display *display = wl_display_create();
     assert(display && !wl_display_init_shm(display));
@@ -1375,7 +1379,114 @@ static void check_large_picture(void) {
     puts("PASS a window of a large screen gets its whole picture");
 }
 
+/* The first number of the last event `code` for `to`. Reads all events. */
+static uint32_t last_event(struct wl_resource *to, uint32_t code) {
+    uint32_t words[256], found = UINT32_MAX;
+    wl_client_flush(client);
+    ssize_t bytes = recv(wire, words, sizeof words, MSG_DONTWAIT);
+    assert(bytes < (ssize_t)sizeof words);
+    for (ssize_t at = 0; at * 4 + 8 <= bytes; at += words[at + 1] >> 18) {
+        if (words[at] == wl_resource_get_id(to) && (words[at + 1] & 0xffff) == code)
+            found = words[at + 2];
+    }
+    return found;
+}
+
+static void move_to_scale(struct surface_state *s, uint64_t scale) {
+    desktop_scale = scale;
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (uint64_t)CRANOS_PLACE_ZERO << 24 |
+                         CRANOS_PLACE_ZERO, s->local_win_id, s->host_token, 1000, 1200ULL << 16 | 1600);
+}
+
+static CranosPresentV2 next_picture(struct surface_state *s, struct wl_resource *buf) {
+    (void)next_answer(s, buf);
+    CranosPresentV2 p = shown[--shown_count];
+    assert(p.logical_buffer_w == 32 && p.logical_buffer_h == 32 && p.geom_w == 32 && p.geom_h == 32);
+    assert(p.stride_bytes == p.raster_w * 4);
+    return p;
+}
+
+/* A desktop with a scale of 1.75 shows a window of 32 x 32 points with 56 x 56 pixels. */
+static void check_scale(void) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    srv.wm_v2 = srv.hypercall = 1;
+    srv.mirror.interval = 0;
+    shown_count = 0;
+    // The left half of a picture of 64 pixels is black.
+    static uint32_t old_pixels[64 * 64];
+    memcpy(old_pixels, pixels, sizeof old_pixels);
+    for (int i = 0; i < 64 * 64; ++i)
+        pixels[i] = i % 64 < 32 ? 0 : 0x00ffffff;
+
+    struct wl_resource *manager = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, 1, 0);
+    struct wl_resource *viewporter = wl_resource_create(client, &wp_viewporter_interface, 1, 0);
+    struct surface_state *s = toplevel_surface("Sharp", "org.example.sharp");
+    struct surface_state *whole = toplevel_surface("Whole", "org.example.whole");
+    struct surface_state *plain = toplevel_surface("Plain", "org.example.plain");
+    struct wl_resource *small = sized_buffer(32, 32), *dense = sized_buffer(56, 56);
+    struct wl_resource *twice = sized_buffer(64, 64);
+
+    // An older desktop answers with the time.
+    desktop_scale = 1790000000;
+    drain_wire();
+    fractional_get(client, manager, 0, s->resource);
+    assert(s->fractional && srv.scale == SCALE_ONE && last_event(s->fractional, 0) == SCALE_ONE);
+    bind_output(client, &srv, 3, 0);
+    struct seat_resource *out = wl_container_of(srv.outputs.next, out, link);
+    assert(last_event(out->res, WL_OUTPUT_SCALE) == 1);
+    CranosPresentV2 p = next_picture(s, small);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)s->pixels);
+    assert(last_event(s->resource, WL_SURFACE_ENTER) == wl_resource_get_id(out->res));
+
+    // The window moves to a desktop with 1.75. The program learns it and draws again.
+    move_to_scale(s, 210);
+    assert(srv.scale == 210 && last_event(s->fractional, 0) == 210);
+    move_to_scale(s, 210);
+    assert(last_event(s->fractional, 0) == UINT32_MAX);
+    bind_output(client, &srv, 3, 0);
+    out = wl_container_of(srv.outputs.next, out, link);
+    assert(last_event(out->res, WL_OUTPUT_SCALE) == 2);
+    viewporter_get_viewport(client, viewporter, 0, s->resource);
+    viewport_set_destination(client, s->viewport, 32, 32);
+    p = next_picture(s, dense);
+    assert(p.raster_w == 56 && p.raster_h == 56 && p.pixels_gva == (uintptr_t)s->pixels);
+
+    // A program with whole numbers draws 64 pixels. The desktop gets 56 with the same parts.
+    surface_set_buffer_scale(client, whole->resource, 2);
+    p = next_picture(whole, twice);
+    assert(p.raster_w == 56 && p.raster_h == 56 && p.pixels_gva == (uintptr_t)whole->win_pixels);
+    for (int y = 0; y < 56; ++y)
+        assert(whole->win_pixels[y * 56 + 27] == 0xff000000U && whole->win_pixels[y * 56 + 28] == 0xffffffffU);
+
+    // A program that knows no scale keeps its picture. The desktop enlarges it.
+    p = next_picture(plain, small);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)plain->pixels);
+
+    // Back on the first desktop, an old picture gets the size of this desktop until the program draws.
+    move_to_scale(s, SCALE_ONE);
+    assert(last_event(s->fractional, 0) == SCALE_ONE);
+    p = next_picture(s, dense);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)s->win_pixels);
+
+    memcpy(pixels, old_pixels, sizeof old_pixels);
+    srv.work_w = srv.work_h = 0;
+    struct surface_state *all[] = {s, whole, plain};
+    for (int i = 0; i < 3; ++i) {
+        wl_resource_destroy(all[i]->xdg_toplevel);
+        wl_resource_destroy(all[i]->resource);
+    }
+    drain_wire();
+    shown_count = 0;
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a program learns the scale of the desktop and its picture has the pixels of the screen");
+}
+
 int main(void) {
+    srv.scale = SCALE_ONE;
+    wl_list_init(&srv.outputs);
     check_output_retirement();
     check_large_picture();
     check_readback();
@@ -1500,6 +1611,7 @@ int main(void) {
     check_window_comes_back();
     check_v2_fullscreen();
     check_v2_size_answers();
+    check_scale();
     check_restored_windows(second);
     check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);

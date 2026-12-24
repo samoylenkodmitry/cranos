@@ -1437,6 +1437,8 @@ struct CachedSurface {
     rgba: Vec<u8>,
     content_rev: u64,
     corners: edge::Corners,
+    /// Left, top, right and bottom end of the picture inside the window.
+    seen: (i32, i32, i32, i32),
 }
 
 impl CachedSurface {
@@ -1448,7 +1450,18 @@ impl CachedSurface {
             rgba: vec![0u8; width as usize * height as usize * 4],
             content_rev: 1,
             corners: edge::Corners::default(),
+            seen: (0, 0, width as i32, height as i32),
         }
+    }
+
+    /// Finds the picture in a window with a clear ground. Returns `true` when its edge moved.
+    fn find_edge(&mut self, transparent: bool) -> bool {
+        let seen = if transparent {
+            edge::visible_part(&self.rgba, self.width, self.height)
+        } else {
+            (0, 0, self.width as i32, self.height as i32)
+        };
+        core::mem::replace(&mut self.seen, seen) != seen
     }
 
     /// Sets the corner radius. The next update draws the whole surface again.
@@ -1719,7 +1732,10 @@ impl CranposeHost {
             let oh = libm::roundf(oh_f * scale) as i32;
             if win.shadow {
                 let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-                let body = (ox, oy, ox + ow, oy + oh);
+                let cached = self.window_surfaces.iter().find(|(id, _)| *id == win.id);
+                let seen = cached.filter(|_| !win.decorations).map(|(_, cached)| cached.seen);
+                let (left, top, right, bottom) = seen.unwrap_or((0, 0, ow, oh));
+                let body = (ox + left, oy + top, ox + right, oy + bottom);
                 self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
             }
             if win.decorations {
@@ -2237,7 +2253,10 @@ impl CranposeHost {
             let (cx, cy) = win.content_origin();
             let cx_px = libm::roundf(cx * scale) as i32;
             let cy_px = libm::roundf(cy * scale) as i32;
-            if resized {
+            let moved = (resized || w_dirty.is_some())
+                && win.shadow
+                && cached.find_edge(win.transparent);
+            if resized || moved {
                 if let Some(cur) = cur_dmg {
                     damage = union_rect(damage, cur);
                 }
@@ -2322,8 +2341,8 @@ struct GpuShadows {
 
 struct GpuShadow {
     window: NodeId,
-    /// Width, height and corner radius of the window.
-    shape: (u32, u32, u32),
+    /// Place of the picture inside the window and corner radius.
+    shape: ((i32, i32, i32, i32), u32),
     bands: [edge::ShadowBand; 4],
     rev: u64,
 }
@@ -2336,13 +2355,15 @@ impl GpuShadows {
             let Some((_, surface)) = surfaces.iter().find(|(id, _)| *id == win.id) else {
                 continue;
             };
-            let shape = (surface.width, surface.height, surface.corners.radius());
+            let shape = (surface.seen, surface.corners.radius());
             let old = self.items.iter().position(|item| item.window == win.id);
             if old.is_some_and(|i| self.items[i].shape == shape) {
                 continue;
             }
             self.drawn += 1;
-            let bands = edge::shadow_bands(shape.0, shape.1, shape.2, scale);
+            let ((left, top, right, bottom), corner) = shape;
+            let size = ((right - left) as u32, (bottom - top) as u32);
+            let bands = edge::shadow_bands(size.0, size.1, corner, scale);
             let item = GpuShadow { window: win.id, shape, bands, rev: self.drawn };
             match old {
                 Some(i) => self.items[i] = item,
@@ -2364,7 +2385,8 @@ impl GpuShadows {
             return;
         };
         let (x, y) = win.content_origin();
-        let (x, y) = (libm::roundf(x * scale) as i32, libm::roundf(y * scale) as i32);
+        let (left, top, ..) = item.shape.0;
+        let (x, y) = (libm::roundf(x * scale) as i32 + left, libm::roundf(y * scale) as i32 + top);
         for (part, band) in item.bands.iter().enumerate() {
             let id = SHADOW_LAYER | win.native_host_id.0 << 2 | part as u64;
             layers.push(crate::gpu_compositor::DesktopLayerInput {

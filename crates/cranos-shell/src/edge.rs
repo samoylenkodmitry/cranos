@@ -158,6 +158,22 @@ pub fn strength(active: bool, level: WindowLevel) -> u32 {
     if active || !matches!(level, WindowLevel::Normal) { ACTIVE } else { IDLE }
 }
 
+/// The part of a picture (left, top, right, bottom) with something to see. A menu or a hover label of
+/// a program can have a clear margin. Its shadow starts at the picture and not at the margin.
+pub fn visible_part(rgba: &[u8], width: u32, height: u32) -> (i32, i32, i32, i32) {
+    let whole = (0, 0, width as i32, height as i32);
+    let mut part = (whole.2, whole.3, 0, 0);
+    for (y, row) in (0..).zip(rgba.chunks_exact((width as usize * 4).max(4))) {
+        let seen = |px: &[u8]| px[3] != 0;
+        let Some(first) = row.chunks_exact(4).position(seen) else {
+            continue;
+        };
+        let after = row.chunks_exact(4).rposition(seen).map_or(0, |last| last as i32 + 1);
+        part = (part.0.min(first as i32), part.1.min(y), part.2.max(after), y + 1);
+    }
+    if part.0 < part.2 { part } else { whole }
+}
+
 /// Part of a shadow as a picture. `x` and `y` count from the top left corner of the window.
 pub struct ShadowBand {
     pub x: i32,
@@ -220,6 +236,19 @@ mod tests {
             assert!(cover[pad as usize + 200] == 255);
         }
         assert_eq!(TOP + BOTTOM, LEFT + RIGHT);
+    }
+
+    #[test]
+    fn a_clear_margin_is_not_part_of_the_picture() {
+        let mut rgba = vec![0u8; 8 * 6 * 4];
+        assert_eq!(visible_part(&rgba, 8, 6), (0, 0, 8, 6));
+        for (x, y) in [(2, 1), (6, 3), (3, 4)] {
+            rgba[(y * 8 + x) * 4 + 3] = 9;
+        }
+        assert_eq!(visible_part(&rgba, 8, 6), (2, 1, 7, 5));
+        rgba.fill(255);
+        assert_eq!(visible_part(&rgba, 8, 6), (0, 0, 8, 6));
+        assert_eq!(visible_part(&[], 0, 0), (0, 0, 0, 0));
     }
 
     #[test]

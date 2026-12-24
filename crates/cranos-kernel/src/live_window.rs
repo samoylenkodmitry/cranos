@@ -24,7 +24,7 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
+    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
     POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
     STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
@@ -98,7 +98,7 @@ pub fn v2_window_state(host_id: HostWindowId) -> Option<cranpose::WindowState> {
 pub const ACTIVE_STRIP_H: f32 = 28.0;
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
-use cranpose_ui::ImageBitmap;
+use cranpose_ui::{ImageBitmap, ImageSampling};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
@@ -2441,7 +2441,7 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, u32, bool, bool)> = Vec::new();
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)> = Vec::new();
     let focused_before;
 
     {
@@ -2667,15 +2667,15 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, pixels, bar, can_fb, chosen) in frames_to_build {
+    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in frames_to_build {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
                 ws,
                 bar,
-                gw,
-                gh,
-                &pixels,
+                picture.width,
+                picture.height,
+                &picture.pixels,
                 hw_fb,
                 show_cursor,
             )
@@ -2686,7 +2686,7 @@ fn sync_v2_windows(
             }
             continue;
         }
-        if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
+        if let Ok(img) = ImageBitmap::from_rgba8(picture.width, picture.height, picture.pixels) {
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
             let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
@@ -2895,6 +2895,23 @@ fn V2GuestWindowFrame(
     WindowSurface(display_title, win_state, setup, body);
 }
 
+/// The place of a guest picture in a window of `size` points. A picture with the pixels of the screen
+/// lies on them. A program that knows no scale gives a smaller picture, which the desktop enlarges.
+fn picture_place(size: Size, pixels: (u32, u32)) -> (Rect, ImageSampling) {
+    let scale = crate::fb::scale_120() as f32 / 120.0;
+    let fits = |points: f32, pixels: u32| libm::fabsf(points * scale - pixels as f32) < 1.0;
+    if fits(size.width, pixels.0) && fits(size.height, pixels.1) {
+        let size = Size::new(pixels.0 as f32 / scale, pixels.1 as f32 / scale);
+        return (Rect::from_size(size), ImageSampling::Nearest);
+    }
+    (Rect::from_size(size), ImageSampling::Linear)
+}
+
+/// The pictures of a program get more memory on a screen with more pixels.
+fn picture_budget(scale_120: u64) -> usize {
+    DEFAULT_SESSION_BYTE_BUDGET * (scale_120 * scale_120) as usize / (120 * 120)
+}
+
 /// Last frame of a guest window. The pointer input over it goes to the guest.
 #[allow(non_snake_case)]
 #[composable(no_skip)]
@@ -2905,7 +2922,8 @@ fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
             .fill_max_size()
             .draw_behind(move |scope| {
                 if let Some(ref img) = bitmap {
-                    scope.draw_image(img.clone());
+                    let (rect, sampling) = picture_place(scope.size(), (img.width(), img.height()));
+                    scope.draw_image_at_sampled(rect, img.clone(), 1.0, None, sampling);
                 }
             })
             .pointer_input(hid.0, move |scope| async move {
@@ -3687,7 +3705,7 @@ impl Lease {
             links_supported: false,
             notices_supported: false,
             person_input: None,
-            v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
+            v2: WindowSurfaceTableV2::new(picture_budget(crate::fb::scale_120())),
             shown_launches: Vec::new(),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
@@ -4654,6 +4672,8 @@ pub fn status_json() -> String {
                     "y": w.rect.y,
                     "w": w.rect.w,
                     "h": w.rect.h,
+                    "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
+                    "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
                     "commit_seq": w.bitmap_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,

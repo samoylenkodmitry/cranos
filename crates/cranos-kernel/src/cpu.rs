@@ -513,6 +513,9 @@ const OFF_BY_HAND: &str = "Everything is saved.\nHold the power button to turn t
 /// The end of the session has waited for the settings already. Another caller, or a change in the last
 /// moment, waits here.
 fn save_settings() {
+    if !crate::vr_captures::finish(30_000_000_000) {
+        kprintln!("[reboot] some pictures or recordings are not on the disk");
+    }
     if !crate::fat32::finish(10_000_000_000) {
         kprintln!("[reboot] some settings are not on the boot disk");
     }

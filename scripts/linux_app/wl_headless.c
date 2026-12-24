@@ -240,7 +240,7 @@ struct surface_state {
     int32_t popup_y;
     int32_t popup_w;
     int32_t popup_h;
-    int configured;
+    int configured; // The program has its first size. A surface that comes back needs a new one.
 
     struct wl_resource *subsurface;
     struct surface_state *parent;
@@ -3543,6 +3543,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         if (!buf || (db && !srv->vk.enabled)) {
             if (db)
                 release_reader(db);
+            // A window or a menu without a picture is closed. Its next commit opens it again.
+            if (!buf && s->mapped && !s->parent)
+                s->configured = 0;
             set_mapped(s, 0, 0);
             updated = 1;
         } else {
@@ -4516,6 +4519,8 @@ static void xdg_popup_destroy_handler(struct wl_resource *r) {
         wm_v2_unmap_surface(s);
         s->xdg_popup = NULL;
         s->popup_parent = NULL;
+        s->popup_grab = 0;
+        s->configured = 0;
         s->mapped = 0;
         if (was_visible && !srv->wm_v2)
             present_canvas(srv);
@@ -4669,6 +4674,8 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
         }
         s->is_modal = 0;
         s->xdg_toplevel = NULL;
+        s->target_w = s->target_h = 0;
+        s->configured = 0;
         s->mapped = 0;
         if (!srv->wm_v2 && srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
             set_focused_surface(srv, next_window(srv, s));

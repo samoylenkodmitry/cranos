@@ -467,6 +467,7 @@ pub fn reboot() -> ! {
     // Guard against re-entrancy if a fault triggers reboot mid-teardown.
     if !REBOOTING.swap(true, Ordering::AcqRel) {
         crate::storage_bridge::unmount_before_restart();
+        save_settings();
         stop_devices();
     }
     reset()
@@ -485,6 +486,7 @@ pub fn finish(goal: Goal) -> ! {
         Goal::Restart { entry: None } | Goal::Quit => None,
         Goal::PowerOff => crate::acpi::power_off_plan(),
     };
+    save_settings();
     let by_hand = goal == Goal::PowerOff && plan.is_none();
     if by_hand {
         crate::fb::diag_panic_banner(OFF_BY_HAND);
@@ -507,6 +509,14 @@ pub fn finish(goal: Goal) -> ! {
 }
 
 const OFF_BY_HAND: &str = "Everything is saved.\nHold the power button to turn the computer off.";
+
+/// The end of the session has waited for the settings already. Another caller, or a change in the last
+/// moment, waits here.
+fn save_settings() {
+    if !crate::fat32::finish(10_000_000_000) {
+        kprintln!("[reboot] some settings are not on the boot disk");
+    }
+}
 
 /// Stops all controllers with DMA and gives the fans back to the firmware.
 fn stop_devices() {

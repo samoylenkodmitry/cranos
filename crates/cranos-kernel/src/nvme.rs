@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
+use crate::{pass_time, read_later};
 use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
 mod controller;
@@ -24,7 +25,7 @@ use cranos_runtime::nvme_recovery::{
 };
 pub use background::WAIT as RECOVERY_WAIT;
 pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
-pub use job::Job;
+pub use job::{Job, poll_for};
 use queue::{NvmeCmd, NvmeQueue};
 
 #[derive(Clone, Debug)]

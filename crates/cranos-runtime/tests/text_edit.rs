@@ -180,3 +180,164 @@ fn a_password_shows_dots_with_the_same_cursor() {
     let (dots, edit) = field.edit.hidden(&field.text);
     assert_eq!(show(&dots, edit), "\u{2022}[|\u{2022}\u{2022}]\u{2022}");
 }
+
+/// A field with Ctrl+Z.
+struct Undo {
+    field: Field,
+    history: History,
+}
+
+impl Undo {
+    fn new(text: &str, rules: Rules) -> Self {
+        Self { field: Field::new(text, rules), history: History::default() }
+    }
+
+    fn press(&mut self, key: EditKey, shift: bool, ctrl: bool) -> Reply {
+        let Field { text, edit, rules } = &mut self.field;
+        self.history.key(edit, text, key, shift, ctrl, *rules)
+    }
+
+    fn keys(&mut self, keys: &[EditKey]) -> String {
+        for &key in keys {
+            self.press(key, false, false);
+        }
+        self.show()
+    }
+
+    fn text(&mut self, text: &str) -> String {
+        for c in text.chars() {
+            self.press(if c == '\n' { Enter } else { Char(c) }, false, false);
+        }
+        self.show()
+    }
+
+    fn paste(&mut self, new: &str) -> String {
+        let Field { text, edit, rules } = &mut self.field;
+        self.history.paste(edit, text, new, *rules);
+        self.show()
+    }
+
+    fn undo(&mut self) -> String {
+        self.press(Char('z'), false, true);
+        self.show()
+    }
+
+    fn redo(&mut self) -> String {
+        self.press(Char('Z'), true, true);
+        self.show()
+    }
+
+    fn show(&self) -> String {
+        show(&self.field.text, self.field.edit)
+    }
+}
+
+#[test]
+fn undo_takes_back_one_word() {
+    let mut field = Undo::new("", LINE);
+    assert_eq!(field.text("привет  мир"), "привет  мир|");
+    assert_eq!(field.undo(), "привет  |");
+    assert_eq!(field.undo(), "|");
+    assert_eq!(field.press(Char('z'), false, true), Reply::Used);
+    assert_eq!(field.redo(), "привет  |");
+    assert_eq!(field.press(Char('y'), false, true), Reply::Changed);
+    assert_eq!(field.show(), "привет  мир|");
+    assert_eq!(field.press(Char('y'), false, true), Reply::Used);
+    // A new key after Ctrl+Z ends the way forward. It also starts a new step.
+    field.undo();
+    assert_eq!(field.text("ы"), "привет  ы|");
+    assert_eq!(field.press(Char('y'), false, true), Reply::Used);
+    assert_eq!(field.undo(), "привет  |");
+}
+
+#[test]
+fn undo_brings_the_selection_and_the_deleted_text_back() {
+    let mut field = Undo::new("one two", LINE);
+    field.keys(&[Home]);
+    for _ in 0..3 {
+        field.press(Right, true, false);
+    }
+    assert_eq!(field.text("ten"), "ten| two");
+    assert_eq!(field.undo(), "[one|] two");
+    assert_eq!(field.redo(), "ten| two");
+    // Both keys that delete make one step for a row of characters.
+    assert_eq!(field.keys(&[End, Backspace, Backspace, Backspace]), "ten |");
+    assert_eq!(field.keys(&[Home, Delete, Delete]), "|n ");
+    assert_eq!(field.undo(), "|ten ");
+    assert_eq!(field.undo(), "ten two|");
+    assert_eq!(field.undo(), "[one|] two");
+    // A move of the cursor starts a new step.
+    field.keys(&[End, Char('a'), Left, Right, Char('b')]);
+    assert_eq!(field.undo(), "one two|");
+    field.keys(&[End, Char('a'), Left, Char('b')]);
+    assert_eq!(field.undo(), "one two|a");
+}
+
+#[test]
+fn undo_knows_cut_paste_and_new_lines() {
+    let mut page = Undo::new("", PAGE);
+    page.text("a\nb");
+    assert_eq!(page.undo(), "a\n|");
+    assert_eq!(page.undo(), "a|");
+    assert_eq!(page.paste("aa\naa"), "aaa\naa|");
+    assert_eq!(page.text("c"), "aaa\naac|");
+    assert_eq!(page.undo(), "aaa\naa|");
+    assert_eq!(page.undo(), "a|");
+    assert_eq!(page.redo(), "aaa\naa|");
+    page.press(Char('a'), false, true);
+    assert_eq!(page.press(Char('x'), false, true), Reply::Cut("aaa\naa".into()));
+    assert_eq!(page.undo(), "[aaa\naa|]");
+    // The same letter on both sides of the cursor.
+    let mut same = Undo::new("ll", LINE);
+    same.keys(&[Home, Char('l'), Char('l')]);
+    assert_eq!(same.undo(), "|ll");
+}
+
+#[test]
+fn a_field_with_undo_keeps_the_column_over_a_short_line() {
+    let mut page = Undo::new("long line\nab\nlong line", PAGE);
+    page.press(Home, false, true);
+    assert_eq!(page.keys(&[Right, Right, Right, Right, Down]), "long line\nab|\nlong line");
+    assert_eq!(page.keys(&[Down]), "long line\nab\nlong| line");
+    assert_eq!(page.keys(&[Char('x'), Char('y')]), "long line\nab\nlongxy| line");
+    assert_eq!(page.undo(), "long line\nab\nlong| line");
+}
+
+#[test]
+fn undo_forgets_a_text_that_somebody_else_wrote() {
+    let mut field = Undo::new("", LINE);
+    field.text("old");
+    field.field.text = "other file".into();
+    assert_eq!(field.press(Char('z'), false, true), Reply::Used);
+    assert_eq!(field.show(), "other file|");
+    // A password has no history.
+    let mut secret = Undo::new("", Rules { secret: true, ..LINE });
+    secret.text("word");
+    assert_eq!(secret.press(Char('z'), false, true), Reply::Used);
+    assert_eq!(secret.show(), "word|");
+    assert!(!format!("{:?}", secret.history).contains("word"));
+}
+
+#[test]
+fn undo_keeps_a_limited_number_of_steps() {
+    let mut field = Undo::new("", LINE);
+    for _ in 0..150 {
+        field.text("a b ");
+    }
+    let mut steps = 0;
+    while field.press(Char('z'), false, true) == Reply::Changed {
+        steps += 1;
+    }
+    assert_eq!(steps, 200);
+}
+
+#[test]
+fn the_mouse_selects_in_both_directions_and_between_dots() {
+    let text = "aжz";
+    assert_eq!(show(text, TextEdit::selecting(text, 3..1)), "a[|ж]z");
+    let (dots, _) = TextEdit::at_end(text).hidden(text);
+    let hidden = TextEdit::selecting(&dots, 6..3);
+    assert_eq!(show(text, hidden.revealed(text)), "a[|ж]z");
+    assert_eq!(show(text, TextEdit::at_end(&dots).revealed(text)), "aжz|");
+    assert_eq!((hidden.mark(), hidden.cursor()), (6, 3));
+}

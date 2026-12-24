@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 
-use cranos_runtime::text_edit::{EditKey, Reply, Rules, TextEdit};
+use cranos_runtime::text_edit::{EditKey, History, Reply, Rules, TextEdit};
 
 use crate::desktop::InputTarget;
 use crate::input::KeyCode;
@@ -46,11 +46,35 @@ impl UiShared {
         }
     }
 
-    /// Puts the cursor of the editor at a byte of its text.
-    pub fn place_editor_cursor(&mut self, byte: usize) {
-        self.desktop.active_input = InputTarget::EditorBody;
-        self.field = (InputTarget::EditorBody, TextEdit::at(&self.editor.source, byte));
-        self.caret_visible = true;
+    /// Gives the keyboard to a field. The mouse also brings the places of its cursor and its selection.
+    pub fn edit_field(&mut self, field: InputTarget, edit: Option<TextEdit>) {
+        // The press ends at the text, so the window behind it does not see it.
+        if let Some(app) = field.app() {
+            self.desktop.focus_and_dismiss_popovers(app);
+        }
+        self.desktop.active_input = field;
+        if let Some(edit) = edit {
+            // The mouse selects between the dots of a password.
+            let secret = field == InputTarget::WifiPassphrase;
+            self.field = (field, if secret { edit.revealed(&self.wifi.passphrase_input) } else { edit });
+            self.caret_visible = true;
+        }
+    }
+
+    /// Opens a text in the editor. The cursor stands at its start, where the page also starts.
+    pub fn open_in_editor(&mut self, name: &str, source: &str, is_asm: bool) {
+        self.editor.load_source(name, source, is_asm);
+        self.field = (InputTarget::EditorBody, TextEdit::at(&self.editor.source, 0));
+    }
+
+    /// Changes of the text in a field for Ctrl+Z.
+    fn history(&mut self, field: InputTarget) -> &mut History {
+        let known = self.histories.iter().position(|(of, _)| *of == field);
+        let at = known.unwrap_or_else(|| {
+            self.histories.push((field, History::default()));
+            self.histories.len() - 1
+        });
+        &mut self.histories[at].1
     }
 }
 
@@ -72,9 +96,15 @@ pub fn edit_key(key: KeyCode) -> Option<EditKey> {
 }
 
 /// Gives a key to a text and moves its selected part to or from the clipboard.
-pub fn press(text: &mut String, edit: &mut TextEdit, key: EditKey, shift: bool, ctrl: bool, rules: Rules) -> Reply {
-    match edit.key(text, key, shift, ctrl, rules) {
-        Reply::Paste => edit.paste(text, &crate::clipboard::current_text().unwrap_or_default(), rules),
+pub fn press(
+    (text, edit, history): (&mut String, &mut TextEdit, &mut History),
+    key: EditKey,
+    shift: bool,
+    ctrl: bool,
+    rules: Rules,
+) -> Reply {
+    match history.key(edit, text, key, shift, ctrl, rules) {
+        Reply::Paste => history.paste(edit, text, &crate::clipboard::current_text().unwrap_or_default(), rules),
         reply => {
             if let Reply::Copy(part) | Reply::Cut(part) = &reply {
                 // A text that is too long for the clipboard leaves the older one there.
@@ -95,15 +125,20 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     let target = s.desktop.active_input;
     let tab = key == KeyCode::Tab && target == InputTarget::EditorBody;
     let mut edit = if s.field.0 == target { s.field.1 } else { TextEdit::default() };
+    let edit_key = edit_key(key);
+    if edit_key.is_none() && !tab {
+        return false;
+    }
+    let mut history = core::mem::take(s.history(target));
     let Some((text, rules)) = s.field_text() else {
         return false;
     };
-    let reply = match edit_key(key) {
-        Some(key) => press(text, &mut edit, key, shift, ctrl, rules),
-        None if tab => edit.paste(text, "  ", rules),
-        None => return false,
+    let reply = match edit_key {
+        Some(key) => press((text, &mut edit, &mut history), key, shift, ctrl, rules),
+        None => history.paste(&mut edit, text, "  ", rules),
     };
     let empty = text.is_empty();
+    *s.history(target) = history;
     let changed = matches!(reply, Reply::Changed | Reply::Cut(_) | Reply::Full);
     match target {
         _ if reply == Reply::Ignored => return false,

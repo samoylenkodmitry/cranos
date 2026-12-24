@@ -87,7 +87,7 @@ fn secret() -> [u8; 32] {
         }
         let mut secret = [0; 32];
         if getrandom::fill(&mut secret).is_ok()
-            && let Err(reason) = crate::fat32::write_file_safe(&path, &secret)
+            && let Err(reason) = crate::fat32::save(&path, &secret)
         {
             crate::kprintln!("[documents] the secret for addresses is new after each start: {reason}");
         }

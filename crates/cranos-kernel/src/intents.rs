@@ -43,10 +43,19 @@ pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolutio
     } else {
         desktop::read_any_bytes(path, 512).ok().map(|(b, _)| b)
     };
+    resolve(path, is_dir, head.as_deref(), verb)
+}
+
+/// Finds the program for a folder. This reads no disk.
+pub fn resolve_folder(path: &str) -> IntentResolution {
+    resolve(path, true, None, None)
+}
+
+fn resolve(path: &str, is_dir: bool, head: Option<&[u8]>, verb: Option<IntentVerb>) -> IntentResolution {
     let cfg = system_config::snapshot();
     let catalog = live_window::catalog();
     let programs = crate::app_registry::program_types();
-    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, &cfg.intents, &catalog, &programs)
+    resolve_intent_for_kind(path, is_dir, head, verb, &cfg.intents, &catalog, &programs)
 }
 
 /// Formats a full JSON intent resolution payload for `GET /intents?path=...`.
@@ -162,6 +171,52 @@ pub fn check_not_running(index: usize, entry: &Entry) -> Result<(), String> {
     Err(cannot_open_while_running(&entry.label, opens_of(&programs, entry)))
 }
 
+fn check_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.split('/').any(|seg| seg == "..") {
+        return Err(String::from("invalid file path"));
+    }
+    if crate::wifi::is_restricted_secret_path(path) {
+        return Err(String::from("access denied: reserved credential file"));
+    }
+    Ok(())
+}
+
+/// What the Files window shows of a file.
+pub struct Preview {
+    pub resolution: IntentResolution,
+    pub text: Result<String, String>,
+}
+
+/// Reads the preview of a file. It only reads, so it can run beside the desktop.
+pub fn read_preview(path: &str) -> Result<Preview, String> {
+    check_path(path)?;
+    let resolution = resolve_for_path(path, None);
+    let text = preview_text(path, resolution.media);
+    Ok(Preview { resolution, text })
+}
+
+fn preview_text(path: &str, media: MediaType) -> Result<String, String> {
+    if media.is_text_like()
+        && let Ok(text) = desktop::read_any_text(path)
+    {
+        return Ok(text);
+    }
+    let (head, total) = desktop::read_any_bytes(path, 4096)?;
+    Ok(describe_binary_preview(path, media, total, &head))
+}
+
+pub fn show_preview(path: &str, media: MediaType, text: String, s: &mut UiShared) {
+    s.files.preview_path = String::from(path);
+    s.files.preview_text = text;
+    s.files.reading = true;
+    s.files.status = String::from(media.mime());
+    if let Some(st) = s.files_preview_scroll {
+        st.scroll_to(0.0);
+    }
+    s.desktop.open_or_focus(AppId::Files);
+    s.notify();
+}
+
 /// Dispatches an open intent for `path` to either the resolved default target or an
 /// explicit user-selected target (`Open With...`), updating Files inspector state.
 pub fn dispatch_open(
@@ -191,12 +246,7 @@ fn dispatch(
     waited: bool,
 ) -> Result<DispatchOutcome, String> {
     let p = path.trim();
-    if p.is_empty() || p.split('/').any(|seg| seg == "..") {
-        return Err(String::from("invalid file path"));
-    }
-    if crate::wifi::is_restricted_secret_path(p) {
-        return Err(String::from("access denied: reserved credential file"));
-    }
+    check_path(p)?;
 
     let res = resolve_for_path(p, explicit_verb);
     let target = explicit_target.unwrap_or_else(|| res.default.clone());
@@ -216,28 +266,8 @@ fn dispatch(
                 s.notify();
                 format!("opened directory {p} in Files")
             } else {
-                let preview = if res.media.is_text_like() {
-                    match desktop::read_any_text(p) {
-                        Ok(txt) => txt,
-                        Err(_) => {
-                            let (head, total) = desktop::read_any_bytes(p, 4096)?;
-                            describe_binary_preview(p, res.media, total, &head)
-                        }
-                    }
-                } else {
-                    let (head, total) = desktop::read_any_bytes(p, 4096)?;
-                    describe_binary_preview(p, res.media, total, &head)
-                };
-                let mut s = shared.borrow_mut();
-                s.files.preview_path = String::from(p);
-                s.files.preview_text = preview;
-                s.files.reading = true;
-                s.files.status = String::from(res.media.mime());
-                if let Some(st) = s.files_preview_scroll {
-                    st.scroll_to(0.0);
-                }
-                s.desktop.open_or_focus(AppId::Files);
-                s.notify();
+                let text = preview_text(p, res.media)?;
+                show_preview(p, res.media, text, &mut shared.borrow_mut());
                 format!("previewed {} in Files", res.media.mime())
             }
         }

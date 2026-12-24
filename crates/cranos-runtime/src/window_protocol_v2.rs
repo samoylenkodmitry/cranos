@@ -25,6 +25,16 @@ pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
 /// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
 pub const CLOSE_REQUEST: u16 = 9;
 pub const POINTER_LEAVE: u16 = 10;
+/// Place of a window in the work area of the desktop. See [`place_event`].
+pub const PLACE: u16 = 12;
+const PLACE_ZERO: i32 = 1 << 20;
+
+/// Numbers of a [`PLACE`] event. The guest keeps the menus of the window inside of the work area.
+/// The window can lie partly outside, so its place can be negative.
+pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u32, u64) {
+    let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
+    (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
+}
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -1163,7 +1173,7 @@ impl WindowSurfaceTableV2 {
 
     /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
     /// A `MOTION` replaces the last event when this is a `MOTION` of the same window token. A
-    /// `RESIZE` replaces the `RESIZE` of the same window token at any place of the queue.
+    /// `RESIZE` or a `PLACE` replaces the one of the same window token at any place of the queue.
     pub fn push_event(
         &mut self,
         host_id: HostWindowId,
@@ -1188,6 +1198,8 @@ impl WindowSurfaceTableV2 {
         };
         if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
             self.poll_queue.pop_back();
+        } else if kind == PLACE {
+            self.poll_queue.retain(|old| !same(old, PLACE));
         } else if (kind == RESIZE || correction.is_some())
             && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
             && let Some(old) = self.poll_queue.remove(old)
@@ -1209,9 +1221,9 @@ impl WindowSurfaceTableV2 {
     fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
-            // The guest must hear each size. The queue has at most one new size for each window.
+            // The guest must hear each size and place. The queue has at most one of them for each window.
             let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
-            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| kind != RESIZE)) {
+            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| !matches!(kind, RESIZE | PLACE))) {
                 self.poll_queue.remove(pos);
             }
         }
@@ -1228,6 +1240,7 @@ impl WindowSurfaceTableV2 {
         matches!(
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
+                | PLACE
         )
     }
 

@@ -382,6 +382,20 @@ static void check_popup(void) {
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 482, 200, 100));
+    // The desktop is larger than the canvas. The menu can leave its window and stays on the desktop.
+    wl_list_init(&srv.outputs);
+    root->v2_mapped = 1;
+    root->local_win_id = 9;
+    const uint64_t work = 1000 | 700 << 16, top = CRANOS_PLACE_ZERO + 50;
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO + 300ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == 300 && root->place_y == 50 && screen_size(&srv, 0) == 1000 && screen_size(&srv, 1) == 700);
+    dismiss(popup_at(root->xdg_surface, p, 500, 482, 200, 100));
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO - 400ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == -400);
+    dismiss(popup_at(root->xdg_surface, p, 593, 482, 200, 100));
+    root->v2_mapped = 0;
+    root->local_win_id = 0;
+    srv.work_w = srv.work_h = 0;
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 592, 200, 33));

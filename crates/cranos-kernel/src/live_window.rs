@@ -24,9 +24,9 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, POINTER_LEAVE,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE, POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -655,6 +655,8 @@ struct V2HostWindow {
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
+    /// Place of the picture and size of the work area that the program knows.
+    told_place: Option<((i32, i32), (u32, u32))>,
     window_state: Option<cranpose::WindowState>,
 }
 
@@ -2424,6 +2426,7 @@ fn sync_v2_windows(
                     frame_geom_w: fw,
                     frame_geom_h: fh,
                     last_sent_resize: (0, 0),
+                    told_place: None,
                     window_state: None,
                 };
                 hw.set_min_size(sn.min_size, work_w, work_h);
@@ -2585,8 +2588,26 @@ fn sync_v2_windows(
             }
         }
     }
+    tell_v2_places((work_w as u32, work_h as u32));
 
     changed
+}
+
+/// Tells each program the new places of its windows. A program without them opens a menu of a large
+/// window at a wrong place. Windows places its menus itself.
+fn tell_v2_places(work: (u32, u32)) {
+    let mut moved = Vec::new();
+    for w in &mut V2_HOST_WINDOWS.lock().windows {
+        let (x, y) = w.picture_pos();
+        let place = Some(((x as i32, y as i32), work));
+        if w.told_place != place && !w.is_overlay() && !w.has_frame {
+            w.told_place = place;
+            moved.push((w.host_id, place_event((x as i32, y as i32), work)));
+        }
+    }
+    for (host_id, (a, b, work)) in moved {
+        let _ = push_v2_event_by_host_id(host_id, PLACE, a, b, work);
+    }
 }
 
 /// Renders every mapped Wire ABI v2 guest window as an independent CranOS floating/CSD/popup window.

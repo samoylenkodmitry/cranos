@@ -3,11 +3,11 @@ use core::mem::{offset_of, size_of};
 use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_HAS_FRAME,
-    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PICTURE_NS, PLACEHOLDER_NS,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT,
+    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PICTURE_NS, PLACE, PLACEHOLDER_NS,
     Placeholder, PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
     PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN, STATE_MAXIMIZED,
-    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2, opening_size,
+    WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2, opening_size, place_event,
 };
 
 fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
@@ -878,6 +878,29 @@ fn a_request_that_the_guest_never_saw_needs_no_answer() {
     let events = window.poll();
     assert!(matches!(events[..], [(KEY, ..), (KEY, ..), (RESIZE, 300, 200, _), (KEY, ..)]), "{events:?}");
     assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_program_learns_only_the_newest_place_of_its_window() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    let work = (1920, 1050);
+    for x in [-300, 20, 640] {
+        let (a, b, size) = place_event((x, 29), work);
+        window.push(window.id, PLACE, a, b, size);
+        window.push(window.id, KEY, 30, 1, 0);
+    }
+    let events = window.poll();
+    let [(KEY, ..), (KEY, ..), (PLACE, a, b, size), (KEY, ..)] = events[..] else { panic!("{events:?}") };
+    let zero = 1 << 20;
+    assert_eq!((a, b, size), (zero + 640, zero + 29, 1920 | 1050 << 16));
+    assert_eq!(place_event((-300, -30), work).0, zero - 300);
+    // A place is no size, so a request for a size still waits for its answer.
+    window.push(window.id, RESIZE, LARGE.0, LARGE.1, 0);
+    let (a, b, size) = place_event((0, 29), work);
+    window.push(window.id, PLACE, a, b, size);
+    assert!(matches!(window.poll()[..], [(RESIZE, ..), (PLACE, ..)]));
+    assert_eq!(window.show(OWN), None);
 }
 
 #[test]

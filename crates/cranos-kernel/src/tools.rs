@@ -3112,6 +3112,9 @@ fn start_with_shared_home(
     }
     let mut jobs = guests();
     if let Some((host, running)) = crate::zygote_bridge::find_home_host(&target) {
+        if crate::live_window::is_closing(host) {
+            return Err("The container closes now. Try again in a few seconds.".into());
+        }
         if running && handoff.is_none() {
             let _ = crate::live_window::focus_surface(host.surface);
             return Ok(format!("focused surface_id={}", host.surface));

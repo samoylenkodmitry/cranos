@@ -590,8 +590,9 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
-    Some(entry.label.clone())
+    let own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == key);
+    let labels: Vec<&str> = own.map(|entry| entry.label.as_str()).collect();
+    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 #[allow(dead_code)]

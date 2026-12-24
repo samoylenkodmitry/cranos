@@ -480,7 +480,7 @@ impl ZygoteGroupTable {
     /// asked for.
     pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64) -> Vec<u32> {
         let mut next = saved.next_app_id;
-        let mut old: Vec<ZygoteAppRecord> = saved
+        let mut apps: Vec<ZygoteAppRecord> = saved
             .apps
             .iter()
             .map(|app| ZygoteAppRecord {
@@ -494,36 +494,42 @@ impl ZygoteGroupTable {
                 state: ZygoteAppState::Running,
             })
             .collect();
+        let old = apps.len();
+        // The number of each waiting launch before and after.
+        let mut numbers = Vec::new();
         let mut asked = Vec::new();
-        for command in core::mem::take(&mut self.queue) {
-            let ZygoteCommand::Spawn { app_id: first, .. } = &command else {
-                self.queue.push(command);
-                continue;
-            };
-            let Some(at) = self.apps.iter().position(|app| app.app_id == *first) else { continue };
-            let mut record = self.apps.remove(at);
-            let running = old.iter_mut().find(|app| app.program == record.program);
-            if let Some(running) = &running {
-                asked.push(running.app_id);
+        for mut command in core::mem::take(&mut self.queue) {
+            match &mut command {
+                ZygoteCommand::Spawn { app_id, program, open_file, .. } => {
+                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else { continue };
+                    let mut record = self.apps.swap_remove(at);
+                    let running = apps[..old].iter_mut().find(|app| app.program == *program);
+                    if let Some(running) = &running {
+                        asked.push(running.app_id);
+                    }
+                    if let Some(running) = running.filter(|_| open_file.is_empty()) {
+                        numbers.push((*app_id, running.app_id));
+                        running.catalog_index = record.catalog_index;
+                        running.label = record.label;
+                        continue;
+                    }
+                    numbers.push((*app_id, next));
+                    (record.app_id, *app_id) = (next, next);
+                    next = next.saturating_add(1);
+                    apps.push(record);
+                }
+                ZygoteCommand::Kill { app_id }
+                | ZygoteCommand::Focus { app_id }
+                | ZygoteCommand::OpenFile { app_id, .. } => {
+                    let Some((_, new)) = numbers.iter().find(|(before, _)| before == app_id) else { continue };
+                    *app_id = *new;
+                }
+                ZygoteCommand::Shutdown => {}
             }
-            let ZygoteCommand::Spawn { open_file, .. } = &command else { continue };
-            if let Some(running) = running.filter(|_| open_file.is_empty()) {
-                running.catalog_index = record.catalog_index;
-                running.label = record.label;
-                continue;
-            }
-            record.app_id = next;
-            let mut command = command;
-            if let ZygoteCommand::Spawn { app_id, .. } = &mut command {
-                *app_id = next;
-            }
-            next = next.saturating_add(1);
             self.queue.push(command);
-            self.apps.push(record);
         }
-        let behind = old.iter().map(|app| app.app_id).filter(|id| !asked.contains(id)).collect();
-        old.append(&mut self.apps);
-        self.apps = old;
+        let behind = apps[..old].iter().map(|app| app.app_id).filter(|id| !asked.contains(id)).collect();
+        self.apps = apps;
         self.next_app_id = next;
         self.mark_ready(saved.capabilities);
         behind

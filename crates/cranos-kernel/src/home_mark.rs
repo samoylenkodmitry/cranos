@@ -77,7 +77,7 @@ pub fn can_keep(surface: u64) -> bool {
 /// The reason against a copy of the memory, for the log.
 pub fn why_not(surface: u64) -> Option<&'static str> {
     if !save_order(surface).is_some_and(|order| order.copies()) {
-        Some("it has a folder of the computer, shares its container or holds the graphics card")
+        Some("it has a folder of the computer or holds the graphics card")
     } else if !crate::live_window::comes_back_whole(surface) {
         Some("its image has an older display program")
     } else if !HOMES.lock().can_watch(surface) {
@@ -148,6 +148,10 @@ pub fn guest_asks(id: Option<Binding>, order: Option<&SaveOrder>, reason: u64, p
         crate::live_window::note_snapshot_poll(id);
     }
     let Some(order) = order else { return 0 };
+    if reason == 0 && id.is_some_and(|id| crate::zygote_bridge::saved(id).is_err()) {
+        // The order waits until the table of the group has all its programs.
+        return 0;
+    }
     if reason == 0 || !order.refuse() {
         return order.take();
     }

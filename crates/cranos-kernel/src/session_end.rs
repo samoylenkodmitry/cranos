@@ -212,12 +212,19 @@ pub fn start_fresh(app: usize) -> String {
     tools::start_guest(Some(app), false)
 }
 
-/// The name of the kept memory of a program.
+/// The name of the kept memory of a program. Programs with one home have one guest and one name.
 pub fn memory_name(entry: &Entry) -> String {
+    if crate::app_registry::shares_home(entry)
+        && let Some(host) = entry.group_host()
+    {
+        return memory_name(&host);
+    }
     use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
     let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
     let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));
-    app_slot(&container_key(entry), home.as_deref())
+    let group = entry.share_group.as_deref().filter(|_| entry.program() == "zygote");
+    let key = group.map_or_else(|| container_key(entry), |group| format!("{}+{group}", container_key(entry)));
+    app_slot(&key, home.as_deref())
 }
 
 fn forget_memory(name: &str) {
@@ -519,13 +526,14 @@ fn program(guest: Running) -> Program {
         Way::Nothing
     } else if guest.asks_windows || !guest.open {
         Way::Request
-    } else if zygote_bridge::is_zygote_host(guest.id) {
-        // The display program of an older Linux image. A copy of the memory of a shared guest would not
-        // have the table of its programs, so CranOS makes none.
-        Way::Signal
     } else {
-        let keeps = crate::home_mark::can_keep_over_restart(guest.id.surface);
-        Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
+        let keeps = crate::home_mark::can_keep_over_restart(guest.id.surface) && crate::vm_snapshot_store::is_open();
+        if !keeps && zygote_bridge::is_zygote_host(guest.id) {
+            // Its supervisor asks each program.
+            Way::Signal
+        } else {
+            Way::Snapshot { kept: keeps }
+        }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };

@@ -11,7 +11,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppRecord,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup, ZygoteAppRecord,
     ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
@@ -29,6 +29,8 @@ struct GroupSlot {
     binding: Binding,
     pooled_slot: Option<usize>,
     table: ZygoteGroupTable,
+    /// The programs that came back with the memory of the group and that nobody asked for.
+    behind: Vec<u32>,
 }
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -134,7 +136,7 @@ pub(crate) fn register_group_vm(
         host_caps,
     );
     table.on_demand = on_demand;
-    guard.push(GroupSlot { binding, pooled_slot: None, table });
+    guard.push(GroupSlot { binding, pooled_slot: None, table, behind: Vec::new() });
     Ok(ZygoteHostGuard { binding, generation })
 }
 
@@ -149,6 +151,52 @@ pub(crate) fn set_group_pooled_slot(binding: Binding, slot_idx: Option<usize>) {
 /// Returns `true` when `binding` belongs to an active shared Zygote host VM.
 pub(crate) fn is_zygote_host(binding: Binding) -> bool {
     GROUPS.lock().iter().any(|g| g.binding == binding)
+}
+
+/// True for a group of programs with one home. It starts for them and ends after the last one, so CranOS
+/// can keep its memory. A group from the API has no home.
+pub(crate) fn has_own_programs(binding: Binding) -> bool {
+    GROUPS.lock().iter().any(|g| g.binding == binding && g.table.on_demand)
+}
+
+/// The programs in the guest `binding` for a copy of its memory. `Ok(None)` for a program alone. An error
+/// while a program of the group starts or ends, because the copy would not know it.
+pub(crate) fn saved(binding: Binding) -> Result<Option<SavedGroup>, &'static str> {
+    let groups = GROUPS.lock();
+    let Some(group) = groups.iter().find(|g| g.binding == binding) else { return Ok(None) };
+    group.table.saved().map(Some).ok_or("a program of the container starts or ends")
+}
+
+/// The guest `binding` continues from its saved memory with these programs. Returns the state before for
+/// [`start_again`].
+pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup) -> Option<ZygoteGroupTable> {
+    let mut groups = GROUPS.lock();
+    let group = groups.iter_mut().find(|g| g.binding == binding)?;
+    let before = group.table.clone();
+    group.behind = group.table.continue_from(saved, binding.surface);
+    drop(groups);
+    CHANGED.store(true, Ordering::Relaxed);
+    Some(before)
+}
+
+/// The guest does not continue. It starts for the programs that a person asked for.
+pub(crate) fn start_again(binding: Binding, before: ZygoteGroupTable) {
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        group.table = before;
+        group.behind.clear();
+    }
+}
+
+/// True for a window that came back with the memory of its group and that nobody asked for.
+pub(crate) fn comes_back_behind(binding: Binding, launch_id: u32) -> bool {
+    GROUPS.lock().iter().any(|g| g.binding == binding && g.behind.contains(&launch_id))
+}
+
+/// A person brought this program to the front. Its next windows open in front too.
+pub(crate) fn came_forward(binding: Binding, launch_id: u32) {
+    if let Some(group) = GROUPS.lock().iter_mut().find(|g| g.binding == binding) {
+        group.behind.retain(|id| *id != launch_id);
+    }
 }
 
 /// A window without a frame can stop now unless its supervisor is already running.

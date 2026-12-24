@@ -665,3 +665,41 @@ fn the_memory_of_the_boot_test_has_the_right_format() {
         }
     }
 }
+
+#[test]
+fn the_programs_of_a_shared_guest_are_a_part_of_its_copy() {
+    use cranos_runtime::zygote::{SavedApp, SavedGroup};
+    let app = |app_id, program: &str, label: &str| SavedApp {
+        app_id,
+        guest_pid: 40 + app_id,
+        program: program.into(),
+        label: label.into(),
+    };
+    let group = SavedGroup {
+        capabilities: 5,
+        next_app_id: 8,
+        apps: vec![app(2, "writer", "Schreiber \u{e4}\u{f6}"), app(7, "calc", "")],
+    };
+    let image = SnapshotImage { size: 1 << 20, superblock_sha256: [7; 32] };
+    let manifest = |group: Option<SavedGroup>| SnapshotManifest {
+        name: String::from("app:pkg_a/zygote"),
+        mem_mib: 2048,
+        tsc_hz: 3_500_000_000,
+        vcpus: vec![VcpuSnapshot::default()],
+        device: DeviceSnapshot::default(),
+        chunks: Vec::new(),
+        platform: Some(PlatformSnapshot { image, group, ..PlatformSnapshot::default() }),
+    };
+    let bytes = encode_manifest(&manifest(Some(group.clone()))).unwrap();
+    assert_eq!(bytes[8], 5);
+    assert_eq!(decode_manifest(&bytes).unwrap(), manifest(Some(group.clone())));
+    // An older CranOS still reads the copy of a program alone.
+    let alone = encode_manifest(&manifest(None)).unwrap();
+    assert_eq!(alone[8], 4);
+    assert_eq!(decode_manifest(&alone).unwrap(), manifest(None));
+
+    let many = SavedGroup { apps: vec![app(1, "x", "x"); 17], ..group.clone() };
+    assert!(encode_manifest(&manifest(Some(many))).is_err());
+    let long = SavedGroup { apps: vec![app(1, &"x".repeat(256), "x")], ..group };
+    assert!(encode_manifest(&manifest(Some(long))).is_err());
+}

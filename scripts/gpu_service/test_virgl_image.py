@@ -97,7 +97,8 @@ def check(archive: Path | None):
         check_encoder_isolation(daemon, work, env=env)
         check_host_slots(daemon, work, env=env)
         for script, args in (("test_fenced_submit.py", ["--count", "32"]),
-                             ("test_display_client.py", [])):
+                             ("test_display_client.py", []),
+                             ("test_parked_card.py", [])):
             subprocess.run([sys.executable, HERE / script, daemon, *args], env=env, check=True, timeout=90)
 
 

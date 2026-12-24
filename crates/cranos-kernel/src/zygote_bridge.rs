@@ -151,6 +151,13 @@ pub(crate) fn is_zygote_host(binding: Binding) -> bool {
     GROUPS.lock().iter().any(|g| g.binding == binding)
 }
 
+/// A window without a frame can stop now unless its supervisor is already running.
+/// Hold the same lock as HELLO and RECV until no queued launch can escape.
+pub(crate) fn cancel_before_ready(binding: Binding) -> bool {
+    GROUPS.lock().iter_mut().find(|g| g.binding == binding)
+        .is_none_or(|g| g.table.cancel_before_ready())
+}
+
 /// Handles `HC_ZYGOTE_HELLO` from a running shared Zygote host VM.
 pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
     let mut guard = GROUPS.lock();

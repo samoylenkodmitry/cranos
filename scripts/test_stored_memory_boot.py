@@ -18,7 +18,7 @@ from make_usb_image import build_image
 from saved_memory import write_store
 from test_task_boot import probe
 
-PROGRAMS = {"base:one": 128, "base:two": 390}
+PROGRAMS = {"one/program": 128, "two/program": 390}
 READ_SECONDS = 0.01
 PIECE_MIB = 0.5
 DONE = re.compile(r"prefetched '([^']+)' \((\d+) MiB, vcpus=1\) in (\d+) ms(?:, (\d+) requests)?")

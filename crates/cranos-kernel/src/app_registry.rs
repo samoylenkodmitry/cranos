@@ -881,7 +881,8 @@ pub fn launch_app(
                     profile_id,
                     ..
                 } => {
-                    if open_file.is_none() && live_window::open_after_close(catalog_index) {
+                    let temp = system_config::default_temporary(&catalog[catalog_index]);
+                    if open_file.is_none() && live_window::open_after_close(catalog_index, temp) {
                         return Ok(format!("Launching {}", app.label));
                     }
                     if open_file.is_none()
@@ -894,7 +895,6 @@ pub fn launch_app(
                         s.notify();
                         return Ok(format!("Focused {}", app.label));
                     }
-                    let temp = system_config::default_temporary(&catalog[catalog_index]);
                     let res = tools::start_guest_with_file_for_profile(
                         Some(catalog_index),
                         temp,

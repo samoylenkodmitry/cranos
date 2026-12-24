@@ -182,8 +182,8 @@ mod mem {
         MemoryStats { total_bytes: 4 << 30 }
     }
     pub struct Ram {
-        last: u32,
-        pub owned: BTreeMap<u32, Vec<u64>>,
+        last: u64,
+        pub owned: BTreeMap<u64, Vec<u64>>,
         free: Vec<u64>,
     }
     pub static RAM: Mutex<Ram> = Mutex::new(Ram { last: 0, owned: BTreeMap::new(), free: Vec::new() });

@@ -14,9 +14,11 @@ pub const RESIZE: u16 = 5;
 pub const FOCUS: u16 = 6;
 pub const TICK: u16 = 7;
 pub const CTL: u16 = 8;
-/// Keyboard layouts and Caps Lock, see [`crate::guest_keyboard::Layouts::words`]. The numbers 9 and 10
-/// belong to [`crate::window_protocol_v2`].
+/// Keyboard layouts and Caps Lock, see [`crate::guest_keyboard::Layouts::words`]. The number 10 belongs
+/// to [`crate::window_protocol_v2`], which also has a 9 for one window.
 pub const KEYBOARD: u16 = 11;
+/// The end of an X11 session. `a = 0` asks each window to close. `a = 1` ends the programs and the display.
+pub const CLOSE: u16 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {

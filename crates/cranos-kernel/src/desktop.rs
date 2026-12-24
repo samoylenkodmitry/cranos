@@ -9,6 +9,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::session_end::Goal;
+use cranos_runtime::system_config::BootApp;
 use cranos_runtime::volume_path::volume_kind;
 
 use crate::ext4::FsDirEntry;
@@ -53,9 +55,6 @@ pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Guest,
     AppId::CranVr,
 ];
-
-/// Pinned daily built-in anchors alongside the leading Apps launcher button (4 total).
-pub const DAILY_DOCK_APPS: [AppId; 3] = [AppId::Files, AppId::Chat, AppId::Models];
 
 /// Core system surfaces presented in the launcher's System section.
 pub const SYSTEM_APPS: [AppId; 5] = [
@@ -358,9 +357,14 @@ pub struct DesktopState {
     pub clipboard_open: bool,
     /// Container that was in front when the clipboard opened. The panel sends to this one.
     pub clipboard_target: Option<cranos_runtime::surface::Binding>,
-    pub restart_dialog: bool,
+    /// The question before a restart or a power off.
+    pub end_dialog: Option<Goal>,
     pub link_question: Option<crate::links::Question>,
     pub dock_overflow_open: bool,
+    /// Tag of the dock icon with an open menu.
+    pub dock_menu: Option<String>,
+    /// Program that the pointer pulls along the dock, and the program whose place it takes.
+    pub dock_pull: Option<(BootApp, BootApp)>,
     pub bar_menu: Option<BarMenu>,
     pub choices: Option<ChoiceMenu>,
     pub open_tray_id: Option<u64>,
@@ -443,10 +447,12 @@ impl DesktopState {
             power_menu_open: false,
             calendar: None,
             clipboard_target: None,
-            restart_dialog: false,
+            end_dialog: None,
             link_question: None,
             clipboard_open: false,
             dock_overflow_open: false,
+            dock_menu: None,
+            dock_pull: None,
             bar_menu: None,
             choices: None,
             open_tray_id: None,
@@ -487,14 +493,6 @@ impl DesktopState {
             .iter()
             .filter(|w| w.open && w.workspace == ws)
             .count()
-    }
-
-    /// Returns the built-in windows currently shown dynamically in the dock beyond the pinned anchors.
-    pub fn dynamic_dock_apps(&self) -> Vec<AppId> {
-        ALL_APPS
-            .into_iter()
-            .filter(|id| !DAILY_DOCK_APPS.contains(id) && self.windows[id.index()].open)
-            .collect()
     }
 
     pub fn bump_focus_gen(&mut self) {
@@ -586,10 +584,11 @@ impl DesktopState {
         self.launcher.is_some()
             || self.power_menu_open
             || self.calendar.is_some()
-            || self.restart_dialog
+            || self.end_dialog.is_some()
             || self.link_question.is_some()
             || self.clipboard_open
             || self.dock_overflow_open
+            || self.dock_menu.is_some()
             || self.bar_menu.is_some()
             || self.choices.is_some()
             || self.open_tray_id.is_some()
@@ -601,10 +600,11 @@ impl DesktopState {
         self.launcher = None;
         self.power_menu_open = false;
         self.calendar = None;
-        self.restart_dialog = false;
+        self.end_dialog = None;
         self.link_question = None;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
+        self.dock_menu = None;
         self.bar_menu = None;
         self.choices = None;
         self.open_tray_id = None;
@@ -1430,8 +1430,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         ctx_json,
         d.gpu.label()
     );
-    for id in DAILY_DOCK_APPS.iter().copied().chain(d.dynamic_dock_apps()) {
-        out.push_str(&alloc::format!(",\"{}\"", id.dock_label().to_ascii_lowercase()));
+    for name in crate::dock_ui::program_names(d) {
+        out.push_str(&alloc::format!(",\"{name}\""));
     }
     out.push_str("],\"windows\":[");
     for (i, id) in ALL_APPS.iter().enumerate() {

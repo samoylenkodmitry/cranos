@@ -31,6 +31,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod dock_ui;
 mod elf_loader;
 mod elf_store;
 pub mod embedded_apps;
@@ -44,6 +45,7 @@ mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod guest_clock;
 mod vr_games;
 mod gpu_hal;
 mod gpu_status;
@@ -117,6 +119,7 @@ mod native;
 mod private_volume;
 mod guest_volume;
 mod services;
+mod session_end;
 mod process;
 mod worker;
 mod dev_loop;
@@ -155,6 +158,7 @@ use core::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
+use cranos_runtime::session_end::{Goal, Origin};
 use cranpose_app_shell::RootId;
 use cranpose_services::SystemTheme;
 
@@ -2099,6 +2103,7 @@ fn kernel_main(
     );
 
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
+    cpu::begin_rate(acpi::timer_port());
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
@@ -2507,6 +2512,8 @@ fn kernel_main(
     let mut last_stream_render_ns = cpu::now_nanos();
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
+    // The panel of a restart on the screen.
+    let mut end_view = None;
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
@@ -2598,6 +2605,7 @@ fn kernel_main(
         // Reap completions before every client gets its turn. In particular,
         // a later client must not consume the wakeup for an earlier one just
         // before idle. ready_before_idle checks any new transfers below.
+        cpu::poll_rate();
         nvme::background::poll();
         guest_volume::poll_closing();
         toolchain::poll();
@@ -3121,10 +3129,11 @@ fn kernel_main(
                             "close" => {
                                 if let Some(id) = app_opt {
                                     let mut s = shared.borrow_mut();
-                                    if id == desktop::AppId::Guest {
-                                        live_window::close(live_window::surface());
+                                    if id != desktop::AppId::Guest
+                                        || !live_window::close_and_show_next(live_window::surface())
+                                    {
+                                        s.desktop.close(id);
                                     }
-                                    s.desktop.close(id);
                                     s.notify();
                                 }
                             }
@@ -3675,6 +3684,10 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::EndSession { conn_idx, request } => {
+                    let body = session_end::remote(request);
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
                 net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
                     match system_config::apply_container_json(&payload) {
                         Ok(json_body) => {
@@ -4091,15 +4104,15 @@ fn kernel_main(
                 let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
                 match hw_watchdog::check_elapsed(elapsed_s) {
                     cranos_boot_info::watchdog::WatchdogDeadline::Expired => {
-                        kprintln!(
-                            "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
-                            active_watchdog_secs
-                        );
-                        interactive::checkpoint();
-                        hda::stop();
-                        power::restore_auto_fans();
-                        vm_snapshot_store::save::finish();
-                        cpu::reboot();
+                        if !session_end::is_active() {
+                            kprintln!(
+                                "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
+                                active_watchdog_secs
+                            );
+                            hda::stop();
+                            let _ = session_end::request(Goal::Restart { entry: None }, Origin::Watchdog);
+                        }
+                        hw_watchdog::pet();
                     }
                     cranos_boot_info::watchdog::WatchdogDeadline::Remaining(left) => {
                         net::set_watchdog_left_s(left);
@@ -4261,19 +4274,22 @@ fn kernel_main(
                 _ => {}
             }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
-                let asked = shared.borrow().desktop.restart_dialog;
+                let asked = shared.borrow().desktop.end_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
-                    // A second press restarts, so a computer without a pointer can do it. A held
-                    // key repeats its down event. Such a repeat confirms nothing.
-                    if !asked {
-                        shared.borrow_mut().actions.push(UiAction::AskRestart);
-                    } else if !delete_was_held {
-                        shared.borrow_mut().actions.push(UiAction::Reboot);
-                    }
+                    // Each new press goes one step on, so a computer without a pointer can do it. A
+                    // held key repeats its down event. Such a repeat confirms nothing.
+                    let next = match asked {
+                        Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
+                        None if session_end::is_active() => {
+                            Some(UiAction::EndAnyway).filter(|_| !delete_was_held && session_end::panel_was_read())
+                        }
+                        None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
+                    };
+                    shared.borrow_mut().actions.extend(next);
                     input_triggered_render = true;
                     continue;
                 }
-                if asked || shared.borrow().desktop.link_question.is_some() {
+                if asked.is_some() || shared.borrow().desktop.link_question.is_some() {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
                         let mut s = shared.borrow_mut();
@@ -5486,6 +5502,7 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::UpdateConfig(change) => {
+                    shared.borrow_mut().desktop.dock_pull = None;
                     match system_config::apply_change(change) {
                         Ok(_) => {
                             let _ = app_registry::refresh();
@@ -5743,7 +5760,11 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(binding) = live_window::running_binding_for_app(idx)
+                    if let Some(window) = live_window::window_of_program(idx) {
+                        let mut s = shared.borrow_mut();
+                        s.actions.push(UiAction::FocusV2Window(window));
+                        s.notify();
+                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {
                         {
@@ -5780,12 +5801,28 @@ fn kernel_main(
                     }
                 }
                 UiAction::CloseGuest(surface) => {
-                    if surface == live_window::surface() {
-                        live_window::close(surface);
-                        let mut s = shared.borrow_mut();
+                    let front = surface == live_window::surface();
+                    let stays = live_window::close_and_show_next(surface);
+                    let mut s = shared.borrow_mut();
+                    if front && !stays {
                         s.desktop.close(desktop::AppId::Guest);
-                        s.notify();
                     }
+                    s.notify();
+                }
+                UiAction::ShowGuest { binding, dock } => {
+                    let shown = live_window::common_guests()
+                        .iter()
+                        .any(|guest| guest.binding == binding && guest.shown);
+                    let next = if dock && shown {
+                        UiAction::WinDockClick(desktop::AppId::Guest)
+                    } else if live_window::focus_live_surface(binding) {
+                        UiAction::WinOpen(desktop::AppId::Guest)
+                    } else {
+                        continue;
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.actions.push(next);
+                    s.notify();
                 }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
@@ -6443,21 +6480,22 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::AskRestart => {
+                UiAction::AskEnd(goal) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close_popovers();
-                    s.desktop.restart_dialog = true;
+                    s.desktop.end_dialog = Some(goal);
                     s.notify();
                 }
-                UiAction::Reboot => {
-                    kprintln!("[cranos] Clean teardown and reboot...");
-                    interactive::checkpoint();
-                    if session.take().is_some() {
-                        mem::release_model_arena();
+                UiAction::EndSession(goal) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    if let Err(why) = session_end::request(goal, Origin::Person) {
+                        s.desktop.show_toast(why.into(), cpu::now_nanos());
                     }
-                    vm_snapshot_store::save::finish();
-                    cpu::reboot();
+                    s.notify();
                 }
+                UiAction::CancelEnd => session_end::cancel(),
+                UiAction::EndAnyway => session_end::anyway(),
             }
         }
 
@@ -6883,7 +6921,8 @@ fn kernel_main(
             }
         }
         let apps_changed = interactive::poll() | native::poll();
-        if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {
+        let guests_changed = zygote_bridge::take_change();
+        if tasks::poll() || apps_changed || guests_changed || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {
@@ -7024,6 +7063,20 @@ fn kernel_main(
 
         // Only a completed input pass after startup may certify this boot.
         live_window::poll_pending_closes(cpu::now_nanos());
+        if let Some(goal) = session_end::poll() {
+            let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
+            kprintln!("[cranos] Clean teardown and {how}...");
+            interactive::checkpoint();
+            if session.take().is_some() {
+                mem::release_model_arena();
+            }
+            cpu::finish(goal);
+        }
+        let view = session_end::view();
+        if view != end_view {
+            end_view = view;
+            shared.borrow_mut().notify();
+        }
         if certify_trial && deferred.is_none() {
             certify_trial = false;
             boot_slots::record_health();

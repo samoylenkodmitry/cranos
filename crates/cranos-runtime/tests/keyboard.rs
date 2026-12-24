@@ -1,4 +1,4 @@
-use cranos_runtime::keyboard::{CAPS_LOCK, Keyboard, Layout, MAX_LAYOUTS, Modifiers, Typed, ps2_usage, us_key};
+use cranos_runtime::keyboard::{CAPS_LOCK, Keyboard, Layout, MAX_LAYOUTS, Modifiers, Ps2Light, Repeat, Typed, ps2_usage, us_key, usb_lights};
 
 const NONE: Modifiers = Modifiers(0);
 const CTRL: Modifiers = Modifiers(0x01);
@@ -241,4 +241,108 @@ fn a_list_with_an_unknown_name_is_invalid() {
         assert_eq!(Layout::parse_list(text), None, "{text}");
     }
     assert_eq!(Layout::parse_list("fr, us").unwrap().len(), 2);
+}
+
+/// Number of repeats between two moments, for a reader that looks each 4 ms.
+fn repeats(repeat: &mut Repeat, from_ms: u64, to_ms: u64) -> usize {
+    (from_ms..to_ms).step_by(4).filter(|ms| repeat.due(ms * 1_000_000).is_some()).count()
+}
+
+#[test]
+fn a_held_key_repeats_after_a_short_time() {
+    let mut repeat = Repeat::new();
+    assert_eq!(repeat.due(u64::MAX), None);
+    assert!(repeat.press(0x2A, 0));
+    assert_eq!(repeats(&mut repeat, 0, 400), 0);
+    assert_eq!(repeats(&mut repeat, 400, 1400), 25);
+    // A PS/2 keyboard repeats the press by itself.
+    assert!(!repeat.press(0x2A, 1_400_000_000));
+    assert_eq!(repeats(&mut repeat, 1400, 1600), 5);
+    // A late reader gets one repeat, and the next one comes after a whole step.
+    assert_eq!(repeat.due(9_000_000_000), Some(0x2A));
+    assert_eq!(repeat.due(9_039_000_000), None);
+    repeat.release(0x2A);
+    assert_eq!(repeat.due(u64::MAX), None);
+    assert!(repeat.press(0x2A, 0));
+}
+
+#[test]
+fn the_last_key_repeats_alone() {
+    let mut repeat = Repeat::new();
+    repeat.press(0x04, 0);
+    repeat.press(0x05, 300_000_000);
+    assert_eq!(repeat.due(500_000_000), None);
+    assert_eq!(repeat.due(700_000_000), Some(0x05));
+    repeat.release(0x04);
+    assert_eq!(repeat.due(800_000_000), Some(0x05));
+    // Escape, the function keys and Caps Lock end the repeat of the other key and have none.
+    for once in [0x29, 0x3A, 0x45, 0x46, CAPS_LOCK] {
+        repeat.press(0x4F, 0);
+        repeat.press(once, 0);
+        assert_eq!(repeat.due(u64::MAX - 1), None, "{once:02x}");
+        repeat.release(once);
+        repeat.release(0x4F);
+    }
+}
+
+#[test]
+fn modifiers_have_the_bits_of_a_usb_report() {
+    let new = Modifiers::new;
+    let keys = [new(true, false, false, false), new(false, true, false, false), new(false, false, true, false), new(false, false, false, true)];
+    assert_eq!(keys, [SHIFT, CTRL, ALT, SUPER]);
+}
+
+#[test]
+fn a_shortcut_ends_with_its_modifier() {
+    let mut repeat = Repeat::new();
+    repeat.press(usage('t'), 0);
+    repeat.change_modifiers(CTRL, NONE);
+    assert_eq!(repeat.due(u64::MAX), None);
+    // The lock screen gets nothing from a key that the desktop took.
+    repeat.release(usage('t'));
+    repeat.press(usage('t'), 0);
+    repeat.stop();
+    assert_eq!(repeat.due(u64::MAX), None);
+    // Shift makes a selection from the next steps of an arrow key.
+    repeat.press(0x4F, 0);
+    repeat.change_modifiers(NONE, SHIFT);
+    assert_eq!(repeat.due(u64::MAX), Some(0x4F));
+}
+
+#[test]
+fn the_light_of_caps_lock_needs_two_answers() {
+    let mut light = Ps2Light::new();
+    assert_eq!(light.next(false, 0), None);
+    assert_eq!(light.next(true, 0), Some(0xED));
+    assert_eq!(light.next(true, 1), None);
+    // The release of a key can come before the answer.
+    assert!(!light.answer(0xBA));
+    assert!(light.answer(0xFA));
+    assert_eq!(light.next(true, 2), Some(4));
+    assert!(light.answer(0xFA));
+    assert_eq!(light.next(true, 3), None);
+    // Without a question the same byte belongs to a key.
+    assert!(!light.answer(0xFA));
+    // The person presses Caps Lock again before the keyboard took the state.
+    assert_eq!(light.next(false, 4), Some(0xED));
+    assert!(light.answer(0xFA));
+    assert_eq!(light.next(false, 5), Some(0));
+    assert!(light.answer(0xFA));
+    assert_eq!(light.next(true, 6), Some(0xED));
+    assert_eq!([usb_lights(true), usb_lights(false)], [2, 0]);
+}
+
+#[test]
+fn a_keyboard_without_an_answer_gets_no_more_bytes() {
+    let mut silent = Ps2Light::new();
+    assert_eq!(silent.next(true, 0), Some(0xED));
+    assert_eq!(silent.next(true, 500_000_000), None);
+    assert_eq!(silent.next(true, 600_000_000), None);
+    assert!(!silent.answer(0x1E));
+    let mut broken = Ps2Light::new();
+    for _ in 0..3 {
+        assert_eq!(broken.next(true, 0), Some(0xED));
+        assert!(broken.answer(0xFE));
+    }
+    assert_eq!(broken.next(true, 0), None);
 }

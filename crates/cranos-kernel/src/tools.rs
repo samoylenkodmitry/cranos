@@ -3324,21 +3324,15 @@ pub fn warm_base_container(image: &str) -> Result<String, String> {
 
 /// Returns the number of the job, or `None` when the image has its template.
 fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
-    let disk = format!("vol0:/cranos/{image}.img");
+    let disk = cranos_runtime::linux_app::image_disk(image);
     let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
         .snapshot_image()
         .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
-    if crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
-        image,
-        snapshot_image,
-        sized.virtual_ram_mib,
-        sized.vcpus,
-    )
-    .is_some()
-    {
+    let (mem_mib, vcpus) = (sized.virtual_ram_mib, sized.vcpus);
+    if crate::vm_snapshot_host::base_in_ram(image, snapshot_image, mem_mib, vcpus) {
         return Ok(None);
     }
     let mut jobs = guests();
@@ -3347,6 +3341,12 @@ fn warm_base_container_job(image: &str) -> Result<Option<u64>, String> {
     let image_s = String::from(image);
     slot.start(|| {
         (id, async move {
+            let saved = crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+                &image_s, snapshot_image, mem_mib, vcpus,
+            );
+            if saved.await.is_some() {
+                return;
+            }
             if let Err(err) = crate::svm::capture_base_container_template(&image_s).await {
                 crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
             }

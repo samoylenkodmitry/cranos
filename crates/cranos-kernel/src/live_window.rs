@@ -2003,10 +2003,30 @@ fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKe
         w.note_person(Some(host_id));
     }
     let events = change(&mut w.v2_keys);
+    let wake = !events.is_empty();
     w.push_v2_keys(host_id, events);
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    if wake {
+        crate::gpu_bridge::wake_smp_client_vcpu();
+    }
     true
+}
+
+/// Tells the guest about a change of Shift, Ctrl or Alt, see [`GuestKeyboard::hold`]. During a `drag` the
+/// guest in front gets each change.
+pub fn change_modifiers(drag: bool) {
+    let held = crate::input::held_modifiers();
+    let focused = V2_HOST_WINDOWS.lock().focused;
+    if let Some(host_id) = focused {
+        v2_key(host_id, false, |keys| keys.hold(held, drag));
+    }
+    let mut wake = false;
+    for w in &mut windows().items {
+        wake |= w.hold_modifiers(drag && w.focused && focused.is_none());
+    }
+    if wake {
+        crate::gpu_bridge::wake_smp_client_vcpu();
+    }
 }
 
 /// Routes a pointer event from Cranpose directly to v2 window `host_id`.
@@ -2108,6 +2128,10 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
+    let needs_modifiers = kind == PointerEventKind::Scroll || matches!(button, Some((_, 1)));
+    if needs_modifiers && V2_HOST_WINDOWS.lock().focused == Some(host_id) {
+        v2_key(host_id, false, |keys| keys.hold(crate::input::held_modifiers(), true));
+    }
     let _ = push_v2_event_by_host_id(host_id, MOTION, x, y, 0);
     if kind == PointerEventKind::Scroll {
         for (delta, positive, negative) in [(scroll.y, 4, 5), (scroll.x, 6, 7)] {
@@ -2930,6 +2954,17 @@ impl Window {
         {
             self.channel.push(id, kind, a, b, now);
         }
+    }
+
+    /// Gives Shift, Ctrl and Alt to the common window, see [`GuestKeyboard::hold`]. Returns true when the
+    /// guest gets an event.
+    fn hold_modifiers(&mut self, pointer: bool) -> bool {
+        let (id, now) = (self.channel.id, cpu::now_nanos());
+        let events = self.keys.hold(crate::input::held_modifiers(), pointer);
+        for &(kind, a, b) in &events {
+            self.channel.push(id, kind, a, b, now);
+        }
+        !events.is_empty()
     }
 
     fn push_v2_keys(&mut self, host_id: HostWindowId, events: impl IntoIterator<Item = Event>) {
@@ -3854,6 +3889,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
+    if kind == PointerEventKind::Scroll || matches!(button, Some((_, 1))) {
+        w.hold_modifiers(true);
+    }
     w.channel.push(id, MOTION, x, y, now);
     if kind == PointerEventKind::Scroll {
         // X11 uses discrete up/down/left/right wheel button pairs.
@@ -4455,5 +4493,6 @@ pub fn GuestView(
         })
         .collect();
     let names = entries.iter().map(|entry| entry.label.clone()).collect();
-    ContainersView(ContainersState { busy, free, names, sessions, containers }, scroll, shared);
+    let loaded_percent = crate::vm_snapshot_store::load_percent();
+    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, containers }, scroll, shared);
 }

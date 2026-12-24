@@ -1383,7 +1383,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         uint32_t mode = 0;
         uint32_t mtime = 0;
         uint32_t magic = st->rw_enabled ? VFS2_MAGIC : VFS_MAGIC;
-        err = gather_if(child_path, 0) ? -ENOENT
+        const struct gather_top *top = gather_if(child_path, 0);
+        err = top ? -ENOENT
               : vfs_rpc_ex(magic, VFS_OP_STAT, 0, 0, 0, child_path, NULL, 0,
                            &size, &flags, &mode, &mtime, NULL, 0, NULL);
         if (err == -ENOENT && top_folder_len(child_path) > 0) {
@@ -1391,7 +1392,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
              * file can appear at any time, so the guest asks for it again. */
             struct fuse_entry_out none;
             memset(&none, 0, sizeof(none));
-            none.entry_valid = 1;
+            none.entry_valid = top == NULL;
+            none.entry_valid_nsec = top ? gather_left_ns(top) : 0;
             write_reply(resp_buf, resp_cap, in.unique, 0, &none, sizeof(none), resp_len_out);
             return;
         }
@@ -1784,7 +1786,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         size_t path_len = strlen(node->path);
         uint64_t written = 0;
         int err = gather_error(node);
-        struct gather_top *top = err < 0 ? NULL : gather_right(node->path);
+        struct gather_top *top = err < 0 || wr.size > GATHER_WRITE_MOST ? NULL : gather_right(node->path);
         if (top) {
             gather_put(top, VFS_OP_WRITE, wr.offset, wr.flags, (uint32_t)path_len, node, node->path, src, wr.size);
             written = wr.size;
@@ -1873,7 +1875,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.ent.nodeid = child->ino;
         out.ent.generation = 1;
         out.ent.entry_valid = 1;
-        out.ent.attr_valid = 1;
+        /* The service makes the file later, so its time is not known yet. */
+        out.ent.attr_valid = top == NULL;
         fill_attr_ex(&out.ent.attr, child);
         out.op.fh = child->ino;
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
@@ -1937,7 +1940,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.nodeid = child->ino;
         out.generation = 1;
         out.entry_valid = 1;
-        out.attr_valid = 1;
+        out.attr_valid = top == NULL;
         fill_attr_ex(&out.attr, child);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
         return;
@@ -2294,7 +2297,8 @@ static int gather_wait(void) {
     if (g_gather.count == 0) {
         return -1;
     }
-    int64_t left = g_gather.oldest + GATHER_AGE_MS - gather_now();
+    int64_t end = g_gather.oldest + GATHER_AGE_MS;
+    int64_t left = (end < g_gather.top->until ? end : g_gather.top->until) - gather_now();
     return left <= 0 ? 0 : left < GATHER_IDLE_MS ? (int)left : GATHER_IDLE_MS;
 }
 

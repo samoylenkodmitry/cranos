@@ -16,11 +16,12 @@ static IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// Lets the only guest that can write in this folder collect its changes there for one second.
 pub fn renew(guest: Binding, folder: &str) {
-    LEASES.lock().renew(guest, folder, now_nanos());
+    let random = u32::from_le_bytes(crate::pal::random());
+    LEASES.lock().renew(guest, folder, now_nanos(), random);
     IN_USE.store(true, Ordering::Release);
 }
 
-/// The changes that others made in this folder.
+/// This number changes with each change of others in this folder.
 pub fn others(guest: Binding, folder: &str) -> u32 {
     LEASES.lock().others(guest, folder)
 }

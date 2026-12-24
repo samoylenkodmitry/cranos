@@ -68,7 +68,8 @@ struct Lease {
     /// The path in the storage service. It starts with the volume.
     folder: String,
     until_ns: u64,
-    /// The changes of others in this folder.
+    /// Grows with the changes of others in this folder. A saved memory goes on as a new guest, so its first
+    /// number is a random one.
     others: u32,
 }
 
@@ -82,15 +83,15 @@ impl Leases {
     }
 
     /// Gives a guest the right for one more second. The caller knows that no other guest can write there.
-    pub fn renew(&mut self, guest: Binding, folder: &str, now_ns: u64) {
+    pub fn renew(&mut self, guest: Binding, folder: &str, now_ns: u64, random: u32) {
         let until_ns = now_ns + LEASE_NS;
         match self.0.iter_mut().find(|lease| lease.guest == guest && lease.folder == folder) {
             Some(lease) => lease.until_ns = until_ns,
-            None => self.0.push(Lease { guest, folder: folder.into(), until_ns, others: 0 }),
+            None => self.0.push(Lease { guest, folder: folder.into(), until_ns, others: random }),
         }
     }
 
-    /// The changes of others in this folder since the start of the guest.
+    /// This number changes with each change of others in this folder.
     pub fn others(&self, guest: Binding, folder: &str) -> u32 {
         self.0.iter().find(|lease| lease.guest == guest && lease.folder == folder).map_or(0, |lease| lease.others)
     }

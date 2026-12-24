@@ -18,9 +18,14 @@
 #define CRANOS_VFS_RO_TEST_LIB 1
 static uint64_t host_call(unsigned char *page, size_t len);
 #define CRANOS_VFS_RO_CALL host_call
-static int64_t g_ms = 1;
-static int64_t clock_ms(void) { return g_ms; }
-#define CRANOS_GATHER_NOW clock_ms
+/* The time since the start and the time of a pause in the milliseconds of this test. */
+#include <time.h>
+static int64_t g_ms = 1, g_pause;
+static void clock_ms(clockid_t clock, struct timespec *now) {
+    int64_t ms = clock == CLOCK_REALTIME ? g_ms + g_pause : g_ms;
+    *now = (struct timespec){.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000};
+}
+#define CRANOS_GATHER_CLOCK clock_ms
 #include "vfs_ro.c"
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -669,6 +674,42 @@ static void others_in_the_folder_stay_safe(void) {
     stop_to_collect();
 }
 
+static void a_resumed_copy_asks_again(void) {
+    uint64_t work = start_to_collect();
+    assert(save(create(work, "first", "first")) == 0);
+    /* The memory of the guest was a file for a minute. Someone made a file, and the clock of the guest does
+     * not know of the minute. */
+    put("/home/work/mine", "mine");
+    ++g_others;
+    g_pause += 60000;
+    assert(look(work, "mine") != 0);
+    stop_to_collect();
+}
+
+static void long_writes_go_alone(void) {
+    static uint8_t req[600u << 10], text[300u << 10];
+    uint64_t work = start_to_collect(), node = create(work, "long", "start");
+    struct fuse_write_in wr = {.offset = 5, .size = sizeof(text)};
+    struct fuse_in_header in = {.len = (uint32_t)(sizeof(in) + sizeof(wr) + sizeof(text)), .opcode = FUSE_WRITE, .nodeid = node};
+    memset(text, 'x', sizeof(text));
+    memcpy(req, &in, sizeof(in));
+    memcpy(req + sizeof(in), &wr, sizeof(wr));
+    memcpy(req + sizeof(in) + sizeof(wr), text, sizeof(text));
+    vfs_handle_fuse_msg(&g_st, req, in.len, g_answer, sizeof(g_answer), &g_answer_len);
+    struct stat st;
+    assert(g_gather.count == 0 && stat(on_disk("/home/work/long"), &st) == 0 && st.st_size == 5 + (off_t)sizeof(text));
+    /* Many writes at different places need more than one list. */
+    int lists = g_lists;
+    for (uint32_t i = 0; i < 2 * GATHER_MOST; ++i) {
+        wr = (struct fuse_write_in){.offset = 1000u * (i + 1u), .size = 4};
+        assert(ask(FUSE_WRITE, node, &wr, sizeof(wr), "abcd", 4) == 0);
+    }
+    assert(g_lists == lists + 1 && save(node) == 0 && g_lists == lists + 2);
+    assert(stat(on_disk("/home/work/long"), &st) == 0 && st.st_size == 1000 * 2 * GATHER_MOST + 4);
+    release(node);
+    stop_to_collect();
+}
+
 static void the_program_hears_of_a_late_error(void) {
     uint64_t work = start_to_collect(), node = create(work, "page", "text");
     g_write_error = -ENOSPC;
@@ -713,6 +754,8 @@ int main(void) {
     a_save_has_all_earlier_changes();
     others_in_the_folder_stay_safe();
     the_program_hears_of_a_late_error();
+    a_resumed_copy_asks_again();
+    long_writes_go_alone();
     assert(count("/home") == 0);
     vfs_state_free(&g_st);
     char command[64];

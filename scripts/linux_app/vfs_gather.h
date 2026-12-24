@@ -25,6 +25,8 @@
 /* The right ends 0.1 s later. */
 #define GATHER_RIGHT_MS 900
 #define GATHER_PAUSE_MS 10000
+/* A longer write saves no time in a list. */
+#define GATHER_WRITE_MOST (VFS_BULK_BUF_BYTES / 4u)
 /* Near the end of the space the program must hear of a full disk at once. */
 #define GATHER_FREE_BYTES (64ULL << 20)
 #define GATHER_TOPS 8u
@@ -39,6 +41,8 @@ struct gather_top {
     char path[VFS_MAX_PATH + 1];
     int never;
     int64_t until, again;
+    /* The two clocks go apart when a copy of the memory goes on later. The right ended before that. */
+    int64_t apart;
     int asked;
     uint32_t others;
 };
@@ -72,15 +76,25 @@ static struct {
 } g_gather;
 static alignas(4096) unsigned char g_gather_page[VFS_BULK_BUF_BYTES];
 
-#ifdef CRANOS_GATHER_NOW
-#define gather_now CRANOS_GATHER_NOW
-#else
-static int64_t gather_now(void) {
+/* A test has its own clocks. */
+#ifndef CRANOS_GATHER_CLOCK
+#define CRANOS_GATHER_CLOCK clock_gettime
+#endif
+
+static int64_t gather_clock(clockid_t clock) {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    CRANOS_GATHER_CLOCK(clock, &now);
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
-#endif
+
+static int64_t gather_now(void) {
+    return gather_clock(CLOCK_MONOTONIC);
+}
+
+/* The time of day less the time since the start of the guest. */
+static int64_t gather_apart(void) {
+    return gather_clock(CLOCK_REALTIME) - gather_now();
+}
 
 static uint64_t gather_key(const char *text, size_t len) {
     uint64_t hash = 1469598103934665603ULL;
@@ -261,6 +275,7 @@ static int gather_ask(struct gather_top *top, size_t bytes, uint32_t count) {
     top->asked = 1;
     top->others = others;
     top->until = now + GATHER_RIGHT_MS;
+    top->apart = gather_apart();
     if (get_le64(page + 8) < GATHER_FREE_BYTES) {
         top->again = now + GATHER_PAUSE_MS;
     }
@@ -342,7 +357,10 @@ static struct gather_top *gather_right(const char *path) {
     if (!top || top->never) {
         return NULL;
     }
-    int64_t now = gather_now();
+    int64_t now = gather_now(), apart = gather_apart() - top->apart;
+    if (apart > GATHER_IDLE_MS || apart < -GATHER_IDLE_MS) {
+        top->until = 0;
+    }
     if (now >= top->again && now >= top->until) {
         gather_send();
         if (now >= top->until) {
@@ -400,6 +418,12 @@ static struct gather_top *gather_if(const char *path, int exists) {
     }
     uint64_t name = gather_key(path + len + 1u, strlen(path) - len - 1u);
     return folder->complete && gather_has_name(folder, name) == exists ? top : NULL;
+}
+
+/* The guest can keep the answer for a missing name so long. After that the bridge asks the desktop. */
+static uint32_t gather_left_ns(const struct gather_top *top) {
+    int64_t left = top->until - gather_now();
+    return left <= 0 ? 0 : (uint32_t)left * 1000000u;
 }
 
 /* A new folder has no names. */

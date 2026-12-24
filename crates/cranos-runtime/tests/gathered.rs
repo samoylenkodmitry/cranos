@@ -58,14 +58,14 @@ fn a_wrong_list_is_refused_as_a_whole() {
 #[test]
 fn another_guest_waits_for_the_end_of_the_right() {
     let mut leases = Leases::new();
-    leases.renew(EDITOR, HOME, 0);
+    leases.renew(EDITOR, HOME, 0, 7);
     let inside = "/vol0/homes/editor/lock";
     assert!(!leases.is_taken(EDITOR, inside, 0));
     assert!(leases.is_taken(MAIL, inside, LEASE_NS - 1));
     assert!(leases.is_taken(MAIL, "/vol0/homes", 0), "a rename of the parent folder");
     assert!(!leases.is_taken(MAIL, "/vol0/homes/editor2/lock", 0));
     assert!(!leases.is_taken(MAIL, inside, LEASE_NS));
-    leases.renew(EDITOR, HOME, SECOND);
+    leases.renew(EDITOR, HOME, SECOND, 7);
     assert!(leases.is_taken(MAIL, inside, SECOND));
     leases.close(EDITOR);
     assert!(!leases.is_taken(MAIL, inside, SECOND) && leases.is_empty());
@@ -74,27 +74,37 @@ fn another_guest_waits_for_the_end_of_the_right() {
 #[test]
 fn only_changes_of_others_count() {
     let mut leases = Leases::new();
-    leases.renew(EDITOR, HOME, 0);
+    leases.renew(EDITOR, HOME, 0, 7);
     let file = b"/vol0/homes/editor/a";
     leases.sent(origin(EDITOR), OP_UNLINK, 0, file);
     leases.sent(0, OP_STAT, 0, file);
     leases.sent(0, OP_READ, 0, file);
     leases.sent(0, OP_UNLINK, 0, b"/vol0/homes/mail/a");
-    assert_eq!(leases.others(EDITOR, HOME), 0);
+    assert_eq!(leases.others(EDITOR, HOME), 7);
     leases.sent(0, OP_UNLINK, 0, file);
-    assert_eq!(leases.others(EDITOR, HOME), 1);
+    assert_eq!(leases.others(EDITOR, HOME), 8);
     leases.sent(origin(MAIL), OP_WRITE, file.len() as u32, &[&file[..], b"text"].concat());
-    assert_eq!(leases.others(EDITOR, HOME), 2);
+    assert_eq!(leases.others(EDITOR, HOME), 9);
     // A move into the home changes only its second path there.
     let moved = [&b"/vol0/Downloads/a"[..], file].concat();
     leases.sent(0, OP_RENAME, 17, &moved);
-    assert_eq!(leases.others(EDITOR, HOME), 3);
-    leases.renew(EDITOR, HOME, SECOND);
-    assert_eq!(leases.others(EDITOR, HOME), 3, "the count goes on after a new right");
+    assert_eq!(leases.others(EDITOR, HOME), 10);
+    leases.renew(EDITOR, HOME, SECOND, 7);
+    assert_eq!(leases.others(EDITOR, HOME), 10, "the count goes on after a new right");
 }
 
 #[test]
 fn the_answer_has_a_status_for_each_request() {
     let answer = [0i16, STATUS_ENOSPC, 0].map(i16::to_le_bytes).concat();
     assert_eq!(statuses(&answer).collect::<Vec<_>>(), [0, STATUS_ENOSPC, 0]);
+}
+
+#[test]
+fn a_row_of_the_catalog_keeps_the_option() {
+    use cranos_runtime::linux_app::{format_catalog, parse};
+    let text = "editor write+home=dir:/vol0/homes/editor+writes=collected Editor\nmail read Mail\n";
+    let rows = parse(text.as_bytes()).unwrap();
+    assert!(rows[0].collects && !rows[1].collects);
+    assert!(parse(format_catalog(&rows).unwrap().as_bytes()).unwrap()[0].collects);
+    assert!(parse(b"editor write+writes=later Editor\n").is_err());
 }

@@ -23,6 +23,7 @@ from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_close_copy_boot import wait_for
+from test_linux_base_boot import KEY
 from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd, start_qemu, vfs, wait_present, wait_storage_ready
 from test_rust_app import Desktop
 from test_shared_container_home_boot import ALPHA_HOME, build_app_image
@@ -86,7 +87,7 @@ def comes_back(s, name, before, limit):
 
 
 def first_boot(s, limit):
-    wait_for("common Linux", lambda: "base:@linux" in s.d.client.get("/vm/snapshots")[1], 120)
+    wait_for("common Linux", lambda: any(slot["app_key"] == KEY for slot in s.d.get("/vm/snapshots")["store"]["slots"]), 120)
     surface, ms, _ = s.start("alpha")
     s.runs("alpha")
     print(f"first start of the container: {ms:.0f} ms", flush=True)

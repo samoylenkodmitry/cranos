@@ -79,7 +79,7 @@ fn check_back(survey: &Survey, place: &Place) -> Result<(), Fault> {
     rules::refuses_place(survey, place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
 }
 
-fn items_text(count: usize) -> String {
+pub(super) fn items_text(count: usize) -> String {
     if count == 1 { "1 item".into() } else { format!("{count} items") }
 }
 
@@ -95,6 +95,27 @@ impl<S: Storage> Disk<'_, S> {
             return Ok(());
         }
         Err(Fault::Refused(format!("The disk has a file or a link at {}, so it cannot have a Trash", folder.path())))
+    }
+
+    async fn need_trash(&self, vol: &str) -> Result<(), Fault> {
+        for folder in [Place::root(vol).child(TRASH), trash_files(vol), trash_info(vol)] {
+            self.need_folder(&folder).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves one item to the Trash for an item that takes its name. The caller did the checks. It also
+    /// waits for the disk, because it has to take the item back after an error.
+    pub(super) async fn to_trash(&self, place: &Place, date: &str) -> Result<Place, Fault> {
+        self.need_trash(place.vol()).await?;
+        self.trash_one(place, date).await
+    }
+
+    /// Takes an item back that [`Self::to_trash`] moved.
+    pub(super) async fn from_trash(&self, kept: &Place, place: &Place) -> Result<(), Fault> {
+        self.rename(kept, place).await?;
+        self.sync_parent(place).await?;
+        self.unlink(&info_of(kept.vol(), kept.name())).await
     }
 
     pub(super) async fn trash(&self, survey: &Survey, items: &[Seen], date: &str) -> Result<Done, String> {
@@ -114,18 +135,16 @@ impl<S: Storage> Disk<'_, S> {
             checked.await.map_err(|fault| fault.text(item.place.name()))?;
         }
         let files = trash_files(vol);
-        let info = trash_info(vol);
-        for folder in [files.parent(), files.clone(), info] {
-            self.need_folder(&folder).await.map_err(|fault| fault.text("The Trash"))?;
-        }
+        self.need_trash(vol).await.map_err(|fault| fault.text("The Trash"))?;
         let mut places = Vec::new();
         for item in items {
             let name = item.place.name();
-            self.0.progress(Progress { done: places.len() as u64, name: name.into() });
+            self.0.progress(Progress { done: places.len() as u64, name: name.into(), ..Progress::default() });
             let moved = async {
                 self.stopped()?;
                 self.check(survey, &item.place)?;
-                self.trash_one(&item.place, date).await
+                let kept = self.trash_one(&item.place, date).await?;
+                self.sync_parent(&item.place).await.map(|()| kept)
             };
             match moved.await {
                 Ok(place) => places.push(place),
@@ -133,10 +152,11 @@ impl<S: Storage> Disk<'_, S> {
             }
         }
         self.sync(&files).await.map_err(|fault| fault.text("The Trash"))?;
-        Ok(Done { message: format!("Moved {} to the Trash", items_text(places.len())), places })
+        Ok(Done { message: format!("Moved {} to the Trash", items_text(places.len())), places, ..Done::default() })
     }
 
-    /// Writes the old path, then renames the item. A failed rename takes the text back.
+    /// Writes the old path, then renames the item. A failed rename takes the text back. The caller
+    /// waits for the disk after the rename.
     async fn trash_one(&self, place: &Place, date: &str) -> Result<Place, Fault> {
         let vol = place.vol();
         // The text about the item has a longer name than the item.
@@ -156,10 +176,7 @@ impl<S: Storage> Disk<'_, S> {
                 self.rename(place, &target).await
             };
             match moved.await {
-                Ok(()) => {
-                    self.sync_parent(place).await?;
-                    return Ok(target);
-                }
+                Ok(()) => return Ok(target),
                 // A lost request can still have moved the item. Its text has to stay then.
                 Err(Fault::Lost) => return Err(Fault::Lost),
                 Err(fault) => {
@@ -180,7 +197,7 @@ impl<S: Storage> Disk<'_, S> {
         let mut places = Vec::new();
         for item in items {
             let name = item.place.name();
-            self.0.progress(Progress { done: places.len() as u64, name: name.into() });
+            self.0.progress(Progress { done: places.len() as u64, name: name.into(), ..Progress::default() });
             match self.put_back_one(survey, item).await {
                 Ok(place) => places.push(place),
                 Err(fault) => return Err(partly(&fault.text(name), places.len(), items.len(), "back")),
@@ -191,7 +208,7 @@ impl<S: Storage> Disk<'_, S> {
             [place] => format!("Put back {}", place.shown()),
             places => format!("Put back {}", items_text(places.len())),
         };
-        Ok(Done { message, places })
+        Ok(Done { message, places, ..Done::default() })
     }
 
     async fn put_back_one(&self, survey: &Survey, item: &Seen) -> Result<Place, Fault> {
@@ -280,7 +297,7 @@ impl<S: Storage> Disk<'_, S> {
             let gone = async {
                 self.stopped()?;
                 self.check_delete(&place, item.is_dir).await?;
-                self.delete(&place, item.is_dir, &mut done).await?;
+                self.delete(&place, item.is_dir, &mut done, true).await?;
                 match self.unlink(&info_of(vol, &item.name)).await {
                     Err(Fault::Status(STATUS_ENOENT)) => Ok(()),
                     done => done,
@@ -302,7 +319,7 @@ impl<S: Storage> Disk<'_, S> {
             }
             return Err(partly(&kept.join(" "), deleted, items.len(), "deleted"));
         }
-        Ok(Done { message: "The Trash is empty".into(), places: Vec::new() })
+        Ok(Done { message: "The Trash is empty".into(), ..Done::default() })
     }
 
     /// Deletes texts whose item never arrived or is back at its old place.
@@ -322,6 +339,6 @@ impl<S: Storage> Disk<'_, S> {
 }
 
 /// Adds what the disk holds now to the text of an error.
-fn partly(why: &str, done: usize, all: usize, state: &str) -> String {
+pub(super) fn partly(why: &str, done: usize, all: usize, state: &str) -> String {
     if done == 0 || all < 2 { why.into() } else { format!("{why} ({done} of {all} items are {state})") }
 }

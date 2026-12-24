@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::opened_files::{MAX_BYTES, OpenedFile, OpenedFiles, STORE_FILE_NAME};
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
+use cranos_runtime::system_config::container_key;
 use cranos_runtime::vfs_bridge::{OP_STAT, STATUS_OK, parse_host_path};
 
 use crate::cpu::now_nanos;
@@ -131,14 +132,14 @@ pub fn poll() {
     }
     let volume = storage_bridge::volume_id(&look.vol);
     let file = OpenedFile { volume, path: look.path, mark: answer.payload, number: look.number, opened_at: now() };
-    change(|files| {
-        let catalog = live_window::catalog();
-        let is_there = |program: &str| {
-            catalog.iter().any(|entry| cranos_runtime::system_config::container_key(entry) == program)
-        };
-        // A program that the person removed leaves the list with the next open.
-        files.keep_programs(is_there) | files.opened(&look.program, file)
-    });
+    change(|files| files.opened(&look.program, file));
+}
+
+/// Ends the lists of the programs that the person removed. A new program with the name of an old one
+/// starts with an empty list.
+pub fn programs_changed() {
+    let catalog = live_window::catalog();
+    change(|files| files.keep_programs(|program| catalog.iter().any(|entry| container_key(entry) == program)));
 }
 
 fn keep(look: Look, ticket: Option<RpcTicket>) {
@@ -164,7 +165,7 @@ pub struct ProgramFiles {
 pub fn list() -> Vec<ProgramFiles> {
     let (catalog, now) = (live_window::catalog(), now());
     let label = |key: &str| {
-        let entry = catalog.iter().find(|entry| cranos_runtime::system_config::container_key(entry) == key)?;
+        let entry = catalog.iter().find(|entry| container_key(entry) == key)?;
         Some(entry.label.clone())
     };
     with(|files| {

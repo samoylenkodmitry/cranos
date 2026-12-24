@@ -99,10 +99,11 @@ def make_volumes(tmp, kernel):
     small.mkdir()
     (small / "last.txt").write_text("last")
     parts = []
-    for tree, size in ((person, PERSON_MIB), (system, 48), (small, 8)):
+    # mkfs.ext4 gives a small disk blocks of 1 KiB. CranOS opens its saved states only on blocks of 4 KiB.
+    for tree, size, block in ((person, PERSON_MIB, 4096), (system, 48, 1024), (small, 8, 1024)):
         image = tmp / f"{tree.name}.part"
         subprocess.run(["truncate", "-s", f"{size}M", image], check=True)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", tree, image], check=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", str(block), "-m", "0", "-d", tree, image], check=True)
         parts.append((image, LINUX))
     for name, tool in (("NTFS", ["mkntfs", "-F", "-Q", "-q"]), ("exFAT", ["mkfs.exfat"])):
         if not shutil.which(tool[0]):
@@ -217,9 +218,13 @@ class Files:
         self.wait(lambda: row in self.rows(), f"{path} does not open")
 
 
-def use_window(f):
-    # The saved states of the programs share the disk with the files of the person.
+def wait_for_states(f):
+    """The saved states of the programs share the disk with the files of the person."""
     f.wait(lambda: f.d.get("/vm/snapshots")["store"]["mounted"], "CranOS does not open its saved states", 60)
+
+
+def use_window(f):
+    wait_for_states(f)
     f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
     # The menu knows the folders of the programs before anybody looked at the disk.
     f.open("vol0:/", "cranos")
@@ -442,6 +447,7 @@ def first_boot(f, disk):
 
 
 def lose_power(f, disk):
+    wait_for_states(f)
     start(f.client)
     f.change("new_folder", "vol0:/docs", name="kept folder")
     f.change("rename", "vol0:/docs/notes 1.txt", name="kept name.txt")
@@ -472,6 +478,7 @@ def after_power(tmp):
 
 def end_in_a_change(f, disk):
     """Each round ends the storage guest at another request of one change."""
+    wait_for_states(f)
     start(f.client)
     lost = set()
     for round_ in range(6):
@@ -497,6 +504,7 @@ def end_in_a_change(f, disk):
 
 
 def stay_responsive(f, disk):
+    wait_for_states(f)
     start(f.client)
     f.change("new_folder", "vol0:/docs", name="many")
     for number in range(60):

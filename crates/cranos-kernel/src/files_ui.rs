@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
 use cranos_runtime::file_ops::select::{Pick, Selection};
+use cranos_runtime::file_ops::user::Part;
 use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_runtime::sticks::{Row as StickRow, is_stick};
@@ -33,7 +34,10 @@ use crate::sticks;
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiHandle, UiShared};
 use crate::ui_kit;
+use crate::user_folder::{self, Absent};
 
+/// The Home folder of the person, before CranOS knows its disk. `home:/Documents` is a part of it.
+const HOME: &str = "home:/";
 /// Two clicks on one row within this time open it.
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
 const HISTORY: usize = 64;
@@ -118,6 +122,12 @@ pub struct FilesUiState {
     work_since: (u64, u64),
     /// Reason why nobody can change files on this disk.
     closed: Option<String>,
+    /// Why the person has no Home folder.
+    absent: Option<Absent>,
+    /// The window opens the Home folder when the person looks at it for the first time.
+    opens_home: bool,
+    /// The sidebar shows the disks that CranOS needs for itself.
+    show_system: bool,
     downloads: Vec<DownloadsRow>,
     /// `storage-service` made the list.
     live: bool,
@@ -145,7 +155,7 @@ pub struct FilesUiState {
 impl Default for FilesUiState {
     fn default() -> Self {
         Self {
-            current_path: String::from("vol0:/"),
+            current_path: String::from(HOME),
             entries: Vec::new().into(),
             show_hidden: false,
             selected_path: String::new(),
@@ -157,6 +167,9 @@ impl Default for FilesUiState {
             work: None,
             work_since: (0, 0),
             closed: None,
+            absent: None,
+            opens_home: false,
+            show_system: false,
             downloads: Vec::new(),
             live: false,
             waits: None,
@@ -186,12 +199,12 @@ pub enum Step {
 impl FilesUiState {
     /// The window showed no folder yet.
     fn is_new(&self) -> bool {
-        self.entries.is_empty() && self.current_path == FilesUiState::default().current_path
+        self.entries.is_empty() && self.current_path == HOME && self.absent.is_none()
     }
 
     /// Shows a folder and remembers the last one.
     pub fn enter(&mut self, path: String, entries: Vec<FsDirEntry>) {
-        if path != self.current_path {
+        if path != self.current_path && self.current_path != HOME {
             self.back.push(self.current_path.clone());
             if self.back.len() > HISTORY {
                 self.back.remove(0);
@@ -203,6 +216,8 @@ impl FilesUiState {
 
     fn show(&mut self, path: String, entries: Vec<FsDirEntry>) {
         self.current_path = path;
+        self.absent = None;
+        self.opens_home = false;
         self.entries = entries.into();
         self.selection = Selection::default();
         self.rename = None;
@@ -404,6 +419,13 @@ struct Volume {
     eject: Option<String>,
 }
 
+impl Volume {
+    /// CranOS needs this place for itself. A person has nothing to do there.
+    fn is_system(&self) -> bool {
+        matches!(self.symbol, Symbol::Bolt | Symbol::Chip)
+    }
+}
+
 /// Name of the volume `root`, like `vol0` or `esp0`. A volume without a known kind has the name "Disk".
 pub fn volume_name(root: &str) -> &'static str {
     match root.trim_end_matches(|c: char| c.is_ascii_digit()) {
@@ -441,18 +463,39 @@ fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     out
 }
 
-/// Shows the first disk that has a readable folder. The window opens there after the start.
+/// Shows the Home folder from the last time. CranOS looks for another one, or makes one, only when the
+/// person opens the window.
 pub fn load_first(s: &mut UiShared) {
     // The person can open a folder before this.
     if !s.files.is_new() || REQUEST.lock().look.is_running() {
         return;
     }
-    // A stick opens only for a person who asks for it.
-    let volumes = volumes(disks(s), Vec::new());
+    s.files.opens_home = true;
     ask(s, async move {
-        let first = || volumes.iter().find_map(|volume| Some((volume.root.clone(), crate::desktop::list_any_dir(&volume.root).ok()?)));
-        Found::First(read_later(first).await)
+        let Some(home) = user_folder::look().await else { return Found::First(None) };
+        let path = home.shown();
+        let listing = read_later(|| crate::desktop::list_any_dir(&path)).await;
+        Found::First(listing.ok().map(|entries| (path, entries)))
     });
+}
+
+/// The part of the Home folder that a path names before CranOS knows the disk.
+fn part_of(path: &str) -> Option<Part> {
+    let name = path.strip_prefix(HOME)?;
+    [Part::Home, Part::Documents, Part::Downloads, Part::Pictures].into_iter().find(|part| part.name() == name || name.is_empty())
+}
+
+/// The path for the sidebar.
+fn path_to(part: Part) -> String {
+    if part == Part::Home { HOME.into() } else { format!("{HOME}{}", part.name()) }
+}
+
+/// Finds a part of the Home folder on its disk. Another path stays as it is.
+async fn resolve(path: String, make_new: bool) -> Result<String, Absent> {
+    match part_of(&path) {
+        Some(part) => user_folder::find(part, make_new).await.map(|place| place.shown()),
+        None => Ok(path),
+    }
 }
 
 /// Full form of the short names `/data` and `/esp`, and one form for the two names of a stick.
@@ -804,6 +847,9 @@ fn folder_menu(shared: &UiHandle, state: &FilesUiState) -> Vec<MenuItem> {
         command(shared, "files:hidden", "Show Hidden Files", |s| s.actions.push(UiAction::FilesToggleHidden))
             .checked(state.show_hidden)
             .into(),
+        command(shared, "files:system", "Show System Disks", |s| s.files.show_system = !s.files.show_system)
+            .checked(state.show_system)
+            .into(),
         MenuItem::Separator,
         MenuItem::Title(index),
         command(shared, "files:index", "Index This Folder", move |s| {
@@ -888,6 +934,12 @@ fn notice(state: &FilesUiState, shared: &UiHandle) -> Option<Notice> {
             part: None,
             buttons: vec![("files:dismiss", "OK".into(), ButtonKind::Normal, dismiss())],
         }),
+        None if state.absent.is_some() => {
+            let absent = state.absent.clone()?;
+            let make = edit(shared, |s| show_folder(s, HOME.into(), true));
+            let button = absent.can_make.then(|| ("files:own:make", "Make New Folder".into(), ButtonKind::Normal, make));
+            Some(Notice { text: absent.text, detail: absent.detail, part: None, buttons: button.into_iter().collect() })
+        }
         None if state.level == Level::Trash && !state.entries.is_empty() && state.closed.is_none() => Some(Notice {
             text: "Items stay here until you empty the Trash.".into(),
             detail: String::new(),
@@ -939,9 +991,41 @@ fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)>
     steps
 }
 
+/// The disks with the Home folder in front of them. A path in the Home folder starts there and not at
+/// its disk.
+fn roots(disks: Disks) -> Vec<Volume> {
+    let root = user_folder::known().map_or_else(|| HOME.into(), |home| home.shown());
+    let home = Volume { root, name: Part::Home.name().into(), symbol: Symbol::Home, eject: None };
+    let mut roots = volumes(disks, sticks::rows());
+    roots.insert(0, home);
+    roots
+}
+
+/// The rows of the sidebar for the files of the person.
+fn home_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHandle) -> Vec<Place> {
+    let home = user_folder::known();
+    let is_in = |part: Part| {
+        let Some(home) = &home else { return part == Part::Home && state.current_path == HOME };
+        state.level == Level::Folder && here.is_some_and(|here| part.place(home.vol()).holds(here))
+    };
+    let rows = [(Part::Documents, Symbol::Document), (Part::Downloads, Symbol::Download)];
+    let in_row = rows.iter().any(|(part, _)| is_in(*part));
+    core::iter::once((Part::Home, Symbol::Home))
+        .chain(rows)
+        .map(|(part, symbol)| Place {
+            tag: format!("files:own:{}", part.name().to_ascii_lowercase()),
+            name: part.name().into(),
+            symbol,
+            selected: is_in(part) && !(part == Part::Home && in_row),
+            open: act(shared, UiAction::FilesNavigate(path_to(part))),
+            eject: None,
+        })
+        .collect()
+}
+
 /// Text in the title bar, like `PHOTOS/pictures`.
 pub fn title(state: &FilesUiState, disks: Disks) -> String {
-    let volumes = volumes(disks, sticks::rows());
+    let volumes = roots(disks);
     let names: Vec<String> = steps(state, volume_of(&volumes, &state.current_path)).into_iter().map(|(name, _)| name).collect();
     names.join("/")
 }
@@ -951,27 +1035,27 @@ pub fn title(state: &FilesUiState, disks: Disks) -> String {
 fn trash_place(state: &FilesUiState, here: Option<&DiskPlace>, disks: Disks) -> Option<DiskPlace> {
     match here {
         Some(here) if state.closed.is_none() || state.level != Level::Folder => Some(trash_files(here.vol())),
-        _ => (disks.inside[0] > 0).then(|| trash_files("vol0")),
+        _ => user_folder::known().map(|home| trash_files(home.vol())).or_else(|| (disks.inside[0] > 0).then(|| trash_files("vol0"))),
     }
 }
 
 fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool, shared: &UiHandle) -> Browser {
-    let volumes = volumes(disks, sticks::rows());
+    let volumes = roots(disks);
     let volume = volume_of(&volumes, &state.current_path);
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
     let in_downloads = downloads.iter().any(|place| place.selected);
-    let mut places: Vec<Place> = volumes
-        .iter()
-        .map(|v| Place {
+    let is_here = |v: &Volume| volume.is_some_and(|here| here.root == v.root);
+    let mut places = home_places(state, place.as_ref(), shared);
+    let rows = volumes[1..].iter().filter(|v| !v.is_system() || state.show_system || is_here(v));
+    places.extend(rows.map(|v| Place {
             tag: format!("files:place:{}", v.root.trim_matches(['/', ':'])),
             name: v.name.clone(),
             symbol: v.symbol,
-            selected: state.level == Level::Folder && !in_downloads && volume.is_some_and(|here| here.root == v.root),
+            selected: state.level == Level::Folder && !in_downloads && is_here(v),
             open: act(shared, UiAction::FilesNavigate(v.root.clone())),
             eject: v.eject.clone().map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
-        })
-        .collect();
+        }));
     if let Some(trash) = trash_place(state, place.as_ref(), disks) {
         places.push(Place {
             tag: "files:trash".into(),
@@ -1137,8 +1221,10 @@ pub fn FilesView(
 /// What the window waits for.
 enum Found {
     Folder { path: String, step: Option<Step>, listing: Result<Vec<FsDirEntry>, Bar> },
-    /// The first disk with a readable folder.
+    /// The Home folder from the last time.
     First(Option<(String, Vec<FsDirEntry>)>),
+    /// The person has no Home folder.
+    NoHome(Absent),
     File { path: String, preview: Result<FilePreview, String> },
 }
 
@@ -1200,6 +1286,11 @@ fn poll_request(s: &mut UiShared) -> bool {
         }
         Some(Found::Folder { listing: Err(bar), .. }) => s.files.bar = Some(bar),
         Some(Found::First(Some((path, entries)))) if s.files.is_new() => s.files.show(path, entries),
+        Some(Found::NoHome(absent)) => {
+            s.files.enter(HOME.into(), Vec::new());
+            s.files.closed = Some(absent.text.clone());
+            s.files.absent = Some(absent);
+        }
         // Another row or no row can have the selection now.
         Some(Found::File { path, preview }) if s.files.selected_path == path => match preview {
             Ok(FilePreview { resolution, text }) => {
@@ -1240,14 +1331,12 @@ pub fn sticks_changed(shared: &UiHandle) {
     if !DiskPlace::parse(&full_path(&s.files.current_path)).is_ok_and(|place| gone(place.vol())) {
         return;
     }
-    if let Some(first) = volumes(disks(&s), Vec::new()).into_iter().next() {
-        s.files.bar = None;
-        s.files.search = None;
-        s.files.reading = false;
-        s.files.enter(first.root.clone(), Vec::new());
-        s.files.status = "The USB stick is not there any more.".into();
-        s.actions.push(UiAction::FilesNavigate(first.root));
-    }
+    s.files.bar = None;
+    s.files.search = None;
+    s.files.reading = false;
+    s.files.enter(HOME.into(), Vec::new());
+    s.files.status = "The USB stick is not there any more.".into();
+    s.actions.push(UiAction::FilesNavigate(HOME.into()));
 }
 
 /// Reads a folder. The Trash is empty before its first item, and a program without a download has no
@@ -1265,7 +1354,16 @@ fn read_folder(path: &str) -> Result<Vec<FsDirEntry>, Bar> {
 
 /// Shows a folder.
 pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
-    ask(&mut shared.borrow_mut(), async move {
+    show_folder(&mut shared.borrow_mut(), path, false);
+}
+
+/// With `make_new` the person wants a new Home folder, although the disk with the old one is away.
+fn show_folder(s: &mut UiShared, path: String, make_new: bool) {
+    ask(s, async move {
+        let path = match resolve(path, make_new).await {
+            Ok(path) => path,
+            Err(absent) => return Found::NoHome(absent),
+        };
         let listing = match open_stick(&path).await {
             Ok(()) => read_later(|| read_folder(&path)).await,
             Err(why) => Err(why),
@@ -1435,6 +1533,11 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         take_look(&mut s, look);
     }
     let reads = poll_request(&mut s);
+    // The first look at the window. CranOS starts the file service and makes the folder now.
+    if s.files.opens_home && !reads && s.files.is_new() && s.desktop.is_visible(AppId::Files) {
+        s.files.opens_home = false;
+        show_folder(&mut s, HOME.into(), false);
+    }
     show_work(&mut s, now);
     // Another window has the keyboard now, so the name is ready.
     if s.files.rename.is_some() && s.desktop.active_input != InputTarget::FilesName {

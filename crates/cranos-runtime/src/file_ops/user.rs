@@ -7,7 +7,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use super::{Disk, FOLDER_MODE, Fault, Place, Storage, look};
 use crate::storage_service::FsKind;
-use crate::vfs_bridge::{STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOTDIR};
+use crate::vfs_bridge::{STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EXDEV};
 
 const CRANOS: &str = "cranos";
 const USER: &str = "user";
@@ -159,8 +159,8 @@ impl<S: Storage> Disk<'_, S> {
                 place.shown()
             ))),
             Err(Fault::Status(STATUS_ENOENT)) => Ok(false),
-            // A file has the name of a folder above it.
-            Err(Fault::Status(STATUS_ENOTDIR)) => Err(Fault::Refused(format!("{} is not a folder. Give it another name.", place.parent().shown()))),
+            // A file or a link has the name of a folder above it.
+            Err(Fault::Status(STATUS_ENOTDIR | STATUS_EXDEV | super::ELOOP)) => Err(Fault::Refused(format!("{} is not a folder. Give it another name.", place.parent().shown()))),
             Err(fault) => Err(fault),
         }
     }
@@ -176,20 +176,22 @@ impl<S: Storage> Disk<'_, S> {
         let cranos = home.parent();
         self.make_own_folder(&cranos).await?;
         let new = cranos.child(UNFINISHED);
-        let made = self.fill_home(&new).await;
-        if let Err(Fault::Status(_)) = made {
+        let mut made = self.fill_home(&new).await;
+        if made.is_ok() {
+            made = self.rename(&new, home).await;
+        }
+        if let Err(Fault::Status(status)) = made {
             // A full disk gets its space back. Only empty folders can go away here.
             for part in Part::FOLDERS {
                 let _ = self.remove_folder(&new.child(part.name())).await;
             }
             let _ = self.remove_folder(&new).await;
+            // Somebody was faster. Its folder counts.
+            if status == STATUS_EEXIST && self.is_own_folder(home).await? {
+                made = Ok(());
+            }
         }
         made?;
-        match self.rename(&new, home).await {
-            // Somebody was faster. Its folder counts.
-            Err(Fault::Status(STATUS_EEXIST)) if self.is_own_folder(home).await? => {}
-            result => result?,
-        }
         self.sync(&cranos).await
     }
 

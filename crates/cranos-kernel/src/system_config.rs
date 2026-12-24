@@ -215,6 +215,11 @@ pub fn boot_on_start(app: &BootApp) -> bool {
     CONFIG.lock().boot_on_start(app)
 }
 
+/// The identity of the volume with the Home folder of the person.
+pub fn user_volume() -> Option<String> {
+    CONFIG.lock().user_volume.clone()
+}
+
 /// Programs that a person keeps in the dock.
 pub fn dock() -> DockItems {
     CONFIG.lock().dock.clone()

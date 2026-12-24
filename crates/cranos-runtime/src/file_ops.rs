@@ -70,7 +70,6 @@ pub fn cause(status: i16) -> String {
     const EBUSY: i16 = -16;
     const EFBIG: i16 = -27;
     const ENAMETOOLONG: i16 = -36;
-    const ELOOP: i16 = -40;
     const EDQUOT: i16 = -122;
     let text = match status {
         STATUS_ENOENT => "it is not there any more",
@@ -309,6 +308,7 @@ const O_EXCL: u32 = 0o200;
 const RENAME_NOREPLACE: u32 = 1;
 /// The mode of a new folder.
 const FOLDER_MODE: u32 = 0o755;
+const ELOOP: i16 = -40;
 
 impl<S: Storage> Disk<'_, S> {
     async fn send(&self, place: &Place, write: bool, op: u16, args: (u64, u32, u32), data: &[u8]) -> Result<VfsMessage, Fault> {

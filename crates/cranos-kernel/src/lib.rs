@@ -143,6 +143,7 @@ mod tools;
 mod shell_ui;
 mod ui;
 mod ui_kit;
+mod user_folder;
 mod app_views;
 mod read_later;
 mod remote_window;

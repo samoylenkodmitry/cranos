@@ -1149,7 +1149,8 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
     }
 }
 
-fn preferred_native_home_vol() -> String {
+/// The volume for new programs.
+pub(crate) fn preferred_native_home_vol() -> String {
     let snap = crate::storage_bridge::snapshot_status();
     if snap
         .partitions

@@ -36,6 +36,8 @@ const SEARCH_NS: u64 = 300 * SECOND;
 const END_NS: u64 = 5 * SECOND;
 /// A guest that runs needs this much for its next pages.
 const LEAST_BYTES: u64 = 1 << 30;
+/// A program that ends so soon after a start from its prepared copy does not work with this copy.
+const EARLY_NS: u64 = 60 * SECOND;
 /// The processor is hot from here on.
 const HOT_C: u8 = 80;
 
@@ -84,6 +86,9 @@ static TRIED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+/// The programs that started from a prepared copy, and the time of the start.
+static STARTED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 
 /// A program was added, or it ended.
 pub fn look_again() {
@@ -143,11 +148,29 @@ pub async fn make_way(target: &Entry, key: &str) {
     loop {
         {
             let mut slot = JOB.lock();
-            let Some(job) = slot.as_mut().filter(|job| same_home(job)) else { return };
+            let Some(job) = slot.as_mut().filter(|job| same_home(job)) else { break };
             // The main loop ends it. This start can hold the list of the guests.
             job.wanted = true;
         }
         cranos_runtime::checkpoint().await;
+    }
+    let prepared = copies::is_prepared(key);
+    let mut started = STARTED.lock();
+    started.retain(|(other, _)| other != key);
+    if prepared {
+        started.push((key.into(), now_nanos()));
+    }
+}
+
+/// A person starts a program again without its memory. A prepared copy that ended early does not come back.
+pub fn start_fresh(key: &str) {
+    let mut started = STARTED.lock();
+    let Some(at) = started.iter().position(|(other, _)| other == key) else { return };
+    let (_, began_ns) = started.swap_remove(at);
+    drop(started);
+    if now_nanos().saturating_sub(began_ns) < EARLY_NS {
+        crate::kprintln!("[prepare] '{key}' does not go on from its prepared copy");
+        store::change_note(key, |note| note.refused = true);
     }
 }
 

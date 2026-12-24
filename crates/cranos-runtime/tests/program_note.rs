@@ -1,9 +1,10 @@
 //! The notes about programs in the index of the store, and the place of prepared programs in it.
 
-use cranos_runtime::program_note::{change, decode, encode, use_now};
+use cranos_runtime::program_note::{bytes, change, decode, encode, use_now};
 use cranos_runtime::vm_snapshot::{
     MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index,
 };
+use sha2::{Digest, Sha256};
 
 const UNIT: u64 = SnapshotStoreIndex::SLOT_ALIGN;
 
@@ -58,7 +59,8 @@ fn an_index_of_an_older_system_has_no_notes() {
 fn a_full_index_drops_the_notes_without_a_use() {
     let name = |i: usize| format!("{i:0>100}");
     let mut index = SnapshotStoreIndex::default();
-    for i in 0..MAX_SNAPSHOT_STORE_SLOTS {
+    const FULL: usize = 16;
+    for i in 0..FULL {
         index.add_copy(slot(&name(i), 1 + i as u64, 1), 7, i % 4 == 0);
     }
     for i in 100..200 {
@@ -70,8 +72,68 @@ fn a_full_index_drops_the_notes_without_a_use() {
     assert!(read.note(&name(150)).is_some());
     assert!(read.notes.len() < index.notes.len());
     // Without its note a prepared entry would look like one of the person.
-    for i in (0..MAX_SNAPSHOT_STORE_SLOTS).step_by(4) {
+    for i in (0..FULL).step_by(4) {
         assert!(read.is_prepared(&name(i)), "{i}");
+    }
+}
+
+/// The index of the CranOS before the later entries. Its notes can fill the page to the last byte.
+#[test]
+fn a_full_index_of_an_older_system_keeps_its_entries_and_notes() {
+    let mut index = SnapshotStoreIndex::default();
+    index.add_copy(slot("program", 1, 1), 7, true);
+    let mut page = encode_store_index(&SnapshotStoreIndex { notes: Vec::new(), ..index.clone() }).unwrap();
+    let hash = page.len() - 32;
+    // The head of the index and one entry.
+    let at = 24 + 2 + "program".len() + 5 * 8 + 2 * 4 + 1;
+    for missing in 0..4 {
+        for used in [3, u32::MAX] {
+            let mut notes = index.notes.clone();
+            let room = hash - at - 5 - bytes("program".len()) - missing;
+            let long = (0..room / bytes(100)).map(|i| format!("{i:0>100}"));
+            for key in long.chain(["z".repeat(room % bytes(100) - bytes(0))]) {
+                change(&mut notes, &key, |note| (note.version, note.used) = (9, used));
+            }
+            let text = encode(&notes, hash - at);
+            assert_eq!(text.len() + missing, hash - at);
+            page[at..hash].fill(0);
+            page[at..][..text.len()].copy_from_slice(&text);
+            let digest = Sha256::digest(&page[..hash]);
+            page[hash..].copy_from_slice(&digest);
+            let read = decode_store_index(&page).unwrap();
+            assert_eq!(read.slots, index.slots);
+            assert_eq!(read.notes.len(), notes.len(), "{missing} {used}");
+        }
+    }
+}
+
+#[test]
+fn the_index_has_places_for_many_programs() {
+    let name = |i: u64| format!("a-program/with-a-name~{i:016x}");
+    let check = |index: &SnapshotStoreIndex| {
+        let page = encode_store_index(index).unwrap();
+        let read = decode_store_index(&page).unwrap();
+        assert_eq!((&read.slots, &read.clean, read.wiping), (&index.slots, &index.clean, index.wiping));
+        // An older CranOS reads the first entries.
+        assert_eq!(page[12] as usize, index.slots.len().min(16));
+        for slot in &index.slots {
+            assert_eq!(read.is_prepared(&slot.app_key), index.is_prepared(&slot.app_key), "{}", slot.app_key);
+        }
+    };
+    // The switch "Keep programs after a close" is off for so many programs.
+    for marks in [0, 32] {
+        let clean = (0..marks).map(|i| u64::MAX - i).collect();
+        let mut index = SnapshotStoreIndex { clean, ..Default::default() };
+        for i in 0..100 {
+            let (offset, _) = index.make_room(1 << 40, UNIT, &name(i)).unwrap();
+            index.add_copy(SnapshotStoreSlot { offset, ..slot(&name(i), 1, 1) }, i, i % 2 == 0);
+            check(&index);
+        }
+        assert!((20..=MAX_SNAPSHOT_STORE_SLOTS).contains(&index.slots.len()), "{}", index.slots.len());
+        // The person switches the memory of more programs off while the index is full.
+        index.clean = (0..32).collect();
+        index.wiping = true;
+        check(&index);
     }
 }
 

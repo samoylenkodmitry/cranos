@@ -42,8 +42,13 @@ impl ProgramNote {
     }
 
     fn bytes(&self) -> usize {
-        1 + self.key.len() + 8 + 4 + 1 + 4 + 4 + 4
+        bytes(self.key.len())
     }
+}
+
+/// The length of a note in the index.
+pub const fn bytes(key_len: usize) -> usize {
+    1 + key_len + 8 + 4 + 1 + 4 + 4 + 4
 }
 
 /// Changes the note of `key`, also a new one.

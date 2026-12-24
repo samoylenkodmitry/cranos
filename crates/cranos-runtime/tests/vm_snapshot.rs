@@ -580,12 +580,34 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
     assert_eq!(keys(&never), ["a", "c"]);
     // The index has a limited number of entries.
     let mut full = SnapshotStoreIndex::default();
-    for i in 0..MAX_SNAPSHOT_STORE_SLOTS as u64 {
+    let count = MAX_SNAPSHOT_STORE_SLOTS as u64;
+    for i in 0..count {
         full.add(slot(&i.to_string(), (2 + 2 * i) * MIB, MIB));
     }
     assert!(full.make_room(1 << 40, MIB, "new").is_some());
     assert_eq!(full.slots.len(), MAX_SNAPSHOT_STORE_SLOTS - 1);
     assert!(!keys(&full).contains(&"0".to_string()));
+}
+
+#[test]
+fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
+    use cranos_runtime::{linux_base, vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot}};
+    const MIB: u64 = 1 << 20;
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset, mib) in [(linux_base::KEY, 2, 4), ("base:desktop", 8, 4), ("a", 14, 8), ("b", 24, 6)] {
+        index.add(SnapshotStoreSlot {
+            app_key: key.into(),
+            offset: offset * MIB,
+            byte_len: mib * MIB,
+            ..Default::default()
+        });
+    }
+    let removed = |mib: u64| index.clone().make_room(32 * MIB, mib * MIB, "c").map(|(_, removed)| removed);
+    assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
+    assert_eq!(removed(10), Some(vec!["base:@linux".to_string(), "base:desktop".into()]));
+    assert_eq!(removed(14), Some(vec!["base:desktop".to_string(), "a".into()]));
+    assert_eq!(removed(20), Some(vec!["base:desktop".to_string(), "a".into(), "b".into()]));
+    assert_eq!(removed(28).unwrap()[..2], ["base:@linux", "base:desktop"]);
 }
 
 #[test]
@@ -634,11 +656,9 @@ fn entries_of(page: &[u8], keys: &[&str]) -> usize {
 
 #[test]
 fn an_older_version_reads_an_index_with_marks_as_before() {
-    use cranos_runtime::vm_snapshot::{
-        MAX_SNAPSHOT_STORE_SLOTS, SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index,
-    };
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot, decode_store_index, encode_store_index};
     let key = |i: usize| format!("{i:0>128}");
-    let slots = (0..MAX_SNAPSHOT_STORE_SLOTS)
+    let slots = (0..16)
         .map(|i| SnapshotStoreSlot { app_key: key(i), offset: i as u64, vcpu_count: 7, ..Default::default() })
         .collect();
     // The largest index has 16 long names and a mark for each row of the catalog.
@@ -649,7 +669,7 @@ fn an_older_version_reads_an_index_with_marks_as_before() {
     let new = encode_store_index(&index).unwrap();
     assert_eq!(decode_store_index(&new).unwrap(), index);
 
-    let keys: Vec<String> = (0..MAX_SNAPSHOT_STORE_SLOTS).map(key).collect();
+    let keys: Vec<String> = (0..16).map(key).collect();
     let len = entries_of(&old, &keys.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(old[..len], new[..len]);
     assert!(old[len..old.len() - 32].iter().all(|byte| *byte == 0));

@@ -339,7 +339,7 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
 pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
     use crate::svm::OpenHandoff;
     let item = match handoff {
-        OpenHandoff::LiveGrant { .. } => OpenInboxItem::DirectPath(path.into()),
+        OpenHandoff::LiveGrant(_) => OpenInboxItem::DirectPath(path.into()),
         OpenHandoff::Link(address) => OpenInboxItem::Link(address.clone()),
         OpenHandoff::CopiedFile(_, bytes) => {
             OpenInboxItem::Copied { name: file_name(path).into(), bytes: bytes.clone() }
@@ -470,29 +470,26 @@ fn push_inbox_item(
 /// an already-running grant-capable container for `app_index` (works for any file size and directories).
 pub fn deliver_open_grant_to_running(
     app_index: usize,
-    host_path: &str,
-    is_dir: bool,
+    grant: &crate::vfs_ro::PendingGrant,
 ) -> Result<(Binding, String), String> {
-    let binding = {
-        let slot = windows();
-        slot.items
-            .iter()
-            .rev()
-            .find(|w| {
-                w.app == Some(app_index)
-                    && !w.leaves
-                    && w.inbox_supported
-                    && w.live_grants_supported
-                    && w.open_inbox.len() < 4
-            })
-            .map(|w| w.channel.id)
-    }
-    .ok_or_else(|| String::from("no running live-grant container"))?;
-    let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
+    let binding = grant_binding(app_index).ok_or_else(|| String::from("no running live-grant container"))?;
+    let grant_path = crate::vfs_ro::add_live_grant(binding, grant)?;
     match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
+}
+
+/// The running guest of this program that takes the next opened file.
+pub fn grant_binding(app_index: usize) -> Option<Binding> {
+    let takes = |w: &&Window| {
+        w.app == Some(app_index)
+            && !w.leaves
+            && w.inbox_supported
+            && w.live_grants_supported
+            && w.open_inbox.len() < 4
+    };
+    windows().items.iter().rev().find(takes).map(|w| w.channel.id)
 }
 
 /// Delivers an open-file payload directly to an already-running inbox-capable container for

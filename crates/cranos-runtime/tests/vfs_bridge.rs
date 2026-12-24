@@ -2,7 +2,7 @@ use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
     MountMode, OP_FALLOCATE, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
     STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
-    STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
+    STAT_CAN_SAVE, STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
     VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,
     join_host_subpath, map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
     resolve_scoped_path, resolve_scoped_rename, sanitize_grant_display_name, unpack_readdir_page,
@@ -325,6 +325,22 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
             }
         ))
     );
+
+    // Only a bridge that says so can save a document.
+    for (sign, can_save) in [(0u64, false), (STAT_CAN_SAVE, true)] {
+        let path = b"/grants/1/a.txt";
+        let mut buf = vec![0u8; HEADER_BYTES + path.len()];
+        buf[0..4].copy_from_slice(&VFS2_MAGIC.to_le_bytes());
+        buf[4..6].copy_from_slice(&OP_STAT.to_le_bytes());
+        buf[8..16].copy_from_slice(&sign.to_le_bytes());
+        buf[20..24].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        buf[HEADER_BYTES..].copy_from_slice(path);
+        let stat = Vfs2Request::Stat { path: String::from("/grants/1/a.txt"), can_save };
+        assert_eq!(decode_request_v2(&buf, MAX_VFS_BULK_PAYLOAD_BYTES), Ok((VFS2_MAGIC, stat)));
+        buf[0..4].copy_from_slice(&VFS_MAGIC.to_le_bytes());
+        let stat = Vfs2Request::Stat { path: String::from("/grants/1/a.txt"), can_save: false };
+        assert_eq!(decode_request_v2(&buf, MAX_VFS_BULK_PAYLOAD_BYTES), Ok((VFS_MAGIC, stat)));
+    }
 
     let lpath = b"/home/link";
     let ltarget = b"target.txt";

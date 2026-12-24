@@ -23,7 +23,10 @@ HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
-STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open")
+STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "cranos_commands")
+# The commands of the start scripts that an image from an early builder lacks. launch.sh looks for a
+# command in the image first.
+COMMANDS = ("chroot", "insmod", "rm", "umount")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
@@ -51,6 +54,7 @@ LINKS = {
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
     "etc/cran-vfs-daemon-v1": "vfs_ro",
+    "cran-document-write-v1": "vfs_ro",
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
     "etc/cran-init-v1": "cranos_init",
     "etc/cran-restored-windows-v1": "wl_headless",
@@ -63,14 +67,20 @@ def run(*command, cwd=HERE):
     subprocess.run([str(part) for part in command], cwd=cwd, check=True)
 
 
-def compile_tools(temp):
-    """Return the bytes of each program by its name."""
+def compile_static(temp):
+    """Return the program that holds the tools without libraries."""
     objects = []
     for name in STATIC:
         objects.append(temp / f"{name}.o")
         run("cc", *FLAGS, f"-Dmain={name}_main", "-ffunction-sections", "-fdata-sections", "-c", f"{name}.c",
             "-o", objects[-1])
     run("cc", *FLAGS, "-static", "-Wl,--gc-sections", "cranos_tools.c", *objects, "-o", temp / "cranos_tools")
+    return temp / "cranos_tools"
+
+
+def compile_tools(temp):
+    """Return the bytes of each program by its name."""
+    compile_static(temp)
     run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
@@ -92,11 +102,12 @@ def entries(programs):
     """Return each entry of the archive as its name with its bytes and mode."""
     lines = []
     files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
-    for name in STATIC:
-        path = "cranos/bin/xdg-open" if name == "xdg_open" else name
+    places = {name: name for name in STATIC if name not in ("xdg_open", "cranos_commands")}
+    places |= {f"cranos/commands/{name}": "launch.sh" for name in COMMANDS} | {"cranos/bin/xdg-open": "launch.sh"}
+    for path, need in places.items():
         files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)
-        if name != "guest_tools":
-            lines.append(f"{path} {'launch.sh' if name == 'xdg_open' else name}")
+        if path != "guest_tools":
+            lines.append(f"{path} {need}")
     for name, need in DYNAMIC.items():
         files[f"tools/{name}"] = (programs[name], 0o100755)
         lines.append(f"{name} {need} test")

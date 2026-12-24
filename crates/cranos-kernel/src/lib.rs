@@ -64,6 +64,7 @@ mod input;
 mod guest_requests;
 mod intents;
 mod links;
+mod documents;
 mod iommu;
 mod iso9660;
 mod kvm;
@@ -2754,6 +2755,7 @@ fn kernel_main(
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
             | triage_busy
+            | memory_check::poll()
             | tools_look::poll(&shared)
             | app_installer::poll(&shared)
             | vr_captures::poll();
@@ -6041,6 +6043,10 @@ fn kernel_main(
                         s.notify();
                     }
                 }
+                UiAction::StopFileChanges { guest, grant } => {
+                    vfs_ro::stop_changes(guest, grant);
+                    shared.borrow_mut().notify();
+                }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
@@ -6842,7 +6848,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick

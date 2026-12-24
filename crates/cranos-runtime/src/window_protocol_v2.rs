@@ -39,8 +39,7 @@ pub const STATE_FULLSCREEN: u64 = 1 << 3;
 pub const REQUEST_SHIFT: u32 = 32;
 
 /// Maximum raster dimensions accepted by `PRESENT_V2_GVA`.
-pub const MAX_SURFACE_W: u32 = 3840;
-pub const MAX_SURFACE_H: u32 = 2160;
+pub use crate::surface::{MAX_SURFACE_H, MAX_SURFACE_W};
 /// Maximum simultaneously mapped surfaces per guest session.
 pub const MAX_WINDOWS_PER_SESSION: usize = 64;
 /// Default hard per-session retained pixel budget (`128 MiB`, covering ~4× 4K double-buffered).

@@ -1,0 +1,145 @@
+//! Changes of small files in the background. The desktop core hands the contents over and goes on. It
+//! polls the writer between its other work. No poll waits for the disk.
+use super::{
+    Fat32Volume, Io, MAX_SAFE_WRITE_BYTES, Ordering, REVISION, Result, full_path, now, resolve_esp, revision, split_name,
+};
+use crate::{cpu, kprintln, nvme};
+use alloc::sync::Arc;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::task::Poll;
+use cranos_runtime::write_queue::{Change, WriteQueue};
+use std::sync::{Mutex, MutexGuard};
+
+type Work = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+static QUEUE: Mutex<WriteQueue> = Mutex::new(WriteQueue::new());
+static WORK: Mutex<Option<Work>> = Mutex::new(None);
+/// The files that the disk did not take. A person gets a message for each one.
+static FAILED: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+/// A request of a fast drive ends in this time. A slow one waits for a later turn.
+const TURN_NS: u64 = 50_000;
+const FAULT_NS: u64 = 3_000_000_000;
+
+fn queue() -> MutexGuard<'static, WriteQueue> {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Replaces a small file in the background. All readers get the new contents at once. They are on the disk
+/// when [`is_saving`] is false. See [`take_failure`] for a disk that does not take them.
+pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
+    if data.len() > MAX_SAFE_WRITE_BYTES {
+        return Err("ESP write exceeds size limit");
+    }
+    let (volume, rel) = resolve_esp(path)?;
+    split_name(&rel)?;
+    queue().push(Change { path: full_path(volume, &rel), data: data.into() })
+}
+
+/// Works on the changes. Only the desktop core calls this function.
+pub(crate) fn poll() {
+    let Ok(mut work) = WORK.try_lock() else { return };
+    if work.is_none() {
+        let Some(change) = queue().begin() else { return };
+        // From here on the files of the disk change step by step.
+        REVISION.fetch_add(1, Ordering::AcqRel);
+        *work = Some(Box::pin(write(change)));
+    }
+    let Some(Poll::Ready(result)) = work.as_mut().map(|work| nvme::poll_for(work, TURN_NS)) else { return };
+    *work = None;
+    REVISION.fetch_add(1, Ordering::AcqRel);
+    let change = queue().end(result);
+    if let (Err(error), Some(change)) = (result, change) {
+        kprintln!("[fat32] {} is not on the disk: {}", change.path, error);
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((change.path, error));
+    }
+}
+
+/// The second try starts again from the beginning. A disk that lost a request can take it after its
+/// recovery.
+async fn write(change: Change) -> Result<()> {
+    let (volume, rel) = resolve_esp(&change.path)?;
+    if replace(volume, &rel, &change.data).await.is_err() {
+        replace(volume, &rel, &change.data).await?;
+    }
+    Ok(())
+}
+
+async fn replace(volume: &Fat32Volume, rel: &str, data: &[u8]) -> Result<()> {
+    volume.replace(&mut Io::new(volume, false)?, rel, data).await.map(|_| ())
+}
+
+/// Some changes are not on the disk yet.
+pub(crate) fn is_saving() -> bool {
+    !queue().is_empty()
+}
+
+/// Waits for the changes. The desktop stands still for this time. Returns false when some of them are
+/// still not on the disk.
+pub(crate) fn finish(limit_ns: u64) -> bool {
+    let end = cpu::now_nanos() + limit_ns;
+    // A fault inside of the writer holds a lock forever.
+    while WORK.try_lock().is_ok() && QUEUE.try_lock().is_ok() {
+        if !is_saving() {
+            return true;
+        }
+        if cpu::now_nanos() >= end {
+            break;
+        }
+        nvme::background::poll();
+        poll();
+    }
+    false
+}
+
+/// Writes a file after a fault of the desktop core. The changes get a short time before it. The disk
+/// keeps the old files of the other ones, as after a power loss.
+pub(crate) fn write_after_fault(path: &str, data: &[u8]) -> Result<()> {
+    if !finish(FAULT_NS) {
+        if let (Ok(mut work), Ok(mut queue)) = (WORK.try_lock(), QUEUE.try_lock()) {
+            *work = None;
+            queue.clear();
+        }
+    }
+    let (volume, rel) = resolve_esp(path)?;
+    now(async { volume.replace(&mut Io::new(volume, true)?, &rel, data).await.map(|_| ()) })
+}
+
+/// The next file that the disk did not take, and the reason.
+pub(crate) fn take_failure() -> Option<(String, &'static str)> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+/// The number of the newest change. See [`result`].
+pub(crate) fn number() -> u64 {
+    queue().number()
+}
+
+/// The result of a change. `None`: it is not on the disk yet.
+pub(crate) fn result(number: u64) -> Option<Result<()>> {
+    queue().result(number)
+}
+
+/// Waits until no change is on its way and returns the revision of the files.
+pub(crate) async fn settled() -> u64 {
+    poll_fn(|_| if is_saving() { Poll::Pending } else { Poll::Ready(revision()) }).await
+}
+
+/// The new contents of a file that waits.
+pub(super) fn newest(path: &str) -> Option<Arc<[u8]>> {
+    queue().newest(path).cloned()
+}
+
+/// Adds the changes to the list of a folder. An entry has a name, a mark for a folder and a size.
+pub(super) fn show_changes(folder: &str, items: &mut Vec<(String, bool, u32)>) {
+    for change in queue().files() {
+        let Some((_, name)) = change.path.rsplit_once('/').filter(|(parent, _)| parent.eq_ignore_ascii_case(folder)) else {
+            continue;
+        };
+        let size = change.data.len() as u32;
+        match items.iter_mut().find(|item| item.0.eq_ignore_ascii_case(name)) {
+            Some(item) => item.2 = size,
+            None => items.push((name.into(), false, size)),
+        }
+    }
+}

@@ -288,8 +288,9 @@ pub enum PooledVfsSubmit {
 }
 
 /// How long the processor of a guest waits for the answer of the storage service. The service
-/// answers from its memory in 0.05 to 0.3 ms. A request that needs a disk takes longer.
-pub const DIRECT_WAIT_NS: u64 = 1_000_000;
+/// answers from its memory in 0.05 to 0.3 ms. After a pause it first sleeps up to 2 ms. A request
+/// that needs a disk takes longer. A freeze or a close ends the wait at once.
+pub const DIRECT_WAIT_NS: u64 = 3_000_000;
 /// The service itself needs a core. A free core takes its virtual processor in less time than this.
 /// After this time no core is free, so the waiting processor must give its own core away.
 pub const DIRECT_CORE_NS: u64 = 100_000;

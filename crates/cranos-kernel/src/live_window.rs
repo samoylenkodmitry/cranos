@@ -653,6 +653,8 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    /// See [`Lease::fixed_mode_group`].
+    hides_screen: bool,
     fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
@@ -669,6 +671,8 @@ struct Window {
     v2_keys: GuestKeyboard,
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
+    /// The display program has shown a window since its last poll. More windows can follow.
+    adds_windows: bool,
     asks: Asks,
     /// See [`SURFACE_META_RESTORES`].
     restores: bool,
@@ -834,6 +838,10 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
     synced_layout_rev: 1,
 });
 
+pub fn has_v2_windows(binding: Binding) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.binding == binding)
+}
+
 /// Returns the non-zero `launch_id`s of currently mapped v2 windows belonging strictly to `binding`.
 pub fn v2_launch_ids_for_binding(binding: Binding) -> Vec<u32> {
     let st = V2_HOST_WINDOWS.lock();
@@ -944,6 +952,7 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
     let res = w.v2.handle_meta(meta, || {
         HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
     });
+    w.adds_windows |= matches!(res, MetaResultV2::Mapped { .. });
     if matches!(res, MetaResultV2::Mapped { .. })
         && w.shown_launches.len() < MAX_SHOWN_LAUNCHES
         && !w.shown_launches.contains(&meta.launch_id)
@@ -1029,6 +1038,7 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     let mut slot = windows();
     let w = slot.find(id)?;
     w.alive_ns = cpu::now_nanos();
+    w.adds_windows = false;
     w.asks = Asks::EachWindow;
     if w.ending && !w.v2.has_pending_events() {
         return Some(PollEventV2 { rax: u64::MAX, ..PollEventV2::EMPTY });
@@ -3064,6 +3074,8 @@ pub struct Running {
     /// See [`ask_to_close`].
     pub asks_windows: bool,
     pub open: bool,
+    /// More windows can follow at once. A program from its kept memory shows all its windows again.
+    pub adds_windows: bool,
     /// See [`cranos_runtime::session_end::Program::ignores_end`].
     pub ignores_end: bool,
     pub alive_ns: u64,
@@ -3094,6 +3106,7 @@ pub fn running() -> Vec<Running> {
             app: w.is_app_window(),
             asks_windows: w.asks != Asks::Nothing,
             open: w.is_open(),
+            adds_windows: w.adds_windows,
             ignores_end: w.ignores_end,
             alive_ns: w.alive_ns,
             picture: w.pictures_drawn(),
@@ -3178,7 +3191,8 @@ impl Window {
 
     /// The guest has no open windows of its own, or a person asked for its whole desktop.
     fn uses_common_window(&self, recovery: Option<Binding>) -> bool {
-        !self.v2.windows().iter().any(|window| window.is_open()) || recovery == Some(self.channel.id)
+        let without_window = !self.hides_screen && !self.v2.windows().iter().any(|window| window.is_open());
+        without_window || recovery == Some(self.channel.id)
     }
 
     /// Remembers a click or a key of the person. `window` is the host window that got it.
@@ -3496,6 +3510,7 @@ struct OpenSpec {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
+    hides_screen: bool,
     /// No person asked for it.
     hidden: bool,
 }
@@ -3512,6 +3527,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3531,6 +3547,7 @@ impl Lease {
             profile_id,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3545,13 +3562,15 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
 
     /// Opens a shared guest window for a fixed-mode scanout guest (such as UEFI Bochs VBE)
     /// that cannot resize to match the host viewport and auto-fits `AppId::Guest` 1:1 instead.
-    pub fn fixed_mode_group(instance: u64, title: String) -> Result<Self, &'static str> {
+    /// With `hides_screen` a person sees only the windows of its programs, and the screen for a repair.
+    pub fn fixed_mode_group(instance: u64, title: String, hides_screen: bool) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
@@ -3561,6 +3580,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: true,
+            hides_screen,
             hidden: false,
         })
     }
@@ -3581,6 +3601,7 @@ impl Lease {
             profile_id: Some(profile_id),
             profile_program: Some(program),
             fixed_mode: false,
+            hides_screen: false,
             hidden: false,
         })
     }
@@ -3597,6 +3618,7 @@ impl Lease {
             profile_id: None,
             profile_program: None,
             fixed_mode: false,
+            hides_screen: false,
             hidden: true,
         })
     }
@@ -3611,6 +3633,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             hidden,
         } = spec;
         let mut slots = windows();
@@ -3698,6 +3721,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
+            hides_screen,
             fixed_fit,
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
@@ -3711,6 +3735,7 @@ impl Lease {
             pending_v2_state: Vec::new(),
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
+            adds_windows: false,
             asks: Asks::Nothing,
             restores: false,
             ending: false,

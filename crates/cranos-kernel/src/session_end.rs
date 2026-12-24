@@ -43,6 +43,8 @@ const FILES: u64 = u64::MAX - 2;
 const INSTALL: u64 = 1 << 63;
 /// This bit and the numbers of the surface and of the launch: one program of a shared guest.
 const ONE_OF: u64 = 1 << 62;
+/// This bit and the time of its close: a program that waits with its graphics card.
+const KEPT: u64 = 1 << 61;
 /// The number of the panel for the whole session. No surface has it.
 pub const SESSION: u64 = 0;
 
@@ -397,6 +399,9 @@ pub fn poll() -> Option<Goal> {
     if !is_active() {
         return None;
     }
+    if !SAVES_DISKS.load(Ordering::Acquire) {
+        crate::kept_cards::wake_all();
+    }
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
         match storage_bridge::poll_last_eject() {
@@ -426,6 +431,7 @@ fn leave() {
         return;
     }
     SAVES_DISKS.store(false, Ordering::Release);
+    crate::kept_cards::forget_woken();
     storage_bridge::forget_last_eject();
     let state = STATE.lock();
     if !matches!(state.outcome(), Outcome::None) {
@@ -466,6 +472,7 @@ fn run(steps: Vec<Step>) {
             Step::Stop(id) => stop(id),
             Step::Eject => {
                 tools::stop_background_guests();
+                svm_uefi::windows_base::stop();
                 SAVES_DISKS.store(true, Ordering::Release);
                 storage_bridge::begin_last_eject();
             }
@@ -493,6 +500,12 @@ fn stop(id: u64) {
                 crate::kprintln!("[session] {why}");
             }
         }
+        id if id & KEPT != 0 => {
+            let cards = crate::gpu_bridge::parking::parked();
+            for card in cards.iter().filter(|card| KEPT | card.since_ns == id) {
+                crate::gpu_bridge::parking::end(&card.program);
+            }
+        }
         id => {
             if let Some(guest) = live_window::running().iter().find(|guest| guest.id.surface == id) {
                 tools::close_guest(guest.id.instance, guest.app);
@@ -510,11 +523,14 @@ fn programs() -> Vec<Program> {
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
         .map(program)
         .collect();
+    for (closed_ns, name) in crate::kept_cards::asleep() {
+        out.push(without_window(KEPT | closed_ns, name, Way::Nothing));
+    }
     if let Some(install) = app_installer::snapshot().active_install {
         let name = format!("The install of {}", install.package);
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
-    if svm_uefi::is_running() {
+    if svm_uefi::is_running() && !svm_uefi::is_preparing() {
         let way = if svm_uefi::accepts_graceful_shutdown() { Way::Request } else { Way::Nothing };
         let (name, picture) = live_window::fixed_mode_guest()
             .map_or_else(|| (String::from("Windows"), None), |(_, name, frames)| (name, Some(frames)));
@@ -537,8 +553,10 @@ fn programs() -> Vec<Program> {
     out
 }
 
-fn program(guest: Running) -> Program {
-    let way = if !guest.app {
+fn program(mut guest: Running) -> Program {
+    let wakes = crate::kept_cards::is_waking(guest.id.surface);
+    guest.open |= wakes;
+    let way = if !guest.app || wakes {
         Way::Nothing
     } else if guest.asks_windows || !guest.open {
         Way::Request

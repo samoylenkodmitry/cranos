@@ -5942,6 +5942,8 @@ pub async fn run_installed_with_handoff(
             let mut retry_clean_from_cold = false;
             if let Ok(ref r) = res {
                 let serial_all = alloc::string::String::from_utf8_lossy(&r.serial_out);
+                let gave_up = !is_base_template
+                    && serial_all.contains("aborting restore to prevent SwiftShader fallback");
                 let poisoned_gpu = serial_all.contains("---[ end trace")
                     || serial_all.contains("minor_leak=1")
                     || serial_all.contains("drm_minor_busy=1")
@@ -5950,6 +5952,9 @@ pub async fn run_installed_with_handoff(
                     || serial_all.contains("on minor 2");
                 if poisoned_gpu {
                     let app_snap_name = format!("app:{app_key}");
+                    if crate::vm_snapshot_host::has_app_snapshot(&app_key) && !gave_up {
+                        crate::vm_snapshot_host::tell_no_copy(&app_key);
+                    }
                     let _ = crate::vm_snapshot_host::delete_snapshot(&app_snap_name);
                     let _ = crate::vm_snapshot_store::delete_slot(&app_key);
                     crate::kprintln!(
@@ -5957,9 +5962,8 @@ pub async fn run_installed_with_handoff(
                         app_snap_name
                     );
                 }
-                if !is_base_template
-                    && serial_all.contains("aborting restore to prevent SwiftShader fallback")
-                {
+                if gave_up {
+                    crate::vm_snapshot_host::tell_loss(&app_key, Loss::Unreadable);
                     retry_clean_from_cold = true;
                 }
                 let serial_s = r.serial_out.len().saturating_sub(256);

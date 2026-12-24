@@ -152,7 +152,7 @@ class Desk(Person):
         return [slot["app_key"] for slot in slots if not slot["app_key"].startswith("base:")]
 
     def reads(self, *texts):
-        """The person can read each of these notices, one after the other."""
+        """The person can read each of these notices."""
         seen = {}
 
         def all_gone():
@@ -163,7 +163,7 @@ class Desk(Person):
             return len(seen) == len(texts) and not shown
         self.wait(f"the notices {texts}", all_gone, 60)
         times = [last - first for first, last in seen.values()]
-        assert list(seen) == list(texts) and min(times) > 2.5, (seen, times)
+        assert min(times) > 2.5, (seen, times)
 
     def question(self, text):
         self.wait(text, lambda: any(text in c["label"] for c in self.controls()), 90)

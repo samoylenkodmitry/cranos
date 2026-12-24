@@ -8,6 +8,7 @@ full   starts from the disks of the case install and saves files until the disk 
 cold   starts from the disks of the case install, opens and closes one program and turns the computer off.
        After the next power on it starts each installed program once. A start must fork a stored
        container or a kept program. A cold start of Linux is a failure.
+many   starts more programs than CranOS can run at one time. The person must see the reason.
 old    starts one program of each --old image two times. Take images that an older CranOS made. A new
        CranOS must start them without a new install. Their homes are on an NTFS disk, as on a computer
        with Windows. A browser also starts with a very small window that its profile saved.
@@ -394,7 +395,7 @@ def first_start(p):
 
 
 def installs(p):
-    """Install the three programs, or take them from the disks of the case install. Return their rows."""
+    """Install the programs, or take them from the disks of the case install. Return their rows."""
     steps, d, args, kept = p.steps, p.d, p.args, p.kept.get("rows", [None] * 3)
     browser = second = aur = None
     lost = [row["key"] for row in filter(None, kept) if row["key"] not in [e["key"] for e in p.catalog()]]
@@ -422,12 +423,57 @@ def installs(p):
             raise NotRun("no --aur package")
         aur = kept[2] or p.install(args.aur, aur=True)
         steps.note(f"row: {aur}")
-    return browser, second, aur
+    asks = None
+    with steps("install a program that asks a question at its first start"):
+        if not args.asks:
+            raise NotRun("no --asks package")
+        asks = (kept[3] if len(kept) > 3 else None) or p.install(args.asks)
+        steps.note(f"row: {asks}")
+    return browser, second, aur, asks
+
+
+def restart_with_question(p, entry):
+    """The first question of a program is open. The person restarts, then closes the program by its red button."""
+    steps, d, boots = p.steps, p.d, p.log.read_text(errors="replace").count(READY)
+    surface = p.start(entry)
+    steps.picture("first question")
+    d.press(tag="bar:system")
+    d.press(tag="menu:restart")
+    d.press(tag="restart:confirm")
+    began = time.monotonic()
+
+    def started():
+        return p.log.read_text(errors="replace").count(READY) > boots
+
+    def ended_or_waits():
+        return started() or d.controls(tag="session-end:anyway")
+
+    wait_for("restart or a message about the program", ended_or_waits, 30)
+    if not started():
+        steps.note(f"after {time.monotonic() - began:.0f} s: {[text for text in p.labels() if entry['label'] in text]}")
+        steps.picture("the restart waits")
+        p.front(surface)
+        d.press(tag="window:close", owner="desktop:guest")
+        time.sleep(2)
+        if not started():
+            steps.picture("after the red button")
+    try:
+        wait_for("restart after the red button", started, 40, 0.5)
+    except AssertionError:
+        waits = [text for text in p.labels() if entry["label"] in text]
+        surfaces_left = len(p.sessions())
+        steps.picture("no restart")
+        for left in p.sessions():
+            d.post("/desktop", dict(action="close", app="guest", surface_id=left))
+        raise AssertionError(f"no restart, programs: {surfaces_left}, the screen says {waits}") from None
+    wait_for("desktop", lambda: d.get("/desktop"), 90, 0.5)
+    d.client.post_json("/storage/service/start", {}, timeout=60)
+    wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
 
 
 def day(p, record):
     steps, d, args = p.steps, p.d, p.args
-    browser, second, aur = installs(p)
+    browser, second, aur, asks = installs(p)
 
     with steps("start the second program and the AUR program",
                needs=["install a second program into the same container"]):
@@ -613,6 +659,11 @@ def day(p, record):
         assert after["output_restarts"] == before["output_restarts"], "the sound output started again"
         assert silent == 0, f"the sound was away at {silent} of {saves} moments"
 
+    with steps("restart while a program asks its first question",
+               needs=["install a program that asks a question at its first start"]):
+        steps.ready()
+        p.end_all()
+        restart_with_question(p, asks)
     with steps("change a setting"):
         old = d.get("/config")["desktop"]["appearance"]
         p.launcher("dark", "launcher:settings:appearance")
@@ -829,6 +880,39 @@ def after_power_on(p):
             assert source != "cold", f"Linux started for this click, {seconds} s to the first window"
 
 
+def many_programs(p):
+    """Start one program after the other. The first click without a window must give a message."""
+    steps, d = p.steps, p.d
+    entries = [e for e in p.catalog() if e["program"].startswith("many")]
+    refused = None
+    with steps("start more programs than CranOS can run"):
+        for number, entry in enumerate(entries, 1):
+            known, p.said = p.sessions(), []
+            p.launcher(entry["label"], f"launcher:container:{p.index(entry)}")
+
+            def seen():
+                return bool(p.message()) or p.sessions() - known
+            try:
+                wait_for("window or message", seen, 20)
+            except AssertionError:
+                steps.picture(f"after click {number}")
+                raise AssertionError(f"the click on program {number} does nothing that a person can see") from None
+            if not p.sessions() - known:
+                time.sleep(1)
+                p.message()
+                steps.picture(f"message for program {number}")
+                refused = entry
+                break
+            time.sleep(1)
+        assert refused, f"all {len(entries)} programs run. Give this case more of them"
+        steps.number("programs at one time", number - 1)
+        assert any("too many programs" in text for text in p.said), p.said
+    with steps("close one program and start the refused one", needs=["start more programs than CranOS can run"]):
+        steps.ready()
+        p.end(d.get("/vm/window")["surface_id"])
+        p.start(refused)
+
+
 def save_size(p, home, width, height):
     """Change the size of the main window in the profile of Firefox. Firefox opens with it."""
     bases = [home + base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox")]
@@ -970,7 +1054,7 @@ def fill(disk, room):
     ask(f"sif filler size {count * size}", "-w")
 
 
-def test_image(tmp, source):
+def test_image(tmp, source, many=0):
     """Put a program that never ends and a program that kills its guest into a copy of the image."""
     image = tmp / "desktop.img"
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
@@ -981,11 +1065,14 @@ def test_image(tmp, source):
     (tmp / "mounted.sh").write_text(
         'echo "REPORT mount=[$(cat /host/docs/note.txt 2>&1)]" >&2\nexec /mnt/test_unsaved\n')
     (tmp / "crash.sh").write_text("/mnt/test_tone 480 left crash 12 &\nexec /mnt/test_unsaved\n")
+    names = ["refuses", "crash", "mounted", *(f"many{number}" for number in range(1, many + 1))]
+    for name in names[3:]:
+        (tmp / f"{name}.sh").write_text("exec /mnt/test_unsaved\n")
     commands = folder_support(tmp)
     commands += [f"write {name} /{name}\nsif /{name} mode 0100755" for name in ("test_unsaved", "test_tone")]
     commands += ["sif /test_tone mode 0104755", "sif /test_tone uid 0"]
     commands += [f"write {name}.sh /apps/{name}.sh\nsif /apps/{name}.sh mode 0100755"
-                 for name in ("refuses", "crash", "mounted")]
+                 for name in names]
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input="\n".join(commands) + "\n", text=True,
                    check=True, stdout=subprocess.DEVNULL)
     return image
@@ -1012,6 +1099,11 @@ def boot(case, args):
             homes = "/ntfs1/homes" if windows else "/vol0/homes"
             catalog = "".join(f"{path.stem} {program}{options}+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
                               for path, program, options in args.old)
+        elif case == "many":
+            seed = tmp / "room.img"
+            subprocess.run(["truncate", "-s", "2G", seed], check=True)
+            files["/cranos/desktop.img"] = test_image(tmp, args.image, many=10)
+            catalog = "".join(f"desktop many{number}+ram=512 Program {number}\n" for number in range(1, 11))
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1071,7 +1163,7 @@ def boot(case, args):
                     elif case == "day":
                         day(person, record)
                     else:
-                        {"first": first_start, "full": full_disk, "old": old_programs}[case](person)
+                        {"first": first_start, "full": full_disk, "old": old_programs, "many": many_programs}[case](person)
                     if case == "old" and not windows:
                         person.steps.not_tested("a home on NTFS, because this computer has no mkntfs")
                     return person.steps
@@ -1108,7 +1200,7 @@ def main():
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path,
                         help="desktop.img from linux_app/build.py --audio, for the hanging program")
-    parser.add_argument("--case", choices=("first", "install", "day", "full", "cold", "old"), action="append",
+    parser.add_argument("--case", choices=("first", "install", "day", "full", "cold", "many", "old"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path,
                         help="folder with the disks of the case install. A second install adds the missing programs")
@@ -1117,6 +1209,7 @@ def main():
     parser.add_argument("--browser", default="firefox")
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
+    parser.add_argument("--asks", default="vlc", help="program with a question at its first start, an empty text skips it")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")
@@ -1124,8 +1217,10 @@ def main():
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
     cases = args.case or ["first", "day"]
-    if not {"first", "old"} >= set(cases) and not args.builder:
-        parser.error("the other cases than first and old need --builder")
+    if not {"first", "old", "many"} >= set(cases) and not args.builder:
+        parser.error("the other cases than first, many and old need --builder")
+    if "many" in cases and not args.image:
+        parser.error("the case many needs --image")
     if {"install", "full", "cold"} & set(cases) and not args.keep:
         parser.error("the cases install, full and cold need --keep")
     if "old" in cases and not args.old:
@@ -1139,7 +1234,9 @@ def main():
             last.not_tested(f"pages in {args.aur}, because it asks a person to accept its terms first")
     if "cold" not in cases and {"day", "install"} & set(cases):
         last.not_tested("the first click after a power on, see --case cold")
-    if cases != ["first"] and "old" not in cases:
+    if {"day", "install"} & set(cases) and "many" not in cases:
+        last.not_tested("more programs than CranOS can run, see --case many")
+    if {"day", "install"} & set(cases) and "old" not in cases:
         last.not_tested("programs and homes from an older CranOS, see --case old")
     print("\n".join(steps.table() for steps in results), flush=True)
     failed = [name for steps in results for name in steps.failed()]

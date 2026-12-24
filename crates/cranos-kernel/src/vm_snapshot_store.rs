@@ -35,10 +35,11 @@ use crate::vm_snapshot_host::LiveVmSnapshot;
 // The host tests also load this file, from another folder.
 #[path = "vm_snapshot_store/create.rs"]
 pub mod create;
-#[path = "vm_snapshot_store/save.rs"]
+#[path = "vm_snapshot_store/number.rs"]
 mod number;
-pub use number::{found_no_place, image_size, look, number, prepare_for_copies, saved_number, takes_copies};
+#[path = "vm_snapshot_store/save.rs"]
 pub mod save;
+pub use number::{found_no_place, image_size, look, number, prepare_for_copies, saved_number, takes_copies};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;

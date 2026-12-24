@@ -278,7 +278,7 @@ pub fn next() -> Option<Item> {
         Step::Open(item) => return Some(item),
         Step::Ask(item) => QUESTIONS.lock().push(Question { item, confirms: false }),
         Step::Leave(item) if is_copy => tell(&format!(
-            "CranOS did not open {}, because the program was in use after its memory was saved.",
+            "{0} did not open, because its memory from the last shutdown is not there any more. Open {0} yourself.",
             item.label
         )),
         Step::Leave(_) => {}
@@ -310,8 +310,12 @@ pub fn opened(item: Item) {
     }
 }
 
-/// The copy of this program belongs to one start. Another start must not continue from it again.
+/// The copy of this program belongs to one start. Another start must not continue from it again. This
+/// also holds for a program that a person opens while the old list is still on the disk.
 pub fn works_once(key: &str) -> bool {
+    if STALE.load(Ordering::Acquire) {
+        return true;
+    }
     let mut once = ONCE.lock();
     let at = once.iter().position(|name| name == key);
     at.map(|at| once.swap_remove(at)).is_some()

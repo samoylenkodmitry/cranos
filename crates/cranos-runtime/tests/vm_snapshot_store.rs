@@ -547,6 +547,13 @@ mod nvme {
     }
 }
 
+mod reopen {
+    /// No session ends in these tests.
+    pub fn copies() -> Vec<String> {
+        Vec::new()
+    }
+}
+
 mod vm_snapshot_host {
     use cranos_runtime::{frame_pool::SparseVmId, vm_snapshot::SnapshotManifest};
     use std::sync::Arc;

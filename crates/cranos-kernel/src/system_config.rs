@@ -55,6 +55,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     muted: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
+    forgets_programs: false,
     displays: Vec::new(),
     hotkeys: Vec::new(),
     hotkeys_custom: false,

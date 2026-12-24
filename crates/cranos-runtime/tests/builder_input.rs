@@ -7,7 +7,7 @@ fn reads_at_most_one_chunk_per_poll_and_preserves_the_tail() {
     let mut offsets = Vec::new();
     let mut polls = 0;
     let image = drive(
-        read_image(len as u64, len, |offset, dst| {
+        read_image(len as u64, len, async |offset, dst| {
             offsets.push(offset as usize);
             dst.fill(offsets.len() as u8);
             Ok(dst.len())
@@ -30,7 +30,7 @@ fn reads_at_most_one_chunk_per_poll_and_preserves_the_tail() {
 fn cancellation_and_short_reads_never_finish_an_image() {
     let mut reads = 0;
     let result = drive(
-        read_image(1 << 20, 1 << 20, |_, buf| {
+        read_image(1 << 20, 1 << 20, async |_, buf| {
             reads += 1;
             Ok(buf.len())
         }),
@@ -38,12 +38,12 @@ fn cancellation_and_short_reads_never_finish_an_image() {
     );
     assert_eq!(result.unwrap_err(), "cancelled");
     assert_eq!(reads, 1);
-    let short = read_image(48, 48, |_, _| Ok(47));
+    let short = read_image(48, 48, async |_, _| Ok(47));
     assert_eq!(
         drive(short, || panic!()).unwrap_err(),
         "short builder image read"
     );
-    let huge = read_image(u64::MAX, 48, |_, _| panic!());
+    let huge = read_image(u64::MAX, 48, async |_, _| panic!());
     assert_eq!(
         drive(huge, || panic!()).unwrap_err(),
         "builder image exceeds size limit"

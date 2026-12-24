@@ -574,7 +574,7 @@ pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8]
 pub async fn read_image(
     len: u64,
     limit: usize,
-    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, &'static str>,
+    mut read: impl AsyncFnMut(u64, &mut [u8]) -> Result<usize, &'static str>,
 ) -> Result<Vec<u8>, &'static str> {
     const CHUNK: usize = 512 * 1024;
     if len > limit as u64 {
@@ -589,7 +589,7 @@ pub async fn read_image(
         let offset = bytes.len();
         let end = offset.saturating_add(CHUNK).min(len);
         bytes.resize(end, 0);
-        if read(offset as u64, &mut bytes[offset..])? != end - offset {
+        if read(offset as u64, &mut bytes[offset..]).await? != end - offset {
             return Err("short builder image read");
         }
         crate::checkpoint().await;

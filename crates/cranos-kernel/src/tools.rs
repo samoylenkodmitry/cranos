@@ -3191,7 +3191,8 @@ fn start_with_shared_home(
         (id, async move {
             let result = async {
                 crate::storage_bridge::ensure_service_ready().await?;
-                if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
+                let disk = target.disk();
+                if crate::read_later::read_later(|| crate::ext4::container_image_has_root_file(&disk, GROUP_HOME_MARKER)).await {
                     // The command for the application holds the link. The supervisor must not
                     // give it to the next applications.
                     let first = handoff.as_ref().filter(|h| !matches!(h, OpenHandoff::Link(_)));

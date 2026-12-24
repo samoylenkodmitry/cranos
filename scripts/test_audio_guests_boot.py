@@ -28,6 +28,9 @@ APPS = {
     "high": f"/mnt/tone {HIGH} right &\n{CALCULATOR}",
     "crash": f"/mnt/tone {HIGH} right crash 6 &\n{CALCULATOR}",
     "memory": 'cd "$HOME"\nexec /mnt/close_memory 1024',
+    # Each other program of the guest works without a pause. The sound process needs a CPU in time.
+    "busy": f"/mnt/tone {LOW} left &\n"
+            f"for i in {{1..12}}; do while :; do :; done & done\n{CALCULATOR}",
     "web": "export CRANOS_OPEN_URL=file:///mnt/tone.html\nexec bash /mnt/apps/chrome.sh",
 }
 PAGE = f"""<title>Tone</title><body style="background:#246">
@@ -175,6 +178,47 @@ def check(path, survivor):
     assert sum(quiet > 0 for _, quiet in gaps) <= 3, gaps
 
 
+def busy(port, args, record):
+    """Play a tone for a minute in a guest with more busy programs than CPUs."""
+    d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+    d.post("/audio", {"volume_pct": 100})
+    silent = d.get("/vm/status")["smp_exits"]["vmmcall"]
+    surface = start_entry(d, list(APPS).index("busy"))
+    end = time.monotonic() + 60
+    while level(tail(record)[0], LOW, 0, RATE // 4) < 4000:
+        assert time.monotonic() < end, d.get("/audio")
+        time.sleep(.05)
+    began, waiting = time.monotonic(), []
+    while time.monotonic() - began < 60:
+        state = d.get("/audio")
+        waiting.append(state["active_streams"][0]["queued_frames"] * 1000 // RATE)
+        time.sleep(.5)
+    calls = d.get("/vm/status")["smp_exits"]["vmmcall"] - silent
+    print(f"causes {state['causes']}, dropped {state['dropped_frames']}, {calls} calls of the guest, "
+          f"ms in the queue {waiting}", flush=True)
+    for gap in state["gaps"]:
+        print(f"gap {json.dumps(gap)}", flush=True)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+    end = time.monotonic() + 20
+    while (after := d.get("/audio"))["active_streams"]:
+        assert time.monotonic() < end, after
+        time.sleep(.1)
+    return state
+
+
+def check_busy(path, state):
+    left, _ = load(path)
+    first, last = spans(left)[0]
+    breaks = defects(left, RATE // LOW, first, last)
+    print(f"{(last - first) / RATE:.1f} s of sound, breaks (s, silent ms)",
+          [(round(at / RATE, 3), round(quiet * 1000 / RATE, 1)) for at, quiet in breaks])
+    assert (last - first) / RATE > 55, "the tone ended early"
+    # The start can find the guest busy with its own files.
+    late = [at for at, _ in breaks if at > first + 5 * RATE]
+    assert not late, f"{len(late)} breaks in the tone of a busy guest"
+    assert state["dropped_frames"] == 0, state
+
+
 def native(port, args, record, log):
     """A native program plays while a Linux program starts and closes four times. Then a program with
     1 GiB of memory starts, CranOS copies this memory with all idle cores, and the program closes.
@@ -289,8 +333,15 @@ if __name__ == "__main__":
                    help="check only that each tone plays until its end. Other work on the host causes gaps")
     p.add_argument("--native", type=Path, metavar="STREAM_ELF",
                    help="play this native program during the start of a Linux program instead")
+    p.add_argument("--busy-guest", action="store_true",
+                   help="play one tone in a guest whose other programs need all of its CPUs")
     args = p.parse_args()
     args.capture.mkdir(exist_ok=True)
+    if args.busy_guest:
+        state = boot(args, lambda port, tmp, record: busy(port, args, record))
+        check_busy(args.capture / "guests.wav", state)
+        print("PASS a tone without a break in a busy guest")
+        raise SystemExit
     if args.native:
         with tempfile.TemporaryDirectory() as directory:
             apps, policy = Path(directory, "APPS.TXT"), Path(directory, "AUDIO.CFG")

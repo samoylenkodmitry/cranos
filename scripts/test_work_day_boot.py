@@ -5,6 +5,8 @@ first  starts CranOS with an empty disk. It shows what a new user reads before t
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
        types, copies, downloads, opens files, plays a sound, restarts and ends programs.
 full   starts from the disks of the case install and saves files until the disk is full.
+old    starts one program of each --old image with a new home. Take images that an older CranOS made.
+       A new CranOS must start them without a new install.
 
 The test clicks and types. It reads the web page from the screen. A failed step does not stop the
 others. The table at the end lists each step and each fault that a person would notice.
@@ -711,6 +713,16 @@ def hurt(p, browser, home):
         p.end_all()
 
 
+def old_programs(p):
+    """Start the programs of older images. A new CranOS brings its own start scripts for them."""
+    for path, program in p.args.old:
+        with p.steps(f"start {program} of the image {path.stem}"):
+            p.steps.ready()
+            entry = next(e for e in p.catalog() if (e["image"], e["program"]) == (path.stem, program))
+            p.start(entry)
+            p.end_all()
+
+
 def full_disk(p):
     """Save more in the browser than the disk can hold. The old files must stay as they are."""
     steps, d = p.steps, p.d
@@ -867,7 +879,11 @@ def boot(case, args):
             files["/docs/work-day.html"] = HERE / "work_day_page.html"
             (tmp / "note.txt").write_text(NOTE)
             files["/docs/note.txt"] = tmp / "note.txt"
-            if args.image:
+            if case == "old":
+                files.update({f"/cranos/{path.name}": path for path, _ in args.old})
+                catalog += "".join(f"{path.stem} {program}+home=dir:/vol0/homes/{path.stem}-{program} Old {program}\n"
+                                   for path, program in args.old)
+            elif args.image:
                 files["/cranos/desktop.img"] = test_image(tmp, args.image)
                 catalog += ("desktop refuses+home=dir:/vol0/homes/refuses Refuses\n"
                             "desktop crash+audio+home=dir:/vol0/homes/crash Crash\n"
@@ -878,7 +894,7 @@ def boot(case, args):
             add_files(disk, files, folders)
         # The kept disk holds the programs. The EFI is always the one under test.
         kept = {}
-        if case != "first" and args.keep and (args.keep / "kept.json").exists():
+        if case not in ("first", "old") and args.keep and (args.keep / "kept.json").exists():
             kept = json.loads((args.keep / "kept.json").read_text())
             catalog = kept["catalog"]
             subprocess.run(["cp", "--sparse=always", args.keep / disk.name, disk], check=True)
@@ -910,7 +926,7 @@ def boot(case, args):
                     elif case == "day":
                         day(person, record)
                     else:
-                        (first_start if case == "first" else full_disk)(person)
+                        {"first": first_start, "full": full_disk, "old": old_programs}[case](person)
                     return person.steps
 
         try:
@@ -932,10 +948,12 @@ def main():
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path,
                         help="desktop.img from linux_app/build.py --audio, for the hanging program")
-    parser.add_argument("--case", choices=("first", "install", "day", "full"), action="append",
+    parser.add_argument("--case", choices=("first", "install", "day", "full", "old"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path,
                         help="folder with the disks of the case install. A second install adds the missing programs")
+    parser.add_argument("--old", action="append", default=[], metavar="IMAGE:PROGRAM", help="for the case old",
+                        type=lambda text: (Path(text.rpartition(":")[0]).resolve(strict=True), text.rpartition(":")[2]))
     parser.add_argument("--browser", default="firefox")
     parser.add_argument("--second", default="keepassxc")
     parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
@@ -950,6 +968,8 @@ def main():
         parser.error("the cases install and day need --builder")
     if {"install", "full"} & set(cases) and not args.keep:
         parser.error("the cases install and full need --keep")
+    if "old" in cases and not args.old:
+        parser.error("the case old needs --old")
     results = [boot(case, args) for case in cases]
     print("\n".join(steps.table() for steps in results), flush=True)
     failed = [name for steps in results for name in steps.failed()]

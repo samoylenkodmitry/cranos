@@ -23,7 +23,7 @@ use crate::xhci;
 
 /// The guest of a stick says in this time which volumes it opened.
 const START_NS: u64 = 25_000_000_000;
-const SLOW: &str = "The stick did not open in time. Pull it out and plug it in again.";
+const SLOW: &str = "The stick did not open in time. The computer can be busy. Open it again, or pull it out and plug it in again.";
 const UNREADABLE: &str = "CranOS cannot read this volume. It can be damaged. Check it on the computer that wrote it.";
 
 type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;

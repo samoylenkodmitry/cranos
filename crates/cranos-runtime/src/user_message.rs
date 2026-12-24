@@ -102,6 +102,22 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     cap_single_line(&msg, MAX_TOAST_CHARS)
 }
 
+/// Says why the file service of a USB stick did not start, from the reason in the log.
+pub fn stick_not_opened(raw_reason: &str) -> &'static str {
+    let lower = raw_reason.to_ascii_lowercase();
+    if is_slots_busy(&lower) {
+        "Too many programs are open. Close one of them and open the stick again."
+    } else if is_memory_failure(&lower) {
+        "The memory is low. Close a program and open the stick again."
+    } else if is_missing_boot_assets(&lower) || lower.contains("storage.cpo") {
+        "The files of the storage service are missing. Reinstall the CranOS boot files."
+    } else if is_virtualization_failure(&lower) {
+        "This computer cannot run the storage service, because hardware virtualization is off."
+    } else {
+        "The file service of the stick did not start. Open the stick again."
+    }
+}
+
 /// The title of the panel for a program that had a window and then ended without a wish of the person.
 pub fn app_ended(app_label: &str) -> String {
     let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");

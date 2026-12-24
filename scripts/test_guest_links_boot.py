@@ -282,6 +282,8 @@ def kept_memory(run, letters):
     # The older image has no handler for one more file. The person must read that.
     run.open_file("older/webview")
     old = run.shows("Older reader", 1)
+    # The older X11 bridge ends when its memory is kept before it has a display.
+    time.sleep(3)
     run.keep("Older reader", "older/webview", list(old)[0])
     run.open_file("older/webview")
     old = run.shows("Older reader", 1)

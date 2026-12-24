@@ -143,10 +143,11 @@ pub fn plan(desktop: &DesktopState) -> Plan {
 }
 
 fn memory_name(entry: &Entry, temporary: bool) -> String {
+    let mut entry = entry.clone();
     if temporary {
-        return session_end::memory_name(&Entry { home: None, home_dir: None, ..entry.clone() });
+        (entry.home, entry.home_dir) = (None, None);
     }
-    session_end::memory_name(entry)
+    session_end::memory_name(&entry)
 }
 
 pub fn begin(plan: Plan) {

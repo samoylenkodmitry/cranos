@@ -10,7 +10,22 @@ mod serial {
     }
 }
 
+mod cpu {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static NOW: AtomicU64 = AtomicU64::new(0);
+
+    pub fn now_nanos() -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+}
+
+use std::sync::{Mutex, atomic::Ordering};
+
 use input::{InputEvent, KeyCode};
+
+/// The tests share one queue.
+static QUEUE: Mutex<()> = Mutex::new(());
 
 fn tap(ch: char) -> Option<(KeyCode, bool)> {
     match ch {
@@ -21,6 +36,7 @@ fn tap(ch: char) -> Option<(KeyCode, bool)> {
 
 #[test]
 fn full_text_and_busy_retries_preserve_order_and_complete_key_pairs() {
+    let _queue = QUEUE.lock().unwrap_or_else(|error| error.into_inner());
     let text = "AbéZ".repeat(64);
     let prior = InputEvent::MouseButton {
         button: 0,
@@ -80,4 +96,50 @@ fn full_text_and_busy_retries_preserve_order_and_complete_key_pairs() {
     input::push(InputEvent::MouseMove { dx: 1, dy: 3 });
     assert_eq!(input::pop(), Some(InputEvent::MouseMove { dx: 3, dy: 4 }));
     assert!(!input::has_pending());
+}
+
+/// Sets the clock and reads one event at this time. The last value tells if a held key repeats.
+fn at(ms: u64) -> Option<(InputEvent, bool)> {
+    let now = ms * 1_000_000;
+    cpu::NOW.store(now, Ordering::Relaxed);
+    input::pop_key(now).map(|keyed| (keyed.event, keyed.repeat))
+}
+
+#[test]
+fn a_held_key_repeats_until_its_release() {
+    const A: u8 = 0x04;
+    let _queue = QUEUE.lock().unwrap_or_else(|error| error.into_inner());
+    let key = KeyCode::Char('a');
+    let down = InputEvent::KeyDown { key, shift: false, ctrl: false, alt: false };
+    let press = |ms| {
+        input::push_key(A, true);
+        assert_eq!(at(ms), Some((down, false)));
+    };
+    press(1000);
+    assert_eq!(at(1390), None);
+    assert_eq!(at(1410), Some((down, true)));
+    assert_eq!(at(1410), None);
+    // The desktop was busy for a second. The key gives one repeat and not all of them.
+    assert_eq!(at(2500), Some((down, true)));
+    assert_eq!(at(2500), None);
+    // The release waits in the queue, so no repeat comes before it.
+    input::push_key(A, false);
+    assert_eq!(at(9000), Some((InputEvent::KeyUp { key }, false)));
+    assert_eq!(at(19_000), None);
+
+    // The queue is full and loses the release.
+    press(20_000);
+    input::push_key(A, false);
+    for _ in 0..600 {
+        input::push(InputEvent::MouseButton { button: 0, pressed: true });
+    }
+    while let Some((event, _)) = at(20_010) {
+        assert!(matches!(event, InputEvent::MouseButton { .. }), "{event:?}");
+    }
+    assert_eq!(at(30_000), None);
+
+    // The keyboard loses a report or its cable.
+    press(40_000);
+    input::keys_lost();
+    assert_eq!(at(50_000), None);
 }

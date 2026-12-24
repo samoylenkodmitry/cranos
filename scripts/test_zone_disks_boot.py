@@ -89,7 +89,7 @@ def main():
         tmp = Path(directory)
         build_storage_initrd(tmp / "STORAGE.CPO")
         (tmp / "empty.img").write_bytes(bytes(4096))
-        build_data_disk(tmp / "empty.img", tmp / "data.img", tmp / "stage", args.app_kernel, args.storage_kernel)
+        build_data_disk(tmp / "empty.img", tmp / "fresh.img", tmp / "stage", args.app_kernel, args.storage_kernel)
         for name, disk, check in (
             ("the subvolume @", btrfs(tmp, "arch", {"@": "Asia/Tokyo"}), lambda d: learns(d, "Asia/Tokyo", tokyo)),
             ("the top of a Btrfs disk", btrfs(tmp, "top", {"": "Asia/Kolkata"}), lambda d: learns(d, "Asia/Kolkata", delhi)),
@@ -99,6 +99,8 @@ def main():
         ):
             build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG,
                         extra_esp_files=[("STORAGE.CPO", str(tmp / "STORAGE.CPO"))])
+            # CranOS starts the service by itself for a disk that nobody unmounted.
+            subprocess.run(["cp", "--sparse=always", tmp / "fresh.img", tmp / "data.img"], check=True)
             machine, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, volumes=(disk,), more=RTC)
             try:
                 check(Clock(CranosClient("127.0.0.1", port), args.capture or tmp))

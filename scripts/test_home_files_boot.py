@@ -46,7 +46,8 @@ exec /usr/bin/xcalc -geometry 540x580+10+60
 """
 
 
-def build_guest(out):
+def build_guest(out, programs, commands):
+    """Programs with a window need the X11 bridge of the calculator."""
     with tempfile.TemporaryDirectory(prefix="cranos-files-", dir=out.parent) as directory:
         temp = Path(directory)
         tree = temp / "tree"
@@ -56,14 +57,15 @@ def build_guest(out):
         for source, name in ((SCRIPTS / "linux_app/vfs_ro.c", "vfs_ro"), (SCRIPTS / "test_home_files.c", "home_files")):
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", source, "-o", temp / name], check=True)
             image.binary(temp / name, name)
-        for command in ("cat", "rm", "sleep"):
+        for command in commands:
             image.binary(f"/usr/bin/{command}")
         for marker in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
             image.write(f"etc/{marker}", "1\n")
-        for name, text in (("files", FILES), ("memory", MEMORY)):
+        for name, text in programs.items():
             image.write(f"apps/{name}.sh", text)
             (tree / f"apps/{name}.sh").chmod(0o755)
-        shutil.copyfile(tree / "apps/calc.x11", tree / "apps/memory.x11")
+            if "xcalc" in text:
+                shutil.copyfile(tree / "apps/calc.x11", tree / f"apps/{name}.x11")
         size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file()) + (128 << 20)
         with out.open("xb") as file:
             file.truncate(size >> 20 << 20)
@@ -160,7 +162,7 @@ def main():
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
-        build_guest(tmp / "guest.img")
+        build_guest(tmp / "guest.img", {"files": FILES, "memory": MEMORY}, ("cat", "rm", "sleep"))
         (tmp / "LINUX.CFG").write_text(
             f"guest files+home=dir:{HOME}+mount=docs={DOCS}:rw Open Files\n"
             "guest memory+home=dir:/vol0/homes/memory Memory\n")

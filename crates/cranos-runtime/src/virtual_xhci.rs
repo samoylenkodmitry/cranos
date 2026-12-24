@@ -14,6 +14,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::virtual_nvme::NvmeGuestMem;
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 use crate::win_platform::map_guest_to_hid_abs;
 
 /// Default 64-bit MMIO BAR0 base for `00:04.0` Virtual xHCI (inside `PCI0._CRS` 32-bit window,
@@ -1587,6 +1588,144 @@ impl VirtualXhci {
             }
             break;
         }
+    }
+
+    /// Serializes xHCI controller registers, command/event/endpoint rings, and slot state.
+    /// Transient held mouse buttons and queued clicks are cleared so clones resume cleanly.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(256);
+        w.put_u32(self.usbcmd);
+        w.put_u32(self.usbsts);
+        w.put_u32(self.dnctrl);
+        w.put_u32(self.crcr_lo_pending);
+        w.put_u64(self.cmd_ring.ptr);
+        w.put_bool(self.cmd_ring.ccs);
+        w.put_u64(self.dcbaap);
+        w.put_u32(self.config);
+        for &p in &self.portsc {
+            w.put_u32(p);
+        }
+        w.put_u32(self.iman);
+        w.put_u32(self.imod);
+        w.put_u32(self.erstsz);
+        w.put_u64(self.erstba);
+        w.put_u64(self.erdp);
+        w.put_u32(self.erst.len() as u32);
+        for seg in &self.erst {
+            w.put_u64(seg.base);
+            w.put_u32(seg.size);
+        }
+        w.put_u32(self.er_seg as u32);
+        w.put_u32(self.er_idx);
+        w.put_bool(self.er_pcs);
+        w.put_bool(self.slot1.enabled);
+        w.put_bool(self.slot1.addressed);
+        w.put_bool(self.slot1.configured);
+        w.put_u64(self.slot1.ep0.ptr);
+        w.put_bool(self.slot1.ep0.ccs);
+        w.put_u64(self.slot1.ep1_in.ptr);
+        w.put_bool(self.slot1.ep1_in.ccs);
+        w.put_bool(self.slot1.ep1_in_configured);
+        w.put_bool(self.slot1.ep1_in_running);
+        w.put_u8(self.slot1.usb_config_val);
+        w.put_u16(self.abs_x);
+        w.put_u16(self.abs_y);
+        w.put_bool(self.position_sent);
+        w.put_u64(self.interrupting_events);
+        w.put_u64(self.total_reports);
+        w.put_u64(self.total_commands);
+        w.put_u64(self.total_ep0_transfers);
+        w.put_u32(self.port_reset_count);
+        w.into_vec()
+    }
+
+    /// Restores a [`VirtualXhci`] controller from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let usbcmd = r.take_u32()?;
+        let usbsts = r.take_u32()?;
+        let dnctrl = r.take_u32()?;
+        let crcr_lo_pending = r.take_u32()?;
+        let cmd_ring = TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? };
+        let dcbaap = r.take_u64()?;
+        let config = r.take_u32()?;
+        let mut portsc = [0u32; MAX_PORTS as usize];
+        for p in &mut portsc {
+            *p = r.take_u32()?;
+        }
+        let iman = r.take_u32()?;
+        let imod = r.take_u32()?;
+        let erstsz = r.take_u32()?;
+        let erstba = r.take_u64()?;
+        let erdp = r.take_u64()?;
+        let erst_len = r.take_u32()? as usize;
+        if erst_len > 64 {
+            return Err("invalid xHCI ERST count in snapshot");
+        }
+        let mut erst = Vec::with_capacity(erst_len);
+        for _ in 0..erst_len {
+            erst.push(ErstSegment { base: r.take_u64()?, size: r.take_u32()? });
+        }
+        let er_seg = r.take_u32()? as usize;
+        if (erst.is_empty() && er_seg != 0) || (!erst.is_empty() && er_seg >= erst.len()) {
+            return Err("invalid xHCI er_seg index in snapshot");
+        }
+        let er_idx = r.take_u32()?;
+        let er_pcs = r.take_bool()?;
+        let slot1 = SlotState {
+            enabled: r.take_bool()?,
+            addressed: r.take_bool()?,
+            configured: r.take_bool()?,
+            ep0: TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? },
+            ep1_in: TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? },
+            ep1_in_configured: r.take_bool()?,
+            ep1_in_running: r.take_bool()?,
+            usb_config_val: r.take_u8()?,
+        };
+        let abs_x = r.take_u16()?;
+        let abs_y = r.take_u16()?;
+        let position_sent = r.take_bool()?;
+        let interrupting_events = r.take_u64()?;
+        let total_reports = r.take_u64()?;
+        let total_commands = r.take_u64()?;
+        let total_ep0_transfers = r.take_u64()?;
+        let port_reset_count = r.take_u32()?;
+        r.finish()?;
+        Ok(Self {
+            usbcmd,
+            usbsts,
+            dnctrl,
+            crcr_lo_pending,
+            cmd_ring,
+            dcbaap,
+            config,
+            portsc,
+            iman,
+            imod,
+            erstsz,
+            erstba,
+            erdp,
+            erst,
+            er_seg,
+            er_idx,
+            er_pcs,
+            slot1,
+            abs_x,
+            abs_y,
+            wire_x: abs_x,
+            wire_y: abs_y,
+            buttons: 0,
+            wire_buttons: 0,
+            pending_buttons: VecDeque::new(),
+            pending_wheel: 0,
+            motion_dirty: false,
+            position_sent,
+            interrupting_events,
+            total_reports,
+            total_commands,
+            total_ep0_transfers,
+            port_reset_count,
+        })
     }
 }
 

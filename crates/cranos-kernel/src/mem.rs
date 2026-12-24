@@ -792,6 +792,15 @@ pub fn claim_free(start: u64, end: u64, claim: impl FnOnce(u64, u64, bool)) -> O
 
 /// Takes a page with a wrong word out of use. In the memory of the guests its whole frame goes, until
 /// the next start. Returns `false` when somebody uses the page now.
+/// Tells if CranOS can have this page in use. The other pages belong to the firmware and to devices.
+pub fn may_use(page: u64) -> bool {
+    ALLOCATOR.lock.lock();
+    let inner = unsafe { &*ALLOCATOR.inner.get() };
+    let ours = inner.regions[..inner.region_count].iter().any(|r| (r.start..r.end).contains(&(page as usize)));
+    ALLOCATOR.lock.unlock();
+    ours || in_arena(page) || crate::forensics::is_from_loader(page)
+}
+
 pub fn retire_page(page: u64) -> bool {
     if in_arena(page) {
         let used = MODEL_ARENA_USED.load(Ordering::Acquire);

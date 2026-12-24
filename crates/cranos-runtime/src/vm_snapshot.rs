@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-use crate::guest_tools::GuestTools;
 use crate::time_zone::Zone;
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
@@ -63,6 +62,29 @@ pub fn sha256_chunk(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// The check of one chunk in several parts. The parts come in their order.
+pub struct ChunkCheck(Sha256);
+
+impl Default for ChunkCheck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkCheck {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn ends_with(self, hash: &[u8; 32]) -> bool {
+        self.0.finalize().as_slice() == hash
+    }
 }
 
 /// Architectural x86-64 segment descriptor captured from AMD SVM VMCB save area.
@@ -315,19 +337,6 @@ pub struct SnapshotImage {
 impl SnapshotImage {
     pub fn has_identity(self) -> bool {
         self.size != 0 && self.superblock_sha256 != [0; 32]
-    }
-
-    /// The identity of a template. It has the guest tools of the kernel in its memory, so other
-    /// tools make another template. The kept memory of a program does not use this identity: it can
-    /// hold work that the person did not save, and it runs on with its own tools.
-    pub fn with_tools(self, tools: &GuestTools) -> Self {
-        if !self.has_identity() || tools.is_empty() {
-            return self;
-        }
-        let mut both = [0; 64];
-        both[..32].copy_from_slice(&self.superblock_sha256);
-        both[32..].copy_from_slice(&tools.digest());
-        Self { superblock_sha256: sha256_chunk(&both), ..self }
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can
@@ -655,6 +664,7 @@ impl SnapshotManifest {
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
     /// `home` is `None` for a program without a home. 0 stands for a home without proof.
+    /// 0 for `mem_mib` fits every size. A guest continues with the size in its manifest.
     pub fn matches_guest(
         &self,
         key: &str,
@@ -669,10 +679,20 @@ impl SnapshotManifest {
                 && p.image == image
                 && home != Some(0)
                 && p.home_write_seq == home.unwrap_or(0)
-                && self.mem_mib as usize == mem_mib
+                && kept_size_fits(self.mem_mib as usize, mem_mib)
                 && self.vcpus.len() == vcpus as usize
         })
     }
+}
+
+/// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
+/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
+pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
+    if configured_mib == 0 { 0 } else { today_mib }
+}
+
+fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
+    kept_mib == expected_mib || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {

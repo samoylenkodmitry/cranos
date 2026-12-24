@@ -150,6 +150,8 @@ pub enum ConfigChange {
     /// `None` goes back to the zone that the system finds on the disks at its next start.
     SetZone(Option<Zone>),
     SetClock(ClockStyle),
+    /// Time servers on or off.
+    SetNetworkTime(bool),
     /// An empty list goes back to the layouts that the system finds on the disks at its next start.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
@@ -319,6 +321,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::MoveInDock { app, onto } => cfg.dock.move_to(&app, &onto),
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
+            ConfigChange::SetNetworkTime(on) => cfg.set_network_time(on),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
         }
@@ -726,6 +729,7 @@ pub fn status_json() -> String {
             "zone": cfg.time.zone.map(Zone::name),
             "found": crate::local_time::found_zone().map(Zone::name),
             "clock": cfg.time.clock.as_str(),
+            "network": cfg.time.network,
         },
         "keyboard": {
             "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
@@ -771,6 +775,7 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "dock"
                 | "time_zone"
                 | "clock"
+                | "network_time"
                 | "keyboard_layouts"
         ) {
             return Err(format!("unknown config field: {key}"));
@@ -863,6 +868,9 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("clock") {
             let name = v.as_str().ok_or("invalid clock")?;
             cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
+        }
+        if let Some(v) = obj.get("network_time") {
+            cfg.set_network_time(v.as_bool().ok_or("invalid network_time")?);
         }
         if let Some(v) = obj.get("keyboard_layouts") {
             cfg.set_keyboard_layouts(match v.as_str() {

@@ -3,7 +3,7 @@ use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
     SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
     VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
-    encode_manifest, sha256_chunk, verify_disk_chunk,
+    encode_manifest, kept_size, newest_store_index, sha256_chunk, verify_disk_chunk,
 };
 
 #[test]
@@ -375,6 +375,14 @@ fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
             assert!(!candidate.matches_guest("other/editor", original, home, 2048, 1));
             assert!(!candidate.matches_guest(key, original, Some(home.unwrap_or(0) + 1), 2048, 1));
             assert!(!candidate.matches_guest(key, original, home, 1024, 1));
+            // An update changed the automatic size to 1984 MiB. The person chose no size, or 1984 or 2048.
+            for (configured, today, fits) in [(0, 1984, true), (1984, 1984, false), (2048, 2048, true)] {
+                let size = kept_size(configured, today);
+                assert_eq!(candidate.matches_guest(key, original, home, size, 1), fits, "{configured}");
+                assert!(!candidate.matches_guest(key, original, home, size, 2));
+            }
+            let huge = SnapshotManifest { mem_mib: 1 << 20, ..candidate.clone() };
+            assert!(!huge.matches_guest(key, original, home, kept_size(0, 1984), 1));
             assert!(!candidate.matches_guest(key, original, home, 2048, 2));
         }
 
@@ -610,4 +618,28 @@ fn a_copy_on_the_disk_leaves_the_ram_first() {
     assert_eq!(choose(&[None, None], 100), Take(0));
     // A running guest cannot wait.
     assert_eq!(choose(&[Some(1)], 0), Take(0));
+}
+
+/// A boot test stores such memory. CranOS must read it like its own.
+#[test]
+fn the_memory_of_the_boot_test_has_the_right_format() {
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+    let file = std::env::temp_dir().join(format!("cranos-saved-memory-{}", std::process::id()));
+    let run = "import pathlib, saved_memory, sys; saved_memory.write_store(pathlib.Path(sys.argv[1]), {'base:one': 2, 'two': 6}, 2)";
+    let status = std::process::Command::new("python3").args(["-B", "-c", run]).arg(&file).env("PYTHONPATH", scripts).status();
+    assert!(status.unwrap().success());
+    let data = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let index = newest_store_index(&[0, 4096].map(|at| data[at..at + 4096].try_into().unwrap()));
+    assert_eq!(index.slots.iter().map(|slot| slot.app_key.as_str()).collect::<Vec<_>>(), ["base:one", "two"]);
+    for slot in &index.slots {
+        let data = &data[slot.offset as usize..][..slot.byte_len as usize];
+        let header = decode_disk_header(data).unwrap();
+        let platform = header.manifest.platform.as_ref().unwrap();
+        assert!(platform.app_key == slot.app_key && platform.image.has_identity());
+        assert_eq!((header.manifest.mem_mib, header.chunk_offsets.len() as u32), (slot.mem_mib, slot.chunk_count));
+        for (desc, at) in header.manifest.chunks.iter().zip(&header.chunk_offsets) {
+            assert!(verify_disk_chunk(desc, &data[*at as usize..][..desc.byte_len as usize]).is_ok());
+        }
+    }
 }

@@ -71,6 +71,7 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
             "Chrome",
             "boot files",
         ),
+        ("Chrome", cranos_runtime::guest_kernel::MISSING, "Chrome", "boot files"),
         (
             "Chrome",
             "fat32 read /EFI/cranos/CRANOSBL.CPO: NotFound",
@@ -299,6 +300,8 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
 
     let gpu = gpu_busy_notice();
     assert_clean_toast(&gpu);
+    assert!(gpu.contains("processor"));
+    assert!(!gpu.contains("Close"));
 
     // Very long app label still stays inside 115 chars with zero newlines.
     let long_label = "A Very Long Application Display Name That Exceeds Normal Width\nExtra";

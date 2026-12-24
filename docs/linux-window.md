@@ -16,7 +16,7 @@ python3 scripts/linux_app/build.py --out dist/linux/apps \
   --zim /path/to/archlinux_en_all_maxi_2026-10.zim --article Steam --calculator
 ```
 
-The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the SVM guest kernel and initramfs. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs `/boot/vmlinuz-linux-lts` and the generated `/cranos/desktop.img`. The catalog selects one application per line.
+The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the initramfs. The [Linux kernel](guest-kernel.md) is in the EFI. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs the generated `/cranos/desktop.img`. The catalog selects one application per line.
 
 ```text
 desktop chrome Google Chrome
@@ -312,7 +312,7 @@ A Linux program uses the existing x86-64 `vmmcall` interface. The program puts t
 | `0xc4a00001` | The same operation uses a guest physical address in RBX. |
 | `0xc4a00002` | RAX returns one input event. An empty queue returns zero and yields the guest to the desktop. |
 
-The maximum frame size is 1920 by 1080. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
+The maximum frame size is 3840 by 2160. A successful copy returns zero. A failed copy returns all ones and keeps the previous image. The host displays the newest complete frame. It scales that image to the client area and maps pointer coordinates back to the source pixels. The guest can use the resize event to change resolution.
 
 Each input event uses the high 16 bits for the kind. The next 24 bits hold A. The low 24 bits hold B. The queue holds 128 events. Consecutive motion samples coalesce. A loss of focus clears old input.
 
@@ -329,7 +329,7 @@ The host handles window controls. Closing the foreground surface cancels Linux e
 
 A Wayland program can draw its own title bar. The `set_minimized` request moves its window into the dock. The `set_maximized` and `unset_maximized` requests change its size. The desktop answers with the new states. This needs a Linux image and a desktop that both know the requests. An older desktop rejects them and the program keeps its window.
 
-The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner.
+The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner. The desktop tells each program the size of the work area and the place of its windows. The program then opens its menus inside of the work area.
 
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
 

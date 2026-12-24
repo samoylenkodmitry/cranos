@@ -1,5 +1,6 @@
-//! One outstanding command per queue. A command without a caller keeps the
-//! queue and its DMA memory until its completion or a controller reset.
+//! A submission queue and its completion queue. A command without a caller keeps
+//! the queue and its DMA memory until its completion or a controller reset.
+//! Only the queue in `bulk.rs` has several outstanding commands.
 use super::cpu;
 use core::sync::atomic::{Ordering, fence};
 use cranos_runtime::nvme_recovery::{CommandIds, Fault};
@@ -40,13 +41,30 @@ impl NvmeCmd {
     };
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NvmeCqe {
-    dw0: u32,
-    dw1: u32,
-    dw2: u32,
-    dw3: u32,
+type NvmeCqe = [u32; 4];
+
+/// One answer of the drive. The memory of its command has no other owner after it.
+pub(super) struct Completion {
+    pub(super) cid: u16,
+    /// The number of the submission queue.
+    pub(super) queue: u16,
+    pub(super) result: Result<u32, &'static str>,
+}
+
+/// The controller publishes an entry with its phase bit. A volatile read of
+/// the whole entry can fetch an old result before it sees the new phase.
+pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -> Option<Completion> {
+    let status = word(3);
+    if ((status >> 16) & 1 != 0) != phase {
+        return None;
+    }
+    // The DMA buffer is coherent on x86. Keep all payload loads after the phase check.
+    fence(Ordering::Acquire);
+    Some(Completion {
+        cid: status as u16,
+        queue: (word(2) >> 16) as u16,
+        result: if status >> 17 != 0 { Err("NVMe command failed") } else { Ok(word(0)) },
+    })
 }
 
 pub(super) struct NvmeQueue {
@@ -88,6 +106,13 @@ impl NvmeQueue {
         self.fault = Some(Fault::Broken);
     }
 
+    /// The drive has answered all commands, also the lost one.
+    pub(super) fn settle(&mut self) {
+        if matches!(self.fault, Some(Fault::Timeout(_))) {
+            self.fault = None;
+        }
+    }
+
     pub(super) fn fault(&self) -> Option<Fault> {
         self.fault
     }
@@ -125,9 +150,17 @@ impl NvmeQueue {
     }
 
     // The caller must prepare the queue before filling the DMA buffer.
-    pub(super) fn submit(&mut self, mut cmd: NvmeCmd) -> u16 {
+    pub(super) fn submit(&mut self, cmd: NvmeCmd) -> u16 {
+        self.submit_beside(cmd, |_| false)
+    }
+
+    /// Like [`Self::submit`], for a queue with several commands. `is_taken` names the numbers in use.
+    pub(super) fn submit_beside(&mut self, mut cmd: NvmeCmd, is_taken: impl Fn(u16) -> bool) -> u16 {
         debug_assert!(self.fault.is_none());
-        let cid = self.ids.next();
+        let mut cid = self.ids.next();
+        while is_taken(cid) {
+            cid = self.ids.next();
+        }
         cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
 
         unsafe {
@@ -143,11 +176,22 @@ impl NvmeQueue {
         cid
     }
 
+    /// The only outstanding command must have this number.
     pub(super) fn completion(&mut self, cid: u16) -> Option<Result<u32, &'static str>> {
-        let cqe = unsafe { ((self.cq_phys as *const NvmeCqe).add(self.cq_head)).read_volatile() };
-        if ((cqe.dw3 >> 16) & 1 != 0) != self.cq_phase {
-            return None;
+        let done = self.next_completion()?;
+        if done.cid != cid {
+            self.retire();
+            return Some(Err("unexpected NVMe completion"));
         }
+        Some(done.result)
+    }
+
+    pub(super) fn next_completion(&mut self) -> Option<Completion> {
+        let entry = (self.cq_phys as *const NvmeCqe).wrapping_add(self.cq_head);
+        let done = read_completion(self.cq_phase, |index| {
+            // SAFETY: the completion ring stays mapped and cq_head is below Q_DEPTH.
+            unsafe { (&raw const (*entry)[index]).read_volatile() }
+        })?;
         self.cq_head += 1;
         if self.cq_head == Q_DEPTH {
             self.cq_head = 0;
@@ -157,14 +201,7 @@ impl NvmeQueue {
         unsafe {
             (self.cq_db as *mut u32).write_volatile(self.cq_head as u32);
         }
-        Some(if cqe.dw3 as u16 != cid {
-            self.retire();
-            Err("unexpected NVMe completion")
-        } else if (cqe.dw3 >> 17) != 0 {
-            Err("NVMe command failed")
-        } else {
-            Ok(cqe.dw0)
-        })
+        Some(done)
     }
 
     pub(super) fn submit_and_wait(

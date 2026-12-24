@@ -2690,7 +2690,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             };
             let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
             let initrd = extract_json_str(json_payload, "initrd")
                 .or_else(|| def_initrd.map(String::from));
             let blk = extract_json_str(json_payload, "blk").or_else(|| def_blk.map(String::from));
@@ -3305,7 +3305,7 @@ pub fn warm_base_container(_image: &str) -> Result<String, String> {
 /// The memory and the processors of a template.
 pub(crate) fn template_size() -> (usize, u8) {
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
-    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let avail_aps = crate::smp::guest_aps();
     // The checkpoint must cover explicit game profiles even when the default app
     // would use fewer processors. Each clone sets its own initial affinity.
     let max = cranos_runtime::mp_table::MAX_VM_VCPUS as u8;

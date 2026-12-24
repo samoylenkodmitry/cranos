@@ -284,9 +284,8 @@ static void check_direct(void) {
 
 static struct wl_resource *wm;
 
-static struct surface_state *popup_at(struct wl_resource *parent, struct wl_resource *positioner,
-                                      int32_t x, int32_t y, int32_t w, int32_t h) {
-    struct surface_state *s = surface();
+static void open_popup(struct surface_state *s, struct wl_resource *parent, struct wl_resource *positioner,
+                       int32_t x, int32_t y, int32_t w, int32_t h) {
     wm_base_get_xdg_surface(client, wm, 0, s->resource);
     xdg_surface_get_popup(client, s->xdg_surface, 0, parent, positioner);
     surface_commit(client, s->resource);
@@ -298,6 +297,12 @@ static struct surface_state *popup_at(struct wl_resource *parent, struct wl_reso
     assert((int32_t)msg[2] == x && (int32_t)msg[3] == y);
     assert((int32_t)msg[4] == w && (int32_t)msg[5] == h);
     assert(msg[6] == wl_resource_get_id(s->xdg_surface) && (msg[7] & 0xffff) == XDG_SURFACE_CONFIGURE);
+}
+
+static struct surface_state *popup_at(struct wl_resource *parent, struct wl_resource *positioner,
+                                      int32_t x, int32_t y, int32_t w, int32_t h) {
+    struct surface_state *s = surface();
+    open_popup(s, parent, positioner, x, y, w, h);
     return s;
 }
 
@@ -345,6 +350,25 @@ static void check_popup(void) {
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X);
     struct surface_state *child = popup_at(menu->xdg_surface, p, -17, 22, 200, 100);
     assert(child->popup_x == 396 && child->popup_y == 89);
+    // GTK 4 closes a menu that moves and opens it again on the same surface.
+    popup_grab(client, child->xdg_popup, NULL, 0);
+    child->mapped = 1;
+    wl_resource_destroy(child->xdg_popup);
+    wl_resource_destroy(child->xdg_surface);
+    commit(child, NULL);
+    assert(!child->mapped && !child->popup_grab);
+    open_popup(child, menu->xdg_surface, p, -17, 22, 200, 100);
+    // A menu can also lose its picture and keep its role.
+    child->mapped = 1;
+    commit(child, NULL);
+    assert(!child->mapped && child->xdg_popup);
+    wl_client_flush(client);
+    uint32_t msg[9];
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) < 0);
+    surface_commit(client, child->resource);
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) == (ssize_t)sizeof(msg));
+    assert(msg[0] == wl_resource_get_id(child->xdg_popup) && msg[6] == wl_resource_get_id(child->xdg_surface));
     dismiss(child);
     dismiss(menu);
     assert(srv.canvas[69 * srv.width + 414] != 0xff123456);
@@ -358,6 +382,20 @@ static void check_popup(void) {
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 482, 200, 100));
+    // The desktop is larger than the canvas. The menu can leave its window and stays on the desktop.
+    wl_list_init(&srv.outputs);
+    root->v2_mapped = 1;
+    root->local_win_id = 9;
+    const uint64_t work = 1000 | 700 << 16, top = CRANOS_PLACE_ZERO + 50;
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO + 300ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == 300 && root->place_y == 50 && screen_size(&srv, 0) == 1000 && screen_size(&srv, 1) == 700);
+    dismiss(popup_at(root->xdg_surface, p, 500, 482, 200, 100));
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO - 400ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == -400);
+    dismiss(popup_at(root->xdg_surface, p, 593, 482, 200, 100));
+    root->v2_mapped = 0;
+    root->local_win_id = 0;
+    srv.work_w = srv.work_h = 0;
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 592, 200, 33));
@@ -859,6 +897,29 @@ static uint32_t configured(struct wl_resource *top) {
     return states;
 }
 
+/* GTK 4 can close a window and open it again on the same surface. It then waits for a first size again. */
+static void check_window_comes_back(void) {
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
+    drain_wire();
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    surface_commit(client, s->resource);
+    (void)configured(s->xdg_toplevel);
+    s->target_w = 500;
+    wl_resource_destroy(s->xdg_toplevel);
+    surface_commit(client, s->resource);
+    drain_wire();
+    xdg_surface_get_toplevel(client, s->xdg_surface, 0);
+    surface_commit(client, s->resource);
+    (void)configured(s->xdg_toplevel);
+    assert(!s->target_w);
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    puts("PASS a window that comes back gets a first size");
+}
+
 static void check_v2_title_bar_buttons(void) {
     const uint32_t active = 1U << XDG_TOPLEVEL_STATE_ACTIVATED;
     const uint32_t maximized = 1U << XDG_TOPLEVEL_STATE_MAXIMIZED;
@@ -1209,8 +1270,68 @@ static void check_restored_windows(struct wl_resource *picture) {
     puts("PASS a program from saved memory comes back with each window once");
 }
 
+static void request(int to, const uint32_t *words, size_t count, int fd) {
+    struct iovec text = {(void *)words, count * sizeof *words};
+    union { struct cmsghdr head; char room[CMSG_SPACE(sizeof fd)]; } extra = {0};
+    struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1};
+    if (fd >= 0) {
+        message.msg_control = &extra;
+        message.msg_controllen = sizeof extra;
+        extra.head = (struct cmsghdr){
+            .cmsg_len = CMSG_LEN(sizeof fd), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+        memcpy(CMSG_DATA(&extra.head), &fd, sizeof fd);
+    }
+    assert(sendmsg(to, &message, 0) == (ssize_t)text.iov_len);
+}
+
+/* A program on a large screen sends a picture through shared memory. The desktop takes 3840 x 2160. */
+static void check_large_picture(void) {
+    enum { W = MAX_PICTURE_W, H = MAX_PICTURE_H, DISPLAY = 1, REGISTRY, SHM, POOL, FITS, TOO_WIDE };
+    const uint32_t bytes = W * H * 4, color = 0x00336699, format = WL_SHM_FORMAT_XRGB8888;
+    struct wl_display *display = wl_display_create();
+    assert(display && !wl_display_init_shm(display));
+    int pair[2], memory = memfd_create("picture", MFD_CLOEXEC);
+    assert(memory >= 0 && !ftruncate(memory, bytes));
+    assert(pwrite(memory, &color, sizeof color, bytes - sizeof color) == sizeof color);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct wl_client *program = wl_client_create(display, pair[0]);
+    struct wl_event_loop *events = wl_display_get_event_loop(display);
+    assert(program);
+
+    // The only global of this display is `wl_shm`. Its number is the first word of the answer.
+    request(pair[1], (uint32_t[]){DISPLAY, 12u << 16 | 1, REGISTRY}, 3, -1);
+    assert(!wl_event_loop_dispatch(events, 100));
+    wl_client_flush(program);
+    uint32_t global[16];
+    assert(recv(pair[1], global, sizeof global, 0) > 12 && global[0] == REGISTRY);
+    uint32_t bind[8] = {REGISTRY, 32u << 16, global[2], 7, 0, 0, 1, SHM};
+    memcpy(&bind[4], "wl_shm", 7);
+    request(pair[1], bind, 8, -1);
+    request(pair[1], (uint32_t[]){SHM, 16u << 16, POOL, bytes}, 4, memory);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, FITS, 0, W, H, W * 4, format}, 8, -1);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, TOO_WIDE, 0, W + 1, 1, W * 4 + 4, format}, 8, -1);
+    // The kernel hands out the bytes behind a file descriptor in a later read.
+    for (int i = 0; i < 10 && !wl_client_get_object(program, TOO_WIDE); ++i)
+        assert(!wl_event_loop_dispatch(events, 100));
+
+    struct surface_state s = {.server = &srv};
+    struct wl_resource *fits = wl_client_get_object(program, FITS);
+    struct wl_resource *too_wide = wl_client_get_object(program, TOO_WIDE);
+    assert(fits && too_wide);
+    assert(!ingest_shm_buffer(&s, wl_shm_buffer_get(fits)));
+    assert(s.buf_w == W && s.buf_h == H && s.pixels[(size_t)W * H - 1] == (0xff000000U | color));
+    assert(ingest_shm_buffer(&s, wl_shm_buffer_get(too_wide)) && s.buf_w == W);
+    free(s.pixels);
+    wl_client_destroy(program);
+    wl_display_destroy(display);
+    close(pair[1]);
+    close(memory);
+    puts("PASS a window of a large screen gets its whole picture");
+}
+
 int main(void) {
     check_output_retirement();
+    check_large_picture();
     check_readback();
     check_direct();
     check_probe();
@@ -1329,6 +1450,7 @@ int main(void) {
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
+    check_window_comes_back();
     check_v2_fullscreen();
     check_v2_size_answers();
     check_restored_windows(second);

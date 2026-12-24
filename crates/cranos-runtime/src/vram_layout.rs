@@ -129,6 +129,36 @@ impl TextureFootprint {
     }
 }
 
+/// Parts of one size that share the memory of the card, for example the experts of some layers of a model.
+#[derive(Clone, Copy, Debug)]
+pub struct PartClass {
+    pub parts: usize,
+    pub part_bytes: usize,
+}
+
+/// Divides `budget` bytes between the classes and returns the number of parts for each one. A class gets the
+/// share that it has in the memory for all parts. The first classes get the rest.
+pub fn divide_parts(budget: u64, classes: &[PartClass]) -> Vec<usize> {
+    let all = |class: &PartClass| class.parts as u128 * class.part_bytes as u128;
+    let total = classes.iter().map(all).sum::<u128>().max(1);
+    let mut rest = budget;
+    let mut counts: Vec<usize> = classes
+        .iter()
+        .map(|class| {
+            let share = u128::from(budget) * all(class) / total;
+            let count = (share / class.part_bytes.max(1) as u128).min(class.parts as u128) as usize;
+            rest -= count as u64 * class.part_bytes as u64;
+            count
+        })
+        .collect();
+    for (count, class) in counts.iter_mut().zip(classes) {
+        let more = (rest / class.part_bytes.max(1) as u64).min((class.parts - *count) as u64);
+        *count += more as usize;
+        rest -= more * class.part_bytes as u64;
+    }
+    counts
+}
+
 /// Errors returned when computing a [`VramLayout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VramLayoutError {

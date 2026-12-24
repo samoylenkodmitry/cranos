@@ -156,6 +156,11 @@ pub(crate) fn is_zygote_host(binding: Binding) -> bool {
     GROUPS.lock().iter().any(|g| g.binding == binding)
 }
 
+/// See [`ZygoteGroupTable::starts_first`].
+pub(crate) fn starts_first(binding: Binding) -> bool {
+    GROUPS.lock().iter().any(|g| g.binding == binding && g.table.starts_first())
+}
+
 /// Handles `HC_ZYGOTE_HELLO` from a running shared Zygote host VM.
 pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
     let mut guard = GROUPS.lock();

@@ -80,6 +80,18 @@ pub enum ZygoteCommand {
     Shutdown,
 }
 
+impl ZygoteCommand {
+    fn is_for(&self, app: u32) -> bool {
+        match self {
+            Self::Spawn { app_id, .. }
+            | Self::Kill { app_id }
+            | Self::Focus { app_id }
+            | Self::OpenFile { app_id, .. } => *app_id == app,
+            Self::Shutdown => false,
+        }
+    }
+}
+
 /// One structured guest -> host Zygote lifecycle event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZygoteEvent {
@@ -573,11 +585,29 @@ impl ZygoteGroupTable {
         Ok(app_id)
     }
 
+    /// The order to start this application is still here, so the guest knows nothing about it.
+    fn waits(&self, app: &ZygoteAppRecord) -> bool {
+        let own = |c: &ZygoteCommand| matches!(c, ZygoteCommand::Spawn { app_id, .. } if *app_id == app.app_id);
+        app.state == ZygoteAppState::Spawning && self.queue.iter().any(own)
+    }
+
+    /// The guest has not started any application yet, so it has nothing to save.
+    pub fn starts_first(&self) -> bool {
+        !self.apps.is_empty() && self.apps.iter().all(|app| self.waits(app))
+    }
+
+    /// Ends an application. An order to start it that still waits goes away.
     pub fn enqueue_kill(&mut self, app_id: u32) -> Result<(), &'static str> {
-        if !self.apps.iter().any(|a| {
-            a.app_id == app_id && matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
-        }) {
+        let Some(at) = self.apps.iter().position(|a| a.app_id == app_id && a.is_active()) else {
             return Err("zygote app not active");
+        };
+        if self.waits(&self.apps[at]) {
+            self.apps.remove(at);
+            self.queue.retain(|command| !command.is_for(app_id));
+            if self.on_demand && self.active_app_count() == 0 {
+                self.begin_shutdown();
+            }
+            return Ok(());
         }
         self.queue.push(ZygoteCommand::Kill { app_id });
         Ok(())

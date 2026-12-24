@@ -217,12 +217,14 @@ struct Member {
     /// The time in which only the person can decide, and the picture at its begin.
     waits_ns: u64,
     seen: Option<u64>,
+    /// The program had no window when it got the request.
+    asked_early: bool,
 }
 
 impl Member {
     fn new(program: Program) -> Self {
         let seen = program.picture;
-        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0, waits_ns: 0, seen }
+        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0, waits_ns: 0, seen, asked_early: false }
     }
 
     fn take(&mut self, now: u64, passed: u64, program: Program) {
@@ -300,12 +302,18 @@ impl Member {
                 self.silent_ns = 0;
                 (Stage::Waking { since: now }, Step::Write(id))
             }
+            // Its first window came after the request, so the program knows nothing about it.
+            (Stage::Asked, Way::Request) if self.asked_early && self.program.open && !consent => {
+                (self.waits_ns, self.seen, self.asked_early) = (0, self.program.picture, false);
+                (Stage::Asked, Step::Ask(id))
+            }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
             (_, Way::Signal) if consent => (Stage::Ending { since: now }, Step::End(id)),
             (Stage::New, _) if self.keeps_memory(now) => (Stage::Keeping { since: now }, Step::Save(id)),
             (Stage::New, Way::Request) => {
                 self.waits_ns = 0;
                 self.seen = self.program.picture;
+                self.asked_early = !self.program.open;
                 (Stage::Asked, Step::Ask(id))
             }
             (_, Way::Snapshot { kept: true }) => (Stage::Keeping { since: now }, Step::Save(id)),

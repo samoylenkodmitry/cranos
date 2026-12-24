@@ -388,6 +388,13 @@ pub fn note_snapshot_poll(id: Binding) {
     }
 }
 
+/// The program goes on from its kept memory. The next close must keep this memory again.
+pub fn goes_on(id: Binding) {
+    if let Some(w) = windows().find(id) {
+        w.went_on = true;
+    }
+}
+
 /// The supervisor of a group asks for work, also when its display program stands still.
 pub fn note_alive(id: Binding) {
     if let Some(w) = windows().find(id) {
@@ -597,6 +604,8 @@ struct Window {
     notices_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
+    /// It went on from its kept memory, so it has work before its first picture.
+    went_on: bool,
     /// The launches that had a window. A window outside a shared guest has the launch 0.
     shown_launches: Vec<u32>,
     pending_v2_move: Option<HostWindowId>,
@@ -3523,6 +3532,7 @@ impl Lease {
             notices_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
+            went_on: false,
             shown_launches: Vec::new(),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
@@ -3716,11 +3726,12 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown()));
-    let Some((id, app, shown)) = target else { return true };
+        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown() || w.went_on));
+    let Some((id, app, works)) = target else { return true };
+    let is_new = if crate::zygote_bridge::is_zygote_host(id) { crate::zygote_bridge::starts_first(id) } else { !works };
     if id.instance == 0 {
         crate::remote_window::close_active(true);
-    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+    } else if !app || is_new {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);
     } else if !closes(id) {

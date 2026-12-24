@@ -179,6 +179,18 @@ fn a_program_that_still_starts_is_asked_when_it_can_answer() {
 }
 
 #[test]
+fn a_program_whose_first_window_comes_after_the_request_is_asked_again() {
+    let mut desk = quit(ASKS);
+    desk.program(1).open = false;
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    desk.program(1).open = true;
+    assert_eq!(desk.pass(), [Step::Ask(1)]);
+    assert_eq!(desk.wait(2, 0), [], "one request is enough");
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(2, 0), [Step::End(1)]);
+}
+
+#[test]
 fn cancel_keeps_what_still_runs() {
     let entry = Goal::Restart { entry: Some(3) };
     let mut desk = Desk::new(&[(1, "Editor", ASKS), (2, "Browser", ASKS)]);

@@ -5888,6 +5888,9 @@ pub async fn run_installed_with_handoff(
                 }
                 crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "")
             };
+            if !is_base_template {
+                crate::live_window::goes_on(id);
+            }
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
                 run_guest_sliced_ex(

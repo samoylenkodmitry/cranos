@@ -249,6 +249,27 @@ fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
     assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
     assert_eq!(table.pop_command(), None);
 
+    // The end of a waiting launch takes back its order. The other one goes on.
+    let mut table = host(true);
+    assert!(!table.starts_first(), "no application");
+    let one = spawn(&mut table, "one").unwrap();
+    assert!(table.starts_first());
+    table.pop_command();
+    assert!(!table.starts_first(), "the guest has the order");
+    table.apply_event(&spawned(one));
+    let two = spawn(&mut table, "two").unwrap();
+    table.enqueue_focus(two).unwrap();
+    table.enqueue_kill(two).unwrap();
+    assert!(table.pop_command().is_none() && table.is_running("one") && !table.is_running("two"));
+    table.enqueue_kill(one).unwrap();
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: one }));
+
+    // The guest ends with its only launch.
+    let mut table = host(true);
+    let one = spawn(&mut table, "one").unwrap();
+    table.enqueue_kill(one).unwrap();
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
+
     // The guest also ends when no application started.
     let mut table = host(true);
     let id = spawn(&mut table, "one").unwrap();

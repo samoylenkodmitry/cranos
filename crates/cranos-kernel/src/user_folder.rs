@@ -9,6 +9,7 @@ use cranos_runtime::file_ops::Place;
 use cranos_runtime::file_ops::rules::Access;
 use cranos_runtime::file_ops::user::{self, Candidate, Choice, Part};
 use cranos_runtime::sticks::is_stick;
+use cranos_runtime::storage_service::FsKind;
 
 use crate::file_ops::{self, Live};
 use crate::read_later::read_later;
@@ -164,7 +165,9 @@ async fn candidates() -> Vec<Candidate> {
     for volume in file_ops::volumes(false).into_iter().filter(|volume| volume.mounted && inside.contains(&volume.name)) {
         let Ok(has_folder) = user::exists(&live, &volume.name).await else { continue };
         let id = read_later(|| identity(&volume.name)).await;
-        found.push(Candidate { vol: volume.name, id, has_folder, writable: volume.access == Access::Write });
+        // A Windows disk belongs to Windows, so CranOS makes no folder there by itself.
+        let writable = volume.access == Access::Write && volume.fs != FsKind::Ntfs;
+        found.push(Candidate { vol: volume.name, id, has_folder, writable });
     }
     found
 }

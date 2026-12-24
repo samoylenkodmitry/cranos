@@ -2222,6 +2222,8 @@ static void send_screen_size(struct server_state *srv) {
 /* Asks the desktop for its scale. A program from saved memory can come back on another screen. An older
  * desktop answers with the time. */
 static void follow_scale(struct server_state *srv) {
+    if (getenv("CRANOS_NO_SCALE"))
+        return;
     uint64_t answer = srv->hypercall ? cranos_vmmcall(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0) : SCALE_ONE;
     int32_t scale = answer >= SCALE_ONE && answer <= 4 * SCALE_ONE ? (int32_t)answer : SCALE_ONE;
     if (scale == srv->scale)

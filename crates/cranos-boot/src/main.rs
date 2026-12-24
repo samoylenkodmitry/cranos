@@ -103,7 +103,7 @@ fn init_gop(bs: &BootServices) -> Result<FramebufferInfo, &'static str> {
         && unsafe {
             let info = &*current.info;
             linear_format(info).is_some()
-                && (info.horizontal_resolution, info.vertical_resolution) == (1920, 1080)
+                && (info.horizontal_resolution, info.vertical_resolution) == (3840, 2160)
         };
     let mut best_mode: Option<u32> = None;
     let mut best_score: i64 = -1;
@@ -133,7 +133,7 @@ fn init_gop(bs: &BootServices) -> Result<FramebufferInfo, &'static str> {
         if w < 800 || h < 600 || w > 3840 || h > 2160 {
             continue;
         }
-        if (w, h) == (1920, 1080) {
+        if (w, h) == (3840, 2160) {
             best_mode = Some(m);
             break;
         }

@@ -14,6 +14,7 @@ use crate::nvme;
 use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_unique_short_name};
 
+#[path = "fat32/snapshot.rs"] // The host tests include this file by its path.
 mod snapshot;
 pub(crate) use snapshot::Snapshot;
 

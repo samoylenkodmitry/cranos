@@ -136,6 +136,8 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     boot[32..36].copy_from_slice(&((DATA / SECTOR + CLUSTERS * cluster_sectors) as u32).to_le_bytes());
     boot[36..40].copy_from_slice(&(FAT_SECTORS as u32).to_le_bytes());
     boot[44..48].copy_from_slice(&2u32.to_le_bytes());
+    boot[48..50].copy_from_slice(&1u16.to_le_bytes());
+    boot[50..52].copy_from_slice(&6u16.to_le_bytes());
     boot[64] = 0x80;
     boot[66] = 0x29;
     boot[71..82].copy_from_slice(b"NO NAME    ");
@@ -143,6 +145,7 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     boot[510..].copy_from_slice(&[0x55, 0xAA]);
     let mut new = Disk { cluster: cluster_sectors * SECTOR, ..Disk::default() };
     new.write(0, &boot);
+    new.write(6 * SECTOR, &boot);
     for copy in 0..2 {
         let table = [0x0FFF_FFF8u32, 0x0FFF_FFFF, 0x0FFF_FFFF].map(u32::to_le_bytes);
         new.write((RESERVED + copy * FAT_SECTORS) * SECTOR, table.as_flattened());
@@ -265,7 +268,17 @@ fn check_all() {
 fn save_image(path: &std::path::Path) {
     use std::os::unix::fs::FileExt;
     let file = std::fs::File::create(path).unwrap();
+    // The writer does not update the number of free clusters in this sector.
+    let table = bytes(RESERVED * SECTOR, (CLUSTERS + 2) * 4);
+    let free = table.chunks(4).filter(|entry| number(entry) == 0).count() as u32;
+    let mut info = [0u8; SECTOR];
+    info[..4].copy_from_slice(b"RRaA");
+    info[484..488].copy_from_slice(b"rrAa");
+    info[488..492].copy_from_slice(&free.to_le_bytes());
+    info[492..496].copy_from_slice(&u32::MAX.to_le_bytes());
+    info[510..].copy_from_slice(&[0x55, 0xAA]);
     disk(|d| {
+        d.write(SECTOR, &info);
         file.set_len((DATA + CLUSTERS * d.cluster) as u64).unwrap();
         for (sector, data) in &d.sectors {
             file.write_all_at(data, (sector * SECTOR) as u64).unwrap();

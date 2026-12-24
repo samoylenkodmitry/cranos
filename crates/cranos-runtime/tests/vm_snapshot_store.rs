@@ -737,6 +737,7 @@ fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
 }
 
 /// The memory of a program begins with `fill`. LZ4 finds no pattern in it, so it keeps its size on the disk.
+/// From [`SPARSE`] on the memory is empty behind its first block.
 fn memory(fill: u8) -> &'static [u8] {
     static ALL: Mutex<Vec<(u8, &[u8])>> = Mutex::new(Vec::new());
     let mut all = ALL.lock().unwrap();
@@ -752,11 +753,16 @@ fn memory(fill: u8) -> &'static [u8] {
             (state ^ u64::from(fill)).to_le_bytes()
         })
         .collect();
+    if fill >= SPARSE {
+        memory[256 * 1024..].fill(0);
+    }
     memory[0] = fill;
     let memory = memory.leak();
     all.push((fill, memory));
     memory
 }
+
+const SPARSE: u8 = 200;
 
 /// The memory of a closed program. All chunks are the same.
 fn start_large(key: &str, fill: u8, chunks: usize) {
@@ -2037,7 +2043,7 @@ fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
     disk().data[START as usize + 2 * MIB..].fill(0xEE);
     set(true);
     for i in 0..24 {
-        save(&key(i), i as u8 + 1).unwrap();
+        save(&key(i), SPARSE + i as u8).unwrap();
     }
     assert_eq!(entries().len(), 24);
     assert!(entries().iter().any(|slot| slot.byte_len % (2 * MIB as u64) != 0));
@@ -2048,7 +2054,7 @@ fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
     set(false);
     assert_eq!(entries().len(), 22);
     for i in 0..24 {
-        assert_eq!(load(&key(i)), (!off.contains(&i)).then_some(i as u8 + 1), "program {i}");
+        assert_eq!(load(&key(i)), (!off.contains(&i)).then_some(SPARSE + i as u8), "program {i}");
     }
 }
 

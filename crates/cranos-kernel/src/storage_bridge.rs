@@ -20,7 +20,7 @@ use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
 use cranos_runtime::storage_rpc::{
-    EJECT_STILL_SAVES, Eject, RpcTicket, StorageRpcBroker, VfsMessage, eject_result,
+    EJECT_STILL_SAVES, RpcTicket, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
     CLAIMED_WRITE, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
@@ -39,7 +39,9 @@ use crate::nvme::{Job, OpenDisk};
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::save;
 
+mod eject;
 mod rpc;
+use eject::{LastEject, LastStep, PendingEject, ServiceView};
 use rpc::RpcMailbox;
 
 /// `storage-service` handshake registering mounted `(vol_name, rw)` partitions.
@@ -50,6 +52,13 @@ pub(crate) const HC_STORAGE_SVC_RECV: u64 = 0xC4A0_0016;
 pub(crate) const HC_STORAGE_SVC_SEND: u64 = 0xC4A0_0017;
 
 pub(crate) static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
+/// Set when `storage-service` state transitions so System Settings redraws immediately.
+static UI_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once after `storage-service` changes state (starting/ready/stopped).
+pub fn take_ui_changed() -> bool {
+    UI_CHANGED.swap(false, Ordering::AcqRel)
+}
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
@@ -70,6 +79,8 @@ pub struct Service {
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
+    /// Generation currently being ejected by a UI button or HTTP caller (0 = none).
+    eject_gen: AtomicU64,
     polling: AtomicBool,
     pooled_slot: AtomicU32,
     pub(crate) disks: StoragePartBlkChannel,
@@ -78,6 +89,7 @@ pub struct Service {
     /// The volumes of a service that still gets the open claims. Lock this before `broker`. Lock
     /// `LEASES` after both.
     opening: SpinMutex<Option<Opening>>,
+    user_eject: SpinMutex<Option<PendingEject<crate::net::HttpClient>>>,
     last_eject: SpinMutex<Option<LastEject>>,
 }
 
@@ -238,12 +250,14 @@ impl Service {
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
+            eject_gen: AtomicU64::new(0),
             polling: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
             disks: StoragePartBlkChannel::new(),
             broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
             rpc: RpcMailbox::new(),
             opening: SpinMutex::new(None),
+            user_eject: SpinMutex::new(None),
             last_eject: SpinMutex::new(None),
         }
     }
@@ -254,6 +268,20 @@ impl Service {
 
     fn eject_received(&self) -> bool {
         self.eject_received.load(Ordering::Acquire)
+    }
+
+    fn is_ejecting(&self) -> bool {
+        let generation = self.generation();
+        generation != 0 && self.eject_gen.load(Ordering::Acquire) == generation
+    }
+
+    fn view(&self) -> ServiceView {
+        ServiceView {
+            generation: self.generation(),
+            ready: self.is_ready(),
+            stopping: self.is_stopping(),
+            eject_received: self.eject_received(),
+        }
     }
 
     fn wake(&self) {
@@ -291,7 +319,11 @@ impl Service {
 
     /// The desktop core has work for the task of this guest.
     pub(crate) fn needs_poll(&self) -> bool {
-        self.disks.has_pending() || !self.is_ready() || self.is_stopping()
+        self.disks.has_pending()
+            || !self.is_ready()
+            || self.is_stopping()
+            || self.is_ejecting()
+            || self.eject_received()
     }
 
     /// Advances the requests to the disks and wakes the storage guest for each reply.
@@ -441,6 +473,7 @@ impl Service {
         self.disks.open(generation, slots);
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
+        UI_CHANGED.store(true, Ordering::Release);
     }
 
     /// Releases all partition leases and aborts any waiting RPC when `storage-service` exits.
@@ -453,6 +486,7 @@ impl Service {
         self.rpc.abort(generation);
         let _ = LEASES.lock().release_service_generation(generation);
         let _ = self.generation.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        UI_CHANGED.store(true, Ordering::Release);
     }
 }
 
@@ -574,6 +608,7 @@ impl Service {
         {
             new.finish();
             self.ready.store(true, Ordering::Release);
+            UI_CHANGED.store(true, Ordering::Release);
             crate::smp::wake_bsp();
         }
     }
@@ -908,12 +943,54 @@ pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
     }
 }
 
-/// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`.
-/// The service stops also when a volume did not save every change. A service that does not answer in
-/// time keeps running, because [`Service::is_stopping`] ends its VM in the middle of a write. The
-/// error is a text for the person.
-pub fn sync_and_unmount_all() -> Result<(), String> {
-    main_service().eject()
+/// Outcome of a finished non-blocking user or HTTP eject.
+pub struct EjectOutcome {
+    pub notify_ui: bool,
+    pub result: Result<(), String>,
+}
+
+/// Formats the desktop toast text for a finished manual eject.
+pub fn eject_toast(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => String::from("All disks of the storage service are ejected"),
+        Err(why) => why,
+    }
+}
+
+/// Starts a non-blocking eject for the System Settings button.
+/// Returns `Some(result)` when resolved immediately (already stopped or busy), or `None` when
+/// running in the background and delivered later via [`poll_user_eject`].
+pub fn start_ui_eject() -> Option<Result<(), String>> {
+    main_service().start_user_eject(true, None)
+}
+
+/// Starts a non-blocking eject for `POST /storage/service/stop`.
+pub fn start_http_eject(client: crate::net::HttpClient) {
+    let _ = main_service().start_user_eject(false, Some(client));
+}
+
+/// Advances any in-flight UI or HTTP eject without blocking the desktop core.
+pub fn poll_user_eject() -> Option<EjectOutcome> {
+    main_service().poll_user_eject()
+}
+
+fn finish_http_eject(client: crate::net::HttpClient, result: &Result<(), String>) {
+    let service = status_json();
+    let body = match result {
+        Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
+        Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
+    };
+    client.answer(&body);
+}
+
+fn finish_immediate_eject(
+    http_client: Option<crate::net::HttpClient>,
+    result: Result<(), String>,
+) -> Option<Result<(), String>> {
+    if let Some(client) = http_client {
+        finish_http_eject(client, &result);
+    }
+    Some(result)
 }
 
 const UNMOUNT: VfsMessage =
@@ -929,50 +1006,92 @@ impl Service {
         let _ = LEASES.lock().begin_unmount(generation);
         let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
         let reply = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns).and_then(wait_for_rpc);
-        self.end_eject(generation, reply)
+        self.end_eject(generation, reply, true)
+    }
+
+    fn start_user_eject(
+        &self,
+        notify_ui: bool,
+        http_client: Option<crate::net::HttpClient>,
+    ) -> Option<Result<(), String>> {
+        let generation = self.generation();
+        if generation == 0 {
+            return finish_immediate_eject(http_client, Ok(()));
+        }
+        if let Err(why) = self.may_eject() {
+            return finish_immediate_eject(http_client, Err(why));
+        }
+        let mut guard = self.user_eject.lock();
+        if guard.is_some() {
+            let why = if self.eject_received() {
+                String::from(EJECT_STILL_SAVES)
+            } else {
+                String::from("The storage service is ejecting already.")
+            };
+            drop(guard);
+            return finish_immediate_eject(http_client, Err(why));
+        }
+        let _ = LEASES.lock().begin_unmount(generation);
+        let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+        match self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns) {
+            Ok(ticket) => {
+                self.eject_gen.store(generation, Ordering::Release);
+                *guard = Some(PendingEject { generation, ticket, notify_ui, http: http_client });
+                None
+            }
+            Err(status) => {
+                drop(guard);
+                let result = self.end_eject(generation, Err(status), true);
+                finish_immediate_eject(http_client, result)
+            }
+        }
+    }
+
+    fn poll_user_eject(&self) -> Option<EjectOutcome> {
+        let ticket = self.user_eject.lock().as_ref()?.ticket;
+        let reply = poll_vfs2_rpc(ticket)?;
+        let eject = self.user_eject.lock().take()?;
+        let _ = self.eject_gen.compare_exchange(
+            eject.generation,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let result = self.end_eject(eject.generation, reply, true);
+        if let Some(client) = eject.http {
+            finish_http_eject(client, &result);
+        }
+        Some(EjectOutcome { notify_ui: eject.notify_ui, result })
     }
 
     fn may_eject(&self) -> Result<(), String> {
-        if self.is_stopping() {
-            return Err(String::from("The storage service is stopping already."));
-        }
-        if !self.is_ready() {
-            return Err(String::from("The storage service is not ready. Try again in a moment."));
-        }
-        if self.eject_received() {
-            return Err(String::from(EJECT_STILL_SAVES));
-        }
-        Ok(())
+        eject::may_eject(self.view(), self.eject_gen.load(Ordering::Acquire))
     }
 
-    fn end_eject(&self, generation: u64, reply: Result<VfsMessage, i16>) -> Result<(), String> {
-        let received = self.eject_received();
-        let result = match eject_result(reply, self.is_ready(), received) {
-            Eject::Pending(why) => {
-                if !received {
-                    LEASES.lock().cancel_unmount(generation);
-                }
-                Err(String::from(why))
-            }
-            Eject::Ended(result) => {
-                self.stopping.store(true, Ordering::Release);
-                self.wake();
-                result
-            }
+    fn end_eject(
+        &self,
+        generation: u64,
+        reply: Result<VfsMessage, i16>,
+        update_last_eject: bool,
+    ) -> Result<(), String> {
+        let done = if update_last_eject {
+            let mut last = self.last_eject.lock();
+            eject::finish_eject(generation, self.view(), reply, last.as_mut())
+        } else {
+            eject::finish_eject(generation, self.view(), reply, None)
         };
-        if let Err(ref why) = result {
+        if done.cancel_unmount {
+            LEASES.lock().cancel_unmount(generation);
+        }
+        if done.stop_service {
+            self.stopping.store(true, Ordering::Release);
+            self.wake();
+        }
+        if let Err(ref why) = done.result {
             crate::kprintln!("[storage] {why}");
         }
-        result
+        done.result
     }
-}
-
-/// The last eject for a restart. The desktop runs on while a slow disk saves.
-struct LastEject {
-    generation: u64,
-    ticket: Option<RpcTicket>,
-    /// Why some changes are not saved.
-    fault: Option<String>,
 }
 
 /// Starts the last eject. [`poll_last_eject`] tells how it goes.
@@ -997,40 +1116,33 @@ pub fn forget_last_eject() {
 
 impl Service {
     fn begin_last_eject(&self) {
-        *self.last_eject.lock() = Some(LastEject { generation: self.generation(), ticket: None, fault: None });
+        let pending_gen = self.user_eject.lock().as_ref().map_or(0, |eject| eject.generation);
+        let generation = eject::last_eject_generation(self.generation(), pending_gen);
+        *self.last_eject.lock() = Some(LastEject { generation, ticket: None, fault: None });
     }
 
     fn poll_last_eject(&self) -> Disks {
-        let generation = self.generation();
+        let view = self.view();
         let saves_home = crate::guest_volume::is_closing();
+        let user_eject_pending = self.user_eject.lock().is_some();
         let mut guard = self.last_eject.lock();
         let Some(eject) = guard.as_mut() else {
-            return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
+            return if view.generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
         };
         // The memory of a closed program can go into a file of a volume, so the eject comes after it.
-        if (eject.ticket.is_none() || generation == 0) && save::holds_eject(generation != 0) {
+        if (eject.ticket.is_none() || view.generation == 0) && save::holds_eject(view.generation != 0) {
             return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
         }
-        if generation == 0 {
-            if saves_home {
-                return Disks::Saving;
-            }
-            return eject.fault.clone().map_or(Disks::Clean, Disks::Failed);
-        }
-        if eject.generation != generation {
-            // The service that had the eject has ended. This one started later.
-            *eject = LastEject { generation, ticket: None, fault: None };
-        }
-        match eject.ticket {
-            // A service that still starts, or that has an eject from the person, is asked in a later pass.
-            None if self.may_eject().is_ok() => {
+        match eject::step_last_eject(eject, view, user_eject_pending, saves_home) {
+            LastStep::Status(status) => return status,
+            LastStep::Submit(generation) => {
                 let _ = LEASES.lock().begin_unmount(generation);
                 eject.ticket = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX).ok();
             }
-            None => self.pump(),
-            Some(ticket) => {
+            LastStep::Pump => self.pump(),
+            LastStep::Poll { generation, ticket } => {
                 if let Some(reply) = poll_vfs2_rpc(ticket) {
-                    eject.fault = self.end_eject(generation, reply).err();
+                    eject.fault = self.end_eject(generation, reply, false).err();
                     if !self.is_stopping() {
                         eject.ticket = None;
                     }
@@ -1055,6 +1167,10 @@ pub fn unmount_before_restart() {
     let mut last_power_ns = start;
     let service = main_service();
     while service.eject().is_err() && !service.is_stopping() {
+        let _ = service.poll_user_eject();
+        if service.is_stopping() || service.generation() == 0 {
+            break;
+        }
         // A service that still starts can have mounted its volumes already.
         let limit = if service.is_ready() { 2 * VFS2_RPC_TIMEOUT_NS } else { START_NS };
         if crate::cpu::now_nanos() >= start.saturating_add(limit) {
@@ -1100,7 +1216,9 @@ pub struct StorageServiceSnapshot {
 pub fn snapshot_status() -> StorageServiceSnapshot {
     let service = main_service();
     let generation = service.generation();
-    let state = if generation != 0 && (service.is_stopping() || service.eject_received()) {
+    let state = if generation != 0
+        && (service.is_stopping() || service.eject_received() || service.is_ejecting())
+    {
         "unmounting"
     } else if service.is_ready() {
         "ready"

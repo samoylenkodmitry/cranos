@@ -635,7 +635,7 @@ fn answer_status_clients() {
             Some(found) => found.shown_in(state.clone()),
             None => state.clone(),
         };
-        client.answer("200 OK", &format!("{}\n", format_snapshot_json(&state)));
+        client.answer(&format!("{}\n", format_snapshot_json(&state)));
     }
 }
 
@@ -1630,9 +1630,9 @@ fn parse_install(payload: &str) -> Result<InstallOptions, String> {
 
 fn answer(client: HttpClient, started: Result<String, String>) {
     match started {
-        Ok(message) => client.answer("200 OK", &format!("{}\n", serde_json::json!({ "ok": true, "message": message }))),
+        Ok(message) => client.answer(&format!("{}\n", serde_json::json!({ "ok": true, "message": message }))),
         Err(error) => {
-            client.answer("400 Bad Request", &format!("{}\n", serde_json::json!({ "ok": false, "error": error })));
+            client.answer_status("400 Bad Request", &format!("{}\n", serde_json::json!({ "ok": false, "error": error })));
         }
     }
 }

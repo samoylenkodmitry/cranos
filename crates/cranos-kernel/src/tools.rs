@@ -589,7 +589,7 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn plain(resolved: String, display_line: String, result_text: String) -> Self {
+    pub(crate) fn plain(resolved: String, display_line: String, result_text: String) -> Self {
         Self {
             wait_for_build: None,
             resolved_name: resolved,
@@ -623,7 +623,7 @@ fn extract_optional_str_field(json: &str, key: &str) -> Result<Option<String>, &
     }
 }
 
-fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
+pub(crate) fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
     let id = extract_json_u64(payload, "build_id");
     let name = extract_json_str(payload, "artifact");
     if (payload.contains("\"build_id\"") && id.is_none()) || (payload.contains("\"artifact\"") && name.is_none()) {
@@ -773,7 +773,7 @@ pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     }
 }
 
-fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
+pub(crate) fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
     extract_json_u64(json, key).map(|v| v as usize)
 }
 

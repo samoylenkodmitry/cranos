@@ -490,7 +490,7 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
 }
 
 fn answer(client: HttpClient, body: serde_json::Value) {
-    client.answer("200 OK", &format!("{body}\n"));
+    client.answer(&format!("{body}\n"));
 }
 
 fn answer_all(client: HttpClient, (persisted, failed): (usize, usize)) {

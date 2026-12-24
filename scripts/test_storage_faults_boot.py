@@ -17,14 +17,17 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
+from test_rust_app import Desktop
 from test_task_boot import probe
 
 BUILD = Path(__file__).resolve().parent / "storage_service/build_storage_initrd.sh"
@@ -156,11 +159,36 @@ def stop_a_slow_disk(client, disk):
     text = "a file on a slow disk " * 2700
     for name in ("kept", *(f"part-{i}" for i in range(40))):
         assert vfs(client, "write", f"/vol0/{name}", text)["ok"]
+    # Reset desktop disk-wait counter before starting the slow eject.
+    json.loads(client.get("/desktop/pause")[0])
     disk.delay = 1
     before, asked = disk.count["write"], time.monotonic()
-    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
-    waited = time.monotonic() - asked
-    print(f"  the stop answered after {waited:.1f} s: {reply}", flush=True)
+    holder = {}
+
+    def run_stop():
+        holder["reply"] = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+        holder["waited"] = time.monotonic() - asked
+
+    worker = threading.Thread(target=run_stop, daemon=True)
+    worker.start()
+    polls = 0
+    max_http_ms = 0.0
+    while worker.is_alive():
+        t0 = time.monotonic()
+        controls = json.loads(client.get("/desktop/controls", timeout=5)[0])["controls"]
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        assert isinstance(controls, list) and controls, controls
+        polls += 1
+        max_http_ms = max(max_http_ms, dt_ms)
+        time.sleep(0.25)
+    worker.join(timeout=5)
+    reply = holder["reply"]
+    waited = holder["waited"]
+    disk_wait_ms = json.loads(client.get("/desktop/pause")[0])["disk_us"] / 1000.0
+    print(f"  the stop answered after {waited:.1f} s ({polls} live UI polls, max_http={max_http_ms:.1f} ms, "
+          f"max_disk_wait={disk_wait_ms:.1f} ms): {reply}", flush=True)
+    assert polls >= 10, f"desktop froze during slow eject: only {polls} polls"
+    assert disk_wait_ms < 50.0, f"desktop blocked on slow eject: disk_wait_ms={disk_wait_ms:.1f}"
     # A second click must not end the guest in the middle of a write.
     again = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
     # The number of writes differs from run to run. The stop goes on while the disk gets requests.
@@ -185,11 +213,171 @@ def stop_a_slow_disk(client, disk):
     assert reply["storage_service"]["state"] == "unmounting" and again["error"] == reply["error"], (reply, again)
 
 
+def eject_beside_desktop(client, disk):
+    """Verify UI Eject All, dropped HTTP caller, restart-during-eject fault, and queued-write timeout."""
+    d = Desktop(client, None)
+
+    def wait_for(label, check, timeout=30):
+        deadline = time.monotonic() + timeout
+        while not (val := check()):
+            assert time.monotonic() < deadline, (label, json.loads(client.get("/storage/service")[0]))
+            time.sleep(0.1)
+        return val
+
+    # 1. UI "Eject All" button on a slow disk keeps the desktop responsive and updates System Settings.
+    start(client)
+    ui_text = "saved through ui eject " * 1200
+    for i in range(8):
+        assert vfs(client, "write", f"/vol0/ui-{i}", ui_text)["ok"]
+    d.post("/desktop", {"action": "open", "app": "triage", "x": 40, "y": 20, "w": 960, "h": 620})
+    d.press(tag="settings:storage")
+    wait_for("storage:stop button", lambda: d.controls(tag="storage:stop"))
+    d.get("/desktop/pause")
+    disk.delay = 0.25
+    d.press(tag="storage:stop")
+    saw_unmounting = False
+    polls = 0
+    max_http_ms = 0.0
+    deadline = time.monotonic() + 45
+    while True:
+        t0 = time.monotonic()
+        st = json.loads(client.get("/storage/service", timeout=5)[0])
+        ctrls = d.controls()
+        max_http_ms = max(max_http_ms, (time.monotonic() - t0) * 1000.0)
+        assert ctrls, "empty controls during UI eject"
+        polls += 1
+        if st["state"] == "unmounting":
+            saw_unmounting = True
+        if st["state"] == "stopped":
+            break
+        assert time.monotonic() < deadline, st
+        time.sleep(0.1)
+    disk_wait_ms = d.get("/desktop/pause")["disk_us"] / 1000.0
+    disk.delay = 0
+    lost = disk.lose_cache()
+    wait_for("storage:start button after stop", lambda: d.controls(tag="storage:start"), timeout=10)
+    print(f"  UI Eject All: {polls} polls, saw_unmounting={saw_unmounting}, max_http={max_http_ms:.1f} ms, "
+          f"max_disk_wait={disk_wait_ms:.1f} ms, lost_sectors={lost}", flush=True)
+    assert saw_unmounting and polls >= 3, (saw_unmounting, polls)
+    assert disk_wait_ms < 50.0, f"desktop blocked on UI eject: {disk_wait_ms:.1f} ms"
+    assert lost == 0 and read_ext4(disk.image.name, "/ui-7") == ui_text, lost
+
+    # 2. Dropped HTTP caller during slow POST /storage/service/stop completes cleanly.
+    start(client)
+    dropped_text = "dropped http caller survives " * 800
+    for i in range(6):
+        assert vfs(client, "write", f"/vol0/drop-{i}", dropped_text)["ok"]
+    d.get("/desktop/pause")
+    disk.delay = 0.25
+    raw = socket.create_connection((client.host, client.port), timeout=5)
+    auth = f"Authorization: Bearer {client.token}\r\n" if client.token else ""
+    req = (
+        f"POST /storage/service/stop HTTP/1.1\r\n"
+        f"Host: {client.host}:{client.port}\r\n"
+        f"{auth}"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: 2\r\n\r\n{{}}"
+    )
+    raw.sendall(req.encode("ascii"))
+    wait_for("unmounting after raw HTTP stop",
+             lambda: json.loads(client.get("/storage/service", timeout=5)[0])["state"] == "unmounting",
+             timeout=10)
+    raw.close()
+    wait_stopped(client, seconds=45)
+    disk_wait_ms = d.get("/desktop/pause")["disk_us"] / 1000.0
+    disk.delay = 0
+    lost = disk.lose_cache()
+    print(f"  dropped HTTP stop completed cleanly (max_disk_wait={disk_wait_ms:.1f} ms, lost_sectors={lost})", flush=True)
+    assert disk_wait_ms < 50.0, disk_wait_ms
+    assert lost == 0 and read_ext4(disk.image.name, "/drop-5") == dropped_text, lost
+
+    # 3. Restart during a pending manual eject waits for it and keeps a flush failure visible.
+    start(client)
+    assert vfs(client, "write", "/vol0/restart-fail", "must report flush failure during restart")["ok"]
+    wait_for("storage:stop button for restart check", lambda: d.controls(tag="storage:stop"), timeout=10)
+    disk.fail.add("flush")
+    disk.open.clear()
+    d.press(tag="storage:stop")
+    wait_for("manual eject unmounting",
+             lambda: json.loads(client.get("/storage/service", timeout=5)[0])["state"] == "unmounting",
+             timeout=10)
+    wait_for("storage guest held on disk", lambda: disk.held is not None, timeout=10)
+    reboot_start = d.post("/reboot", {})
+    assert reboot_start["ok"] is True, reboot_start
+    assert d.get("/reboot")["active"] is True
+    disk.open.set()
+    panel_state = wait_for(
+        "restart panel reports vol0 failure",
+        lambda: (s := d.get("/reboot")) and s["active"] and any("vol0" in line for line in s["lines"]) and s,
+        timeout=20,
+    )
+    wait_for("session-end:anyway button", lambda: d.controls(tag="session-end:anyway"), timeout=10)
+    print(f"  restart during pending manual eject kept failure visible: {panel_state['lines']}", flush=True)
+    cancel_status, cancel_text = client.post_json("/reboot", {"cancel": True})
+    assert cancel_status == 200 and not json.loads(cancel_text)["active"], (cancel_status, cancel_text)
+    disk.fail.clear()
+    wait_stopped(client, seconds=15)
+
+    # 4. Queued eject behind a slow Files write times out before receipt and keeps vol0 mounted.
+    start(client)
+    cold_text = "cold block kept mounted after busy eject\n"
+    assert vfs(client, "write", "/vol0/cold-block.txt", cold_text)["ok"]
+    d.post("/desktop", {"action": "close", "app": "triage"})
+    d.post("/desktop", {"action": "open", "app": "files", "x": 40, "y": 20, "w": 940, "h": 560})
+    d.press(tag="files:place:vol0")
+    wait_for("big-write.bin in Files", lambda: d.controls(tag="files:item:big-write.bin"), timeout=15)
+    bx, by = d.center(d.control(tag="files:item:big-write.bin", clickable=True))
+    # 3.0 s per write stays under the 5 s NVMe command timeout while a 5 MiB OP_FSYNC (>=10 writes)
+    # holds storage-service busy past the 15 s eject timeout so OP_SYNC_UNMOUNT is never received.
+    disk.slow = {"write": 3.0}
+    d.post("/input", {"type": "mouse", "action": "click", "x": bx, "y": by, "button": 1})
+    wait_for("files:menu:duplicate", lambda: d.controls(tag="files:menu:duplicate"), timeout=10)
+    d.press(tag="files:menu:duplicate")
+    wait_for("Files duplicate write active on disk", lambda: disk.busy == "write", timeout=15)
+    d.get("/desktop/pause")
+    busy_holder = {}
+
+    def run_busy_stop():
+        busy_holder["reply"] = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+
+    busy_thread = threading.Thread(target=run_busy_stop, daemon=True)
+    busy_thread.start()
+    busy_polls = 0
+    try:
+        while busy_thread.is_alive():
+            assert d.controls(), "desktop froze during queued-write eject timeout"
+            busy_polls += 1
+            time.sleep(0.25)
+        busy_thread.join(timeout=5)
+    finally:
+        disk.slow = {}
+    busy_reply = busy_holder["reply"]
+    disk_wait_ms = d.get("/desktop/pause")["disk_us"] / 1000.0
+    print(f"  queued eject behind slow write: {busy_polls} polls, max_disk_wait={disk_wait_ms:.1f} ms, "
+          f"reply={busy_reply}", flush=True)
+    assert busy_polls >= 10, f"desktop froze during busy eject: {busy_polls} polls"
+    assert disk_wait_ms < 50.0, disk_wait_ms
+    assert not busy_reply["ok"] and "No disk is ejected" in busy_reply["error"], busy_reply
+    assert busy_reply["storage_service"]["state"] == "ready", busy_reply
+    vol0_part = next(p for p in busy_reply["storage_service"]["partitions"] if p["vol"] == "vol0")
+    assert vol0_part["owner"] == "storage_service" and vol0_part["rw"] is True, vol0_part
+    # Wait for the duplicate write to settle now that disk.slow is cleared, then confirm vol0 stays readable.
+    deadline = time.monotonic() + 15
+    while True:
+        read_back = vfs(client, "read", "/vol0/cold-block.txt")
+        if read_back["ok"]:
+            break
+        assert time.monotonic() < deadline, read_back
+        time.sleep(0.2)
+    assert read_back["text"] == cold_text, read_back
+    print("  vol0 remained mounted and readable after queued eject timed out before receipt", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--case", choices=("pages", "stop", "power", "flush", "slow"), help="run one case")
+    parser.add_argument("--case", choices=("pages", "stop", "power", "flush", "slow", "eject_ui"), help="run one case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
 
@@ -204,6 +392,10 @@ def main():
                                 kernel=str(args.kernel))
             for field, number in (("uid", "1234"), ("gid", "567")):
                 debugfs(tmp / "data.img", f"set_inode_field <2> {field} {number}", "-w")
+            if case == "eject_ui":
+                big = tmp / "big-write.bin"
+                big.write_bytes(b"w" * (5 << 20))
+                debugfs(tmp / "data.img", f"write {big} /big-write.bin", "-w")
             token = secrets.token_hex(32)
             build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
                         extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio"))],
@@ -234,6 +426,8 @@ def main():
         print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
     if boot("slow", stop_a_slow_disk, faults=True):
         print("PASS a slow disk gets all files after a stop without an answer in time")
+    if boot("eject_ui", eject_beside_desktop, faults=True):
+        print("PASS UI eject, dropped HTTP caller, restart-during-eject fault, and queued-write timeout keep desktop responsive")
 
 
 if __name__ == "__main__":

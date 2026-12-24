@@ -470,6 +470,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_guest_tools.c -o "$RUNNER_TEMP/test-guest-tools"
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
+          python3 -m py_compile scripts/test_linux_base_boot.py scripts/test_base_template_boot.py
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
           cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"

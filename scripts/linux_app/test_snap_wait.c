@@ -100,10 +100,13 @@ static void run(int holds_card, int drops_card, uint64_t order, uint64_t answer)
                            "/sys/bus/virtio/drivers/virtio_gpu/unbind"};
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) put(files[i], "");
 
+    /* The real display server keeps its table of formats open too. */
+    int table = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
     pid_t display = fork();
     if (display == 0) {
         for (;;) pause();
     }
+    assert(table >= 0 && !close(table));
     char number[16];
     snprintf(number, sizeof(number), "%d\n", (int)display);
     put("/tmp/cranos-wl.pid", number);
@@ -140,6 +143,10 @@ static int tests(void) {
     assert(g_seen != MAP_FAILED);
     signal(SIGUSR1, on_display);
     signal(SIGUSR2, on_display);
+
+    assert(is_card_file("/dev/dri/renderD128") && is_card_file("/dev/dri/card0"));
+    assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
+    assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
 
     /* The program holds the card at a close, and at a copy of an open program. */
     for (uint64_t order = 1; order <= 2; order++) {

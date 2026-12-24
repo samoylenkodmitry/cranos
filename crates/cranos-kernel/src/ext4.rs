@@ -1152,6 +1152,9 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
     }
 }
 
+/// A disk with places of a file on it, see [`OpenFile::places`].
+pub type Places = (usize, Vec<(Option<u64>, usize)>);
+
 /// Cached random-access reader for large ext4 files (such as >100 GiB `.zim` archives).
 /// Holds the resolved `Inode` plus a 32-slot LRU cache of extent-tree internal blocks
 /// so O(log N) random seeks avoid repeating path/inode/extent-node disk reads.
@@ -1304,17 +1307,41 @@ impl OpenFile {
         }
         let mut done = 0usize;
         while done < want {
-            let cur = offset + done as u64;
-            let (es, ee, phys, unwritten) = self.lookup_extent(vol, cur)?;
-            let take = ((ee - cur) as usize).min(want - done).max(1);
-            if unwritten {
-                dst[done..done + take].fill(0);
-            } else {
-                vol.read_bytes(phys + (cur - es), &mut dst[done..done + take])?;
+            let (place, take) = self.next_place(vol, offset + done as u64, want - done)?;
+            let part = &mut dst[done..done + take];
+            match place {
+                None => part.fill(0),
+                Some(at) => vol.read_bytes(at, part)?,
             }
             done += take;
         }
         Ok(done)
+    }
+
+    /// Returns the place of these bytes in the partition and their number. Bytes without a place are
+    /// zeros.
+    fn next_place(&mut self, vol: &Ext4Volume, at: u64, len: usize) -> Result<(Option<u64>, usize), &'static str> {
+        let (start, end, phys, unwritten) = self.lookup_extent(vol, at)?;
+        let take = ((end - at) as usize).min(len).max(1);
+        Ok(((!unwritten).then(|| phys + (at - start)), take))
+    }
+
+    /// Returns the disk of the file and the places of a range on it, see [`Self::next_place`]. They end
+    /// at the end of the file.
+    pub fn places(&mut self, offset: u64, len: usize) -> Result<Places, &'static str> {
+        if (self.inode.flags & EXT4_EXTENTS_FL) == 0 {
+            return Err("the file has no extents");
+        }
+        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
+        let end = offset.saturating_add(len as u64).min(self.inode.size);
+        let (mut at, mut places) = (offset, Vec::new());
+        while at < end {
+            let (place, take) = self.next_place(vol, at, (end - at) as usize)?;
+            places.push((place.map(|place| vol.part_byte_start + place), take));
+            at += take as u64;
+        }
+        Ok((vol.disk_idx, places))
     }
 
     /// Resolves and strictly verifies non-sparse, initialized physical NVMe extents covering
@@ -1731,7 +1758,7 @@ pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
         let Ok(file) = OpenFile::open(&path) else {
             continue;
         };
-        let file = crate::svm_mmio::GuestDiskFile::Ext4(file);
+        let file = crate::svm_mmio::GuestDiskFile::ext4(file);
         if let Some(info) = inspect_container_image(file, String::from(stem), path, entry.size) {
             out.push(info);
         }

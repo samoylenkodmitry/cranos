@@ -24,6 +24,9 @@ const ENDS: &str = "The stick is being ejected.";
 pub struct Named {
     /// Like `usb1`. It is the first part of each path on the volume.
     pub name: String,
+    /// The name for a person. Two sticks in the computer never have the same one, and it stays the
+    /// same until the stick is pulled out.
+    pub title: String,
     pub volume: Volume,
 }
 
@@ -49,8 +52,6 @@ enum Next {
 pub struct Stick {
     /// The number of the disk. It never comes back.
     pub number: usize,
-    /// Maker and product, as the stick says it.
-    pub product: String,
     pub volumes: Vec<Named>,
     state: State,
     /// The guest of this stick ended by itself before.
@@ -112,16 +113,25 @@ impl Sticks {
     }
 
     /// Adds a stick after the look at it. A stick without a volume has no row.
-    pub fn add(&mut self, number: usize, product: &str, volumes: Vec<Volume>) -> &Stick {
-        let volumes = volumes
-            .into_iter()
-            .map(|volume| {
-                self.last_name += 1;
-                Named { name: format!("{PREFIX}{}", self.last_name), volume }
-            })
-            .collect();
-        let product = product.split_whitespace().collect::<Vec<_>>().join(" ");
-        self.sticks.push(Stick { number, product, volumes, state: State::Closed(None), crashed: false });
+    pub fn add(&mut self, number: usize, volumes: Vec<Volume>) -> &Stick {
+        let mut named: Vec<Named> = Vec::new();
+        for volume in volumes {
+            self.last_name += 1;
+            let label = volume.label.trim();
+            let label = if label.is_empty() { format!("USB Stick {}", size_text(volume.len)) } else { label.into() };
+            let taken = |title: &str| {
+                let others = self.sticks.iter().flat_map(|stick| &stick.volumes);
+                others.chain(&named).any(|other| other.title == title)
+            };
+            let mut title = label.clone();
+            let mut next = 2;
+            while taken(&title) {
+                title = format!("{label} ({next})");
+                next += 1;
+            }
+            named.push(Named { name: format!("{PREFIX}{}", self.last_name), title, volume });
+        }
+        self.sticks.push(Stick { number, volumes: named, state: State::Closed(None), crashed: false });
         &self.sticks[self.sticks.len() - 1]
     }
 
@@ -141,14 +151,7 @@ impl Sticks {
             let open = matches!(stick.state, State::Open { .. });
             let ends = matches!(stick.state, State::Open { next: Some(_), .. });
             for named in &stick.volumes {
-                rows.push(Row { vol: named.name.clone(), title: stick.title(named), open, ends });
-            }
-        }
-        let titles: Vec<String> = rows.iter().map(|row| row.title.clone()).collect();
-        for row in &mut rows {
-            if titles.iter().filter(|title| **title == row.title).count() > 1 {
-                // The number stays the same when another stick goes away.
-                row.title = format!("{} ({})", row.title, row.vol.trim_start_matches(PREFIX));
+                rows.push(Row { vol: named.name.clone(), title: named.title.clone(), open, ends });
             }
         }
         rows
@@ -232,7 +235,7 @@ impl Sticks {
             State::Open { next, .. } => next.take(),
             _ => None,
         };
-        let title = stick.product_title();
+        let title = stick.title();
         match end {
             End::NotStarted(why) => {
                 stick.state = State::Closed(Some(why));
@@ -278,22 +281,25 @@ impl Stick {
         self.volumes.iter().any(|named| named.name == vol)
     }
 
-    fn product_title(&self) -> String {
-        match self.volumes.as_slice() {
-            [only] => self.title(only),
-            _ if self.product.is_empty() => "the USB stick".into(),
-            _ => self.product.clone(),
+    /// The names of all volumes, because they leave the computer together.
+    pub fn title(&self) -> String {
+        let titles: Vec<&str> = self.volumes.iter().map(|named| named.title.as_str()).collect();
+        match titles.as_slice() {
+            [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+            _ => titles.concat(),
         }
     }
 
-    /// A person knows a stick by the name of its volume. Many sticks have none.
-    fn title(&self, named: &Named) -> String {
-        if !named.volume.label.is_empty() {
-            named.volume.label.clone()
-        } else if self.product.is_empty() {
-            "USB Stick".into()
-        } else {
-            self.product.clone()
-        }
+    /// Reason why nobody can change files on this volume.
+    pub fn read_only(&self, vol: &str) -> Option<String> {
+        let title = &self.volumes.iter().find(|named| named.name == vol)?.title;
+        Some(format!("CranOS cannot change files on {title} yet. You can copy files from it."))
     }
+}
+
+/// A size as it is printed on a stick, like `16 GB`.
+fn size_text(bytes: u64) -> String {
+    let units = [(1_000_000_000_000, "TB"), (1_000_000_000, "GB"), (1_000_000, "MB")];
+    let (unit, name) = units.into_iter().find(|(unit, _)| bytes >= *unit).unwrap_or((1_000, "KB"));
+    format!("{} {name}", bytes.saturating_add(unit / 2) / unit)
 }

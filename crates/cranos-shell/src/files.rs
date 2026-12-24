@@ -9,8 +9,8 @@ use cranos_runtime::file_ops::select::Pick;
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 
-use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, Separator, Sidebar, SidebarHeader,
-    SidebarRow, TextField, Toolbar};
+use crate::controls::{Action, ButtonKind, ContentBar, FieldText, IconButton, Label, PopUpButton, PushButton, ResultRow, RowButton, Separator, Sidebar, SidebarHeader,
+    SidebarRow, SidebarRowWithButton, TextField, Toolbar};
 use crate::icons::{FileKind, FileIconView, Symbol, SymbolView};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
@@ -259,25 +259,14 @@ pub fn BrowserView(state: Browser, width: f32, list_scroll: LazyListState, previ
 
 #[composable]
 fn PlaceRow(place: Place) {
-    let open = place.open.clone();
-    let row = {
-        let place = place.clone();
-        move || SidebarRow(place.tag.clone(), place.symbol, None, place.name.clone(), place.selected, {
-            let open = open.clone();
-            move || open.run()
-        })
-    };
-    let Some(eject) = place.eject.clone() else {
-        row();
-        return;
-    };
-    let line = RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically);
-    Row(Modifier::empty().fill_max_width(), line, move || {
-        let row = row.clone();
-        Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || row());
-        let eject = eject.clone();
-        IconButton(format!("{}:eject", place.tag), format!("Eject {}", place.name), Symbol::Eject, false, true, move || eject.run());
-    });
+    let open = place.open;
+    match place.eject {
+        Some(run) => {
+            let button = RowButton { tag: format!("{}:eject", place.tag), name: format!("Eject {}", place.name), symbol: Symbol::Eject, run };
+            SidebarRowWithButton(place.tag, place.symbol, place.name, place.selected, open, button);
+        }
+        None => SidebarRow(place.tag, place.symbol, None, place.name, place.selected, move || open.run()),
+    }
 }
 
 #[composable]

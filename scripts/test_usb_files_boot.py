@@ -11,7 +11,7 @@ many    Four sticks are open. The fifth one gets a text.
 crash   The file service of a stick ends by itself. The files of the computer stay open.
 slow    A stick answers after 0.4 s. The desktop does not wait for it.
 
-The host needs KVM with nested AMD SVM, e2fsprogs, dosfstools, exfatprogs and a C compiler with a static
+The host needs KVM with nested AMD SVM, e2fsprogs, dosfstools, the tools for exFAT and a C compiler with a static
 libc. Pass the CranOS guest kernel. A stick is a file on the host, so the test does not replace a run on
 hardware.
 """
@@ -62,13 +62,19 @@ class Person(Files):
             return stick and f"files:place:{stick['vol']}" in self.shown() and stick["vol"]
         return self.wait(found, f"no row for {title}: {self.sticks()}", timeout)
 
+    def places(self):
+        """The rows of the disks from top to bottom."""
+        return [tag for tag in self.shown() if re.fullmatch("files:(place:[a-z0-9]+|trash)", tag)]
+
     def plug(self, title, image, port, **options):
         self.machine.plug(title, image, port, **options)
         return self.appears(title)
 
     def look_into(self, vol, row):
         self.d.press(tag=f"files:place:{vol}")
-        self.wait(lambda: row in self.rows(), f"{vol} does not open", 40)
+        # The folders of the computer have one of these files.
+        here = {"report.txt", "keep.txt"}
+        self.wait(lambda: row in self.rows() and not here & set(self.rows()), f"{vol} does not open", 40)
 
     def serves(self, vol):
         """Opens the stick without the window."""
@@ -163,18 +169,24 @@ def make_sticks(tmp, args):
     (source / "pictures/lamp.bin").write_bytes(os.urandom(BIG))
     ext4, _ = file_system(tmp, source, VOLUME_MIB)
     fat, exfat = tmp / "fat.part", tmp / "exfat.part"
-    for image, tool in ((fat, ["mkfs.fat", "-F", "32", "-n", "PHOTOS"]), (exfat, ["mkfs.exfat", "-L", "Camera"])):
+    for image, tool in ((fat, ["mkfs.fat", "-F", "32", "-n", "PHOTOS"]), (exfat, ["mkfs.exfat"])):
         subprocess.run(["truncate", "-s", f"{VOLUME_MIB}M", image], check=True)
         subprocess.run([*tool, image], check=True, stdout=subprocess.DEVNULL)
-    write_disk(tmp / "fill.img", [(fat, WINDOWS), (exfat, WINDOWS), (ext4, LINUX)])
+    subprocess.run(["exfatlabel", exfat, "Camera"], check=True, stdout=subprocess.DEVNULL)
+    # The file service of CranOS takes its Linux kernel from the first ext4 volume.
+    kernel = tmp / "kernels"
+    (kernel / "boot").mkdir(parents=True)
+    shutil.copyfile(args.kernel, kernel / "boot/vmlinuz-linux-lts")
+    kernels = file_system(tmp, kernel, VOLUME_MIB)
+    write_disk(tmp / "fill.img", [(fat, WINDOWS), (exfat, WINDOWS), kernels, (ext4, LINUX)])
 
     def fill(p):
         start(p.client)
         parts = json.loads(p.client.get("/storage/service")[0])["partitions"]
-        vols = {part["fs"]: part["vol"] for part in parts if not part["esp"]}
-        for fs in ("vfat", "exfat"):
+        vols = {part["part"]: part["vol"] for part in parts if not part["esp"]}
+        for target in (1, 2):
             for item in ("shopping list.txt", "pictures"):
-                p.change("copy", f"/{vols['ext4']}/{item}", to=f"/{vols[fs]}")
+                p.change("copy", f"/{vols[4]}/{item}", to=f"/{vols[target]}")
         turns_off(p.client, p.log, lambda: p.d.post("/poweroff", {}))
 
     boot(tmp, args, tmp / "fill.img", fill, name="fill")
@@ -221,10 +233,10 @@ def same_big_file(tmp, *paths):
         assert digest(out) == digest(tmp / "source/pictures/lamp.bin"), path
 
 
-def use_stick(p, vol, title, target):
+def use_stick(p, vol, target):
     """What a person does with a stick."""
     p.look_into(vol, "shopping list.txt")
-    assert p.rows() == ["pictures", "shopping list.txt"] or "lost+found" in p.rows(), p.rows()
+    assert set(p.rows()) - {"lost+found"} == {"pictures", "shopping list.txt"}, p.rows()
     p.click("shopping list.txt")
     p.wait(lambda: p.says(TEXT), "the window does not show the text of the file")
     # The clipboard takes a file to another disk.
@@ -240,6 +252,7 @@ def files_case(tmp, args, images):
     def exercise(p):
         open_files(p)
         assert not p.sticks(), p.sticks()
+        assert p.places()[-1] == "files:trash", p.places()
         vol = p.plug("PHOTOS", images["PHOTOS"], 1)
         stick = p.stick(vol)
         assert stick["fs"] == "vfat" and not stick["open"], stick
@@ -248,12 +261,15 @@ def files_case(tmp, args, images):
         p.look_into(vol, "pictures")
         print(f"  the stick opened after {time.monotonic() - begin:.1f} s", flush=True)
         p.d.screen("files-stick")
-        use_stick(p, vol, "PHOTOS", "docs")
-        for op, more in (("trash", {}), ("rename", {"name": "other.txt"})):
-            print(f"  {op}: {p.refused(op, f'/{vol}/shopping list.txt', **more)}", flush=True)
-        p.refused("new_folder", f"/{vol}", name="mine")
-        p.refused("copy", "/vol0/docs/report.txt", to=f"/{vol}")
+        assert p.places() == ["files:place:vol0", "files:place:esp0", f"files:place:{vol}", "files:place:ram", "files:trash"], p.places()
+        use_stick(p, vol, "docs")
+        row = f"/{vol}/shopping list.txt"
+        for op, path, more in (("trash", row, {}), ("rename", row, {"name": "other.txt"}), ("new_folder", f"/{vol}", {"name": "mine"}),
+                               ("copy", "/vol0/docs/report.txt", {"to": f"/{vol}"})):
+            why = p.refused(op, path, **more)
+            assert why == "CranOS cannot change files on PHOTOS yet. You can copy files from it.", (op, why)
         p.open(f"{vol}:/pictures", "lamp.bin")
+        p.d.screen("files-folder")
         p.eject(vol, "PHOTOS")
         p.wait(lambda: p.rows() and "lamp.bin" not in p.rows(), "the window stays in the stick")
         p.d.screen("files-ejected")
@@ -265,7 +281,7 @@ def files_case(tmp, args, images):
             p.change("new_folder", "/vol0", name=name)
             p.write(f"/vol0/{name}/keep.txt", "keep")
             vol = p.plug(title, images[title], 1, bus=bus)
-            use_stick(p, vol, title, name)
+            use_stick(p, vol, name)
             if title == "Camera":
                 # A stick without an eject.
                 p.machine.pull(title)
@@ -281,10 +297,12 @@ def files_case(tmp, args, images):
             p.look_into(vol, "shopping list.txt")
         # Two volumes of one stick have one file service.
         assert p.stick(left)["ready"] and p.stick(right)["ready"]
-        p.eject(right, "Right")
+        p.eject(right, "LEFT and Right")
         assert f"files:place:{left}" not in p.shown(), "the other volume of the stick stays"
         p.machine.pull("two")
         print("PASS Both volumes of one stick open and leave together", flush=True)
+        # The disk has all changes only after a shutdown.
+        turns_off(p.client, p.log, lambda: p.d.post("/poweroff", {}))
 
     boot(tmp, args, person_disk(tmp), exercise, name="files")
     same_big_file(tmp, *(f"/{name}/pictures/lamp.bin" for name in ("docs", "camera", "backup")))
@@ -371,11 +389,10 @@ def pull_case(tmp, args, images):
 
 
 def many_case(tmp, args, images):
-    copies = []
-    for number in range(5):
-        image = tmp / f"many{number}.img"
+    copies = [tmp / f"many{number}.img" for number in range(5)]
+    for image in copies:
         shutil.copyfile(images["PHOTOS"], image)
-        copies.append(image)
+    subprocess.run(["fatlabel", "-r", copies[4]], check=True, stdout=subprocess.DEVNULL)
 
     def exercise(p):
         open_files(p)
@@ -383,8 +400,8 @@ def many_case(tmp, args, images):
             p.machine.plug(f"many{number}", image, number)
         sticks = p.wait(lambda: len(p.sticks()) == 5 and p.sticks(), f"five sticks do not appear: {p.sticks()}")
         vols = sorted(stick["vol"] for stick in sticks.values())
-        # Five sticks with one name get a number.
-        assert vols == [f"usb{n}" for n in range(1, 6)] and "PHOTOS (3)" in sticks, sticks
+        assert vols == [f"usb{n}" for n in range(1, 6)], sticks
+        assert set(sticks) == {"PHOTOS", "PHOTOS (2)", "PHOTOS (3)", "PHOTOS (4)", "USB Stick 67 MB"}, sticks
         p.d.screen("files-many")
         for vol in vols[:4]:
             p.serves(vol)
@@ -393,6 +410,8 @@ def many_case(tmp, args, images):
         p.d.screen("files-fifth")
         for vol in vols[:4]:
             assert p.text(f"/{vol}/shopping list.txt") == TEXT, vol
+        # The service of the disks inside the computer has its place beside four sticks.
+        start(p.client)
         assert p.text("/vol0/docs/report.txt") == "the report"
         title = next(title for title, stick in sticks.items() if stick["vol"] == vols[1])
         p.eject(vols[1], title)

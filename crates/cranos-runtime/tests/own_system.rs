@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 /// The places in an installed Linux system that hold a kernel, a driver, a program or a personal file.
 const PLACES: [&str; 9] = ["/boot/", "vmlinuz", "initramfs", "/lib/modules", "/lib/firmware", "/usr/", "/lib64/", "/opt/", "/home/s"];
 
-/// The readers that still exist. Each line names its step in point 104 of issue 415.
-const LEFT: [(&str, &str); 3] = [
+/// The lines that may name such a place. A step belongs to point 104 of issue 415.
+const LEFT: [(&str, &str); 5] = [
+    // This folder is inside the image with the graphics driver.
+    ("cranos-kernel/src/ring0.rs", "usr/lib/firmware/nvidia"),
     // Until the image with the graphics driver has its own kernel (steps B and C).
     ("cranos-kernel/src/svm.rs", "vol0:/boot/vmlinuz-linux-lts"),
-    // Until CranOS brings the firmware of the Wi-Fi card and the shaders (step D).
+    // Until CranOS brings the firmware of the Wi-Fi card, the names of devices and the shaders (step D).
     ("cranos-kernel/src/wifi/firmware.rs", "/lib/firmware"),
+    ("cranos-kernel/src/hwids.rs", "/usr/share/"),
     ("cranos-kernel/src/wgpu_custom.rs", "vol0:/boot/cranpose_sm75_pack.crnp"),
 ];
 
@@ -27,13 +30,13 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
 }
 
 /// The texts of a line of source that name a place in an installed Linux system.
-fn places(line: &str) -> Vec<&str> {
-    // The addresses of the HTTP server start with a slash too.
+fn places(line: &str) -> Vec<String> {
+    // Addresses of the HTTP server, and the first line of a script that runs in a container.
+    let others = ["/boot/entries", "/boot/slots", "/boot/last_crash", "/boot/arm_b", "/boot/promote", "/boot/clear_b", "#!/usr/bin/bash"];
     let texts = line.split('"').skip(1).step_by(2);
-    let addresses = ["/boot/entries", "/boot/slots", "/boot/last_crash", "/boot/arm_b", "/boot/promote", "/boot/clear_b"];
     texts
+        .map(|text| others.iter().fold(text.to_owned(), |text, other| text.replace(other, "")))
         .filter(|text| PLACES.iter().any(|place| text.contains(place)))
-        .filter(|text| !addresses.contains(text))
         .collect()
 }
 
@@ -72,7 +75,7 @@ fn the_search_finds_a_path_of_a_linux_system() {
     ] {
         assert_eq!(places(line).len(), 1, "{line}");
     }
-    for line in [r#"path_base == "/boot/slots""#, r#"open("vol0:/cranos/gpu-service.img")"#, "a / b /usr/ c"] {
+    for line in [r##"let script = "#!/usr/bin/bash\necho""##, r#"path_base == "/boot/slots""#, r#"open("vol0:/cranos/gpu-service.img")"#, "a / b /usr/ c"] {
         assert!(places(line).is_empty(), "{line}");
     }
 }

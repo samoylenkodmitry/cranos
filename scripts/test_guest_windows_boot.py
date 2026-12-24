@@ -42,6 +42,9 @@ WAYLAND_DISPLAY=twins-0 /mnt/twins {arguments}
 
 # Both programs run in one guest. Its display server listens before they start.
 SHARED = """#!/bin/bash
+# A child of the program must die from SIGPIPE even though the supervisor ignores it.
+(kill -PIPE "$BASHPID")
+[[ $? == 141 ]] || exit 1
 exec /mnt/twins {arguments}
 """
 
@@ -979,7 +982,9 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
-        subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
+        # NO_GPU_GROUP needs the supervisor under test, even with an older cached image.
+        subprocess.run(["cc", "-O2", "-static", HERE / "linux_app/cranos_zygote.c", "-ldl", "-o", group],
+                       check=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
             **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,

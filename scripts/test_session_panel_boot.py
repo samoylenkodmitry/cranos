@@ -149,10 +149,14 @@ def renewed(client, log_path, capture):
     print("PASS the same image with the tools of the EFI closes its programs without a click", flush=True)
 
 
-if __name__ == "__main__":
-    run(__doc__, [("keep", "Keeps")], question, allow_reboot=True)
+def run_shared(exercise, own_tools):
     programs = [("sums+share=pair", "Sums"), ("taxes+share=pair", "Taxes")]
     scripts = {"sums": SUMS.format(x=40), "taxes": SUMS.format(x=500)}
-    for exercise, own_tools in (signal_only, True), (renewed, False):
-        run(__doc__, programs, exercise, scripts, bridge_source=older_bridge, x11=True, own_tools=own_tools,
-            allow_reboot=True, cpus=4)
+    run(__doc__, programs, exercise, scripts, bridge_source=older_bridge, x11=True, own_tools=own_tools,
+        allow_reboot=True, cpus=4)
+
+
+if __name__ == "__main__":
+    run(__doc__, [("keep", "Keeps")], question, allow_reboot=True)
+    run_shared(signal_only, True)
+    run_shared(renewed, False)

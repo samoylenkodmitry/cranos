@@ -90,12 +90,12 @@ def without_a_zone(port, capture):
     d.screen("first-program")
     d.click(d.center(hint))
     wait(lambda: d.controls(tag="installer:search"), "the App Installer is closed")
-    print("PASS A computer without programs names the way to the first one", flush=True)
+    d.press(tag="bar:notices")
+    d.control(window="__notices", label="No Messages")
+    d.press(tag="bar:notices")
+    print("PASS A computer without programs names the way to the first one, until the person is there", flush=True)
 
-    # The person removes the message. A new look at the disks does not bring it back.
-    d.press(tag="bar:notices")
-    d.press(tag="notices:clear")
-    d.press(tag="bar:notices")
+    # A new look at the disks does not bring the message back.
     d.press(tag="settings:apps")
     d.press(tag="apps:rescan")
     time.sleep(10)
@@ -103,7 +103,7 @@ def without_a_zone(port, capture):
     assert not any("Choose your first program" in c["label"] for c in d.controls(window="__notices"))
     d.press(tag="bar:notices")
     d.press(tag="settings:general")
-    print("PASS The message stays away after the person removed it", flush=True)
+    print("PASS The message comes once after a start", flush=True)
 
     # The question comes once at each start.
     d.post("/config", {"time_zone": None})

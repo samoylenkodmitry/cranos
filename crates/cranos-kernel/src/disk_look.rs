@@ -10,7 +10,7 @@ use crate::system_config::{self, StorageSnapshot};
 use crate::ui::UiShared;
 use crate::ui_kit::counted;
 use crate::vr_games::{self, DiscoveredVrGame};
-use crate::{app_registry, cpu, fat32, lock_screen, system_ui};
+use crate::{app_registry, cpu, desktop, fat32, lock_screen, system_ui};
 
 static LOOK: SpinMutex<Look<(app_registry::Found, Vec<DiscoveredVrGame>, StorageSnapshot)>> = SpinMutex::new(Look::new());
 /// The person asked for the programs and gets their number.
@@ -65,10 +65,19 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
 }
 
 /// Names the first step on a computer without programs, once after each start. Nobody sees it behind the
-/// lock screen.
+/// lock screen. A person at the App Installer already knows the way, so the message does not cover the page.
 fn lead_to_first_program(shared: &Rc<RefCell<UiShared>>) {
-    if NO_PROGRAM.load(Ordering::Relaxed) && !lock_screen::is_shown() && !LED.swap(true, Ordering::Relaxed) {
-        let mut s = shared.borrow_mut();
+    if !NO_PROGRAM.load(Ordering::Relaxed) || lock_screen::is_shown() {
+        return;
+    }
+    let mut s = shared.borrow_mut();
+    let at_installer = s.desktop.is_visible(desktop::AppId::Triage) && s.system_tab == system_ui::SystemTab::Installer;
+    let first = !LED.swap(true, Ordering::Relaxed);
+    if at_installer {
+        if s.desktop.notices.list.answered(system_ui::INSTALLER) {
+            s.notify();
+        }
+    } else if first {
         let text = "Choose your first program in App Installer.";
         s.desktop.notices.list.ask(text, system_ui::INSTALLER, cpu::now_nanos());
         s.notify();

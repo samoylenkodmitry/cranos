@@ -139,8 +139,12 @@ def shared_guest(client, log_path, capture):
     d.press(tag="dock:container:desktop/fine")
     d.types("a key for the other program")
     d.button("open")
+    # The desktop starts it with X11 in the same guest, and this image has no Xwayland.
+    d.wait("the start in the same guest", lambda: "Stuck did not start: Xwayland" in d.toast())
+    assert len(d.get("/vm/window")["sessions"]) == 1 and not d.panels(), d.panels()
+    d.wait("no message", lambda: not d.toast())
+    spawn("stuck")
     both()
-    assert not d.panels(), d.panels()
     d.key("h")
     d.quit_menu()
     d.force()

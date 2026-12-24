@@ -9,8 +9,8 @@ normal: both programs and a window of CranOS come back at their places, after a 
   restart. The check box in the question of a restart turns this off.
 power: the power fails after the memory is on the disk and before the list is there. It also fails in
   the next start, after the list is empty. No program opens by itself. A click brings its old state back.
-stale: the boot disk takes no write, so the list stays there. A person opens a program. Its old state
-  must not come back a second time.
+stale: the boot disk takes no write at the start, so the list stays there. A person opens a program. Its
+  old state must not come back a second time.
 full: the disk has no place for the memory. "Cancel" brings the programs back from the RAM. "Shut Down
   Anyway" starts them new.
 room: the disk has a place for one program. The person reads which memory leaves it, also when this
@@ -368,6 +368,8 @@ def stale(pc):
         d.told("CranOS cannot write to its boot disk, so it did not reopen your programs. "
                "Their memory is still saved.")
         d.screen("list-stays")
+        # The tool that opens a program writes a file too. The old list stays on the disk.
+        esp.fail.clear()
         by_hand(d, "notes", "Typed abc")
         d.type("Typed abc", "d")
 

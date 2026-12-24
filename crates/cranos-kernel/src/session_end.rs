@@ -18,7 +18,7 @@ use crate::live_window::{self, Running};
 use crate::net::RemoteEnd;
 use crate::sync::SpinMutex;
 use crate::ui::UiAction;
-use crate::{app_installer, storage_bridge, svm_uefi, tools, zygote_bridge};
+use crate::{app_installer, file_ops, storage_bridge, svm_uefi, tools, zygote_bridge};
 
 static STATE: SpinMutex<SessionEnd> = SpinMutex::new(SessionEnd::new());
 /// Copies of the state for a caller that holds other locks.
@@ -39,6 +39,7 @@ const READ_NS: u64 = 5_000_000_000;
 /// The surface of a guest is the number of its program. These have no surface.
 const COMPILER: u64 = u64::MAX;
 const WINDOWS: u64 = u64::MAX - 1;
+const FILES: u64 = u64::MAX - 2;
 const INSTALL: u64 = 1 << 63;
 /// This bit and the numbers of the surface and of the launch: one program of a shared guest.
 const ONE_OF: u64 = 1 << 62;
@@ -411,6 +412,7 @@ fn stop(id: u64) {
         WINDOWS => {
             svm_uefi::request_stop();
         }
+        FILES => file_ops::stop_all(),
         id if id & INSTALL != 0 => {
             if let Err(why) = app_installer::cancel_install(id & !INSTALL) {
                 crate::kprintln!("[session] {why}");
@@ -439,6 +441,9 @@ fn programs() -> Vec<Program> {
     }
     if svm_uefi::is_running() {
         out.push(without_window(WINDOWS, "Windows".into(), Way::Request));
+    }
+    if file_ops::is_busy() {
+        out.push(without_window(FILES, "The change in Files".into(), Way::Nothing));
     }
     if tools::is_building() && out.iter().all(|program| program.id != COMPILER) {
         out.push(without_window(COMPILER, "The compiler".into(), Way::Nothing));

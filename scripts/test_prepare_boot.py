@@ -54,6 +54,12 @@ def make_program(tmp, name, body):
     image = GuestImage(root)
     image.base(tmp)
     image.calculator()
+    for tool in ("vfs_ro", "net"):
+        source = Path(__file__).resolve().parent / f"linux_app/{tool}.c"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", source, "-o", tmp / tool], check=True)
+        image.binary(tmp / tool, tool)
+    for mark in ("cran-vfs-ro-v1", "cran-vfs-daemon-v1"):
+        image.write(f"etc/{mark}", "1\n")
     write_xcalc_app(root, name, "#%02x%02x%02x" % COLORS[name], "540x580+285+60", body)
     path = tmp / f"{name}.img"
     with path.open("wb") as out:

@@ -104,7 +104,7 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
             break;
         }
         let shared = shared.clone();
-        Banner(name, place, move || {
+        Banner(name.into(), place, move || {
             let (shared, id) = (shared.clone(), text.id);
             let hide = Action::new(move || {
                 let mut s = shared.borrow_mut();

@@ -9,6 +9,10 @@
 #ifndef CRANOS_DISKSTATS_PATH
 #define CRANOS_DISKSTATS_PATH "/proc/diskstats"
 #endif
+// The file "inflight" of a disk has the reads and the writes on their way.
+#ifndef CRANOS_BLOCK_DIR
+#define CRANOS_BLOCK_DIR "/sys/class/block"
+#endif
 // vfs_ro counts the start and the end of each change in a folder of the host here. The number is odd
 // while a change is on its way.
 #ifndef CRANOS_VFS_CHANGES_PATH
@@ -35,12 +39,18 @@ static inline int count_writes(uint64_t *count) {
     }
     file = fopen(CRANOS_DISKSTATS_PATH, "r");
     if (file) {
-        char line[512];
+        char line[512], disk[64], path[320];
         while (fgets(line, sizeof(line), file)) {
-            if (sscanf(line, "%*s %*s %*s %*s %*s %*s %*s %llu %*s %*s %*s %llu", &done, &now) == 2) {
-                *count += done;
-                busy |= now != 0;
+            if (sscanf(line, "%*s %*s %63s %*s %*s %*s %*s %llu %*s %*s %*s %llu", disk, &done, &now) != 3) continue;
+            // This number has reads too. A program that only reads has nothing to save.
+            snprintf(path, sizeof(path), "%s/%s/inflight", CRANOS_BLOCK_DIR, disk);
+            FILE *inflight = fopen(path, "r");
+            if (inflight) {
+                if (fscanf(inflight, "%*u %llu", &now) != 1) now = 0;
+                fclose(inflight);
             }
+            *count += done;
+            busy |= now != 0;
         }
         fclose(file);
     }

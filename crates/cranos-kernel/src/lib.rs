@@ -8,6 +8,7 @@ mod ahci;
 mod app_installer;
 mod app_registry;
 mod audio;
+mod blk_channel;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -2543,7 +2544,7 @@ fn kernel_main(
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     // The panel of a restart on the screen.
-    let mut end_view = None;
+    let mut end_panels = Vec::new();
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
@@ -3160,12 +3161,13 @@ fn kernel_main(
                                     s.notify();
                                 }
                             }
-                            "close" => {
+                            "close" | "quit" => {
                                 if let Some(id) = app_opt {
+                                    let close = if act == "quit" { live_window::quit } else { live_window::close };
+                                    let stays = id == desktop::AppId::Guest
+                                        && live_window::close_and_show_next(live_window::surface(), close);
                                     let mut s = shared.borrow_mut();
-                                    if id != desktop::AppId::Guest
-                                        || !live_window::close_and_show_next(live_window::surface())
-                                    {
+                                    if !stays {
                                         s.desktop.close(id);
                                     }
                                     s.notify();
@@ -4323,7 +4325,8 @@ fn kernel_main(
                     let next = match asked {
                         Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
                         None if session_end::is_active() => {
-                            Some(UiAction::EndAnyway).filter(|_| !delete_was_held && session_end::panel_was_read())
+                            let next = UiAction::EndAnyway(session_end::SESSION);
+                            Some(next).filter(|_| !delete_was_held && session_end::panel_was_read())
                         }
                         None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
                     };
@@ -5864,9 +5867,11 @@ fn kernel_main(
                         shared.borrow_mut().notify();
                     }
                 }
-                UiAction::CloseGuest(surface) => {
+                action @ (UiAction::CloseGuest(surface) | UiAction::QuitGuest(surface)) => {
+                    let quits = matches!(action, UiAction::QuitGuest(_));
+                    let close = if quits { live_window::quit } else { live_window::close };
                     let front = surface == live_window::surface();
-                    let stays = live_window::close_and_show_next(surface);
+                    let stays = live_window::close_and_show_next(surface, close);
                     let mut s = shared.borrow_mut();
                     if front && !stays {
                         s.desktop.close(desktop::AppId::Guest);
@@ -5888,6 +5893,8 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
+                UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close(id);
@@ -6542,8 +6549,8 @@ fn kernel_main(
                     }
                     s.notify();
                 }
-                UiAction::CancelEnd => session_end::cancel(),
-                UiAction::EndAnyway => session_end::anyway(),
+                UiAction::CancelEnd(panel) => session_end::cancel(panel),
+                UiAction::EndAnyway(panel) => session_end::anyway(panel),
             }
         }
 
@@ -7111,7 +7118,13 @@ fn kernel_main(
         }
 
         // Only a completed input pass after startup may certify this boot.
-        live_window::poll_pending_closes(cpu::now_nanos());
+        for surface in live_window::poll_pending_closes(cpu::now_nanos()) {
+            // The program can show a question now. The next pass opens the common window for it.
+            if live_window::focus_surface(surface) {
+                shared.borrow_mut().notify();
+            }
+        }
+        session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
             kprintln!("[cranos] Clean teardown and {how}...");
@@ -7121,9 +7134,9 @@ fn kernel_main(
             }
             cpu::finish(goal);
         }
-        let view = session_end::view();
-        if view != end_view {
-            end_view = view;
+        let panels = session_end::panels();
+        if panels != end_panels {
+            end_panels = panels;
             shared.borrow_mut().notify();
         }
         if certify_trial && deferred.is_none() {

@@ -63,12 +63,13 @@ enum State {
     None,
     Sending { number: u64, save: Save, ticket: RpcTicket, until_ns: u64 },
     Watched(u64),
+    /// The service did not watch the folder at the last try.
+    Refused,
 }
 
 struct Home {
     id: Binding,
     folder: Folder,
-    label: String,
     state: State,
 }
 
@@ -88,8 +89,18 @@ pub enum Watch {
 pub enum Kept {
     /// The number goes into the copy and the request goes to the service.
     Valid(Request),
-    /// Nobody watched the folder. The text is for the person.
-    Worthless(String),
+    /// Nobody watched the folder.
+    Worthless,
+}
+
+/// The end of the wait for one watch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Watched {
+    pub save: Save,
+    /// The service watches the folder, so a copy has a use.
+    pub ok: bool,
+    /// Nobody waits for the reply of this ticket any more.
+    pub left: Option<RpcTicket>,
 }
 
 /// The running programs with a home folder.
@@ -101,8 +112,8 @@ impl Homes {
         Self(Vec::new())
     }
 
-    pub fn open(&mut self, id: Binding, folder: Folder, label: &str) {
-        self.0.push(Home { id, folder, label: String::from(label), state: State::None });
+    pub fn open(&mut self, id: Binding, folder: Folder) {
+        self.0.push(Home { id, folder, state: State::None });
     }
 
     /// The program ended. The service forgets a watch that led to no copy. Nobody waits for the reply
@@ -111,7 +122,7 @@ impl Homes {
         let i = self.0.iter().position(|h| h.id == id)?;
         let home = self.0.swap_remove(i);
         let (number, ticket) = match home.state {
-            State::None => return None,
+            State::None | State::Refused => return None,
             State::Sending { number, ticket, .. } => (number, Some(ticket)),
             State::Watched(number) => (number, None),
         };
@@ -125,7 +136,7 @@ impl Homes {
             return Watch::Ready;
         };
         match &mut home.state {
-            State::None => Watch::Send(home.request(STEP_WATCH, number)),
+            State::None | State::Refused => Watch::Send(home.request(STEP_WATCH, number)),
             State::Sending { save: first, .. } => {
                 first.exit_after |= save.exit_after;
                 Watch::Wait
@@ -142,29 +153,42 @@ impl Homes {
         }
     }
 
+    /// The request of [`Self::watch`] could not leave.
+    pub fn refused(&mut self, surface: u64) {
+        if let Some(home) = self.0.iter_mut().find(|h| h.id.surface == surface) {
+            home.state = State::Refused;
+        }
+    }
+
+    /// False after a refusal. True for a program without a home folder.
+    pub fn can_watch(&self, surface: u64) -> bool {
+        self.0.iter().all(|h| h.id.surface != surface || h.state != State::Refused)
+    }
+
     pub fn is_waiting(&self) -> bool {
         self.0.iter().any(|h| matches!(h.state, State::Sending { .. }))
     }
 
-    /// Returns the orders whose watch has an answer or waits too long. `answer` looks for the status
+    /// Returns the watches with an answer and those that wait too long. `answer` looks for the status
     /// of one ticket. A watch without an answer in time is worthless, because a change can be ahead
-    /// of it. Its ticket comes back, because nobody waits for the reply any more.
+    /// of it.
     pub fn poll(
         &mut self,
         now_ns: u64,
         mut answer: impl FnMut(RpcTicket) -> Option<i16>,
-    ) -> Vec<(Save, Option<RpcTicket>)> {
-        let mut orders = Vec::new();
+    ) -> Vec<Watched> {
+        let mut ends = Vec::new();
         for home in &mut self.0 {
             let State::Sending { number, save, ticket, until_ns } = home.state else { continue };
             let status = answer(ticket);
             if status.is_none() && now_ns < until_ns {
                 continue;
             }
-            home.state = if status == Some(STATUS_OK) { State::Watched(number) } else { State::None };
-            orders.push((save, status.is_none().then_some(ticket)));
+            let ok = status == Some(STATUS_OK);
+            home.state = if ok { State::Watched(number) } else { State::Refused };
+            ends.push(Watched { save, ok, left: status.is_none().then_some(ticket) });
         }
-        orders
+        ends
     }
 
     /// The program stands still and the desktop copies its memory. `None` is a program without a home
@@ -172,10 +196,7 @@ impl Homes {
     pub fn keep(&mut self, surface: u64) -> Option<Kept> {
         let home = self.0.iter_mut().find(|h| h.id.surface == surface)?;
         let State::Watched(number) = home.state else {
-            let label = &home.label;
-            return Some(Kept::Worthless(alloc::format!(
-                "{label} starts fresh next time. CranOS could not watch its files."
-            )));
+            return Some(Kept::Worthless);
         };
         home.state = State::None;
         Some(Kept::Valid(home.request(STEP_KEEP, number)))

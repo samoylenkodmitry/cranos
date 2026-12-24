@@ -316,6 +316,19 @@ fn a_program_that_comes_back_needs_no_click() {
 }
 
 #[test]
+fn a_program_that_cannot_be_kept_after_all_runs_on() {
+    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: true })]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Save(1)]);
+    // The storage service cannot watch its folder, so a copy has no use.
+    desk.program(1).way = Way::Snapshot { kept: false };
+    assert_eq!(desk.wait(100, 0), []);
+    let view = desk.view();
+    assert!(view.lines[0].contains("cannot ask it to end") && view.cancel, "{view:?}");
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+}
+
+#[test]
 fn a_program_that_shows_its_first_window_after_the_request_is_saved() {
     let mut desk = Desk::new(&[(1, "Old", ASKS)]);
     desk.program(1).open = false;
@@ -441,4 +454,84 @@ fn a_remote_request_reports_a_failed_disk() {
         desk.end.outcome(),
         &Outcome::OutOfTime(vec!["The volume Data did not save every change.".into()])
     );
+}
+
+/// One program that a person quits.
+fn quit(way: Way) -> Desk {
+    let mut desk = Desk::new(&[(1, "Notes", way)]);
+    desk.disks = Disks::Clean;
+    desk
+}
+
+#[test]
+fn a_program_quits_without_a_panel() {
+    let mut desk = quit(ASKS);
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(2, 0), [Step::End(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+    desk.ends(1);
+    assert_eq!(desk.wait(1, 0), [Step::Finish(Goal::Quit)]);
+}
+
+#[test]
+fn a_program_with_a_question_gets_time_for_the_answer() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    assert_eq!(desk.wait(8, 0), []);
+    let view = desk.view();
+    assert_eq!((view.title.as_str(), view.cancel, view.anyway), ("Notes", true, Some("Force Quit")));
+    assert!(view.lines[0].contains("your answer in its window"));
+    // The person answered "Cancel" in the window. No force and no new request follows.
+    assert_eq!(desk.wait(100, 0), [Step::GoOn(1)]);
+    assert!(!desk.end.is_active());
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+}
+
+#[test]
+fn force_quit_needs_a_click() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.wait(8, 0);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+    assert_eq!((desk.view().cancel, desk.view().anyway), (false, None));
+    // The guest gets its time to save, also when it needs longer than the wish to quit lives.
+    assert_eq!(desk.wait(100, 0), []);
+    assert_eq!(desk.view().anyway, Some("Force Quit"));
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+
+    let mut hangs = quit(ASKS);
+    hangs.begin(Goal::Quit, Origin::Person);
+    hangs.wait(10, 1);
+    assert!(hangs.view().lines[0].contains("does not answer"));
+    hangs.end.anyway(hangs.now);
+    assert_eq!(hangs.wait(1, 1), [Step::Write(1)]);
+    assert!(hangs.view().lines[0].contains("time to write its files"));
+    // It stays silent. The first click was enough.
+    assert_eq!(hangs.wait(30, 1), [Step::Stop(1)]);
+}
+
+#[test]
+fn a_program_that_takes_no_request_needs_the_person_at_once() {
+    let mut desk = quit(Way::Snapshot { kept: false });
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), []);
+    assert!(desk.view().lines[0].contains("loses the unsaved work"));
+    assert!(desk.end.cancel().is_empty() && !desk.end.is_active());
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+    assert_eq!(desk.end.view(desk.now), None);
+}
+
+#[test]
+fn a_guest_that_still_saves_is_not_forgotten() {
+    let mut desk = quit(ASKS);
+    desk.begin(Goal::Quit, Origin::Person);
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(100, 0), [Step::End(1)]);
+    assert!(desk.end.is_active());
+    assert_eq!(desk.view().anyway, Some("Force Quit"));
 }

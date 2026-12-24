@@ -2,6 +2,7 @@
 use crate::service::{INVALID, Identity, Result};
 use alloc::vec::Vec;
 
+pub mod gaps;
 pub mod mic;
 pub mod mixer;
 pub mod player;

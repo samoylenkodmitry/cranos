@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Choose the CI jobs of a pull request from its changed files.
 
-The kernel, the applications and the boot tests do not read the folders in GUEST.
+The kernel, the applications and the boot tests do not read the folders in GUEST. The kernel holds
+the guest tools, so their sources select its jobs too.
 An unknown file selects every job. A push to main always runs every job.
 """
 import json
@@ -35,14 +36,29 @@ def job_scripts():
     return found
 
 
+def guest_tools():
+    """Return each file that goes into the guest tools of the EFI."""
+    folder = ROOT / "scripts/linux_app"
+    builder = folder / "guest_tools.py"
+    names = set(re.findall(r"[\w.]+", builder.read_text()))
+    todo = {builder, folder / "build.py"} | {folder / name for name in names | {f"{name}.c" for name in names}}
+    found = set()
+    while todo:
+        path = todo.pop().resolve()
+        if path not in found and path.is_file():
+            found.add(path)
+            todo |= {path.parent / name for name in re.findall(r'^#include "(.+)"', path.read_text(), re.M)}
+    return {str(path.relative_to(ROOT)) for path in found}
+
+
 def plan(files, draft=False):
-    used = job_scripts()
+    used, tools = job_scripts(), guest_tools()
 
     def guest_only(name):
         test = re.fullmatch(r"scripts/(test_\w+)\.py", name)
         # A removed script can no longer show which job used it.
         unused = test and test[1] not in used and (ROOT / name).is_file()
-        return name.startswith(GUEST) or name.endswith(".md") or bool(unused)
+        return name not in tools and (name.startswith(GUEST) or name.endswith(".md") or bool(unused))
 
     efi = not files or not all(map(guest_only, files))
     return {"efi": efi, "boot": efi and not draft, "gpu": not files or any(f.startswith(GPU) for f in files)}
@@ -57,7 +73,10 @@ def self_test():
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
         (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
         (["scripts/test_removed_boot.py"], kernel), (["scripts/test_base_template_boot.py", "scripts/test_old_name.py"], kernel),
-        (["scripts/linux_app/cranos_init.c", "scripts/test_base_template_boot.py"], host),
+        (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], host),
+        (["scripts/linux_app/launch.sh"], kernel), (["scripts/linux_app/wl_headless.c"], kernel),
+        (["scripts/linux_app/open_file_stage.h"], kernel), (["scripts/linux_app/guest_tools.py"], kernel),
+        (["scripts/gpu_service/display_frame.h"], every),
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], kernel),
         (["docs/audio.md", "README.md"], host), ([".github/workflows/cranos.yml"], every),
         (["scripts/gpu_service/build.py"], {**host, "gpu": True}),

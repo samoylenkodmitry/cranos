@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{
     Badge, ButtonKind, ContentBar, CursorText, EmptyState, Group, GroupRow, IconButton, Label, Note, PageTitle,
-    PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar, Switch,
-    TextArea, TextField, ToggleButton, Toolbar,
+    ProgramRow, PushButton, ResultRow, SectionTitle, Segments, Separator, Sidebar, SidebarHeader, SidebarRow, StatusBar,
+    Switch, TextArea, TextField, ToggleButton, Toolbar,
 };
 use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;
@@ -822,7 +822,8 @@ fn sessions(state: &Rc<ContainersState>, shared: &Shared) {
             let name = st.names.get(session.index).map_or("Linux", String::as_str);
             let kind = if session.saved { "Saved" } else { "Temporary" };
             let (sh, session) = (Rc::clone(&sh), session.clone());
-            GroupRow(name.into(), format!("{kind}, session {}", session.surface), move || {
+            let icon = crate::program_icons::icon(Some(session.index), name);
+            ProgramRow(icon, name.into(), format!("{kind}, session {}", session.surface), move || {
                 let resume = act(&sh, UiAction::SelectGuest(session.from, session.surface));
                 let tag = format!("guest:resume:{}", session.surface);
                 PushButton(tag, "Show".into(), ButtonKind::Primary, true, resume);
@@ -845,7 +846,8 @@ fn catalog(state: &Rc<ContainersState>, shared: &Shared) {
                 (false, true) => "Saved home",
                 (false, false) => "Temporary",
             };
-            GroupRow(c.name.clone(), detail.into(), move || {
+            let icon = crate::program_icons::icon(Some(c.index), &c.name);
+            ProgramRow(icon, c.name.clone(), detail.into(), move || {
                 let (key, enabled) = (c.key.clone(), !c.at_start);
                 let at_start = crate::system_config::ConfigChange::SetBootOnStart {
                     app: cranos_runtime::system_config::BootApp::Container(key),

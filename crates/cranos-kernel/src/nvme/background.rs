@@ -15,7 +15,7 @@ type Result<T> = core::result::Result<T, &'static str>;
 type Reply = Arc<OnceLock<Result<Vec<u8>>>>;
 const PAGE: usize = 4096;
 /// A new request waits this long for the recovery of the controller.
-const WAIT: u64 = 5_000_000_000;
+pub const WAIT: u64 = 5_000_000_000;
 pub(super) const COMMAND_LIMIT: u64 = 5_000_000_000;
 /// A drive with a full write cache can need several seconds.
 const FLUSH_LIMIT: u64 = 10_000_000_000;
@@ -186,6 +186,11 @@ pub(crate) fn poll() -> bool {
     BUSY.store(busy, Ordering::Release);
     NEXT_STEP.store(next, Ordering::Release);
     completed
+}
+
+/// A disk works on a command of this queue.
+pub(crate) fn is_busy() -> bool {
+    BUSY.load(Ordering::Acquire)
 }
 
 /// The controller has no completion interrupt. Check fast transfers before

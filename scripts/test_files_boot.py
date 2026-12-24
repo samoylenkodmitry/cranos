@@ -84,6 +84,26 @@ def exercise(port, capture):
     wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
     print("PASS A file opens with the keyboard and closes with Escape", flush=True)
 
+    # The menu of a row belongs to this row, and it opens at the pointer.
+    other = next(name for name in names() if name != "NOTE.TXT")
+    d.press(tag=f"files:item:{other}")
+    wait(lambda: shown()[f"files:item:{other}"]["selected"], "a click selects no row")
+    point = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1], button=1))
+    wait(lambda: "files:menu:open" in shown(), "the menu has no Open")
+    row = shown()["files:menu:open"]
+    assert abs(row["x"] - point[0]) < 40 and 0 <= row["y"] - point[1] < 40, (point, row)
+    # Return and Space do not reach the list behind the menu.
+    for code in ("Enter", " "):
+        key(code)
+        time.sleep(1)
+        assert "files:menu:open" in shown() and "files:list" not in shown(), f"{code!r} went to the list behind the menu"
+    d.press(tag="files:menu:open")
+    wait(lambda: "files:list" in shown() and any("walrus" in c["label"] for c in d.controls()), "Open shows another file")
+    key("Escape")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not bring the list back")
+    print("PASS The menu of a row opens at the pointer and opens the file of this row", flush=True)
+
     # The app for a kind of file is a choice of the user, and the standard app returns.
     def default():
         return d.get("/intents?path=" + quote(path, safe=""))["default"]
@@ -99,8 +119,65 @@ def exercise(port, capture):
     wait(lambda: default() == before, "the standard app does not return")
     print("PASS Open With stores a default app and takes it back", flush=True)
 
+    # The Tab key brings the ring to the button. Its menu opens at the button, not at the pointer.
+    d.press(tag="files:item:NOTE.TXT")
+    d.post("/input", dict(type="mouse", action="move", x=8, y=700))
+    for _ in range(60):
+        key("Tab")
+        ring = next((c for c in d.controls() if c["focused"]), None)
+        if ring and ring["tag"] == "files:open-with":
+            break
+    else:
+        raise AssertionError(("the Tab key does not reach the button", ring))
+    key("Enter")
+    wait(lambda: "files:default" in shown() or any(tag.startswith("files:always:") for tag in shown()), "Return opens no menu")
+    d.screen("files-key-menu")
+    left = min(c["x"] for tag, c in shown().items() if tag.startswith("files:always:"))
+    top = min(c["y"] for tag, c in shown().items() if tag.startswith("files:always:"))
+    assert abs(left - ring["x"]) < 60 and 0 < top - ring["y"] < 200, (ring, left, top)
+    key("Escape")
+    wait(lambda: not any(tag.startswith("files:always:") for tag in shown()), "Escape does not close the menu")
+    # A click after the key opens the menu at the pointer again.
+    x, y = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=x, y=y, button=1))
+    row = wait(lambda: shown().get("files:menu:open"), "the right button opens no menu after a key")
+    assert abs(row["x"] - x) < 40 and 0 <= row["y"] - y < 40, (x, y, row)
+    key("Escape")
+    wait(lambda: "files:menu:open" not in shown(), "Escape does not close the menu of the item")
+    print("PASS The menu of a button opens at the button when a key pressed it", flush=True)
+
+    # Nobody can change the boot volume. Its menu shows the commands in gray, with the reason.
+    code, reply = client.post_json("/desktop", {"action": "files_change", "op": "access", "path": path})
+    access = json.loads(reply)
+    assert code == 200 and access["writable"] is False and access["reason"], (code, reply)
+    point = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1], button=1))
+    wait(lambda: "files:menu:trash" in shown(), "a right click opens no menu")
+    d.screen("files-item-menu")
+    rows = {tag: c["enabled"] for tag, c in shown().items() if tag.startswith("files:menu:")}
+    assert rows == {"files:menu:open": True, "files:menu:rename": False, "files:menu:trash": False}, rows
+    key("Escape")
+    wait(lambda: "files:menu:trash" not in shown(), "Escape does not close the menu")
+    for code in ("Delete", "F2"):
+        key(code)
+        wait(lambda: shown().get("files:notice", {}).get("label") == access["reason"], f"{code} does not say why nothing happens")
+        key("Escape")
+        wait(lambda: "files:notice" not in shown(), "Escape does not close the message")
+    code, reply = client.post_json("/desktop", {"action": "files_change", "op": "trash", "path": path})
+    if code == 200:
+        change = json.loads(reply)["id"]
+        ask = {"action": "files_change", "op": "status", "id": change}
+        state = wait(lambda: (now := json.loads(client.post_json("/desktop", ask)[1]))["state"] in ("done", "failed") and now,
+                     "the change does not end")
+        assert state["state"] == "failed", state
+    assert "files:name" not in shown() and "NOTE.TXT" in names(), "a key changed the boot volume"
+    print("PASS A volume that nobody can change shows the reason", flush=True)
+
     # Without an index the search offers to build one. Then it finds the text of the file.
     assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
+    # Return goes to the search field, because it is newer than the ring of this button.
+    key("Tab")
+    assert wait(lambda: next((c for c in d.controls() if c["focused"]), None), "the Tab key gives no focus")["clickable"]
     d.post("/input", dict(type="key", code="f", ctrl=True))
     wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
     d.post("/input", dict(type="text", text="walrus"))
@@ -114,6 +191,12 @@ def exercise(port, capture):
     wait(lambda: "files:hit:0" in shown(), "Escape does not return to the matches")
     key("Escape")
     wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not return to the folder")
+    d.press(tag="files:item:NOTE.TXT")
+    d.post("/input", dict(type="key", code="f", ctrl=True))
+    wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
+    key("Up")
+    wait(lambda: d.get("/desktop")["active_input"] == "none", "an arrow key does not go from the search field to the list")
+    wait(lambda: not shown()["files:item:NOTE.TXT"]["selected"], "the arrow key does not move the selection")
     print("PASS The search builds its index and opens a match", flush=True)
 
     # Hidden files stay hidden until the menu shows them.

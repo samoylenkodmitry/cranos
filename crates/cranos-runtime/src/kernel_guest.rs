@@ -371,7 +371,7 @@ fn write_memory_region(
     write_u64_le(ram, gpa + offset_of!(MemoryRegion, start) as u64, start)?;
     write_u64_le(ram, gpa + offset_of!(MemoryRegion, len) as u64, len)?;
     write_u32_le(ram, gpa + offset_of!(MemoryRegion, kind) as u64, kind as u32)?;
-    write_u32_le(ram, gpa + offset_of!(MemoryRegion, _pad) as u64, 0)?;
+    write_u32_le(ram, gpa + offset_of!(MemoryRegion, note) as u64, 0)?;
     Ok(())
 }
 

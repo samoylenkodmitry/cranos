@@ -277,6 +277,7 @@ pub enum InputTarget {
     ChatDraft,
     KiwixQuery,
     FilesSearch,
+    FilesName,
     EditorBody,
     EditorName,
     WebQuery,
@@ -294,6 +295,7 @@ impl InputTarget {
             Self::ChatDraft => "chat_draft",
             Self::KiwixQuery => "kiwix_query",
             Self::FilesSearch => "files_search",
+            Self::FilesName => "files_name",
             Self::EditorBody => "editor_body",
             Self::EditorName => "editor_name",
             Self::WebQuery => "web_query",
@@ -623,6 +625,7 @@ impl DesktopState {
 
     pub fn open_launcher(&mut self) {
         self.launcher = Some(crate::launcher::LauncherState::default());
+        crate::program_icons::retry();
     }
 
     pub fn toggle_clipboard(&mut self) {
@@ -1172,7 +1175,7 @@ impl TerminalUiState {
     }
 }
 
-fn sort_dir_entries(entries: &mut [FsDirEntry]) {
+pub fn sort_dir_entries(entries: &mut [FsDirEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -1434,7 +1437,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
     for name in crate::dock_ui::program_names(d) {
         out.push_str(&alloc::format!(",\"{name}\""));
     }
-    out.push_str("],\"windows\":[");
+    let pictures: Vec<String> = crate::program_icons::names().iter().map(|name| alloc::format!("\"{name}\"")).collect();
+    out.push_str(&alloc::format!("],\"pictures\":[{}],\"windows\":[", pictures.join(",")));
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];
         if i > 0 {

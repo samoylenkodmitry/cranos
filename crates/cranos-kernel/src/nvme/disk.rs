@@ -36,6 +36,11 @@ pub fn read_bytes_phys(index: usize, offset: u64, dst_phys: u64, len: usize) -> 
     controller.read_bytes_phys(nsid, sector, offset, dst_phys, len)
 }
 
+/// The controller can still finish a lost command, or it starts again.
+pub fn is_recovering(index: usize) -> bool {
+    locate(index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
+}
+
 /// A disk in use by a filesystem, a guest or a store that keeps state between its requests.
 ///
 /// A controller reset can drop the write cache of the drive. A disk that left the slot can come
@@ -80,9 +85,8 @@ impl OpenDisk {
         self.client.needs_flush()
     }
 
-    /// The controller can still finish a lost command, or it starts again.
     pub(crate) fn is_recovering(&self) -> bool {
-        locate(self.index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
+        is_recovering(self.index)
     }
 
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<()> {

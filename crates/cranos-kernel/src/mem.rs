@@ -2,7 +2,12 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_boot_info::bad_memory::{self, BadPages, Range};
 use cranos_boot_info::{BootInfo, MemoryKind};
+use cranos_runtime::memory_check::{Area, BLOCK, MIN_BLOCK};
+
+use crate::memory_check;
+use crate::sync::SpinMutex;
 
 const PAGE_SIZE: usize = 4096;
 // Keep 4 KiB page allocations on `large_free` so freed page tables and Ring-3 pages coalesce
@@ -46,13 +51,16 @@ struct FreeNode {
 
 mod large;
 
+const MAX_REGIONS: usize = 128;
+
 struct Region {
+    start: usize,
     cur: usize,
     end: usize,
 }
 
 struct HeapInner {
-    regions: [Region; 128],
+    regions: [Region; MAX_REGIONS],
     region_count: usize,
     total_bytes: usize,
     allocated_bytes: usize,
@@ -63,7 +71,7 @@ struct HeapInner {
 impl HeapInner {
     const fn new() -> Self {
         Self {
-            regions: [const { Region { cur: 0, end: 0 } }; 128],
+            regions: [const { Region { start: 0, cur: 0, end: 0 } }; MAX_REGIONS],
             region_count: 0,
             total_bytes: 0,
             allocated_bytes: 0,
@@ -75,15 +83,65 @@ impl HeapInner {
     fn add_region(&mut self, start: usize, end: usize) {
         let aligned_start = (start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let aligned_end = end & !(PAGE_SIZE - 1);
-        if aligned_end <= aligned_start + PAGE_SIZE || self.region_count >= self.regions.len() {
+        if aligned_end <= aligned_start || self.region_count >= self.regions.len() {
             return;
         }
         self.regions[self.region_count] = Region {
+            start: aligned_start,
             cur: aligned_start,
             end: aligned_end,
         };
         self.region_count += 1;
-        self.total_bytes += aligned_end - aligned_start;
+    }
+
+    /// Makes one region of the memory below and above a bad range, so that one bad page does not split
+    /// the large region. Returns `false` when the range has no free memory at one side.
+    fn join(&mut self, hole: Range) -> bool {
+        let regions = &self.regions[..self.region_count];
+        let below = regions.iter().position(|r| r.end == hole.start() as usize);
+        let above = regions.iter().position(|r| r.cur == hole.end() as usize);
+        let (Some(below), Some(above)) = (below, above) else {
+            return false;
+        };
+        self.regions[below].end = self.regions[above].end;
+        self.region_count -= 1;
+        self.regions.swap(above, self.region_count);
+        true
+    }
+
+    /// Takes a page out of the memory that no allocation has reached yet.
+    fn cut_region(&mut self, page: usize) -> bool {
+        let Some(at) = self.regions[..self.region_count]
+            .iter()
+            .position(|r| r.cur <= page && page + PAGE_SIZE <= r.end)
+        else {
+            return false;
+        };
+        let above = Region { start: page + PAGE_SIZE, cur: page + PAGE_SIZE, end: self.regions[at].end };
+        let below = page - self.regions[at].cur;
+        if self.region_count < self.regions.len() {
+            // The upper part follows directly. The regions after it keep their order.
+            self.regions[at].end = page;
+            self.regions[at + 1..=self.region_count].rotate_right(1);
+            self.regions[at + 1] = above;
+            self.region_count += 1;
+        } else if below >= above.end - above.cur {
+            self.regions[at].end = page;
+        } else {
+            self.regions[at] = above;
+        }
+        true
+    }
+
+    /// Takes a page out of use. Returns `false` when an allocation holds it.
+    fn cut(&mut self, page: usize) -> bool {
+        self.cut_region(page) || unsafe { self.large_free.cut(page) }
+    }
+
+    /// Ends a check of memory from the free list. Headers can move into that memory.
+    unsafe fn take_large(&mut self, size: usize, align: usize) -> *mut u8 {
+        memory_check::take_back_listed();
+        unsafe { self.large_free.take(size, align) }
     }
 
     fn bump_raw(&mut self, size: usize, align: usize) -> *mut u8 {
@@ -99,6 +157,7 @@ impl HeapInner {
                 && next <= r.end
                 && next <= max_addr
             {
+                memory_check::take_back(r.cur as u64, next as u64);
                 r.cur = next;
                 self.allocated_bytes += size;
                 return aligned as *mut u8;
@@ -134,7 +193,7 @@ impl HeapInner {
             let chunk_size = if cls <= 1024 { 64 * 1024 } else { 16 * 1024 };
             let mut chunk = self.bump_raw(chunk_size, PAGE_SIZE);
             if chunk.is_null() {
-                chunk = unsafe { self.large_free.take(chunk_size, PAGE_SIZE) };
+                chunk = unsafe { self.take_large(chunk_size, PAGE_SIZE) };
             }
             if chunk.is_null() {
                 return null_mut();
@@ -155,7 +214,7 @@ impl HeapInner {
         let eff_align = align.max(PAGE_SIZE);
         let alloc_size = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
-        let reused = unsafe { self.large_free.take(alloc_size, eff_align) };
+        let reused = unsafe { self.take_large(alloc_size, eff_align) };
         if reused.is_null() {
             self.bump_raw(alloc_size, eff_align)
         } else {
@@ -239,10 +298,24 @@ fn guest_ram() -> std::sync::MutexGuard<'static, Option<FramePool>> {
         let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
         let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
         if base != 0 && cap > 0 {
-            *guard = Some(FramePool::new(base, cap));
+            let mut pool = FramePool::new(base, cap);
+            for range in HELD.lock().ranges() {
+                for page in (range.start()..range.end()).step_by(PAGE_SIZE) {
+                    pool.retire_frame(page, 0);
+                }
+            }
+            pool.place_models();
+            *guard = Some(pool);
         }
     }
     guard
+}
+
+/// The bad pages that the loader kept away from everybody.
+static HELD: SpinMutex<BadPages> = SpinMutex::new(BadPages::new(0));
+
+pub fn held_bad_pages() -> BadPages {
+    *HELD.lock()
 }
 
 #[cfg(feature = "wgpu-custom")]
@@ -265,16 +338,48 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
 
     // Keep low 2 MiB untouched for legacy/AP trampoline/ACPI tables.
     const MIN_HEAP_ADDR: u64 = 2 * 1024 * 1024;
+    const SMALL: usize = 64 * 1024;
+    // A small piece at a bad page joins its neighbors below.
+    let at_bad_page = |r: &cranos_boot_info::MemoryRegion| {
+        let is_near = |bad: &cranos_boot_info::MemoryRegion| bad.start == r.start + r.len || bad.start + bad.len == r.start;
+        regions.iter().any(|bad| bad.note == bad_memory::NOTE && is_near(bad))
+    };
     for r in regions {
         if r.kind != MemoryKind::Usable {
             continue;
         }
-        let start = r.start.max(MIN_HEAP_ADDR);
-        let end = r.start.saturating_add(r.len);
-        if end > start + 64 * 1024 {
-            inner.add_region(start as usize, end as usize);
+        let start = r.start.max(MIN_HEAP_ADDR) as usize;
+        let end = r.start.saturating_add(r.len) as usize;
+        if end > start + SMALL || (end > start && at_bad_page(r)) {
+            inner.add_region(start, end);
         }
     }
+
+    let mut held = HELD.lock();
+    let mut holes = [Range::default(); bad_memory::MAX_RANGES];
+    let mut hole_count = 0;
+    for r in regions.iter().filter(|r| r.note == bad_memory::NOTE) {
+        for page in (r.start..r.start + r.len).step_by(PAGE_SIZE) {
+            held.add(page);
+        }
+    }
+    for &range in held.ranges() {
+        if inner.join(range) {
+            holes[hole_count] = range;
+            hole_count += 1;
+        }
+    }
+    drop(held);
+    // Small pieces are not worth a region.
+    let mut kept = 0;
+    for i in 0..inner.region_count {
+        if inner.regions[i].end - inner.regions[i].cur >= SMALL {
+            inner.regions.swap(kept, i);
+            kept += 1;
+        }
+    }
+    inner.region_count = kept;
+    inner.total_bytes = inner.regions[..kept].iter().map(|r| r.end - r.cur).sum();
 
     // Sort regions largest-first so big contiguous allocations succeed immediately.
     for i in 0..inner.region_count {
@@ -324,6 +429,13 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
         }
     }
 
+    // The pages in the memory of the guests come out of use with the frames of the pool.
+    for hole in &holes[..hole_count] {
+        for page in (hole.start()..hole.end()).step_by(PAGE_SIZE) {
+            inner.cut_region(page as usize);
+        }
+    }
+
     let stats = MemoryStats {
         total_bytes: inner.total_bytes,
         allocated_bytes: inner.allocated_bytes,
@@ -367,13 +479,20 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     if base == 0 || cap == 0 {
         return Err("no model arena reserved (insufficient RAM)");
     }
-    let guests = guest_ram();
+    let mut guests = guest_ram();
+    if let Some(pool) = guests.as_mut()
+        && MODEL_ARENA_USED.load(Ordering::Acquire) == 0
+    {
+        pool.place_models();
+    }
     let limit = guests.as_ref().map_or(cap, FramePool::model_limit_bytes);
     if size_bytes > limit {
         return Err("model exceeds available physical RAM arena");
     }
+    let start = base + guests.as_ref().map_or(0, FramePool::model_offset) as u64;
+    memory_check::take_back(start, start + size_bytes as u64);
     MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
-    Ok(base)
+    Ok(start)
 }
 
 /// Append dense KV storage to the session's reservation. Firmware-preloaded
@@ -385,11 +504,14 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
 pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
     let guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
+    let offset = guests.as_ref().map_or(0, FramePool::model_offset);
+    let (base, capacity) = (base + offset as u64, capacity - offset);
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
     let limit = guests.as_ref().map_or(capacity, FramePool::model_limit_bytes);
     let vm = capacity.saturating_sub(limit);
     let range = cranos_runtime::dense_kv_range(used, elements, capacity, vm)
         .ok_or("insufficient model arena for dense KV cache")?;
+    memory_check::take_back(base + range.start as u64, base + range.end as u64);
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
     drop(guests);
     let ptr = (base as usize + range.start) as *mut u16;
@@ -411,7 +533,9 @@ pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, ContiguousLease), &'s
         return Err("no physical arena for micro-VM");
     };
     let lease = pool.reserve_contiguous(MODEL_ARENA_USED.load(Ordering::Acquire), size_bytes)?;
-    Ok((pool.base_hpa() + lease.offset() as u64, lease))
+    let start = pool.base_hpa() + lease.offset() as u64;
+    memory_check::take_back(start, start + lease.bytes() as u64);
+    Ok((start, lease))
 }
 
 pub fn vm_arena_accessible(lease: ContiguousLease) -> bool {
@@ -447,7 +571,9 @@ pub fn next_sparse_vm_id() -> SparseVmId {
 pub fn alloc_sparse_guest_frame(vm_id: SparseVmId) -> Option<u64> {
     let mut guests = guest_ram();
     let pool = guests.as_mut()?;
-    pool.alloc_sparse_frame(vm_id, MODEL_ARENA_USED.load(Ordering::Acquire))
+    let frame = pool.alloc_sparse_frame(vm_id, MODEL_ARENA_USED.load(Ordering::Acquire))?;
+    memory_check::take_back(frame, frame + BLOCK);
+    Some(frame)
 }
 
 /// Returns one reclaimed 2 MiB physical frame back to the unified frame pool.
@@ -510,6 +636,7 @@ pub fn free_arena_range() -> Option<(u64, usize)> {
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
     let vm_used = vm_arena_used_bytes();
     if base != 0 && cap >= (16 << 20) && used == 0 && vm_used == 0 {
+        memory_check::take_back(base, base + cap as u64);
         Some((base, cap))
     } else {
         None
@@ -609,4 +736,69 @@ pub unsafe fn zero_bytes_fast(dst: *mut u8, len: usize) {
     } else if len > 0 {
         unsafe { core::ptr::write_bytes(dst, 0, len) };
     }
+}
+
+/// The memory that a check goes over. Allocations hold parts of it.
+pub fn check_areas() -> std::vec::Vec<Area> {
+    let mut areas = std::vec::Vec::with_capacity(MAX_REGIONS + 1);
+    let (base, cap) = model_arena_cap_range();
+    ALLOCATOR.lock.lock();
+    let inner = unsafe { &*ALLOCATOR.inner.get() };
+    // The vector has its memory already. An allocation under this lock would wait for itself.
+    for r in &inner.regions[..inner.region_count] {
+        areas.push(Area { start: r.start as u64, end: r.end as u64, guests: false });
+    }
+    ALLOCATOR.lock.unlock();
+    if cap > 0 {
+        areas.push(Area { start: base, end: base + cap as u64, guests: true });
+    }
+    areas
+}
+
+fn in_arena(address: u64) -> bool {
+    let (base, cap) = model_arena_cap_range();
+    (base..base + cap as u64).contains(&address)
+}
+
+/// Finds the first part of `start..end` that nobody uses and gives it to `claim` before anybody else
+/// can get it. The part stays free. Each grant of memory calls [`memory_check::take_back`] first. The
+/// last value tells that the part comes from the list of returned memory.
+pub fn claim_free(start: u64, end: u64, claim: impl FnOnce(u64, u64, bool)) -> Option<(u64, u64)> {
+    if in_arena(start) {
+        let guests = guest_ram();
+        let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+        let free = guests.as_ref().is_some_and(|pool| pool.has_free_frame(start, used));
+        return free.then(|| {
+            claim(start, end, false);
+            (start, end)
+        });
+    }
+    let least = MIN_BLOCK as usize;
+    let (from, to) = (start as usize, end as usize);
+    ALLOCATOR.lock.lock();
+    let inner = unsafe { &*ALLOCATOR.inner.get() };
+    let returned = unsafe { inner.large_free.part(from, to, least) }.map(|(a, b)| (a, b, true));
+    let new = inner.regions[..inner.region_count].iter().find_map(|r| {
+        let (a, b) = (from.max(r.cur.next_multiple_of(PAGE_SIZE)), to.min(r.end));
+        (a + least <= b).then_some((a, b, false))
+    });
+    let part = returned.or(new).map(|(a, b, listed)| {
+        claim(a as u64, b as u64, listed);
+        (a as u64, b as u64)
+    });
+    ALLOCATOR.lock.unlock();
+    part
+}
+
+/// Takes a page with a wrong word out of use. In the memory of the guests its whole frame goes, until
+/// the next start. Returns `false` when somebody uses the page now.
+pub fn retire_page(page: u64) -> bool {
+    if in_arena(page) {
+        let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+        return guest_ram().as_mut().is_some_and(|pool| pool.retire_frame(page, used));
+    }
+    ALLOCATOR.lock.lock();
+    let cut = unsafe { (*ALLOCATOR.inner.get()).cut(page as usize) };
+    ALLOCATOR.lock.unlock();
+    cut
 }

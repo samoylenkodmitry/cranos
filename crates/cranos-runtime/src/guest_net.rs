@@ -224,6 +224,11 @@ fn transport(p: &[u8]) -> u16 {
     finish(sum(&p[12..20]) + p[9] as u32 + (p.len() - 20) as u32 + sum(&p[20..]))
 }
 
+/// Returns true for a packet of the guest to one other computer. Its sender waits for an answer.
+pub fn wants_answer(p: &[u8]) -> bool {
+    packet(p) && p[12..16] == CLIENT && p[16] < 224
+}
+
 // Accept only complete IPv4 datagrams. Ethernet padding is stripped by the caller.
 fn packet(p: &[u8]) -> bool {
     if !(28..=MTU).contains(&p.len())
@@ -586,6 +591,15 @@ mod tests {
         checksums(&mut r);
         r
     }
+    #[test]
+    fn a_question_to_one_computer_wants_an_answer() {
+        assert!(wants_answer(&data(UDP, LINK.dns, 53)) && wants_answer(&data(TCP, PEER, 443)));
+        // A search for printers in the local network.
+        assert!(!wants_answer(&data(UDP, [224, 0, 0, 251], 5353)));
+        assert!(!wants_answer(&data(UDP, [255; 4], 67)));
+        assert!(!wants_answer(&response(&data(TCP, PEER, 443))));
+    }
+
     #[test]
     fn extra_ports_preserve_peer_addresses_and_require_a_matching_lease() {
         let range = Ports::new(27015, 27050);

@@ -411,19 +411,20 @@ def run_in_app_image(unpacked_app: Path, program: str, work: Path, open_file_rel
 
     runner = (
         'set -eu\n'
-        'unpacked="$1"; guest="$2"; program="$3"; open_file="$4"\n'
+        'unpacked="$1"; guest="$2"; program="$3"; open_file="$4"; chroot_bin="$5"\n'
         'mount --bind "$unpacked" "$guest/mnt"\n'
         'mount -o remount,ro,bind "$guest/mnt"\n'
         'mount --bind "$unpacked/usr" "$guest/usr"\n'
         'mount -o remount,ro,bind "$guest/usr"\n'
         'mount -t proc proc "$guest/proc"\n'
         'for d in null zero urandom; do mount --bind "/dev/$d" "$guest/dev/$d"; done\n'
-        'exec chroot "$guest" /usr/bin/env -i PATH=/usr/bin:/bin '
-        'CRANOS_OPEN_FILE="$open_file" /usr/bin/bash "/mnt/apps/$program.sh"\n'
+        'exec env -i PATH=/usr/bin:/bin CRANOS_OPEN_FILE="$open_file" '
+        '"$chroot_bin" "$guest" /usr/bin/bash "/mnt/apps/$program.sh"\n'
     )
+    chroot_bin = str(linux_build.host_program("chroot"))
     proc = subprocess.run(
         ["unshare", "--map-root-user", "--mount", "--net", "--pid", "--fork",
-         "sh", "-ec", runner, "sh", str(unpacked_app), str(guest), program, open_file_rel],
+         "sh", "-ec", runner, "sh", str(unpacked_app), str(guest), program, open_file_rel, chroot_bin],
         capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 0, f"{program}.sh failed (rc={proc.returncode}): {proc.stdout}{proc.stderr}"
@@ -531,7 +532,8 @@ def main() -> None:
                 assert p.is_file() and p.stat().st_size > 0, f"missing or empty {rel} in output image"
             assert (app_tree / "cranos/bus.conf").read_bytes() == (HERE / "bus.conf").read_bytes()
             assert (app_tree / "apps/tiny-app.open").read_text(encoding="utf-8") == "text/plain\ntext/x-tiny\n"
-            assert (app_tree / image_packages.NAME).read_text(encoding="utf-8") == "tiny-app official tiny-app\n"
+            installed_list = (app_tree / image_packages.NAME).read_text(encoding="utf-8")
+            assert installed_list == "tiny-app official tiny-app\n"
             check_icon(app_tree / "apps/tiny-app.icon", (0x22, 0x66, 0xDD))
 
             stdout = run_in_app_image(app_tree, "tiny-app", base / "case-install-run")
@@ -551,7 +553,7 @@ def main() -> None:
                     "image": image_name,
                     "programs": ["tiny-app"],
                     "add": True,
-                    "installed": "tiny-app official tiny-app\n",
+                    "installed": installed_list,
                 },
                 base / "case-add",
             )

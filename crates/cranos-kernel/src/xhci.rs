@@ -26,7 +26,12 @@ use crate::kprintln;
 use crate::mem;
 use crate::pci::{self, pci_read32, pci_write32};
 
+mod storage;
 mod trb;
+pub use storage::{
+    attached_count, disk_count, disk_info, is_opening, keeps_awake, read_bytes, read_bytes_phys,
+};
+use storage::{FoundMsc, Memory, Place, Stick};
 use trb::Trb;
 
 const INTEL_XHCI_USB2PR: u8 = 0xD0;
@@ -251,6 +256,11 @@ impl TrbRing {
         fence(Ordering::SeqCst);
         trb_addr
     }
+
+    /// The place of the next entry for a command that sets the ring of an endpoint.
+    fn here(&self) -> u64 {
+        (self.phys + (self.enq as u64) * 16) | u64::from(self.cycle)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,7 +353,6 @@ pub struct UsbDeviceInfo {
     pub endpoints: Vec<(u8, u8, u16, u8)>,
 }
 
-const MSC_BOUNCE_BYTES: usize = 65_536;
 const ADB_BOUNCE_BYTES: usize = 65_536;
 const ADB_OUT_DMA_OFFSET: u64 = 32_768;
 const ADB_IN_XFER_BYTES: u32 = 4096;
@@ -484,50 +493,6 @@ struct NcmDevice {
     tx_errors: u32,
     in_halted: bool,
     out_halted: bool,
-}
-
-/// Metadata for an attached USB Mass Storage (Bulk-Only Transport) logical unit.
-#[derive(Clone, Debug)]
-pub struct UsbDiskInfo {
-    pub controller_pci: (u8, u8, u8),
-    pub port: u8,
-    pub route: u32,
-    pub vendor_product: String,
-    pub sector_size: usize,
-    pub total_sectors: u64,
-}
-
-struct UsbDisk {
-    port: u8,
-    route: u32,
-    slot_id: u8,
-    iface_num: u8,
-    in_ep: u8,
-    in_dci: u8,
-    in_mps: u16,
-    out_ep: u8,
-    out_dci: u8,
-    out_mps: u16,
-    ep0_ring: TrbRing,
-    in_ring: TrbRing,
-    out_ring: TrbRing,
-    cmd_buf_phys: u64,
-    bounce_phys: u64,
-    next_tag: u32,
-    err_logs: u8,
-    sector_size: usize,
-    total_sectors: u64,
-    vendor_product: String,
-}
-
-struct FoundMsc {
-    iface_num: u8,
-    bulk_in_ep: u8,
-    bulk_in_mps: u16,
-    bulk_in_burst: u8,
-    bulk_out_ep: u8,
-    bulk_out_mps: u16,
-    bulk_out_burst: u8,
 }
 
 static NEXT_USB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -684,9 +649,7 @@ impl GenericUsbTransport for XhciGenericIo<'_> {
             self.last_xfer_trb = Some(ev);
             Some(Ok(trb_to_xfer_event(ev)))
         } else {
-            if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                self.ctrl.stash_hotplug_event(ev);
-            }
+            self.ctrl.pass_on(ev);
             Some(Err(()))
         }
     }
@@ -810,7 +773,8 @@ struct XhciController {
     evt_deq: usize,
     evt_cycle: bool,
     hid_devices: Vec<HidDevice>,
-    msc_devices: Vec<Option<UsbDisk>>,
+    sticks: Vec<Stick>,
+    stick_memory: Vec<Memory>,
     ncm_device: Option<NcmDevice>,
     adb_device: Option<AdbDevice>,
     generic_usb_devices: Vec<Option<GenericUsbDevice>>,
@@ -834,16 +798,6 @@ fn make_setup(bm_req: u8, b_req: u8, w_val: u16, w_idx: u16, w_len: u16) -> u64 
         | ((w_val as u64) << 16)
         | ((w_idx as u64) << 32)
         | ((w_len as u64) << 48)
-}
-
-struct BulkOp {
-    slot_id: u8,
-    dci: u8,
-    mps: u16,
-    buf_phys: u64,
-    total_len: usize,
-    dir_in: bool,
-    timeout_ms: u64,
 }
 
 impl XhciController {
@@ -930,7 +884,20 @@ impl XhciController {
         }
     }
 
+    /// Gives an event to its device when nobody waits for it.
+    fn pass_on(&mut self, ev: Trb) {
+        match (ev.control >> 10) & 0x3F {
+            TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
+            TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
+            TRB_TYPE_CMD_COMPLETION => self.take_stick_command(&ev),
+            _ => {}
+        }
+    }
+
     fn dispatch_transfer_event(&mut self, ev: Trb) {
+        if self.take_stick_transfer(&ev) {
+            return;
+        }
         let slot_id = ((ev.control >> 24) & 0xFF) as u8;
         let dci = ((ev.control >> 16) & 0x1F) as u8;
         let cc = (ev.status >> 24) & 0xFF;
@@ -1186,11 +1153,7 @@ impl XhciController {
         let deadline = cpu::now_nanos().saturating_add(us.saturating_mul(1000));
         while cpu::now_nanos() < deadline {
             if let Some(ev) = self.pop_event() {
-                match (ev.control >> 10) & 0x3F {
-                    TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
-                    TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
-                    _ => {}
-                }
+                self.pass_on(ev);
             } else {
                 core::hint::spin_loop();
             }
@@ -1335,22 +1298,14 @@ impl XhciController {
                 if ty == want_type && want_param.is_none_or(|p| ev.param == p) {
                     return Some(ev);
                 }
-                if ty == TRB_TYPE_TRANSFER_EVENT {
-                    if !extra_transfer(ev) {
-                        self.dispatch_transfer_event(ev);
-                    }
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
+                if ty != TRB_TYPE_TRANSFER_EVENT || !extra_transfer(ev) {
+                    self.pass_on(ev);
                 }
             } else {
                 core::hint::spin_loop();
             }
         }
         None
-    }
-
-    fn wait_event(&mut self, want_type: u32, timeout_ms: u64) -> Option<Trb> {
-        self.wait_event_timeout_with(want_type, None, timeout_ms, &mut |_| false)
     }
 
     fn send_command_cc_timeout_with(
@@ -1531,8 +1486,8 @@ impl XhciController {
                     if !extra_transfer(ev) {
                         self.dispatch_transfer_event(ev);
                     }
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
+                } else {
+                    self.pass_on(ev);
                 }
             } else {
                 core::hint::spin_loop();
@@ -1587,450 +1542,6 @@ impl XhciController {
             make_setup(0x02, 1, 0, ep_addr as u16, 0),
             None,
         );
-    }
-
-    fn bulk_transfer(&mut self, ring: &mut TrbRing, op: BulkOp) -> Result<(), u32> {
-        let ep_mps = (op.mps as usize).max(1);
-        let total_packets = op.total_len.div_ceil(ep_mps);
-        let mut buf_phys = op.buf_phys;
-        let mut done = 0usize;
-        let mut len = op.total_len;
-        let mut last_trb = 0u64;
-        let mut pushed = 0usize;
-        while len > 0 {
-            let to_64k = (0x1_0000u64 - (buf_phys & 0xFFFF)) as usize;
-            let chunk = len.min(to_64k).min(16_384);
-            let is_last = chunk == len;
-            let td_size = if is_last {
-                0u32
-            } else {
-                let xfer_pkts = (done + chunk) / ep_mps;
-                total_packets.saturating_sub(xfer_pkts).min(31) as u32
-            };
-            let status = (chunk as u32) | (td_size << 17);
-            let mut ctrl = TRB_TYPE_NORMAL << 10;
-            if !is_last {
-                ctrl |= 1 << 4; // Chain bit
-            } else {
-                ctrl |= 1 << 5; // Interrupt On Completion
-                if op.dir_in {
-                    ctrl |= 1 << 2; // ISP
-                }
-            }
-            last_trb = ring.push(buf_phys, status, ctrl);
-            buf_phys += chunk as u64;
-            done += chunk;
-            len -= chunk;
-            pushed += 1;
-        }
-        if pushed == 0 {
-            return Ok(());
-        }
-        self.ring_doorbell(op.slot_id, op.dci as u32);
-        let deadline = cpu::now_nanos().saturating_add(op.timeout_ms * 1_000_000);
-        while cpu::now_nanos() < deadline {
-            if let Some(ev) = self.pop_event() {
-                let ty = (ev.control >> 10) & 0x3F;
-                if ty == TRB_TYPE_TRANSFER_EVENT {
-                    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
-                    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
-                    if ev_slot == op.slot_id && ev_dci == op.dci {
-                        let cc = (ev.status >> 24) & 0xFF;
-                        if cc != 1 && cc != 13 {
-                            return Err(cc);
-                        }
-                        if ev.param == last_trb || ev.param == 0 {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    self.dispatch_transfer_event(ev);
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        Err(0xFF)
-    }
-
-    fn bot_reset(&mut self, disk: &mut UsbDisk) {
-        let _ = self.control_transfer(
-            disk.slot_id,
-            &mut disk.ep0_ring,
-            make_setup(0x21, 0xFF, 0, disk.iface_num as u16, 0),
-            None,
-        );
-        self.wait_us_draining(20_000);
-        self.clear_ep_halt(
-            disk.slot_id,
-            &mut disk.ep0_ring,
-            disk.in_dci,
-            disk.in_ep,
-            &mut disk.in_ring,
-        );
-        self.clear_ep_halt(
-            disk.slot_id,
-            &mut disk.ep0_ring,
-            disk.out_dci,
-            disk.out_ep,
-            &mut disk.out_ring,
-        );
-    }
-
-    fn msc_scsi_in(
-        &mut self,
-        disk: &mut UsbDisk,
-        cdb: &[u8],
-        data_phys: u64,
-        data_len: usize,
-    ) -> Result<u8, &'static str> {
-        let tag = disk.next_tag;
-        disk.next_tag = disk.next_tag.wrapping_add(1).max(1);
-        let mut cbw = [0u8; 31];
-        cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
-        cbw[4..8].copy_from_slice(&tag.to_le_bytes());
-        cbw[8..12].copy_from_slice(&(data_len as u32).to_le_bytes());
-        cbw[12] = if data_len > 0 { 0x80 } else { 0x00 };
-        cbw[13] = 0;
-        cbw[14] = cdb.len() as u8;
-        cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-        unsafe {
-            core::ptr::copy_nonoverlapping(cbw.as_ptr(), disk.cmd_buf_phys as *mut u8, 31);
-        }
-        if let Err(cc) = self.bulk_transfer(
-            &mut disk.out_ring,
-            BulkOp {
-                slot_id: disk.slot_id,
-                dci: disk.out_dci,
-                mps: disk.out_mps,
-                buf_phys: disk.cmd_buf_phys,
-                total_len: 31,
-                dir_in: false,
-                timeout_ms: 2_000,
-            },
-        ) {
-            if disk.err_logs < 8 {
-                disk.err_logs += 1;
-                kprintln!(
-                    "[xhci] USB BOT CBW err cc={:#x} slot={} dci={} op={:#x}",
-                    cc,
-                    disk.slot_id,
-                    disk.out_dci,
-                    cdb[0]
-                );
-            }
-            self.bot_reset(disk);
-            return Err("USB BOT CBW transfer failed");
-        }
-        if data_len > 0 {
-            if let Err(cc) = self.bulk_transfer(
-                &mut disk.in_ring,
-                BulkOp {
-                    slot_id: disk.slot_id,
-                    dci: disk.in_dci,
-                    mps: disk.in_mps,
-                    buf_phys: data_phys,
-                    total_len: data_len,
-                    dir_in: true,
-                    timeout_ms: 4_000,
-                },
-            ) {
-                if disk.err_logs < 8 {
-                    disk.err_logs += 1;
-                    kprintln!(
-                        "[xhci] USB BOT data err cc={:#x} slot={} dci={} len={} op={:#x}",
-                        cc,
-                        disk.slot_id,
-                        disk.in_dci,
-                        data_len,
-                        cdb[0]
-                    );
-                }
-                if cc == 6 {
-                    self.clear_ep_halt(
-                        disk.slot_id,
-                        &mut disk.ep0_ring,
-                        disk.in_dci,
-                        disk.in_ep,
-                        &mut disk.in_ring,
-                    );
-                } else {
-                    self.bot_reset(disk);
-                    return Err("USB BOT data transfer failed");
-                }
-            }
-        }
-        let csw_phys = disk.cmd_buf_phys + 64;
-        unsafe {
-            core::ptr::write_bytes(csw_phys as *mut u8, 0, 16);
-        }
-        let csw_op = BulkOp {
-            slot_id: disk.slot_id,
-            dci: disk.in_dci,
-            mps: disk.in_mps,
-            buf_phys: csw_phys,
-            total_len: 13,
-            dir_in: true,
-            timeout_ms: 2_000,
-        };
-        let mut csw_res = self.bulk_transfer(&mut disk.in_ring, csw_op);
-        if csw_res == Err(6) {
-            self.clear_ep_halt(
-                disk.slot_id,
-                &mut disk.ep0_ring,
-                disk.in_dci,
-                disk.in_ep,
-                &mut disk.in_ring,
-            );
-            csw_res = self.bulk_transfer(
-                &mut disk.in_ring,
-                BulkOp {
-                    slot_id: disk.slot_id,
-                    dci: disk.in_dci,
-                    mps: disk.in_mps,
-                    buf_phys: csw_phys,
-                    total_len: 13,
-                    dir_in: true,
-                    timeout_ms: 2_000,
-                },
-            );
-        }
-        if let Err(cc) = csw_res {
-            if disk.err_logs < 8 {
-                disk.err_logs += 1;
-                kprintln!(
-                    "[xhci] USB BOT CSW err cc={:#x} slot={} dci={} op={:#x}",
-                    cc,
-                    disk.slot_id,
-                    disk.in_dci,
-                    cdb[0]
-                );
-            }
-            self.bot_reset(disk);
-            return Err("USB BOT CSW transfer failed");
-        }
-        let csw = unsafe { core::slice::from_raw_parts(csw_phys as *const u8, 13) };
-        let sig = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
-        let got_tag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
-        let status = csw[12];
-        if sig != 0x5342_5355 || got_tag != tag || status >= 2 {
-            self.bot_reset(disk);
-            return Err("USB BOT CSW protocol error");
-        }
-        Ok(status)
-    }
-
-    fn msc_read_sectors(
-        &mut self,
-        disk: &mut UsbDisk,
-        lba: u64,
-        count: usize,
-    ) -> Result<(), &'static str> {
-        let byte_len = count.checked_mul(disk.sector_size).ok_or("USB read overflow")?;
-        if byte_len > MSC_BOUNCE_BYTES {
-            return Err("USB bounce overflow");
-        }
-        let mut cdb16 = [0u8; 16];
-        let cdb: &[u8] = if lba.saturating_add(count as u64) <= 0xFFFF_FFFF && count <= 0xFFFF {
-            cdb16[0] = 0x28;
-            cdb16[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
-            cdb16[7..9].copy_from_slice(&(count as u16).to_be_bytes());
-            &cdb16[..10]
-        } else {
-            cdb16[0] = 0x88;
-            cdb16[2..10].copy_from_slice(&lba.to_be_bytes());
-            cdb16[10..14].copy_from_slice(&(count as u32).to_be_bytes());
-            &cdb16[..16]
-        };
-        let bounce = disk.bounce_phys;
-        for attempt in 0..3 {
-            match self.msc_scsi_in(disk, cdb, bounce, byte_len) {
-                Ok(0) => return Ok(()),
-                Ok(_) if attempt < 2 => {
-                    let sense = [0x03, 0, 0, 0, 18, 0];
-                    let _ = self.msc_scsi_in(disk, &sense, bounce, 18);
-                    self.wait_us_draining(50_000);
-                }
-                _ if attempt < 2 => self.wait_us_draining(50_000),
-                _ => return Err("USB SCSI READ failed"),
-            }
-        }
-        Err("USB SCSI READ failed")
-    }
-
-    fn bind_msc(
-        &mut self,
-        route: UsbRoute,
-        speed: u32,
-        slot_id: u8,
-        dev_ctx: u64,
-        in_ctx: u64,
-        mut ep0_ring: TrbRing,
-        msc: FoundMsc,
-    ) -> ProbeOutcome {
-        let _ = self.control_transfer(
-            slot_id,
-            &mut ep0_ring,
-            make_setup(0x01, 0x0B, 0, msc.iface_num as u16, 0),
-            None,
-        );
-        let in_dci = (msc.bulk_in_ep & 0x0F) * 2 + 1;
-        let out_dci = (msc.bulk_out_ep & 0x0F) * 2;
-        if in_dci < 2 || in_dci >= 32 || out_dci < 2 || out_dci >= 32 {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::NonHid;
-        }
-        let (Some(in_ring), Some(out_ring), Some(cmd_buf_phys), Some(bounce_phys)) = (
-            TrbRing::new(),
-            TrbRing::new(),
-            mem::alloc_dma_zeroed(4096, 4096),
-            mem::alloc_dma_zeroed(MSC_BOUNCE_BYTES, 4096),
-        ) else {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
-        };
-        unsafe {
-            core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
-            core::ptr::copy_nonoverlapping(
-                dev_ctx as *const u8,
-                (in_ctx + self.ctx_size as u64) as *mut u8,
-                self.ctx_size,
-            );
-            let add_flags = 1u32 | (1u32 << in_dci) | (1u32 << out_dci);
-            let max_entries = (in_dci.max(out_dci)) as u32;
-            self.ctx_ptr(in_ctx, 0).add(1).write_volatile(add_flags);
-            let slot_c = self.ctx_ptr(in_ctx, 1);
-            let cur_d0 = slot_c.add(0).read_volatile();
-            let new_entries = ((cur_d0 >> 27) & 0x1F).max(max_entries);
-            slot_c
-                .add(0)
-                .write_volatile((cur_d0 & !(0x1F << 27)) | (new_entries << 27));
-            for (dci, ep_type, mps, burst, ring_phys) in [
-                (in_dci, 6u32, msc.bulk_in_mps as u32, msc.bulk_in_burst as u32, in_ring.phys),
-                (out_dci, 2u32, msc.bulk_out_mps as u32, msc.bulk_out_burst as u32, out_ring.phys),
-            ] {
-                let ep_c = self.ctx_ptr(in_ctx, dci as usize + 1);
-                ep_c.add(1)
-                    .write_volatile((3 << 1) | (ep_type << 3) | (burst << 8) | (mps << 16));
-                let deq = ring_phys | 1;
-                ep_c.add(2).write_volatile(deq as u32);
-                ep_c.add(3).write_volatile((deq >> 32) as u32);
-                ep_c.add(4).write_volatile(3072);
-            }
-        }
-        if self
-            .send_command(
-                in_ctx,
-                (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
-            )
-            .is_none()
-        {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
-        }
-        let mut disk = UsbDisk {
-            port: route.root_port,
-            route: route.route_string,
-            slot_id,
-            iface_num: msc.iface_num,
-            in_ep: msc.bulk_in_ep,
-            in_dci,
-            in_mps: msc.bulk_in_mps,
-            out_ep: msc.bulk_out_ep,
-            out_dci,
-            out_mps: msc.bulk_out_mps,
-            ep0_ring,
-            in_ring,
-            out_ring,
-            cmd_buf_phys,
-            bounce_phys,
-            next_tag: 1,
-            err_logs: 0,
-            sector_size: 512,
-            total_sectors: 0,
-            vendor_product: String::from("USB Storage"),
-        };
-        let inq = [0x12, 0, 0, 0, 36, 0];
-        if self.msc_scsi_in(&mut disk, &inq, bounce_phys, 36) == Ok(0) {
-            let raw = unsafe { core::slice::from_raw_parts(bounce_phys as *const u8, 36) };
-            let txt: String = raw[8..32]
-                .iter()
-                .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { ' ' })
-                .collect();
-            let trimmed = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !trimmed.is_empty() {
-                disk.vendor_product = trimmed;
-            }
-        }
-        let sense = [0x03, 0, 0, 0, 18, 0];
-        for _ in 0..6 {
-            let tur = [0x00, 0, 0, 0, 0, 0];
-            match self.msc_scsi_in(&mut disk, &tur, bounce_phys, 0) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let _ = self.msc_scsi_in(&mut disk, &sense, bounce_phys, 18);
-                }
-                Err(_) => {}
-            }
-            self.wait_us_draining(150_000);
-        }
-        let mut cap_ok = false;
-        let rc10 = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        for _ in 0..4 {
-            match self.msc_scsi_in(&mut disk, &rc10, bounce_phys, 8) {
-                Ok(0) => {
-                    let b = unsafe { core::slice::from_raw_parts(bounce_phys as *const u8, 8) };
-                    let last_lba = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-                    let blk_len = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
-                    if last_lba == 0xFFFF_FFFF {
-                        let rc16 = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0];
-                        if self.msc_scsi_in(&mut disk, &rc16, bounce_phys, 32) == Ok(0) {
-                            let b16 = unsafe { core::slice::from_raw_parts(bounce_phys as *const u8, 12) };
-                            disk.total_sectors = u64::from_be_bytes(b16[0..8].try_into().unwrap_or([0; 8])).saturating_add(1);
-                            disk.sector_size = (u32::from_be_bytes(b16[8..12].try_into().unwrap_or([0; 4])) as usize).clamp(512, 4096);
-                            cap_ok = disk.total_sectors > 0;
-                        }
-                    } else if blk_len >= 512 && blk_len <= 4096 {
-                        disk.total_sectors = (last_lba as u64) + 1;
-                        disk.sector_size = blk_len;
-                        cap_ok = true;
-                    }
-                    if cap_ok {
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    let _ = self.msc_scsi_in(&mut disk, &sense, bounce_phys, 18);
-                }
-                Err(_) => {}
-            }
-            self.wait_us_draining(150_000);
-        }
-        if !cap_ok {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
-        }
-        kprintln!(
-            "[xhci] Bound USB Mass Storage '{}' on {:02x}:{:02x}.{} port={} (slot={} speed={} mps={}/{} burst={}/{} {} GiB, bs={}B)",
-            disk.vendor_product,
-            self.pci_loc.0,
-            self.pci_loc.1,
-            self.pci_loc.2,
-            format_port(route.root_port, route.route_string),
-            slot_id,
-            speed,
-            msc.bulk_in_mps,
-            msc.bulk_out_mps,
-            msc.bulk_in_burst,
-            msc.bulk_out_burst,
-            disk.total_sectors.saturating_mul(disk.sector_size as u64) / (1024 * 1024 * 1024),
-            disk.sector_size,
-        );
-        self.msc_devices.push(Some(disk));
-        self.record_bound_slot(route, slot_id);
-        ProbeOutcome::Bound(slot_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2517,8 +2028,8 @@ impl XhciController {
                     if !extra_transfer(ev) {
                         self.dispatch_transfer_event(ev);
                     }
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
+                } else {
+                    self.pass_on(ev);
                 }
             } else {
                 core::hint::spin_loop();
@@ -2696,8 +2207,8 @@ impl XhciController {
                         continue;
                     }
                     self.dispatch_transfer_event(ev);
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
+                } else {
+                    self.pass_on(ev);
                 }
             } else {
                 self.pump_ncm_tx();
@@ -2754,8 +2265,8 @@ impl XhciController {
                         continue;
                     }
                     self.dispatch_transfer_event(ev);
-                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                    self.stash_hotplug_event(ev);
+                } else {
+                    self.pass_on(ev);
                 }
             } else {
                 self.pump_ncm_tx();
@@ -2817,11 +2328,7 @@ impl XhciController {
         let prev_count = self.hid_devices.len();
         self.hid_devices.iter().filter(|d| d.port == port).for_each(HidDevice::release_keys);
         self.hid_devices.retain(|d| d.port != port);
-        for slot_opt in &mut self.msc_devices {
-            if slot_opt.as_ref().is_some_and(|d| d.port == port) {
-                *slot_opt = None;
-            }
-        }
+        let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| stick.is_at(port)).collect();
         if self.ncm_device.as_ref().is_some_and(|d| d.port == port) {
             let route = self.ncm_device.as_ref().map_or(0, |d| d.route);
             self.ncm_device = None;
@@ -2882,6 +2389,13 @@ impl XhciController {
                 None => self.disable_slot_confirmed(dev.slot_id),
             };
             self.generic_dma_pool.release(&dev.dma_pages(), hw_stopped);
+        }
+        for stick in gone_sticks {
+            kprintln!("[xhci] Unplugged USB Mass Storage on port {}", port);
+            // The controller can still write into the memory of a slot that did not stop.
+            if disabled_slots.contains(&(stick.slot(), true)) {
+                self.stick_memory.push(stick.into_memory());
+            }
         }
         if self.hid_devices.len() != prev_count {
             kprintln!("[xhci] Unplugged USB HID device(s) on port {}", port);
@@ -2987,19 +2501,10 @@ impl XhciController {
             ep0_c.add(4).write_volatile(8);
         }
 
-        let _ = self.cmd_ring.push(
-            in_ctx,
-            0,
-            (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24),
-        );
-        self.ring_doorbell(0, 0);
-        let addr_cc = self
-            .wait_event(TRB_TYPE_CMD_COMPLETION, 500)
-            .map(|e| (e.status >> 24) & 0xFF)
-            .unwrap_or(0xFF);
-        if addr_cc != 1 {
+        let address = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24);
+        if let Err(code) = self.send_command_cc(in_ctx, address) {
             self.disable_slot(slot_id);
-            return Err(("address_device", addr_cc));
+            return Err(("address_device", code));
         }
         self.wait_us_draining(15_000);
         Ok((slot_id, ep0_ring))
@@ -3655,7 +3160,8 @@ impl XhciController {
         if found.is_empty()
             && let Some(msc) = found_msc
         {
-            return self.bind_msc(route, speed, slot_id, dev_ctx, in_ctx, ep0_ring, msc);
+            let place = Place { slot: slot_id, speed, dev_ctx, in_ctx };
+            return self.bind_msc(route, place, ep0_ring, msc);
         }
 
         let dev_meta = UsbDeviceMeta {
@@ -3987,14 +3493,11 @@ impl XhciController {
             let Some(ev) = self.pop_event() else {
                 break;
             };
-            match (ev.control >> 10) & 0x3F {
-                TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
-                TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
-                _ => {}
-            }
+            self.pass_on(ev);
         }
         self.pump_ncm_tx();
         self.pump_lights();
+        self.step_sticks();
         if scan_hotplug {
             self.recover_halted_hid();
             self.recover_halted_ncm();
@@ -4468,7 +3971,8 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
             evt_deq: 0,
             evt_cycle: true,
             hid_devices: Vec::new(),
-            msc_devices: Vec::new(),
+            sticks: Vec::new(),
+            stick_memory: Vec::new(),
             ncm_device: None,
             adb_device: None,
             generic_usb_devices: Vec::new(),
@@ -4856,107 +4360,6 @@ pub fn hid_device_count() -> usize {
             .map(|c| c.hid_devices.len())
             .sum()
     }
-}
-
-/// Returns the number of currently attached USB Mass Storage logical units.
-pub fn disk_count() -> usize {
-    unsafe {
-        (*(&raw const XHCI_CONTROLLERS))
-            .iter()
-            .flat_map(|c| c.msc_devices.iter())
-            .filter(|d| d.is_some())
-            .count()
-    }
-}
-
-/// Returns capacity and label metadata for USB disk `idx`.
-pub fn disk_info(idx: usize) -> Option<UsbDiskInfo> {
-    let mut cur = 0usize;
-    unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
-            for d in ctrl.msc_devices.iter().flatten() {
-                if cur == idx {
-                    return Some(UsbDiskInfo {
-                        controller_pci: ctrl.pci_loc,
-                        port: d.port,
-                        route: d.route,
-                        vendor_product: d.vendor_product.clone(),
-                        sector_size: d.sector_size,
-                        total_sectors: d.total_sectors,
-                    });
-                }
-                cur += 1;
-            }
-        }
-    }
-    None
-}
-
-fn with_usb_disk<R>(
-    idx: usize,
-    f: impl FnOnce(&mut XhciController, &mut UsbDisk) -> Result<R, &'static str>,
-) -> Result<R, &'static str> {
-    let mut cur = 0usize;
-    unsafe {
-        for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
-            for slot_idx in 0..ctrl.msc_devices.len() {
-                if ctrl.msc_devices[slot_idx].is_some() {
-                    if cur == idx {
-                        let mut disk = ctrl.msc_devices[slot_idx]
-                            .take()
-                            .ok_or("USB disk disconnected")?;
-                        let res = f(ctrl, &mut disk);
-                        ctrl.msc_devices[slot_idx] = Some(disk);
-                        return res;
-                    }
-                    cur += 1;
-                }
-            }
-        }
-    }
-    Err("invalid USB disk index")
-}
-
-/// Reads arbitrary bytes from attached USB Mass Storage disk `idx`.
-pub fn read_bytes(idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-    if dst.is_empty() {
-        return Ok(());
-    }
-    with_usb_disk(idx, |ctrl, disk| {
-        let ss = disk.sector_size as u64;
-        let total = disk.total_sectors.saturating_mul(ss);
-        if byte_offset.saturating_add(dst.len() as u64) > total {
-            return Err("USB read past end of disk");
-        }
-        let max_secs = (MSC_BOUNCE_BYTES / disk.sector_size).max(1);
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let cur_off = byte_offset + pos as u64;
-            let lba = cur_off / ss;
-            let head = (cur_off % ss) as usize;
-            let rem = dst.len() - pos;
-            let secs = (head + rem).div_ceil(disk.sector_size).min(max_secs);
-            ctrl.msc_read_sectors(disk, lba, secs)?;
-            let take = (secs * disk.sector_size - head).min(rem);
-            let src = unsafe {
-                core::slice::from_raw_parts((disk.bounce_phys as *const u8).add(head), take)
-            };
-            dst[pos..pos + take].copy_from_slice(src);
-            pos += take;
-        }
-        Ok(())
-    })
-}
-
-/// Streams arbitrary bytes from attached USB Mass Storage disk `idx` into physical memory.
-pub fn read_bytes_phys(
-    idx: usize,
-    byte_offset: u64,
-    dst_phys: u64,
-    len: usize,
-) -> Result<(), &'static str> {
-    let dst = unsafe { core::slice::from_raw_parts_mut(dst_phys as *mut u8, len) };
-    read_bytes(idx, byte_offset, dst)
 }
 
 /// Returns descriptor summaries for all USB devices enumerated across active xHCI root ports.

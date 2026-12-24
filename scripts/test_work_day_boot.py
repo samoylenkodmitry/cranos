@@ -383,7 +383,7 @@ def first_start(p):
         steps.picture("details")
         button = next(iter(d.controls(tag="installer:install")), None)
         told = [text for text in p.labels() if any(word in text.lower() for word in (
-            "pkgbuilder", "builder", "cannot", "not installed"))]
+            "pkgbuilder", "builder", "cannot", "not installed", "needs one more file"))]
         steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
         if button and button["enabled"]:
             d.press(tag="installer:install")
@@ -407,10 +407,25 @@ def installs(p):
             return found if found["presence"] == "ready" else None
 
         assert wait_for("look at pkgbuilder.img", builder, 60)["venus"], "it has no Venus driver"
+    def leads():
+        """Look into the list of messages for the way to the first program."""
+        d.press(tag="bar:notices")
+        texts = [c["label"] for c in d.controls(window="__notices")]
+        d.press(tag="bar:notices")
+        return any("Choose your first program" in text for text in texts)
+
     with steps("install a browser"):
+        if not p.catalog():
+            wait_for("message about the first program", leads, 30, 1)  # CranOS still looks at the disks.
+        else:
+            time.sleep(15)
+            assert not leads(), "CranOS asks for the first program although programs are there"
         browser = kept[0] or p.install(args.browser)
         steps.note(f"row: {browser}")
+        wait_for("end of the message about the first program", lambda: not leads(), 20)
     with steps("install a second program into the same container", needs=["install a browser"]):
+        if not args.second:
+            raise NotRun("no --second package")
         steps.ready()
         second = kept[1] or p.install(args.second, into=browser["label"])
         steps.note(f"row: {second}")

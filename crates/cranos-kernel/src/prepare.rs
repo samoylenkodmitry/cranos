@@ -278,7 +278,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
         full_screen: live_window::has_fullscreen_v2_window()
             || crate::svm::has_active_vr_guest()
             || crate::vr_host::is_busy(),
-        works: crate::app_installer::snapshot().active_install.is_some()
+        works: crate::app_installer::is_installing()
             || crate::tools::is_building()
             || crate::file_ops::is_busy()
             || live_window::is_starting()
@@ -402,7 +402,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
             let needed = job.wanted
                 || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
-                || crate::app_installer::snapshot().active_install.is_some()
+                || crate::app_installer::is_installing()
                 || crate::file_ops::is_busy()
                 || computer.free_places == 0
                 || job.entry.render == Some(Backend::Venus) && crate::gpu_bridge::free_client_places() == 0

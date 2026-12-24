@@ -151,7 +151,7 @@ class Test:
         return found
 
     def reports(self):
-        return re.findall(r"vm_log='REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
+        return re.findall(r"vm_log='[^']*?REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
 
     def start(self, index=0):
         self.known = len(self.reports())

@@ -92,6 +92,11 @@ if [[ ! -c /dev/dri/renderD128 ]]; then
     mknod -m 666 /dev/dri/renderD128 c 226 128
 fi
 
+# Each program has its own user in the service. The workers open the card through these files.
+for node in nvidiactl nvidia0 nvidia-modeset nvidia-uvm dri/renderD128; do
+    [[ ! -c /dev/$node ]] || chmod 666 "/dev/$node"
+done
+
 # Inventory is read-only. Never probe a different GPU just because its
 # primary node has a lower number. On nvidia-drm with fbdev=0, opening and
 # closing /dev/dri/card* triggers nvkms ownership takeover + nv_drm_lastclose(),

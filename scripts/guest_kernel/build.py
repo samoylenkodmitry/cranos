@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Build a separate, opt-in x86-64 Linux kernel for CranOS application guests."""
+"""Build the Linux kernel of the CranOS guests. `scripts/build.sh` puts it into the EFI."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -15,27 +17,14 @@ VERSION = "6.18.65"
 ARCHIVE = f"linux-{VERSION}.tar.xz"
 URL = f"https://cdn.kernel.org/pub/linux/kernel/v6.x/{ARCHIVE}"
 SHA256 = "c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d"
-VARIANTS = {
-    "app": {
-        "release": f"{VERSION}-cranos-app",
-        "config": HERE / "app.config",
-        "builtins": (
-            "virtio_mmio", "virtio_blk", "virtio_console", "virtio_gpu",
-            "ext4", "overlay", "tun", "fuse", "soundcore", "snd", "snd-timer",
-            "snd-pcm", "snd-aloop",
-        ),
-    },
-    "storage": {
-        "release": f"{VERSION}-cranos-storage",
-        "config": HERE / "storage.config",
-        "builtins": (
-            "virtio_mmio", "virtio_blk", "virtio_balloon",
-            "ext4", "ntfs3", "btrfs", "xfs", "exfat", "vfat", "f2fs", "isofs",
-        ),
-    },
-}
-RELEASE = VARIANTS["app"]["release"]
-CONFIG = VARIANTS["app"]["config"]
+CONFIG = HERE / "linux.config"
+# The images of programs have a list of built-in drivers for this name.
+RELEASE = f"{VERSION}-cranos-app"
+BUILTINS = (
+    "virtio_mmio", "virtio_blk", "virtio_console", "virtio_gpu", "virtio_balloon",
+    "overlay", "tun", "fuse", "soundcore", "snd", "snd-timer", "snd-pcm", "snd-aloop",
+    "ext4", "ntfs3", "btrfs", "xfs", "exfat", "vfat", "f2fs", "isofs",
+)
 
 
 def digest(path):
@@ -56,29 +45,24 @@ def check_config(resolved, fragment):
         raise ValueError("unexpected kernel configuration " + ", ".join(errors))
 
 
-def module_index(obj, result, release=RELEASE, builtins=VARIANTS["app"]["builtins"]):
+def module_index(obj, result):
     """Expose the built-ins for offline packaging without modifying /lib/modules."""
-    directory = result / "lib/modules" / release
+    directory = result / "lib/modules" / RELEASE
     directory.mkdir(parents=True)
     for name in ("modules.builtin", "modules.builtin.modinfo"):
         shutil.copyfile(obj / name, directory / name)
     (directory / "modules.order").touch()
-    subprocess.run(["depmod", "-b", result, release], check=True)
-    for driver in builtins:
+    subprocess.run(["depmod", "-b", result, RELEASE], check=True)
+    for driver in BUILTINS:
         value = subprocess.check_output(
-            ["modinfo", "-b", result, "-k", release, "-F", "filename", driver], text=True)
+            ["modinfo", "-b", result, "-k", RELEASE, "-F", "filename", driver], text=True)
         if value.strip() != "(builtin)":
             raise ValueError(f"expected a built-in driver for {driver}")
 
 
-def build(output, archive, jobs, variant="app"):
+def build(output, archive, jobs):
     if jobs < 1:
         raise ValueError("jobs must be positive")
-    if variant not in VARIANTS:
-        raise ValueError(f"unknown variant: {variant}")
-    spec = VARIANTS[variant]
-    cfg_path = spec["config"]
-    expected_release = spec["release"]
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"output exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -96,39 +80,62 @@ def build(output, archive, jobs, variant="app"):
         subprocess.run(["tar", "--no-same-owner", "-xf", local, "-C", root], check=True)
         obj = root / "obj"
         obj.mkdir()
-        env = dict(os.environ, ARCH="x86_64", KCONFIG_ALLCONFIG=str(cfg_path),
+        env = dict(os.environ, ARCH="x86_64", KCONFIG_ALLCONFIG=str(CONFIG),
                    KBUILD_BUILD_USER="cranos", KBUILD_BUILD_HOST="builder",
                    KBUILD_BUILD_TIMESTAMP="1970-01-01 00:00:00 UTC", KBUILD_BUILD_VERSION="1")
         make = ["make", "-s", "-C", source, f"O={obj}", f"-j{jobs}"]
         subprocess.run([*make, "alldefconfig"], env=env, check=True)
         config = obj / ".config"
-        check_config(config.read_text(), cfg_path.read_text())
-        subprocess.run([*make, "bzImage"], env=env, check=True)
+        check_config(config.read_text(), CONFIG.read_text())
+        subprocess.run([*make, "bzImage"], env=env, check=True, stdout=sys.stderr)
         kernel = obj / "arch/x86/boot/bzImage"
         release = (obj / "include/config/kernel.release").read_text().strip()
         with kernel.open("rb") as stream:
             header = stream.read(0x238)
-        if (release != expected_release or header[0x1fe:0x200] != b"\x55\xaa"
+        if (release != RELEASE or header[0x1fe:0x200] != b"\x55\xaa"
                 or header[0x202:0x206] != b"HdrS" or len(header) != 0x238 or not header[0x236] & 1):
             raise ValueError("unexpected kernel release or x86-64 boot header")
         result = root / "result"
         result.mkdir()
         shutil.copyfile(kernel, result / "bzImage")
         shutil.copyfile(config, result / "config")
-        module_index(obj, result, release=expected_release, builtins=spec["builtins"])
+        module_index(obj, result)
         metadata = {"release": release, "source": URL, "source_sha256": SHA256,
                     "config_sha256": digest(config), "kernel_sha256": digest(kernel),
                     "kernel_bytes": kernel.stat().st_size}
         (result / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        # The license of Linux asks for the source at the place of the binary.
+        kept = result / "source"
+        kept.mkdir()
+        for file in (Path(__file__).resolve(), CONFIG):
+            shutil.copyfile(file, kept / file.name)
+        local.rename(kept / ARCHIVE)
         result.rename(output)
-        print(json.dumps(metadata))
+        print(json.dumps(metadata), file=sys.stderr)
+
+
+def cached(jobs):
+    """Return the folder of the kernel for these sources. All checkouts of a person share it."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cranos/guest-kernel"
+    base.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(Path(__file__).read_bytes() + CONFIG.read_bytes()).hexdigest()[:16]
+    with (base / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (base / name).exists():
+            print("Building the Linux kernel of the guests. The next build reuses it.", file=sys.stderr)
+            build(base / name, next(base.glob(f"*/source/{ARCHIVE}"), None), jobs)
+    return base / name
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, help=f"local {ARCHIVE} instead of downloading it")
-    parser.add_argument("--out", type=Path, required=True, help="new output directory")
+    place = parser.add_mutually_exclusive_group(required=True)
+    place.add_argument("--out", type=Path, help="new output directory")
+    place.add_argument("--cached", action="store_true", help="print the folder of a shared result")
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--variant", choices=sorted(VARIANTS), default="app")
     args = parser.parse_args()
-    build(args.out, args.archive, args.jobs, variant=args.variant)
+    if args.cached:
+        print(cached(args.jobs))
+    else:
+        build(args.out, args.archive, args.jobs)

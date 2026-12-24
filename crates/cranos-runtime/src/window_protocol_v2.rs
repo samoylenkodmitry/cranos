@@ -58,12 +58,14 @@ pub const DEFAULT_SESSION_BYTE_BUDGET: usize = 128 * 1024 * 1024;
 pub const MAX_POLL_V2_QUEUE: usize = crate::surface::INPUT_LIMIT;
 
 /// Allowed `WindowMetaV2::flags` bitmask (`bits 4..31` must be zero).
-pub const META_FLAG_CSD: u32 = 1 << 0;
+/// The picture has the title bar of Windows. A Linux program never gets this flag: the desktop draws
+/// the title bar for each of them.
+pub const META_FLAG_HAS_FRAME: u32 = 1 << 0;
 pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
 pub const META_FLAG_GRAB_INPUT: u32 = 1 << 2;
 pub const META_FLAG_ANCHOR_RECT: u32 = 1 << 3;
 pub const META_FLAGS_MASK: u32 =
-    META_FLAG_CSD | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+    META_FLAG_HAS_FRAME | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
 
 /// Allowed `PresentV2::opaque_flags` bitmask (`bits 2..31` must be zero).
 pub const PRESENT_FLAG_OPAQUE: u32 = 1 << 0;
@@ -677,7 +679,7 @@ pub struct MappedSurfaceV2 {
     pub launch_id: u32,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
-    pub csd: bool,
+    pub has_frame: bool,
     pub resizable: bool,
     /// Smallest picture that the program accepts. 0 means that it did not say.
     pub min_size: (u32, u32),
@@ -881,7 +883,7 @@ impl WindowSurfaceTableV2 {
                     launch_id: meta.launch_id,
                     kind: meta.decoded_kind(),
                     modal_scope,
-                    csd: (meta.flags & META_FLAG_CSD) != 0,
+                    has_frame: (meta.flags & META_FLAG_HAS_FRAME) != 0,
                     resizable: meta.resizable(),
                     min_size: (meta.min_w, meta.min_h),
                     grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
@@ -948,7 +950,7 @@ impl WindowSurfaceTableV2 {
                 if !new_app_id.is_empty() {
                     win.app_id = new_app_id;
                 }
-                win.csd = (meta.flags & META_FLAG_CSD) != 0;
+                win.has_frame = (meta.flags & META_FLAG_HAS_FRAME) != 0;
                 win.resizable = meta.resizable();
                 win.min_size = (meta.min_w, meta.min_h);
                 win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;

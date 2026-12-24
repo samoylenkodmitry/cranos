@@ -81,10 +81,19 @@ jobs:
             ~/.cargo/registry/src
             target/release/build
             target/x86_64-cranos/release/build
+      # The job "guest-kernel" of cranos.yml fills this cache on main. Without it, build.sh compiles the kernel.
+      - name: Reuse the kernel of the guests
+        if: steps.find.outputs.run == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          path: dist/guest-kernel
       - name: Build the EFI
         if: steps.find.outputs.run == ''
         run: |
-          bash .github/scripts/install-ubuntu.sh libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
+          kernel="$PWD/dist/guest-kernel/bzImage"
+          if [ -s "$kernel" ]; then export CRANOS_GUEST_KERNEL="$kernel"; fi
+          bash .github/scripts/install-ubuntu.sh flex bison bc libelf-dev libssl-dev kmod libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
           bash scripts/build.sh
       - if: steps.find.outputs.run == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

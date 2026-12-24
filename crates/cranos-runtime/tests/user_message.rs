@@ -71,6 +71,7 @@ fn launch_failures_translate_technical_reasons_into_actionable_plain_notices() {
             "Chrome",
             "boot files",
         ),
+        ("Chrome", cranos_runtime::guest_kernel::MISSING, "Chrome", "boot files"),
         (
             "Chrome",
             "fat32 read /EFI/cranos/CRANOSBL.CPO: NotFound",

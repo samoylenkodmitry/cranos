@@ -3778,7 +3778,7 @@ impl NetStack {
             });
         } else if method == "POST" && path_base == "/vm/boot_linux" {
             let img_path = query_param(path, "path")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
             let initrd_path = query_param(path, "initrd");
             let blk_path = query_param(path, "blk");
             let mem_mib = query_param(path, "mem_mib")

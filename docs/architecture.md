@@ -166,7 +166,7 @@ sequenceDiagram
   - The way to the disk is a [job](../crates/cranos-kernel/src/vm_snapshot_store/save.rs) of the main loop. A step hashes at most 512 KiB and gives it to the drive. The index names a copy only after the flush of all its chunks. A power cut or a failed write thus leaves no half copy. The load checks each hash. A restart first completes the jobs.
   - A start of the program uses the copy in the RAM and ends the job. `GET /vm/snapshots` lists the running jobs in `saving`. The list `only_in_ram` has the closed programs that a restart starts new, for example without a `snapshots.img`.
   - A start of another program can need the memory of a copy. A copy on the disk then leaves the RAM first. The start waits up to 5 seconds for an unfinished copy. A copy without a place on the disk leaves last, and the desktop names its program. The same order applies when running guests leave less than 128 MiB free.
-  - `GET /desktop/pause` returns the longest time between two passes of the main loop since the last call. The [boot test](../scripts/test_close_copy_boot.py) uses it as a limit for a close.
+  - `GET /desktop/pause` returns the longest time between two passes of the main loop since the last call. The [boot test](../scripts/test_close_copy_boot.py) uses it as a limit for a close. `saving` is true while a changed setting is not on the boot partition yet.
 - **Hardware correctness invariants**:
   - `VMCB_EXITINTINFO` (`0x088`) is re-injected into `VMCB_EVENTINJ` whenever a CoW write `VMEXIT_NPF` interrupts event delivery onto a read-only kernel stack (AMD APM §15.20).
   - Every guest-RAM-writing hypercall (`HC_NET_RECV`, `HC_VFS_RO`, `HC_OPEN_INBOX_*`, `HC_CLIPBOARD_GET`, `HC_ZYGOTE_RECV`) privatizes CoW chunks before DMA/host writes.

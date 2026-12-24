@@ -7,11 +7,17 @@ window. It then sends each kind of change to each file system and tries the guar
 loses the power after a change. In the third boot the storage guest ends inside a change. In the
 fourth boot a slow disk shows that the desktop stays responsive.
 
+The other boots copy and move items between disks: in the window, with a power cut during the copy
+and during the delete of the old items, and with a storage guest that ends inside a move. The last boot
+asks for a restart and for a shutdown while a copy runs.
+
 The host needs KVM with nested AMD SVM, e2fsprogs and a C compiler with a static libc. Pass the CranOS
 guest kernel. Its virtio_mmio driver and its file systems are built in.
 """
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -27,6 +33,7 @@ from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_rust_app import Desktop
+from test_shell_boot import turns_off
 from test_storage_faults_boot import BUILD, start, vfs, wait_stopped
 from test_task_boot import probe
 
@@ -34,6 +41,8 @@ SECTOR = 512
 MIB = 1 << 20
 PERSON_MIB = 192
 STORE_MIB = 64
+OTHER_MIB = 256
+BIG = 96 * MIB
 HEAP = 6000
 LINUX = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 WINDOWS = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
@@ -73,6 +82,64 @@ def write_disk(path, parts):
                 shutil.copyfileobj(source, out, 8 * MIB)
 
 
+def file_system(tmp, tree, size):
+    """Make an ext4 file system from a folder. Both have one name.
+
+    mkfs.ext4 gives a small disk blocks of 1 KiB. A disk of a person has blocks of 4 KiB, and CranOS opens
+    its saved states only there.
+    """
+    block = "4096" if size >= PERSON_MIB else "1024"
+    image = tmp / f"{tree.name}.part"
+    subprocess.run(["truncate", "-s", f"{size}M", image], check=True)
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-b", block, "-m", "0", "-d", tree, image], check=True)
+    return image, LINUX
+
+
+def make_two_volumes(tmp, kernel):
+    """Make two large volumes and a small one for copies and moves."""
+    person, other, small = (tmp / name for name in ("person", "other", "small"))
+    for folder in ("boot", "docs/photos/old", "docs/set/deep", "outside"):
+        (person / folder).mkdir(parents=True)
+    shutil.copyfile(kernel, person / "boot/vmlinuz-linux-lts")
+    for name, text in (("report.txt", "the report"), ("notes.txt", "one"), ("a:b.txt", "colon"), ("photos/a.jpg", "a"),
+                       ("photos/old/b.jpg", "b"), ("../outside/keep.txt", "keep")):
+        (person / "docs" / name).write_text(text)
+    (person / "docs/photos/link").symlink_to("/outside")
+    for name, mode in MODES.items():
+        (person / "docs" / name).chmod(mode)
+    os.utime(person / "docs/report.txt", (1_600_000_000, 1_600_000_000))
+    (person / "docs/big.bin").write_bytes(os.urandom(BIG))
+    for number in range(SET_FILES):
+        folder = person / "docs/set" / ("deep" if number % 2 else "")
+        (folder / f"{number}.bin").write_bytes(set_file(number))
+    for tree in (other, small):
+        tree.mkdir()
+        (tree / f"{tree.name}.txt").write_text(tree.name)
+    return [file_system(tmp, person, OTHER_MIB), file_system(tmp, other, OTHER_MIB), file_system(tmp, small, 8), *windows_volumes(tmp)]
+
+
+SET_FILES = 40
+MODES = {"report.txt": 0o600, "photos/a.jpg": 0o664, "photos/old": 0o775}
+
+
+def set_file(number):
+    """The text of one file of the folder that the moves take."""
+    return hashlib.sha256(str(number).encode()).digest() * 8192
+
+
+def windows_volumes(tmp):
+    parts = []
+    for name, tool in (("NTFS", ["mkntfs", "-F", "-Q", "-q"]), ("exFAT", ["mkfs.exfat"])):
+        if not shutil.which(tool[0]):
+            print(f"SKIP {name}: this computer has no {tool[0]}", flush=True)
+            continue
+        image = tmp / f"{name}.part"
+        subprocess.run(["truncate", "-s", "64M", image], check=True)
+        subprocess.run([*tool, image], check=True, stdout=subprocess.DEVNULL)
+        parts.append((image, WINDOWS))
+    return parts
+
+
 def make_volumes(tmp, kernel):
     """Make the file systems. The volume of the person comes first."""
     person, system, small = (tmp / name for name in ("person", "system", "small"))
@@ -98,22 +165,8 @@ def make_volumes(tmp, kernel):
     (system / "home/me/notes.txt").write_text("mine")
     small.mkdir()
     (small / "last.txt").write_text("last")
-    parts = []
-    # mkfs.ext4 gives a small disk blocks of 1 KiB. CranOS opens its saved states only on blocks of 4 KiB.
-    for tree, size, block in ((person, PERSON_MIB, 4096), (system, 48, 1024), (small, 8, 1024)):
-        image = tmp / f"{tree.name}.part"
-        subprocess.run(["truncate", "-s", f"{size}M", image], check=True)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", str(block), "-m", "0", "-d", tree, image], check=True)
-        parts.append((image, LINUX))
-    for name, tool in (("NTFS", ["mkntfs", "-F", "-Q", "-q"]), ("exFAT", ["mkfs.exfat"])):
-        if not shutil.which(tool[0]):
-            print(f"SKIP {name}: this computer has no {tool[0]}", flush=True)
-            continue
-        image = tmp / f"{name}.part"
-        subprocess.run(["truncate", "-s", "64M", image], check=True)
-        subprocess.run([*tool, image], check=True, stdout=subprocess.DEVNULL)
-        parts.append((image, WINDOWS))
-    return parts
+    ext4 = [file_system(tmp, tree, size) for tree, size in ((person, PERSON_MIB), (system, 48), (small, 8))]
+    return [*ext4, *windows_volumes(tmp)]
 
 
 class Files:
@@ -456,16 +509,10 @@ def lose_power(f, disk):
 
 
 def after_power(tmp):
-    # Linux repairs the journal when it mounts the volume again. e2fsck does the same here.
-    part = tmp / "after.part"
-    with open(tmp / "data.img", "rb") as source:
-        source.seek(MIB)
-        part.write_bytes(source.read(PERSON_MIB * MIB))
-    done = subprocess.run(["e2fsck", "-fp", part], capture_output=True, text=True)
-    assert done.returncode in (0, 1), done
+    person = Offline(tmp, "person", 1, PERSON_MIB)
 
     def ask(request):
-        return subprocess.run(["debugfs", "-c", "-R", request, part], check=True, capture_output=True, text=True).stdout
+        return person.ask(request).decode()
 
     for path, text in (("/docs/kept name.txt", "one"), ("/.Trash-0/files/report.txt", "the report"),
                        ("/.Trash-0/files/photos/a.jpg", "a")):
@@ -544,13 +591,321 @@ def stay_responsive(f, disk):
     assert f.names("/vol0/.Trash-0/files") == []
 
 
+def copy_volumes(f):
+    """Find the volumes of `make_two_volumes`."""
+    found = {}
+    for part in json.loads(f.client.get("/storage/service")[0])["partitions"]:
+        if part["fs"] == "ext4":
+            names = f.names("/" + part["vol"])
+            found["person" if "docs" in names else "other" if "other.txt" in names else "small"] = part["vol"]
+        elif part["fs"] in ("ntfs", "exfat"):
+            found[part["fs"]] = part["vol"]
+    assert found["person"] == "vol0", found
+    return found
+
+
+def copy_items(f, disk):
+    start(f.client)
+    vols = copy_volumes(f)
+    other = vols["other"]
+    f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
+
+    def open_other():
+        f.open(f"{other}:/", "other.txt")
+
+    # Copy, and each answer for a taken name.
+    f.open("vol0:/docs", "report.txt")
+    f.click("photos")
+    f.click("report.txt", ctrl=True)
+    f.wait(lambda: f.selected() == ["photos", "report.txt"], "Ctrl does not add a row")
+    f.key("c", ctrl=True)
+    f.wait(lambda: f.says("2 items copied"), "the window does not say that it keeps the items")
+    open_other()
+    f.key("v", ctrl=True)
+    f.wait(lambda: {"photos", "report.txt"} <= set(f.rows()), "Paste brings no items", 60)
+    assert f.text(f"/{other}/photos/old/b.jpg") == "b" and f.text(f"/{other}/report.txt") == "the report"
+    assert f.text("/vol0/docs/photos/old/b.jpg") == "b" and f.text("/vol0/docs/report.txt") == "the report"
+    before = f.names(f"/{other}")
+    f.key("v", ctrl=True)
+    f.wait(lambda: "files:both" in f.shown(), "a taken name is no question")
+    f.d.screen("copy-question")
+    for code in ("Enter", " "):
+        f.key(code)
+    time.sleep(1)
+    assert "files:both" in f.shown() and f.names(f"/{other}") == before, "a key answers the question"
+    f.d.press(tag="files:skip")
+    f.wait(lambda: f.says("Left out 2 items"), "Skip does not say what it left out")
+    assert f.names(f"/{other}") == before
+    f.key("v", ctrl=True)
+    f.d.press(tag="files:both")
+    f.wait(lambda: {"photos 2", "report 2.txt"} <= set(f.rows()), "Keep Both makes no second item")
+    f.write(f"/{other}/report.txt", "newer")
+    f.key("v", ctrl=True)
+    f.d.press(tag="files:replace")
+    f.wait(lambda: f.text(f"/{other}/report.txt") == "the report", "Replace does not replace")
+    assert f.text(f"/{other}/.Trash-0/files/report.txt") == "newer", "the old item is not in the Trash"
+    f.wait(lambda: f.selected() == ["photos", "report.txt"], "the window does not select the new items")
+    f.click("report.txt")
+    f.wait(lambda: f.selected() == ["report.txt"], "a click does not select one row")
+    f.key("d", ctrl=True)
+    f.wait(lambda: "report 3.txt" in f.rows(), "Duplicate makes no item")
+    print("PASS Copy, Paste and Duplicate work with the keys, and a taken name is a question", flush=True)
+
+    # Cut leaves the item until Paste. A second Paste has nothing to move.
+    f.open("vol0:/docs", "notes.txt")
+    f.click("notes.txt", button=1)
+    f.d.screen("copy-menu")
+    f.d.press(tag="files:menu:cut")
+    f.wait(lambda: f.says("1 item cut"), "the window does not say that it keeps the item")
+    assert f.text("/vol0/docs/notes.txt") == "one"
+    open_other()
+    f.key("v", ctrl=True)
+    f.wait(lambda: "notes.txt" in f.rows(), "Paste moves no item")
+    assert f.text(f"/{other}/notes.txt") == "one" and "notes.txt" not in f.names("/vol0/docs")
+    f.key("v", ctrl=True)
+    time.sleep(1)
+    assert "files:notice" not in f.shown(), f.notice()
+    print("PASS Cut and Paste move an item to another disk", flush=True)
+
+    # A large file, with progress and Stop.
+    change = f.begin("move", "/vol0/docs/big.bin", to=f"/{other}")
+    f.wait(lambda: f.state(change).get("bytes", 0) > 4 * MIB, "the copy does not start")
+    f.ask("stop")
+    state = f.end(change)
+    assert state["state"] == "failed" and "Stopped" in state["message"], state
+    assert "big.bin" in f.names("/vol0/docs") and not [n for n in f.names(f"/{other}") if "big" in n or "cran" in n]
+    asked = time.monotonic()
+    change = f.begin("copy", "/vol0/docs/big.bin", to=f"/{other}")
+    f.wait(lambda: "files:part" in f.shown(), "a long copy shows no progress")
+    f.d.screen("copy-progress")
+    slowest = 0
+    while f.state(change)["state"] == "runs":
+        one = time.monotonic()
+        f.client.get("/desktop")
+        slowest = max(slowest, time.monotonic() - one)
+        time.sleep(0.02)
+    state = f.end(change)
+    speed = BIG / MIB / (time.monotonic() - asked)
+    print(f"  {speed:.0f} MiB/s between two disks, the slowest answer took {slowest * 1000:.0f} ms", flush=True)
+    assert state["state"] == "done" and slowest < 0.5, (state, slowest)
+    print("PASS A large copy shows its progress, and Stop leaves the source and no rest", flush=True)
+
+    # Refusals before the first write.
+    small = vols["small"]
+    for to, word in ((f"/{small}", "too little space"), ("/vol0/docs/big.bin", ""), ("/vol0/.Trash-0/files", "Trash"), ("/ram", "memory")):
+        why = f.refused("copy", "/vol0/docs/big.bin", to=to)
+        print(f"  copy to {to}: {why}", flush=True)
+        assert word in why, why
+    assert f.names(f"/{small}") == ["lost+found", "small.txt"], f.names(f"/{small}")
+    assert "itself" in f.refused("move", "/vol0/docs/photos", to="/vol0/docs/photos/old")
+    if "ntfs" in vols:
+        assert "NTFS" in f.refused("copy", "/vol0/docs/photos", to=f"/{vols['ntfs']}")
+    for fs in ("exfat",):
+        if fs not in vols:
+            continue
+        top = f"/{vols[fs]}"
+        assert ":" in f.refused("copy", "/vol0/docs/a:b.txt", to=top)
+        state = f.change("copy", "/vol0/docs/photos", "/vol0/docs/set", to=top)
+        print(f"  {fs}: {state['message']}", flush=True)
+        assert f.text(f"{top}/photos/old/b.jpg") == "b" and len(f.names(f"{top}/set/deep")) == SET_FILES // 2
+        assert f.ask("copy", "/vol0/docs/photos", to=top)[0] == 200
+        f.change("move", f"{top}/set", to=f"/{other}")
+        assert "set" not in f.names(top) and len(f.names(f"/{other}/set/deep")) == SET_FILES // 2
+        f.change("trash", f"/{other}/set")
+    print("PASS A copy that cannot work changes nothing", flush=True)
+
+
+class Offline:
+    """An ext4 volume of the disk after the emulator ended. e2fsck repairs its journal as a mount does."""
+
+    def __init__(self, tmp, name, offset_mib, size_mib):
+        self.part = tmp / f"{name}.after"
+        with open(tmp / "data.img", "rb") as source:
+            source.seek(offset_mib * MIB)
+            self.part.write_bytes(source.read(size_mib * MIB))
+        done = subprocess.run(["e2fsck", "-fp", self.part], capture_output=True, text=True)
+        assert done.returncode in (0, 1), done
+
+    def ask(self, request):
+        return subprocess.run(["debugfs", "-c", "-R", request, self.part], check=True, capture_output=True).stdout
+
+    def read(self, path):
+        return self.ask(f'cat "{path}"')
+
+    def names(self, path):
+        lines = self.ask(f'ls -p "{path}"').decode().splitlines()
+        names = [line.split("/")[5] for line in lines if line.count("/") > 5]
+        return [name for name in names if name not in (".", "..")]
+
+
+def difference(found, whole):
+    """Says how two copies of a file differ. Bad memory of this computer changes one bit. A fault of
+    CranOS changes a block or the length."""
+    wrong = [at for at, (a, b) in enumerate(zip(found, whole)) if a != b]
+    blocks = sorted({at // 4096 for at in wrong})
+    text = [f"{len(found)} and {len(whole)} bytes, {len(wrong)} differ in {len(blocks)} blocks"]
+    text += [f"offset {at} (byte {at % 8} of its word) {found[at]:02x} and {whole[at]:02x}, xor {found[at] ^ whole[at]:02x}"
+             for at in wrong[:16]]
+    text += [f"block {block} starts with {found[block * 4096:][:16].hex()} and {whole[block * 4096:][:16].hex()}"
+             for block in blocks[:4]]
+    return "; ".join(text)
+
+
+def forget(path):
+    """Drops a file from the memory of this computer, so the next read asks the disk below it."""
+    with open(path, "rb") as file:
+        os.fsync(file.fileno())
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def same_bytes(tmp, volume, inner, outer):
+    """Compares a file of the first volume with the file from which the test made the disk."""
+    found, whole = volume.read(inner), outer.read_bytes()
+    if found == whole:
+        return
+    lines = [f"{inner} has other bytes: {difference(found, whole)}"]
+    forget(tmp / "data.img")
+    forget(outer)
+    found_again, whole_again = two_volumes(tmp)[0].read(inner), outer.read_bytes()
+    lines.append(f"a new read of the disk against the first one: {difference(found_again, found)}")
+    lines.append(f"a new read of the source against the first one: {difference(whole_again, whole)}")
+    raise AssertionError("\n".join(lines))
+
+
+def two_volumes(tmp):
+    return Offline(tmp, "person", 1, OTHER_MIB), Offline(tmp, "other", 1 + OTHER_MIB, OTHER_MIB)
+
+
+def after_copy(tmp):
+    person, other = two_volumes(tmp)
+    assert hashlib.sha256(person.read("/docs/big.bin")).digest() == hashlib.sha256(other.read("/big.bin")).digest()
+    link, report = other.ask('stat "/photos/link"').decode(), other.ask('stat "/report.txt"').decode()
+    assert "Type: symlink" in link and '"/outside"' in link, link
+    assert f"mtime: 0x{1_600_000_000:x}" in report, report
+    for name, mode in MODES.items():
+        copy = other.ask(f'stat "/{name}"').decode()
+        assert f"Mode:  {mode:04o}" in copy, (name, copy)
+    assert not [name for name in other.names("/") if name.startswith(".cran-copy")], other.names("/")
+    print("PASS The copy on the disk has each byte, link, mode and time", flush=True)
+
+
+def move_until(part):
+    def cut(f, disk):
+        start(f.client)
+        other = copy_volumes(f)["other"]
+        change = f.begin("move", "/vol0/docs/set", to=f"/{other}")
+        limit = time.monotonic() + 90
+        while (state := f.state(change))["state"] in ("waits", "runs"):
+            if state.get("all_bytes") and state["bytes"] >= state["all_bytes"] * part:
+                break
+            assert time.monotonic() < limit, state
+        print(f"  the disk lost {disk.cut_power()} sectors at {state}", flush=True)
+    return cut
+
+
+def after_move(tmp):
+    person, other = two_volumes(tmp)
+    at = {"source": 0, "target": 0}
+    complete = "set" in other.names("/")
+    for number in range(SET_FILES):
+        name = f"set/{'deep/' if number % 2 else ''}{number}.bin"
+        old, new = person.read(f"/docs/{name}") == set_file(number), other.read(f"/{name}") == set_file(number)
+        assert old or new, f"{name} is gone"
+        assert new or not complete, f"{name} is not complete under its final name"
+        at["source"] += old
+        at["target"] += new
+    print(f"  whole files after the power cut: {at}", flush=True)
+
+
+def end_in_a_move(f, disk):
+    """The storage guest ends at its 61st request, in the middle of a move."""
+    start(f.client)
+    other = copy_volumes(f)["other"]
+    state = f.end(f.begin("move", "/vol0/docs/set", to=f"/{other}"))
+    print(f"  {state['message']}", flush=True)
+    assert state["state"] == "failed" and "stopped answering" in state["message"], state
+    wait_stopped(f.client)
+    start(f.client)
+    names = f.names(f"/{other}")
+    assert "set" not in names and len(f.names("/vol0/docs/set/deep")) == SET_FILES // 2, names
+    # The window shows the rest of the lost copy, although its name starts with a dot.
+    f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
+    f.open(f"{other}:/", ".cran-copy-1")
+    f.wait(lambda: f.says("Unfinished copy"), "the list does not say that the copy is not complete")
+    f.d.screen("unfinished-copy")
+    # This service ends at its 61st request too, so the next copy gets a new one.
+    f.d.post("/desktop", dict(action="close", app="files"))
+    while f.text("/vol0/docs/report.txt"):
+        pass
+    wait_stopped(f.client)
+    start(f.client)
+    # The next copy into this folder removes the rest.
+    f.change("copy", "/vol0/docs/report.txt", to=f"/{other}")
+    names = f.names(f"/{other}")
+    assert "report.txt" in names and not [name for name in names if name.startswith(".cran-copy")], names
+
+
+def shut_down_in_a_move(f, disk):
+    """The first request to end is cancelled. The second one stops the move."""
+    name = "The change in Files"
+    start(f.client)
+    other = copy_volumes(f)["other"]
+    disk.delay = 0.15
+    copy = f.begin("copy", "/vol0/docs/set", to=f"/{other}")
+    later = f.begin("new_folder", "/vol0/docs", name="later")
+    f.wait(lambda: f.state(copy).get("bytes"), "the copy does not start", 60)
+    reply = f.d.post("/reboot", {})
+    assert reply["rebooting"] is False and reply["waiting_for"] == [name], reply
+    code, reply = f.ask("new_folder", "/vol0/docs", name="refused")
+    assert code != 200 and "Cancel this first" in reply["error"], (code, reply)
+    state = f.d.post("/reboot", {"cancel": True})
+    assert not state["active"] and state["outcome"] == "cancelled", state
+    disk.delay = 0
+    states = [f.end(change)["state"] for change in (copy, later)]
+    assert states == ["done", "done"], states
+    assert len(f.names(f"/{other}/set/deep")) == SET_FILES // 2
+    print("PASS Cancel in the window of a restart keeps the copy and the change after it", flush=True)
+
+    move = f.begin("move", "/vol0/docs", to=f"/{other}")
+    f.begin("new_folder", f"/{other}", name="never")
+    f.wait(lambda: f.state(move).get("bytes", 0) > BIG // 8, "the move does not start", 60)
+    # From here on each request takes longer, also the ones that remove the unfinished copy.
+    disk.delay = 0.03
+    f.d.press(tag="bar:system")
+    f.d.press(tag="menu:shutdown")
+    f.d.press(tag="restart:confirm")
+    f.wait(lambda: f.says(f"{name} still runs"), "the panel does not name the change")
+    assert f.state(move)["state"] == "runs", f.state(move)
+    f.d.screen("files-shut-down")
+    point = f.d.center(f.d.control(tag="session-end:anyway", label="Shut Down Anyway"))
+    turns_off(f.client, Path(disk.image.name).with_name("serial.log"), lambda: f.d.click(point))
+
+
+def after_shut_down(tmp):
+    person, other = two_volumes(tmp)
+    assert sorted(other.names("/")) == ["lost+found", "other.txt", "set"], other.names("/")
+    assert "later" in person.names("/docs")
+    source = tmp / "person/docs"
+    for path in (path for path in source.rglob("*") if path.is_file() and not path.is_symlink()):
+        name = path.relative_to(source)
+        same_bytes(tmp, person, f"/docs/{name}", path)
+
+
 CASES = {
     "window": (first_boot, (), False, "changes work in the window and on each file system"),
     "power": (lose_power, (), True, "a finished change survives a power cut"),
     "end": (end_in_a_change, ("-DSTORAGE_TEST_EXIT_AFTER=61",), False,
             "a file has one place after the storage guest ended"),
     "slow": (stay_responsive, (), True, "a slow disk leaves the desktop responsive, and Stop ends a change"),
+    "copy": (copy_items, (), False, "items copy and move between folders and disks"),
+    "copy-power": (move_until(0.5), (), True, "a power cut during the copy loses no file"),
+    "move-power": (move_until(1), (), True, "a power cut after the copy loses no file"),
+    "copy-end": (end_in_a_move, ("-DSTORAGE_TEST_EXIT_AFTER=61",), False,
+                 "a move keeps the source when the storage guest ends"),
+    "shut-down": (shut_down_in_a_move, (), True, "Shut Down Anyway removes the unfinished copy and keeps the source"),
 }
+TWO_VOLUMES = {"copy": after_copy, "copy-power": after_move, "move-power": after_move, "copy-end": None,
+               "shut-down": after_shut_down}
 
 
 def main():
@@ -567,7 +922,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="cranos-files-") as directory:
             tmp = Path(directory)
             subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
-            write_disk(tmp / "data.img", make_volumes(tmp, args.kernel))
+            make = make_two_volumes if case in TWO_VOLUMES else make_volumes
+            write_disk(tmp / "data.img", make(tmp, args.kernel))
             token = secrets.token_hex(32)
             build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
                         extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio"))],
@@ -578,8 +934,9 @@ def main():
                       console_token=token, exercise=lambda port: exercise(Files(Desktop(CranosClient("127.0.0.1", port, token=token), capture)), disk))
             finally:
                 shutil.copyfile(tmp / "serial.log", log)
-            if case == "power":
-                after_power(tmp)
+            check = after_power if case == "power" else TWO_VOLUMES.get(case)
+            if check:
+                check(tmp)
         assert not re.search(r"panicked|PANIC", log.read_text(errors="replace")), case
         print(f"PASS {promise}", flush=True)
 

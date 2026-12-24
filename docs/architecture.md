@@ -105,35 +105,37 @@ Limits: The check does not see memory that is in use. The firmware, the loader a
 
 ## 4. GPU Ownership & Acceleration Architecture
 
-A single physical RTX Turing GPU (`TU106M`) currently serves two acceleration domains with automatic activation and zero manual UI toggles:
+### Shared GPU
+
+A person can ask the offline model a question while using accelerated windows. This is a design requirement for native apps and for apps in containers. The order of launches must make no difference. CranOS must never save the last user of the card as a boot preference.
+
+The design gives one driver control of the display and the physical card. CranOS schedules work from each client. The model stays in CranOS. A container has its own graphics context. A stored container has no live GPU addresses. A restored app requests a fresh context.
 
 ```mermaid
-flowchart TB
-    GPU["Physical NVIDIA RTX GPU (TU106M, 8 GiB GDDR6)"]
-
-    subgraph MODE1["Mode A: Bare-Metal Native Compute (Default for LLMs)"]
-        GSP["Direct GSP-RM 570.144 (Ring-0 nvgpu.rs)<br/>5-Level MMU · 54 Audited sm_75 SASS Kernels<br/>40L LFU-LRU MoE Cache + DFlash2 Q4_0"]
-        DMA["TURING_DMA_COPY_A (64 us UI Blit)<br/>GOP BAR1 [0..16 MiB) Preserved"]
-    end
-
-    subgraph MODE2["Mode B: Virtualized Graphics (AMD-Vi GPU-Service)"]
-        IOMMU["AMD-Vi Hardware IOMMU Isolation"]
-        SVC["gpu-service Micro-VM (nvidia.ko + virglrenderer)"]
-        VENUS["Mesa Venus (capset 4) · Two-Phase NPT Blob Revocation"]
-        NVENC["Hardware NVENC + KMS Multi-Display"]
-    end
-
-    GPU <-->|"Auto on Model Load<br/>Clean booter_unload on Release"| GSP
-    GSP --- DMA
-    GPU <-->|"Auto on Venus/VR Launch<br/>Resident once Display Owned"| IOMMU --> SVC
-    SVC --> VENUS & NVENC
+flowchart TD
+    UI["Cranpose windows"] --> Frames["Display and rendering queues"]
+    Guest["Container graphics contexts"] --> Frames
+    LLM["Native offline model"] --> Compute["Private compute and copy queues"]
+    Frames --> Driver["One driver and one VRAM budget"]
+    Compute --> Driver
+    Driver --> GPU["Physical GPU and display"]
 ```
 
-- **Automatic GPU ownership**:
-  - Loading a GGUF model automatically activates bare-metal GSP-RM (`nvgpu::init_gsp()`) when the GPU is idle (`RTX 2070 · Auto`), runs inference at up to **183.6 tok/s**, and cleanly releases GSP (`booter_unload`, keeping GOP BAR1 intact) on model unload.
-  - Launching any Venus/VR container automatically unloads bare-metal GSP if active, binds the GPU behind AMD-Vi into `gpu-service`, and exposes isolated Mesa Venus Vulkan + hardware NVENC to any number of concurrent Linux/Wine/SteamVR containers.
-  - **Hardware constraint on Turing**: Once `gpu-service` owns the physical display GPU, tearing it down via PCIe FLR resets `PDISP` (blanking eDP/HDMI until reboot), so `gpu-service` stays resident for the rest of the session (LLMs loaded afterward fall back cleanly to 16-core AVX2 CPU).
-  - **Target unification**: Replace the `gpu-service` Linux VM with a single native CranOS GPU/Vulkan driver owning display scanout, native Cranpose shaders, bare-metal LLM compute, and guest Venus queues simultaneously under one VRAM arbiter with zero mode switching.
+**Scheduling.** CranOS gives display deadlines priority. Inference can use the remaining time. The scheduler limits each compute batch so a long prompt cannot block the next frame. It pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
+
+**Memory.** The driver reserves space for the display and active windows. The model uses spare memory for cached experts. It returns cold blocks after their last copy and compute fences complete. A loss of the model cache requires a separate recovery path. The host keeps the exact committed token IDs and the pending sample. It can rebuild attention and recurrent state in ordinary prefill batches. A replay never emits earlier text or executes a tool again. Cancellation discards the partial cache.
+
+### Current GPU support
+
+The native driver (`nvgpu.rs`, GSP-RM 570.144) runs supported GGUF models on the RTX 2070. CranOS already reserves separate desktop surfaces and uses the native GPU between inference batches. A Venus app currently needs the Linux graphics service. The service owns the card through AMD-Vi and runs the NVIDIA driver for Vulkan and NVENC. Its display path uses KMS. A PCI function reset on this Turing laptop can blank the panel until the next power-on. CranOS keeps that driver alive while it owns the display.
+
+The two drivers still take turns. The current service cannot run the native inference kernels. The default model session rebuilds on the CPU if it loses its GPU cache. It can return to an available native engine with a free model arena. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. The [session code](../crates/cranos-kernel/src/llm_session.rs) applies these rules to desktop chat and HTTP requests.
+
+### Next step for shared compute
+
+The [hardware test for point 117](https://github.com/samoylenkodmitry/cranos/issues/415) must run one existing model kernel through a private channel of the service driver while a Venus window draws. The driver must allocate an isolated GPU address space. Shared command buffers and completion records should allow CranOS to submit a chain and observe its fence without a round trip per kernel. The driver may map only the required weight ranges read-only. The service must never receive the whole host model arena.
+
+The test must compare results with CPU inference. It must measure submission latency and frame intervals with each client alone and both together. The full test must cover both launch orders, memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.
 
 ## 5. Containers and app sessions
 

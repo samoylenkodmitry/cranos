@@ -55,6 +55,7 @@ mkdir -p "$HOME/profile"
 # The service of the look sleeps while nothing changes. The guest counts its own wakes without it, too.
 WAKES = """
 gtk4-demo &
+program=$!
 sleep 20
 for name in /proc/[0-9]*/comm; do [[ $(<$name) != cranos_look ]] || look=${name//[!0-9]/}; done
 echo "WAKES of $look"
@@ -74,7 +75,7 @@ for state in CONT STOP CONT STOP; do
     echo "WAKES $state service $(($(own) - from)) guest $(($(all) - all))"
 done
 kill -CONT $look
-kill %1
+kill $program
 """
 
 

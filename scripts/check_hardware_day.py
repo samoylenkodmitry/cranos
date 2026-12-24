@@ -27,7 +27,7 @@ import time
 
 from cranos_ctl import CranosClient
 from day_steps import NO_ANSWER, NotRun, Picture, wait_for
-from test_work_day_boot import Person, container_source
+from test_work_day_boot import Person, container_source, waiting
 
 HERE = Path(__file__).resolve().parent
 FRESH = 12 * 3600
@@ -786,6 +786,23 @@ def later(m, args):
         steps.note(f"the window has {window['w']:.0f}x{window['h']:.0f} points")
         assert window["w"] < 460 or window["h"] < 300, "the window has the old smallest size"
 
+def cost_of_waiting(m):
+    """Nobody uses the open programs. Load, temperature and fans must stay near the values without a program."""
+    steps = m.steps
+    entries = [m.entry(made["image"], program) for made in m.state["created"] for program in made["programs"]]
+    m.finish_all()
+    for number in 0, 1, 3:
+        with steps(f"cost of {number} waiting programs"):
+            if number > len(entries):
+                raise NotRun(f"only {len(entries)} programs are installed")
+            while len(m.mine) < number:
+                m.open(entries[len(m.mine)])
+            waiting(m, number, 180)  # The temperature needs minutes to follow the load.
+            steps.numbers[f"{number} waiting programs"] = health(m)
+            steps.note(steps.numbers[f"{number} waiting programs"])
+    m.finish_all()
+
+
 def clear(m):
     """The later phases must not find a program of this test on the screen."""
     m.finish_all()
@@ -809,6 +826,7 @@ def on_machine(args, state, phase):
         if phase == "check":
             programs(m, args)
             later(m, args)
+            cost_of_waiting(m)
         else:
             use_programs(m, args)
     finally:

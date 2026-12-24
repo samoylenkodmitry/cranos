@@ -143,3 +143,9 @@ python3 scripts/audit_sass.py
 - **Remote Control**: HTTP API & browser KVM (`:8080/kvm`), OpenAI-compatible SSE (`POST /v1/chat/completions`), VNC (`:5900`, optional `/EFI/cranos/no_vnc`), optional Bearer auth (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and MCP server (`scripts/cranos_mcp.py`).
   CranOS handles F10 and Shift+F10 as ordinary keys. The fullscreen desktop demo uses Shift+F10 to return to the shell. The browser KVM asks for confirmation when you click Reboot.
 - **Key Endpoints**: `GET /health`, `GET/POST /desktop`, `GET /desktop/controls`, `GET /screen.bmp`, `GET /triage`, `GET /models`, `POST /models/{load,unload}`, `GET /vm/{status,window,snapshots}`, `POST /vm/snapshot/app`, `DELETE /vm/snapshots`, `GET/POST /config/{system,containers}`, `GET/POST /wifi/{status,scan,connect}`, `GET /zim/{list,search,read}`, `POST /v1/chat/completions`, `GET/POST /reboot`, `POST /poweroff`.
+
+## License
+
+CranOS is available under the [Apache License 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT). You choose one of them.
+
+Some files come from other projects or belong to the Linux kernel. They keep the license that stands in the file or beside it, for example the kernel modules in `scripts/gpu_service`, the fonts in `crates/cranos-shell/fonts` and the Venus driver in `scripts/linux_app`.

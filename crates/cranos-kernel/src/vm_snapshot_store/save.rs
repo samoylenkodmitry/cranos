@@ -5,11 +5,14 @@
 //! 2. The packed chunks go to the free place, then the header with their hashes. Flush.
 //! 3. The new entry goes into the index. Flush.
 //!
+//! A started system can hold the sign-in of a person, so its copy is encrypted, see [`cranos_runtime::sealed`].
+//! Each job takes a new key at its start and encrypts each chunk once.
+//!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
 //! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
 //! old write never lands on a newer copy.
 
-use super::pack::Chunks;
+use super::pack::{Chunks, Memory};
 use super::{
     NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
     ensure_store_open, run, wipe, write_index,
@@ -29,6 +32,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
+use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_packed_header};
 
 /// One step gives this many bytes to the disk. This takes less than a millisecond.
@@ -50,6 +54,16 @@ pub struct Copy {
     pub prepared: bool,
 }
 
+/// A started system. CranOS can make it again, so it takes no place of a person.
+pub struct System {
+    pub memory: Arc<dyn Memory>,
+    pub key: &'static str,
+    pub label: &'static str,
+    /// What the next start of CranOS must know about this copy. It is encrypted like the memory.
+    pub about: Vec<u8>,
+    pub mem_mib: u32,
+}
+
 /// A copy that is not on the disk yet.
 pub struct Saving {
     pub label: String,
@@ -59,6 +73,9 @@ pub struct Saving {
 
 struct Job {
     key: String,
+    /// The name of a system. The catalog has the names of the programs.
+    label: Option<&'static str>,
+    /// CranOS made the copy without a person, so a restart does not wait for it.
     prepared: bool,
     total_mib: u64,
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
@@ -83,9 +100,25 @@ pub fn start(copy: Copy) {
     }
     JOBS.lock().push_back(Job {
         key: copy.key.clone(),
+        label: None,
         prepared: copy.prepared,
         total_mib: copy.snap.chunk_frames.len() as u64 * 2,
-        work: Box::pin(write(copy)),
+        work: Box::pin(write(Source::program(copy))),
+    });
+}
+
+/// Queues the copy of a started system. It replaces the older copy of this system.
+pub fn start_system(system: System) {
+    cancel(system.key);
+    if !wipe::allows(system.key) {
+        return;
+    }
+    JOBS.lock().push_back(Job {
+        key: system.key.into(),
+        label: Some(system.label),
+        prepared: true,
+        total_mib: system.memory.chunks() as u64 * 2,
+        work: Box::pin(write(Source::system(system))),
     });
 }
 
@@ -131,7 +164,11 @@ pub fn busy() -> Vec<Saving> {
     let mut list: Vec<Saving> = jobs
         .iter()
         .map(|job| Saving {
-            label: vm_snapshot_host::program_label(&job.key).unwrap_or_else(|| job.key.clone()),
+            label: job
+                .label
+                .map(String::from)
+                .or_else(|| vm_snapshot_host::program_label(&job.key))
+                .unwrap_or_else(|| job.key.clone()),
             done_mib: core::mem::take(&mut done).min(job.total_mib),
             total_mib: job.total_mib,
         })
@@ -205,12 +242,110 @@ pub fn abandon() {
     super::create::abandon();
 }
 
+/// What stands before the chunks.
+enum Head {
+    Program(SnapshotManifest),
+    System(sealed::Save, Vec<u8>),
+}
+
+impl Head {
+    /// The place of each chunk behind the start of the copy, and the length of the copy.
+    fn places(&self, stored: &[u32]) -> Result<(Vec<u64>, u64), String> {
+        match self {
+            // The hashes come later. They do not change the size of the header.
+            Self::Program(manifest) => {
+                let (header, offsets) = header(manifest, stored)?;
+                let end = offsets.last().zip(stored.last());
+                let end = end.map_or(header.len() as u64, |(&at, &len)| at + u64::from(len));
+                Ok((offsets, end))
+            }
+            Self::System(_, about) => {
+                let (_, places, end) = sealed::places(about.len(), stored.iter().copied());
+                Ok((places, end))
+            }
+        }
+    }
+
+    fn finish(self, key: &str, blocks: &[Block]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Program(mut manifest) => {
+                let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
+                for (chunk, block) in manifest.chunks.iter_mut().zip(blocks) {
+                    chunk.sha256 = block.sha256;
+                }
+                Ok(header(&manifest, &stored)?.0)
+            }
+            Self::System(save, about) => save.finish(key, &about, blocks).map_err(String::from),
+        }
+    }
+}
+
 fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), String> {
     encode_packed_header(manifest, stored).map_err(|e| format!("encode CRANDSK3 header: {e}"))
 }
 
-async fn write(copy: Copy) -> Result<(), String> {
-    let Copy { snap, key, image_size, home_write_seq, prepared } = copy;
+/// The copy may take these places in the store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    Person,
+    Prepared,
+    System,
+}
+
+/// The work of one job.
+struct Source {
+    memory: Arc<dyn Memory>,
+    head: Result<Head, &'static str>,
+    rank: Rank,
+    version: u64,
+    /// The entry for the index. Its place comes later.
+    entry: SnapshotStoreSlot,
+}
+
+impl Source {
+    fn program(copy: Copy) -> Self {
+        let Copy { snap, key, image_size, home_write_seq, prepared } = copy;
+        let manifest = snap.manifest.clone();
+        Self {
+            rank: if prepared { Rank::Prepared } else { Rank::Person },
+            version: manifest.platform.as_ref().map_or(0, |platform| platform.image.version()),
+            entry: SnapshotStoreSlot {
+                app_key: key,
+                image_size,
+                home_write_seq,
+                mem_mib: manifest.mem_mib,
+                chunk_count: manifest.chunks.len() as u32,
+                vcpu_count: manifest.vcpus.len() as u8,
+                ..SnapshotStoreSlot::default()
+            },
+            head: Ok(Head::Program(manifest)),
+            memory: snap,
+        }
+    }
+
+    fn system(system: System) -> Self {
+        let System { memory, key, about, mem_mib, .. } = system;
+        Self {
+            rank: Rank::System,
+            version: 0,
+            entry: SnapshotStoreSlot {
+                app_key: key.into(),
+                mem_mib,
+                chunk_count: memory.chunks() as u32,
+                vcpu_count: 1,
+                ..SnapshotStoreSlot::default()
+            },
+            // This job is the only user of the new key.
+            head: crate::store_key::new_save().map(|save| Head::System(save, about)),
+            memory,
+        }
+    }
+}
+
+async fn write(source: Source) -> Result<(), String> {
+    let Source { memory, head, rank, version, entry } = source;
+    let head = head?;
+    let key = entry.app_key.clone();
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
     DONE_MIB.store(0, Ordering::Relaxed);
@@ -218,19 +353,15 @@ async fn write(copy: Copy) -> Result<(), String> {
         return Err("invalid name".to_string());
     }
     let mut out = Output::open().await?;
-    let mut manifest = snap.manifest.clone();
     // The place on the disk needs the size. So all chunks are packed twice, and no copy of them fills the RAM.
-    let mut stored = Vec::with_capacity(manifest.chunks.len());
-    let mut chunks = Chunks::new(&snap, true);
+    let mut stored = Vec::with_capacity(memory.chunks());
+    let mut chunks = Chunks::measure(&memory);
     while let Some(packed) = chunks.next().await {
         stored.push(packed.len);
         DONE_MIB.fetch_add(1, Ordering::Relaxed);
     }
-    // The hashes come later. They do not change the size of the header.
-    let (header_bytes, offsets) = header(&manifest, &stored)?;
-    let byte_len =
-        offsets.last().zip(stored.last()).map_or(header_bytes.len() as u64, |(&at, &len)| at + u64::from(len));
-    if offsets.len() != snap.chunk_frames.len() {
+    let (offsets, byte_len) = head.places(&stored)?;
+    if offsets.len() != memory.chunks() {
         return Err("snapshot chunk count mismatch".to_string());
     }
 
@@ -239,33 +370,45 @@ async fn write(copy: Copy) -> Result<(), String> {
     while super::LOADS.load(Ordering::Acquire) > 0 {
         checkpoint().await;
     }
-    let version = manifest.platform.as_ref().map_or(0, |platform| platform.image.version());
-    let (place, removed) = if prepared {
-        let place = out.change_index(|store| {
-            store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
-        });
-        let Some(place) = place.await? else {
-            super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
-            return Err("no free place for a prepared program".to_string());
-        };
-        place
-    } else {
-        let place = out.change_index(|store| {
-            // Nobody misses a prepared program.
-            let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
-            let (place, mut removed) = store.index.make_room(store.capacity, byte_len, &key)?;
-            removed.retain(|key| !quiet.contains(key));
-            Some((place, removed))
-        });
-        place.await?.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?
+    let place = match rank {
+        Rank::Prepared => {
+            let place = out.change_index(|store| {
+                store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
+            });
+            let Some((place, _)) = place.await? else {
+                super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+                return Err("no free place for a prepared program".to_string());
+            };
+            place
+        }
+        Rank::System => {
+            let place = out.change_index(|store| store.index.make_room_for_system(store.capacity, byte_len, &key));
+            place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
+        }
+        Rank::Person => {
+            let place = out.change_index(|store| {
+                // Nobody misses a prepared program, and CranOS makes a system again.
+                let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
+                let (place, mut removed) = store.index.make_room(store.capacity, byte_len, &key)?;
+                removed.retain(|key| !quiet.contains(key));
+                Some((place, removed))
+            });
+            let place = place.await?;
+            let (place, removed) =
+                place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+            removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+            place
+        }
     };
-    if !prepared {
-        removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
-    }
 
-    let mut chunks = Chunks::new(&snap, false);
+    let save_key = match &head {
+        Head::System(save, _) => Some(save.key().clone()),
+        Head::Program(_) => None,
+    };
+    let mut chunks = Chunks::new(&memory, save_key);
+    let mut blocks = Vec::with_capacity(stored.len());
     let mut unsafe_bytes = 0;
-    for ((chunk, &len), &offset) in manifest.chunks.iter_mut().zip(&stored).zip(&offsets) {
+    for (&len, &offset) in stored.iter().zip(&offsets) {
         let Some(packed) = chunks.next().await.filter(|packed| packed.len == len) else {
             return Err("the memory of the copy changed".to_string());
         };
@@ -273,7 +416,7 @@ async fn write(copy: Copy) -> Result<(), String> {
         for (i, piece) in data.chunks(PIECE).enumerate() {
             out.write(place + offset + (i * PIECE) as u64, piece).await?;
         }
-        chunk.sha256 = packed.sha256;
+        blocks.push(Block { len, sha256: packed.sha256 });
         DONE_MIB.fetch_add(1, Ordering::Relaxed);
         unsafe_bytes += data.len();
         if unsafe_bytes >= FLUSH_BYTES {
@@ -281,31 +424,23 @@ async fn write(copy: Copy) -> Result<(), String> {
             out.flush().await?;
         }
     }
-    out.write(place, &header(&manifest, &stored)?.0).await?;
+    for (i, piece) in head.finish(&key, &blocks)?.chunks(PIECE).enumerate() {
+        out.write(place + (i * PIECE) as u64, piece).await?;
+    }
     out.flush().await?;
 
-    let entry = SnapshotStoreSlot {
-        app_key: key.clone(),
-        offset: place,
-        byte_len,
-        image_size,
-        home_write_seq,
-        generation: 0,
-        mem_mib: manifest.mem_mib,
-        chunk_count: manifest.chunks.len() as u32,
-        vcpu_count: manifest.vcpus.len() as u8,
-    };
-    let named = out.change_index(|store| store.index.add_copy(entry, version, prepared)).await;
+    let (vcpus, home_seq) = (entry.vcpu_count, entry.home_write_seq);
+    let entry = SnapshotStoreSlot { offset: place, byte_len, ..entry };
+    let named = out.change_index(|store| store.index.add_copy(entry, version, rank == Rank::Prepared)).await;
     if named.is_err() {
         // The drive can lose this entry. The next change of the index removes it for sure.
         out.store(|store| store.remove(&key))?;
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us",
         byte_len >> 20,
-        manifest.chunks.len(),
-        manifest.vcpus.len(),
+        blocks.len(),
         now_nanos().saturating_sub(began) / 1_000,
     );
     Ok(())

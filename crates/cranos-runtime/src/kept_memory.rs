@@ -5,6 +5,9 @@
 use alloc::{string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
+/// The name of the stored Windows in the store.
+pub const WINDOWS: &str = "base:@windows";
+
 /// The image and the program of a copy. The rest of its name has the graphics and the home.
 fn program_of(copy: &str) -> &str {
     copy.split(['+', '~']).next().unwrap_or(copy)

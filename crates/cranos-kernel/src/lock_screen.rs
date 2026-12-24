@@ -50,6 +50,10 @@ impl Disk for Files {
 
     fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
         let file = lock::encode(key);
+        if key.is_some() {
+            // The key without a password goes away first. After a power cut here the computer has neither.
+            crate::store_key::retire()?;
+        }
         write(KEY_PATH, &file)?;
         // The first write left the old password in the copy.
         let _ = write(COPY_PATH, &file);

@@ -36,9 +36,11 @@ pub mod create;
 #[path = "vm_snapshot_store/load.rs"]
 mod load;
 #[path = "vm_snapshot_store/pack.rs"]
-mod pack;
+pub mod pack;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
+#[path = "vm_snapshot_store/system.rs"]
+pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 

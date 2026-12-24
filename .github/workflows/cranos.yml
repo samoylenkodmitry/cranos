@@ -475,6 +475,8 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_linux_base_boot.py scripts/test_base_template_boot.py
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          cc -O2 -static -Wall -Wextra -Werror scripts/other_system.c -o "$RUNNER_TEMP/other-system"
+          python3 -m py_compile scripts/test_other_system_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
           cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"
           python3 -m py_compile scripts/day_steps.py scripts/test_restart_loss_boot.py scripts/test_work_day_boot.py scripts/check_hardware_day.py scripts/measure_storage.py
@@ -485,6 +487,8 @@ jobs:
           python3 -m py_compile scripts/test_usb_stick_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"
+          cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_file_table.c -o "$RUNNER_TEMP/test-file-table"
+          (cd "$RUNNER_TEMP" && ./test-file-table)
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"

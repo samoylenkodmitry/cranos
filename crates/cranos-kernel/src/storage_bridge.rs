@@ -64,6 +64,7 @@ pub fn take_ui_changed() -> bool {
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
+const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
@@ -76,6 +77,7 @@ pub struct Service {
     guests_stay_in_folder: AtomicBool,
     new_entries_take_owner: AtomicBool,
     marks_homes: AtomicBool,
+    sums_homes: AtomicBool,
     can_replace: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
@@ -248,6 +250,7 @@ impl Service {
             guests_stay_in_folder: AtomicBool::new(false),
             new_entries_take_owner: AtomicBool::new(false),
             marks_homes: AtomicBool::new(false),
+            sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
@@ -593,6 +596,11 @@ pub fn marks_homes() -> bool {
     main_service().marks_homes.load(Ordering::Acquire)
 }
 
+/// Returns true when the service can compare the files of a home with their state at the close.
+pub fn sums_homes() -> bool {
+    main_service().sums_homes.load(Ordering::Acquire)
+}
+
 /// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
 pub fn can_replace() -> bool {
     main_service().can_replace.load(Ordering::Acquire)
@@ -640,6 +648,7 @@ impl Service {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
         }
         self.marks_homes.store(marks, Ordering::Release);
+        self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();

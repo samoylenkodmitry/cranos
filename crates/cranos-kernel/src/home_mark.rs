@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 
 use cranos_runtime::close_wait::{Order, SaveOrder, cannot_save_text};
 use cranos_runtime::home_mark::{
-    Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
+    ASK_AGAIN_NS, Folder, Homes, Kept, Question, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS,
+    Watch, compared,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::storage_service::FsKind;
@@ -27,7 +28,8 @@ fn submit(request: Request) -> Result<RpcTicket, i16> {
         status: request.origin as i16,
         arg0: request.number,
         arg1: request.step,
-        aux0: 0,
+        // The desktop asks again after `STATUS_EAGAIN`.
+        aux0: (request.step == STEP_ASK) as u32,
         aux1: 0,
         payload: request.folder.path.into_bytes(),
     };
@@ -47,7 +49,11 @@ pub struct Lease(Binding);
 
 impl Lease {
     pub fn open(id: Binding, folder: Folder) -> Self {
-        let lasts = storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| part.fs_kind == FsKind::Ext4);
+        let lasts = storage_bridge::vol_file_map(&folder.vol).is_some_and(|(part, _)| match part.fs_kind {
+            FsKind::Ext4 => true,
+            FsKind::Ntfs => storage_bridge::sums_homes(),
+            _ => false,
+        });
         HOMES.lock().open(id, folder, lasts);
         Self(id)
     }
@@ -198,7 +204,7 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     let number = crate::vm_snapshot_host::saved_home_seq(slot);
     let answer = match number {
         None | Some(0) => None,
-        Some(number) => Some(ask(number, folder).await),
+        Some(number) => Some(ask(number, folder, label).await),
     };
     let start = Start::decide(number, answer);
     if let Some(notice) = start.notice(label) {
@@ -211,14 +217,31 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     }
 }
 
-async fn ask(number: u64, folder: &Folder) -> i16 {
-    let ticket = match submit(request(STEP_ASK, number, folder)) {
-        Ok(ticket) => ticket,
-        Err(status) => return status,
-    };
-    match storage_bridge::wait_for_rpc_async(ticket).await {
-        Ok(reply) => reply.status,
-        Err(status) => status,
+async fn ask(number: u64, folder: &Folder, label: &str) -> i16 {
+    let mut question = Question::new(crate::cpu::now_nanos());
+    loop {
+        let ticket = match submit(request(STEP_ASK, number, folder)) {
+            Ok(ticket) => ticket,
+            Err(status) => return status,
+        };
+        let reply = match storage_bridge::wait_for_rpc_async(ticket).await {
+            Ok(reply) => reply,
+            Err(status) => return status,
+        };
+        if !Question::goes_on(reply.status) {
+            if let Some(line) = compared(label, &reply) {
+                crate::kprintln!("[home-mark] {line}");
+            }
+            return reply.status;
+        }
+        let now = crate::cpu::now_nanos();
+        if let Some(notice) = question.notice(label, now) {
+            crate::kprintln!("[home-mark] {notice}");
+            crate::zygote_bridge::set_notice(notice);
+        }
+        while crate::cpu::now_nanos() < now + ASK_AGAIN_NS {
+            cranos_runtime::checkpoint().await;
+        }
     }
 }
 

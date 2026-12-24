@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
-use crate::vm_snapshot_store::{Expected, save};
+use crate::vm_snapshot_store::{Expected, save, wipe};
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -29,7 +29,9 @@ use crate::svm::{
 };
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::kept_memory::Rules;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::linux_app::Entry;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
     SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
@@ -49,6 +51,8 @@ pub struct LiveVmSnapshot {
     /// Two snapshots can use the same frame.
     pub chunk_frames: Vec<(usize, u64)>,
     pub created_ms: u64,
+    /// No person used the program yet. See [`crate::prepare`].
+    pub prepared: AtomicBool,
     pub clones_spawned: AtomicU64,
     pub total_cow_faults: AtomicU64,
 }
@@ -352,9 +356,14 @@ impl LiveVmSnapshot {
             manifest_bytes,
             chunk_frames,
             created_ms: crate::cpu::now_nanos() / 1_000_000,
+            prepared: AtomicBool::new(false),
             clones_spawned: AtomicU64::new(0),
             total_cow_faults: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_prepared(&self, prepared: bool) {
+        self.prepared.store(prepared, Ordering::Release);
     }
 
     /// The name of this snapshot in the store. See [`cache_name`].
@@ -431,6 +440,7 @@ pub async fn load_or_get_app_snapshot_checked(
     if let Some(inner) = Arc::get_mut(&mut snap) {
         inner.name = cache_name(slot);
     }
+    snap.set_prepared(crate::vm_snapshot_store::is_prepared(slot));
     insert_snapshot(Arc::clone(&snap));
     Some(snap)
 }
@@ -467,7 +477,25 @@ const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
 static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// No person used this program since CranOS made its copy.
+pub fn is_prepared(slot: &str) -> bool {
+    match get_snapshot(&cache_name(slot)) {
+        Some(snap) => snap.prepared.load(Ordering::Acquire),
+        None => crate::vm_snapshot_store::is_prepared(slot),
+    }
+}
+
+/// A guest can get this memory at once, because the disk has the same copies.
+pub fn spare_bytes() -> u64 {
+    let list = SNAPSHOTS.lock();
+    let spare = |snap: &&Arc<LiveVmSnapshot>| Arc::strong_count(snap) == 1 && save::is_saved(snap.store_key());
+    list.iter().filter(spare).map(|snap| snap.chunk_frames.len() as u64 * PAGE_2M).sum()
+}
+
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
+    if snap.name.starts_with("app:") && !wipe::allows(snap.store_key()) {
+        return;
+    }
     let mut list = SNAPSHOTS.lock();
     list.retain(|s| s.name != snap.name);
     list.push(snap);
@@ -475,12 +503,35 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
 
 /// Keeps the memory of a program in the RAM and starts its way to the disk.
 pub fn keep(copy: save::Copy) {
+    if !wipe::allows(&copy.key) {
+        crate::kprintln!("[vm-snapshot] '{}' keeps no memory", copy.key);
+        return;
+    }
+    copy.snap.set_prepared(copy.prepared);
     insert_snapshot(Arc::clone(&copy.snap));
     save::start(copy);
 }
 
+/// The person can change the switch "Keep programs after a close" of a container at any time. The copies
+/// of a container with the switch off leave the RAM here and the disk soon.
+fn follow_catalog() {
+    static SEEN: SpinMutex<Option<Arc<[Entry]>>> = SpinMutex::new(None);
+    let Some(catalog) = crate::live_window::saved_catalog() else { return };
+    let mut seen = SEEN.lock();
+    if seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, &catalog)) {
+        return;
+    }
+    let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
+    let rules = Rules::new(catalog.iter().flat_map(rows).collect());
+    *seen = Some(catalog);
+    drop(seen);
+    SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
+    wipe::set_rules(rules);
+}
+
 /// Works on the copies of closed programs. Returns false when it has nothing to do.
 pub fn step() -> bool {
+    follow_catalog();
     // A running guest takes memory when it uses it. It would end without a free block.
     if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
         let _ = take_memory(0);
@@ -497,6 +548,20 @@ pub async fn make_room(own: &str, need: usize) {
     {
         cranos_runtime::checkpoint().await;
     }
+}
+
+/// A guest with less memory would stop in the middle of its work, so it does not start. The caller asks
+/// this when the copy of the guest is in the RAM. The free memory then belongs to the guest alone.
+pub fn has_room(need: usize) -> Result<(), String> {
+    match mem::free_guest_ram_bytes() {
+        free if free < need => Err(cranos_runtime::user_message::not_enough_memory(need as u64, free as u64)),
+        _ => Ok(()),
+    }
+}
+
+/// A Linux guest takes its memory in small parts, and most programs never use the whole of it.
+pub fn has_room_for_linux(mem_mib: usize) -> Result<(), String> {
+    has_room(mem_mib.min(512) << 20)
 }
 
 /// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
@@ -519,8 +584,9 @@ fn take_memory(patience_ns: u64) -> bool {
         let saving = save::time_left_ns(snap.store_key()).is_some();
         Arc::strong_count(snap) == 1 + saving as usize
     };
-    let copies: Vec<_> =
+    let mut copies: Vec<_> =
         list.iter().filter(|snap| snap.name.starts_with("app:")).filter(unused).cloned().collect();
+    copies.sort_by_key(|snap| !snap.prepared.load(Ordering::Acquire));
     drop(list);
     let left = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
@@ -545,7 +611,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
         crate::vm_snapshot_store::delete_slot(snap.store_key());
-        if let Some(label) = program_label(snap.store_key()) {
+        if let Some(label) = program_label(snap.store_key()).filter(|_| !snap.prepared.load(Ordering::Acquire)) {
             tell(format!("The memory was not enough to keep {label}. It starts new next time."));
         }
     }
@@ -555,6 +621,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
 pub fn only_in_ram() -> Vec<String> {
     let list = SNAPSHOTS.lock();
     list.iter()
+        .filter(|snap| !snap.prepared.load(Ordering::Acquire))
         .map(|snap| snap.store_key())
         .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
         .filter_map(program_label)
@@ -564,8 +631,9 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
-    Some(entry.label.clone())
+    let own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == key);
+    let labels: Vec<&str> = own.map(|entry| entry.label.as_str()).collect();
+    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 #[allow(dead_code)]
@@ -622,13 +690,14 @@ pub fn status_json() -> String {
         .collect();
     let (used, sparse, kept) = mem::guest_memory_usage();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse},\"vm_arena_used_bytes\":{used},\"snapshot_bytes\":{kept},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse},\"vm_arena_used_bytes\":{used},\"snapshot_bytes\":{kept},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
         items.len(),
         mem::free_guest_ram_bytes(),
         items.join(","),
         saving.join(","),
         crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
         only_in_ram(),
+        crate::prepare::status_json(),
         store,
     )
 }
@@ -771,14 +840,6 @@ pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
     *guest_xcr0 = vc.xcr0.max(1);
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 /// Constructs a per-clone [`SnapshotCookie`] seeded with live UTC epoch seconds and fresh
 /// 256-bit entropy so every CoW clone gets unique TLS/UUID/machine-id state and target URL/file.
 pub(crate) fn make_fresh_cookie(
@@ -787,16 +848,8 @@ pub(crate) fn make_fresh_cookie(
     open_file: &str,
 ) -> SnapshotCookie {
     let epoch_secs = crate::local_time::unix_or_built();
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut seed = tsc
-        ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)
-        ^ epoch_secs.wrapping_shl(17);
-    let rng64 = [
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-        splitmix64(&mut seed),
-    ];
+    let seed: [u8; 32] = crate::pal::random();
+    let rng64 = core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|byte| seed[i * 8 + byte])));
     SnapshotCookie {
         flags: 0,
         restore_gen,

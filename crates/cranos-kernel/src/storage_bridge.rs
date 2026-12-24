@@ -19,6 +19,7 @@ use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
+use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
@@ -85,6 +86,8 @@ pub struct Service {
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
+    /// The desktop core waited in vain for a stick behind this service.
+    slow: AtomicBool,
     restarts: SpinMutex<Restarts>,
     /// The last start that ended.
     ended: AtomicU64,
@@ -106,12 +109,38 @@ pub struct Service {
     last_eject: SpinMutex<Option<LastEject>>,
 }
 
-/// The storage guests that can run at the same time.
-static SERVICES: [Service; 1] = [Service::new(0)];
+/// The storage guests that can run at the same time: one for the disks in the computer and one for
+/// each open USB stick.
+static SERVICES: [Service; 1 + sticks::OPEN] =
+    [Service::new(0), Service::new(1), Service::new(2), Service::new(3), Service::new(4)];
 
 /// The service with the disks in the computer.
 pub(crate) fn main_service() -> &'static Service {
     &SERVICES[0]
+}
+
+pub(crate) fn services() -> &'static [Service] {
+    &SERVICES
+}
+
+/// The service for the open stick at this place. See [`crate::sticks`].
+pub(crate) fn stick_service(place: usize) -> &'static Service {
+    &SERVICES[1 + place]
+}
+
+/// The service that opens this volume. A closed stick has none.
+fn service_for_volume(vol: &str) -> Option<&'static Service> {
+    if sticks::is_stick(vol) { crate::sticks::place(vol).map(stick_service) } else { Some(main_service()) }
+}
+
+/// Returns true when the service of this volume takes requests.
+pub fn is_ready_for(vol: &str) -> bool {
+    service_for_volume(vol).is_some_and(Service::is_ready)
+}
+
+/// Starts the service of this volume when it does not run.
+pub async fn ensure_ready_for(vol: &str) -> Result<(), String> {
+    if sticks::is_stick(vol) { crate::sticks::open(vol).await } else { ensure_service_ready().await }
 }
 
 fn service_with(generation: u64) -> Option<&'static Service> {
@@ -135,6 +164,8 @@ pub(crate) fn serve_disks() {
 struct Part {
     channel: ApBlkChannel,
     disk: SpinMutex<Option<OpenDisk>>,
+    /// The answer of a USB disk comes here.
+    usb: SpinMutex<Option<crate::xhci::Reply>>,
 }
 
 /// The requests of the storage guest to its partitions. [`StorageLeaseTable`] checks the bounds.
@@ -151,6 +182,7 @@ impl StoragePartBlkChannel {
                 Part {
                     channel: ApBlkChannel::new(),
                     disk: SpinMutex::new(None),
+                    usb: SpinMutex::new(None),
                 }
             }; MAX_STORAGE_PARTITIONS],
         }
@@ -181,6 +213,7 @@ impl StoragePartBlkChannel {
         self.generation.store(generation, Ordering::Release);
         for (index, part) in self.parts.iter().enumerate() {
             part.channel.reset();
+            *part.usb.lock() = None;
             *part.disk.lock() = slots
                 .iter()
                 .find(|slot| slot.slot == index)
@@ -197,11 +230,19 @@ impl StoragePartBlkChannel {
         for (slot, part) in self.parts.iter().enumerate() {
             ended |= part.channel.step(|request, job| {
                 let mut disk = part.disk.lock();
+                let mut usb = part.usb.lock();
                 if let Some(request) = request {
+                    *usb = None;
                     match start(generation, slot, request, *disk) {
-                        Ok(started) => *job = Some(started),
+                        Ok(Started::Nvme(started)) => *job = Some(started),
+                        Ok(Started::Usb(reply)) => *usb = Some(reply),
                         Err(reply) => return Some(reply),
                     }
+                }
+                if let Some(reply) = &*usb {
+                    let data = reply.take()?;
+                    *usb = None;
+                    return Some(data.map_err(|_| ()));
                 }
                 let Some(job) = job else {
                     return Some(Err(()));
@@ -215,8 +256,14 @@ impl StoragePartBlkChannel {
     }
 }
 
-/// Returns the reply to a request that needs no job.
-fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Job, Reply> {
+/// A request that a disk works on.
+enum Started {
+    Nvme(Job),
+    Usb(crate::xhci::Reply),
+}
+
+/// Returns the reply to a request that is complete at once.
+fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>) -> Result<Started, Reply> {
     let (offset, len) = match &request {
         Request::Read(offset, len) => (*offset, *len),
         Request::Write(offset, data) => (*offset, data.len()),
@@ -233,6 +280,9 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Err(())
         })?;
     let Some(disk) = disk else {
+        if let (Request::Read(..), Some(number)) = (&request, crate::block::usb_number(index)) {
+            return Ok(Started::Usb(crate::xhci::read(number, offset, len)));
+        }
         // Only NVMe disks accept writes.
         return Err(match request {
             Request::Read(..) => {
@@ -244,11 +294,11 @@ fn start(generation: u64, slot: usize, request: Request, disk: Option<OpenDisk>)
             Request::Flush => Ok(Vec::new()),
         });
     };
-    Ok(match request {
+    Ok(Started::Nvme(match request {
         Request::Read(..) => Job::read(disk, vec![(offset, len)]),
         Request::Write(_, data) => Job::write(disk, vec![(offset, len)], data),
         Request::Flush => Job::flush(disk),
-    })
+    }))
 }
 
 impl Service {
@@ -264,6 +314,7 @@ impl Service {
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             restarts: SpinMutex::new(Restarts::new()),
             ended: AtomicU64::new(0),
             restart_ns: AtomicU64::new(0),
@@ -282,6 +333,10 @@ impl Service {
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    fn stays_in_folder(&self) -> bool {
+        self.guests_stay_in_folder.load(Ordering::Acquire)
     }
 
     fn eject_received(&self) -> bool {
@@ -360,8 +415,9 @@ pub fn is_service_ready() -> bool {
     main_service().is_ready()
 }
 
-/// Scans all discovered NVMe, SATA AHCI, and USB partitions, probes their filesystems,
+/// Scans all discovered NVMe and SATA AHCI partitions, probes their filesystems,
 /// and registers any newly found partitions in the single-owner [`StorageLeaseTable`].
+/// [`crate::sticks`] does the same for USB sticks, because they come and go.
 pub fn refresh_partitions() {
     let mut next_idx = [0usize; 9];
     let fs_slot = |fs: FsKind| -> usize {
@@ -379,8 +435,7 @@ pub fn refresh_partitions() {
     };
 
     let mut discovered = Vec::new();
-    let count = crate::block::disk_count();
-    for disk_idx in 0..count {
+    for disk_idx in 0..crate::block::inside_count() {
         let Some(info) = crate::block::disk_info(disk_idx) else {
             continue;
         };
@@ -457,7 +512,7 @@ pub fn release_legacy_range(disk_idx: usize, byte_start: u64, byte_len: u64) {
 
 fn find_sleeping_linux() -> bool {
     let mut partitions = Vec::new();
-    for disk in 0..crate::block::disk_count() {
+    for disk in 0..crate::block::inside_count() {
         let found = crate::block::disk_partitions(disk);
         if let (Some(info), true) = (crate::block::disk_info(disk), found.is_empty()) {
             partitions.push((disk, 0, info.total_sectors.saturating_mul(info.sector_size as u64)));
@@ -467,6 +522,14 @@ fn find_sleeping_linux() -> bool {
     sleeping_linux::is_asleep(crate::boot_slots::hibernate_location(), &partitions, |disk, at, bytes| {
         crate::block::read_bytes(disk, at, bytes).is_ok()
     })
+}
+
+/// Leases the partitions of the open stick at this place for its service.
+pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<LeasedPartitionSlot>) {
+    let disk = crate::block::usb_disk(number);
+    let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index == disk);
+    stick_service(place).begin(generation, &slots);
+    (generation, slots)
 }
 
 /// Finds the NTFS volumes that Windows left open, before the service mounts them. The service opens
@@ -497,7 +560,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
         crate::zygote_bridge::set_notice(String::from(ASLEEP));
     }
     look_at_windows();
-    let (generation, slots) = LEASES.lock().claim_partitions_for_service();
+    let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index < crate::block::inside_count());
     main_service().begin(generation, &slots);
     (generation, slots)
 }
@@ -507,10 +570,41 @@ impl Service {
         self.ready.store(false, Ordering::Release);
         self.stopping.store(false, Ordering::Release);
         self.eject_received.store(false, Ordering::Release);
+        self.slow.store(false, Ordering::Release);
         self.disks.open(generation, slots);
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
         UI_CHANGED.store(true, Ordering::Release);
+    }
+
+    /// Ends the guest without an eject, because its disk is gone or cannot be used. Each open request
+    /// ends with an error.
+    pub(crate) fn disconnect(&self) {
+        // A guest that still loads its kernel has no number. A later call ends it.
+        if self.generation() == 0 || self.is_stopping() {
+            return;
+        }
+        self.stopped();
+        self.stopping.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// Returns true when the guest opened at least one volume.
+    pub(crate) fn has_volumes(&self) -> bool {
+        LEASES.lock().has_mounted(self.generation())
+    }
+
+    /// Like [`Service::eject`]. The desktop runs on.
+    pub(crate) async fn eject_later(&self) -> Result<(), String> {
+        let generation = self.generation();
+        self.may_eject()?;
+        let _ = LEASES.lock().begin_unmount(generation);
+        let ticket = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX);
+        let reply = match ticket {
+            Ok(ticket) => wait_for_rpc_async(ticket).await,
+            Err(status) => Err(status),
+        };
+        self.end_eject(generation, reply, true)
     }
 
     /// The guest ended. A program that finds its volume closed must find the crash and the plan too, so
@@ -523,7 +617,8 @@ impl Service {
         self.ready.store(false, Ordering::Release);
         let asked = leases.is_asked_to_end(generation);
         leases.service_ended(generation, unsaved_files::time(crate::cpu::now_nanos()));
-        if leases.needs_mount() {
+        // CranOS only reads a stick, so its service leaves no open change.
+        if core::ptr::eq(self, main_service()) && leases.needs_mount() {
             crate::unsaved_files::look_for_losses();
             if !asked {
                 self.plan_restart();
@@ -670,6 +765,9 @@ pub fn why_read_only(vol: &str) -> String {
     if leases.linux_is_asleep {
         return String::from(ASLEEP);
     }
+    if sticks::is_stick(vol) {
+        return String::from("CranOS only reads USB sticks.");
+    }
     if let Some(why) = leases.closed_by_windows(vol) {
         return String::from(why);
     }
@@ -685,7 +783,12 @@ pub fn why_home_is_closed(folder: &str) -> Option<String> {
 
 /// Returns true when the running service follows no link that a guest made.
 pub fn guests_stay_in_folder() -> bool {
-    main_service().guests_stay_in_folder.load(Ordering::Acquire)
+    main_service().stays_in_folder()
+}
+
+/// Like [`guests_stay_in_folder`] for the service of this volume.
+pub fn requests_stay_inside(vol: &str) -> bool {
+    service_for_volume(vol).is_some_and(Service::stays_in_folder)
 }
 
 /// Returns true when a new file gets the owner of its folder. An older service leaves it to root.
@@ -852,7 +955,7 @@ pub(crate) const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
 
 impl Service {
     /// Advances the requests to the disks and to the service.
-    fn pump(&self) {
+    pub(crate) fn pump(&self) {
         while self.serve_disks() {}
         let need_wake = self.broker.lock().advance(crate::cpu::now_nanos(), &self.rpc);
         if need_wake {
@@ -1103,15 +1206,30 @@ pub fn execute_vfs2_rpc(
     wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
 }
 
+/// The desktop core waits for a slow stick once for this time. After that only callers that let the
+/// desktop go on can use the stick.
+const STICK_WAIT_NS: u64 = 3_000_000_000;
+
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
     let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
-    let mut last_power_ns = crate::cpu::now_nanos();
+    let begin = crate::cpu::now_nanos();
+    let mut last_power_ns = begin;
+    // The guest of a stick waits for blocks, and only the desktop core reads them from USB.
+    let reads_usb = ticket.broker() != 0 && crate::core_tls::is_bsp();
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {
             guard.completed = true;
             return result;
+        }
+        if reads_usb {
+            let slow = &service_for(ticket).slow;
+            if slow.load(Ordering::Acquire) || crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS {
+                slow.store(true, Ordering::Release);
+                return Err(STATUS_EIO);
+            }
+            crate::xhci::poll_transfers_only();
         }
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();
@@ -1387,7 +1505,8 @@ pub struct LivePartitionStatus {
     pub rw: bool,
 }
 
-/// Live snapshot of the isolated multi-FS `storage-service` and all discovered partitions.
+/// Live snapshot of the isolated multi-FS `storage-service` and the partitions of the disks in the
+/// computer. A USB stick is not in it, because no home and no image of a program lies there.
 #[derive(Clone, Debug)]
 pub struct StorageServiceSnapshot {
     pub state: &'static str,
@@ -1395,7 +1514,8 @@ pub struct StorageServiceSnapshot {
     pub partitions: Vec<LivePartitionStatus>,
 }
 
-/// Captures a structured snapshot of `storage-service` state and every discovered partition.
+/// Captures a structured snapshot of `storage-service` state and every partition of the disks in the
+/// computer.
 pub fn snapshot_status() -> StorageServiceSnapshot {
     let service = main_service();
     let generation = service.generation();
@@ -1410,9 +1530,14 @@ pub fn snapshot_status() -> StorageServiceSnapshot {
     } else {
         "stopped"
     };
+    let partitions = partitions().into_iter().filter(|part| !sticks::is_stick(&part.vol)).collect();
+    StorageServiceSnapshot { state, generation, partitions }
+}
+
+/// Every partition, also those of USB sticks.
+pub fn partitions() -> Vec<LivePartitionStatus> {
     let snap = LEASES.lock().snapshot();
-    let partitions = snap
-        .into_iter()
+    snap.into_iter()
         .map(|(desc, owner)| {
             let (owner_str, rw) = match owner {
                 PartitionOwner::HostReadOnly => ("host_ro", false),
@@ -1437,12 +1562,7 @@ pub fn snapshot_status() -> StorageServiceSnapshot {
                 rw,
             }
         })
-        .collect();
-    StorageServiceSnapshot {
-        state,
-        generation,
-        partitions,
-    }
+        .collect()
 }
 
 /// Ensures `storage-service` is booted and ready to serve `VFS2` RPCs, starting it on demand.

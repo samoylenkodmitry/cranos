@@ -1,6 +1,7 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, windows_vm_failure,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -424,6 +425,17 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
+fn a_program_without_memory_does_not_start_and_names_both_sizes() {
+    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
+    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
+    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+    assert_clean_toast(&near);
+    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
+}
+
+#[test]
 fn an_ended_program_has_its_name_and_no_word_about_the_start() {
     assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
     for name in ["", "Two\nlines", &"long name ".repeat(30)] {
@@ -433,6 +445,23 @@ fn an_ended_program_has_its_name_and_no_word_about_the_start() {
         assert_clean_toast(&home_closed(name));
     }
     assert_eq!(home_closed("KeePassXC"), "KeePassXC cannot open its saved files");
+}
+
+#[test]
+fn a_stick_that_does_not_open_says_what_to_do() {
+    for (raw, text) in [
+        ("all SMP pool slots are busy", "Too many programs are open. Close one of them"),
+        ("no physical arena for micro-VM", "The memory is low. Close a program"),
+        ("out of 2 MiB frames", "The memory is low. Close a program"),
+        ("fat32 read /esp/EFI/cranos/STORAGE.CPO: not found", "Reinstall the CranOS boot files"),
+        ("invalid storage-service bzImage", "Reinstall the CranOS boot files"),
+        ("storage-service requires host LAPIC preemption timer", "hardware virtualization is off"),
+        ("something else", "Open the stick again"),
+    ] {
+        let said = stick_not_opened(raw);
+        assert!(said.contains(text), "{raw}: {said}");
+        assert!(!said.contains(raw));
+    }
 }
 
 #[test]

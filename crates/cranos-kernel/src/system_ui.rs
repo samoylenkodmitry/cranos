@@ -47,6 +47,7 @@ use cranpose::prelude::*;
 
 use crate::app_installer::{InstallerSnapshot, PackageSource};
 use crate::desktop::{ALL_APPS, AppId, InputTarget};
+use crate::gpu_status::GpuStatus;
 use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
@@ -357,6 +358,22 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
             act(&sh, UiAction::ToggleRing0),
         );
     });
+    SectionTitle("Graphics Card".into());
+    let (gpu, waits, sh) = (crate::gpu_bridge::desktop_status(), !props.cfg.no_waiting_program, Rc::clone(shared));
+    Group(move || {
+        let rows = Rows::default();
+        rows.value("Used by", gpu.user());
+        rows.switch(
+            "settings:waiting",
+            "Start the last used graphics program early",
+            "CranOS cannot store such a program. It waits in the memory without a window until you open it.",
+            waits,
+            act(&sh, UiAction::UpdateConfig(ConfigChange::SetWaitingProgram(!waits))),
+        );
+    });
+    if matches!(gpu, GpuStatus::Venus(_)) && crate::fb::service_owns_physical_display() {
+        Note("The graphics service shows the desktop and keeps the card. The next power on frees it.".into(), palette().label_secondary);
+    }
     SectionTitle("Open at Startup".into());
     let (cfg, sh) = (props.cfg.clone(), Rc::clone(shared));
     Group(move || {

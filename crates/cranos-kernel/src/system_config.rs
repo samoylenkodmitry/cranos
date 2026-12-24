@@ -52,6 +52,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
     idle: IdleConfig::new(),
+    no_waiting_program: false,
     containers: Vec::new(),
     muted: Vec::new(),
     intents: Vec::new(),
@@ -153,6 +154,7 @@ pub enum ConfigChange {
     /// An empty list goes back to the layouts that the system finds on the disks at its next start.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
+    SetWaitingProgram(bool),
 }
 
 /// CranOS read the settings file, or the disk has none yet.
@@ -208,6 +210,11 @@ pub fn time() -> TimeConfig {
 
 pub fn keyboard_layouts() -> Vec<Layout> {
     CONFIG.lock().keyboard_layouts.clone()
+}
+
+/// A program that CranOS cannot keep may wait in the memory.
+pub fn waiting_program() -> bool {
+    !CONFIG.lock().no_waiting_program
 }
 
 pub fn idle() -> IdleConfig {
@@ -321,6 +328,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
+            ConfigChange::SetWaitingProgram(on) => cfg.set_waiting_program(on),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()

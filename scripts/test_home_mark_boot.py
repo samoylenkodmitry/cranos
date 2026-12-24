@@ -7,17 +7,21 @@ program replaces a file, the settings give the program another home. The storage
 and starts between two starts.
 A program with an own volume and a temporary start keep their behavior. Every case runs with two
 processors and with one, because CranOS copies the memory in two ways. A program with its home on an NTFS
-disk continues too, but not after the storage service stopped. This part needs mkntfs.
+disk continues too. After each start of the storage service a sum over the files proves such a home. This
+part needs mkntfs.
 
 --old-storage takes a STORAGE.CPO from before the marks. The program must start fresh then.
+--files makes a home with this many files and prints the time of its first sum. The caches are cold.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,13 +37,15 @@ from test_pooled_vfs_boot import (NET_CFG, build_data_disk, build_initrd, build_
 from test_rust_app import Desktop
 
 CHANGED = "Keeps started fresh, because its files changed."
-STALE = "Windows started fresh, because its files changed or the computer restarted."
+NTFS_CHANGED = "Windows started fresh, because its files changed."
 MOUNTED = "[close] Replaces: CranOS keeps no memory, because it has a folder of the computer"
 CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
 pvfs calc_shared1+home={volume} Volume
 """
 ON_NTFS = "pvfs calc_persist+home=dir:/ntfs0/homes/one Windows\n"
+MANY = "pvfs calc_persist+home=dir:/vol0/homes/many Many\n"
+SUM = r"\[storage-svc\] home ([0-9a-f]{16}): (.*), (\d+) entries in (\d+) us"
 
 
 class Test:
@@ -160,7 +166,8 @@ def marks(test):
 
 
 def ntfs(test):
-    """A home on an NTFS disk. The disk cannot hold the marks, so they end with the storage service."""
+    """A home on an NTFS disk. The disk does not tell whether another system used it, so each start of the
+    storage service needs the sum over the files."""
     d, test.index, test.vol = test.d, 3, "ntfs0"
     for folder in ("", "/one", "/two"):
         test.ok(vfs(d, "mkdir", f"/ntfs0/homes{folder}"))
@@ -174,27 +181,81 @@ def ntfs(test):
         test.ok(vfs(d, "write", "/ntfs0/homes/two/note", "beside the home"))
         test.expect("a change beside the home", "one", True)
         test.ok(vfs(d, "write", "/ntfs0/homes/one/note", "in the home"))
-        text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(STALE))
-        test.check(f"[home-mark] {STALE}" in text, "the log has no message")
+        text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(NTFS_CHANGED))
+        test.check(f"[home-mark] {NTFS_CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
         found = vfs(d, "write", "/ntfs0/HOMES/One/note", "another spelling").get("ok")
         print(f"  this disk {'finds' if found else 'does not find'} the home under another spelling", flush=True)
         test.expect("a change under another spelling", "one", not found)
         test.expect("no change", "one", True)
-        test.restart_storage()
-        test.expect("the storage service stops and starts", "one", False, lambda: test.toast(STALE))
-        test.expect("no change", "one", True)
+        for _ in range(2):
+            at = len(test.log.read_text(errors="replace"))
+            test.restart_storage()
+            test.expect("the storage service stops and starts", "one", True)
+            sums = re.findall(SUM, test.log.read_text(errors="replace")[at:])
+            test.check(any(state == "no file changed" for _, state, *_ in sums), f"no proof in the log: {sums}")
+    # The last system did not unmount this disk. CranOS only reads it, so no home on it has a mark.
+    test.check(vfs(d, "write", "/ntfs1/note", "x").get("ok") is not True, "CranOS writes on a dirty disk")
+
+
+def many(test):
+    """The time of a sum over many files."""
+    test.use(3, saved=False)
+    deadline = time.monotonic() + 60
+    while not (sums := re.findall(SUM, test.log.read_text(errors="replace"))):
+        assert time.monotonic() < deadline, "no sum in the log"
+        time.sleep(0.1)
+    for _, state, entries, us in sums:
+        print(f"  {state}: {entries} entries in {int(us) / 1000:.0f} ms", flush=True)
+
+
+def many_files(folder, count):
+    """Make a home like that of a browser: many small files in a few hundred folders."""
+    for i in range(count):
+        path = folder / f"homes/many/{i % 7}/{i % 331:03}"
+        if i < 2317:
+            path.mkdir(parents=True, exist_ok=True)
+        (path / f"{i:032x}").write_bytes(b"x" * (i % 40 * 1024))
+    return folder
+
+
+def drop_cache(*files):
+    """The next read of these files comes from the disk."""
+    for file in files:
+        with open(file, "rb") as image:
+            os.fsync(image.fileno())
+            os.posix_fadvise(image.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def leave_dirty(part):
+    """Set the mark of a volume that a system left without an unmount. It is in the record 3 of the MFT."""
+    with open(part, "r+b") as image:
+        boot = image.read(512)
+        sector, cluster = struct.unpack_from("<HB", boot, 11)
+        record = struct.unpack_from("<Q", boot, 48)[0] * sector * cluster + 3 * 1024
+        image.seek(record)
+        text = image.read(1024)
+        at = struct.unpack_from("<H", text, 20)[0]
+        while (kind := struct.unpack_from("<I", text, at)[0]) != 0x70:
+            assert kind != 0xFFFFFFFF, "no volume information"
+            at += struct.unpack_from("<I", text, at + 4)[0]
+        flags = at + struct.unpack_from("<H", text, at + 20)[0] + 10
+        image.seek(record + flags)
+        image.write(struct.pack("<H", struct.unpack_from("<H", text, flags)[0] | 1))
 
 
 def ntfs_disk(tmp):
-    """Make a disk with an NTFS file system. Return nothing when this computer has no mkntfs."""
+    """Make a disk with two NTFS file systems. Nobody unmounted the second one. Return nothing when this
+    computer has no mkntfs."""
     if not shutil.which("mkntfs"):
         print("SKIP NTFS: this computer has no mkntfs", flush=True)
         return None
-    part, disk = tmp / "ntfs.part", tmp / "ntfs.img"
-    subprocess.run(["truncate", "-s", "64M", part], check=True)
-    subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
-    write_disk(disk, [(part, WINDOWS)])
+    parts, disk = (tmp / "ntfs.part", tmp / "dirty.part"), tmp / "ntfs.img"
+    for part in parts:
+        subprocess.run(["truncate", "-s", "64M", part], check=True)
+        subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
+    leave_dirty(parts[1])
+    write_disk(disk, [(part, WINDOWS) for part in parts])
     return disk
 
 
@@ -214,6 +275,7 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--old-storage", type=Path)
+    parser.add_argument("--files", type=int)
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
@@ -226,16 +288,19 @@ def main():
             build_storage_initrd(tmp / "STORAGE.CPO")
         build_test_image(tmp / "pvfs.img")
         volume = tmp / "volume.img"
-        windows = ntfs_disk(tmp) if not args.old_storage else None
-        (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else ""))
+        windows = ntfs_disk(tmp) if not args.old_storage and not args.files else None
+        (tmp / "LINUX.CFG").write_text(CATALOG.format(volume=create(volume, 256)) + (ON_NTFS if windows else "")
+                                       + (MANY if args.files else ""))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
-        build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
+        build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
+                        extra=many_files(tmp / "many", args.files) if args.files else None)
+        drop_cache(tmp / "data.img")
         machine, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4,
                                         volumes=[volume, *([windows] if windows else [])])
         try:
             test = Test(Desktop(CranosClient("127.0.0.1", port), args.capture or tmp), log)
-            (old_storage if args.old_storage else marks)(test)
+            (old_storage if args.old_storage else many if args.files else marks)(test)
             if windows:
                 ntfs(test)
             assert not test.faults, "\n".join(test.faults)

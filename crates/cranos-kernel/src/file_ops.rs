@@ -239,6 +239,27 @@ fn hiberfile(disk: usize, part: usize) -> Hiberfile {
     }
 }
 
+/// The paths that running programs have, with the names of the programs.
+fn used_paths() -> Vec<(String, crate::vfs_ro::GuestPath)> {
+    let programs = crate::live_window::catalog();
+    let labels: Vec<_> = programs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
+        .collect();
+    crate::vfs_ro::guest_paths()
+        .into_iter()
+        .map(|used| (labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label).into(), used))
+        .collect()
+}
+
+/// The name of a running program that has a file or a folder on one of these volumes. `writes`: only
+/// a program that can change it.
+pub fn user_of(vols: &[String], writes: bool) -> Option<String> {
+    let used = used_paths().into_iter().find(|(_, used)| vols.contains(&used.vol) && (used.writable || !writes));
+    used.map(|(label, _)| label)
+}
+
 /// Files and folders that a setting names or a running program uses.
 fn claims() -> Vec<Claim> {
     let parts = bridge::snapshot_status().partitions;
@@ -253,15 +274,8 @@ fn claims() -> Vec<Claim> {
         out.extend(rules::needs(&profile.label, false, &profile.image, folders, &vols));
     }
     // A program can also have a single file open that the person handed to it.
-    let programs = crate::live_window::catalog();
-    let labels: Vec<_> = programs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
-        .collect();
-    for used in crate::vfs_ro::guest_paths().into_iter().filter(|used| used.writable) {
-        let label = labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label);
-        out.extend(rules::needs(label, true, "", [format!("/{}{}", used.vol, used.path).as_str()], &[]));
+    for (label, used) in used_paths().into_iter().filter(|(_, used)| used.writable) {
+        out.extend(rules::needs(&label, true, "", [format!("/{}{}", used.vol, used.path).as_str()], &[]));
     }
     let windows = "Windows";
     out.extend(rules::needs(windows, false, DEFAULT_WIN11_IMAGE_PATH, [], &vols));
@@ -404,6 +418,13 @@ pub fn wants_look(vol: &str) -> bool {
 /// Forgets a look that failed or that closed the volume, so the next one can open it.
 pub fn look_again(vol: &str) {
     WORK.lock().known.retain(|known| known.vol != vol || known.survey.is_ok());
+}
+
+/// True while a change works on one of these volumes or waits for it.
+pub fn works_on(vols: &[String]) -> bool {
+    let work = WORK.lock();
+    let changes = work.running.iter().map(|(_, change, _)| change).chain(work.waiting.iter().map(|(_, change)| change));
+    changes.into_iter().any(|change| change.volumes().iter().any(|vol| vols.iter().any(|other| other == vol)))
 }
 
 pub fn running() -> Option<Running> {

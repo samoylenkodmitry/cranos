@@ -116,8 +116,30 @@ pub enum Disks {
     /// The memory of these closed programs still goes to a disk. The volumes save after it.
     Copying(Vec<String>),
     Saving,
+    /// These disks can leave the computer, like a USB stick, and they still save.
+    SavingOn(Vec<String>),
     /// A text for the person.
     Failed(String),
+}
+
+impl Disks {
+    /// Joins the states of two groups of disks. The session ends when both are clean. A fault shows
+    /// when nothing saves any more, so one disk does not hold the others.
+    pub fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Copying(names), _) | (_, Self::Copying(names)) => Self::Copying(names),
+            (Self::SavingOn(mut names), Self::SavingOn(more)) => {
+                names.extend(more);
+                Self::SavingOn(names)
+            }
+            (Self::SavingOn(names), _) | (_, Self::SavingOn(names)) => Self::SavingOn(names),
+            (Self::Saving, _) | (_, Self::Saving) => Self::Saving,
+            (Self::InUse, _) | (_, Self::InUse) => Self::InUse,
+            (Self::Failed(one), Self::Failed(two)) => Self::Failed(format!("{one} {two}")),
+            (Self::Failed(why), Self::Clean) | (Self::Clean, Self::Failed(why)) => Self::Failed(why),
+            (Self::Clean, Self::Clean) => Self::Clean,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +703,18 @@ impl Run {
                 } else {
                     view.lines.push("The disks save.".into());
                 }
+            }
+            (Phase::Disks { since, .. }, Disks::SavingOn(names)) => {
+                let slow = now.saturating_sub(*since) >= SLOW_DISK_NS;
+                let line = |name| {
+                    if slow {
+                        format!("{name} is slow and still saves. Without it the last changes are lost.")
+                    } else {
+                        format!("{name} saves. Do not pull it out yet.")
+                    }
+                };
+                view.lines.extend(names.iter().map(line));
+                view.anyway = slow.then_some(force);
             }
             _ => {}
         }

@@ -18,7 +18,7 @@ use crate::live_window::{self, Running};
 use crate::net::RemoteEnd;
 use crate::sync::SpinMutex;
 use crate::ui::UiAction;
-use crate::{app_installer, file_ops, storage_bridge, svm_uefi, tools, zygote_bridge};
+use crate::{app_installer, file_ops, sticks, storage_bridge, svm_uefi, tools, zygote_bridge};
 
 static STATE: SpinMutex<SessionEnd> = SpinMutex::new(SessionEnd::new());
 /// Copies of the state for a caller that holds other locks.
@@ -354,7 +354,7 @@ pub fn poll() -> Option<Goal> {
     }
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
-        match storage_bridge::poll_last_eject() {
+        match storage_bridge::poll_last_eject().with(sticks::poll_last_eject()) {
             // The last changes of the settings go to the boot partition.
             Disks::Clean if crate::fat32::is_saving() => Disks::Saving,
             disks => disks,
@@ -376,6 +376,7 @@ fn leave() {
     }
     SAVES_DISKS.store(false, Ordering::Release);
     storage_bridge::forget_last_eject();
+    sticks::forget_last_eject();
     if let Outcome::OutOfTime(names) = STATE.lock().outcome() {
         crate::kprintln!("[session] no restart. Still open: {}", names.join(", "));
     }
@@ -412,6 +413,7 @@ fn run(steps: Vec<Step>) {
                 tools::stop_background_guests();
                 SAVES_DISKS.store(true, Ordering::Release);
                 storage_bridge::begin_last_eject();
+                sticks::begin_last_eject();
             }
             Step::DropCopies => crate::vm_snapshot_store::save::abandon(),
             Step::Finish(goal) => *FINISH.lock() = Some(goal),

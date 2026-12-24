@@ -258,3 +258,30 @@ fn each_stick_from_the_start_can_be_the_start_disk() {
     sticks.add(4, 1 << 31, found(0, vec![volume("")]), false);
     assert!(closed(&sticks, "usb2") && !closed(&sticks, "usb3") && !closed(&sticks, "usb4"));
 }
+
+#[test]
+fn the_end_of_the_session_saves_each_stick_in_use() {
+    let mut sticks = Sticks::new();
+    sticks.set_start(StartDisk::Inside);
+    for (number, label) in ["READ", "WRITTEN", "CRASHED", "NEVER"].iter().enumerate() {
+        add(&mut sticks, number, vec![volume(label)]);
+        sticks.set_protected(&format!("usb{}", number + 1), false);
+    }
+    sticks.open("usb1").unwrap();
+    sticks.open_for_changes("usb2").unwrap();
+    sticks.open_for_changes("usb3").unwrap();
+    sticks.ended(2, End::Ran);
+    let used = sticks.in_use(|number| number == 1 || number == 2);
+    let used: Vec<_> = used.iter().map(|stick| (stick.vol.as_str(), stick.title.as_str(), stick.changes)).collect();
+    // A guest that ended by itself can leave changes in the memory of its stick.
+    assert_eq!(used, [("usb1", "READ", false), ("usb2", "WRITTEN", true), ("usb3", "CRASHED", true)]);
+
+    // The person cancels the restart after the sticks have saved.
+    assert_eq!(sticks.eject("usb2"), Ok(Some(1)));
+    assert!(sticks.is_ending("usb2") && !sticks.is_ejected("usb2"));
+    sticks.ended(1, End::Ran);
+    assert!(!sticks.is_ending("usb2") && sticks.is_ejected("usb2"));
+    assert!(sticks.open("usb2").is_err());
+    sticks.use_again(1);
+    assert_eq!(sticks.open("usb2"), Ok(Step::Start { place: 1, number: 1, changes: false }));
+}

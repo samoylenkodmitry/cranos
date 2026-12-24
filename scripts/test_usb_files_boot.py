@@ -127,9 +127,9 @@ def digest(path):
     return whole.hexdigest()
 
 
-def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
+def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=(), **options):
     """Runs CranOS with one disk inside. `sticks` are images at the ports 1, 2 and so on. `files` go to
-    the boot disk."""
+    the boot disk. `options` are for the emulator."""
     subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
     token = secrets.token_hex(32)
     build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
@@ -152,7 +152,8 @@ def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
         exercise(Person(desktop, Sticks(sock, sock.makefile("r")), tmp / "serial.log"))
 
     try:
-        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices)
+        # The boot disk can be a stick, so the ports come before it.
+        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, first_devices=devices, **options)
     finally:
         log = (tmp / "serial.log").read_bytes()
         (args.capture / f"{name}.log").write_bytes(log)

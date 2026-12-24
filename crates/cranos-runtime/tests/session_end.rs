@@ -476,6 +476,38 @@ fn a_remote_request_reports_a_failed_disk() {
     );
 }
 
+#[test]
+fn the_panel_names_a_stick_that_saves() {
+    let mut desk = Desk::new(&[]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Eject]);
+    desk.disks = Disks::Saving.with(Disks::SavingOn(vec!["PHOTOS".into()]));
+    assert_eq!(desk.wait(1, 0), []);
+    let view = desk.view();
+    assert_eq!(view.lines, ["PHOTOS saves. Do not pull it out yet."]);
+    assert_eq!((view.cancel, view.anyway), (false, None));
+    assert_eq!(desk.wait(60, 0), []);
+    let view = desk.view();
+    assert_eq!(view.lines, ["PHOTOS is slow and still saves. Without it the last changes are lost."]);
+    assert_eq!((view.cancel, view.anyway), (false, Some("Restart Anyway")));
+    desk.disks = Disks::Clean.with(Disks::Clean);
+    assert_eq!(desk.wait(1, 0), [Step::Finish(RESTART)]);
+}
+
+#[test]
+fn a_fault_of_one_disk_does_not_hold_the_others() {
+    let failed = |why: &str| Disks::Failed(why.into());
+    let saving = Disks::SavingOn(vec!["PHOTOS".into()]);
+    assert_eq!(failed("One.").with(saving.clone()), saving);
+    assert_eq!(saving.clone().with(Disks::SavingOn(vec!["MUSIC".into()])), Disks::SavingOn(vec!["PHOTOS".into(), "MUSIC".into()]));
+    assert_eq!(failed("One.").with(Disks::Saving), Disks::Saving);
+    assert_eq!(failed("One.").with(Disks::Clean), failed("One."));
+    assert_eq!(Disks::Clean.with(failed("Two.")), failed("Two."));
+    assert_eq!(failed("One.").with(failed("Two.")), failed("One. Two."));
+    // The memory of a closed program can go to a volume, so it comes first.
+    let copying = Disks::Copying(vec!["Browser".into()]);
+    assert_eq!(copying.clone().with(saving), copying);
+}
+
 /// One program that a person quits.
 fn quit(way: Way) -> Desk {
     let mut desk = Desk::new(&[(1, "Notes", way)]);

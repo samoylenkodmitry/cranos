@@ -1178,6 +1178,7 @@ pub fn unmount_before_restart() {
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();
     }
+    crate::sticks::save_before_restart();
 }
 
 /// Keeps the fans and the power limits right while the desktop core waits.

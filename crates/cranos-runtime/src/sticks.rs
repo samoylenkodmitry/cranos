@@ -132,6 +132,16 @@ pub struct Sticks {
     first: Vec<Mark>,
 }
 
+/// A stick that has to save before the computer stops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub number: usize,
+    /// One of its volumes.
+    pub vol: String,
+    pub title: String,
+    pub changes: bool,
+}
+
 /// A stick that a person pulled out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gone {
@@ -367,6 +377,33 @@ impl Sticks {
     /// The guest did not take the eject, so the stick stays open.
     pub fn keep_open(&mut self, place: usize) {
         self.set_next(place, None);
+    }
+
+    pub fn is_ejected(&self, vol: &str) -> bool {
+        self.find(vol).is_some_and(|stick| stick.state == State::Ejected)
+    }
+
+    /// Returns true when the guest of this stick ends now, or when another caller opens it again.
+    pub fn is_ending(&self, vol: &str) -> bool {
+        self.find(vol).is_some_and(|stick| matches!(stick.state, State::Open { next: Some(_), .. }))
+    }
+
+    /// The sticks that have to save before the computer stops: the open ones and the ones that can
+    /// keep changes in their own memory.
+    pub fn in_use(&self, may_change: impl Fn(usize) -> bool) -> Vec<InUse> {
+        let used = self.sticks.iter().filter(|stick| matches!(stick.state, State::Open { .. }) || may_change(stick.number));
+        used.filter_map(|stick| {
+            let vol = stick.volumes.first()?.name.clone();
+            Some(InUse { number: stick.number, vol, title: stick.title(), changes: may_change(stick.number) })
+        })
+        .collect()
+    }
+
+    /// The end of the session did not come, so a person can use this ejected stick again.
+    pub fn use_again(&mut self, number: usize) {
+        for stick in self.sticks.iter_mut().filter(|stick| stick.number == number && stick.state == State::Ejected) {
+            stick.state = State::Closed(None);
+        }
     }
 
     /// CranOS ends the guest at this place, because it cannot use the stick. A person can open the

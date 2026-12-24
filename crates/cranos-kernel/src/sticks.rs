@@ -13,8 +13,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::session_end::Disks;
 use cranos_runtime::stick::{self, Blocks, Found};
-use cranos_runtime::sticks::{End, Row, StartDisk, Step, Sticks};
+use cranos_runtime::sticks::{End, InUse, Row, StartDisk, Step, Sticks};
 use cranos_runtime::storage_service::PartitionDesc;
 
 use crate::storage_bridge::{self as bridge, LEASES};
@@ -64,6 +65,15 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
 static REVISION: AtomicU32 = AtomicU32::new(0);
 /// What a person started: an eject, or the start of a guest over the desktop API.
 static JOBS: SpinMutex<Vec<Job<()>>> = SpinMutex::new(Vec::new());
+/// The last eject of the sticks, see [`begin_last_eject`].
+static LAST: SpinMutex<Option<Vec<Last>>> = SpinMutex::new(None);
+
+struct Last {
+    number: usize,
+    title: String,
+    /// `None`: the stick still saves.
+    end: Option<Result<(), String>>,
+}
 
 /// Waits for the end of a request to a stick.
 async fn answer(reply: xhci::Reply) -> Option<Vec<u8>> {
@@ -265,14 +275,29 @@ pub async fn open(vol: &str) -> Result<(), String> {
 /// Opens the stick with this volume for the first change of a person. The guest that only reads ends
 /// first, so the stick has one user at each moment.
 pub async fn open_for_changes(vol: &str) -> Result<(), String> {
-    if bridge::active_service_vol(vol).is_some_and(|(_, rw)| rw) {
-        return Ok(());
+    match bridge::active_service_vol(vol) {
+        Some((_, true)) => return Ok(()),
+        // The guest that only reads ends, so a program that reads from it would get an error.
+        Some(_) => {
+            let (title, vols) = names(vol)?;
+            if let Some(program) = crate::file_ops::user_of(&vols, false) {
+                return Err(format!("{program} uses files on {title}. Quit it first. Then CranOS can change files there."));
+            }
+        }
+        None => {}
     }
     reach(vol, true).await?;
     if bridge::active_service_vol(vol).is_some_and(|(_, rw)| rw) {
         return Ok(());
     }
     Err("CranOS can only read this volume. It needs a check on the computer that wrote it.".into())
+}
+
+/// The name of the stick with this volume, and the names of all its volumes.
+fn names(vol: &str) -> Result<(String, Vec<String>), String> {
+    let work = WORK.lock();
+    let stick = work.sticks.find(vol).ok_or("The USB stick is not there any more.")?;
+    Ok((stick.title(), stick.volumes.iter().map(|named| named.name.clone()).collect()))
 }
 
 /// Lets the next guest of this stick write to the volumes that no rule closes.
@@ -350,6 +375,17 @@ pub fn ended(place: usize, end: End) {
 
 /// Ejects the stick with this volume. A person can pull it out after the `Ok`.
 pub async fn eject(vol: &str) -> Result<(), String> {
+    let number = WORK.lock().sticks.find(vol).map(|stick| stick.number);
+    let saved = save(vol).await;
+    if let Some(number) = number.filter(|_| WORK.lock().sticks.is_ejected(vol)) {
+        // A stick without a motor may refuse this.
+        let _ = answer(xhci::stop(number)).await;
+    }
+    saved
+}
+
+/// Ends the guest of the stick with this volume. The stick has all changes after the `Ok`.
+async fn save(vol: &str) -> Result<(), String> {
     let (number, place) = {
         let sticks = &mut WORK.lock().sticks;
         let place = sticks.eject(vol)?;
@@ -368,20 +404,112 @@ pub async fn eject(vol: &str) -> Result<(), String> {
             cranos_runtime::checkpoint().await;
         }
     }
-    if let Some(number) = number {
-        // A stick can keep changes in its own memory until the flush.
-        if xhci::may_change(number) && answer(xhci::flush(number)).await.is_none() {
-            saved = saved.and(Err(NOT_SAFE.into()));
-        }
-        // A stick without a motor may refuse this.
-        let _ = answer(xhci::stop(number)).await;
+    // A stick can keep changes in its own memory until the flush.
+    if let Some(number) = number.filter(|number| xhci::may_change(*number))
+        && answer(xhci::flush(number)).await.is_none()
+    {
+        saved = saved.and(Err(NOT_SAFE.into()));
     }
     saved
 }
 
+/// The sticks save before a restart. Each one works alone, so a stick without an answer does not hold
+/// the others.
+pub fn begin_last_eject() {
+    let used = WORK.lock().sticks.in_use(xhci::may_change);
+    *LAST.lock() = Some(used.iter().map(|stick| Last { number: stick.number, title: stick.title.clone(), end: None }).collect());
+    for stick in used {
+        JOBS.lock().push(Box::pin(async move {
+            let result = save_last(&stick).await;
+            let mut last = LAST.lock();
+            match last.as_mut().and_then(|last| last.iter_mut().find(|last| last.number == stick.number)) {
+                Some(last) => last.end = Some(result),
+                None => WORK.lock().sticks.use_again(stick.number),
+            }
+        }));
+    }
+}
+
+async fn save_last(stick: &InUse) -> Result<(), String> {
+    let begin = crate::cpu::now_nanos();
+    loop {
+        // The person can eject this stick at the same moment, or its guest still starts.
+        let place = {
+            let work = WORK.lock();
+            if work.sticks.is_ending(&stick.vol) { Err(()) } else { Ok(work.sticks.place(&stick.vol).ok()) }
+        };
+        match place {
+            Ok(None) => break,
+            Ok(Some(place)) => {
+                let service = bridge::stick_service(place);
+                if service.is_ready() {
+                    break;
+                }
+                service.pump();
+                if crate::cpu::now_nanos().saturating_sub(begin) >= START_NS {
+                    WORK.lock().sticks.close(place, SLOW);
+                }
+            }
+            Err(()) => {}
+        }
+        cranos_runtime::checkpoint().await;
+    }
+    let saved = save(&stick.vol).await;
+    // A stick that only a reader used has nothing to lose.
+    if stick.changes { saved.map_err(|why| format!("{}: {why}", stick.title)) } else { Ok(()) }
+}
+
+/// Tells how the last eject of the sticks goes.
+pub fn poll_last_eject() -> Disks {
+    let last = LAST.lock();
+    let Some(last) = last.as_ref() else { return Disks::Clean };
+    let saving: Vec<String> = last.iter().filter(|last| last.end.is_none()).map(|last| last.title.clone()).collect();
+    if !saving.is_empty() {
+        return Disks::SavingOn(saving);
+    }
+    let faults: Vec<&str> = last.iter().filter_map(|last| last.end.as_ref()?.as_ref().err()).map(String::as_str).collect();
+    if faults.is_empty() { Disks::Clean } else { Disks::Failed(faults.join(" ")) }
+}
+
+/// Forgets the last eject, because the restart is cancelled. A person can open the sticks again.
+pub fn forget_last_eject() {
+    let last = LAST.lock().take().unwrap_or_default();
+    for last in last.iter().filter(|last| last.end.is_some()) {
+        WORK.lock().sticks.use_again(last.number);
+    }
+}
+
+/// Saves the sticks before a restart that waits for no program. The restart comes after some
+/// seconds in every case.
+pub fn save_before_restart() {
+    const LIMIT_NS: u64 = 10_000_000_000;
+    // A fault can stop the computer in the middle of such a part. Nobody unlocks it then.
+    if WORK.try_lock().is_none() || JOBS.try_lock().is_none() || LAST.try_lock().is_none() {
+        return;
+    }
+    if WORK.lock().sticks.in_use(xhci::may_change).iter().all(|stick| !stick.changes) {
+        return;
+    }
+    begin_last_eject();
+    let begin = crate::cpu::now_nanos();
+    while matches!(poll_last_eject(), Disks::SavingOn(_)) && crate::cpu::now_nanos().saturating_sub(begin) < LIMIT_NS {
+        xhci::poll_transfers_only();
+        poll();
+        bridge::pump_left_rpcs();
+        core::hint::spin_loop();
+    }
+}
+
 /// Ejects the stick with this volume and tells the person when it is safe to pull it out.
 pub fn start_eject(vol: &str) {
-    let Some(title) = WORK.lock().sticks.find(vol).map(|stick| stick.title()) else { return };
+    let Ok((title, vols)) = names(vol) else { return };
+    // Both could lose what they still write.
+    if let Some(program) = crate::file_ops::user_of(&vols, true) {
+        return say(format!("{program} can still change files on {title}. Quit it first, then eject the stick."));
+    }
+    if crate::file_ops::works_on(&vols) {
+        return say(format!("Files still works on {title}. Wait for the end or stop the work, then eject the stick."));
+    }
     let vol = String::from(vol);
     JOBS.lock().push(Box::pin(async move {
         say(match eject(&vol).await {

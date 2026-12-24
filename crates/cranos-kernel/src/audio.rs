@@ -178,8 +178,12 @@ pub fn push_mic_pcm(pcm: &[u8]) {
     st.mic.push_pcm(pcm);
 }
 
-/// Reads buffered 48 kHz S16LE microphone PCM for a native app or container guest hypercall.
-pub fn read_mic_pcm(dst: &mut [u8]) -> usize {
+/// Reads buffered 48 kHz S16LE microphone PCM for the guest with this surface. A program that nobody
+/// opened hears nothing.
+pub fn read_mic_pcm(surface: u64, dst: &mut [u8]) -> usize {
+    if crate::live_window::is_hidden(surface) {
+        return 0;
+    }
     let mut st = AUDIO.lock();
     if !st.cfg.mic_enabled || st.cfg.mic_source == MicSource::Off {
         return 0;

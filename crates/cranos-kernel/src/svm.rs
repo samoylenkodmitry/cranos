@@ -2840,7 +2840,7 @@ impl VmExecState<'_> {
                             }
                             if hc == HC_AUDIO_RECV {
                                 let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
-                                return Some(crate::audio::read_mic_pcm(dst) as u64);
+                                return Some(crate::audio::read_mic_pcm(id.surface, dst) as u64);
                             }
                             let page = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
                             crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)

@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 use crate::guest_net::{CLIENT_IP, GATEWAY_IP, MTU};
 use crate::guest_tcp::{LocalTcpServer, TcpEvent};
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 /// Default unicast MAC address assigned to a CranOS UEFI / Windows 11 guest NIC.
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -659,4 +660,41 @@ fn fold_ones_complement(mut sum: u32) -> u16 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+impl GuestEthBridge {
+    /// Serializes guest MAC, IPv4 ident counter, and cumulative stats (dropping transient L2 RX).
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(80);
+        w.put_raw(&self.guest_mac);
+        w.put_u16(self.ip_ident);
+        w.put_u64(self.stats.tx_frames);
+        w.put_u64(self.stats.rx_frames);
+        w.put_u64(self.stats.arp_replies);
+        w.put_u64(self.stats.dhcp_offers);
+        w.put_u64(self.stats.dhcp_acks);
+        w.put_u64(self.stats.icmp_replies);
+        w.put_u64(self.stats.l3_forwarded);
+        w.put_u64(self.stats.l3_dropped);
+        w.into_vec()
+    }
+
+    /// Restores a [`GuestEthBridge`] from bytes produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut r = BinReader::new(bytes);
+        let guest_mac = r.take_array::<6>()?;
+        let ip_ident = r.take_u16()?;
+        let stats = GuestEthStats {
+            tx_frames: r.take_u64()?,
+            rx_frames: r.take_u64()?,
+            arp_replies: r.take_u64()?,
+            dhcp_offers: r.take_u64()?,
+            dhcp_acks: r.take_u64()?,
+            icmp_replies: r.take_u64()?,
+            l3_forwarded: r.take_u64()?,
+            l3_dropped: r.take_u64()?,
+        };
+        r.finish()?;
+        Ok(Self { guest_mac, local_rx: VecDeque::new(), stats, ip_ident })
+    }
 }

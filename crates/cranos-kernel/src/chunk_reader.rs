@@ -1,0 +1,218 @@
+//! Reads chunks of guest memory from the drive. The drive works on several requests at a time.
+//!
+//! The desktop core only sends the requests and takes the answers. A free processor copies an answer into
+//! the memory of the guest and checks each chunk, see [`crate::spare_work`]. A reader that ends early drops
+//! its part. The memory goes back after the last processor has left it, so no other guest gets it before.
+//! The owner of the chunks knows their places on the disk and keeps them in its own file.
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::npt_plan::PAGE_2M;
+use cranos_runtime::vm_snapshot::ChunkCheck;
+
+use crate::mem;
+use crate::nvme::{Answer, OpenDisk, Stream, Ticket};
+use crate::spare_work::{self, Work};
+
+pub const CHUNK: usize = PAGE_2M as usize;
+/// A processor checks so many bytes in one piece of work.
+const CHECKED: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The guest cannot use this memory, or the RAM has no place for it.
+    Refused,
+    Read,
+    Hash,
+}
+
+struct Chunk {
+    frame: u64,
+    hash: [u8; 32],
+    /// So many bytes are not in the frame yet.
+    missing: AtomicUsize,
+}
+
+/// The memory of the program. The load and each piece of work for it share this value.
+struct Memory {
+    id: SparseVmId,
+    chunks: Vec<Chunk>,
+    /// So many chunks have the right hash.
+    checked: AtomicUsize,
+    wrong: AtomicBool,
+    /// The load ended early. The rest of the work has no use.
+    left: AtomicBool,
+    /// The memory has a new owner.
+    kept: AtomicBool,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if !*self.kept.get_mut() {
+            let _ = mem::release_all_sparse_guest_frames(self.id);
+        }
+    }
+}
+
+impl Memory {
+    fn is_useless(&self) -> bool {
+        self.left.load(Ordering::Relaxed) || self.wrong.load(Ordering::Relaxed)
+    }
+
+    /// Copies an answer into its chunk. The last one of a chunk starts the check.
+    fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Answer) -> Option<Work> {
+        if self.is_useless() {
+            return None;
+        }
+        let bytes = answer.bytes();
+        let to = &self.chunks[chunk];
+        assert!(at + bytes.len() <= CHUNK);
+        // SAFETY: the frame has the size of a chunk and belongs to `self`. No other answer has this part.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (to.frame as *mut u8).add(at), bytes.len()) };
+        let missing = to.missing.fetch_sub(bytes.len(), Ordering::AcqRel) - bytes.len();
+        // The driver gets its buffer back here.
+        drop(answer);
+        (missing == 0).then(|| Work::new(move || self.check(chunk, 0, ChunkCheck::new())))
+    }
+
+    /// Checks a part of a chunk. This is the only place that decides about the data of the disk.
+    fn check(self: Arc<Self>, chunk: usize, at: usize, mut check: ChunkCheck) -> Option<Work> {
+        if self.is_useless() {
+            return None;
+        }
+        let Chunk { frame, hash, .. } = &self.chunks[chunk];
+        // SAFETY: all bytes of the frame are there, and nobody writes to it before the end of the load.
+        check.add(unsafe { core::slice::from_raw_parts((*frame as *const u8).add(at), CHECKED) });
+        let at = at + CHECKED;
+        if at < CHUNK {
+            return Some(Work::new(move || self.check(chunk, at, check)));
+        }
+        if check.ends_with(hash) {
+            self.checked.fetch_add(1, Ordering::Release);
+        } else {
+            self.wrong.store(true, Ordering::Release);
+        }
+        None
+    }
+}
+
+/// A part of a chunk on the disk.
+struct Part {
+    place: u64,
+    len: usize,
+    chunk: usize,
+    at: usize,
+}
+
+/// The places of one chunk on the disk with their lengths, and the hash of its data.
+pub struct ChunkPlaces {
+    pub places: Vec<(u64, usize)>,
+    pub sha256: [u8; 32],
+}
+
+/// Reads a list of chunks into new memory for a guest.
+pub struct ChunkReader {
+    memory: Arc<Memory>,
+    stream: Stream,
+    /// In the order of the disk. The next one is the last one.
+    left: Vec<Part>,
+    running: Vec<(Ticket, Part)>,
+}
+
+impl Drop for ChunkReader {
+    fn drop(&mut self) {
+        self.memory.left.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ChunkReader {
+    pub fn new(disk: OpenDisk, chunks: &[ChunkPlaces]) -> Result<Self, Fault> {
+        let stream = Stream::new(disk);
+        let piece = stream.piece().map_err(|_| Fault::Read)?;
+        let mut left = Vec::new();
+        let mut memory = Memory {
+            id: mem::next_sparse_vm_id(),
+            chunks: Vec::with_capacity(chunks.len()),
+            checked: AtomicUsize::new(0),
+            wrong: AtomicBool::new(false),
+            left: AtomicBool::new(false),
+            kept: AtomicBool::new(false),
+        };
+        for (chunk, ChunkPlaces { places, sha256 }) in chunks.iter().enumerate() {
+            let mut at = 0;
+            for &(mut place, mut len) in places {
+                while len > 0 {
+                    let take = len.min(piece);
+                    left.push(Part { place, len: take, chunk, at });
+                    (place, len, at) = (place + take as u64, len - take, at + take);
+                }
+            }
+            let frame = (at == CHUNK).then(|| mem::alloc_sparse_guest_frame(memory.id)).flatten();
+            let frame = frame.ok_or(Fault::Refused)?;
+            memory.chunks.push(Chunk { frame, hash: *sha256, missing: AtomicUsize::new(CHUNK) });
+        }
+        left.reverse();
+        Ok(Self { memory: Arc::new(memory), stream, left, running: Vec::new() })
+    }
+
+    /// Works without a wait. Returns true when each chunk is there and has the right hash. A person waits for
+    /// an `urgent` reader. The other ones leave the drive to its other users. The desktop core works on the
+    /// data until `limit` when no other processor is free.
+    pub fn step(&mut self, urgent: bool, limit: u64) -> Result<bool, Fault> {
+        self.take_answers()?;
+        self.send(urgent)?;
+        spare_work::help(limit);
+        if self.memory.wrong.load(Ordering::Acquire) {
+            return Err(Fault::Hash);
+        }
+        Ok(self.memory.checked.load(Ordering::Acquire) == self.memory.chunks.len())
+    }
+
+    /// The new owner of the memory and its frames in the order of the chunks. Call it after the last step.
+    pub fn keep(self) -> (SparseVmId, Vec<u64>) {
+        assert_eq!(self.memory.checked.load(Ordering::Acquire), self.memory.chunks.len(), "unchecked memory");
+        self.memory.kept.store(true, Ordering::Release);
+        (self.memory.id, self.memory.chunks.iter().map(|chunk| chunk.frame).collect())
+    }
+
+    /// The number of requests that the drive had at one time.
+    pub fn most(&self) -> usize {
+        self.stream.most()
+    }
+
+    /// The chunks that are ready and all chunks.
+    pub fn count(&self) -> (usize, usize) {
+        (self.memory.checked.load(Ordering::Relaxed), self.memory.chunks.len())
+    }
+
+    fn take_answers(&mut self) -> Result<(), Fault> {
+        let (mut index, mut works) = (0, Vec::new());
+        while let Some((ticket, part)) = self.running.get_mut(index) {
+            let Some(answer) = ticket.poll() else {
+                index += 1;
+                continue;
+            };
+            let answer = answer.map_err(|_| Fault::Read)?;
+            let (memory, chunk, at) = (self.memory.clone(), part.chunk, part.at);
+            works.push(Work::new(move || memory.copy(chunk, at, answer)));
+            self.running.swap_remove(index);
+        }
+        spare_work::give(works);
+        Ok(())
+    }
+
+    fn send(&mut self, urgent: bool) -> Result<(), Fault> {
+        while let Some(part) = self.left.pop() {
+            match self.stream.read(part.place, part.len, urgent).map_err(|_| Fault::Read)? {
+                Some(ticket) => self.running.push((ticket, part)),
+                None => {
+                    self.left.push(part);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -427,6 +427,11 @@ static uint64_t get_le64(const unsigned char *p) {
     return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4) << 32);
 }
 
+/* The next request says that its file has a change of this time. */
+static uint32_t g_rpc_unsaved;
+/* The time of the last change of a content or a name, from the answer of the desktop. */
+static uint32_t g_rpc_changed;
+
 static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
                       uint32_t aux0, const char *path,
                       const unsigned char *extra_in, size_t extra_in_len,
@@ -435,6 +440,8 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
                       unsigned char *out_payload, size_t out_cap,
                       size_t *out_payload_len) {
     size_t path_len = strlen(path);
+    uint32_t unsaved = g_rpc_unsaved;
+    g_rpc_unsaved = 0;
     if (path_len == 0 || path_len > VFS_MAX_PATH) {
         return -EINVAL;
     }
@@ -482,6 +489,7 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
         put_le32(g_rpc_page + 16, arg1);
         put_le32(g_rpc_page + 20, (uint32_t)req_pay_len);
         put_le32(g_rpc_page + 24, aux0);
+        put_le32(g_rpc_page + 28, unsaved);
         memcpy(g_rpc_page + VFS_HEADER_BYTES, path, path_len);
         if (extra_in && extra_in_len > 0) {
             memcpy(g_rpc_page + VFS_HEADER_BYTES + path_len, extra_in, extra_in_len);
@@ -524,6 +532,12 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
     if (out_payload_len) {
         *out_payload_len = payload_len;
     }
+    if (op == VFS_OP_WRITE || op == VFS_OP_TRUNCATE || op == VFS_OP_FALLOCATE || op == VFS_OP_RENAME) {
+        g_rpc_changed = get_le32(g_rpc_page + 28);
+    } else if (op == VFS_OP_CREATE && payload_len == 4u) {
+        /* The header has the time of the file here. */
+        g_rpc_changed = get_le32(g_rpc_page + VFS_HEADER_BYTES);
+    }
     if (out_payload && payload_len > 0) {
         if (payload_len > out_cap) {
             return -EIO;
@@ -554,6 +568,14 @@ typedef struct {
     int writable;
     int dirty;
     int created;
+    /* The times of the changes that no save to the drive followed, as the desktop counts them. A crash
+     * of the storage service can take such a change. 0 means none. */
+    uint32_t unsaved_first, unsaved_last;
+    /* The last such change since the first open. The desktop refuses requests for an open file that a
+     * crash changed. */
+    uint32_t open_change;
+    /* The program heard of an error of this file. */
+    int told;
     int used;
     /* Open files of this node. The kernel sends a release after the last close and unmap. */
     uint32_t opens;
@@ -665,6 +687,51 @@ static int vfs_state_grow(VfsState *st, size_t cap) {
         }
     }
     return 0;
+}
+
+/* Linux has each change on the disk after 90 s. `unsaved_files.rs` has the same number. */
+#define VFS_WRITTEN_AFTER 900u
+
+/* Notes the last change for this file. */
+static void node_changed(VfsInode *node) {
+    uint32_t at = g_rpc_changed;
+    if (at == 0) {
+        return;
+    }
+    if (node->unsaved_last == 0 || at - node->unsaved_last > VFS_WRITTEN_AFTER) {
+        node->unsaved_first = at;
+    }
+    node->unsaved_last = at;
+    if (node->opens > 0) {
+        node->open_change = at;
+    }
+}
+
+static void node_saved(VfsInode *node) {
+    node->unsaved_first = node->unsaved_last = node->open_change = 0;
+    node->told = 0;
+}
+
+/* The file has a new user. The program reads what the disk has now, so an older change does not
+ * matter for its requests. */
+static void node_open(VfsInode *node) {
+    if (node->opens++ == 0) {
+        node->open_change = 0;
+    }
+}
+
+/* A request for the content of an open file. */
+static int node_rpc(VfsInode *node, uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1, uint32_t aux0,
+                    const unsigned char *extra, size_t extra_len, uint64_t *out_arg0,
+                    unsigned char *out, size_t out_cap, size_t *out_len) {
+    g_rpc_unsaved = op == VFS_OP_FSYNC ? node->unsaved_last : node->open_change;
+    int err = vfs_rpc_ex(magic, op, arg0, arg1, aux0, node->path, extra, extra_len, out_arg0, NULL, NULL,
+                         NULL, out, out_cap, out_len);
+    if (err == 0 && op != VFS_OP_READ && op != VFS_OP_FSYNC) {
+        node_changed(node);
+    }
+    node->told |= err == -EIO;
+    return err;
 }
 
 static int vfs_state_init(VfsState *st) {
@@ -821,6 +888,7 @@ static void inode_move_path(VfsState *st, const char *old_path, const char *new_
             continue;
         }
         inode_set_path(st, node, moved);
+        node_changed(node);
     }
 }
 
@@ -889,6 +957,7 @@ static int host_keep_file(VfsState *st, const char *path, char *kept) {
 static void inode_keep(VfsState *st, VfsInode *node, const char *kept) {
     node->kept = 1;
     inode_set_path(st, node, kept);
+    node_changed(node);
 }
 
 /* Deletes a kept file after its last use, and the folder with the last file in it. */
@@ -913,6 +982,9 @@ static void inode_release(VfsState *st, uint64_t ino) {
     VfsInode *node = inode_find_by_id(st, ino);
     if (!node || node->opens == 0 || --node->opens > 0) {
         return;
+    }
+    if (node->told) {
+        node_saved(node);
     }
     if (node->kept) {
         inode_drop_kept(st, node);
@@ -1143,10 +1215,11 @@ static int build_child_path(const char *parent, const char *name, char *out,
 }
 
 static int flush_node(VfsInode *node) {
-    int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
-                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
+    int err = node_rpc(node, VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, node->unsaved_first, NULL, 0, NULL, NULL, 0,
+                       NULL);
     if (err == 0) {
         node->dirty = node->created = 0;
+        node_saved(node);
     }
     return err;
 }
@@ -1499,7 +1572,12 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             node->size = 0;
             node->dirty = 1;
         }
-        node->opens += 1;
+        node_open(node);
+        if (wants_write && (op.flags & O_TRUNC) != 0) {
+            /* The file has nothing of its old content. */
+            node_saved(node);
+            node_changed(node);
+        }
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
         out.fh = node->ino;
@@ -1545,8 +1623,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 chunk = VFS_MAX_PAYLOAD;
             }
             size_t n = 0;
-            int err = vfs_rpc(VFS_OP_READ, rd.offset + got, chunk, node->path,
-                              NULL, NULL, dst + got, want - got, &n);
+            int err = node_rpc(node, VFS_MAGIC, VFS_OP_READ, rd.offset + got, chunk, 0, NULL, 0, NULL,
+                               dst + got, want - got, &n);
             if (err < 0) {
                 /* A short answer means the end of the file. The guest would cut its size there, and a
                  * program with a map of the file would end with a bus error. After an error the guest
@@ -1652,9 +1730,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         const unsigned char *src = body + sizeof(wr);
         size_t path_len = strlen(node->path);
         uint64_t written = 0;
-        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags,
-                             (uint32_t)path_len, node->path, src, wr.size,
-                             &written, NULL, NULL, NULL, NULL, 0, NULL);
+        int err = node_rpc(node, VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags, (uint32_t)path_len, src,
+                           wr.size, &written, NULL, 0, NULL);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
@@ -1714,7 +1791,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         child->created = 1;
         child->mode = mode;
         child->mtime = mtime;
-        child->opens += 1;
+        node_open(child);
+        node_changed(child);
         struct {
             struct fuse_entry_out ent;
             struct fuse_open_out op;
@@ -1883,8 +1961,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         struct fuse_setattr_in sa;
         memcpy(&sa, body, sizeof(sa));
         if ((sa.valid & FATTR_SIZE) != 0) {
-            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_TRUNCATE, sa.size, 0, 0, node->path,
-                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            int err = node_rpc(node, VFS2_MAGIC, VFS_OP_TRUNCATE, sa.size, 0, 0, NULL, 0, NULL, NULL, 0,
+                               NULL);
             if (err < 0) {
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
                 return;
@@ -2034,9 +2112,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         memcpy(&fa, body, sizeof(fa));
         unsigned char len_le[8];
         put_le64(len_le, fa.length);
-        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
-                             (uint32_t)strlen(node->path), node->path, len_le, 8u,
-                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        int err = node_rpc(node, VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
+                           (uint32_t)strlen(node->path), len_le, 8u, NULL, NULL, 0, NULL);
         node->dirty |= err == 0;
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;

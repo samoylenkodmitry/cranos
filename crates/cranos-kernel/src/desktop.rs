@@ -1394,6 +1394,7 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let take = raw.len().min(max_bytes);
         return Ok((raw[..take].to_vec(), total));
     }
+    crate::storage_bridge::may_read_direct(p)?;
     if volume_kind(p) == Some("ntfs") {
         if max_bytes <= 4 * 1024 * 1024 {
             return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);

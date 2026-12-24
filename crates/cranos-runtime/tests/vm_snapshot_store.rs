@@ -4,11 +4,13 @@
 #![allow(dead_code)] // The kernel uses the rest.
 extern crate alloc;
 
+use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, PlatformSnapshot, SnapshotChunkDesc, SnapshotImage, SnapshotManifest,
     SnapshotStoreSlot, VcpuSnapshot, encode_store_index, newest_store_index,
 };
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vm_snapshot_host::LiveVmSnapshot;
 
 macro_rules! kprintln {
@@ -16,6 +18,10 @@ macro_rules! kprintln {
 }
 pub(crate) use kprintln;
 
+#[path = "../../cranos-kernel/src/chunk_reader.rs"]
+mod chunk_reader;
+#[path = "../../cranos-kernel/src/spare_work.rs"]
+mod spare_work;
 #[path = "../../cranos-kernel/src/sync.rs"]
 mod sync;
 #[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
@@ -64,6 +70,11 @@ struct Disk {
     removed: Vec<String>,
     /// The time for a read of one chunk.
     read_ns: u64,
+    /// The drive answers its last request at this time.
+    drive_free: u64,
+    /// The requests of the loads that have no answer yet, and their greatest number.
+    on_their_way: usize,
+    most: usize,
     /// The disk read so many bytes of chunks.
     read_bytes: usize,
     /// The disk gives no answer now.
@@ -114,6 +125,9 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     unreadable: 0,
     removed: Vec::new(),
     read_ns: 0,
+    drive_free: 0,
+    on_their_way: 0,
+    most: 0,
     read_bytes: 0,
     silent: false,
     now: 0,
@@ -149,17 +163,19 @@ mod cpu {
 }
 
 mod smp {
-    pub fn physical_cores() -> usize {
-        1
+    use super::{AtomicBool, Ordering};
+    /// Another core takes the spare work. It works when a test calls [`super::core_works`].
+    pub static FREE_CORE: AtomicBool = AtomicBool::new(false);
+    pub fn sleeping_core() -> Option<usize> {
+        FREE_CORE.load(Ordering::Relaxed).then_some(1)
     }
-    pub fn parallel_run(_: usize, work: &(dyn Fn(usize, usize) + Sync)) {
-        work(0, 1);
-    }
-    pub fn between_pieces(_: usize) {}
+    pub fn wake_for_spare_work(_: usize) {}
 }
 
+/// The memory of the programs. A frame gets its next owner after its release.
 mod mem {
     use cranos_runtime::frame_pool::SparseVmId;
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     pub struct MemoryStats {
         pub total_bytes: usize,
@@ -167,19 +183,28 @@ mod mem {
     pub fn stats() -> MemoryStats {
         MemoryStats { total_bytes: 4 << 30 }
     }
+    pub struct Ram {
+        last: u64,
+        pub owned: BTreeMap<u64, Vec<u64>>,
+        free: Vec<u64>,
+    }
+    pub static RAM: Mutex<Ram> = Mutex::new(Ram { last: 0, owned: BTreeMap::new(), free: Vec::new() });
     pub fn next_sparse_vm_id() -> SparseVmId {
-        SparseVmId(1)
+        let mut ram = RAM.lock().unwrap();
+        ram.last += 1;
+        SparseVmId(ram.last)
     }
-    pub fn alloc_sparse_guest_frame(_: SparseVmId) -> Option<u64> {
-        // A test looks at a copy at once, so a few buffers are enough.
-        static BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-        let mut buffers = BUFFERS.lock().unwrap();
-        let buffer = if buffers.len() < 32 { vec![0u8; 2 * super::MIB] } else { buffers.remove(0) };
-        buffers.push(buffer);
-        buffers.last().map(|buffer| buffer.as_ptr() as u64)
+    pub fn alloc_sparse_guest_frame(id: SparseVmId) -> Option<u64> {
+        let mut ram = RAM.lock().unwrap();
+        let frame = ram.free.pop().unwrap_or_else(|| vec![0u8; 2 * super::MIB].leak().as_ptr() as u64);
+        ram.owned.entry(id.0).or_default().push(frame);
+        Some(frame)
     }
-    pub fn release_all_sparse_guest_frames(_: SparseVmId) -> usize {
-        0
+    pub fn release_all_sparse_guest_frames(id: SparseVmId) -> usize {
+        let mut ram = RAM.lock().unwrap();
+        let frames = ram.owned.remove(&id.0).unwrap_or_default();
+        ram.free.extend(&frames);
+        frames.len()
     }
 }
 
@@ -466,7 +491,6 @@ mod nvme {
                     return Err("the NVMe controller is in recovery");
                 }
                 if len >= super::MIB / 2 {
-                    disk.now += disk.read_ns * len as u64 / (2 * super::MIB as u64);
                     disk.read_bytes += len;
                 }
                 data.extend_from_slice(&disk.data[at as usize..at as usize + len]);
@@ -483,6 +507,59 @@ mod nvme {
             }
             disk.in_flight = Some(command);
             Ok(())
+        }
+    }
+
+    /// The drive works on several requests. It gives its answers one after the other.
+    pub struct Stream(OpenDisk);
+    pub struct Ticket {
+        disk: OpenDisk,
+        range: (u64, usize),
+        ready: u64,
+    }
+    pub struct Answer(Vec<u8>);
+
+    impl Answer {
+        pub fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Stream {
+        pub fn new(disk: OpenDisk) -> Self {
+            Self(disk)
+        }
+        pub fn piece(&self) -> Result<usize> {
+            Ok(super::MIB / 2)
+        }
+        pub fn most(&self) -> usize {
+            disk().most
+        }
+        pub fn read(&mut self, at: u64, len: usize, urgent: bool) -> Result<Option<Ticket>> {
+            self.0.check()?;
+            let mut disk = disk();
+            if disk.on_their_way == if urgent { 16 } else { 4 } {
+                return Ok(None);
+            }
+            disk.on_their_way += 1;
+            disk.most = disk.most.max(disk.on_their_way);
+            disk.drive_free = disk.drive_free.max(disk.now) + disk.read_ns * len as u64 / (2 * super::MIB as u64);
+            Ok(Some(Ticket { disk: self.0, range: (at, len), ready: disk.drive_free }))
+        }
+    }
+
+    impl Ticket {
+        pub fn poll(&mut self) -> Option<Result<Answer>> {
+            if disk().silent || disk().now < self.ready {
+                return None;
+            }
+            Some(self.disk.read(&[self.range]).map(Answer))
+        }
+    }
+
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            disk().on_their_way -= 1;
         }
     }
 
@@ -594,6 +671,12 @@ mod vm_snapshot_host {
     pub struct LiveVmSnapshot {
         pub manifest: SnapshotManifest,
         pub chunk_frames: Vec<(usize, u64)>,
+        pub id: SparseVmId,
+    }
+    impl Drop for LiveVmSnapshot {
+        fn drop(&mut self) {
+            super::mem::release_all_sparse_guest_frames(self.id);
+        }
     }
     impl LiveVmSnapshot {
         pub fn from_loaded_parts(
@@ -601,10 +684,10 @@ mod vm_snapshot_host {
             _: usize,
             manifest: SnapshotManifest,
             _: usize,
-            _: SparseVmId,
+            id: SparseVmId,
             chunk_frames: Vec<(usize, u64)>,
         ) -> Self {
-            Self { manifest, chunk_frames }
+            Self { manifest, chunk_frames, id }
         }
     }
     pub fn get_snapshot(_: &str) -> Option<Arc<LiveVmSnapshot>> {
@@ -644,7 +727,7 @@ fn manifest_of(key: &str, chunks: usize) -> SnapshotManifest {
 fn start_large(key: &str, fill: u8, chunks: usize) {
     let memory: &[u8] = (0..2 * MIB).map(|i| (i >> 12) as u8 ^ fill).collect::<Vec<_>>().leak();
     let chunk_frames = (0..chunks).map(|i| (i, memory.as_ptr() as u64)).collect();
-    let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames };
+    let snap = LiveVmSnapshot { manifest: manifest_of(key, chunks), chunk_frames, id: SparseVmId(0) };
     save::start(save::Copy {
         snap: snap.into(),
         key: key.into(),
@@ -735,6 +818,8 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
     disk.broken_resets = false;
     (disk.unreadable, disk.read_ns, disk.read_bytes, disk.silent) = (0, 0, 0, false);
+    (disk.drive_free, disk.on_their_way, disk.most) = (0, 0, 0);
+    smp::FREE_CORE.store(false, Ordering::Relaxed);
     disk.removed.clear();
     disk.cached.clear();
     disk.svc_enabled = false;
@@ -1362,24 +1447,39 @@ fn a_damaged_copy_does_not_continue() {
     }
 }
 
+/// The free core does all its work now.
+fn core_works() {
+    assert!(spare_work::run(|| true), "the core has no work");
+    assert!(!spare_work::is_busy());
+}
+
 #[test]
-fn a_start_reads_its_memory_in_short_steps() {
+fn a_start_reads_its_memory_with_many_requests_at_a_time() {
     let _lock = boot();
     save_large("one", 1, 20).unwrap();
     disk().read_ns = 500_000;
+    let began = disk().now;
     let mut start = begin_start("one");
     let mut last = 0;
-    for steps in 1.. {
-        let began = disk().now;
+    loop {
+        let step = disk().now;
         let done = start.pass();
-        assert!(disk().now - began < 1_500_000);
+        assert!(disk().now - step < 1_500_000);
         if let Some(memory) = done {
-            assert_eq!((memory, steps, last, load_percent()), (Some(1), 11, 95, None));
+            assert_eq!((memory, load_percent()), (Some(1), None));
+            assert!(last >= 80, "{last} %");
             break;
         }
         assert!(load_percent().unwrap() >= last);
         last = load_percent().unwrap();
+        // The desktop draws a picture.
+        disk().now += 1_000_000;
     }
+    // The drive needs 10 ms. One request in each pass would need 80 ms.
+    let took = disk().now - began;
+    assert!(took < 14_000_000, "{took} ns");
+    let disk = disk();
+    assert_eq!((disk.most, disk.read_bytes), (16, 40 * MIB));
 }
 
 #[test]
@@ -1390,20 +1490,74 @@ fn a_start_takes_over_the_preparation_after_the_boot() {
     save_large("one", 1, 20).unwrap();
     save_large("two", 2, 1).unwrap();
     restart();
-    disk().read_ns = 500_000;
-    let began = disk().now;
-    for _ in 0..4 {
-        let _ = step_prefetch();
+    disk().read_bytes = 0;
+    while disk().read_bytes < 6 * MIB {
+        idle(1);
     }
     assert_eq!(cached(), [("two".into(), 2)]);
+    // The preparation leaves the drive to its other users.
+    assert_eq!(disk().most, 4);
     let mut start = begin_start("one");
     assert!(start.pass().is_none());
     // The start has the disk for itself.
     let before = disk().now;
-    assert!(step_prefetch().is_none() && disk().now - before < 500_000);
+    let bytes = disk().read_bytes;
+    assert!(step_prefetch().is_none());
+    assert!(disk().now - before < 500_000);
+    assert_eq!(disk().read_bytes, bytes);
     while start.pass().is_none() {}
     // The disk read each of the 21 blocks once.
-    assert_eq!((disk().now - began) / 500_000, 21);
+    assert_eq!(disk().read_bytes, 42 * MIB);
+}
+
+#[test]
+fn a_free_core_copies_and_checks_the_memory() {
+    let _lock = boot();
+    save_large("one", 1, 3).unwrap();
+    smp::FREE_CORE.store(true, Ordering::Relaxed);
+    let mut start = begin_start("one");
+    for _ in 0..20 {
+        assert!(start.pass().is_none(), "the desktop core did the work");
+    }
+    assert!(spare_work::is_busy() && load_percent() == Some(0));
+    core_works();
+    assert_eq!(start.pass(), Some(Some(1)));
+    // The check finds a wrong byte.
+    let slot = entries()[0].offset + 6 * MIB as u64 - 9;
+    disk().data[(START + slot) as usize] ^= 1;
+    let mut start = begin_start("one");
+    while !spare_work::is_busy() {
+        assert!(start.pass().is_none());
+    }
+    core_works();
+    assert_eq!((start.pass(), disk().unreadable), (Some(None), 1));
+}
+
+/// A core is slow. The person cancels the start and opens the program again.
+#[test]
+fn a_late_core_never_reaches_the_memory_of_the_next_start() {
+    let _lock = boot();
+    save_large("one", 1, 3).unwrap();
+    smp::FREE_CORE.store(true, Ordering::Relaxed);
+    let frames = || mem::RAM.lock().unwrap().owned.values().flatten().copied().collect::<Vec<u64>>();
+    assert!(frames().is_empty());
+    let mut start = begin_start("one");
+    while !spare_work::is_busy() {
+        assert!(start.pass().is_none());
+    }
+    let old = frames();
+    drop(start);
+    assert_eq!((old.len(), frames()), (3, old.clone()), "the memory went back before the core left it");
+    // The next copy of the program has other data.
+    save_large("one", 7, 3).unwrap();
+    let mut start = begin_start("one");
+    for _ in 0..20 {
+        assert!(start.pass().is_none());
+    }
+    assert!(frames().len() == 6 && frames().iter().filter(|frame| old.contains(frame)).count() == 3);
+    core_works();
+    assert_eq!(start.pass(), Some(Some(7)));
+    assert!(frames().is_empty());
 }
 
 #[test]
@@ -1610,4 +1764,21 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     let writes_before = disk().svc_writes;
     assert!(save("two", 4).is_err());
     assert_eq!(disk().svc_writes, writes_before);
+}
+
+#[test]
+fn first_launch_never_waits_for_an_empty_store_to_be_created() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    start(cranos_runtime::linux_base::KEY, 3);
+    for _ in 0..10 {
+        assert!(pass());
+    }
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    // Creation pauses while a guest starts. This lookup must finish without another write.
+    let mut opening = std::pin::pin!(vm_snapshot_store::opened());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(opening.as_mut().poll(&mut cx).is_ready());
+    while pass() {}
+    assert_eq!(load(cranos_runtime::linux_base::KEY), Some(3));
 }

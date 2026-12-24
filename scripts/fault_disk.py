@@ -3,6 +3,7 @@
 The disk speaks the NBD protocol. Written data stays in a cache in memory until QEMU sends a flush.
 `cut_power` drops the cache, like a drive without power loss protection.
 """
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 import random
@@ -17,7 +18,8 @@ NAMES = {READ: "read", WRITE: "write", FLUSH: "flush"}
 
 
 class FaultDisk:
-    def __init__(self, image, endpoint):
+    def __init__(self, image, endpoint, width=1):
+        """The disk works on `width` reads at a time."""
         self.image = open(image, "r+b", buffering=0)
         self.size = os.fstat(self.image.fileno()).st_size
         assert self.size % SECTOR == 0, self.size
@@ -45,6 +47,10 @@ class FaultDisk:
         self.open.set()
         # The request that waits for this event.
         self.held = None
+        self.width = width
+        # The reads that the disk works on, and their greatest number.
+        self.reads = 0
+        self.most = 0
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(str(endpoint))
         self.server.listen(1)
@@ -125,8 +131,21 @@ class FaultDisk:
                 return
             threading.Thread(target=self._client, args=(sock,), daemon=True).start()
 
+    def _read(self, sock, sending, handle, offset, length):
+        with self.lock:
+            self.reads += 1
+            self.most = max(self.most, self.reads)
+        time.sleep(self.slow.get("read", self.delay))
+        error, payload = self._serve(READ, offset, length, b"")
+        with self.lock:
+            self.reads -= 1
+        with sending:
+            sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
+
     def _client(self, sock):
         stream = sock.makefile("rb")
+        sending = threading.Lock()
+        pool = ThreadPoolExecutor(self.width)
 
         def take(size):
             data = stream.read(size)
@@ -141,6 +160,9 @@ class FaultDisk:
                 assert magic == 0x25609513, hex(magic)
                 if kind == DISC:
                     return
+                if kind == READ and self.width > 1:
+                    pool.submit(self._read, sock, sending, handle, offset, length)
+                    continue
                 data = take(length) if kind == WRITE else b""
                 if delay := self.slow.get(NAMES[kind], self.delay):
                     self.busy = NAMES[kind]
@@ -154,10 +176,12 @@ class FaultDisk:
                     self.open.wait()
                     self.held = None
                 error, payload = self._serve(kind, offset, length, data)
-                sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
+                with sending:
+                    sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):
             pass
         finally:
+            pool.shutdown(wait=False, cancel_futures=True)
             sock.close()
 
     def _negotiate(self, sock, take):

@@ -6,7 +6,8 @@ place in cranos/images on a volume. The launcher and the dock show the picture o
 desktop knows the file types of the program. Firefox opens a file and a link before any other program
 started the storage service. A web server of this test sees what Firefox opened.
 In two cases a volume with btrfs holds the image. Only the storage service reads this volume, so the
-file waits for the service. In two cases the ESP has no storage service at all.
+file waits for the service. In two cases the ESP has no storage service at all. One case ends Firefox
+and starts it again. The new session has to read the page at its old address, as a restored tab does.
 The test runs on Linux with KVM and nested SVM, debugfs, mkfs.btrfs and unshare. It needs no GPU."""
 import argparse
 from collections import Counter
@@ -157,6 +158,32 @@ def file_first(run):
     print("PASS Firefox opened the file itself as the first act after the start", flush=True)
 
 
+def page_again(run):
+    d = run.d
+    assert run.open_page()["ok"]
+    path = run.opened("/file")
+    run.is_grant(path)
+    [window] = run.shows("Firefox", 1).values()
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": window["session_surface"]})
+    run.wait("the end of Firefox", lambda: not d.get("/vm/window")["active"], 120)
+    links.start_entry(d, 0, saved=True)
+    [host] = run.shows("Firefox", 1)
+    end = time.monotonic() + 180
+    # Firefox takes no key while it starts.
+    while len(run.web.saw("/file")) < 2:
+        assert time.monotonic() < end, run.web.asked
+        run.focus(host)
+        d.post("/input", {"type": "key", "code": "l", "ctrl": True})
+        time.sleep(1)
+        d.post("/input", {"type": "text", "text": path.split("from=")[1]})
+        time.sleep(1)
+        run.key("Enter")
+        time.sleep(8)
+        d.screen("again")
+    assert urllib.parse.unquote(run.web.saw("/file")[1]) == path, run.web.asked
+    print("PASS a new session of Firefox reads the page at its old address", flush=True)
+
+
 def link_first(run):
     links.start_entry(run.d, 2)
     [sender] = run.shows("Sender", 1)
@@ -203,7 +230,7 @@ def other_volume_no_service(run):
     print("PASS without the storage service a file on another volume does not open", flush=True)
 
 
-CASES = {"file": (file_first, False, True), "link": (link_first, False, True),
+CASES = {"file": (file_first, False, True), "link": (link_first, False, True), "again": (page_again, False, True),
          "no-service": (no_service, False, False), "volume": (other_volume, True, True),
          "volume-no-service": (other_volume_no_service, True, False)}
 

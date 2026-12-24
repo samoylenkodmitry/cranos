@@ -1,6 +1,6 @@
 //! Changes of files on a disk in memory that can fail, stop or lose its power at every request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -61,6 +61,8 @@ struct State {
     lost: bool,
     broken: bool,
     read_only: bool,
+    /// New entries that a power cut can still take away. exFAT keeps them after a flush of their folder.
+    loose: BTreeSet<String>,
     late: Option<Request>,
     /// Number of bytes that the volumes can still take.
     free: Option<u64>,
@@ -189,6 +191,34 @@ impl State {
     }
 
     fn answer(&mut self, request: &Request) -> Result<VfsMessage, i16> {
+        let reply = self.apply(request)?;
+        let has_more = matches!(request.op, OP_RENAME | OP_WRITE | OP_SYMLINK);
+        let len = if has_more { request.aux0 as usize } else { request.payload.len() };
+        let path = String::from_utf8(request.payload[..len].to_vec()).unwrap();
+        let parent = |path: &str| path.rsplit_once('/').unwrap().0.to_string();
+        let volume = |path: &str| path.split('/').nth(1).unwrap().to_string();
+        match request.op {
+            OP_CREATE | OP_MKDIR | OP_SYMLINK => {
+                self.loose.insert(path);
+            }
+            OP_FSYNC => self.loose.retain(|entry| parent(entry) != path),
+            OP_RENAME => {
+                let to = String::from_utf8(request.payload[len..].to_vec()).unwrap();
+                let moved = |entry: &String| entry.strip_prefix(&format!("{path}/")).map_or(entry.clone(), |rest| format!("{to}/{rest}"));
+                self.loose = self.loose.iter().filter(|entry| **entry != path).map(moved).collect();
+                self.loose.insert(to);
+            }
+            OP_UNLINK | OP_RMDIR => {
+                self.loose.retain(|entry| *entry != path);
+                let other = self.loose.iter().find(|entry| volume(entry) != volume(&path));
+                assert_eq!(other, None, "{path} goes away before the other disk holds its copy");
+            }
+            _ => {}
+        }
+        Ok(reply)
+    }
+
+    fn apply(&mut self, request: &Request) -> Result<VfsMessage, i16> {
         let mut reply = VfsMessage { status: 0, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
         let payload = &request.payload;
         if request.op == OP_RENAME {

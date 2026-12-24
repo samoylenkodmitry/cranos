@@ -1,55 +1,16 @@
 #!/bin/bash
-# Can the driver save the whole graphics card into the memory of its guest? See build_suspend_test.py.
+# Can the driver save the whole graphics card into the memory of its guest? See build_card_test.py.
 #
 # Two programs fill memory of the card. The driver saves the card, the card loses its state with a reset, the
 # driver brings the card back. Then both programs must find their content and work on.
-set -uo pipefail
-export PATH=/usr/bin:/bin LD_LIBRARY_PATH=/usr/lib
-mount -n -t proc proc /proc 2>/dev/null
-# This script suspends the card of the computer that runs it. It must never run outside of its guest.
-if [[ ! -f /mnt/etc/cranos-suspend-test ]] || ! grep -q "nokaslr acpi=off" /proc/cmdline; then
-    echo "This script runs only in a test guest of CranOS." >&2
-    exit 1
-fi
-mount -n -t sysfs sysfs /sys 2>/dev/null
-mount -n -t devtmpfs devtmpfs /dev 2>/dev/null
-# CranOS returns the text of the serial port. The kernel writes its log there, but only the urgent lines.
-# Each line goes out at once, because the computer can stop at any step.
-say() {
-    local text=${1//$'\n'/ }
-    printf '<1>suspend-test: %s\n' "${text:0:900}" >/dev/kmsg
-}
-mkdir -p /tmp /run
-# The driver writes the memory of the card to a file in /tmp.
-mount -n -t tmpfs -o size=90% tmpfs /tmp
-mount -n -t tmpfs tmpfs /run 2>/dev/null
-if [[ -d /mnt/usr && ! -e /usr/lib/libvulkan.so.1 ]]; then
-    ln -sfn /mnt/usr /usr
-    ln -sfn /mnt/usr/lib /lib
-    ln -sfn /mnt/usr/lib /lib64
-    ln -sfn /mnt/usr/bin /bin
-fi
-read -r driver </mnt/etc/cranos-suspend-test
+test_name=suspend-test
+source /mnt/test_guest.sh || exit 1
 if [[ $driver == nvidia ]]; then
     export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
     power=/proc/driver/nvidia/suspend
-    insmod /mnt/modules/wmi.ko 2>/dev/null && insmod /mnt/modules/video.ko 2>/dev/null \
-        || insmod /mnt/modules/acpi_video_headless.ko
-    for name in cec drm_display_helper ttm drm_ttm_helper; do
-        [[ ! -f /mnt/modules/$name.ko ]] || insmod /mnt/modules/$name.ko
-    done
     # The driver has the file `suspend` only without the notifiers of the kernel. The second option saves the
-    # memory of the programs too, and not only the one of the driver.
-    insmod /mnt/modules/nvidia.ko NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1 NVreg_GpuInitOnProbe=1 \
-        NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/tmp
-    insmod /mnt/modules/nvidia-modeset.ko
-    insmod /mnt/modules/nvidia-uvm.ko
-    insmod /mnt/modules/nvidia-drm.ko modeset=1 fbdev=0
-    [[ -c /dev/nvidiactl ]] || mknod -m 666 /dev/nvidiactl c 195 255
-    [[ -c /dev/nvidia0 ]] || mknod -m 666 /dev/nvidia0 c 195 0
-    [[ -c /dev/nvidia-modeset ]] || mknod -m 666 /dev/nvidia-modeset c 195 254
-    major=$(awk '$2 == "nvidia-uvm" { print $1 }' /proc/devices)
-    [[ -c /dev/nvidia-uvm || -z $major ]] || mknod -m 666 /dev/nvidia-uvm c "$major" 0
+    # memory of the programs too, and not only the one of the driver. The file for this memory lies in /tmp.
+    load_driver NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/tmp
     for card in /sys/bus/pci/drivers/nvidia/0*; do break; done
     reset=$card/reset
 else
@@ -161,5 +122,5 @@ if [[ $works == yes ]] && turn suspend no && turn hibernate no && turn suspend y
     fi
 fi
 say "programs: $(last a) / $(last b)"
-dmesg 2>/dev/null | grep -E "NVRM|Xid" | tail -n 5 | while read -r line; do say "${line:0:150}"; done
+say_driver
 say "answer:${answer:- the programs do not work before the first save}"

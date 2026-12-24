@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the test of `gpu_service/build_suspend_test.py` in CranOS, in the emulator and without a card.
+"""Run the test of `gpu_service/build_card_test.py` in CranOS, in the emulator and without a card.
 
 A request without an image ends no program and starts no test, also not with the next restart. Then CranOS
 closes the session, runs the guest and restarts the computer. The text of the guest is on the boot disk after

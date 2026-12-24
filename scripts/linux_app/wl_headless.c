@@ -65,6 +65,8 @@
 #define HC_SURFACE_META 0xc4a00021ULL
 #define SURFACE_META_CSD 1ULL
 #define SURFACE_META_START_MOVE 2ULL
+// Each window comes back once after the start from saved memory. An older desktop ignores the flag.
+#define SURFACE_META_RESTORES 16ULL
 
 struct dmabuf_format_entry {
     uint32_t format;
@@ -2029,7 +2031,8 @@ static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
         return;
     srv->last_meta_csd = csd;
     srv->last_meta_wins = active_wins;
-    (void)cranos_vmmcall(HC_SURFACE_META, (csd ? SURFACE_META_CSD : 0ULL) | request, (uint64_t)active_wins, 0);
+    request |= (csd ? SURFACE_META_CSD : 0ULL) | (srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL);
+    (void)cranos_vmmcall(HC_SURFACE_META, request, (uint64_t)active_wins, 0);
 }
 
 static void sync_host_surface_meta(struct server_state *srv, int start_move) {

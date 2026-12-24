@@ -11,6 +11,7 @@
 static const char *test_path(const char *name);
 #define CRANOS_DISKSTATS_PATH test_path("diskstats")
 #define CRANOS_VFS_CHANGES_PATH test_path("vfs-changes")
+#define CRANOS_BLOCK_DIR getenv("HOME")
 #include "cranos_init.c"
 
 #include <assert.h>

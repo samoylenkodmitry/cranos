@@ -1,11 +1,12 @@
 //! Carries out [`cranos_runtime::session_end`]: finds the programs that run, asks them to end, ejects
-//! the volumes and restarts the computer or turns it off.
+//! the volumes and restarts the computer or turns it off. It also quits one program.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
     Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
 };
@@ -23,6 +24,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
+static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
+/// The surfaces of the programs that start fresh the next time.
+static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
@@ -32,6 +36,10 @@ const READ_NS: u64 = 5_000_000_000;
 const COMPILER: u64 = u64::MAX;
 const WINDOWS: u64 = u64::MAX - 1;
 const INSTALL: u64 = 1 << 63;
+/// This bit and the numbers of the surface and of the launch: one program of a shared guest.
+const ONE_OF: u64 = 1 << 62;
+/// The number of the panel for the whole session. No surface has it.
+pub const SESSION: u64 = 0;
 
 /// Refuses a new program during a restart.
 pub fn may_start() -> Result<(), &'static str> {
@@ -59,8 +67,185 @@ pub fn panel_was_read() -> bool {
     now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + READ_NS
 }
 
-pub fn view() -> Option<View> {
-    STATE.lock().view(now_nanos())
+/// The panels with their numbers. A guest has the number of its surface.
+pub fn panels() -> Vec<(u64, View)> {
+    let now = now_nanos();
+    let session = STATE.lock().view(now).map(|view| (SESSION, view));
+    let quits = QUITS.lock();
+    let quits = quits.iter().filter_map(|quit| Some((quit.id, quit.end.view(now)?)));
+    session.into_iter().chain(quits).collect()
+}
+
+/// A program that a person quits.
+struct Quit {
+    /// The number of its panel.
+    id: u64,
+    /// The guest and the launch, when other programs of the guest go on.
+    one_of: Option<(Binding, u32)>,
+    end: SessionEnd,
+    /// The entry of the catalog that starts after the end.
+    relaunch: Option<usize>,
+}
+
+/// Ends one program in the ordinary way. It can show a question and stay. CranOS deletes its kept
+/// memory, so the next start is fresh.
+pub fn quit(surface: u64) {
+    end_program(surface, None, None);
+}
+
+/// Quits one program of a guest. The other programs of this guest go on.
+pub fn quit_one_of(guest: Binding, launch: u32) {
+    let id = ONE_OF | guest.surface << 32 | u64::from(launch);
+    end_program(id, Some((guest, launch)), None);
+}
+
+/// Quits a program. Then it starts again. See [`start_fresh`].
+pub fn relaunch(surface: u64, app: usize) {
+    end_program(surface, None, Some(app));
+}
+
+fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>) {
+    // The end of the session already asks each program.
+    if is_active() {
+        return;
+    }
+    let mut quits = QUITS.lock();
+    if let Some(quit) = quits.iter_mut().find(|quit| quit.id == id) {
+        quit.relaunch = relaunch;
+        return;
+    }
+    let mut end = SessionEnd::new();
+    if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
+        quits.push(Quit { id, one_of, end, relaunch });
+        if one_of.is_none() {
+            FRESH.lock().push(id);
+        }
+    }
+}
+
+/// Starts a program that does not run without its kept memory. Returns the answer of
+/// [`tools::start_guest`].
+pub fn start_fresh(app: usize) -> String {
+    if let Some(entry) = live_window::catalog().get(app) {
+        forget_memory(&memory_name(entry));
+    }
+    tools::start_guest(Some(app), false)
+}
+
+/// The name of the kept memory of a program.
+pub fn memory_name(entry: &Entry) -> String {
+    use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
+    let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
+    let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));
+    app_slot(&container_key(entry), home.as_deref())
+}
+
+fn forget_memory(name: &str) {
+    let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
+    let _ = crate::vm_snapshot_store::delete_slot(name);
+}
+
+pub fn poll_quits() {
+    if QUITS.lock().is_empty() {
+        return;
+    }
+    let running = programs();
+    let (mut steps, mut ends_of_one, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+    QUITS.lock().retain_mut(|quit| {
+        let mut program: Vec<Program> = match quit.one_of {
+            Some((guest, launch)) => one_of(quit.id, guest, launch).into_iter().collect(),
+            None => running.iter().filter(|p| p.id == quit.id).cloned().collect(),
+        };
+        for program in &mut program {
+            if let Way::Snapshot { kept } = &mut program.way {
+                *kept = false;
+            }
+        }
+        let mut next = quit.end.update(now_nanos(), program, Disks::Clean);
+        let ended = next.contains(&Step::Finish(Goal::Quit));
+        next.retain(|step| *step != Step::Finish(Goal::Quit));
+        match quit.one_of {
+            Some((guest, launch)) => ends_of_one.extend(next.into_iter().map(|step| (guest, launch, step))),
+            None => steps.extend(next),
+        }
+        if ended {
+            starts.extend(quit.relaunch);
+        } else if !quit.end.is_active() {
+            stays(quit.id);
+        }
+        !ended && quit.end.is_active()
+    });
+    run(steps);
+    for (guest, launch, step) in ends_of_one {
+        end_one_of(guest, launch, step);
+    }
+    for app in starts {
+        let answer = start_fresh(app);
+        if let Some(why) = answer.strip_prefix("error:") {
+            zygote_bridge::set_notice(why.trim().into());
+        }
+    }
+}
+
+/// The state of one program in a guest with several programs.
+fn one_of(id: u64, guest: Binding, launch: u32) -> Option<Program> {
+    let own = |program: &(u32, String, Option<usize>)| program.0 == launch;
+    let (_, name, _) = zygote_bridge::programs_of(&live_window::catalog(), guest).into_iter().find(own)?;
+    let open = live_window::v2_launch_ids_for_binding(guest).contains(&launch);
+    Some(Program { id, name, way: Way::Request, alive_ns: now_nanos(), open })
+}
+
+fn end_one_of(guest: Binding, launch: u32, step: Step) {
+    crate::kprintln!("[session] launch {launch}: {step:?}");
+    match step {
+        Step::Ask(_) => live_window::ask_program_to_close(guest, launch),
+        // The supervisor of the guest uses force when the program does not end.
+        Step::End(_) | Step::Write(_) => {
+            let left = zygote_bridge::programs_of(&live_window::catalog(), guest);
+            let is_last = left.iter().any(|program| program.0 == launch) && left.len() == 1;
+            if is_last {
+                run(alloc::vec![Step::End(guest.surface)]);
+            } else {
+                zygote_bridge::end_launch(guest, launch);
+            }
+        }
+        // The supervisor does nothing, so the whole guest hangs. The person decides about it.
+        Step::Stop(id) => {
+            cancel(id);
+            quit(guest.surface);
+        }
+        _ => {}
+    }
+}
+
+/// The program goes on, so a later close can keep its memory again.
+fn stays(id: u64) {
+    FRESH.lock().retain(|fresh| *fresh != id);
+}
+
+/// Deletes the kept memory of a program at its end when the person has quit it.
+pub struct KeptMemory {
+    surface: u64,
+    name: String,
+}
+
+impl KeptMemory {
+    pub fn new(surface: u64, name: &str) -> Self {
+        Self { surface, name: name.into() }
+    }
+}
+
+impl Drop for KeptMemory {
+    fn drop(&mut self) {
+        let mut fresh = FRESH.lock();
+        let count = fresh.len();
+        fresh.retain(|id| *id != self.surface);
+        if fresh.len() == count {
+            return;
+        }
+        drop(fresh);
+        forget_memory(&self.name);
+    }
 }
 
 pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
@@ -71,18 +256,31 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
     }
     state.request(goal, origin, now)?;
     ACTIVE.store(true, Ordering::Release);
+    for quit in core::mem::take(&mut *QUITS.lock()) {
+        stays(quit.id);
+    }
     crate::kprintln!("[session] {} for {origin:?}", goal.verb());
     Ok(())
 }
 
-pub fn cancel() {
+/// `panel`: a number from [`panels`].
+pub fn cancel(panel: u64) {
+    if panel != SESSION {
+        QUITS.lock().retain(|quit| quit.id != panel);
+        stays(panel);
+        return;
+    }
     let steps = STATE.lock().cancel();
     run(steps);
     leave();
 }
 
-pub fn anyway() {
-    STATE.lock().anyway(now_nanos());
+pub fn anyway(panel: u64) {
+    if panel == SESSION {
+        STATE.lock().anyway(now_nanos());
+    } else if let Some(quit) = QUITS.lock().iter_mut().find(|quit| quit.id == panel) {
+        quit.end.anyway(now_nanos());
+    }
 }
 
 /// Works on the end of the session. Returns the goal when nothing holds the computer any more.
@@ -205,8 +403,8 @@ fn program(guest: Running) -> Program {
     } else if guest.asks_windows || !guest.open || zygote_bridge::is_zygote_host(guest.id) {
         Way::Request
     } else {
-        let copies = crate::home_mark::save_order(guest.id.surface).is_some_and(|order| order.copies());
-        Way::Snapshot { kept: copies && crate::vm_snapshot_store::is_open() }
+        let keeps = crate::home_mark::can_keep(guest.id.surface);
+        Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };
@@ -240,7 +438,7 @@ pub fn status_json() -> String {
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
     let RemoteEnd::Begin(goal) = wish else {
-        cancel();
+        cancel(SESSION);
         return status_json();
     };
     let names = programs().into_iter().map(|program| program.name).collect();

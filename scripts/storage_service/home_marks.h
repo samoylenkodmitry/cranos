@@ -166,14 +166,15 @@ static inline int watch_folder(struct marks *m, int part, const char *folder, ui
     return (int)parts;
 }
 
-/* The mark whose sum comes next: the wanted one, then an open one, then a kept one without a sum. */
+/* The mark whose sum comes next: the wanted one, then an open one, then a kept one without a sum. The program
+ * that a person used last comes first, because its mark is the newest one. */
 static inline struct mark *next_for_sum(struct marks *m, uint64_t wanted) {
     struct mark *best = NULL;
     for (int i = 0; i < m->count; i++) {
         struct mark *mark = &m->list[i];
         if (mark->no_sum || !(mark->kept == MARK_OPEN || (mark->kept == MARK_KEPT && mark->sum == 0))) continue;
         if (mark->number == wanted) return mark;
-        if (!best || (best->kept == MARK_KEPT && mark->kept == MARK_OPEN)) best = mark;
+        if (!best || mark->kept == MARK_OPEN || best->kept == MARK_KEPT) best = mark;
     }
     return best;
 }

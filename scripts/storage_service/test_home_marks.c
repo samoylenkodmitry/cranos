@@ -164,19 +164,20 @@ int main(void) {
                    && strcmp(m.list[i].folder, i ? OTHER : HOME) == 0);
     }
 
-    /* The program of a person comes first, then the open marks. */
+    /* The program of a person comes first, then the open marks, the newest one first. */
     m.count = 0;
     marks_from_text(&m, 0, ROOT, &now, 1, strcpy(copy, text));
     keep(4, HOME, 3);
     keep(5, HOME, 3);
     assert(watch_folder(&m, 0, HOME, 6, 3) == 0);
-    assert(next_for_sum(&m, 0)->number == 1 && next_for_sum(&m, 3)->number == 3 && next_for_sum(&m, 5)->number == 5);
-    assert(take_sum(&m, find_mark(&m, 1), 0x11, 0) == 0 && find_mark(&m, 1)->kept == MARK_KEPT);
+    assert(next_for_sum(&m, 0)->number == 3 && next_for_sum(&m, 1)->number == 1 && next_for_sum(&m, 4)->number == 4);
     assert(take_sum(&m, find_mark(&m, 3), 0x11, 0) == 1 && !find_mark(&m, 3) && has_changed(&m, 3));
-    assert(take_sum(&m, find_mark(&m, 4), 0x44, 0) == 0 && find_mark(&m, 4)->sum == 0x44);
+    assert(next_for_sum(&m, 0)->number == 1);
+    assert(take_sum(&m, find_mark(&m, 1), 0x11, 0) == 0 && find_mark(&m, 1)->kept == MARK_KEPT);
     /* A home that nobody can read has no sum, and the work on it ends. */
     assert(next_for_sum(&m, 0)->number == 5 && take_sum(&m, find_mark(&m, 5), 9, -13) == 0);
-    assert(find_mark(&m, 5)->sum == 0 && !next_for_sum(&m, 5));
+    assert(find_mark(&m, 5)->sum == 0 && next_for_sum(&m, 5)->number == 4);
+    assert(take_sum(&m, find_mark(&m, 4), 0x44, 0) == 0 && find_mark(&m, 4)->sum == 0x44 && !next_for_sum(&m, 0));
     find_mark(&m, 1)->kept = MARK_OPEN;
     assert(take_sum(&m, find_mark(&m, 1), 0x11, -13) == 1 && !find_mark(&m, 1) && !has_changed(&m, 1));
     /* A change removes an open mark too. */

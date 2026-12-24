@@ -3030,7 +3030,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             break;
                         }
                         HC_CLOCK => {
-                            wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                            wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(regs.rcx));
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {

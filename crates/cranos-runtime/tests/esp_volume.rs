@@ -519,6 +519,11 @@ fn a_picture_does_not_stop_the_desktop() {
     assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
     assert_eq!(read("/esp/SOUND.CFG").unwrap(), b"after");
     check_filesystem();
+    // An older file with this name stays.
+    let number = fat32::save_new(PATH, contents(4, 100).into(), 0).unwrap();
+    work_until(|| !fat32::is_saving());
+    assert_eq!(fat32::result(number), Some(Err(fat32::EXISTS)));
+    assert!(fat32::read_complete(PATH, 8 << 20).unwrap() == picture);
     // The volume keeps its free space for the settings and the kernel. The caller tells the person.
     let number = fat32::save_new("/esp/Pictures/2.png", picture.into(), 256 << 20).unwrap();
     work_until(|| !fat32::is_saving());

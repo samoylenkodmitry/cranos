@@ -176,6 +176,8 @@ struct session_paths {
     char sock[320];
     char ctl[320];
     char fp[320];
+    char no_window[320];
+    char proc[320];
     char out[320];
     char xpid[320];
     char wlpid[320];
@@ -201,6 +203,8 @@ static void fill_session_cfg(
     snprintf(p->sock, sizeof(p->sock), "%s/Xvfb.socket", td);
     snprintf(p->ctl, sizeof(p->ctl), "%s/cranos-ctl.fifo", td);
     snprintf(p->fp, sizeof(p->fp), "%s/cranos-first-present", td);
+    snprintf(p->no_window, sizeof(p->no_window), "%s/cranos-no-window", td);
+    snprintf(p->proc, sizeof(p->proc), "%s/proc", td);
     snprintf(p->out, sizeof(p->out), "%s/output", td);
     snprintf(p->xpid, sizeof(p->xpid), "%s/cranos-x11.pid", td);
     snprintf(p->wlpid, sizeof(p->wlpid), "%s/cranos-wl.pid", td);
@@ -232,6 +236,8 @@ static void fill_session_cfg(
     cfg->x11_randr_lib = getenv("CRANOS_TEST_XRANDR_LIB");
     cfg->ctl_fifo_path = p->ctl;
     cfg->first_present_path = p->fp;
+    cfg->no_window_path = p->no_window;
+    cfg->proc_dir = p->proc;
     cfg->output_path = p->out;
     cfg->x11_pid_path = p->xpid;
     cfg->wl_pid_path = p->wlpid;

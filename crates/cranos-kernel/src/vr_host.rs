@@ -2022,8 +2022,8 @@ impl VrHostState {
                     return notice;
                 }
                 "vr.rescan_games" => {
-                    let count = crate::vr_games::scan().len();
-                    notice = Some(format!("Found {count} Steam VR game(s)."));
+                    crate::disk_look::start();
+                    notice = Some(String::from("CranOS looks for VR games. The list shows them in a moment."));
                     self.finish_menu_request(notice.clone(), out_tcp, now_ns, outbox);
                     return notice;
                 }

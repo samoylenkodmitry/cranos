@@ -47,6 +47,7 @@ pub(crate) const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 pub(crate) const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 pub(crate) const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 pub(crate) const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
+/// The time of CranOS. With 1 in RCX the answer is in nanoseconds, else in seconds.
 pub(crate) const HC_CLOCK: u64 = 0xC4A0_0005;
 pub(crate) const HC_NET_SEND: u64 = 0xC4A0_0006;
 pub(crate) const HC_NET_RECV: u64 = 0xC4A0_0007;
@@ -2813,7 +2814,7 @@ impl VmExecState<'_> {
                 };
                 match hc {
                     HC_CLOCK => unsafe {
-                        wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                        wr_u64(v, SAVE_RAX, crate::local_time::guest_answer(self.regs.rcx));
                         wr_u64(v, SAVE_RIP, next_pc);
                     },
                     HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
@@ -5649,7 +5650,7 @@ pub async fn run_installed_with_handoff(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
-    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let avail_aps = crate::smp::guest_aps();
     let desired_vcpus = if target.vcpus == 0 && target.vrbus {
         // VR game containers (Wine + DXVK + OpenXR + NVENC) benefit directly from full SMP
         // concurrency (clamped to MAX_VM_VCPUS = 8 by auto_guest_resources).
@@ -6091,6 +6092,10 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
     Ok((arc, false))
 }
 
+/// The graphics service for a computer without a card that CranOS can pass on. Its Vulkan driver uses the
+/// processor. The emulator tests draw with it.
+const SOFTWARE_GPU_SERVICE: &str = "vol0:/cranos/software-gpu-service.img";
+
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
@@ -6100,12 +6105,19 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     if crate::iommu::is_quarantined() {
         return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
     }
-    let info = crate::iommu::probe_ivrs()?;
-    crate::nvgpu_qwen4::unload_active();
-    let _ = crate::nvgpu::unload_gsp()?;
-    crate::vram_arbiter::reset_gop_scratch();
-    #[cfg(feature = "wgpu-custom")]
-    crate::wgpu_custom::reset_gr_fault();
+    // An image with a processor driver works without a card.
+    let software = || crate::ext4::OpenFile::open(SOFTWARE_GPU_SERVICE).ok();
+    let (card, software) = match crate::iommu::probe_ivrs() {
+        Ok(info) => (Some(info), None),
+        Err(why) => (None, Some(software().ok_or(why)?)),
+    };
+    if card.is_some() {
+        crate::nvgpu_qwen4::unload_active();
+        let _ = crate::nvgpu::unload_gsp()?;
+        crate::vram_arbiter::reset_gop_scratch();
+        #[cfg(feature = "wgpu-custom")]
+        crate::wgpu_custom::reset_gr_fault();
+    }
 
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_guest_kernel(GRAPHICS_KERNEL_PATH).await?;
@@ -6117,9 +6129,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(
-        crate::ext4::OpenFile::open(GRAPHICS_IMAGE).map_err(|e| format!("open {GRAPHICS_IMAGE}: {e}"))?,
-    );
+    let image = software.map_or_else(
+        || crate::ext4::OpenFile::open(GRAPHICS_IMAGE).map_err(|e| format!("open {GRAPHICS_IMAGE}: {e}")),
+        Ok,
+    )?;
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::ext4(image);
 
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -6135,7 +6149,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
+    let passthrough_funcs = card
+        .as_ref()
+        .map(|info| cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs))
+        .transpose()?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let arena_cap = crate::mem::model_arena_cap_range().1;
@@ -6252,8 +6269,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 deadline_ns: None,
-                gpu_iommu: Some(&info),
-                pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
+                gpu_iommu: card.as_ref(),
+                pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
                 dedicated_ap,
@@ -6529,7 +6546,12 @@ async fn workspace_job_ex(
             }
         } else {
             let pool_cap = crate::svm_smp::shared_pool_capacity_aps();
-            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap);
+            // The stored Linux has a fixed number of processors. They can share the cores of the pool.
+            let target_n = if (linux_restore.is_some() || diskless) && pool_cap > 0 {
+                requested_vcpus as usize
+            } else {
+                cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap)
+            };
             if target_n >= 2 {
                 crate::kprintln!(
                     "[guest-smp] slot={} {} {}-vCPU Linux guest on shared AP pool (pool_cap={})",

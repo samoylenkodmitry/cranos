@@ -502,6 +502,9 @@ def day(p, record):
         steps.picture("second file")
         refused = [text for text in p.said if "did not open" in text]
         assert not refused, refused
+        wait_for("second file", lambda: not p.page.look(), 30)
+        p.key("w", ctrl=True)  # The next steps need the first page in front.
+        p.page.wait("first page after the end of the second one")
 
     with steps("close the browser and open a file with it", needs=["type with Shift and punctuation"]):
         steps.ready()

@@ -107,6 +107,10 @@ pub struct Document {
     waste: Vec<String>,
     /// The volume has not confirmed this new file yet. The guest can end before that.
     unconfirmed: Option<String>,
+    /// Requests of the guest that change a file and have no answer yet.
+    running: u32,
+    /// The person took the right back.
+    stopped: bool,
 }
 
 impl Document {
@@ -121,7 +125,31 @@ impl Document {
             files: Vec::new(),
             waste: Vec::new(),
             unconfirmed: None,
+            running: 0,
+            stopped: false,
         }
+    }
+
+    /// A request goes to the volume. [`Self::ended`] follows after its answer.
+    pub fn began(&mut self) {
+        self.running += 1;
+    }
+
+    /// Returns `true` when the document has to end now, because the person took the right back.
+    pub fn ended(&mut self) -> bool {
+        self.running = self.running.saturating_sub(1);
+        self.stopped && self.running == 0
+    }
+
+    /// The person takes the right back. No new request can begin. Returns `true` when the document has
+    /// to end now. Otherwise the last request does that, so nothing changes the file after the end.
+    pub fn stop(&mut self) -> bool {
+        self.stopped = true;
+        self.running == 0
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     pub fn real(&self) -> &str {
@@ -135,6 +163,7 @@ impl Document {
 
     /// The person opens the document again. The guest sees it again, also after a delete.
     pub fn show_again(&mut self) {
+        self.stopped = false;
         self.set_name(Name::Document);
         self.files.retain(|f| f.place != Place::Document);
     }

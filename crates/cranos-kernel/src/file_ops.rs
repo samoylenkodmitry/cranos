@@ -91,7 +91,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static PROGRESS: SpinMutex<Progress> = SpinMutex::new(Progress { done: 0, name: String::new(), bytes: 0, all: 0 });
 
 /// The disks as `storage-service` holds them.
-struct Live {
+pub(crate) struct Live {
     /// The run of the service that answered first for each volume.
     runs: SpinMutex<Vec<(String, u64)>>,
     /// The person can stop this work, and its progress is on the screen.
@@ -99,7 +99,7 @@ struct Live {
 }
 
 impl Live {
-    fn new(shown: bool) -> Self {
+    pub(crate) fn new(shown: bool) -> Self {
         Self { runs: SpinMutex::new(Vec::new()), shown }
     }
 
@@ -196,7 +196,7 @@ pub fn closed_source(vol: &str) -> Option<String> {
 
 /// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
 /// volumes that the service does not hold.
-fn volumes(sleep: bool) -> Vec<Volume> {
+pub(crate) fn volumes(sleep: bool) -> Vec<Volume> {
     bridge::partitions()
         .into_iter()
         .map(|part| {

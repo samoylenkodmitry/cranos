@@ -60,6 +60,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     hotkeys_custom: false,
     profiles: Vec::new(),
     apps: Vec::new(),
+    user_volume: None,
     unknown: Vec::new(),
 });
 
@@ -212,6 +213,11 @@ pub fn default_temporary(entry: &Entry) -> bool {
 
 pub fn boot_on_start(app: &BootApp) -> bool {
     CONFIG.lock().boot_on_start(app)
+}
+
+/// The identity of the volume with the Home folder of the person.
+pub fn user_volume() -> Option<String> {
+    CONFIG.lock().user_volume.clone()
 }
 
 /// Programs that a person keeps in the dock.

@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, Stick, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
+use cranos_runtime::file_ops::user::{self, Candidate, Choice, Part, choose, identity};
 use cranos_runtime::file_ops::{
     Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, is_unfinished, names, question, run,
 };
@@ -1521,4 +1522,160 @@ fn the_api_copies_and_moves_too() {
     assert_eq!(ask("move", Some("/vol1/to"), Some("replace")), Ok(change(Way::Move, Some(Clash::Replace))));
     assert_eq!(ask("move", None, None).unwrap_err(), "move needs the folder \"to\"");
     assert_eq!(ask("copy", Some("/vol1/to"), Some("yes")).unwrap_err(), "CranOS does not know the answer yes");
+}
+
+const HOME_FOLDERS: [&str; 4] = ["/vol0/cranos/user", "/vol0/cranos/user/Documents", "/vol0/cranos/user/Downloads", "/vol0/cranos/user/Pictures"];
+
+/// Opens a place in the home folder on `vol0`.
+fn open_home(fake: &Fake, part: Part) -> Result<Place, String> {
+    let result = now(user::open(fake, "vol0", part));
+    let mut state = fake.state.lock().unwrap();
+    let late = state.late.take();
+    state.finish(late);
+    result
+}
+
+/// The same disk after the trouble.
+fn again(fake: &Fake) -> Fake {
+    let next = Fake::new(&[]);
+    next.state.lock().unwrap().tree = fake.tree();
+    next
+}
+
+#[test]
+fn the_home_folder_gets_its_folders_once() {
+    let fake = Fake::new(&["/vol0/home/anna/x", "/vol0/cranos/homes/chrome/y"]);
+    assert_eq!(open_home(&fake, Part::Home).unwrap(), place("vol0:/cranos/user"));
+    let tree = fake.tree();
+    assert!(HOME_FOLDERS.iter().all(|folder| tree[*folder] == Node::Folder));
+    assert_eq!(tree.len(), Fake::new(&["/vol0/home/anna/x", "/vol0/cranos/homes/chrome/y"]).tree().len() + 4);
+    assert!(fake.state.lock().unwrap().loose.is_empty(), "a power cut can take a folder away");
+    // The person deletes a folder. CranOS makes it again only for somebody who opens it.
+    fake.run(trash(&fake, &["/vol0/cranos/user/Pictures"])).unwrap();
+    open_home(&fake, Part::Home).unwrap();
+    open_home(&fake, Part::Documents).unwrap();
+    assert!(!fake.tree().contains_key(HOME_FOLDERS[3]));
+    assert_eq!(open_home(&fake, Part::Pictures).unwrap(), place(HOME_FOLDERS[3]));
+    assert!(fake.state.lock().unwrap().loose.is_empty());
+    // A folder that is there needs no write, so it opens on a disk that cannot change.
+    let mut closed = again(&fake);
+    closed.volumes[0].access = Access::Closed("no");
+    assert_eq!(open_home(&closed, Part::Documents).unwrap(), place(HOME_FOLDERS[1]));
+    assert_eq!(closed.tree(), fake.tree());
+    let mut empty = Fake::new(&[]);
+    empty.volumes[0].access = Access::Closed("no");
+    assert_eq!(open_home(&empty, Part::Home).unwrap_err(), "no");
+}
+
+#[test]
+fn a_failure_never_leaves_a_part_of_the_home_folder() {
+    let files = ["/vol0/x", "/vol0/cranos/homes/chrome/y"];
+    for start in [&files[..], &files[..1]] {
+        let clean = Fake::new(start);
+        open_home(&clean, Part::Home).unwrap();
+        let requests = clean.state.lock().unwrap().requests;
+        assert!(requests > 8);
+        for at in 0..requests {
+            for trouble in [
+                Trouble::Status(STATUS_ENOSPC),
+                Trouble::Status(STATUS_EROFS),
+                Trouble::Status(STATUS_EIO),
+                Trouble::LostBefore,
+                Trouble::LostAfter,
+                Trouble::Late,
+                Trouble::Broken,
+                Trouble::ReadOnly,
+            ] {
+                let fake = Fake::new(start).trouble(at, trouble);
+                let result = open_home(&fake, Part::Home);
+                let context = format!("{trouble:?} at request {at}: {result:?}");
+                // The power can go after each request.
+                for tree in &fake.state.lock().unwrap().history {
+                    let there = HOME_FOLDERS.iter().filter(|folder| tree.contains_key(**folder)).count();
+                    assert!(there == 0 || there == 4, "{context}: {there} folders");
+                    assert!(start.iter().all(|file| copies(tree, file).len() == 1), "{context}");
+                }
+                if trouble == Trouble::Status(STATUS_ENOSPC) && result.is_err() {
+                    let left = fake.paths().into_iter().any(|path| path.contains(".user-new"));
+                    assert!(!left, "{context}: the full disk keeps a rest");
+                    assert!(result.unwrap_err().contains("the disk is full"), "{context}");
+                }
+                let next = again(&fake);
+                assert_eq!(open_home(&next, Part::Home), Ok(place("vol0:/cranos/user")), "{context}");
+                assert_eq!(next.tree(), clean.tree(), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn another_entry_with_the_name_of_the_home_folder_stays() {
+    for (entry, name) in [
+        ("/vol0/cranos/user", "vol0:/cranos/user"),
+        ("/vol0/cranos/user -> /data/me", "vol0:/cranos/user"),
+        ("/vol0/cranos", "vol0:/cranos"),
+        ("/vol0/cranos -> /data", "vol0:/cranos"),
+        ("/vol0/cranos/user/Documents", "vol0:/cranos/user/Documents"),
+    ] {
+        let fake = Fake::new(&[entry]);
+        let before = fake.tree();
+        let error = open_home(&fake, Part::Documents).unwrap_err();
+        assert!(error.contains(name) && error.contains("another name"), "{entry}: {error}");
+        assert_eq!(fake.tree(), before, "{entry}");
+    }
+    // The person can do what the text says. The folder itself stays in its place.
+    let file = Fake::new(&["/vol0/cranos/user"]);
+    file.run(rename(&file, "/vol0/cranos/user", "old")).unwrap();
+    open_home(&file, Part::Home).unwrap();
+    let error = file.run(rename(&file, "/vol0/cranos/user", "me")).unwrap_err();
+    assert!(error.contains("your Home folder"), "{error}");
+    assert!(file.run(trash(&file, &["/vol0/cranos/user"])).is_err());
+    file.run(new_folder("vol0:/cranos/user", None)).unwrap();
+    file.run(rename(&file, HOME_FOLDERS[1], "Papers")).unwrap();
+}
+
+#[test]
+fn the_person_keeps_the_home_folder_from_the_last_time() {
+    let volume = |vol: &str, id: &str, has_folder, writable| Candidate { vol: vol.into(), id: Some(id.into()), has_folder, writable };
+    let choice = |volumes: &[Candidate], last| match choose(volumes, last, "vol1") {
+        Choice::Use(found) => format!("use {}", found.vol),
+        Choice::Make(found) => format!("make {}", found.vol),
+        Choice::Missing => "missing".into(),
+        Choice::Nowhere => "nowhere".into(),
+    };
+    let two = [volume("vol0", "a", true, true), volume("vol1", "b", true, false)];
+    assert_eq!(choice(&two, None), "use vol0");
+    // An old disk is `vol0` now. A disk that cannot change once keeps its place too.
+    assert_eq!(choice(&two, Some("b")), "use vol1");
+    assert_eq!(choice(&two, Some("gone")), "use vol0");
+    let copy = [volume("vol1", "a", true, true), volume("vol0", "a", true, true)];
+    assert_eq!(choice(&copy, Some("a")), "use vol0");
+    let new = [volume("vol0", "a", false, true), volume("vol1", "b", false, true)];
+    assert_eq!((choice(&new, None), choice(&new, Some("a"))), ("make vol1".into(), "make vol1".into()));
+    assert_eq!(choice(&new, Some("gone")), "missing");
+    assert_eq!(choice(&[volume("vol0", "a", false, true), volume("vol1", "b", false, false)], None), "make vol0");
+    assert_eq!((choice(&[volume("vol0", "a", false, false)], None), choice(&[], None)), ("nowhere".into(), "nowhere".into()));
+}
+
+#[test]
+fn a_file_system_has_an_identity() {
+    for (fs, at, text) in [
+        (FsKind::Ext4, 1024 + 104, "ext4-000102030405060708090a0b0c0d0e0f"),
+        (FsKind::Btrfs, 65536 + 32, "btrfs-000102030405060708090a0b0c0d0e0f"),
+        (FsKind::Exfat, 100, "exfat-00010203"),
+    ] {
+        let mut disk = vec![0; 70_000];
+        let read = |disk: &[u8]| {
+            let disk = disk.to_vec();
+            move |from: u64, bytes: &mut [u8]| {
+                assert_eq!((from % 512, bytes.len()), (0, 512));
+                bytes.copy_from_slice(&disk[from as usize..from as usize + 512]);
+                true
+            }
+        };
+        assert_eq!(identity(fs, read(&disk)), None, "a disk without an identity");
+        disk[at..at + 16].copy_from_slice(&core::array::from_fn::<u8, 16, _>(|index| index as u8));
+        assert_eq!(identity(fs, read(&disk)).as_deref(), Some(text));
+        assert_eq!(identity(fs, |_, _: &mut [u8]| false), None);
+    }
 }

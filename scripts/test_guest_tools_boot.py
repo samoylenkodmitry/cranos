@@ -300,6 +300,8 @@ def second(boot, tools, image, old):
     expect(lines[-1], {name: old.sum(name) for name in image})
     print("PASS a program from kept memory kept its tools", flush=True)
 
+    # A start from its own kept memory needs no template.
+    d.client.delete("/vm/snapshots", {"name": "app:desktop/calc"})
     surface = start_entry(d, 1)
     boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})

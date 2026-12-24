@@ -13,8 +13,9 @@ slow    A stick answers after 0.4 s. The desktop does not wait for it.
 program Two Linux programs run on four processors. One of them has a file of the stick open at the pull.
 
 The host needs KVM with nested AMD SVM, e2fsprogs, dosfstools, the tools for exFAT, Arch Linux packages for the
-image of the programs and a C compiler with a static libc. Pass the CranOS guest kernel. A stick is a file on the host, so the test does not replace a run on
-hardware.
+image of the programs and a C compiler with a static libc. Pass the CranOS guest kernel for storage. The
+case program also needs the one for programs. A stick is a file on the host, so the test does not replace
+a run on hardware.
 """
 import argparse
 import hashlib
@@ -280,7 +281,7 @@ def files_case(tmp, args, images):
         p.look_into(vol, "pictures")
         print(f"  the stick opened after {time.monotonic() - begin:.1f} s", flush=True)
         p.d.screen("files-stick")
-        assert p.places() == ["files:place:vol0", "files:place:esp0", f"files:place:{vol}", "files:place:ram", "files:trash"], p.places()
+        assert p.places() == ["files:place:vol0", f"files:place:{vol}", "files:trash"], p.places()
         use_stick(p, vol, "docs")
         row = f"/{vol}/shopping list.txt"
         for op, path, more in (("trash", row, {}), ("rename", row, {"name": "other.txt"}), ("new_folder", f"/{vol}", {"name": "mine"}),
@@ -535,7 +536,7 @@ def program_case(tmp, args, images):
     program = build_programs(tmp)
     build_initrd(tmp / "CRANOSBL.CPO")
     (tmp / "LINUX.CFG").write_text(CATALOG)
-    disk = person_disk(tmp, {"cranos/programs.img": program, "cranos/vmlinuz-cranos-app": tmp / "kernel",
+    disk = person_disk(tmp, {"cranos/programs.img": program, "cranos/vmlinuz-cranos-app": args.app_kernel,
                              "cranos/vmlinuz-cranos-storage": tmp / "kernel"}, 192 + (program.stat().st_size >> 20))
     counted = FaultDisk(images["PHOTOS"], tmp / "program.sock")
 
@@ -593,15 +594,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--app-kernel", type=Path, help="the kernel for programs, for the case program")
     parser.add_argument("--case", choices=CASES, action="append", help="run only this case")
     args = parser.parse_args()
+    cases = args.case or [case for case in CASES if case != "program" or args.app_kernel]
+    if "program" in cases and not args.app_kernel:
+        parser.error("the case program needs --app-kernel")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-sticks-") as directory:
         tmp = Path(directory)
         shutil.copyfile(args.kernel, tmp / "kernel")
         images = make_sticks(tmp, args)
         before = {title: digest(image) for title, image in images.items()}
-        for case in args.case or CASES:
+        for case in cases:
             exercise, promise = CASES[case]
             exercise(tmp, args, images)
             for title, image in images.items():

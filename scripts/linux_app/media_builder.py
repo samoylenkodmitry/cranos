@@ -407,6 +407,9 @@ def install_builder_media(
     `initrd-storage.cpio` override) is preserved intact and the preserved builder's actual kernel
     release is reported; missing catalog entries are still reconciled cleanly.
 
+    `cranos_dir` also has the homes of the programs (`homes`) and the files of the person (`user`).
+    This function writes only the files that it names and never replaces the folder.
+
     When no builder is installed yet and `replace_builder=False`, an incompatible existing guest
     kernel stops the install before any write; existing compatible kernels/initrds are preserved
     while missing files and `pkgbuilder.img` are installed.

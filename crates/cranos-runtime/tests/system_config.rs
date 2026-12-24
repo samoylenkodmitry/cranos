@@ -593,3 +593,14 @@ fn a_known_key_with_a_bad_value_is_an_error() {
     cfg.unknown.push("x".repeat(MAX_BYTES));
     assert_eq!(cfg.encode(), Err("the settings file is full"));
 }
+
+#[test]
+fn the_settings_keep_the_volume_of_the_person() {
+    let mut cfg = SystemConfig::default();
+    let text = |cfg: &SystemConfig| String::from_utf8_lossy(&cfg.encode().unwrap()).into_owned();
+    assert!(!text(&cfg).contains("user_volume"));
+    cfg.user_volume = Some("ext4-000102030405060708090a0b0c0d0e0f".into());
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+    cfg.user_volume = Some("ext4\nvr.fps=1".into());
+    assert!(cfg.encode().is_err());
+}

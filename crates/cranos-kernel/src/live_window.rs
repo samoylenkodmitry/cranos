@@ -2937,33 +2937,45 @@ pub fn placed_windows() -> Vec<Placed> {
 
 /// Moves a window to a place in the work area of this size.
 pub fn give_place(id: HostWindowId, place: Place, area: (f32, f32)) {
-    let resize = {
-        let mut st = V2_HOST_WINDOWS.lock();
-        let focused = st.focused == Some(id);
-        let Some(w) = st.windows.iter_mut().find(|w| w.host_id == id) else { return };
-        if w.fullscreen || w.maximized {
-            return;
-        }
-        let least = w.least();
-        let (w_now, h_now) = (w.rect.w, w.rect.h);
-        let (pw, ph) = if w.resizable { (place.w.max(least.0), place.h.max(least.1)) } else { (w_now, h_now) };
-        let to = Place { w: pw, h: ph, ..place.clone() }.into_area(area);
-        w.rect = WinRect { x: to.x, y: to.y, w: to.w, h: to.h };
-        let body = w.body();
-        let resize = (w.last_sent_resize != body).then(|| (body, v2_state_flags(w, focused)));
-        w.last_sent_resize = body;
-        st.layout_rev = st.layout_rev.wrapping_add(1);
-        resize
-    };
+    let Some(resize) = move_to_place(id, &place, area) else { return };
     if let Some(((w, h), flags)) = resize {
         let _ = push_v2_event_by_host_id(id, RESIZE, w, h, flags);
     }
-    if place.maximized {
+    if place.maximized && !is_maximized(id) {
         toggle_v2_window_maximize(id, area.0, area.1);
     }
     if place.minimized {
         minimize_v2_windows(Some(id));
     }
+}
+
+/// Returns the new size for the program. The outer `None`: the window stays as the program wants it.
+fn move_to_place(id: HostWindowId, place: &Place, area: (f32, f32)) -> Option<Option<((u32, u32), u64)>> {
+    let mut st = V2_HOST_WINDOWS.lock();
+    let focused = st.focused == Some(id);
+    let w = st.windows.iter_mut().find(|w| w.host_id == id)?;
+    if w.fullscreen || w.maximized && !place.maximized {
+        return None;
+    }
+    let least = w.least();
+    let (pw, ph) = if w.resizable { (place.w.max(least.0), place.h.max(least.1)) } else { (w.rect.w, w.rect.h) };
+    let to = Place { w: pw, h: ph, ..place.clone() }.into_area(area);
+    let rect = WinRect { x: to.x, y: to.y, w: to.w, h: to.h };
+    if w.maximized {
+        // A program with its old memory asks for the whole area itself. The window returns to its place later.
+        w.saved_rect = Some(rect);
+        return Some(None);
+    }
+    w.rect = rect;
+    let body = w.body();
+    let resize = (w.last_sent_resize != body).then(|| (body, v2_state_flags(w, focused)));
+    w.last_sent_resize = body;
+    st.layout_rev = st.layout_rev.wrapping_add(1);
+    Some(resize)
+}
+
+fn is_maximized(id: HostWindowId) -> bool {
+    V2_HOST_WINDOWS.lock().windows.iter().any(|w| w.host_id == id && w.maximized)
 }
 
 /// The place of a window with its title bar on the screen: left, top, width and height.

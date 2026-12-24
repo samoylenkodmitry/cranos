@@ -41,7 +41,8 @@ static const struct test tests[] = {
     {"another option", 0, 0, 200, 150, 0, "-", .want = {0, 0, 320, 200}},
     {"a dialog stays", 0, 0, 200, 150, .transient = 1, .want = {0, 0, 200, 150}},
     {"a splash screen stays", 0, 0, 200, 150, .splash = 1, .want = {0, 0, 200, 150}},
-    {"a second program stays", 0, 0, 200, 150, .below = 1, .want = {0, 0, 200, 150}},
+    {"a second program covers the display", 0, 0, 200, 150, .below = 1, .want = {0, 0, 320, 200}},
+    {"a dialog stays in the middle of its program", 10, 10, 120, 80, .transient = 1, .below = 1, .want = {100, 60, 120, 80}},
     {"a window manager decides", 0, 0, 200, 150, .managed = 1, .want = {0, 0, 200, 150}},
 };
 
@@ -85,7 +86,7 @@ static void open_window(const struct test *t) {
     XSizeHints hints = {.flags = t->flags, .max_width = t->w, .max_height = t->h};
     XSetWMNormalHints(client, window, &hints);
     if (t->transient)
-        XSetTransientForHint(client, window, root);
+        XSetTransientForHint(client, window, below ? below : root);
     if (t->splash) {
         Atom splash = XInternAtom(client, "_NET_WM_WINDOW_TYPE_SPLASH", False);
         XChangeProperty(client, window, XInternAtom(client, "_NET_WM_WINDOW_TYPE", False), XA_ATOM, 32,
@@ -125,14 +126,11 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     case 1:
         // The bridge places a window once. Later the program decides.
         check(window, (int[]){5, 6, 170, 120}, "a later size of the program stays");
-        if (!below)
-            break;
-        XDestroyWindow(client, below);
-        XSync(client, False);
-        below = None;
-        return 0;
-    case 2:
-        check(window, (int[]){0, 0, 320, 200}, "the last program gets the display");
+        if (below) {
+            XDestroyWindow(client, below);
+            XSync(client, False);
+            below = None;
+        }
         break;
     }
     step = 0;

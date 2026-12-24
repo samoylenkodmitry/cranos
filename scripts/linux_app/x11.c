@@ -18,6 +18,10 @@
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "session_end.h"
+#include "x11_randr.h"
+
+/* Image.base() writes etc/cran-x11-randr-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char X11_RANDR_MARKER[] = "cran-x11-randr-v1";
 
 // The empty part of the display. It does not count as the first frame of an application.
 #define BACKGROUND 0x1e1e20u
@@ -399,37 +403,208 @@ static int has_geometry_option(Display *d, Window w) {
     return found;
 }
 
-// Places the only program on the display, once. A large window gets the whole display. A small one,
-// or one with a fixed size, goes to the center. A window manager does this work itself.
-static void place_only_window(Display *d, Window root, int w, int h, Window *placed) {
-    Window r, p, *children = NULL, only = None;
-    unsigned n = 0, windows = 0;
-    XWindowAttributes attr, at = {0};
+// Returns true for a dialog window and sets *owner to its program window (if any).
+static int is_dialog_window(Display *d, Window w, Window root, Window *owner) {
+    Window trans = None;
+    if (XGetTransientForHint(d, w, &trans) && trans != None) {
+        *owner = (trans == root) ? None : trans;
+        return 1;
+    }
+    Atom type = None;
+    if (has_property(d, w, "_NET_WM_WINDOW_TYPE", &type) &&
+        type == XInternAtom(d, "_NET_WM_WINDOW_TYPE_DIALOG", False)) {
+        *owner = None;
+        return 1;
+    }
+    return 0;
+}
+
+static Window window_leader(Display *d, Window w) {
+    Atom leader = None;
+    return has_property(d, w, "WM_CLIENT_LEADER", &leader) ? (Window)leader : None;
+}
+
+#define MAX_PLACED_WINDOWS 64
+
+struct placed_window {
+    Window win;
+    int filled;
+};
+
+struct placed_list {
+    struct placed_window items[MAX_PLACED_WINDOWS];
+    unsigned count;
+    int shared;
+};
+
+static int placed_find(const struct placed_list *pl, Window w) {
+    for (unsigned i = 0; i < pl->count; ++i)
+        if (pl->items[i].win == w)
+            return (int)i;
+    return -1;
+}
+
+static void placed_remove(struct placed_list *pl, Window w) {
+    int idx = placed_find(pl, w);
+    if (idx >= 0) {
+        pl->items[idx] = pl->items[pl->count - 1];
+        --pl->count;
+    }
+}
+
+static int placed_upsert(struct placed_list *pl, Window w, int filled) {
+    int idx = placed_find(pl, w);
+    if (idx >= 0) {
+        pl->items[idx].filled = filled;
+        return idx;
+    }
+    if (pl->count >= MAX_PLACED_WINDOWS) {
+        memmove(&pl->items[0], &pl->items[1], (MAX_PLACED_WINDOWS - 1) * sizeof(pl->items[0]));
+        pl->count = MAX_PLACED_WINDOWS - 1;
+    }
+    pl->items[pl->count].win = w;
+    pl->items[pl->count].filled = filled;
+    return (int)pl->count++;
+}
+
+// Places each main window on the display when it opens and when the display resizes. On a shared
+// display every resizable main window covers the whole display so no part of a lower program peeks
+// out. A small single program, or one with a fixed size, goes to the center. A dialog keeps its
+// size and stays in the middle of its program. A window manager does this work itself.
+static void place_windows(Display *d, Window root, int w, int h,
+                          struct placed_list *pl, int resized) {
+    Window r, p, *children = NULL;
+    unsigned n = 0;
     if (has_property(d, root, "_NET_SUPPORTING_WM_CHECK", NULL) || !XQueryTree(d, root, &r, &p, &children, &n))
         return;
-    for (unsigned i = 0; i < n; ++i) {
-        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr) && is_main_window(d, children[i])) {
-            only = children[i];
-            at = attr;
-            ++windows;
+
+    // Drop destroyed or unmapped windows whose IDs may be reused by later programs.
+    for (unsigned i = 0; i < pl->count;) {
+        int alive = 0;
+        for (unsigned j = 0; j < n; ++j) {
+            if (children[j] == pl->items[i].win) {
+                alive = 1;
+                break;
+            }
+        }
+        if (!alive) {
+            pl->items[i] = pl->items[pl->count - 1];
+            --pl->count;
+        } else {
+            ++i;
         }
     }
+
+    Window mains[MAX_PLACED_WINDOWS];
+    XWindowAttributes main_attrs[MAX_PLACED_WINDOWS];
+    unsigned main_count = 0;
+    for (unsigned i = 0; i < n && main_count < MAX_PLACED_WINDOWS; ++i) {
+        XWindowAttributes attr;
+        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr) && is_main_window(d, children[i])) {
+            mains[main_count] = children[i];
+            main_attrs[main_count] = attr;
+            ++main_count;
+        }
+    }
+
+    int shared_now = main_count > 1;
+    int became_shared = shared_now && !pl->shared;
+    pl->shared = shared_now;
+
+    int moved_main = 0;
+    for (unsigned i = 0; i < main_count; ++i) {
+        Window win = mains[i];
+        XWindowAttributes at = main_attrs[i];
+        int idx = placed_find(pl, win);
+        int is_new = (idx < 0);
+        if (!is_new && !resized && !became_shared)
+            continue;
+        int border = 2 * at.border_width;
+        if (border >= w || border >= h || has_geometry_option(d, win)) {
+            if (is_new)
+                placed_upsert(pl, win, 0);
+            continue;
+        }
+        XSizeHints hints = {0};
+        long supplied = 0;
+        (void)XGetWMNormalHints(d, win, &hints, &supplied);
+        int fixed = (hints.flags & PMaxSize) && (hints.max_width < w - border || hints.max_height < h - border);
+        int filled = is_new ? 0 : pl->items[idx].filled;
+        if (is_new || became_shared) {
+            filled = !fixed && (shared_now || (at.width * 2 >= w && at.height * 2 >= h) ||
+                                (at.width >= 640 && at.height >= 400));
+        }
+        placed_upsert(pl, win, filled);
+        if (filled && !fixed) {
+            XMoveResizeWindow(d, win, 0, 0, (unsigned)(w - border), (unsigned)(h - border));
+            moved_main = 1;
+        } else if (filled && fixed) {
+            int tw = hints.max_width < w - border ? hints.max_width : w - border;
+            int th = hints.max_height < h - border ? hints.max_height : h - border;
+            if (tw >= 64 && th >= 64) {
+                XMoveResizeWindow(d, win, (w - tw - border) / 2, (h - th - border) / 2,
+                                  (unsigned)tw, (unsigned)th);
+                moved_main = 1;
+            }
+        } else if (at.width + border < w && at.height + border < h) {
+            XMoveWindow(d, win, (w - at.width - border) / 2, (h - at.height - border) / 2);
+            moved_main = 1;
+        } else if (!is_new && (at.width + border > w || at.height + border > h)) {
+            XMoveWindow(d, win, 0, 0);
+            moved_main = 1;
+        }
+    }
+
+    if (moved_main)
+        XSync(d, False);
+
+    // Keep every dialog at its own size, centered on its owner program.
+    for (unsigned i = 0; i < n; ++i) {
+        Window win = children[i];
+        XWindowAttributes at;
+        Window owner = None;
+        if (!XGetWindowAttributes(d, win, &at) || !is_app_window(&at) ||
+            !is_dialog_window(d, win, root, &owner))
+            continue;
+        if (owner == None && main_count > 0) {
+            Window leader = window_leader(d, win);
+            for (unsigned m = main_count; m > 0; --m) {
+                if (leader != None && window_leader(d, mains[m - 1]) == leader) {
+                    owner = mains[m - 1];
+                    break;
+                }
+            }
+            if (owner == None)
+                owner = mains[main_count - 1];
+        }
+        if (owner == None)
+            continue;
+        int idx = placed_find(pl, win);
+        int is_new = (idx < 0);
+        if (!is_new && !resized && !moved_main)
+            continue;
+        placed_upsert(pl, win, 0);
+        if (has_geometry_option(d, win))
+            continue;
+        XWindowAttributes oat;
+        if (!XGetWindowAttributes(d, owner, &oat) || !is_app_window(&oat))
+            continue;
+        int dborder = 2 * at.border_width;
+        int dx = oat.x + (oat.width - at.width - dborder) / 2;
+        int dy = oat.y + (oat.height - at.height - dborder) / 2;
+        if (dx + at.width + dborder > w)
+            dx = w - at.width - dborder;
+        if (dy + at.height + dborder > h)
+            dy = h - at.height - dborder;
+        if (dx < 0)
+            dx = 0;
+        if (dy < 0)
+            dy = 0;
+        XMoveWindow(d, win, dx, dy);
+    }
+
     if (children)
         XFree(children);
-    if (windows != 1 || only == *placed)
-        return;
-    *placed = only;
-    int border = 2 * at.border_width;
-    if (border >= w || border >= h || has_geometry_option(d, only))
-        return;
-    XSizeHints hints = {0};
-    long supplied = 0;
-    (void)XGetWMNormalHints(d, only, &hints, &supplied);
-    int fixed = (hints.flags & PMaxSize) && (hints.max_width < w - border || hints.max_height < h - border);
-    if (!fixed && at.width * 2 >= w && at.height * 2 >= h)
-        XMoveResizeWindow(d, only, 0, 0, (unsigned)(w - border), (unsigned)(h - border));
-    else if (at.width + border < w && at.height + border < h)
-        XMoveWindow(d, only, (w - at.width - border) / 2, (h - at.height - border) / 2);
 }
 
 // Shows the lowest window. A window manager must do this itself, because it
@@ -563,6 +738,66 @@ static void set_keyboard(Display *d, uint32_t a, uint32_t b, char loaded[12]) {
     XkbLockModifiers(d, XkbUseCoreKbd, LockMask | Mod2Mask, (event.caps_lock ? LockMask : 0) | Mod2Mask);
 }
 
+struct x11_canvas {
+    unsigned w, h;
+    size_t n;
+    int native;
+    uint32_t *last;
+    uint32_t *rgba;
+    Pixmap copy;
+    GC gc;
+    Damage damage;
+    int has_damage;
+    struct placed_list placed;
+};
+
+static int apply_x11_resize(Display *d, Window root, struct x11_randr *rr,
+                            struct x11_canvas *c, struct frame_probe *probe,
+                            unsigned req_w, unsigned req_h) {
+    unsigned new_w = c->w, new_h = c->h;
+    if (!x11_randr_resize(rr, d, root, req_w, req_h, &new_w, &new_h))
+        return 0;
+    size_t new_n = (size_t)new_w * new_h;
+    uint32_t *new_last = calloc(new_n, sizeof(*new_last));
+    uint32_t *new_rgba = c->native ? NULL : calloc(new_n, sizeof(*new_rgba));
+    if (!new_last || (!c->native && !new_rgba)) {
+        free(new_last);
+        free(new_rgba);
+        (void)x11_randr_resize(rr, d, root, c->w, c->h, &new_w, &new_h);
+        return 0;
+    }
+    Pixmap new_copy = XCreatePixmap(d, root, new_w, new_h, (unsigned)DefaultDepth(d, 0));
+    if (!new_copy) {
+        free(new_last);
+        free(new_rgba);
+        (void)x11_randr_resize(rr, d, root, c->w, c->h, &new_w, &new_h);
+        return 0;
+    }
+    XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
+    GC new_gc = XCreateGC(d, new_copy, GCSubwindowMode | GCGraphicsExposures, &all);
+    free(c->last);
+    free(c->rgba);
+    XFreeGC(d, c->gc);
+    XFreePixmap(d, c->copy);
+    c->last = new_last;
+    c->rgba = new_rgba;
+    c->copy = new_copy;
+    c->gc = new_gc;
+    c->w = new_w;
+    c->h = new_h;
+    c->n = new_n;
+    if (c->has_damage) {
+        if (c->damage)
+            XDamageDestroy(d, c->damage);
+        c->damage = XDamageCreate(d, root, XDamageReportNonEmpty);
+    }
+    probe_resize(probe, new_w, new_h);
+    XClearWindow(d, root);
+    place_windows(d, root, (int)new_w, (int)new_h, &c->placed, 1);
+    XFlush(d);
+    return 1;
+}
+
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
@@ -576,35 +811,53 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         return 2;
     }
     XSetErrorHandler(x11_error);
-    unsigned w = DisplayWidth(d, 0), h = DisplayHeight(d, 0);
-    if (!w || !h || w > 1920 || h > 1080)
+    Window root = DefaultRootWindow(d);
+    struct x11_canvas c = {
+        .w = (unsigned)DisplayWidth(d, 0),
+        .h = (unsigned)DisplayHeight(d, 0),
+    };
+    XWindowAttributes rat;
+    if (XGetWindowAttributes(d, root, &rat) && rat.width > 0 && rat.height > 0) {
+        c.w = (unsigned)rat.width;
+        c.h = (unsigned)rat.height;
+    }
+    if (!c.w || !c.h || c.w > X11_MAX_SURFACE_W || c.h > X11_MAX_SURFACE_H)
         return 3;
+    struct x11_randr rr;
+    (void)x11_randr_init(&rr, d, root);
+    unsigned init_w = 0, init_h = 0;
+    if (x11_randr_parse_mode(getenv("CRANOS_X11_INIT_MODE"), &init_w, &init_h))
+        (void)x11_randr_resize(&rr, d, root, init_w, init_h, &c.w, &c.h);
+    const char *ready_path = getenv("CRANOS_X11_READY");
+    if (ready_path && ready_path[0]) {
+        int rfd = open(ready_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (rfd >= 0)
+            close(rfd);
+    }
     Visual *colors = DefaultVisual(d, 0);
     if (colors->red_mask != 0xff0000 || colors->green_mask != 0xff00 || colors->blue_mask != 0xff)
         return 5;
     struct frame_probe probe = {0};
-    if (probe_init(&probe, getenv("CRANOS_INPUT_PROBE"), w, h))
+    if (probe_init(&probe, getenv("CRANOS_INPUT_PROBE"), c.w, c.h))
         return 3;
-    Window root = DefaultRootWindow(d);
-    size_t n = (size_t)w * h;
+    c.n = (size_t)c.w * c.h;
     const char *format = getenv("CRANOS_XRGB");
-    int native = format && !strcmp(format, "1");
-    uint32_t *last = calloc(n, sizeof(*last));
-    uint32_t *rgba = native ? NULL : calloc(n, sizeof(*rgba));
-    if (!last || (!native && !rgba))
+    c.native = format && !strcmp(format, "1");
+    c.last = calloc(c.n, sizeof(*c.last));
+    c.rgba = c.native ? NULL : calloc(c.n, sizeof(*c.rgba));
+    if (!c.last || (!c.native && !c.rgba))
         return 4;
     unsigned char keys[256] = {0};
     char layouts[12] = "us";
     int pressed = 0;
     int damage_event, damage_error;
-    Damage damage = XDamageQueryExtension(d, &damage_event, &damage_error)
-        ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
-    int started = 0, dirty = 1, moved = 1;
+    c.has_damage = XDamageQueryExtension(d, &damage_event, &damage_error);
+    c.damage = c.has_damage ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
+    int started = 0, dirty = 1, moved = 1, resize_present = 0;
     unsigned idle = 0;
-    Window placed = None;
-    Pixmap copy = XCreatePixmap(d, root, w, h, (unsigned)DefaultDepth(d, 0));
+    c.copy = XCreatePixmap(d, root, c.w, c.h, (unsigned)DefaultDepth(d, 0));
     XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
-    GC gc = XCreateGC(d, copy, GCSubwindowMode | GCGraphicsExposures, &all);
+    c.gc = XCreateGC(d, c.copy, GCSubwindowMode | GCGraphicsExposures, &all);
     XSetWindowBackground(d, root, BACKGROUND);
     XClearWindow(d, root);
     XSelectInput(d, root, SubstructureNotifyMask);
@@ -617,7 +870,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     unsigned meta_ticks = 0;
 #endif
     for (;;) {
-        int forced = 0;
+        int forced = resize_present;
+        resize_present = 0;
 #ifndef CRANOS_X11_TEST
         if (g_force_present) {
             g_force_present = 0;
@@ -630,20 +884,22 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 #endif
         // Keep polling input when the display is idle. A periodic refresh
         // covers servers that omit notifications for child windows.
-        if (!damage || ++idle >= (started ? 30u : 10u))
+        if (!c.damage || ++idle >= (started ? 30u : 10u))
             dirty = 1;
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
-            if (damage && ev.type == damage_event + XDamageNotify)
+            if (c.damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
+            else if (rr.ready && ev.type == rr.event_base + X11_RR_SCREEN_CHANGE_NOTIFY)
+                x11_randr_on_event(&rr, &ev);
             else if (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == DestroyNotify) {
                 moved = 1;
                 if (!started && ev.type == MapNotify)
                     dirty = 1;
                 // The next program can get the same window ID.
-                if (ev.type == DestroyNotify && ev.xdestroywindow.window == placed)
-                    placed = None;
+                if (ev.type == DestroyNotify)
+                    placed_remove(&c.placed, ev.xdestroywindow.window);
             }
 #ifndef CRANOS_X11_TEST
             else if (ev.type == SelectionRequest)
@@ -654,7 +910,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         }
         if (moved) {
             moved = 0;
-            place_only_window(d, root, (int)w, (int)h, &placed);
+            place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
         }
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
@@ -663,13 +919,13 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
 #endif
         // Keep damage pending until we actually sample the latest frame.
-        if (dirty && (!started || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {
+        if (dirty && (!started || forced || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {
             if (mirror.streaming)
                 mirror_presented(&mirror, probe_clock());
             dirty = 0;
             idle = 0;
-            if (damage)
-                XDamageSubtract(d, damage, None, None);
+            if (c.damage)
+                XDamageSubtract(d, c.damage, None, None);
             uint64_t begin = probe.press ? probe_clock() : 0;
             XImage *x;
             XEvent map;
@@ -677,32 +933,32 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             // the image. Place the window and read again, so no frame shows it at the old place. A
             // program that opens windows all the time must not hold up the frames.
             int tries = 8;
-            while ((x = read_display(d, root, copy, gc, w, h)) && tries-- &&
+            while ((x = read_display(d, root, c.copy, c.gc, c.w, c.h)) && tries-- &&
                    XCheckTypedEvent(d, MapNotify, &map)) {
                 XDestroyImage(x);
-                place_only_window(d, root, (int)w, (int)h, &placed);
+                place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
             }
-            if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 || x->byte_order != LSBFirst)
+            if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)c.w * 4 || x->byte_order != LSBFirst)
                 return 5;
             uint64_t copied = probe.press ? probe_clock() : 0;
             const uint32_t *src = (const uint32_t *)x->data;
             if (!started) {
-                for (size_t i = 0; i < n && !started; ++i)
+                for (size_t i = 0; i < c.n && !started; ++i)
                     started = (src[i] & 0xffffff) != 0 && (src[i] & 0xffffff) != BACKGROUND;
             }
-            if (started && (forced || memcmp(src, last, n * 4))) {
-                memcpy(last, src, n * 4);
-                if (!native) {
-                    for (size_t i = 0; i < n; ++i)
-                        rgba[i] = 0xff000000 | (src[i] & 0xff) << 16 |
-                                  (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
+            if (started && (forced || memcmp(src, c.last, c.n * 4))) {
+                memcpy(c.last, src, c.n * 4);
+                if (!c.native) {
+                    for (size_t i = 0; i < c.n; ++i)
+                        c.rgba[i] = 0xff000000 | (src[i] & 0xff) << 16 |
+                                    (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
                 }
                 // XGetImage is synchronous. The request begins both the
                 // producer observation and readback phases on this path.
                 if (probe_frame(&probe, src, begin, begin, copied, call) < 0)
                     return 7;
-                if (call(native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(native ? src : rgba),
-                         ((uint64_t)w << 32) | h, w * 4))
+                if (call(c.native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(c.native ? src : c.rgba),
+                         ((uint64_t)c.w << 32) | c.h, c.w * 4))
                     return 6;
                 // Tell the session that the window shows an application.
                 if (first_frame) {
@@ -719,22 +975,40 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
             (void)poll(&pfd, 1, 5);
         }
+        unsigned pending_rw = 0, pending_rh = 0;
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
             if (!e) {
                 // The host can pause the whole vCPU on an empty poll.
                 // Sleep inside Linux too so another guest thread can run
                 // before the next poll, even on a single vCPU.
+                if (pending_rw && pending_rh) {
+                    if (apply_x11_resize(d, root, &rr, &c, &probe, pending_rw, pending_rh)) {
+                        dirty = 1;
+                        resize_present = 1;
+                    }
+                    pending_rw = 0;
+                    pending_rh = 0;
+                    break;
+                }
                 usleep(1000);
                 break;
             }
             if (mirror.interval)
                 mirror_input(&mirror, probe_clock());
-            probe_event(&probe, e, last);
+            probe_event(&probe, e, c.last);
             unsigned a = (e >> 24) & 0xffffff, b = e & 0xffffff;
             switch (e >> 48) {
             case 1:
-                if (a < w && b < h)
+                if (pending_rw && pending_rh) {
+                    if (apply_x11_resize(d, root, &rr, &c, &probe, pending_rw, pending_rh)) {
+                        dirty = 1;
+                        resize_present = 1;
+                    }
+                    pending_rw = 0;
+                    pending_rh = 0;
+                }
+                if (a < c.w && b < c.h)
                     XTestFakeMotionEvent(d, 0, (int)a, (int)b, 0);
                 break;
             case 2:
@@ -754,6 +1028,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                         XTestFakeButtonEvent(d, a, True, 0);
                         XTestFakeButtonEvent(d, a, False, 0);
                     }
+                }
+                break;
+            case 5:
+                if (a && b) {
+                    pending_rw = a;
+                    pending_rh = b;
                 }
                 break;
             case 6:
@@ -785,8 +1065,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 9:
                 if (!a)
                     close_windows(d, root);
-                else if (!ask_session_to_end())
+                else if (!ask_session_to_end()) {
+                    x11_randr_fini(&rr);
                     return 0;
+                }
                 break;
             }
             XFlush(d);

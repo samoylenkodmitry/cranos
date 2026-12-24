@@ -13,7 +13,27 @@ clients=()
 # The display process asks this process to end the session.
 export CRANOS_SESSION_PID=$$
 trap 'exit 0' TERM
-rm -f /tmp/cranos-programs
+rm -f /tmp/cranos-programs /tmp/cranos-no-window
+own_group=
+read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
+
+# True while a process does the work of a program. A start script can end before its program, and a
+# program can leave its process group. The display processes have the group of this script. Services
+# of the desktop stay after the program that started them.
+any_program_runs() {
+    local stat line fields name
+    for stat in /proc/[0-9]*/stat; do
+        [[ -O $stat ]] && read -r line <"$stat" || continue
+        fields=(${line##*) })
+        [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
+        name=${line#*(}
+        case ${name%)*} in
+            dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
+            *) return 0 ;;
+        esac
+    done 2>/dev/null
+    return 1
+}
 
 # True while a program of this session runs. A zombie has ended.
 programs_run() {
@@ -102,40 +122,56 @@ finish_display() {
     exit "$rc"
 }
 
-# The clients that started before the first frame of this session.
-starting=()
+# The clients whose first process still runs, with their names.
+running=()
 failed=
+failed_status=0
+shown=
+quiet=0
 start_client() {
     local name=${1##*/}
     client=$!
     set +m
     clients+=("$client")
     printf '%s\n' "$client" >/tmp/cranos-app.pid
-    starting+=("$client ${name%.sh}")
+    running+=("$client ${name%.sh}")
 }
 
-# The window stays black until the display process draws a frame and creates the
-# marker file. End the session if a client failed by then and no other client can
-# still draw. After a frame or a clean end the session waits for the container bar.
-check_start() {
-    local entry status waiting=()
-    for entry in ${starting[@]+"${starting[@]}"}; do
+# The window stays black until the display process draws a frame and creates the marker file. End the
+# session if a client failed by then and no other client can still draw. After the first frame the
+# session ends when no window is there and no program runs for one second. A program can have such a
+# moment between two windows. The status is the one of the last client.
+check_clients() {
+    local entry status left=()
+    if [[ -z $shown && -e /tmp/cranos-first-present ]]; then
+        shown=1 failed= failed_status=0
+    fi
+    for entry in ${running[@]+"${running[@]}"}; do
         if kill -0 "${entry%% *}" 2>/dev/null; then
-            waiting+=("$entry")
+            left+=("$entry")
             continue
         fi
         status=0
         wait "${entry%% *}" || status=$?
-        (( status == 0 )) || failed="${entry#* } ended with status $status before a frame"
+        if (( status )); then
+            failed="${entry#* } ended with status $status" failed_status=$status
+        elif [[ -n $shown ]]; then
+            failed= failed_status=0
+        fi
     done
-    starting=(${waiting[@]+"${waiting[@]}"})
-    if [[ -e /tmp/cranos-first-present ]]; then
-        starting=()
-        failed=
-    elif [[ -n $failed && ${#starting[@]} == 0 ]]; then
+    running=(${left[@]+"${left[@]}"})
+    if [[ -z $shown ]]; then
+        if [[ -n $failed && ${#running[@]} == 0 ]]; then
+            tail -n 32 /tmp/output
+            printf '%s before a frame\n' "$failed"
+            exit 14
+        fi
+    elif (( ${#running[@]} )) || [[ ! -e /tmp/cranos-no-window ]] || { [[ -z $failed ]] && any_program_runs; }; then
+        quiet=0
+    elif (( ++quiet > 4 )); then
         tail -n 32 /tmp/output
-        printf '%s\n' "$failed"
-        exit 14
+        [[ -z $failed ]] || printf '%s\n' "$failed"
+        exit "$failed_status"
     fi
 }
 
@@ -280,7 +316,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                 if [[ -n ${bridge:-} ]] && ! kill -0 "$bridge" 2>/dev/null; then
                     break
                 fi
-                check_start
+                check_clients
                 if IFS= read -r -t 0.25 idx <&3; then
                     target=""
                     if [[ $idx == 0 ]]; then
@@ -395,7 +431,7 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
         if [[ -n ${wl_pid:-} ]] && ! kill -0 "$wl_pid" 2>/dev/null; then
             break
         fi
-        check_start
+        check_clients
         if IFS= read -r -t 0.25 idx <&3; then
             target=""
             if [[ $idx == 0 ]]; then

@@ -915,8 +915,11 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
         x11_poll_inbox();
-        if ((++meta_ticks % 20u) == 1u)
+        if ((++meta_ticks % 20u) == 1u) {
             x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
+            if (!first_frame)
+                tell_windows(last_meta_wins != 0);
+        }
 #endif
         // Keep damage pending until we actually sample the latest frame.
         if (dirty && (!started || forced || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {

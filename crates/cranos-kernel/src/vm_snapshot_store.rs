@@ -48,7 +48,6 @@ const BANK_B_OFF: u64 = SNAPSHOT_STORE_INDEX_BYTES as u64;
 const STEP_NS: u64 = 2_000_000;
 /// A start waits this long for the storage service. It gives the store its file.
 const OPEN_WAIT_NS: u64 = 15_000_000_000;
-const MAX_PREFETCH_RAM_MIB: u64 = 2048;
 struct StoreBacking {
     number: u64,
     disk: nvme::OpenDisk,
@@ -326,12 +325,14 @@ pub fn step_prefetch() -> Option<String> {
             PREFETCH_DONE.store(!STORE_COMES.load(Ordering::Acquire), Ordering::Release);
             return None;
         };
-        let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
+        // The copies take at most half of the free memory. A guest that needs more gets it from them.
+        let used = PREFETCH_BYTES_USED.load(Ordering::Relaxed);
+        let room = ((used + crate::mem::free_guest_ram_bytes() as u64) / 2).saturating_sub(used);
         // Consume each candidate once, even if a subsequent launch rejects it.
         while let Some(slot) = store.prefetch.next_slot(&store.index) {
             // Linux preparation checks the system itself. Older bases contain app disks.
             if slot.app_key.starts_with("base:")
-                || used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+                || slot.byte_len > room
                 || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
             {
                 continue;

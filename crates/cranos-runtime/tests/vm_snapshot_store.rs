@@ -189,6 +189,10 @@ mod mem {
         free: Vec<u64>,
     }
     pub static RAM: Mutex<Ram> = Mutex::new(Ram { last: 0, owned: BTreeMap::new(), free: Vec::new() });
+    pub static FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4 << 30);
+    pub fn free_guest_ram_bytes() -> usize {
+        FREE.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn next_sparse_vm_id() -> SparseVmId {
         let mut ram = RAM.lock().unwrap();
         ram.last += 1;
@@ -1504,6 +1508,23 @@ fn a_start_reads_its_memory_a_second_time_after_an_error() {
         let disk = disk();
         assert_eq!((disk.resets - resets, disk.unreadable), (1 + usize::from(stays), usize::from(stays)));
     }
+}
+
+#[test]
+fn a_boot_loads_copies_into_half_of_the_free_memory() {
+    let _lock = boot();
+    save_large("old", 1, 6).unwrap();
+    save_large("new", 2, 6).unwrap();
+    save("small", 3).unwrap();
+    // The copy "new" does not fit, and the smaller one does.
+    mem::FREE.store(20 * MIB, Ordering::Relaxed);
+    restart();
+    idle(40);
+    assert_eq!(cached(), [("small".into(), 3)]);
+    mem::FREE.store(4 << 30, Ordering::Relaxed);
+    restart();
+    idle(40);
+    assert_eq!(cached(), [("small".into(), 3), ("new".into(), 2), ("old".into(), 1)]);
 }
 
 #[test]

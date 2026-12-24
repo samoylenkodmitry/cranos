@@ -3438,10 +3438,8 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
 
         // The guest or one of its devices can need new memory now. Without memory the guest stands still
         // before this step, so it loses nothing. The step runs again when another program gave memory back.
-        if matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO)
-            && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES
-            && npt.can_grow()
-        {
+        let takes_memory = matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO);
+        if takes_memory && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
             if memory_question.is_none() {
                 kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
                 memory_question = Some(MemoryQuestion::new(net_binding, &win_title));
@@ -3453,7 +3451,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
             slice_exits = 0;
             continue;
         }
-        if memory_question.take().is_some() {
+        if takes_memory && memory_question.take().is_some() {
             kprintln!("[uefi] the guest has memory and goes on");
             UEFI_STATUS.lock().waits_for_memory = false;
         }

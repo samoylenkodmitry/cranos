@@ -102,9 +102,12 @@ def exercise(cranos: Cranos) -> None:
     at = filled(state)
     cranos.until("the question", lambda: "Hungry guest stands still" in cranos.labels())
     time.sleep(3)
-    state = cranos.status()
-    assert state["running"] and state["waits_for_memory"] and filled(state) == at, state["serial_tail"]
-    print(f"PASS the guest stands still after {at * 2} MiB, {cranos.free_mib()} MiB are free", flush=True)
+    left = cranos.free_mib()
+    for _ in range(20):
+        state = cranos.status()
+        assert state["running"] and state["waits_for_memory"] and cranos.free_mib() == left, (left, cranos.free_mib())
+        time.sleep(0.1)
+    print(f"PASS the guest stands still, {left} MiB are free", flush=True)
     cranos.call("/vm/snapshots", {"name": HOLD}, method="DELETE")
     done = cranos.until("the end of the guest", lambda: re.search(
         r"MEMORY_PROBE done=(\d+) wrong=(\d+)", cranos.status()["serial_tail"]))

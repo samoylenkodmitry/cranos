@@ -241,6 +241,7 @@ mod nvme {
 /// A new filesystem on a new drive.
 fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
+    while fat32::take_failure().is_some() {}
     let data = RESERVED + 2 * FAT_SECTORS;
     let mut boot = [0u8; SECTOR];
     boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());

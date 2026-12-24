@@ -22,7 +22,6 @@ from test_task_boot import probe
 FLUSH_SECONDS = 2
 CHANGES = 50
 LONGEST_MS = 20
-ROUNDS = 5
 
 
 def wait(check, message, timeout=60):
@@ -41,7 +40,7 @@ class Sound:
         self.d.post("/desktop", dict(action="open", app="triage"))
         self.page("audio")
         self.slider = self.d.control(tag="sound:volume")
-        self.longest = 0
+        self.longest = self.disk = 0
 
     def page(self, name):
         self.d.press(tag=f"settings:{name}")
@@ -62,13 +61,15 @@ class Sound:
         """Some settings are not on the disk yet."""
         reply = self.d.get("/desktop/pause")
         self.longest = max(self.longest, reply["longest_us"] / 1000)
+        self.disk = max(self.disk, reply["disk_us"] / 1000)
         return reply["saving"]
 
     def pause(self):
-        """The longest time between two passes of the desktop core since the last call, in ms."""
+        """The longest pass of the desktop core since the last call and its longest wait for a disk, in ms."""
         self.saving()
-        longest, self.longest = self.longest, 0
-        return longest
+        pause = self.longest, self.disk
+        self.longest = self.disk = 0
+        return pause
 
     def change(self, start, end, count):
         """Click the slider at places from one part to another. 0 is its left end and 1 the right one."""
@@ -104,21 +105,23 @@ def run(efi, tmp):
     def check_pause(sound, name, work):
         """The desktop never waits for the slow disk.
 
-        Other programs on this computer can stop the virtual machine for some time. A wait for the disk
-        shows in each round, so the best round counts.
+        The picture and other programs on this computer also cost time. So the test compares the longest
+        pass with the one of a fast disk.
         """
-        disk.slow = {"flush": FLUSH_SECONDS}
-        found = []
-        while not found or min(found) >= LONGEST_MS and len(found) < ROUNDS:
+        rounds = []
+        for slow in (False, True):
+            disk.slow = {"flush": FLUSH_SECONDS} if slow else {}
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
             time.sleep(1)
             sound.pause()
             work()
-            assert sound.saving(), "the disk was too fast for this test"
+            assert not slow or sound.saving(), "the disk was too fast for this test"
             wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
-            found.append(sound.pause())
-        print(f"  longest pause of the desktop for {name}: {' '.join(f'{ms:.1f}' for ms in found)} ms", flush=True)
-        assert min(found) < LONGEST_MS, (name, found)
+            rounds.append(sound.pause())
+        (usual, _), (longest, waited) = rounds
+        print(f"  {name}: the longest wait of the desktop for the disk was {waited:.1f} ms. The longest pass was "
+              f"{longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
+        assert waited < LONGEST_MS and longest < usual + 200, (name, rounds)
 
     def change(sound):
         nonlocal last

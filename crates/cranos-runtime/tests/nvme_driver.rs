@@ -135,6 +135,9 @@ mod file_claim {
         }
     }
 }
+mod pass_time {
+    pub fn disk_wait() {}
+}
 /// No reader runs beside the desktop here.
 mod read_later {
     pub fn read(_: usize, _: u64, _: &mut [u8]) -> Option<Result<(), &'static str>> {

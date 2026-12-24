@@ -739,6 +739,7 @@ pub fn execute_vfs2_rpc(
 
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
+    let _wait = crate::pass_time::disk_wait();
     let mut guard = PendingRpcTicket { ticket, completed: false };
     let mut last_power_ns = crate::cpu::now_nanos();
     loop {

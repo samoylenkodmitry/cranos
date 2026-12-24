@@ -1,6 +1,6 @@
 //! A disk request of a guest. The desktop core polls it between its other work.
 use super::background::{self, Request, command};
-use super::cpu;
+use super::{cpu, pass_time};
 use super::disk::{OpenDisk, locate};
 use core::future::Future;
 use core::pin::Pin;
@@ -74,6 +74,7 @@ impl Job {
 
 /// Polls work with disk requests until it ends, or for this time. The answers of the disks come in here.
 pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, wait: u64) -> Poll<T> {
+    let _wait = pass_time::disk_wait();
     let start = cpu::now_nanos();
     loop {
         let result = work.as_mut().poll(&mut Context::from_waker(Waker::noop()));

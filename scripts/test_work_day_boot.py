@@ -808,9 +808,8 @@ def before_power_off(p):
 def after_power_on(p):
     """Start each installed program once. The log names the source of its container."""
     steps, d = p.steps, p.d
+    # A person starts no service. CranOS must read its stored containers by itself.
     with steps("turn the computer on"):
-        d.client.post_json("/storage/service/start", {}, timeout=60)
-        wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
         quiet(p)
         stored = [s["name"] for s in d.get("/vm/snapshots")["snapshots"]]
         steps.note(f"stored: {stored}")
@@ -822,10 +821,11 @@ def after_power_on(p):
             text = p.log.read_text(errors="replace")[at:]
             forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", text)
             source = next(({"base": "stored container", "app": "kept program"}[kind] for kind, image in forks
-                           if image == entry["image"]), "cold")
+                           if image == entry["image"]), "cold" if "[guest-boot-ms] role=app" in text else None)
             seconds = steps.numbers[f"start of {entry['label']}"]
             steps.note(f"{entry['label']}: {source}, {seconds} s to the first window")
             p.end_all()
+            assert source, "the log does not name the source of the container"
             assert source != "cold", f"Linux started for this click, {seconds} s to the first window"
 
 

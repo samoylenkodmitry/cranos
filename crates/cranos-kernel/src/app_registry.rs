@@ -885,9 +885,11 @@ pub fn launch_app(
                     profile_id,
                     ..
                 } => {
+                    // The page Containers & Storage chooses the kind of the session.
+                    let temp = system_config::default_temporary(&catalog[catalog_index]);
                     if open_file.is_none()
                         && let Some(binding) =
-                            live_window::running_binding_for_app_and_profile(catalog_index, &profile_id)
+                            live_window::running_binding_for_app_and_profile(catalog_index, &profile_id, !temp)
                     {
                         let _ = live_window::focus_live_surface(binding);
                         let mut s = shared.borrow_mut();
@@ -895,7 +897,6 @@ pub fn launch_app(
                         s.notify();
                         return Ok(format!("Focused {}", app.label));
                     }
-                    let temp = system_config::default_temporary(&catalog[catalog_index]);
                     let res = tools::start_guest_with_file_for_profile(
                         Some(catalog_index),
                         temp,
@@ -913,9 +914,10 @@ pub fn launch_app(
                     profile_label,
                     temporary,
                 } => {
+                    let saved = !temporary && entry.has_persistent_home();
                     if open_file.is_none()
                         && let Some(binding) =
-                            live_window::running_binding_for_profile(&profile_id, entry.program())
+                            live_window::running_binding_for_profile(&profile_id, entry.program(), saved)
                     {
                         let _ = live_window::focus_live_surface(binding);
                         let mut s = shared.borrow_mut();

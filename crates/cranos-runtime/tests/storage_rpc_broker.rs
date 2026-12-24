@@ -544,3 +544,18 @@ fn an_unclaimed_request_runs_and_leaves_no_reply() {
     broker.leave(ended);
     assert_eq!((broker.completed_len(), broker.has_pending()), (0, false));
 }
+
+#[test]
+fn a_ticket_names_its_broker() {
+    let request = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+    let mut tickets = Vec::new();
+    for number in 0..5 {
+        let mut broker = StorageRpcBroker::numbered(number);
+        for _ in 0..3 {
+            let ticket = broker.enqueue(1, OP_READ, request.clone(), 10).unwrap();
+            assert_eq!(ticket.broker(), number);
+            assert!(!tickets.contains(&ticket));
+            tickets.push(ticket);
+        }
+    }
+}

@@ -380,9 +380,7 @@ pub fn poll_guest() -> bool {
     {
         let mut storage = storage_service_slot();
         if storage.busy()
-            && (crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.has_pending()
-                || !crate::storage_bridge::is_service_ready()
-                || crate::storage_bridge::is_service_stopping())
+            && crate::storage_bridge::main_service().needs_poll()
         {
             storage.tick(cpu::now_nanos);
             serviced_ap_bsp = true;

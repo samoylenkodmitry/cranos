@@ -780,6 +780,7 @@ pub fn launch_app(
                     cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows")
                 )
             };
+            crate::kprintln!("[start] '{}' cold, because {}", app.label, cranos_runtime::start_items::Cold::Windows);
             crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
                 firmware_path: None,
                 disk_spec: Some(placement.image_path),

@@ -27,6 +27,7 @@ use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::home_mark::Folder;
+use cranos_runtime::start_items::{self, Cold};
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
 use cranos_runtime::win_platform::VirtualRtc;
@@ -590,7 +591,12 @@ pub(crate) unsafe fn handle_open_inbox_poll(
     cap: usize,
     caps: u64,
 ) -> Option<u64> {
-    let Some((name, total_len)) = crate::live_window::poll_open_inbox_meta(id, caps) else {
+    let found = if caps & cranos_runtime::start_items::INBOX_START != 0 {
+        crate::start_items::first(id)
+    } else {
+        crate::live_window::poll_open_inbox_meta(id, caps)
+    };
+    let Some((name, total_len)) = found else {
         return Some(0);
     };
     let name_bytes = name.as_bytes();
@@ -614,15 +620,19 @@ pub(crate) unsafe fn handle_open_inbox_read(
     offset: u64,
     want: u64,
 ) -> Option<u64> {
-    if offset == u64::MAX {
-        let _ = crate::live_window::read_open_inbox_chunk(id, usize::MAX, 0);
+    let max_len = if offset == u64::MAX { 0 } else { (want as usize).min(65_536) };
+    if max_len == 0 && offset != u64::MAX {
         return Some(0);
     }
-    let max_len = (want as usize).min(65_536);
-    if max_len == 0 {
-        return Some(0);
-    }
-    let (chunk, _) = crate::live_window::read_open_inbox_chunk(id, offset as usize, max_len)?;
+    // The program and its display server run only after the last start item.
+    let chunk = match crate::start_items::read(id, offset as usize, max_len) {
+        Some(chunk) => chunk,
+        None if offset == u64::MAX => {
+            let _ = crate::live_window::read_open_inbox_chunk(id, usize::MAX, 0);
+            return Some(0);
+        }
+        None => crate::live_window::read_open_inbox_chunk(id, offset as usize, max_len)?.0,
+    };
     unsafe {
         write_guest_user_bytes(mem, cr3, gva, &chunk)?;
     }
@@ -5708,9 +5718,18 @@ pub async fn run_installed_with_handoff(
     } else {
         home_number
     };
-    let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
+    let copied_file = match handoff {
+        Some(OpenHandoff::CopiedFile(path, bytes)) => Some((path.as_str(), bytes.as_slice())),
+        _ => None,
+    };
     let opens_link = matches!(handoff, Some(OpenHandoff::Link(_)));
     let is_zygote = target.program() == "zygote";
+    // A supervisor in the guest keeps the session open and copies its memory. A job of the package
+    // builder ends by itself.
+    let is_supervised = !is_zygote
+        && !target.vrbus
+        && target.program() != "pkgbuilder"
+        && target.render != Some(cranos_runtime::render::Backend::DirectGpu);
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
     // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
     // mount policies and a restored `app:` snapshot would keep stale mounts/vfs_ro flags.
@@ -5725,21 +5744,15 @@ pub async fn run_installed_with_handoff(
         .share_group
         .as_deref()
         .filter(|g| cranos_runtime::linux_app::valid_share_group(g));
-    let base_open_file = if is_zygote {
+    let base_open_file = if is_zygote || copied_file.is_some() {
         ""
     } else {
         open_path_arg.unwrap_or("")
     };
-    let base_compatible_target = matches!(
-        target.render,
-        None | Some(cranos_runtime::render::Backend::Venus)
-    ) && !target.vrbus
-        && !target.nvenc
-        && target.vr_grant.is_none()
-        && target.openvr.is_none()
-        && target.wine_launch.is_none()
-        && direct_gpu_hw.is_none()
-        && !has_copied_file;
+    let stored = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, is_gpu_heavy, 0, 0);
+    let own_size = (guest_mem_mib, requested_vcpus) != (stored.virtual_ram_mib, stored.vcpus);
+    let mut cold = start_items::why_cold(target, snapshot_image.is_some(), own_size);
+    let needs_items = copied_file.is_some() || !target.start_values().is_empty();
     crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
@@ -5772,24 +5785,29 @@ pub async fn run_installed_with_handoff(
     let app_snap_candidate = app_snap_candidate.filter(|_| !stays);
     // The template is large too. A program with its own memory does not need it.
     let base_snap_candidate = if app_snap_candidate.is_none()
-        && base_compatible_target
+        && cold.is_none()
         && let Some(image) = snapshot_image
     {
-        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+        let found = crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
             target.image(),
             image,
             guest_mem_mib,
             requested_vcpus,
         )
-        .await
-        .filter(|snap| {
+        .await;
+        cold = found.is_none().then_some(Cold::NotStored);
+        let fits = found.filter(|snap| {
             cranos_runtime::vm_snapshot::can_restore_base_cookie(
                 snap.cookie_version(),
                 &base_mounts_str,
                 base_share_group,
                 base_open_file,
-            )
-        })
+            ) && (!needs_items || crate::start_items::fit(snap))
+        });
+        if fits.is_none() {
+            cold.get_or_insert(Cold::OldHelper);
+        }
+        fits
     } else {
         None
     };
@@ -5830,7 +5848,15 @@ pub async fn run_installed_with_handoff(
             };
             (blk, None)
         };
+        cold = Some(Cold::NoProcessors);
         if snap_vcpus == 1 || smp_vcpus.is_some() {
+            let _start_items = (is_base_template && needs_items)
+                .then(|| crate::start_items::Lease::open(id, start_items::StartItems::new(target, copied_file)));
+            if is_base_template {
+                crate::kprintln!("[start] '{}' from the stored container '{}'", target.label, target.image());
+            } else {
+                crate::kprintln!("[start] '{}' from its kept memory", target.label);
+            }
             let mut ws_disk = alloc::vec![0u8; 8 << 20];
             let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
             let cookie = if is_base_template {
@@ -5847,7 +5873,7 @@ pub async fn run_installed_with_handoff(
                 if target.vfs_ro { fl.push("vfs_ro"); }
                 if !target.allow_grants { fl.push("no_grants"); }
                 if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
-                if !is_zygote {
+                if is_supervised {
                     fl.push("keep_alive");
                     fl.push("live_snap");
                 }
@@ -5906,7 +5932,7 @@ pub async fn run_installed_with_handoff(
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
-                        smp_snapshot_capture: (!is_zygote).then(|| {
+                        smp_snapshot_capture: is_supervised.then(|| {
                             crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
@@ -5969,6 +5995,7 @@ pub async fn run_installed_with_handoff(
                 );
             }
             crate::live_window::forget_kept_open(id);
+            cold = Some(Cold::KeptMemoryFailed);
             crate::kprintln!(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
                 target.label
@@ -5987,6 +6014,7 @@ pub async fn run_installed_with_handoff(
             }
         }
     }
+    crate::kprintln!("[start] '{}' cold, because {}", target.label, cold.unwrap_or(Cold::NotStored));
     if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
@@ -5998,12 +6026,7 @@ pub async fn run_installed_with_handoff(
     } else {
         STOCK_GUEST_KERNEL_PATH
     };
-    let live_snap_script = if direct_gpu_hw.is_none()
-        && target.program() != "zygote"
-        && target.program() != "pkgbuilder"
-        && target.render != Some(cranos_runtime::render::Backend::DirectGpu)
-        && !target.vrbus
-    {
+    let live_snap_script = if is_supervised {
         let ctl_list = crate::app_registry::programs_for_image(target.image())
             .await
             .into_iter()
@@ -6025,10 +6048,9 @@ pub async fn run_installed_with_handoff(
     // The supervisor in the guest writes the files before a close, also when no copy stays.
     let capture_command = live_snap_script
         .as_ref()
-        .filter(|_| !is_zygote)
         .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"));
     let smp_snap_cfg = snapshot_image
-        .filter(|_| !is_zygote && !target.vrbus && target.program() != "pkgbuilder")
+        .filter(|_| is_supervised)
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,

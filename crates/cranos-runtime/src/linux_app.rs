@@ -205,6 +205,41 @@ impl Entry {
         self.script_with_open_file(None)
     }
 
+    /// The values of the start script that the page of a stored container has no field for.
+    /// [`crate::start_items`] carries them.
+    pub fn start_values(&self) -> Vec<(&'static str, String)> {
+        let mut values = Vec::new();
+        if self.nvenc {
+            values.push(("CRANOS_NVENC", String::from("1")));
+        }
+        if self.vrbus {
+            values.push(("CRANOS_VR_BUS", String::from("1")));
+        }
+        if let Some(vr) = self.vr_grant {
+            values.push(("CRANOS_VR_PORT", format!("{}", vr.tcp_port)));
+            if let Some(udp) = vr.udp_ports {
+                values.push(("CRANOS_VR_UDP_PORTS", format!("{}-{}", udp.first(), udp.last())));
+            }
+        }
+        if let Some(runtime) = self.openvr {
+            let name = match runtime {
+                OpenVrRuntime::OpenComposite => "opencomposite",
+                OpenVrRuntime::SteamVr => "steamvr",
+            };
+            values.push(("CRANVR_OPENVR", String::from(name)));
+        }
+        if let Some(spec) = self.wine_launch.as_ref().filter(|spec| spec.validate().is_ok()) {
+            values.push(("CRANOS_WINE_EXE", spec.exe.clone()));
+            if let Some(folder) = &spec.workdir {
+                values.push(("CRANOS_WINE_WORKDIR", folder.clone()));
+            }
+            if !spec.args.is_empty() {
+                values.push(("CRANOS_WINE_ARGS", spec.args.join(" ")));
+            }
+        }
+        values
+    }
+
     /// `open_rel_path` is the first file of the program. It can also be a link.
     pub fn script_with_open_file(&self, open_rel_path: Option<&str>) -> String {
         let grant = if self.web {
@@ -256,47 +291,11 @@ impl Entry {
             Some(_) => "bash /render.sh || exit 1\n",
             None => "",
         };
-        let nvenc = if self.nvenc {
-            "export CRANOS_NVENC=1\n"
-        } else {
-            ""
-        };
-        let vrbus = if self.vrbus {
-            "export CRANOS_VR_BUS=1\n"
-        } else {
-            ""
-        };
-        let vr = match self.vr_grant {
-            Some(vr) => match vr.udp_ports {
-                Some(udp) => format!(
-                    "export CRANOS_VR_PORT={}\nexport CRANOS_VR_UDP_PORTS={}-{}\n",
-                    vr.tcp_port,
-                    udp.first(),
-                    udp.last()
-                ),
-                None => format!("export CRANOS_VR_PORT={}\n", vr.tcp_port),
-            },
-            None => String::new(),
-        };
-        let openvr = match self.openvr {
-            Some(OpenVrRuntime::OpenComposite) => "export CRANVR_OPENVR=opencomposite\n",
-            Some(OpenVrRuntime::SteamVr) => "export CRANVR_OPENVR=steamvr\n",
-            None => "",
-        };
-        let wine_env = match self.wine_launch.as_ref() {
-            Some(spec) if spec.validate().is_ok() => {
-                let mut out = format!("export CRANOS_WINE_EXE={}\n", shell_single_quote(&spec.exe));
-                if let Some(ref wd) = spec.workdir {
-                    out.push_str(&format!("export CRANOS_WINE_WORKDIR={}\n", shell_single_quote(wd)));
-                }
-                if !spec.args.is_empty() {
-                    let joined = spec.args.join(" ");
-                    out.push_str(&format!("export CRANOS_WINE_ARGS={}\n", shell_single_quote(&joined)));
-                }
-                out
-            }
-            _ => String::new(),
-        };
+        let values: String = self
+            .start_values()
+            .iter()
+            .map(|(name, value)| format!("export {name}={}\n", shell_value(value)))
+            .collect();
         let open_file = match open_rel_path {
             Some(path) if is_safe_grant_open_path(path) => {
                 format!("export CRANOS_OPEN_FILE='{path}'\n")
@@ -308,10 +307,18 @@ impl Entry {
             _ => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{wine_env}{open_file}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{values}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
+}
+
+/// Quotes a value of the start script. A number or a plain word stays as it is.
+fn shell_value(value: &str) -> String {
+    if value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return String::from(value);
+    }
+    shell_single_quote(value)
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -354,7 +361,7 @@ pub fn valid_share_group(group: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-fn is_safe_open_rel(rel: &str) -> bool {
+pub(crate) fn is_safe_open_rel(rel: &str) -> bool {
     let Some(name) = rel.strip_prefix("open/") else {
         return false;
     };

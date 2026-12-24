@@ -112,6 +112,28 @@ static inline int cranos_inbox_read(cranos_inbox_call call, uint64_t total, int 
     return 0;
 }
 
+/* Saves the first item as the file `open_dir`/`name` and puts its path into `out`. Returns 1 for a
+ * complete file. The item leaves the inbox in each case. */
+static inline int cranos_inbox_save(cranos_inbox_call call, const char *name, uint64_t total,
+                                    const char *open_dir, char *out, size_t cap) {
+    int len = snprintf(out, cap, "%s/%s", open_dir, name);
+    if (!cranos_inbox_file_name(name) || total > CRANOS_INBOX_MAX_COPY || len <= 0 || (size_t)len >= cap) {
+        cranos_inbox_drop(call);
+        return 0;
+    }
+    (void)mkdir(open_dir, 0755);
+    (void)unlink(out);
+    int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (total == 0 || fd < 0) cranos_inbox_drop(call);
+    if (fd < 0) return 0;
+    int ok = cranos_inbox_read(call, total, fd, NULL) == 0;
+    if (!ok) cranos_inbox_drop(call);
+    if (ok) ok = fchmod(fd, 0444) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok) (void)unlink(out);
+    return ok;
+}
+
 /* Puts the path, the link or the number of the next item into `out`. */
 static inline enum cranos_inbox_kind cranos_inbox_take(cranos_inbox_call call, uint64_t caps, const char *open_dir,
                                     char *out, size_t cap) {
@@ -143,22 +165,7 @@ static inline enum cranos_inbox_kind cranos_inbox_take(cranos_inbox_call call, u
         if (notice) return cranos_inbox_number(out) ? CRANOS_INBOX_NOTICE : CRANOS_INBOX_NONE;
         return cranos_inbox_link(out) ? CRANOS_INBOX_OPEN : CRANOS_INBOX_NONE;
     }
-    int len = snprintf(out, cap, "%s/%s", open_dir, name);
-    if (!cranos_inbox_file_name(name) || total > CRANOS_INBOX_MAX_COPY || len <= 0 || (size_t)len >= cap) {
-        cranos_inbox_drop(call);
-        return CRANOS_INBOX_NONE;
-    }
-    (void)mkdir(open_dir, 0755);
-    (void)unlink(out);
-    int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (total == 0 || fd < 0) cranos_inbox_drop(call);
-    if (fd < 0) return CRANOS_INBOX_NONE;
-    int ok = cranos_inbox_read(call, total, fd, NULL) == 0;
-    if (!ok) cranos_inbox_drop(call);
-    if (ok) ok = fchmod(fd, 0444) == 0;
-    if (close(fd) != 0) ok = 0;
-    if (!ok) (void)unlink(out);
-    return ok ? CRANOS_INBOX_OPEN : CRANOS_INBOX_NONE;
+    return cranos_inbox_save(call, name, total, open_dir, out, cap) ? CRANOS_INBOX_OPEN : CRANOS_INBOX_NONE;
 }
 
 /* Takes the next item and starts its helper. Returns 1 after a start. */

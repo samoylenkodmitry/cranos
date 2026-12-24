@@ -112,6 +112,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod smp_selftest;
+mod start_items;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;

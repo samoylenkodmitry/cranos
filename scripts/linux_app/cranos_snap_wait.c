@@ -40,6 +40,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "start_items.h"
+
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
@@ -85,6 +87,16 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         "vmmcall"
         : "+a"(ret)
         : "b"(rbx), "c"(rcx)
+        : "memory", "cc");
+    return ret;
+}
+
+static uint64_t inbox_call(uint64_t nr, uintptr_t rbx, uint64_t rcx, uint64_t rdx) {
+    uint64_t ret = nr;
+    __asm__ volatile(
+        "vmmcall"
+        : "+a"(ret)
+        : "b"(rbx), "c"(rcx), "d"(rdx)
         : "memory", "cc");
     return ret;
 }
@@ -1023,6 +1035,7 @@ static int run_base_template(void) {
     memset(cookie, 0, 4096);
     memcpy(cookie->magic, "CRNSCKY1", 8);
     cookie->version = SNAPSHOT_COOKIE_VERSION;
+    cookie->flags = CRANOS_PAGE_TAKES_ITEMS;
     (void)madvise(cookie, 4096, MADV_NOHUGEPAGE);
     (void)mlock(cookie, 4096);
 
@@ -1048,6 +1061,10 @@ static int run_base_template(void) {
     unsetenv("CRANOS_OPEN_FILE");
     apply_clone_cookie(cookie, 0, 1);
     export_base_launch_flags(cookie);
+    if (!cranos_take_start_items(inbox_call, "/work/open")) {
+        log_serial_line("[base-wake] a start item is lost\n");
+        return 74;
+    }
 
     /* Probe and bind only the VirtIO-MMIO devices actually attached for this clone
      * (`0xD000_3000` Venus `virtio_gpu`, `0xD000_4000` persistent `cranos-volume`). */

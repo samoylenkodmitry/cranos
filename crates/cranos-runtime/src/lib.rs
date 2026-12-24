@@ -109,6 +109,7 @@ pub mod sleeping_linux;
 pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
+pub mod start_items;
 pub mod storage_rpc;
 pub mod storage_service;
 pub mod surface;

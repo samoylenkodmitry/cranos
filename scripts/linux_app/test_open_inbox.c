@@ -4,7 +4,7 @@
 static char notice_marker[64], notice_helper[64];
 #define CRANOS_NOTICE_MARKER notice_marker
 #define CRANOS_NOTICE_HELPER notice_helper
-#include "open_inbox.h"
+#include "start_items.h"
 
 struct item {
     const char *name;
@@ -59,6 +59,54 @@ static void refused(const char *name, const char *data, uint64_t total, const ch
     }
     /* A refused item must not block the next one. */
     assert(first == count);
+}
+
+static int start(const char *dir, size_t items) {
+    first = 0;
+    count = items;
+    return cranos_take_start_items(host, dir);
+}
+
+/* The start data of a program from a stored container. */
+static void check_start_items(const char *dir) {
+    static const char values[] = "CRANOS_WINE_EXE=/host/winapp/a b.exe\0CRANOS_WINE_ARGS=/k \"x=1\"\0CRANVR_OPENVR=steamvr";
+    char path[128], text[8];
+    assert(start(dir, 0) && seen_caps == CRANOS_INBOX_START);
+
+    inbox[0] = (struct item){"a-b.txt", "hello", 5};
+    inbox[1] = (struct item){"empty.txt", "", 0};
+    inbox[2] = (struct item){"@start", values, sizeof(values)};
+    chunk = 7;
+    assert(start(dir, 3) && first == count);
+    assert(!strcmp(getenv("CRANOS_WINE_EXE"), "/host/winapp/a b.exe"));
+    assert(!strcmp(getenv("CRANOS_WINE_ARGS"), "/k \"x=1\""));
+    assert(!strcmp(getenv("CRANVR_OPENVR"), "steamvr"));
+    snprintf(path, sizeof(path), "%s/a-b.txt", dir);
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0 && read(fd, text, sizeof(text)) == 5 && !memcmp(text, "hello", 5) && close(fd) == 0);
+    snprintf(path, sizeof(path), "%s/empty.txt", dir);
+    assert(access(path, R_OK) == 0);
+
+    /* The program must not start without one of its items. */
+    inbox[0] = (struct item){"lost.txt", NULL, 5};
+    assert(!start(dir, 1));
+    inbox[0] = (struct item){"../x", "x", 1};
+    assert(!start(dir, 1));
+    static const struct item bad[] = {
+        {"@start", "PATH=/tmp", 10},
+        {"@start", "CRANOS_=x", 10},
+        {"@start", "CRANOS_a=x", 11},
+        {"@start", "CRANOS_A", 9},
+        {"@start", "CRANOS_A=x", 10},
+        {"@start", "", 0},
+        {"@start", NULL, 10},
+        {"@start", "x", CRANOS_START_MAX_VALUES + 1},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        inbox[0] = bad[i];
+        assert(!start(dir, 1));
+    }
+    unsetenv("CRANOS_A");
 }
 
 int main(void) {
@@ -122,6 +170,8 @@ int main(void) {
     refused("@notice", "-1", 2, open_dir);
     refused("@notice", "12345678901", 11, open_dir);
     refused("@notice", "", 0, open_dir);
+
+    check_start_items(open_dir);
 
     /* The display process starts the handler with one argument. */
     char handler[64], seen[64], script[256];

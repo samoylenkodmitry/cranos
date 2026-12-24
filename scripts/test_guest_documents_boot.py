@@ -306,6 +306,7 @@ def main():
         tmp = Path(directory)
         service = tmp / "service"
         shutil.copytree(HERE / "storage_service", service)
+        (tmp / "linux_app").symlink_to(HERE / "linux_app")  # The service uses a header from there.
         if args.storage_source:
             shutil.copyfile(args.storage_source, service / "storage_svc.c")
         subprocess.run(["bash", service / "build_storage_initrd.sh", tmp / "STORAGE.CPO"], check=True,

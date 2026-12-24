@@ -12,7 +12,7 @@ old    starts one program of each --old image two times. Take images that an old
 The test clicks and types. It reads the web page from the screen. A failed step does not stop the
 others. The table at the end lists each step and each fault that a person would notice.
 The host needs KVM with nested AMD SVM, internet access and about 24 GiB of free memory. Pass the
-pkgbuilder.img from linux_app/build_pkgbuilder.py and the CranOS guest kernel.
+pkgbuilder.img from linux_app/build_pkgbuilder.py and the two kernels of a CranOS install.
 """
 import argparse
 import json
@@ -253,7 +253,8 @@ class Person:
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
 
         def drawn():
-            self.message()
+            text = self.message()
+            assert "could not" not in text, text
             state = self.d.get("/vm/window")
             if state.get("surface_id") in surfaces(state) - known:
                 return state["surface_id"] if state["presented"] else None
@@ -923,7 +924,9 @@ def boot(case, args):
     folder = args.capture / case
     with tempfile.TemporaryDirectory(prefix="cranos-day-", dir=args.work) as directory:
         tmp = Path(directory)
-        catalog, files, folders = "", {}, ["/docs"]
+        # The storage service has its own kernel. The other one cannot open NTFS.
+        kernels = {"/cranos/vmlinuz-cranos-app": args.kernel, "/cranos/vmlinuz-cranos-storage": args.storage_kernel}
+        catalog, files, folders = "", dict(kernels), ["/docs"]
         windows = windows_disk(tmp) if case == "old" else None
         seed = tmp / "pkgbuilder.img"
         if case == "first":
@@ -950,8 +953,7 @@ def boot(case, args):
                             "desktop mounted+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/mounted Mounted\n")
         disk, esp = tmp / "data.img", tmp / "esp.img"
         build_gpt_ext4_disk(str(seed), str(disk), str(tmp / "root"), kernel=str(args.kernel))
-        if files:
-            add_files(disk, files, folders)
+        add_files(disk, files, folders)
         # The kept disk holds the programs. The EFI is always the one under test.
         kept = {}
         if case not in ("first", "old") and args.keep and (args.keep / "kept.json").exists():
@@ -959,7 +961,7 @@ def boot(case, args):
             catalog = kept["catalog"]
             subprocess.run(["cp", "--sparse=always", args.keep / disk.name, disk], check=True)
             clean(disk)
-            add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html"}, [])
+            add_files(disk, {"/docs/work-day.html": HERE / "work_day_page.html", **kernels}, [])
         if case == "full":
             fill(disk, 450)
         (tmp / "LINUX.CFG").write_text(catalog)
@@ -992,7 +994,8 @@ def boot(case, args):
                     return person.steps
 
         try:
-            return probe(tmp, esp, model_disk=disk, volumes=[windows] if windows else [], memory_mib=8192 if case == "first" else 20480, cpus=8,
+            return probe(tmp, esp, model_disk=disk, volumes=[windows] if windows else [],
+                         memory_mib=8192 if case == "first" else 20480, cpus=8,
                          allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
                          extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"], exercise=exercise)
         finally:
@@ -1005,7 +1008,7 @@ def boot(case, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for option in ("efi", "kernel", "initrd", "storage-initrd", "capture"):
+    for option in ("efi", "kernel", "storage-kernel", "initrd", "storage-initrd", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path,

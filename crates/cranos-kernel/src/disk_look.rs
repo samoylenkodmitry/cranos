@@ -43,6 +43,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
     let mut look = LOOK.lock();
     if let Some((found, games, storage)) = look.poll() {
         vr_games::show(games);
+        crate::vr_captures::set_storage_root(storage.captures_root.clone());
         let programs = app_registry::show(found);
         let mut s = shared.borrow_mut();
         s.storage_snapshot = storage;

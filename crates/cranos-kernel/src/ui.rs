@@ -140,6 +140,8 @@ pub enum UiAction {
     WifiDisconnect,
     WifiForget(String),
     WinOpen(AppId),
+    /// Opens the choice of a setting by its tag, above the open window of the settings.
+    OpenSetting(&'static str),
     WinDockClick(AppId),
     /// Shows the page with all containers. A click in the dock hides it when it is in front.
     ShowContainers { dock: bool },
@@ -493,6 +495,7 @@ pub struct UiShared {
     pub ai_scripts: Vec<String>,
     pub draft: String,
     pub phase: SessionPhase,
+    pub llm_waiting_busy_cores: bool,
     pub thinking: bool,
     pub tools_enabled: bool,
     pub ring0_unlocked: bool,
@@ -568,6 +571,7 @@ impl UiShared {
             ai_scripts: Vec::new(),
             draft: String::new(),
             phase: SessionPhase::Idle,
+            llm_waiting_busy_cores: false,
             thinking: false,
             tools_enabled: default_tools,
             ring0_unlocked: false,

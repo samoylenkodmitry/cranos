@@ -1966,6 +1966,7 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
         let is_drain = frame.header.opcode == Opcode::RendererDrain;
         if let Some(bridge) = svc.bridge.as_mut() {
             let was_ready = bridge.is_service_ready();
+            let had_display_query = is_hello && bridge.has_pending_display_query();
             if is_drain {
                 bridge.waiting_for_renderers(crate::cpu::now_nanos());
             }
@@ -1973,6 +1974,9 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                 && first_err.is_none()
             {
                 first_err = Some(err);
+            }
+            if had_display_query && !bridge.has_pending_display_query() && bridge.displays().is_some() {
+                DISPLAY_INVENTORY_EPOCH.fetch_add(1, Ordering::Release);
             }
             if is_hello && let Some(hello) = bridge.hello() {
                 svc.nvenc.set_nvenc_available(hello.nvenc_available);
@@ -2729,10 +2733,43 @@ pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displa
     }
 }
 
+static DISPLAY_INVENTORY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DRM_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_DRM_BLIT_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_DRM_CONTENT_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_DRM_CURSOR_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Monotonic counter incremented whenever the GPU service publishes fresh display inventory.
+pub fn display_inventory_epoch() -> u64 {
+    DISPLAY_INVENTORY_EPOCH.load(Ordering::Acquire)
+}
+
+/// Enqueues a non-blocking live display inventory refresh (`HELLO` with `DISPLAY_QUERY`) on
+/// the active GPU service so hotplugged monitors and unprobed connectors populate fresh modes.
+pub fn request_display_refresh() -> bool {
+    let mut wake = false;
+    {
+        let mut guard = lock_state();
+        if let ServiceState::Active(svc) = &mut *guard
+            && svc.service_vm_alive
+            && !svc.stopping
+            && let Some(bridge) = svc.bridge.as_mut()
+            && bridge.is_service_ready()
+        {
+            let before = bridge.service_tx_len();
+            if matches!(bridge.request_display_refresh(), Ok(true))
+                && bridge.service_tx_len() > before
+            {
+                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                wake = true;
+            }
+        }
+    }
+    if wake {
+        notify_service_tx_ready();
+    }
+    wake
+}
 
 fn reset_drm_scanout_state() {
     DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);

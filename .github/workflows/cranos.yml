@@ -30,6 +30,7 @@ jobs:
       efi: ${{ steps.plan.outputs.efi }}
       boot: ${{ steps.plan.outputs.boot }}
       gpu: ${{ steps.plan.outputs.gpu }}
+      builder: ${{ steps.plan.outputs.builder }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,10 +50,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      # Only the kernel and the boot loader stay out of the applications.
+      # Host integration tests run separately. Keep frozen.rs in the key
+      # because this job also runs its ignored tests on both source images.
       - id: key
         run: |
-          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', '!crates/cranos-runtime/tests/*.rs', 'crates/cranos-runtime/tests/frozen.rs', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
           echo 'manifest-hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'x86_64-unknown-cranos.json', 'crates/cranos-user/app.ld', 'scripts/build_user.sh', 'scripts/sandbox.ld', 'scripts/pack_source_store.py') }}' >> "$GITHUB_OUTPUT"
       # Main always builds the applications. A pull request reuses the result of equal sources.
       - name: Reuse the applications of equal sources
@@ -198,6 +200,21 @@ jobs:
         run: |
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
           python3 scripts/gpu_service/test_virgl_image.py
+
+  pkgbuilder:
+    needs: plan
+    if: needs.plan.outputs.builder == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build pkgbuilder.img and install a local package without the network
+        run: |
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb x11-xkb-utils xkb-data libx11-data libx11-dev libxtst-dev libxdamage-dev libxrandr2 libasound2-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon pkg-config fakeroot pacman-package-manager makepkg libgl1 libglx-mesa0 libegl1 libegl-mesa0 libglu1-mesa libgl1-mesa-dri libgbm1 mesa-utils librsvg2-bin libglib2.0-bin shared-mime-info zstd libarchive-tools fonts-dejavu-core kmod
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          python3 -B scripts/linux_app/test_builder_install.py
 
   kernel:
     needs: plan
@@ -452,6 +469,7 @@ jobs:
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py

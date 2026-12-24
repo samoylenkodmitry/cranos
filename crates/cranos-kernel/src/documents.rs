@@ -138,17 +138,26 @@ const MAX_CLEAN: usize = 64;
 struct Queue {
     /// Guests with an older bridge. The person already read that the program can change the file.
     old: Vec<Binding>,
+    /// The last change of a document ended after the person took the right back.
+    ended: bool,
     clean: VecDeque<Clean>,
     ticket: Option<RpcTicket>,
 }
 
+/// The processors of guests take this lock too. Its holder takes no other lock.
 static QUEUE: SpinMutex<Queue> =
-    SpinMutex::new(Queue { old: Vec::new(), clean: VecDeque::new(), ticket: None });
+    SpinMutex::new(Queue { old: Vec::new(), ended: false, clean: VecDeque::new(), ticket: None });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// The first message said that the program can change the file. This one corrects it.
 pub fn tell_old_bridge(guest: Binding) {
     QUEUE.lock().old.push(guest);
+    BUSY.store(true, Ordering::Release);
+}
+
+/// The list of the open files changed without an action of the person.
+pub fn tell_end() {
+    QUEUE.lock().ended = true;
     BUSY.store(true, Ordering::Release);
 }
 
@@ -181,18 +190,21 @@ pub fn poll(shared: &Shared) -> bool {
         return false;
     }
     poll_clean();
-    let old: Vec<Binding> = {
+    let (old, ended) = {
         let mut queue = QUEUE.lock();
         BUSY.store(!queue.clean.is_empty(), Ordering::Release);
-        core::mem::take(&mut queue.old)
+        (core::mem::take(&mut queue.old), core::mem::take(&mut queue.ended))
     };
+    if ended {
+        shared.borrow_mut().notify();
+    }
     for &guest in &old {
         let mut s = shared.borrow_mut();
         let text = format!("{} can only read the file. {OLD_BRIDGE}", live_window::trusted_label(guest, 0));
         s.desktop.show_toast(text, now_nanos());
         s.notify();
     }
-    !old.is_empty()
+    ended || !old.is_empty()
 }
 
 /// Sends one request at a time. A volume that went away ends its work.

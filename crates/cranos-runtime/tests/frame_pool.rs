@@ -273,3 +273,30 @@ fn a_snapshot_takes_no_memory_of_anybody_else() {
     assert_eq!(pool.release_all_sparse(guest.id), 2);
     assert_eq!(pool.release_all_sparse(other.id), 1);
 }
+
+#[test]
+fn a_bad_frame_and_the_memory_of_a_snapshot_stay_out_of_reach_together() {
+    let mut pool = FramePool::new(BASE, 10 * FRAME_2M);
+    assert!(pool.retire_frame(at(2), 0));
+    pool.place_models();
+    let guest = start(&mut pool, 1, &[], 3);
+    let kept = close(&mut pool, guest);
+    assert_eq!(kept, [1, 0, 9].map(at));
+    assert!(kept.iter().all(|&frame| !pool.has_free_frame(frame, 0) && !pool.retire_frame(frame, 0)));
+    // The models get the frames 3 to 8.
+    assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (3 * FRAME_2M, 6 * FRAME_2M));
+    for used in [0, FRAME_2M, 6 * FRAME_2M] {
+        assert_eq!(pool.free_frames(used), pool.free_frames_above(used), "{used:#x}");
+    }
+    assert!(pool.reserve_contiguous(0, 7 * FRAME_2M).is_err());
+    let lease = pool.reserve_contiguous(0, 2 * FRAME_2M).unwrap();
+    assert_eq!(lease.offset(), 7 * FRAME_2M);
+    let vm = SparseVmId(2);
+    let frames: Vec<u64> = std::iter::from_fn(|| pool.alloc_sparse_frame(vm, 0)).collect();
+    assert_eq!(frames, [6, 5, 4, 3].map(at));
+    assert_eq!((pool.free_frames(0), pool.free_frames_above(0)), (0, 0));
+    // The bad frame stays out after the snapshot ends.
+    assert_eq!(pool.release_kept(kept.iter().copied()), 3);
+    assert_eq!((pool.free_frames(0), pool.free_frames_above(0)), (3, 3));
+    assert!(!pool.has_free_frame(at(2), 0) && !pool.keep_frames(vm, [at(2)].into_iter()));
+}

@@ -1,23 +1,39 @@
-//! The panels for programs that ended without a wish of the person. See
-//! [`cranos_runtime::ended_program`].
+//! The panels for programs that ended without a wish of the person, and for programs whose home is
+//! closed. See [`cranos_runtime::ended_program`].
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::ended_program::{End, Notice, Panels, is_clean};
+use cranos_runtime::ended_program::{End, Notice, Panel, Panels, is_clean};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::user_message::{app_ended, app_launch_failure};
+use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed};
 
 use crate::sync::SpinMutex;
-use crate::{live_window, session_end, tools, zygote_bridge};
+use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
 
 static PANELS: SpinMutex<Panels<Entry>> = SpinMutex::new(Panels::new());
 
-/// The panels for the desktop: the number, the title and if the program can open again.
-pub fn panels() -> Vec<(u64, String, bool)> {
-    PANELS.lock().iter().map(|panel| (panel.id, app_ended(&panel.name), panel.program.is_some())).collect()
+/// What the desktop shows for a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub id: u64,
+    pub title: String,
+    pub text: String,
+    /// The button that starts the program.
+    pub button: Option<&'static str>,
+}
+
+pub fn panels() -> Vec<Shown> {
+    let shown = |panel: &Panel<Entry>| {
+        let (title, text, button) = match &panel.closed_home {
+            Some(why) => (home_closed(&panel.name), format!("{why} A temporary session opens without these files and keeps no changes."), "Open Temporary"),
+            None => (app_ended(&panel.name), "Changes that it did not save are lost.".into(), "Open Again"),
+        };
+        Shown { id: panel.id, title, text, button: panel.program.is_some().then_some(button) }
+    };
+    PANELS.lock().iter().map(shown).collect()
 }
 
 pub fn close(id: u64) {
@@ -34,20 +50,29 @@ fn place_of(entry: &Entry) -> Option<usize> {
 
 fn add(name: String, entry: Option<Entry>) {
     let entry = entry.filter(|entry| place_of(entry).is_some());
-    PANELS.lock().add(name, entry);
+    PANELS.lock().add(name, entry, None);
 }
 
-/// Starts the program of a panel. Its kept memory can hold the same fault, so the program starts
-/// without it. Other programs of a shared guest go on.
+/// Adds a panel when the service only reads on the volume with the home of this program.
+fn add_closed_home(name: &str, entry: &Entry) -> bool {
+    let Some(why) = entry.home_dir.as_deref().and_then(storage_bridge::why_home_is_closed) else { return false };
+    PANELS.lock().add(name.into(), Some(entry.clone()), Some(why));
+    true
+}
+
+/// Starts the program of a panel. A program with a closed home starts without its files. The kept
+/// memory of a program that ended can hold the same fault, so the program starts without it. Other
+/// programs of a shared guest go on.
 pub fn open_again(id: u64) -> Result<(), String> {
-    let Some(entry) = PANELS.lock().take(id).and_then(|panel| panel.program) else { return Ok(()) };
-    let Some(app) = place_of(&entry) else {
-        return Err(app_launch_failure(&entry.label, "unknown linux application"));
-    };
-    let answer = if zygote_bridge::find_home_host(&entry).is_some() {
-        tools::start_guest(Some(app), false)
-    } else {
-        session_end::start_fresh(app)
+    let Some(panel) = PANELS.lock().take(id) else { return Ok(()) };
+    let Some(entry) = panel.program else { return Ok(()) };
+    let answer = match place_of(&entry) {
+        Some(app) if panel.closed_home.is_some() => tools::start_guest(Some(app), true),
+        // A program of a profile has no place in the catalog.
+        None if panel.closed_home.is_some() => tools::start_custom_guest_entry_for_profile(entry.clone(), true, None, None),
+        None => return Err(app_launch_failure(&entry.label, "unknown linux application")),
+        Some(app) if zygote_bridge::find_home_host(&entry).is_some() => tools::start_guest(Some(app), false),
+        Some(app) => session_end::start_fresh(app),
     };
     match answer.strip_prefix("error:") {
         Some(reason) => Err(app_launch_failure(&entry.label, reason)),
@@ -65,6 +90,10 @@ pub fn guest_ended(guest: Binding, programs: Vec<(String, Option<Entry>)>, reaso
     match end.notice() {
         Notice::None => None,
         Notice::CouldNotStart => {
+            let closed = programs.iter().filter(|(name, entry)| entry.as_ref().is_some_and(|entry| add_closed_home(name, entry)));
+            if closed.count() > 0 {
+                return None;
+            }
             let (name, _) = programs.first()?;
             Some(app_launch_failure(name, reason))
         }

@@ -1,19 +1,25 @@
 //! What Windows left on an NTFS volume. Windows keeps open state for its disks while it sleeps, and
 //! Fast Startup is a kind of sleep. A change from outside breaks this state.
 //!
-//! The driver of Linux makes the log of a volume empty when it mounts the volume for writing. It
-//! does this before anybody changes a file and before it looks at the mark of an unclean volume. So
-//! CranOS looks first, and the storage service opens such volumes for reading.
+//! The driver `ntfs3` of Linux 6.18 does not look for `hiberfil.sys`. A mount for writing fills the log
+//! of a volume with ones, and only after that it looks at the mark of an unclean volume. So CranOS
+//! looks before the mount, and the storage service opens such volumes for reading.
+//!
+//! A log of ones has no work of Windows. An unclean volume with such a log comes from CranOS or Linux,
+//! and no Windows sleeps on it. `ntfs3` has no repair for it: the map of the free space can miss a file.
 use crate::file_ops::rules::{Hiberfile, WINDOWS_SLEEPS, windows_sleeps};
 use crate::storage_service::FsKind;
 
 /// Text for a person whose Windows did not close a volume.
 pub const NOT_CLOSED: &str =
     "Windows did not close this disk. Start Windows, let it check the disk and shut it down. Then CranOS can write here.";
+/// Text for a person after a power cut in the middle of a change.
+pub const CUT_OFF: &str =
+    "CranOS or Linux stopped while it changed this disk. Start Windows, let it check the disk and shut it down. Then CranOS can write here.";
 /// Text for a volume that the reader of CranOS does not understand.
 pub const UNREADABLE: &str = "CranOS cannot see whether Windows closed this disk, so the disk is open for reading only.";
 
-/// Bytes at the start of the log that [`log_is_closed`] needs.
+/// Bytes at the start of the log that [`WindowsDisk::new`] needs.
 pub const LOG_BYTES: usize = 8192;
 const PAGE: usize = 4096;
 /// Bit of the volume flags: the volume needs a check.
@@ -27,6 +33,8 @@ pub enum WindowsDisk {
     Asleep,
     /// Windows lost power, or the volume waits for a check.
     NotClosed,
+    /// CranOS or Linux lost power in the middle of a change.
+    CutOff,
     /// A fact is missing.
     Unknown,
 }
@@ -39,8 +47,9 @@ impl WindowsDisk {
             Hiberfile::Unknown => return Self::Unknown,
             Hiberfile::Found(..) | Hiberfile::Missing => {}
         }
-        match (flags, log.and_then(log_is_closed)) {
-            (Some(flags), Some(closed)) if closed && flags & DIRTY == 0 => Self::Closed,
+        match (flags.map(|flags| flags & DIRTY != 0), log.and_then(Log::new)) {
+            (Some(false), Some(Log::Empty | Log::Closed)) => Self::Closed,
+            (Some(true), Some(Log::Empty)) => Self::CutOff,
             (Some(_), Some(_)) => Self::NotClosed,
             _ => Self::Unknown,
         }
@@ -52,22 +61,34 @@ impl WindowsDisk {
         match self {
             Self::Asleep if matches!(fs, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat) => Some(WINDOWS_SLEEPS),
             Self::NotClosed if own => Some(NOT_CLOSED),
+            Self::CutOff if own => Some(CUT_OFF),
             Self::Unknown if own => Some(UNREADABLE),
             _ => None,
         }
     }
 }
 
-/// Returns true when the log holds no open work. `None`: this is no log.
-///
-/// The log starts with two restart pages, and the one with the higher number counts. A page of ones
-/// is a log that the driver of Linux made empty.
-fn log_is_closed(log: &[u8]) -> Option<bool> {
-    let pages = log.get(..LOG_BYTES)?.chunks_exact(PAGE);
-    if pages.clone().all(|page| page.iter().all(|byte| *byte == 0xff)) {
-        return Some(true);
+/// What the log of a volume says about Windows.
+enum Log {
+    /// The driver of Linux made it empty, or the volume is new.
+    Empty,
+    /// Windows closed the volume.
+    Closed,
+    /// Windows has open work in it.
+    Open,
+}
+
+impl Log {
+    /// The log starts with two restart pages, and the one with the higher number counts. `None`: this
+    /// is no log.
+    fn new(log: &[u8]) -> Option<Self> {
+        let pages = log.get(..LOG_BYTES)?.chunks_exact(PAGE);
+        if pages.clone().all(|page| page.iter().all(|byte| *byte == 0xff)) {
+            return Some(Self::Empty);
+        }
+        let (_, closed) = pages.filter_map(restart_page).max_by_key(|(number, _)| *number)?;
+        Some(if closed { Self::Closed } else { Self::Open })
     }
-    pages.filter_map(restart_page).max_by_key(|(number, _)| *number).map(|(_, closed)| closed)
 }
 
 /// The number of a restart page, and whether the log is closed there.

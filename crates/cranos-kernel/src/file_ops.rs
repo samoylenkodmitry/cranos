@@ -190,26 +190,12 @@ fn volumes(sleep: bool) -> Vec<Volume> {
             Volume {
                 access: rules::access(facts(&part, ready)),
                 mounted,
-                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
+                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { crate::ntfs::hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
                 name: part.vol,
                 fs,
             }
         })
         .collect()
-}
-
-/// Reads the start of the hibernation file with the reader of CranOS.
-pub(crate) fn hiberfile(disk: usize, part: usize) -> Hiberfile {
-    let Some(index) = crate::ntfs::volume_at(disk, part) else { return Hiberfile::Unknown };
-    let root = format!("/ntfs{index}/");
-    let Ok(entries) = crate::ntfs::list_dir(&root) else { return Hiberfile::Unknown };
-    let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(rules::HIBERFILE)) else {
-        return Hiberfile::Missing;
-    };
-    match crate::ntfs::read_file_range(&format!("{root}{}", entry.name), 0, rules::HIBERFILE_BYTES) {
-        Ok((start, size)) => Hiberfile::Found(size, start),
-        Err(_) => Hiberfile::Unknown,
-    }
 }
 
 /// Files and folders that a setting names or a running program uses.

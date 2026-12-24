@@ -792,6 +792,7 @@ pub fn launch_app(
                 open_window: true,
                 title: Some(format!("Windows 11 — {}", app.label)),
                 agent_mode: true,
+                container: false,
                 network: crate::svm_uefi::GuestNetwork::Full,
                 backing_override: Some(requested_backing),
                 container_label: Some(container_label),

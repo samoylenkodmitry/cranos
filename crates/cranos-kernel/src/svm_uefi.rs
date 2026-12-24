@@ -85,6 +85,7 @@ use crate::sync::SpinMutex;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem};
 
+mod settings;
 pub mod stored;
 
 const MAX_OVMF_BYTES: usize = 8 << 20;
@@ -276,6 +277,8 @@ pub struct UefiVmLaunchConfig {
     /// e1000 local link UP offline. Desktop-only VMs leave this `false` to preserve `#327`
     /// host-link-loss semantics unchanged.
     pub agent_mode: bool,
+    /// The disk holds an installed Windows that opens the agent and not its desktop.
+    pub container: bool,
     pub network: GuestNetwork,
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
@@ -2228,6 +2231,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
+    if cfg.container {
+        disk.add_agent_disk()?;
+    }
     let active_backing = cfg
         .backing_override
         .clone()
@@ -2770,6 +2776,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         if !cow_budget_configured {
             disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
             cow_budget_configured = true;
+            // The disk of a stored container has these settings already.
+            if cfg.container && copy.is_none() {
+                disk.write_settings()?;
+            }
         }
 
         // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE

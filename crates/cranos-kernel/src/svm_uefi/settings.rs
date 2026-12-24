@@ -1,0 +1,123 @@
+//! Writes the settings of a container into the changed blocks of its disk, before Windows starts.
+//!
+//! The installed Windows and its image stay as they are, see `cranos_runtime::windows_container`.
+
+use core::cell::RefCell;
+
+use cranos_runtime::registry::{File, Registry};
+use cranos_runtime::storage_service::FsKind;
+use cranos_runtime::windows_container::{SOFTWARE, SYSTEM, agent_disk, give_letter, partitions, set_programs};
+
+use super::*;
+use crate::ntfs::{Disk, Places, places, windows_disk};
+
+/// The agent of CranOS for Windows. A build without it opens no Windows program.
+static AGENT: &[u8] = include_bytes!(env!("CRANOS_WINDOWS_AGENT_FILE"));
+
+impl UefiDiskSet {
+    /// Adds the disk with the agent to the disk of Windows.
+    pub(super) fn add_agent_disk(&mut self) -> Result<(), String> {
+        if AGENT.is_empty() {
+            return Err(String::from("this build of CranOS has no agent for Windows"));
+        }
+        let bytes = Arc::new(agent_disk(AGENT));
+        let sectors = bytes.len() as u64 / NVME_SECTOR_BYTES;
+        self.namespaces.push(GuestDisk::new(DiskSource::Memory { name: "agent", bytes }, sectors));
+        Ok(())
+    }
+
+    /// Lets Windows open the agent instead of its desktop.
+    pub(super) fn write_settings(&mut self) -> Result<(), String> {
+        let disk = self.namespaces.first_mut().ok_or("the guest has no disk")?;
+        let layer = Layer(RefCell::new((disk, &mut self.budget)));
+        for start in partitions(|sector, to| (&layer).read(sector * NVME_SECTOR_BYTES, to).is_ok())? {
+            let Some(software) = places(&layer, start, SOFTWARE)? else { continue };
+            // Windows writes the last settings when it closes its disk.
+            if let Some(why) = windows_disk(&layer, 0, start).closes(FsKind::Ntfs, true) {
+                return Err(why.into());
+            }
+            let system = places(&layer, start, SYSTEM)?.ok_or("this Windows has no settings for its disks")?;
+            let letter = give_letter(&mut Registry::open(LayerFile { layer: &layer, places: system })?)?;
+            set_programs(&mut Registry::open(LayerFile { layer: &layer, places: software })?, letter)?;
+            kprintln!("[uefi] Windows opens the agent on {letter}: after the sign-in");
+            return Ok(());
+        }
+        Err(String::from("the disk has no Windows that CranOS can read"))
+    }
+}
+
+/// A disk of the guest with its changed blocks.
+struct Layer<'a>(RefCell<(&'a mut GuestDisk, &'a mut CowBudget)>);
+
+impl Layer<'_> {
+    /// Whole sectors around the bytes from `at`, and the place of the first byte in them.
+    fn sectors(at: u64, len: usize) -> (u64, usize, Vec<u8>) {
+        let skip = (at % NVME_SECTOR_BYTES) as usize;
+        let bytes = (skip + len).next_multiple_of(NVME_SECTOR_BYTES as usize);
+        (at / NVME_SECTOR_BYTES, skip, alloc::vec![0; bytes])
+    }
+
+    fn write(&self, at: u64, from: &[u8]) -> Result<(), &'static str> {
+        let (first, skip, mut sectors) = Self::sectors(at, from.len());
+        self.read(first * NVME_SECTOR_BYTES, &mut sectors)?;
+        sectors[skip..skip + from.len()].copy_from_slice(from);
+        let (disk, budget) = &mut *self.0.borrow_mut();
+        disk.write_sectors_budgeted(first, &sectors, budget).map_err(|_| "CranOS has no memory for the settings of Windows")
+    }
+}
+
+impl Disk for &Layer<'_> {
+    fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
+        let (first, skip, mut sectors) = Layer::sectors(at, to.len());
+        if !self.0.borrow_mut().0.read_sectors(first, &mut sectors) {
+            return Err("CranOS cannot read the disk of the guest");
+        }
+        to.copy_from_slice(&sectors[skip..skip + to.len()]);
+        Ok(())
+    }
+}
+
+struct LayerFile<'a, 'b> {
+    layer: &'a Layer<'b>,
+    places: Places,
+}
+
+impl LayerFile<'_, '_> {
+    /// Calls `part` with each place on the disk that holds a piece of the wanted bytes.
+    fn each(
+        &self,
+        mut at: u64,
+        len: usize,
+        mut part: impl FnMut(u64, core::ops::Range<usize>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        const SHORT: &str = "a settings file of Windows is too short";
+        if at + len as u64 > self.places.size {
+            return Err(SHORT);
+        }
+        let mut done = 0;
+        for &(start, size) in &self.places.parts {
+            if done == len {
+                break;
+            }
+            if at >= size {
+                at -= size;
+                continue;
+            }
+            let now = ((size - at) as usize).min(len - done);
+            part(start + at, done..done + now)?;
+            done += now;
+            at = 0;
+        }
+        if done == len { Ok(()) } else { Err(SHORT) }
+    }
+}
+
+impl File for LayerFile<'_, '_> {
+    fn read(&mut self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
+        self.each(at, to.len(), |place, range| self.layer.read(place, &mut to[range]))
+    }
+
+    fn write(&mut self, at: u64, from: &[u8]) -> Result<(), &'static str> {
+        self.each(at, from.len(), |place, range| self.layer.write(place, &from[range]))
+    }
+}

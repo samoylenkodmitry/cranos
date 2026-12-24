@@ -3859,6 +3859,8 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
                         .unwrap_or(false);
+                    let container =
+                        parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
                     let network = parsed
                         .as_ref()
                         .and_then(|v| v.get("network")?.as_str())
@@ -3879,7 +3881,8 @@ fn kernel_main(
                         max_ms,
                         open_window,
                         title,
-                        agent_mode,
+                        agent_mode: agent_mode || container,
+                        container,
                         network,
                         backing_override: None,
                         container_label: None,

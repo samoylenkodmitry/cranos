@@ -1,4 +1,4 @@
-// Finds the files for the Linux guests. `scripts/build.sh` makes them and names them here.
+// Finds the files for the guests. `scripts/build.sh` makes them and names them here.
 use std::hash::{DefaultHasher, Hasher};
 
 fn main() {
@@ -13,6 +13,7 @@ fn main() {
         id = format!("{:016x}", hasher.finish());
     }
     println!("cargo:rustc-env=CRANOS_GUEST_KERNEL_ID={id}");
+    embed("CRANOS_WINDOWS_AGENT", "No agent for Windows. No Windows program can open in a container.");
     println!("cargo:rerun-if-env-changed=CRANOS_BUILD_TIME");
     println!("cargo:rustc-env=CRANOS_BUILD_TIME={}", build_time());
 }

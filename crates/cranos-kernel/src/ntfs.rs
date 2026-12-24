@@ -31,9 +31,21 @@ struct DataRun {
     clusters: u64,
 }
 
+/// A disk with an NTFS volume.
+pub trait Disk {
+    fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str>;
+}
+
+/// The number of an NVMe disk.
+impl Disk for usize {
+    fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
+        nvme::read_bytes(*self, at, to)
+    }
+}
+
 #[derive(Clone)]
-struct NtfsVolume {
-    disk_idx: usize,
+struct NtfsVolume<D = usize> {
+    disk_idx: D,
     part_num: usize,
     part_byte_start: u64,
     cluster_size: usize,
@@ -223,7 +235,7 @@ fn non_resident_runs(attr: &AttrHeader<'_>) -> Option<(Vec<DataRun>, u64)> {
     Some((decode_data_runs(&attr.raw[run_off..]), real_size))
 }
 
-impl NtfsVolume {
+impl<D: Disk> NtfsVolume<D> {
     fn read_runs_range(&self, runs: &[DataRun], offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
         let mut rem_skip = offset;
         let mut written = 0usize;
@@ -242,7 +254,7 @@ impl NtfsVolume {
             let avail = (run_bytes - in_run_off).min((dst.len() - written) as u64) as usize;
             if let Some(lcn) = run.lcn {
                 let disk_off = self.part_byte_start + lcn.saturating_mul(csz) + in_run_off;
-                nvme::read_bytes(self.disk_idx, disk_off, &mut dst[written..written + avail])?;
+                self.disk_idx.read(disk_off, &mut dst[written..written + avail])?;
             } else {
                 dst[written..written + avail].fill(0);
             }
@@ -504,9 +516,42 @@ impl NtfsVolume {
     }
 }
 
-fn try_mount_ntfs(disk_idx: usize, part_num: usize, part_byte_start: u64) -> Option<NtfsVolume> {
+/// The places of a file on its disk, for a small change inside the file.
+pub struct Places {
+    /// The start on the disk and the length of each part, in the order of the file.
+    pub parts: Vec<(u64, u64)>,
+    pub size: u64,
+}
+
+/// Finds a file on the volume that starts at `part_byte_start`. `None` means that no such file is there.
+/// A file that Windows packs or encrypts has no places.
+pub fn places<D: Disk>(disk: D, part_byte_start: u64, path: &str) -> Result<Option<Places>, &'static str> {
+    const SPECIAL: &str = "Windows keeps this file in a special form";
+    let Some(volume) = try_mount_ntfs(disk, 0, part_byte_start) else { return Ok(None) };
+    let Ok((record, false)) = volume.resolve_path(path) else { return Ok(None) };
+    let mut records = vec![volume.read_mft_record(record)?];
+    for other in volume.attr_list_extra_records(&records[0], record, ATTR_DATA) {
+        records.push(volume.read_mft_record(other)?);
+    }
+    let mut places = Places { parts: Vec::new(), size: 0 };
+    for attr in records.iter().flat_map(|record| collect_attrs(record)) {
+        if attr.attr_type != ATTR_DATA || !attr.name.is_empty() {
+            continue;
+        }
+        // The flags name packed, encrypted and sparse files.
+        let (runs, size) = non_resident_runs(&attr).filter(|_| le16(attr.raw, 12) == 0).ok_or(SPECIAL)?;
+        places.size = places.size.max(size);
+        for run in runs {
+            let cluster = volume.cluster_size as u64;
+            places.parts.push((part_byte_start + run.lcn.ok_or(SPECIAL)? * cluster, run.clusters * cluster));
+        }
+    }
+    Ok(Some(places))
+}
+
+fn try_mount_ntfs<D: Disk>(disk_idx: D, part_num: usize, part_byte_start: u64) -> Option<NtfsVolume<D>> {
     let mut vbr = [0u8; 512];
-    nvme::read_bytes(disk_idx, part_byte_start, &mut vbr).ok()?;
+    disk_idx.read(part_byte_start, &mut vbr).ok()?;
     if &vbr[3..11] != b"NTFS    " {
         return None;
     }
@@ -547,7 +592,7 @@ fn try_mount_ntfs(disk_idx: usize, part_num: usize, part_byte_start: u64) -> Opt
     // Bootstrap by reading MFT record 0 directly from `mft_lcn` to parse the full `$MFT` runlist
     let mut mft0 = vec![0u8; mft_record_size];
     let mft0_off = part_byte_start + mft_lcn.saturating_mul(cluster_size as u64);
-    nvme::read_bytes(disk_idx, mft0_off, &mut mft0).ok()?;
+    disk_idx.read(mft0_off, &mut mft0).ok()?;
     apply_usa_fixup(&mut mft0, b"FILE").ok()?;
 
     let mut mft_runs = Vec::new();
@@ -634,7 +679,7 @@ pub fn hiberfile(disk_idx: usize, part_num: usize) -> Hiberfile {
 
 /// What Windows left on the volume at this place of an NVMe disk. The list of the volumes knows only
 /// partitions with a type of Windows, so this function opens the volume itself.
-pub fn windows_disk(disk_idx: usize, part_num: usize, byte_start: u64) -> WindowsDisk {
+pub fn windows_disk<D: Disk>(disk_idx: D, part_num: usize, byte_start: u64) -> WindowsDisk {
     let Some(vol) = try_mount_ntfs(disk_idx, part_num, byte_start) else { return WindowsDisk::Unknown };
     let flags = vol.read_mft_record(VOLUME_MFT_REC).ok().and_then(|record| {
         let info = collect_attrs(&record).into_iter().find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;

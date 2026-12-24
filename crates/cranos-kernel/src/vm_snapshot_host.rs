@@ -521,18 +521,24 @@ pub async fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let now = Expected { image_size: image.size, home_write_seq: 0, mem_mib, vcpus };
-    let other = crate::vm_snapshot_store::is_of_other_guest(app_key, now);
+    let other = |now| crate::vm_snapshot_store::is_of_other_guest(app_key, now);
+    let other_image = other(Expected { image_size: image.size, ..Expected::default() });
+    let other_size = other(Expected { mem_mib, vcpus, ..Expected::default() });
     let old = AtomicBool::new(false);
     let found = load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &old).await;
-    // The next copy of the program replaces this one. A copy without the proof of its home has a text
-    // of its own.
-    if found.is_none()
-        && home != Some(0)
-        && (other || old.load(Ordering::Relaxed))
-        && let Some(label) = program_label(app_key)
-    {
-        tell(format!("{label} changed after its memory was saved. It starts new."));
+    // A copy without the proof of its home has a text of its own.
+    if found.is_none() && home != Some(0) {
+        let never_fits = other_image || old.load(Ordering::Relaxed);
+        if never_fits {
+            let _ = crate::vm_snapshot_store::forget(app_key);
+        }
+        // A person expects the open work of the last shutdown back. Nobody waits for a closed program.
+        if (never_fits || other_size)
+            && crate::reopen::has_promised(app_key)
+            && let Some(label) = program_label(app_key)
+        {
+            tell(format!("{label} changed after its memory was saved. It starts new."));
+        }
     }
     found
 }

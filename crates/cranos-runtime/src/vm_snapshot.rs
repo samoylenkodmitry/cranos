@@ -296,10 +296,18 @@ pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
     slot
 }
 
-/// The number of the layout that a guest sees: the addresses and registers of its devices, its memory
-/// map and the calls of its tools. Raise it with each change after which a guest from an older copy
-/// cannot go on. CranOS then starts such a program new and says so.
-pub const GUEST_LAYOUT: u32 = 0;
+/// The number of what a running guest sees: the addresses and the features of its devices, the numbers
+/// and the structures of its calls and the features of its processor. A guest from an older copy goes on
+/// with the old values. So raise this number after such a change, or show that an old copy still fits.
+/// CranOS runs no copy with another number and no copy without one.
+///
+/// The test `guest_layout` keeps a list of these values and fails after a change. It cannot see:
+/// - a call or a device that keeps its number but answers in another way;
+/// - the ports of the old PC devices (timer, clock, serial port, interrupt controller) and the MSRs of
+///   the host that a guest reads directly;
+/// - another meaning of the state in the copy itself. The version in its header is for that;
+/// - the guest kernel and the programs of the image. The copy has them in its memory and goes on with them.
+pub const GUEST_LAYOUT: u32 = 1;
 
 /// Identity of an immutable guest image. Each ext4 build creates a new filesystem
 /// UUID. Reading its superblock also detects changes to the filesystem metadata
@@ -315,16 +323,17 @@ impl SnapshotImage {
         self.size != 0 && self.superblock_sha256 != [0; 32]
     }
 
-    /// The identity for this version of the guest devices. See [`GUEST_LAYOUT`]. The first number is part
-    /// of no identity, so a copy from before the numbers still fits.
-    pub fn with_layout(self, layout: u32) -> Self {
-        if !self.has_identity() || layout == 0 {
+    /// The identity of a guest with this image on this computer. `layout`: see [`GUEST_LAYOUT`].
+    /// `processor`: a guest that has seen the features of one processor cannot go on with another one.
+    pub fn with_layout(self, layout: u32, processor: [u32; 2]) -> Self {
+        if !self.has_identity() {
             return self;
         }
-        let mut both = [0; 36];
-        both[..32].copy_from_slice(&self.superblock_sha256);
-        both[32..].copy_from_slice(&layout.to_le_bytes());
-        Self { superblock_sha256: sha256_chunk(&both), ..self }
+        let mut all = self.superblock_sha256.to_vec();
+        for number in [layout, processor[0], processor[1]] {
+            all.extend(number.to_le_bytes());
+        }
+        Self { superblock_sha256: sha256_chunk(&all), ..self }
     }
 
     /// The identity of a template. It has the guest tools of the kernel in its memory, so other

@@ -293,9 +293,11 @@ mod store {
     #[test]
     fn a_copy_with_another_layout_of_the_guest_does_not_fit() {
         let image = SnapshotImage { size: 4096, superblock_sha256: [7; 32] };
-        assert_eq!(image.with_layout(0), image, "a copy from before the numbers");
-        assert_ne!(image.with_layout(1), image);
-        assert_ne!(image.with_layout(1), image.with_layout(2));
-        assert_eq!(SnapshotImage::default().with_layout(1), SnapshotImage::default());
+        let here = image.with_layout(1, [2, 3]);
+        assert_eq!(here, image.with_layout(1, [2, 3]));
+        assert_ne!(here, image, "a copy from before the numbers");
+        assert_ne!(here, image.with_layout(2, [2, 3]));
+        assert_ne!(here, image.with_layout(1, [2, 4]), "another processor");
+        assert_eq!(SnapshotImage::default().with_layout(1, [2, 3]), SnapshotImage::default());
     }
 }

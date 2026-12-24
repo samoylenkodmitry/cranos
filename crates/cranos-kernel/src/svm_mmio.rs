@@ -340,7 +340,9 @@ impl GuestDiskFile {
             return None;
         }
         use cranos_runtime::vm_snapshot::{GUEST_LAYOUT, SnapshotImage};
-        SnapshotImage::from_ext4(self.size(), &sb).map(|image| image.with_layout(GUEST_LAYOUT))
+        let (kind, ..) = crate::ring0::cpuid_read(1, 0);
+        let (_, features, ..) = crate::ring0::cpuid_read(7, 0);
+        Some(SnapshotImage::from_ext4(self.size(), &sb)?.with_layout(GUEST_LAYOUT, [kind, features]))
     }
 
     /// The storage service has its own requests to the disk. They wait for a recovery there.

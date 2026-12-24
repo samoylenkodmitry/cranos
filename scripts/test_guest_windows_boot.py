@@ -64,6 +64,20 @@ exec /mnt/wl_headless.bin "$@" --no-vulkan --drm /dev/null
 """
 
 
+# A file takes the place of the graphics card, and the guest finds a driver for it. A program that has this
+# file open keeps the guest from a copy of its memory.
+WITH_CARD = """#!/bin/bash
+if [[ $1 == --live-session ]]; then
+    mkdir -p /dev/dri
+    : >/dev/dri/renderD128
+    chmod 666 /dev/dri/renderD128
+    mount -t tmpfs none /sys/bus/virtio/drivers
+    mkdir -p /sys/bus/virtio/drivers/virtio_gpu/virtio9
+fi
+exec /mnt/cranos_snap_wait.bin "$@"
+"""
+
+
 def build_client(build):
     protocols = {
         "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
@@ -939,7 +953,7 @@ def exercise(client, log_path, capture):
 
 
 def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
-        x11=False, x11_programs={}, own_tools=True, settings=None, **machine):
+        x11=False, x11_programs={}, own_tools=True, card=False, settings=None, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
@@ -947,7 +961,8 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
     `old_server` changes the text of its source, and `bridge_source` that of the X11 bridge. With `x11`
     the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
     program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
-    takes the tools of the EFI. `settings`: the bytes of the settings file."""
+    takes the tools of the EFI. With `card` a program can open `/dev/dri/renderD128`. `settings`: the
+    bytes of the settings file."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -980,10 +995,15 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
             starts[f"/apps/{name}.x11"] = mark = tmp / f"{name}.x11"
             mark.touch()
         wrappers = () if x11 else (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER))
+        servers = {"/wl_headless.bin": server}
+        if card:
+            wrappers += (("cranos_snap_wait", WITH_CARD),)
+            servers["/cranos_snap_wait.bin"] = saver = tmp / "cranos_snap_wait.bin"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
+                            HERE / "linux_app/cranos_snap_wait.c", "-o", saver], check=True)
         for name, text in wrappers:
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
-        servers = {"/wl_headless.bin": server}
         if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
             (tmp / "old").mkdir()
             (tmp / "old/wl_headless.c").write_text(text)

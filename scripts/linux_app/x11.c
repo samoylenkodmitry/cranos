@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "frame_probe.h"
+#include "idle_wait.h"
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "session_end.h"
@@ -29,6 +30,15 @@ __attribute__((used)) static const char X11_RANDR_MARKER[] = "cran-x11-randr-v1"
 static int is_app_window(const XWindowAttributes *attr) {
     return attr->map_state == IsViewable && !attr->override_redirect &&
            attr->width >= 64 && attr->height >= 64;
+}
+
+/* Sleep before the next question to the host. An event of the display ends a longer sleep. The first
+ * millisecond is for the other programs of the guest, also when the display sends events all the time. */
+static void x11_rest(Display *d, uint64_t quiet_ms) {
+    int wait = cranos_idle_wait_ms(quiet_ms);
+    usleep(1000);
+    struct pollfd events = {.fd = ConnectionNumber(d), .events = POLLIN};
+    if (wait > 1 && !XPending(d)) (void)poll(&events, 1, wait - 1);
 }
 
 #ifndef CRANOS_X11_TEST
@@ -46,11 +56,11 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 }
 #endif
 
-/* The loop asks the host for input about every millisecond. Each hundredth turn also asks for a
- * file or a link that the person opened in this program. This adds no wake of an idle guest. */
-static void x11_poll_inbox(void) {
-    static unsigned turns;
-    if (++turns % 100u == 0) (void)cranos_inbox_poll(call);
+/* Tells every `period_ms` that this time is over. This adds no wake of an idle guest. */
+static int is_due(uint64_t *last, uint64_t now, unsigned period_ms) {
+    if (now - *last < period_ms) return 0;
+    *last = now;
+    return 1;
 }
 
 struct x11_clip_state {
@@ -60,7 +70,7 @@ struct x11_clip_state {
     Atom a_utf8_string;
     Atom a_prop;
     Window last_owner;
-    unsigned poll_ticks;
+    uint64_t looked_ms;
     struct clip_bundle host;
     /* Guest->host capture state */
     int capturing;
@@ -247,7 +257,7 @@ static void xclip_handle_selection_notify(Display *d, struct x11_clip_state *xc,
     xclip_request_next(d, xc);
 }
 
-static void xclip_tick(Display *d, struct x11_clip_state *xc) {
+static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
     /* 1. Host -> Guest approved clipboard delivery. */
     uint64_t info = call(HC_CLIPBOARD_POLL, 0, 0, 0);
     if (info && info != UINT64_MAX) {
@@ -292,7 +302,7 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
     }
 
     /* 2. Guest -> Host immediate capture whenever an X11 client owns CLIPBOARD. */
-    if (!xc->capturing && (++xc->poll_ticks % 200u) == 0u) {
+    if (!xc->capturing && is_due(&xc->looked_ms, now_ms, 200)) {
         Window owner = XGetSelectionOwner(d, xc->a_clipboard);
         if (owner != None && owner != xc->win) {
             xc->last_owner = owner;
@@ -903,7 +913,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     int last_meta_csd = -1;
     unsigned last_meta_wins = 0;
     unsigned meta_ticks = 0;
+    uint64_t inbox_ms = 0;
 #endif
+    // The time of the last input, event of the display or new picture.
+    uint64_t busy_ms = probe_clock() / 1000000;
     for (;;) {
         int forced = resize_present;
         resize_present = 0;
@@ -924,6 +937,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
+            busy_ms = probe_clock() / 1000000;
             if (c.damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
             else if (rr.ready && ev.type == rr.event_base + X11_RR_SCREEN_CHANGE_NOTIFY)
@@ -948,8 +962,11 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
         }
 #ifndef CRANOS_X11_TEST
-        xclip_tick(d, &xclip);
-        x11_poll_inbox();
+        const uint64_t now_ms = probe_clock() / 1000000;
+        xclip_tick(d, &xclip, now_ms);
+        // The desktop leaves a file or a link here that the person opened in this program.
+        if (is_due(&inbox_ms, now_ms, 100))
+            (void)cranos_inbox_poll(call);
         if ((++meta_ticks % 20u) == 1u) {
             x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
             if (!first_frame)
@@ -985,6 +1002,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     started = (src[i] & 0xffffff) != 0 && (src[i] & 0xffffff) != BACKGROUND;
             }
             if (started && (forced || memcmp(src, c.last, c.n * 4))) {
+                busy_ms = probe_clock() / 1000000;
                 memcpy(c.last, src, c.n * 4);
                 if (!c.native) {
                     for (size_t i = 0; i < c.n; ++i)
@@ -1029,9 +1047,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pending_rh = 0;
                     break;
                 }
-                usleep(1000);
+                x11_rest(d, started && !dirty ? probe_clock() / 1000000 - busy_ms : 0);
                 break;
             }
+            busy_ms = probe_clock() / 1000000;
             if (mirror.interval)
                 mirror_input(&mirror, probe_clock());
             probe_event(&probe, e, c.last);

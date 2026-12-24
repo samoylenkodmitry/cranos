@@ -1036,6 +1036,9 @@ pub enum PendingHttpAction {
         max_files: usize,
         max_mb: usize,
     },
+    SaveCaptures {
+        conn_idx: usize,
+    },
     ZimList {
         conn_idx: usize,
         rescan: bool,
@@ -4495,7 +4498,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/desktop/pause" {
-            let ((longest, disk), saving) = (crate::pass_time::take_longest_us(), crate::fat32::is_saving());
+            let (longest, disk) = crate::pass_time::take_longest_us();
+            let saving = crate::fat32::is_saving() || crate::vr_captures::is_saving();
             let body = format!("{{\"longest_us\":{longest},\"disk_us\":{disk},\"saving\":{saving}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/snapshots" {

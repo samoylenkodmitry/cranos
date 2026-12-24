@@ -1250,7 +1250,8 @@ fn change<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     now(work)
 }
 
-/// Creates missing directory components along `path` on the target FAT32 volume.
+/// Makes the missing folders of a path. The kernel makes them with a new file, see [`save_new`].
+#[cfg(test)]
 pub fn ensure_dir(path: &str) -> Result<()> {
     let (vol, rel) = resolve_esp(path)?;
     change(async {

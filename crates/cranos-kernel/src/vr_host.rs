@@ -50,7 +50,7 @@ use cranvr_proto::fec::ParityController;
 use cranvr_proto::identity::{Identity, KEY_LEN, fingerprint, format_code, to_hex};
 use cranvr_proto::media::{DEFAULT_SHARD_LEN, FrameMeta};
 use cranvr_proto::message::{
-    AudioFormat, CaptureKind, CaptureOrigin, ClientCaps, ClientCaptureCommand, ClientDatagram,
+    AudioFormat, CaptureKind, ClientCaps, ClientCaptureCommand, ClientDatagram,
     ClientMsg, Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo,
     DisplayList, Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow,
     Pong, Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
@@ -65,13 +65,15 @@ use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, IfaceId, LinkKind, UdpSub
 use crate::vr_bench::{self, BENCH_CHANNEL, BenchOutcome, RecommendBench};
 use crate::vr_captures::{
     self, ActiveMp4Recording, BareMetalClientCaptureReceiver, ClientCaptureNotice, ParameterSets,
-    RecordingTarget, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
+    RecordingTarget, Then, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
     save_capture,
 };
 use crate::vr_menu::{self, SessionMenuView};
 use crate::{cpu, fb, kprintln, vr_runtime};
 
 const HOST_DISPLAY_NAME: &str = "CranOS";
+const SAVES_SCREENSHOT: &str = "Saving the screenshot...";
+const SAVES_RECORDING: &str = "Saving the recording...";
 const MAX_LIFTED_SLOTS: usize = 3; // Channels 1, 2, 3 (ch 3 yields to crop recorder when active)
 const CROP_RECORDER_CHANNEL: usize = 3;
 const CROP_RECORDER_STREAM: u8 = 255;
@@ -4186,6 +4188,7 @@ pub fn poll() {
         st.poll_nvenc_events(now_ns, &mut outbox);
         st.poll_recommend_bench(now_ns, &mut outbox);
         st.pump_nvenc_channels(now_ns);
+        st.send_capture_notes(now_ns, &mut outbox);
         st.poll_cursor_and_session_updates(now_ns, &mut outbox);
 
         // Flush any USB frames queued during session/NVENC work.

@@ -26,7 +26,8 @@ use cranpose_services::{
 use cranpose_ui::ImageBitmap;
 
 use crate::sync::SpinMutex;
-use crate::{clipboard, fat32, fb, vr_captures};
+use crate::vr_captures::{self, Then};
+use crate::{clipboard, fat32, fb};
 
 const PREFS_ESP_PATH: &str = "/esp/CRANPREF.JSN";
 const MAX_PREFS_BYTES: usize = 64 * 1024;

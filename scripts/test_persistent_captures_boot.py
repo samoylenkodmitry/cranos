@@ -10,6 +10,9 @@ Verifies across cold QEMU/KVM reboots:
 4. When no data volume is attached and ESP free headroom is below the 128 MiB safety reserve,
    `POST /vr/captures/screenshot` refuses to starve ESP, reports `persisted: false` ("RAM only"),
    and retains the capture safely in RAM for retrieval.
+5. On a data disk that needs 0.1 s for each read and 2 s for each flush, the desktop goes on while the
+   disk takes a picture. A restart directly after a picture waits for it. A disk that takes no file leaves
+   the picture in RAM, and `POST /vr/captures/sync` brings it to the disk later.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ import json
 import struct
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 import zlib
 from pathlib import Path
@@ -27,9 +32,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_task_boot import probe
 
+# The desktop may wait this long for a disk in one pass.
+LONGEST_MS = 20
 NET_CFG = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
 BASIC_DATA_GUID = bytes([
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
@@ -261,6 +270,91 @@ def main() -> None:
             print("PASS Boot 3 enforced 128 MiB ESP reserve, reported RAM-only honestly, and kept bytes in RAM", flush=True)
 
         probe(tmp, esp, exercise=boot3_ram_only_reserve)
+
+        disk = FaultDisk(data_disk, tmp / "disk")
+        slow_data = (
+            "-drive",
+            f"id=crandata,if=none,format=raw,file={disk.uri}",
+            "-device",
+            "nvme,serial=CRANDATA1,drive=crandata",
+        )
+        log = tmp / "serial.log"
+
+        def wait(check, message, timeout=60):
+            end = time.monotonic() + timeout
+            while not (value := check()):
+                assert time.monotonic() < end, message
+                time.sleep(0.05)
+            return value
+
+        def boot4_slow_disk(port: int) -> None:
+            req_json, req_bytes = make_requester(port)
+            assert req_json("/vr/captures")["count"] == 2
+            # The first picture takes longer in the encoder.
+            req_json("/vr/captures/screenshot", {})
+            shots = []
+            shoot = lambda: shots.append(req_json("/vr/captures/screenshot", {}, timeout=120))
+            for name, slow in (("fast", {}), ("slow", {"read": 0.1, "flush": 2})):
+                disk.slow = slow
+                time.sleep(1)
+                req_json("/desktop/pause")
+                start = time.monotonic()
+                worker = threading.Thread(target=shoot)
+                worker.start()
+                waits, passes = [], []
+                while worker.is_alive():
+                    pause = req_json("/desktop/pause")
+                    waits.append(pause["disk_us"] / 1000)
+                    passes.append(pause["longest_us"] / 1000)
+                    time.sleep(0.05)
+                took = time.monotonic() - start
+                shot = shots[-1]
+                assert shot["persisted"] and hashlib.sha256(req_bytes(shot["url"])).digest(), shot
+                print(f"  {name} disk: saved after {took:.1f} s, longest wait for the disk {max(waits):.1f} ms, "
+                      f"longest pass {max(passes):.1f} ms", flush=True)
+                assert not slow or took > 4, "the disk was too fast for this test"
+                assert max(waits) < LONGEST_MS, waits
+            disk.slow, disk.fail = {}, {"write"}
+            refused = req_json("/vr/captures/screenshot", {})
+            assert refused["ok"] and not refused["persisted"] and refused["persist_error"], refused
+            tried = req_json("/vr/captures/sync", {})
+            assert not tried["ok"] and (tried["persisted"], tried["failed"]) == (0, 1), tried
+            disk.fail = set()
+            tried = req_json("/vr/captures/sync", {})
+            assert tried["ok"] and (tried["persisted"], tried["failed"]) == (1, 0), tried
+            listing = req_json("/vr/captures")
+            assert listing["count"] == 6 and listing["ram_only_count"] == 0, listing
+            print("PASS Boot 4 kept the desktop running and saved a refused picture later", flush=True)
+            # The picture and then the restart, without a pause.
+            disk.slow = {"read": 0.1, "flush": 2}
+
+            def last():
+                try:
+                    shoot()
+                except OSError:
+                    pass  # The restart can come before the answer.
+
+            threading.Thread(target=last).start()
+            wait(lambda: req_json("/desktop/pause")["saving"], "no picture on its way", 10)
+            done = CranosClient("127.0.0.1", port).end_session("/reboot", {})
+            assert done["done"], done
+            wait(lambda: "[reboot] DMA quiesced" in log.read_text(errors="replace"), "no restart")
+
+        probe(tmp, esp, extra_devices=slow_data, exercise=boot4_slow_disk)
+        disk.cut_power()
+        disk.powered, disk.slow = True, {}
+
+        def boot5_last_picture(port: int) -> None:
+            req_json, req_bytes = make_requester(port)
+            listing = req_json("/vr/captures")
+            assert listing["count"] == 7 and listing["ram_only_count"] == 0, listing
+            for meta in listing["captures"]:
+                raw = req_bytes(f"/vr/captures/{meta['name']}")
+                assert raw.startswith(b"\x89PNG\r\n\x1a\n") and raw.endswith(b"IEND\xaeB`\x82"), meta
+            print("PASS Boot 5 has the picture from the moment before the restart", flush=True)
+
+        probe(tmp, esp, extra_devices=slow_data, exercise=boot5_last_picture)
+        disk.close()
         print("PERSISTENT_CAPTURES_PASS", flush=True)
 
 

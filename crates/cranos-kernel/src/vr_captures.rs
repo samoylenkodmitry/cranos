@@ -202,8 +202,12 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
     }
 }
 
-/// Looks for the pictures and the recordings on the disks. The caller gives the result to [`show_found`].
-pub fn find_saved() -> Found {
+/// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
+/// first one waits for the disks.
+fn ensure_hydrated() {
+    if store_lock().hydrated {
+        return;
+    }
     let mut roots = fat32::data_mounts();
     roots.push(String::from("/esp/CRANOS"));
 
@@ -234,41 +238,26 @@ pub fn find_saved() -> Found {
             }
         }
     }
-    Found(discovered)
-}
 
-pub struct Found(Vec<StoredCapture>);
-
-/// Adds the files of the disks to the list. The first look after a start counts.
-pub fn show_found(found: Found) {
     let mut st = store_lock();
-    if core::mem::replace(&mut st.hydrated, true) {
-        return;
-    }
-    for item in found.0 {
+    st.hydrated = true;
+    for item in discovered {
         if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&item.name)) {
             st.entries.push_back(item);
         }
     }
 }
 
-/// A remote request can come before the first look at the disks. It waits for them.
-fn ensure_hydrated() {
-    if !store_lock().hydrated {
-        show_found(find_saved());
-    }
-}
-
-/// The volume that takes the next capture. `None`: no volume has enough space.
 static ROOT: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn show_storage_root(root: Option<String>) {
-    *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root;
+/// A look at the disks has found the volume for captures.
+pub fn set_storage_root(root: Option<String>) {
+    *lock(&ROOT) = root;
 }
 
 /// The volume for captures after the last look at the disks. `None`: captures stay in the memory.
 pub fn active_storage_root() -> Option<String> {
-    ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    lock(&ROOT).clone()
 }
 
 /// Chooses the volume for a small picture.
@@ -307,6 +296,16 @@ struct Job {
     bytes: Arc<Vec<u8>>,
     then: Then,
     step: Step,
+}
+
+impl Job {
+    /// Gives the file to the writer of the volume.
+    fn write(&mut self, mut target: CaptureTarget) -> Result<Option<String>, &'static str> {
+        target.full_path = format!("{}/{}", target.full_dir, self.name);
+        let number = fat32::save_new(&target.full_path, Arc::clone(&self.bytes), target.min_free_reserve)?;
+        self.step = Step::Write(number, target);
+        Ok(None)
+    }
 }
 
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
@@ -388,7 +387,7 @@ pub fn save_capture(
 
 async fn find_target(name: String, kind: &'static str, size: usize) -> Result<CaptureTarget, &'static str> {
     let sizes = fat32::sizes_later().await;
-    show_storage_root(storage_root(&sizes));
+    set_storage_root(storage_root(&sizes));
     choose_capture_target(&sizes.data, sizes.esp_free, kind, &name, size as u64)
 }
 
@@ -396,12 +395,6 @@ async fn find_target(name: String, kind: &'static str, size: usize) -> Result<Ca
 pub fn poll() -> bool {
     let mut jobs = lock(&JOBS);
     let Some(job) = jobs.front_mut() else { return false };
-    let mut write = |target: CaptureTarget, name: &str| {
-        let path = format!("{}/{name}", target.full_dir);
-        let number = fat32::save_new(&path, Arc::clone(&job.bytes), target.min_free_reserve)?;
-        job.step = Step::Write(number, CaptureTarget { full_path: path, ..target });
-        Ok(())
-    };
     let result = match &mut job.step {
         Step::New => {
             let mut look = Look::new();
@@ -411,17 +404,16 @@ pub fn poll() -> bool {
         }
         Step::Search(look) => match look.poll() {
             None => return true,
-            Some(target) => target.and_then(|target| write(target, &job.name)).map(|()| None),
+            Some(target) => target.and_then(|target| job.write(target)),
         },
         Step::Write(number, target) => match fat32::result(*number) {
             None => return true,
             Some(Ok(())) => Ok(Some(target.full_path.clone())),
             // A clock that went back can give the name of an older picture.
             Some(Err(fat32::EXISTS)) => {
-                let name = store_lock().rename(&job.name);
                 let target = target.clone();
-                job.name = name;
-                write(target, &job.name).map(|()| None)
+                job.name = store_lock().rename(&job.name);
+                job.write(target)
             }
             Some(Err(why)) => Err(why),
         },
@@ -508,6 +500,20 @@ fn answer_all(conn_idx: usize, (persisted, failed): (usize, usize)) {
         "storage_root": active_storage_root(),
     });
     answer(conn_idx, body);
+}
+
+/// Waits for the captures. The desktop stands still for this time. Returns false when some of them are
+/// still not on the disk.
+pub fn finish(limit_ns: u64) -> bool {
+    let end = cpu::now_nanos() + limit_ns;
+    while poll() {
+        if cpu::now_nanos() >= end {
+            return false;
+        }
+        crate::nvme::background::poll();
+        fat32::poll();
+    }
+    true
 }
 
 /// The next result for the headset.

@@ -2737,7 +2737,8 @@ fn kernel_main(
         };
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
-            | app_installer::poll(&shared);
+            | app_installer::poll(&shared)
+            | vr_captures::poll();
         if deferred.is_none() && !input_triggered_render {
             // Prefetch persisted app snapshots into RAM in the background without locking the
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
@@ -3154,6 +3155,7 @@ fn kernel_main(
                     };
                     net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
                 }
+                net::PendingHttpAction::SaveCaptures { conn_idx } => vr_captures::retry_unsaved(conn_idx),
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     let list = zim::discover(rescan);
                     let body = zim::format_catalog_json(&list);

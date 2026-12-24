@@ -17,6 +17,7 @@ use cranos_shell::link::{HEIGHT, LinkAnswers, LinkText, WIDTH};
 use cranpose::prelude::*;
 
 use crate::desktop::AppId;
+use crate::open_wait::{self, Open};
 use crate::shell_ui::{Popover, Shared, act, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
@@ -96,6 +97,22 @@ pub fn poll(shared: &Shared) -> bool {
     true
 }
 
+/// Opens a link that waited for the storage service.
+pub fn open_after_wait(shared: &Shared, question: &Question) {
+    if let IntentTarget::Container { key } = &question.target
+        && let Some((index, entry)) = installed(key)
+        && must_wait(index, &entry)
+    {
+        return say(shared, open_wait::unread_image(&entry));
+    }
+    open(shared, question, false);
+}
+
+/// The desktop cannot read the image of the program, so it does not know if the program takes links.
+fn must_wait(index: usize, entry: &Entry) -> bool {
+    !live_window::is_in_use(index) && !open_wait::can_read_image(entry)
+}
+
 /// Frees the answers of an open question after its first second.
 fn turn_gate(shared: &Shared) -> bool {
     if shared.borrow().desktop.link_question.as_ref().is_none_or(|question| question.gate.is_open()) {
@@ -130,6 +147,15 @@ pub fn open(shared: &Shared, question: &Question, allow: bool) {
         }
         IntentTarget::Native(_) => return,
         IntentTarget::Container { key } => {
+            if let Some((index, entry)) = installed(key)
+                && must_wait(index, &entry)
+            {
+                let note = match open_wait::hold(Open::Link(question.clone())) {
+                    Ok(()) => format!("The disk with {program} starts. The address opens in a moment."),
+                    Err(reason) => format!("{program} did not open the address: {reason}"),
+                };
+                return say(shared, note);
+            }
             if let Err(reason) = open_in_container(key, request) {
                 return say(shared, format!("{program} did not open the address: {reason}"));
             }

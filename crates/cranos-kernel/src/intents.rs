@@ -21,6 +21,7 @@ use cranos_runtime::vfs_bridge::parse_host_path;
 use crate::desktop::{self, AppId};
 use crate::system_config::{self, ConfigChange};
 use crate::ui::{UiAction, UiShared};
+use crate::open_wait::{self, Open};
 use crate::{live_window, tools};
 
 #[derive(Clone, Debug)]
@@ -166,6 +167,26 @@ pub fn dispatch_open(
     explicit_target: Option<IntentTarget>,
     shared: &Rc<RefCell<UiShared>>,
 ) -> Result<DispatchOutcome, String> {
+    dispatch(path, explicit_verb, explicit_target, shared, false)
+}
+
+/// Opens a file that waited for the storage service.
+pub fn open_after_wait(
+    path: &str,
+    verb: Option<IntentVerb>,
+    target: IntentTarget,
+    shared: &Rc<RefCell<UiShared>>,
+) -> Result<(), String> {
+    dispatch(path, verb, Some(target), shared, true).map(|_| ())
+}
+
+fn dispatch(
+    path: &str,
+    explicit_verb: Option<IntentVerb>,
+    explicit_target: Option<IntentTarget>,
+    shared: &Rc<RefCell<UiShared>>,
+    waited: bool,
+) -> Result<DispatchOutcome, String> {
     let p = path.trim();
     if p.is_empty() || p.split('/').any(|seg| seg == "..") {
         return Err(String::from("invalid file path"));
@@ -283,6 +304,18 @@ pub fn dispatch_open(
             let is_dir = res.media == MediaType::Directory;
             let host_grantable = parse_host_path(p).is_ok();
             let base = p.rsplit(['/', ':']).next().unwrap_or(p);
+            if !live_window::is_in_use(idx) && !open_wait::can_read_image(entry) {
+                if waited {
+                    return Err(open_wait::unread_image(entry));
+                }
+                open_wait::hold(Open::File { path: String::from(p), verb: explicit_verb, target: target.clone() })?;
+                let mut s = shared.borrow_mut();
+                s.files.status =
+                    format!("The disk with {} starts. {base} opens in a moment.", entry.label);
+                s.notify();
+                let detail = format!("{p} opens when the storage service runs");
+                return Ok(DispatchOutcome { media: res.media, verb: res.verb, target, detail });
+            }
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable

@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
 
 use crate::block;
@@ -1590,12 +1591,20 @@ fn nested_list_dir(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, di
     Some(out)
 }
 
+/// Reads the same data from the image of a catalog entry, also when the App Installer made it.
+pub fn inspect_installed_image(image: &str) -> Result<Option<DiscoveredContainerImage>, String> {
+    let path = image_disk(image);
+    let file = crate::svm_mmio::GuestDiskFile::look(&path)?;
+    let size = file.size();
+    Ok(inspect_container_image(file, String::from(image), path, size))
+}
+
 fn inspect_container_image(
+    mut file: crate::svm_mmio::GuestDiskFile,
     image: String,
     path: String,
     size_bytes: u64,
 ) -> Option<DiscoveredContainerImage> {
-    let mut file = crate::svm_mmio::GuestDiskFile::Ext4(OpenFile::open(&path).ok()?);
     let sb = nested_parse_super(&mut file)?;
     let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
     let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
@@ -1675,7 +1684,7 @@ pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
 /// Reads the text file `file_name` in the root directory of a container image. Returns `None` for an
 /// image without this file. The text has at most 256 KiB.
 pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Option<String>, String> {
-    let mut file = crate::svm_mmio::GuestDiskFile::open(disk_path)?;
+    let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path)?;
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
     let root = nested_list_dir(&mut file, &sb, ROOT_INO).ok_or_else(broken)?;
@@ -1689,7 +1698,7 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
 
 /// Returns true when the root directory of a container image has an entry called `file_name`.
 pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
-    let Ok(mut file) = crate::svm_mmio::GuestDiskFile::open(disk_path) else {
+    let Ok(mut file) = crate::svm_mmio::GuestDiskFile::look(disk_path) else {
         return false;
     };
     let Some(sb) = nested_parse_super(&mut file) else {
@@ -1718,8 +1727,12 @@ pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
         if !valid_ident(stem) {
             continue;
         }
-        let path = format!("vol0:/cranos/{}", entry.name);
-        if let Some(info) = inspect_container_image(String::from(stem), path, entry.size) {
+        let path = image_disk(stem);
+        let Ok(file) = OpenFile::open(&path) else {
+            continue;
+        };
+        let file = crate::svm_mmio::GuestDiskFile::Ext4(file);
+        if let Some(info) = inspect_container_image(file, String::from(stem), path, entry.size) {
             out.push(info);
         }
     }
@@ -1730,7 +1743,7 @@ pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
 /// Reads the file `name` in the folder `apps` of a container image. Returns `None` for an image
 /// without this file. The file has at most 256 KiB.
 pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut file = crate::svm_mmio::GuestDiskFile::Ext4(OpenFile::open(disk_path)?);
+    let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path)?;
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
     let mut ino = ROOT_INO;

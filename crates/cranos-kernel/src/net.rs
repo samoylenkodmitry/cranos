@@ -2062,6 +2062,9 @@ impl NetStack {
             );
             return;
         }
+        if !is_question {
+            crate::prepare::note_request();
+        }
         // The check above passes every caller when the computer has no token.
         if crate::lock_screen::is_locked()
             && !cranos_runtime::lock::remote_allowed(method, path_base, !self.auth_token.is_empty())

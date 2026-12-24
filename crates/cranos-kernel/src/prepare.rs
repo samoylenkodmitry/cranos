@@ -89,12 +89,19 @@ static CHECKED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 /// The programs that a person started. The index of the store gets them in a quiet moment.
 static USED: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
 
+/// The last request over the network that changes something.
+static REQUEST_NS: AtomicU64 = AtomicU64::new(0);
 /// The programs that started from a prepared copy, and the time of the start.
 static STARTED: SpinMutex<Vec<(String, u64)>> = SpinMutex::new(Vec::new());
 
 /// A program was added, or it ended.
 pub fn look_again() {
     NEXT_SEARCH_NS.store(0, Ordering::Release);
+}
+
+/// Somebody controls this computer from another one.
+pub fn note_request() {
+    REQUEST_NS.store(now_nanos(), Ordering::Relaxed);
 }
 
 /// CranOS still ends a program that nobody waits for.
@@ -192,7 +199,7 @@ pub fn poll(rests_ns: u64) {
         return;
     }
     NEXT_PASS_NS.store(now + PASS_NS, Ordering::Relaxed);
-    let computer = look_at_computer(rests_ns);
+    let computer = look_at_computer(rests_ns.min(now.saturating_sub(REQUEST_NS.load(Ordering::Relaxed))));
     if !computer.works {
         write_uses();
     }

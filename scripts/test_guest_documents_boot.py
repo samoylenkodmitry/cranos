@@ -125,6 +125,12 @@ def mode(image, path):
     return re.search(r"Mode:\s*(\d+)", debugfs(image, f"stat {path}", "-c"))[1]
 
 
+def replay_journal(data):
+    """`debugfs` reads the volume without its journal, so `e2fsck` writes the journal to its place first."""
+    done = subprocess.run(["e2fsck", "-fp", f"{data}?offset=1048576"], capture_output=True, text=True)
+    assert done.returncode in (0, 1), done.stdout + done.stderr
+
+
 def names(image):
     return {line.split("/")[5] for line in debugfs(image, "ls -p /letters", "-c").splitlines() if "/" in line} - {".", ".."}
 
@@ -234,7 +240,7 @@ def second_boot(t):
     [session] = t.d.get("/vm/window")["sessions"]
     t.d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session["surface_id"]})
     t.wait("an empty folder", lambda: not t.hidden())
-    # Linux writes a delete to the disk after five seconds. The test then reads the disk.
+    # Linux writes a delete to its journal after five seconds.
     time.sleep(8)
     print("PASS the next open removed the files of the interrupted save", flush=True)
 
@@ -285,7 +291,7 @@ def main():
         disk = FaultDisk(data, tmp / "disk")
         boot("first", lambda t: first_boot(t, disk), disk.uri)
         disk.close()
-        subprocess.run(["e2fsck", "-fp", f"{data}?offset=1048576"], capture_output=True)
+        replay_journal(data)
         for index, name in enumerate([*saved, *kept]):
             path = f"/letters/{name}"
             assert read_ext4(data, path) == (NEW if name in saved else OLD), (name, read_ext4(data, path))
@@ -293,6 +299,7 @@ def main():
             assert mode(data, path) == ("0600" if index % 2 else "0644"), (name, mode(data, path))
         print("PASS each document is on the disk after the power cut, with its owner and its mode", flush=True)
         boot("second", second_boot, data)
+        replay_journal(data)
         left = names(data) - {*saved, *kept, "hold.txt"}
         assert not left, left
         assert not {name for name in names(data) if "neighbour" in name}

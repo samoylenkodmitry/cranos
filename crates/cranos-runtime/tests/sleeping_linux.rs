@@ -113,6 +113,7 @@ fn a_sleeping_system_makes_each_partition_read_only() {
             fs_kind,
             is_esp: false,
             writable_backing: true,
+            volume_id: Vec::new(),
         }));
     }
     for asleep in [true, false] {

@@ -9,6 +9,7 @@ import argparse
 import hashlib
 from http.client import HTTPException
 import io
+import os
 from pathlib import Path
 import platform
 import re
@@ -288,7 +289,7 @@ class ServiceImage(NvidiaImage):
                  system: bool = False):
         self.install_renderer(build_dir, archive=archive, system=system)
         # Minimal base shell utilities + init script.
-        for prog in ("bash", "awk", "cat", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
+        for prog in ("bash", "awk", "cat", "chmod", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
             self.binary(Path("/usr/bin") / prog)
         self.put(Path("/usr/bin/bash"), "usr/bin/sh")
         self.put(HERE / "init.sh", "init.sh")
@@ -332,6 +333,7 @@ def main():
         tmp = Path(td)
         tree = tmp / "tree"
         tree.mkdir()
+        os.umask(0o022)  # The workers of the service are other users. They read the image too.
         img = ServiceImage(tree)
         img.populate(tmp, args.kernel_release, archive=args.virgl_archive, system=args.system_virgl)
         if args.check_console:

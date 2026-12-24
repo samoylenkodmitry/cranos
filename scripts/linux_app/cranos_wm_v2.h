@@ -41,7 +41,7 @@
 #define CRANOS_MODAL_RUN             2U
 
 /* CranosWindowMetaV2.flags */
-#define CRANOS_META_FLAG_CSD         (1U << 0)
+/* Bit 0 belongs to Windows: the picture has the title bar of Windows. */
 #define CRANOS_META_FLAG_RESIZABLE   (1U << 1)
 #define CRANOS_META_FLAG_GRAB_INPUT  (1U << 2)
 #define CRANOS_META_FLAG_ANCHOR_RECT (1U << 3)
@@ -58,6 +58,11 @@
 /* Additional POLL_V2 event kinds (1..8 match v1 surface.rs) */
 #define CRANOS_EV_CLOSE_REQUEST      9U
 #define CRANOS_EV_POINTER_LEAVE      10U
+/* Place of the picture of a window in the work area of the desktop. a and b hold the left and the
+ * upper distance plus CRANOS_PLACE_ZERO, because a window can lie partly outside. r10 holds the
+ * width of the work area and its height << 16. The guest keeps menus inside of the work area. */
+#define CRANOS_EV_PLACE              12U
+#define CRANOS_PLACE_ZERO            (1U << 20)
 
 /* POLL_V2 r10 state flags */
 #define CRANOS_STATE_ACTIVATED       (1ULL << 0)

@@ -1,3 +1,13 @@
+extern crate alloc;
+
+#[path = "../../cranos-kernel/src/llm_session/compute.rs"]
+mod compute;
+use compute::Compute;
+
+#[path = "../../cranos-kernel/src/llm_session/prompt.rs"]
+mod prompt;
+
+use prompt::Prompt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_llm::{CANCELLED_ERR, LogitsMode, Model, ParallelRunner};
@@ -70,11 +80,18 @@ fn build_synthetic_qwen3_gguf(layers: u32, width: u32) -> Vec<u8> {
     };
 
     let w = width as usize;
-    let emb = vec![1.0f32; w * vocab_len];
-    let mut out_w = vec![0.0f32; w * vocab_len];
-    for x in &mut out_w[2 * w..3 * w] {
-        *x = 1.0;
+    // Uniform attention over distinct values makes the logits depend on
+    // the contents of the cache, even when its position looks correct.
+    let mut emb = vec![1.0f32; w * vocab_len];
+    for token in 0..vocab_len {
+        emb[token * w + token % w] = 4.0;
     }
+    let mut identity = vec![0.0; w * w];
+    for i in 0..w {
+        identity[i * w + i] = 1.0;
+    }
+    let mut out_w = vec![0.0f32; w * vocab_len];
+    out_w[2 * w + 3] = 1.0;
     let ones = vec![1.0f32; w];
     let zeros = vec![0.0f32; w * w];
 
@@ -97,7 +114,11 @@ fn build_synthetic_qwen3_gguf(layers: u32, width: u32) -> Vec<u8> {
             add_tensor(
                 &format!("blk.{l}.{suffix}.weight"),
                 &[width as u64, width as u64],
-                &zeros,
+                if matches!(suffix, "attn_v" | "attn_output") {
+                    &identity
+                } else {
+                    &zeros
+                },
             );
         }
     }
@@ -179,7 +200,13 @@ fn forward_token_and_batch_abort_mid_layer_without_advancing_kv_pos() {
     // Cancelling mid-batch leaves pos untouched so a follow-up step stays consistent.
     let cancel_batch = CancellingRunner::new(2);
     let err = model
-        .forward_batch(&[1, 1, 1], &mut state, &cancel_batch, LogitsMode::Last, false)
+        .forward_batch(
+            &[1, 1, 1],
+            &mut state,
+            &cancel_batch,
+            LogitsMode::Last,
+            false,
+        )
         .unwrap_err();
     assert_eq!(err, CANCELLED_ERR);
     assert_eq!(state.pos(), 1);
@@ -190,4 +217,129 @@ fn forward_token_and_batch_abort_mid_layer_without_advancing_kv_pos() {
         .forward_token(1, &mut state, &after, true)
         .expect("follow-up token after cancel");
     assert_eq!(state.pos(), 2);
+}
+
+#[test]
+fn a_device_change_preserves_the_pending_sample_and_restores_attention() {
+    let bytes = build_synthetic_qwen3_gguf(2, 32);
+    let model = Model::load(&bytes, 64).unwrap();
+    let runner = CancellingRunner::new(usize::MAX);
+    let history = [3, 4, 3, 5];
+    let next = 7;
+    let mut reference = model.new_state();
+    model
+        .forward_batch(&history, &mut reference, &runner, LogitsMode::None, false)
+        .unwrap();
+    model
+        .forward_token(next, &mut reference, &runner, true)
+        .unwrap();
+
+    // A GPU step updates the CPU position without writing CPU keys or values.
+    let mut state = model.new_state();
+    state.set_pos(history.len());
+    model
+        .forward_token(next, &mut state, &runner, true)
+        .unwrap();
+    assert_ne!(
+        state.logits, reference.logits,
+        "the stale cache must change the answer"
+    );
+
+    state.set_pos(history.len());
+    let mut committed = history.to_vec();
+    let mut prompt = Prompt::new(vec![3, 4]);
+    prompt.cursor = 2;
+    prompt.rebuild(&mut state, &mut committed, Some(next));
+    assert_eq!(state.pos(), 0);
+    assert_eq!(prompt.tokens, history);
+    assert!(committed.is_empty());
+
+    // A second handoff can arrive before the new device has finished prefill.
+    model
+        .forward_batch(
+            &prompt.tokens[..2],
+            &mut state,
+            &runner,
+            LogitsMode::None,
+            false,
+        )
+        .unwrap();
+    prompt.cursor = 2;
+    committed.extend_from_slice(&prompt.tokens[..2]);
+    prompt.rebuild(&mut state, &mut committed, None);
+    assert_eq!(prompt.tokens, history);
+    assert_eq!(prompt.cursor, 0);
+    assert_eq!(state.pos(), 0);
+    model
+        .forward_batch(&prompt.tokens, &mut state, &runner, LogitsMode::None, false)
+        .unwrap();
+    let resumed = prompt.finish().unwrap();
+    assert_eq!(resumed, next);
+    assert_eq!(prompt.finish(), None);
+    model
+        .forward_token(resumed, &mut state, &runner, true)
+        .unwrap();
+    assert_eq!(state.pos(), reference.pos());
+    assert_eq!(state.logits, reference.logits);
+}
+
+#[test]
+fn a_partial_tool_prompt_replays_only_its_unread_suffix_after_the_prefix() {
+    let bytes = build_synthetic_qwen3_gguf(2, 32);
+    let model = Model::load(&bytes, 64).unwrap();
+    let mut state = model.new_state();
+    let mut committed = vec![2, 3, 4];
+    state.set_pos(committed.len());
+    let mut prompt = Prompt::new(vec![4, 5, 6]);
+    prompt.cursor = 1;
+    prompt.rebuild(&mut state, &mut committed, None);
+    assert_eq!(prompt.tokens, [2, 3, 4, 5, 6]);
+    assert_eq!(prompt.cursor, 0);
+    assert_eq!(state.pos(), 0);
+    assert!(committed.is_empty());
+    assert_eq!(prompt.finish(), None);
+}
+
+#[test]
+fn cancellation_drops_partial_replay_and_the_saved_sample() {
+    let bytes = build_synthetic_qwen3_gguf(2, 32);
+    let model = Model::load(&bytes, 64).unwrap();
+    let mut state = model.new_state();
+    let mut committed = vec![3, 4, 5];
+    let mut prompt = Prompt::default();
+    prompt.cancel(&mut committed);
+    assert_eq!(committed, [3, 4, 5]);
+    prompt.rebuild(&mut state, &mut committed, Some(9));
+    committed.push(prompt.tokens[0]);
+    prompt.cursor = 1;
+    prompt.cancel(&mut committed);
+    assert!(committed.is_empty());
+    assert!(prompt.tokens.is_empty());
+    assert_eq!(prompt.finish(), None);
+}
+
+#[test]
+fn losing_and_rejoining_compute_rebuilds_once_per_transition() {
+    let mut device = Compute::Gpu;
+    assert!(!device.reconcile(true, || unreachable!(), || unreachable!()));
+    assert!(device.reconcile(false, || false, || unreachable!()));
+    assert_eq!(device.cpu_reason(), Some("gpu_unloaded"));
+    assert!(!device.reconcile(false, || false, || unreachable!()));
+    assert!(device.reconcile(false, || true, || Compute::Gpu));
+    assert_eq!(device.cpu_reason(), None);
+    // An unload and reload can both occur between two steps.
+    assert!(device.reconcile(false, || true, || Compute::Gpu));
+    assert!(device.reconcile(false, || true, || Compute::UploadFailed));
+    assert_eq!(device.cpu_reason(), Some("gpu_upload_failed"));
+}
+
+#[test]
+fn cpu_policy_and_failed_uploads_preserve_the_live_cpu_cache() {
+    let mut device = Compute::Unavailable;
+    assert!(!device.reconcile(false, || true, || Compute::Unsupported));
+    for mut selected in [device, Compute::CpuOnly, Compute::UploadFailed] {
+        assert!(!selected.reconcile(false, || unreachable!(), || unreachable!()));
+    }
+    let mut waiting = Compute::Unavailable;
+    assert!(waiting.reconcile(false, || true, || Compute::Gpu));
 }

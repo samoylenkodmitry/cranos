@@ -76,7 +76,7 @@ use crate::svm::{
     run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, write_vfs_ro_reply, wrmsr,
 };
 use crate::storage_bridge::{
-    HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, Service,
+    HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, RECEIVE_WAITS, Service,
 };
 use crate::zygote_bridge::{HC_ZYGOTE_EVENT, HC_ZYGOTE_HELLO, HC_ZYGOTE_RECV};
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
@@ -3192,7 +3192,8 @@ pub(super) unsafe fn run_vcpu_slice(
                                 _ => handle_storage_svc_send,
                             };
                             let result = if let Some(service) = shared.storage_service {
-                                handler(service, &shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, regs.rcx as usize)
+                                let len = (regs.rcx & !RECEIVE_WAITS) as usize;
+                                handler(service, &shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, len)
                             } else {
                                 Err(CopyError::Address)
                             };
@@ -3202,10 +3203,15 @@ pub(super) unsafe fn run_vcpu_slice(
                                     crate::storage_bridge::note_page_fault(fault);
                                 }
                                 _ => {
-                                    halted = vcpu_id == 0
+                                    if let Some(service) = shared.storage_service
+                                        && vcpu_id == 0
                                         && hc == HC_STORAGE_SVC_RECV
                                         && result == Ok(0)
-                                        && shared.storage_service.is_some_and(Service::halts_without_request);
+                                        && regs.rcx & RECEIVE_WAITS != 0
+                                    {
+                                        service.halts_for_request();
+                                        halted = true;
+                                    }
                                     wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                                     wr_u64(v, SAVE_RIP, next_pc);
                                 }

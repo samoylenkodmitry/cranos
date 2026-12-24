@@ -758,9 +758,6 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     let surface = info.binding.surface;
     let mode = if info.saved { "Saved" } else { "Temporary" };
     let mut detail = format!("{}, {mode}", info.label);
-    if info.client_decorations {
-        detail.push_str(", borderless");
-    }
     if info.active_windows > 1 {
         detail.push_str(&format!(", {} windows", info.active_windows));
     }

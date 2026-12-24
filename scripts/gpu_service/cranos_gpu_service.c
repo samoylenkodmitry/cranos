@@ -4,8 +4,9 @@
  * - Supervisor owns the framed control channel (`--device /dev/hvc0` or `--fd N` / stdio)
  *   and tracks up to CRANOS_GPU_MAX_CLIENTS mutually isolated app guests keyed by monotonic,
  *   non-reusable `client_generation` grants.
- * - Each `CLIENT_OPEN` forks an isolated per-client worker process running headless Venus
- *   `virglrenderer` (`VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL |
+ * - Each `CLIENT_OPEN` forks an isolated per-client worker process with its own user
+ *   (`worker_user.h`) running headless Venus `virglrenderer`
+ *   (`VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL |
  *   VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_RENDER_SERVER`) backed by the RTX 2070.
  * - All supervisor<->worker I/O (both request write and response read, plus capability probe
  *   child wait) is non-blocking and bounded by a single CLOCK_MONOTONIC deadline; worker death
@@ -56,6 +57,7 @@
 #include "display_sysfs.h"
 #include "venus_display.h"
 #include "display_link.h"
+#include "worker_user.h"
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
@@ -580,6 +582,10 @@ static bool display_drained(void) {
 }
 
 static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered) {
+    if (!take_user(WORKER_USER(client_gen))) {
+        perror("cranos_gpu_service: user of a worker");
+        _exit(3);
+    }
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
@@ -1668,6 +1674,7 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_tes
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return;
     pid_t pid = fork();
     if (pid == 0) {
+        if (!take_user(PROBE_USER)) _exit(3);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         close(sv[0]);
         close_host_fds();

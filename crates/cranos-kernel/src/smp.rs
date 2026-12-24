@@ -976,6 +976,17 @@ pub fn physical_cores() -> usize {
 /// Returns how many physical AP cores (`1..phys`) are currently free for dedicated VM execution
 /// with xAPIC-routable APIC IDs (`< 0xFF`) and an initialized LAPIC preemption timer.
 pub fn available_dedicated_aps() -> usize {
+    count_aps(|slot| !DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Returns how many cores can run a guest, also when each one has work now. The graphics service and a local
+/// model take some of them for a time. This number stays the same until the power off, so a stored guest
+/// fits at each start.
+pub fn guest_aps() -> usize {
+    count_aps(|_| true)
+}
+
+fn count_aps(wanted: impl Fn(usize) -> bool) -> usize {
     let phys = physical_cores().min(MAX_WORKERS);
     if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
         return 0;
@@ -983,7 +994,7 @@ pub fn available_dedicated_aps() -> usize {
     let mut count = 0usize;
     for slot in 1..phys {
         let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-        if apic_id < 0xFF && !DEDICATED_SLOTS[slot].gate.is_reserved() {
+        if apic_id < 0xFF && wanted(slot) {
             count += 1;
         }
     }

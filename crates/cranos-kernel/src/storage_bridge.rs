@@ -68,11 +68,12 @@ const RESTART_NS: u64 = 30_000_000_000;
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
+const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
-/// [`HC_STORAGE_SVC_RECV`] can halt the service until a request comes. The service calls it again
-/// after an empty answer. CranOS confirms this with [`RECEIVE_WAITS`] in the answer to the greeting.
-const RECEIVE_WAITS_FEATURE: &str = "receive-waits-v1";
-const RECEIVE_WAITS: u64 = 1 << 32;
+/// The service sets this bit in the length of [`HC_STORAGE_SVC_RECV`] when it halts until a request comes.
+/// It calls again after an empty answer. The answer to the greeting has the bit, because an older CranOS
+/// answers at once.
+pub(crate) const RECEIVE_WAITS: u64 = 1 << 32;
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
@@ -84,6 +85,7 @@ pub struct Service {
     guests_stay_in_folder: AtomicBool,
     new_entries_take_owner: AtomicBool,
     marks_homes: AtomicBool,
+    sums_homes: AtomicBool,
     can_replace: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
@@ -100,8 +102,6 @@ pub struct Service {
     /// Generation currently being ejected by a UI button or HTTP caller (0 = none).
     eject_gen: AtomicU64,
     polling: AtomicBool,
-    /// The service said [`RECEIVE_WAITS_FEATURE`].
-    receive_waits: AtomicBool,
     /// The guest halts in [`HC_STORAGE_SVC_RECV`].
     waiting: AtomicBool,
     pooled_slot: AtomicU32,
@@ -316,6 +316,7 @@ impl Service {
             guests_stay_in_folder: AtomicBool::new(false),
             new_entries_take_owner: AtomicBool::new(false),
             marks_homes: AtomicBool::new(false),
+            sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
@@ -326,7 +327,6 @@ impl Service {
             back_until_ns: AtomicU64::new(0),
             eject_gen: AtomicU64::new(0),
             polling: AtomicBool::new(false),
-            receive_waits: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
             disks: StoragePartBlkChannel::new(),
@@ -387,12 +387,10 @@ impl Service {
         self.rpc.pending()
     }
 
-    /// The answer for [`HC_STORAGE_SVC_RECV`] was empty. Returns true when the guest halts until a
-    /// request comes. An interrupt of the guest ends the halt too, so its kernel goes on with its work.
-    pub(crate) fn halts_without_request(&self) -> bool {
-        let waits = self.receive_waits.load(Ordering::Relaxed);
-        self.waiting.store(waits, Ordering::Relaxed);
-        waits
+    /// The guest halts until a request comes. An interrupt of the guest ends the halt too, so its kernel
+    /// goes on with its work.
+    pub(crate) fn halts_for_request(&self) {
+        self.waiting.store(true, Ordering::Relaxed);
     }
 
     /// The guest halts by itself. A request does not end this halt, because nobody would take it.
@@ -827,6 +825,11 @@ pub fn marks_homes() -> bool {
     main_service().marks_homes.load(Ordering::Acquire)
 }
 
+/// Returns true when the service can compare the files of a home with their state at the close.
+pub fn sums_homes() -> bool {
+    main_service().sums_homes.load(Ordering::Acquire)
+}
+
 /// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
 pub fn can_replace() -> bool {
     main_service().can_replace.load(Ordering::Acquire)
@@ -861,7 +864,7 @@ impl Service {
             .filter_map(|line| line.trim().split_once(':'))
             .map(|(vol, mode)| (String::from(vol), mode == "rw"))
             .collect();
-        let mut confirmed = volumes.len() as u64;
+        let confirmed = volumes.len() as u64 | RECEIVE_WAITS;
         let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
         if !confined {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
@@ -874,12 +877,8 @@ impl Service {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
         }
         self.marks_homes.store(marks, Ordering::Release);
+        self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
-        let waits = text.lines().any(|line| line.trim() == RECEIVE_WAITS_FEATURE);
-        self.receive_waits.store(waits, Ordering::Relaxed);
-        if waits {
-            confirmed |= RECEIVE_WAITS;
-        }
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();
         let now = crate::cpu::now_nanos();

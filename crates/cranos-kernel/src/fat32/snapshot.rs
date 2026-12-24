@@ -54,6 +54,12 @@ impl Snapshot {
         self.revision == REVISION.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_file(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| !e.is_dir && e.name.eq_ignore_ascii_case(name))
+    }
+
     fn find(&self, name: &str) -> Result<&FatDirEntry> {
         self.entries
             .iter()

@@ -2839,6 +2839,16 @@ pub struct Running {
     pub picture: u64,
 }
 
+/// Binding, label, and frame counter of the active fixed-mode (UEFI / Windows) guest, if any.
+pub fn fixed_mode_guest() -> Option<(Binding, String, u64)> {
+    let slot = windows();
+    let cat = catalog();
+    slot.items
+        .iter()
+        .find(|w| w.channel.id.instance != 0 && w.fixed_mode)
+        .map(|w| (w.channel.id, w.label(&cat), w.channel.frames))
+}
+
 /// Lists the guests that run programs. The Windows guest and a remote desktop are no part of it.
 pub fn running() -> Vec<Running> {
     let slot = windows();
@@ -3629,10 +3639,13 @@ fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown()));
-    let Some((id, app, shown)) = target else { return true };
+        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown(), w.fixed_mode));
+    let Some((id, app, shown, fixed_mode)) = target else { return true };
     if id.instance == 0 {
         crate::remote_window::close_active(true);
+    } else if fixed_mode {
+        crate::session_end::quit_windows();
+        return false;
     } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
         // A build, or a program without any work yet.
         crate::tools::close_guest(id.instance, app);

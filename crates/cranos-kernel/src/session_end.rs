@@ -113,6 +113,10 @@ pub fn take_show() -> Option<UiAction> {
 
 /// The guest of a program and the window for its question. A program without own windows has none.
 fn window_of(id: u64) -> Option<(Binding, Option<HostWindowId>)> {
+    if id == WINDOWS {
+        let (guest, _, _) = live_window::fixed_mode_guest()?;
+        return Some((guest, live_window::front_window(guest, None)));
+    }
     let one_of = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of);
     let (guest, launch) = match one_of {
         Some((guest, launch)) => (guest, Some(launch)),
@@ -146,6 +150,11 @@ pub fn quit(surface: u64) {
     end_program(surface, None, None);
 }
 
+/// Ends the running UEFI / Windows guest via ACPI power button (when ready) or the Force Quit panel.
+pub fn quit_windows() {
+    end_program(WINDOWS, None, None);
+}
+
 /// Quits one program of a guest. The other programs of this guest go on.
 pub fn quit_one_of(guest: Binding, launch: u32) {
     let id = ONE_OF | guest.surface << 32 | u64::from(launch);
@@ -170,7 +179,7 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     let mut end = SessionEnd::new();
     if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
         quits.push(Quit { id, one_of, end, relaunch });
-        if one_of.is_none() {
+        if one_of.is_none() && id != WINDOWS {
             FRESH.lock().push(id);
         }
     }
@@ -355,8 +364,14 @@ pub fn poll() -> Option<Goal> {
     let programs = programs();
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
         match storage_bridge::poll_last_eject() {
-            // The last pictures and changes of the settings go to the FAT volumes.
-            Disks::Clean if crate::vr_captures::is_saving() || crate::fat32::is_saving() => Disks::Saving,
+            // The last pictures, settings, and kernel updates go to the FAT volumes.
+            Disks::Clean
+                if crate::vr_captures::is_saving()
+                    || crate::fat32::is_saving()
+                    || crate::boot_slots::is_busy() =>
+            {
+                Disks::Saving
+            }
             disks => disks,
         }
     } else {
@@ -402,6 +417,7 @@ fn run(steps: Vec<Step>) {
                     crate::home_mark::write_files(id);
                 }
             }),
+            Step::End(WINDOWS) => stop(WINDOWS),
             Step::End(id) => with_guest(id, |guest| {
                 if !zygote_bridge::request_shutdown(guest) && !live_window::end_display(guest) {
                     tools::close_guest(guest.instance, true);
@@ -459,7 +475,18 @@ fn programs() -> Vec<Program> {
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() {
-        out.push(without_window(WINDOWS, "Windows".into(), Way::Request));
+        let way = if svm_uefi::accepts_graceful_shutdown() { Way::Request } else { Way::Nothing };
+        let (name, picture) = live_window::fixed_mode_guest()
+            .map_or_else(|| (String::from("Windows"), None), |(_, name, frames)| (name, Some(frames)));
+        out.push(Program {
+            id: WINDOWS,
+            name,
+            way,
+            alive_ns: now,
+            open: true,
+            ignores_end: false,
+            picture,
+        });
     }
     if file_ops::is_busy() {
         out.push(without_window(FILES, "The change in Files".into(), Way::Nothing));

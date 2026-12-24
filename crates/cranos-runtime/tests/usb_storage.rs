@@ -368,7 +368,8 @@ fn a_write_past_2_tib_needs_the_long_command() {
     let mut stick = Stick::new(4096, 512);
     stick.base = u64::from(u32::MAX) - 1000;
     let shape = Shape { sectors: 1 << 40, ..SMALL };
-    now(write(&mut stick, &shape, stick.base * 512, &text(2000 * 512))).unwrap();
+    let start = stick.base * 512;
+    now(write(&mut stick, &shape, start, &text(2000 * 512))).unwrap();
     assert!(stick.disk[..2000 * 512] == text(2000 * 512));
     assert_eq!((stick.commands[0], stick.commands.last()), (0x2A, Some(&0x8A)));
 }

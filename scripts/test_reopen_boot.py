@@ -122,6 +122,11 @@ class Desk(Person):
         assert reply["ok"], reply
         return reply["text"].count("start")
 
+    def copies(self):
+        """The programs with a copy in the store. The store also holds templates."""
+        slots = self.get("/vm/snapshots")["store"].get("slots", [])
+        return [slot["app_key"] for slot in slots if not slot["app_key"].startswith("base:")]
+
     def question(self, text):
         self.wait(text, lambda: any(text in c["label"] for c in self.controls()), 90)
 
@@ -138,7 +143,7 @@ class Computer:
         assert note != typing
         self.image = build_desktop(tmp, args.bundle, [], scripts={"notes": note, "letters": typing}, own_tools=False)
         (tmp / "diary").write_text("a file from before\n")
-        build_ext4_with_files(self.homes, {"notes/diary": tmp / "diary"})
+        build_ext4_with_files(self.homes, {"cranos_root/notes/diary": tmp / "diary"})
         # Every image of CranOS gets the same size, so one can take the place of another.
         self.size = max(efi.stat().st_size for efi in (args.efi, args.older, args.newer, args.other_layout) if efi)
         self.new_boot_disk(args.efi)
@@ -439,8 +444,7 @@ def closes(d):
     for host in list(windows(d)):
         d.press(tag="window:close", window_id=host)
     d.shows()
-    d.wait("the copies", lambda: len(d.get("/vm/snapshots")["store"]["slots"]) == 2
-           and not d.get("/vm/snapshots")["saving"], 60)
+    d.wait("the copies", lambda: len(d.copies()) == 2 and not d.get("/vm/snapshots")["saving"], 60)
     assert d.new_starts() == 1
     d.post("/storage/service/stop", {})
 
@@ -457,7 +461,7 @@ def older(pc):
             d.shows("Typed ", *others)
         # Nobody waits for the open work of a closed program.
         assert "changed after its memory was saved" not in d.log(), d.log()[-3000:]
-        assert not d.get("/vm/snapshots")["store"]["slots"], d.get("/vm/snapshots")
+        assert not d.copies(), d.copies()
         assert d.new_starts() == 2
         diary = d.post("/storage/vfs", dict(action="read", path=f"{HOME}/diary"))
         assert diary["text"] == "a file from before\n", diary

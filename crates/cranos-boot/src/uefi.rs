@@ -42,6 +42,21 @@ pub const GRAPHICS_OUTPUT_PROTOCOL_GUID: Guid = Guid {
     data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 };
 
+pub const RNG_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x3152_bca5,
+    data2: 0xeade,
+    data3: 0x433d,
+    data4: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+};
+
+#[repr(C)]
+pub struct RngProtocol {
+    pub get_info: *const c_void,
+    /// The algorithm can be null. Then the firmware takes its default.
+    pub get_rng:
+        extern "efiapi" fn(this: *mut RngProtocol, algorithm: *const Guid, len: usize, out: *mut u8) -> Status,
+}
+
 pub const SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: Guid = Guid {
     data1: 0x0964e5b22,
     data2: 0x6459,

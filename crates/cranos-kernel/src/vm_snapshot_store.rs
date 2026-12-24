@@ -10,8 +10,8 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
+use core::future::poll_fn;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -29,6 +29,7 @@ use crate::ext4;
 use crate::file_claim::{self, FileClaim};
 use crate::mem;
 use crate::nvme;
+use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
@@ -48,19 +49,33 @@ const STEP_NS: u64 = 2_000_000;
 /// A start waits this long for the storage service. It gives the store its file.
 const OPEN_WAIT_NS: u64 = 15_000_000_000;
 const MAX_PREFETCH_RAM_MIB: u64 = 2048;
+/// One request of a load. The desktop core copies it into the memory of the program.
+const PIECE: usize = 512 * 1024;
+/// The start of a header has the length of the whole header.
+const PREFIX: usize = 64;
+const MAX_HEADER: usize = 2 * 1024 * 1024;
 
 struct PrefetchState {
     /// The open store that gave the slot. A store that opens again can have other slots.
     store: u64,
     app_key: String,
     slot: SnapshotStoreSlot,
+    /// The disk works on this request.
+    request: Option<nvme::Job>,
+    /// The next request for the header has this length.
+    header_len: usize,
     hdr: Option<DiskSnapshotHeader>,
     guest_ram_bytes: usize,
     sparse_vm_id: SparseVmId,
     chunk_frames: Vec<(usize, u64)>,
+    /// So many bytes of the chunks are in the RAM.
+    read: usize,
+    /// The chunks before this one have the right hash.
     next_chunk: usize,
-    /// The next step reads so many chunks.
+    /// So many chunks get their check together.
     batch: usize,
+    /// The desktop core worked so long on this batch.
+    spent_ns: u64,
     started_ns: u64,
     committed: bool,
 }
@@ -79,8 +94,10 @@ struct StoreBacking {
     capacity: u64,
     claim: FileClaim,
     index: SnapshotStoreIndex,
-    /// A power cut can bring an older index back. A job writes the index without a wait for the flush.
-    unflushed: bool,
+    /// The number of changes of this index in the RAM.
+    changes: u64,
+    /// So many changes are on the disk for sure. A power cut can take the later ones back.
+    saved: u64,
     prefetch: SnapshotPrefetch,
 }
 
@@ -109,6 +126,26 @@ static LOADED_MIB: AtomicU64 = AtomicU64::new(0);
 static LOADING_MIB: AtomicU64 = AtomicU64::new(0);
 static PREFETCH_DONE: AtomicBool = AtomicBool::new(false);
 static PREFETCH_BYTES_USED: AtomicU64 = AtomicU64::new(0);
+/// One index is on its way to the disk. The next one waits.
+static INDEX_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct IndexTurn;
+
+impl IndexTurn {
+    async fn begin() -> Self {
+        poll_fn(|_| match INDEX_BUSY.swap(true, Ordering::AcqRel) {
+            true => Poll::Pending,
+            false => Poll::Ready(Self),
+        })
+        .await
+    }
+}
+
+impl Drop for IndexTurn {
+    fn drop(&mut self) {
+        INDEX_BUSY.store(false, Ordering::Release);
+    }
+}
 
 impl StoreBacking {
     fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
@@ -139,66 +176,67 @@ impl StoreBacking {
         Some(out)
     }
 
-    fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-        let slices = self
-            .translate_slices(offset, dst.len())
-            .ok_or("snapshot store read out of extent bounds")?;
-        let mut pos = 0usize;
-        for (phys, chunk_len) in slices {
-            self.disk.read(phys, &mut dst[pos..pos + chunk_len])?;
-            pos += chunk_len;
-        }
-        Ok(())
+    fn read(&self, offset: u64, len: usize) -> Result<nvme::Job, &'static str> {
+        let ranges = self.translate_slices(offset, len).ok_or("snapshot store read out of extent bounds")?;
+        Ok(nvme::Job::read(self.disk, ranges))
     }
 
-    fn read_phys(&self, offset: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
-        let slices = self
-            .translate_slices(offset, len)
-            .ok_or("snapshot store phys read out of extent bounds")?;
-        let mut cur_phys = dst_phys;
-        for (phys, chunk_len) in slices {
-            self.disk.read_phys(phys, cur_phys, chunk_len)?;
-            cur_phys = cur_phys
-                .checked_add(chunk_len as u64)
-                .ok_or("snapshot store dst_phys overflow")?;
-        }
-        Ok(())
-    }
-
-    fn write_bytes_noflush(&mut self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
-        let slices = self
-            .translate_slices(offset, src.len())
-            .ok_or("snapshot store write out of extent bounds")?;
-        let mut pos = 0usize;
-        for (phys, chunk_len) in slices {
-            self.disk.write(phys, &src[pos..pos + chunk_len])?;
-            pos += chunk_len;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), &'static str> {
-        self.disk.flush()
-    }
-
-    fn commit_index(&mut self) -> Result<(), &'static str> {
-        self.write_index()?;
-        self.flush()?;
-        self.unflushed = false;
-        Ok(())
-    }
-
-    fn write_index(&mut self) -> Result<(), &'static str> {
-        self.unflushed = true;
+    /// Writes the index into the older one of its two places.
+    fn write_index(&mut self) -> Result<nvme::Job, &'static str> {
         self.index.seq = self.index.seq.saturating_add(1);
         let page = encode_store_index(&self.index)?;
-        let bank_off = if (self.index.seq & 1) == 0 {
-            BANK_A_OFF
-        } else {
-            BANK_B_OFF
-        };
-        self.write_bytes_noflush(bank_off, &page)
+        let bank = if self.index.seq & 1 == 0 { BANK_A_OFF } else { BANK_B_OFF };
+        let ranges = self.translate_slices(bank, page.len()).ok_or("snapshot store write out of extent bounds")?;
+        Ok(nvme::Job::write(self.disk, ranges, page.to_vec()))
     }
+
+    /// Removes the entry of a program in the RAM. Returns false when it has none.
+    fn remove(&mut self, app_key: &str) -> bool {
+        let before = self.index.slots.len();
+        self.index.slots.retain(|slot| slot.app_key != app_key);
+        let removed = self.index.slots.len() < before;
+        self.changes += u64::from(removed);
+        removed
+    }
+}
+
+/// Runs one request. The desktop core does other work until the disk answers.
+async fn run(job: nvme::Job) -> (nvme::OpenDisk, Result<Vec<u8>, &'static str>) {
+    let mut job = job.without_wait();
+    poll_fn(|_| job.poll().map_or(Poll::Pending, Poll::Ready)).await
+}
+
+/// Brings all changes of the index to the disk. A power cut cannot take them back after `Ok`.
+///
+/// The caller can end in the middle. The drive then ends its command before the next one, so an older
+/// index never lands on a newer one.
+async fn write_index(number: u64) -> Result<(), &'static str> {
+    const REOPENED: &str = "the store opened again";
+    let _turn = IndexTurn::begin().await;
+    let (job, changes) = {
+        let mut guard = STORE.lock();
+        let store = ensure_store_open(&mut guard).filter(|store| store.number == number).ok_or(REOPENED)?;
+        if store.saved == store.changes {
+            return Ok(());
+        }
+        (store.write_index()?, store.changes)
+    };
+    let (disk, written) = run(job).await;
+    written?;
+    run(nvme::Job::flush(disk)).await.1?;
+    let mut guard = STORE.lock();
+    let store = guard.as_mut().filter(|store| store.number == number).ok_or(REOPENED)?;
+    store.saved = changes;
+    Ok(())
+}
+
+/// Like [`write_index`]. After a failure the disk can have either index, so the store reads it again.
+async fn save_index(number: u64) -> bool {
+    let saved = write_index(number).await.is_ok();
+    if !saved && STORE.lock().take_if(|store| store.number == number).is_some() {
+        NEXT_PROBE.store(0, Ordering::Release);
+    }
+    saved
 }
 
 fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut StoreBacking> {
@@ -260,7 +298,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
             None => return Ok(None),
         }
     } else {
-        match ext4::OpenFile::open(STORE_FILE_PATH) {
+        match read_later(|| ext4::OpenFile::open(STORE_FILE_PATH)).await {
             Ok(file) => {
                 let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
                 if cap < MIN_STORE_BYTES {
@@ -287,12 +325,15 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         capacity: cap,
         claim,
         index: SnapshotStoreIndex::default(),
-        unflushed: false,
+        changes: 0,
+        saved: 0,
         prefetch: SnapshotPrefetch::default(),
     };
     let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
-    backing.read_bytes(BANK_A_OFF, &mut banks[0])?;
-    backing.read_bytes(BANK_B_OFF, &mut banks[1])?;
+    for (bank, at) in banks.iter_mut().zip([BANK_A_OFF, BANK_B_OFF]) {
+        let page = run(backing.read(at, bank.len())?).await.1?;
+        bank.copy_from_slice(&page);
+    }
     backing.index = newest_store_index(&banks);
     backing.prefetch = SnapshotPrefetch::new(&backing.index);
     crate::kprintln!(
@@ -353,42 +394,124 @@ fn verify_chunks_sha256(
     !failed.load(Ordering::Acquire)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Fault {
     /// Another disk state can have other slots.
     StoreReopened,
+    /// The memory does not fit to the guest, or the RAM has no place for it.
+    Refused,
     Read,
     Hash,
 }
 
 impl PrefetchState {
-    /// Reads the next chunks and checks their hashes on all cores. Returns true after the last one.
-    fn step(&mut self) -> Result<bool, Fault> {
-        let hdr = self.hdr.as_ref().ok_or(Fault::Read)?;
-        let first = self.next_chunk;
-        let began = crate::cpu::now_nanos();
-        let mut guard = STORE.lock();
-        let store = ensure_store_open(&mut guard)
-            .filter(|store| store.number == self.store)
-            .ok_or(Fault::StoreReopened)?;
-        let new = first..self.chunk_frames.len().min(first + self.batch);
-        for i in new.clone() {
-            let at = self.slot.offset.saturating_add(hdr.chunk_offsets[i]);
-            let len = hdr.manifest.chunks[i].byte_len as usize;
-            store.read_phys(at, self.chunk_frames[i].1, len).map_err(|_| Fault::Read)?;
+    fn new(store: &StoreBacking, slot: &SnapshotStoreSlot) -> Self {
+        Self {
+            store: store.number,
+            app_key: slot.app_key.clone(),
+            slot: slot.clone(),
+            request: None,
+            header_len: PREFIX,
+            hdr: None,
+            guest_ram_bytes: 0,
+            sparse_vm_id: mem::next_sparse_vm_id(),
+            chunk_frames: Vec::new(),
+            read: 0,
+            next_chunk: 0,
+            batch: 1,
+            spent_ns: 0,
+            started_ns: crate::cpu::now_nanos(),
+            committed: false,
         }
-        drop(guard);
-        self.next_chunk = new.end;
-        if !verify_chunks_sha256(&hdr.manifest.chunks[new.clone()], &self.chunk_frames[new]) {
+    }
+
+    /// Works on the memory for a short time. Returns true at its end. `accept` sees the header first.
+    fn step(&mut self, accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<bool, Fault> {
+        let began = crate::cpu::now_nanos();
+        let ended = self.advance(began, accept);
+        self.spent_ns += crate::cpu::now_nanos().saturating_sub(began);
+        if ended? {
+            match core::mem::take(&mut self.spent_ns) {
+                took if took > STEP_NS => self.batch = (self.batch / 2).max(1),
+                took if took < STEP_NS / 2 => self.batch += 1,
+                _ => {}
+            }
+        }
+        Ok(self.hdr.is_some() && self.next_chunk == self.chunk_frames.len())
+    }
+
+    /// Returns true after the check of a batch.
+    fn advance(&mut self, began: u64, accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<bool, Fault> {
+        const CHUNK: usize = PAGE_2M as usize;
+        while self.hdr.is_none() {
+            let Some(bytes) = self.receive(0, self.header_len)? else { return Ok(false) };
+            self.take_header(&bytes, accept)?;
+        }
+        let new = self.next_chunk..self.chunk_frames.len().min(self.next_chunk + self.batch);
+        while self.read < new.end * CHUNK {
+            let (chunk, at) = (self.read / CHUNK, self.read % CHUNK);
+            let place = self.hdr.as_ref().ok_or(Fault::Read)?.chunk_offsets[chunk];
+            let Some(bytes) = self.receive(place.saturating_add(at as u64), PIECE)? else { return Ok(false) };
+            // SAFETY: the frame belongs to this load and has the size of a chunk.
+            unsafe {
+                let to = (self.chunk_frames[chunk].1 as *mut u8).add(at);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), to, PIECE);
+            }
+            self.read += PIECE;
+            if self.read < new.end * CHUNK && crate::cpu::now_nanos().saturating_sub(began) >= STEP_NS {
+                return Ok(false);
+            }
+        }
+        let chunks = &self.hdr.as_ref().ok_or(Fault::Read)?.manifest.chunks;
+        if !verify_chunks_sha256(&chunks[new.clone()], &self.chunk_frames[new.clone()]) {
             crate::kprintln!("[vm-snapshot-store] SHA-256 mismatch in '{}'", self.app_key);
             return Err(Fault::Hash);
         }
-        match crate::cpu::now_nanos().saturating_sub(began) {
-            took if took > STEP_NS => self.batch = (self.batch / 2).max(1),
-            took if took < STEP_NS / 2 => self.batch += 1,
-            _ => {}
+        self.next_chunk = new.end;
+        Ok(true)
+    }
+
+    /// Asks the disk for a part of the memory. `None`: the answer comes in a later step.
+    fn receive(&mut self, at: u64, len: usize) -> Result<Option<Vec<u8>>, Fault> {
+        let mut request = match self.request.take() {
+            Some(request) => request,
+            None => {
+                let mut guard = STORE.lock();
+                let store = ensure_store_open(&mut guard)
+                    .filter(|store| store.number == self.store)
+                    .ok_or(Fault::StoreReopened)?;
+                store.read(self.slot.offset.saturating_add(at), len).map_err(|_| Fault::Read)?
+            }
+        };
+        match request.poll() {
+            Some((_, answer)) => answer.map(Some).map_err(|_| Fault::Read),
+            None => {
+                self.request = Some(request);
+                Ok(None)
+            }
         }
-        Ok(self.next_chunk == self.chunk_frames.len())
+    }
+
+    /// Takes the start of the header or the whole header. Then the load gets its RAM.
+    fn take_header(&mut self, bytes: &[u8], accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<(), Fault> {
+        let len = bytes.strip_prefix(cranos_runtime::vm_snapshot::DISK_SNAPSHOT_MAGIC.as_slice());
+        let len = len.and_then(|rest| rest.first_chunk()).map(|len| u32::from_le_bytes(*len) as usize);
+        self.header_len = len.filter(|len| (PREFIX..=MAX_HEADER).contains(len)).ok_or(Fault::Refused)?;
+        if bytes.len() < self.header_len {
+            return Ok(());
+        }
+        let hdr = decode_disk_header(bytes).map_err(|_| Fault::Refused)?;
+        if !accept(&hdr.manifest) {
+            return Err(Fault::Refused);
+        }
+        for desc in &hdr.manifest.chunks {
+            let fits = desc.byte_len as u64 == PAGE_2M;
+            let frame = fits.then(|| mem::alloc_sparse_guest_frame(self.sparse_vm_id)).flatten();
+            self.chunk_frames.push((desc.chunk_idx as usize, frame.ok_or(Fault::Refused)?));
+        }
+        self.guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
+        self.hdr = Some(hdr);
+        Ok(())
     }
 
     /// Call it after the last step.
@@ -408,59 +531,6 @@ impl PrefetchState {
     fn mib(&self) -> (u64, u64) {
         (self.next_chunk as u64 * 2, self.chunk_frames.len() as u64 * 2)
     }
-}
-
-fn begin_slot_load(
-    store: &StoreBacking,
-    slot: &SnapshotStoreSlot,
-    accept: impl FnOnce(&SnapshotManifest) -> bool,
-) -> Option<PrefetchState> {
-    let mut prefix = [0u8; 64];
-    if store.read_bytes(slot.offset, &mut prefix).is_err() {
-        return None;
-    }
-    if &prefix[0..8] != cranos_runtime::vm_snapshot::DISK_SNAPSHOT_MAGIC {
-        return None;
-    }
-    let header_len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
-    if header_len < 64 || header_len > 2 * 1024 * 1024 {
-        return None;
-    }
-    let mut hdr_buf = vec![0u8; header_len];
-    if store.read_bytes(slot.offset, &mut hdr_buf).is_err() {
-        return None;
-    }
-    let hdr = decode_disk_header(&hdr_buf).ok()?;
-    if !accept(&hdr.manifest) {
-        return None;
-    }
-    let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
-    let sparse_vm_id = mem::next_sparse_vm_id();
-    let mut chunk_frames = Vec::with_capacity(hdr.manifest.chunks.len());
-    for desc in &hdr.manifest.chunks {
-        if desc.byte_len as u64 != PAGE_2M {
-            let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-            return None;
-        }
-        let Some(hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
-            let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
-            return None;
-        };
-        chunk_frames.push((desc.chunk_idx as usize, hpa));
-    }
-    Some(PrefetchState {
-        store: store.number,
-        app_key: slot.app_key.clone(),
-        slot: slot.clone(),
-        hdr: Some(hdr),
-        guest_ram_bytes,
-        sparse_vm_id,
-        chunk_frames,
-        next_chunk: 0,
-        batch: 1,
-        started_ns: crate::cpu::now_nanos(),
-        committed: false,
-    })
 }
 
 /// Loads the saved programs into the RAM after a boot, one short step in each idle pass. The first start
@@ -485,33 +555,33 @@ pub fn step_prefetch() -> Option<String> {
             {
                 continue;
             }
-            // Skip old manifests before allocating frames. Launch checks the current image.
-            *current = begin_slot_load(store, &slot, |manifest| {
-                manifest.platform.as_ref().is_some_and(|p| p.app_key == slot.app_key && p.image.has_identity())
-            });
-            if current.is_some() {
-                break;
-            }
+            *current = Some(PrefetchState::new(store, &slot));
+            break;
         }
         if current.is_none() {
             PREFETCH_DONE.store(true, Ordering::Release);
             return None;
         }
     }
-    match current.as_mut()?.step() {
+    let load = current.as_mut()?;
+    let app_key = load.app_key.clone();
+    // Skip old manifests before the load gets RAM. A start checks the current image.
+    let ended = load.step(&|manifest| {
+        manifest.platform.as_ref().is_some_and(|p| p.app_key == app_key && p.image.has_identity())
+    });
+    match ended {
         Ok(true) => {}
         Ok(false) => return None,
         Err(fault) => {
-            // After a change of the store the next pass starts again.
+            // The next pass takes the next program. After a change of the store it starts again.
             *current = None;
-            PREFETCH_DONE.store(matches!(fault, Fault::Read), Ordering::Release);
+            PREFETCH_DONE.store(fault == Fault::Read, Ordering::Release);
             return None;
         }
     }
     let state = current.take()?;
     drop(current);
     let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
-    let app_key = state.app_key.clone();
     let mib = state.mib().1;
     let snap = state.finish()?;
     PREFETCH_BYTES_USED.fetch_add(mib << 20, Ordering::Relaxed);
@@ -545,6 +615,17 @@ pub async fn opened() {
     let limit = crate::cpu::now_nanos() + OPEN_WAIT_NS;
     while ensure_store_open(&mut STORE.lock()).is_none()
         && STORE_COMES.load(Ordering::Acquire)
+        && crate::cpu::now_nanos() < limit
+    {
+        checkpoint().await;
+    }
+}
+
+/// Waits for the disk while the store reads its file and its index.
+async fn answered() {
+    let limit = crate::cpu::now_nanos() + OPEN_WAIT_NS;
+    while ensure_store_open(&mut STORE.lock()).is_none()
+        && OPENING.lock().is_some()
         && crate::cpu::now_nanos() < limit
     {
         checkpoint().await;
@@ -622,8 +703,8 @@ fn begin_load(
         return None;
     }
     match adopted.filter(|state| state.store == store.number) {
-        Some(state) => accept(&state.hdr.as_ref()?.manifest).then_some(state),
-        None => begin_slot_load(store, slot, accept),
+        Some(state) => state.hdr.as_ref().is_none_or(|hdr| accept(&hdr.manifest)).then_some(state),
+        None => Some(PrefetchState::new(store, slot)),
     }
 }
 
@@ -635,22 +716,26 @@ pub async fn load_snapshot(
 ) -> Option<Arc<LiveVmSnapshot>> {
     let began = crate::cpu::now_nanos();
     let _loading = Loading::begin();
+    answered().await;
     let mut state = begin_load(app_key, expected, &accept)?;
     let prefetched = state.mib().0;
+    let mut failed = false;
     loop {
         let (done, total) = state.mib();
         LOADED_MIB.store(done, Ordering::Relaxed);
         LOADING_MIB.store(total, Ordering::Relaxed);
-        if done == total {
-            break;
-        }
-        match state.step() {
-            Ok(_) => {}
-            Err(Fault::StoreReopened) => {
+        match state.step(&accept) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(Fault::Refused) => return None,
+            // A reset of the disk also ends the request that runs. One more read shows if the disk has
+            // the memory.
+            Err(fault) if fault == Fault::StoreReopened || fault == Fault::Read && !failed => {
+                failed |= fault == Fault::Read;
                 opened().await;
                 state = begin_load(app_key, expected, &accept)?;
             }
-            Err(Fault::Hash | Fault::Read) => {
+            Err(_) => {
                 crate::vm_snapshot_host::tell_unreadable(app_key);
                 return None;
             }
@@ -667,33 +752,39 @@ pub async fn load_snapshot(
     Some(snap)
 }
 
-/// Removes `app_key` from `vol0:/cranos/snapshots.img`. Returns true after a change.
+/// Removes `app_key` for this boot at once. A job brings the change to the disk. Returns true after a change.
 pub fn delete_slot(app_key: &str) -> bool {
-    let had = has_slot(app_key);
-    forget(app_key) && had
-}
-
-/// Removes `app_key` like [`delete_slot`]. Returns true when no later boot can load it.
-pub fn forget(app_key: &str) -> bool {
     save::cancel(app_key);
     cancel_prefetch_for(app_key);
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
-        // A file that is only unusable now can still hold the copy.
-        return NO_FILE.load(Ordering::Acquire);
+        let key = String::from(app_key);
+        save::remove_later(async move { forget(&key).await });
+        return false;
     };
-    let before = store.index.slots.len();
-    store.index.slots.retain(|s| s.app_key != app_key);
-    if store.index.slots.len() == before && !store.unflushed || store.commit_index().is_ok() {
-        return true;
-    }
-    // The disk can have either index. The store reads it again.
-    *guard = None;
-    NEXT_PROBE.store(0, Ordering::Release);
-    false
+    let removed = store.remove(app_key);
+    save::remove_later(save_index(store.number));
+    removed
 }
 
-/// Clears all persisted slots from `vol0:/cranos/snapshots.img` via an atomic A/B index commit.
+/// Removes `app_key`. Returns true when no later boot can load it.
+pub async fn forget(app_key: &str) -> bool {
+    save::cancel(app_key);
+    cancel_prefetch_for(app_key);
+    answered().await;
+    let number = {
+        let mut guard = STORE.lock();
+        let Some(store) = ensure_store_open(&mut guard) else {
+            // A file that is only unusable now can still hold the copy.
+            return NO_FILE.load(Ordering::Acquire);
+        };
+        store.remove(app_key);
+        store.number
+    };
+    save_index(number).await
+}
+
+/// Removes all programs like [`delete_slot`]. Returns their number.
 pub fn clear_slots() -> usize {
     save::abandon();
     *PREFETCH.lock() = None;
@@ -702,10 +793,9 @@ pub fn clear_slots() -> usize {
         return 0;
     };
     let removed = store.index.slots.len();
-    if removed > 0 || store.unflushed {
-        store.index.slots.clear();
-        let _ = store.commit_index();
-    }
+    store.index.slots.clear();
+    store.changes += u64::from(removed > 0);
+    save::remove_later(save_index(store.number));
     removed
 }
 

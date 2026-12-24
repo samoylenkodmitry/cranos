@@ -11,12 +11,14 @@ longest pause with GET /desktop/pause. The program checks all its memory after e
 3. Boot again. The program goes on with its whole memory or starts new.
 4. Give CranOS little memory. Close the program and start another one at once. The first one must go on.
    Its memory comes from the disk. The desktop goes on in that time, and a person can cancel the start.
+   The disk needs 100 ms for each request in a part of a start, and when CranOS forgets all copies.
 With --store 0 the disk has no place for the memory, and CranOS has little memory from the start. The
 copy stays until the second program needs the memory. Then the desktop names the program that starts new.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -28,6 +30,7 @@ import time
 sys.path[:0] = [str(Path(__file__).resolve().parent / "linux_app")]
 import build as linux_build
 from cranos_ctl import CranosClient
+from fault_disk import READ, WRITE, FaultDisk
 from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd
@@ -37,6 +40,20 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = {"first": "First Program", "second": "Second Program"}
+SLOW = 0.1
+# The desktop core may wait this long for a slow disk in one pass.
+SLOW_MS = 20
+
+
+class SlowDisk(FaultDisk):
+    """A disk without a cache of its own, for much data."""
+
+    def _serve(self, kind, offset, length, data):
+        if kind == READ:
+            return 0, os.pread(self.image.fileno(), length, offset)
+        if kind == WRITE:
+            os.pwrite(self.image.fileno(), data, offset)
+        return 0, b""
 
 
 def wait_for(what, ready, seconds=60, pause=0.02):
@@ -86,10 +103,25 @@ class Session:
         reply = self.desktop.post("/storage/vfs", dict(action="read", path=f"/vol1/{program}/report"))
         return dict(re.findall(r"(\w+)=(\w+)", reply.get("text", ""))) if reply["ok"] else {}
 
-    def start(self, program, limit=None):
+    def slowly(self, what, disk, limit, work, seconds):
+        """Do this work with a slow disk. The desktop core must not wait for the disk."""
+        self.longest_ms()
+        before, disk.delay = disk.delayed, SLOW
+        value = work()
+        time.sleep(seconds)
+        pause = self.desktop.get("/desktop/pause")
+        disk.delay = 0
+        waited, longest = pause["disk_us"] / 1000, pause["longest_us"] / 1000
+        print(f"  {what} with {disk.delayed - before} slow requests: the desktop waited {waited:.1f} ms for the disk "
+              f"in one pass, longest pause {longest:.1f} ms", flush=True)
+        assert disk.delayed - before >= 2 and waited < SLOW_MS and longest < limit, pause
+        return value
+
+    def start(self, program, limit=None, during=lambda: None):
         """Start the program and check its memory. Return its report.
 
         `limit` is the longest allowed pause until its first picture, for a memory from the disk.
+        `during` runs while this memory comes from the disk.
         """
         before = self.report(program)
         self.longest_ms()
@@ -103,6 +135,7 @@ class Session:
 
         if limit:
             wait_for("progress", lambda: self.memory()["loading_percent"], 10)
+        during()
         wait_for("first picture", shown, 90)
         pause = self.longest_ms()
         print(f"  {program}: a picture after {time.monotonic() - began:.1f} s, longest pause {pause:.1f} ms", flush=True)
@@ -255,7 +288,7 @@ def third_boot(session, limit, report):
     print("PASS the program starts new after a power cut in the copy", flush=True)
 
 
-def little_memory(session, limit):
+def little_memory(session, limit, disk):
     surface, report = session.start("first")
     session.close("first", surface, limit)
     session.wait_saved(limit)
@@ -267,7 +300,8 @@ def little_memory(session, limit):
     session.close("second", surface, limit)
     session.wait_saved(limit)
     session.stop_start("first")
-    surface, again = session.start("first", limit)
+    surface, again = session.start(
+        "first", limit, lambda: session.slowly("a load", disk, limit, session.memory, 3))
     report = same(again, report)
     print("PASS the first program goes on from the disk, also after a cancelled start", flush=True)
     session.close("first", surface, limit)
@@ -283,6 +317,10 @@ def little_memory(session, limit):
     else:
         same(again, report)
     print(f"PASS a start during the copy with little memory. The memory was {'not ' * told}enough", flush=True)
+    assert session.memory()["store"]["slots"], session.memory()
+    session.slowly("a removal of all copies", disk, limit, lambda: session.desktop.client.delete("/vm/snapshots"), 1)
+    assert not session.memory()["store"]["slots"], session.memory()
+    print("PASS the desktop goes on while the disk is slow", flush=True)
 
 
 def main():
@@ -321,10 +359,10 @@ def main():
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
 
-        def boot(name, case, *more, memory=16384):
+        def boot(name, case, *more, memory=16384, disk=tmp / "data.img"):
             print(f"--- {name}", flush=True)
             try:
-                return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", volumes=[tmp / "homes.img"], memory_mib=memory, cpus=8,
+                return probe(tmp, tmp / "esp.img", model_disk=disk, volumes=[tmp / "homes.img"], memory_mib=memory, cpus=8,
                              exercise=lambda port: case(Session(port, tmp / "serial.log", args.capture), *more))
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
@@ -333,7 +371,9 @@ def main():
         if store:
             report = boot("second", second_boot, args.limit, report)
             boot("third", third_boot, args.limit, report)
-            boot("little", little_memory, args.limit, memory=args.little)
+            disk = SlowDisk(tmp / "data.img", tmp / "disk")
+            boot("little", little_memory, args.limit, disk, memory=args.little, disk=disk.uri)
+            disk.close()
     print("PASS CLOSE COPY")
 
 

@@ -21,7 +21,7 @@ mod sync;
 #[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
 mod vm_snapshot_store;
 use vm_snapshot_store::{
-    Expected, delete_slot, forget, load_percent, load_snapshot, reset_probe, save, status_json, step_prefetch,
+    Expected, delete_slot, load_percent, load_snapshot, reset_probe, save, status_json, step_prefetch,
 };
 
 const MIB: usize = 1 << 20;
@@ -64,6 +64,10 @@ struct Disk {
     removed: Vec<String>,
     /// The time for a read of one chunk.
     read_ns: u64,
+    /// The disk read so many bytes of chunks.
+    read_bytes: usize,
+    /// The disk gives no answer now.
+    silent: bool,
     now: u64,
     /// Simulated storage-service state for `/cranos/snapshots.img` auto-creation tests.
     svc_enabled: bool,
@@ -110,6 +114,8 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     unreadable: 0,
     removed: Vec::new(),
     read_ns: 0,
+    read_bytes: 0,
+    silent: false,
     now: 0,
     svc_enabled: false,
     svc_running: false,
@@ -448,32 +454,23 @@ mod nvme {
         pub fn check(&self) -> Result<()> {
             if self.0 == disk().resets { Ok(()) } else { Err("the disk was reset") }
         }
-        pub fn read(&self, at: u64, dst: &mut [u8]) -> Result<()> {
+        fn read(&self, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {
             self.check()?;
             let mut disk = disk();
             disk.end_command();
-            if disk.broken.contains(&at) {
-                disk.resets += disk.broken_resets as usize;
-                return Err("the NVMe controller is in recovery");
+            let mut data = Vec::new();
+            for &(at, len) in ranges {
+                if disk.broken.iter().any(|place| (at..at + len as u64).contains(place)) {
+                    disk.resets += disk.broken_resets as usize;
+                    return Err("the NVMe controller is in recovery");
+                }
+                if len >= super::MIB / 2 {
+                    disk.now += disk.read_ns * len as u64 / (2 * super::MIB as u64);
+                    disk.read_bytes += len;
+                }
+                data.extend_from_slice(&disk.data[at as usize..at as usize + len]);
             }
-            if dst.len() == 2 * super::MIB {
-                disk.now += disk.read_ns;
-            }
-            dst.copy_from_slice(&disk.data[at as usize..at as usize + dst.len()]);
-            Ok(())
-        }
-        pub fn read_phys(&self, at: u64, dst: u64, len: usize) -> Result<()> {
-            self.read(at, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) })
-        }
-        pub fn write(&mut self, at: u64, src: &[u8]) -> Result<()> {
-            self.submit(Some(vec![(at, src.to_vec())]))?;
-            disk().end_command();
-            Ok(())
-        }
-        pub fn flush(&mut self) -> Result<()> {
-            self.submit(None)?;
-            disk().end_command();
-            Ok(())
+            Ok(data)
         }
         fn submit(&self, command: super::Command) -> Result<()> {
             self.check()?;
@@ -514,9 +511,27 @@ mod nvme {
         }
     }
 
-    /// The first poll gives the command to the drive. The answer comes after a poll of the driver.
-    pub struct Job(OpenDisk, super::Command, Option<Result<()>>);
+    enum Work {
+        Read(Vec<(u64, usize)>),
+        /// A write or a flush.
+        Change(super::Command),
+    }
+
+    /// The first poll gives the command to the drive. The answer of a change comes after a poll of the
+    /// driver. The answer of a read comes at once when the caller waits for it.
+    pub struct Job {
+        disk: OpenDisk,
+        work: Option<Work>,
+        sent: Option<Result<Vec<u8>>>,
+        waits: bool,
+    }
     impl Job {
+        fn new(disk: OpenDisk, work: Work) -> Self {
+            Self { disk, work: Some(work), sent: None, waits: true }
+        }
+        pub fn read(disk: OpenDisk, ranges: Vec<(u64, usize)>) -> Self {
+            Self::new(disk, Work::Read(ranges))
+        }
         pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, data: Vec<u8>) -> Self {
             let (mut data, mut parts) = (&data[..], Vec::new());
             for (at, len) in ranges {
@@ -524,26 +539,48 @@ mod nvme {
                 parts.push((at, part.to_vec()));
                 data = rest;
             }
-            Self(disk, Some(parts), None)
+            Self::new(disk, Work::Change(Some(parts)))
         }
         pub fn flush(disk: OpenDisk) -> Self {
-            Self(disk, None, None)
+            Self::new(disk, Work::Change(None))
         }
         pub fn without_wait(self) -> Self {
-            self
+            Self { waits: false, ..self }
         }
         pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
-            let Some(submitted) = self.2.take() else {
-                self.2 = Some(self.0.submit(self.1.take()));
-                return None;
-            };
-            let result = submitted.and_then(|()| self.0.check()).map(|()| Vec::new());
-            if result.is_ok() && disk().in_flight.is_some() {
-                self.2 = Some(submitted);
+            let first = self.work.is_some();
+            let mut later = first && !self.waits;
+            match self.work.take() {
+                Some(Work::Read(ranges)) => self.sent = Some(self.disk.read(&ranges)),
+                Some(Work::Change(command)) => {
+                    self.sent = Some(self.disk.submit(command).map(|()| Vec::new()));
+                    later = true;
+                }
+                None => {}
+            }
+            let mut model = disk();
+            if model.silent {
+                // The driver gives a slow disk 1 ms, then 50 us in each later turn.
+                model.now += if !self.waits { 0 } else if first { 1_000_000 } else { 50_000 };
+                later = true;
+            } else if !first {
+                model.end_command();
+            }
+            let answer = self.sent.take()?;
+            if later || answer.is_ok() && model.in_flight.is_some() {
+                self.sent = Some(answer);
                 return None;
             }
-            Some((self.0, result))
+            drop(model);
+            Some((self.disk, self.disk.check().and(answer)))
         }
+    }
+}
+
+mod read_later {
+    pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
+        cranos_runtime::checkpoint().await;
+        reader()
     }
 }
 
@@ -637,6 +674,21 @@ fn save_large(key: &str, fill: u8, chunks: usize) -> Result<(), ()> {
     save::is_saved(key).then_some(()).ok_or(())
 }
 
+/// Runs the main loop until the work of a start ends.
+fn wait<T>(work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        match work.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(result) => return result,
+            std::task::Poll::Pending => drop(pass()),
+        }
+    }
+}
+
+fn forget(key: &str) -> bool {
+    wait(vm_snapshot_store::forget(key))
+}
+
 /// The first byte of a saved snapshot. The store has checked its SHA-256.
 fn load(key: &str) -> Option<u8> {
     let mut start = begin_start(key);
@@ -681,7 +733,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
     disk.broken_resets = false;
-    (disk.unreadable, disk.read_ns) = (0, 0);
+    (disk.unreadable, disk.read_ns, disk.read_bytes, disk.silent) = (0, 0, 0, false);
     disk.removed.clear();
     disk.cached.clear();
     disk.svc_enabled = false;
@@ -1189,6 +1241,100 @@ fn a_program_continues_only_after_the_disk_lost_its_copy() {
     reset_probe();
     disk().open_error = Some("NVMe command timeout");
     assert!(!forget("one"));
+}
+
+/// Runs the turns of the desktop while the disk gives no answer. Each turn must stay short.
+fn without_an_answer(mut turn: impl FnMut()) {
+    disk().silent = true;
+    for _ in 0..50 {
+        let began = disk().now;
+        turn();
+        let took = disk().now - began;
+        assert!(took < 1_200_000, "the desktop waited {took} ns for the disk");
+    }
+    disk().silent = false;
+}
+
+#[test]
+fn a_disk_without_an_answer_never_stops_the_desktop() {
+    let _lock = boot();
+    save_large("one", 1, 6).unwrap();
+    save("two", 2).unwrap();
+    save("three", 3).unwrap();
+    restart();
+    // The index, then the memory after the boot.
+    without_an_answer(|| drop(step_prefetch()));
+    assert!(status_json().contains("\"mounted\":false") && cached().is_empty());
+    while cached().is_empty() {
+        idle(1);
+    }
+    without_an_answer(|| drop(step_prefetch()));
+    // A start takes over this memory.
+    let mut start = begin_start("one");
+    without_an_answer(|| assert!(start.pass().is_none()));
+    let memory = loop {
+        if let Some(memory) = start.pass() {
+            break memory;
+        }
+    };
+    assert_eq!((memory, disk().unreadable), (Some(1), 0));
+    // The start waits until no power cut can bring its old memory back.
+    let mut removal = Box::pin(vm_snapshot_store::forget("one"));
+    let mut poll = || {
+        nvme::background::poll();
+        removal.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    };
+    without_an_answer(|| assert!(poll().is_pending()));
+    // A person removes another program. The desktop does not wait.
+    without_an_answer(|| {
+        delete_slot("two");
+    });
+    assert!(save::holds_eject(true) && entries_in(&disk().flushed).iter().any(|slot| slot.app_key == "two"));
+    while poll().is_pending() {}
+    while pass() {}
+    power_cut(|_, _| false);
+    assert_eq!([load("one"), load("two"), load("three")], [None, None, Some(3)]);
+}
+
+#[test]
+fn a_start_that_ends_during_a_removal_leaves_a_true_index() {
+    for polls in 1..8 {
+        let _lock = boot();
+        save("one", 1).unwrap();
+        save("two", 2).unwrap();
+        let mut removal = Box::pin(vm_snapshot_store::forget("one"));
+        for _ in 0..polls {
+            let _ = removal.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        }
+        drop(removal);
+        // The next start of the same program must not trust the index in the RAM.
+        assert!(forget("one"));
+        power_cut(|_, _| false);
+        assert_eq!((load("one"), load("two")), (None, Some(2)), "after {polls} polls");
+    }
+}
+
+#[test]
+fn a_start_reads_its_memory_a_second_time_after_an_error() {
+    for stays in [false, true] {
+        let _lock = boot();
+        save_large("one", 1, 6).unwrap();
+        let mut start = begin_start("one");
+        assert!(start.pass().is_none());
+        disk().broken = (START + 6 * MIB as u64..START + 16 * MIB as u64).step_by(4096).collect();
+        disk().broken_resets = true;
+        let resets = disk().resets;
+        let memory = loop {
+            if let Some(memory) = start.pass() {
+                break memory;
+            }
+            if !stays && disk().resets > resets {
+                disk().broken.clear();
+            }
+        };
+        assert_eq!(memory, (!stays).then_some(1));
+        assert_eq!((disk().resets - resets, disk().unreadable), (1 + usize::from(stays), usize::from(stays)));
+    }
 }
 
 #[test]

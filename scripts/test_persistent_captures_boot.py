@@ -301,13 +301,15 @@ def main() -> None:
                 start = time.monotonic()
                 worker = threading.Thread(target=shoot)
                 worker.start()
-                waits, passes = [], []
-                while worker.is_alive():
-                    pause = req_json("/desktop/pause")
+                waits, passes, ended = [], [], False
+                while not ended:
+                    # The last look comes after the answer. A pass counts only when it is over.
+                    ended = not worker.is_alive()
+                    took = time.monotonic() - start
+                    time.sleep(0.05)
+                    pause = req_json("/desktop/pause", timeout=120)
                     waits.append(pause["disk_us"] / 1000)
                     passes.append(pause["longest_us"] / 1000)
-                    time.sleep(0.05)
-                took = time.monotonic() - start
                 shot = shots[-1]
                 assert shot["persisted"] and hashlib.sha256(req_bytes(shot["url"])).digest(), shot
                 print(f"  {name} disk: saved after {took:.1f} s, longest wait for the disk {max(waits):.1f} ms, "

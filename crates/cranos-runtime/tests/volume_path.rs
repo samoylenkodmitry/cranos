@@ -12,6 +12,8 @@ fn only_the_whole_first_part_names_a_volume() {
         ("/ntfs12/Users", Some("ntfs")),
         ("/exfat0/a", Some("exfat")),
         ("/iso1/boot", Some("iso")),
+        ("/usb12/Photos", Some("usb")),
+        ("/usbstick", None),
         ("/database/data0", None),
         ("/ramdisk", None),
         ("/espresso/esp0", None),

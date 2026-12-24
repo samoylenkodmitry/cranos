@@ -180,6 +180,13 @@ fn bulk_vfs_decodes_1mib_reads_and_scoped_mounts_isolate_subtrees() {
             is_root: false,
         })
     );
+    let stick = parse_host_path("/usb12/Photos").unwrap();
+    assert_eq!(stick, HostVfsTarget::Usb { path: String::from("/usb12/Photos"), is_root: false });
+    assert_eq!(stick.service_path(), Some(("usb12".into(), "/Photos".into())));
+    let root = parse_host_path("/usb12/").unwrap();
+    assert_eq!(join_host_subpath(&root, &["Photos"]), Ok(stick));
+    assert_eq!(root.service_path(), Some(("usb12".into(), "/".into())));
+    assert_eq!(parse_host_path("/usbstick/a"), Err(STATUS_ENOENT));
 
     let mounts = vec![ContainerMount {
         alias: String::from("steamwin"),

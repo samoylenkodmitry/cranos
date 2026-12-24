@@ -3175,6 +3175,9 @@ impl VmExecState<'_> {
                         } else {
                             u64::MAX
                         };
+                        if val == 0 {
+                            self.window_presents = self.window_presents.saturating_add(1);
+                        }
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -3891,7 +3894,7 @@ unsafe fn run_guest_64_ex(
 
 struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
-    storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+    storage_service: Option<Vec<cranos_runtime::storage_service::LeasedPartitionSlot>>,
     snapshot_capture: Option<String>,
     smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
@@ -4240,8 +4243,8 @@ async unsafe fn run_guest_sliced_ex(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
-    if let Some((generation, ref slots)) = storage_service {
-        mmio_bus.attach_storage_partitions(generation, slots);
+    if let Some(ref slots) = storage_service {
+        mmio_bus.attach_storage_partitions(slots);
     }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
@@ -5803,6 +5806,7 @@ pub async fn run_installed_with_handoff(
                 Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                     len: f.size(),
                     channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                    waits: false,
                 },
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
@@ -6260,6 +6264,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: false,
             },
             None,
             Some((
@@ -6280,6 +6285,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
             crate::svm_mmio::BlkBacking::ApProxy {
                 len: blk_ro_file.size(),
                 channel: &AP_GPU_BLK_CHANNEL,
+                waits: true,
             },
             Some((ap_apic_id, blk_ro_file)),
             None,
@@ -6435,6 +6441,10 @@ fn workspace_files(
     })
 }
 
+/// The guest tools of this kernel. A program guest takes them over the copies in its image.
+pub static GUEST_TOOLS: cranos_runtime::guest_tools::GuestTools =
+    cranos_runtime::guest_tools::GuestTools::new(include_bytes!(env!("CRANOS_GUEST_TOOLS_FILE")));
+
 #[allow(clippy::too_many_arguments)]
 async fn workspace_job_ex(
     kernel_path: &str,
@@ -6455,7 +6465,12 @@ async fn workspace_job_ex(
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_vm_boot_asset(kernel_path, MAX_BZIMAGE_BYTES).await?;
-    let (initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
+    let (mut initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
+    let is_template = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key.starts_with("base:"));
+    // A build job has no programs. It keeps the files of its image.
+    if (window.is_some() || is_template) && !GUEST_TOOLS.is_empty() {
+        initrd = alloc::sync::Arc::new(GUEST_TOOLS.append_to(&initrd));
+    }
     let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
     crate::kprintln!(
         "[guest-boot-ms] role=app kernel={} assets_ms={} kernel_cached={} initrd_cached={}",
@@ -6469,8 +6484,11 @@ async fn workspace_job_ex(
         _ => None,
     };
     if let Some(cfg) = &smp_snapshot_capture {
-        let current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
-        if !cfg.image.capture_after_open(current, cfg.app_key.starts_with("base:"))? {
+        let mut current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
+        if is_template {
+            current = current.map(|image| image.with_tools(&GUEST_TOOLS));
+        }
+        if !cfg.image.capture_after_open(current, is_template)? {
             smp_snapshot_capture = None;
         }
     }
@@ -6573,6 +6591,7 @@ async fn workspace_job_ex(
             Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                 len: f.size(),
                 channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
+                waits: false,
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
@@ -6982,7 +7001,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 write_desc(gbase, 0x30000, 0, 0x33000, 16, 1, 1);
                 write_desc(gbase, 0x30000, 1, 0x34000, 512, 3, 2);
                 write_desc(gbase, 0x30000, 2, 0x35000, 1, 2, 0);
-                // Block OUT request for sector 0 (head 3, must return UNSUPP = 3).
+                // Block OUT request for sector 0 (head 3, must return UNSUPP = 2).
                 wr_u32(gbase, 0x33040, 1);
                 wr_u64(gbase, 0x33048, 0);
                 wr_u8(gbase, 0x35001, 0xFF);
@@ -7013,7 +7032,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
         && tx_used == 1
         && blk_used == 2
         && blk_st_in == 0
-        && blk_st_out == 3
+        && blk_st_out == 2
         && r.virtio_blk_reads == 1
         && r.virtio_blk_writes_rejected == 1
         && r.virtio_notifies == 3
@@ -7917,7 +7936,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             None,
             RunGuestExtras {
                 demand_premap: initrd_premap,
-                storage_service: Some((generation, slots)),
+                storage_service: Some(slots),
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,
@@ -7955,7 +7974,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let ws_files = [(".cmd.sh", script.as_bytes())];
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
-        image: snapshot_image,
+        image: snapshot_image.with_tools(&GUEST_TOOLS),
         copies: true,
     });
     let _ = workspace_job_ex(

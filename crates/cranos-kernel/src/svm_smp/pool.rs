@@ -107,6 +107,11 @@ pub(super) fn needs_worker(now: u64) -> bool {
     POOL_RUNNABLE.load(Ordering::Relaxed) > 0 || now >= POOL_NEXT_DEADLINE.load(Ordering::Relaxed)
 }
 
+/// A vCPU of a guest runs or waits for a core now. A guest that sleeps does not count.
+pub fn guests_run() -> bool {
+    POOL_TOTAL_WORKERS.load(Ordering::Acquire) > 0 && with_pool(|inner| inner.sched.has_work())
+}
+
 #[inline]
 pub(super) fn is_worker_draining_fast(ap_idx: usize) -> bool {
     ap_idx < MAX_POOL_APS && POOL_WORKER_DRAINING[ap_idx].load(Ordering::Acquire)

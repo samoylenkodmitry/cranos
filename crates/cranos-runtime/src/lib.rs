@@ -37,6 +37,7 @@ pub mod venus_bridge;
 pub mod vfs_bridge;
 pub mod video_meter;
 pub mod virtio_balloon;
+pub mod virtio_blk;
 pub mod virtual_e1000;
 pub mod virtual_nvme;
 pub mod virtual_pci;
@@ -54,6 +55,7 @@ pub mod guest_memory;
 pub mod guest_net;
 pub mod guest_request;
 pub mod guest_tcp;
+pub mod guest_tools;
 pub mod guest_user;
 pub mod hid_mouse;
 pub mod home_mark;
@@ -76,6 +78,7 @@ pub mod linux_app;
     feature = "math-shims"
 ))]
 mod math;
+pub mod memory_check;
 pub mod mp_table;
 pub mod net_iface;
 pub mod net_tasks;

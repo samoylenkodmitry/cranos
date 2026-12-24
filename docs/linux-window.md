@@ -183,7 +183,8 @@ The `--parallel --shared` test keeps the dedicated XCalc open while Chrome and a
 One home folder is open in one guest at a time. Two guests cannot see the file locks of each other.
 
 - The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
-- An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered window to the top.
+- An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered program to the top.
+- On this screen the X11 bridge does the work of a window manager for the [keyboard](../scripts/linux_app/x11_front.h). Only the window in front gets the keys. A new window comes to the front. A click chooses the window below the pointer. A dialog stays with its program. After the end of a window the keys go to the window that had them before. A program behind another one cannot take the keyboard with `XSetInputFocus`. A program that grabs the whole keyboard of the X server still gets each key. X11 programs that share one Xwayland window on the graphics card do not have these rules yet.
 - The close control of the window keeps the memory of the guest with all its applications. The next launch of one application brings the guest back as it was, also after a restart. An application that did not run then starts in it.
 - CranOS cannot keep the guest while an application starts or ends. The close waits for it. After its limit it asks the applications to end.
 - Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.

@@ -236,6 +236,7 @@ The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot 
 | Gap | Rule | Point |
 | --- | --- | --- |
 | The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
+| CranOS prepares a program before the click only after an install through CranOS or a first start by a person. It skips programs with granted folders, a headset or a graphics card of their own. Such a first start took about 0.6 s for a calculator and 3.6 s for Wine Notepad in the emulator. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
 | CranOS prepares Windows 11 again after each power-on, because the copy lies only in the RAM. A click before the end of this work waits. The changes of a container are gone after its last program closes. Only one Windows container runs at a time. | 3, 4, 5 | 102 |
 | Apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |

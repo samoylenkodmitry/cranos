@@ -589,29 +589,7 @@ class Image:
         for sub in ("cards", "pcm", "ctl"):
             if Path("/usr/share/alsa/" + sub).is_dir():
                 self.directory("/usr/share/alsa/" + sub)
-        self.write("etc/asound.conf", """pcm.cranvr_dmix {
-    type dmix
-    ipc_key 48000
-    ipc_key_add_uid false
-    ipc_perm 0666
-    slave {
-        pcm "hw:Loopback,0,0"
-        format S16_LE
-        rate 48000
-        channels 2
-        period_size 240
-        buffer_size 960
-    }
-}
-pcm.!default {
-    type plug
-    slave.pcm "cranvr_dmix"
-}
-ctl.!default {
-    type hw
-    card Loopback
-}
-""")
+        self.put(HERE / "asound.conf", "etc/asound.conf", overwrite=True)
         self.write("etc/cran-vr-audio", "1\n")
         self.write("etc/cran-audio-v1", "1\n")
 

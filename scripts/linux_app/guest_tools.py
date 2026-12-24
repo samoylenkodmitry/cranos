@@ -35,7 +35,8 @@ COMMANDS = ("chroot", "insmod", "rm", "umount")
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
 GIO = "usr/lib/libgio-2.0.so.0"
-DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS, "cranos_look": GIO}
+DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS, "cranos_look": GIO,
+           "vr_audio": "vr_audio"}
 # Each file of the image with its source. An image without the last entry does not get the file.
 SCRIPTS = {
     "launch.sh": ("launch.sh", "launch.sh"),
@@ -47,8 +48,13 @@ SCRIPTS = {
 }
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
-# launch.sh gives this file to an image with the font settings of an earlier builder.
-TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh"), "cranos/bus.conf": ("bus.conf", BUS)}
+# launch.sh gives the first file to an image with the font settings of an earlier builder. The last one
+# has the settings of ALSA for the programs of a guest with sound.
+TEXTS = {
+    "cranos/fonts.conf": ("fonts.conf", "launch.sh"),
+    "cranos/bus.conf": ("bus.conf", BUS),
+    "etc/asound.conf": ("asound.conf", "vr_audio"),
+}
 # A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
 # of CranOS for links.
 LINKS = {
@@ -129,6 +135,7 @@ def compile_tools(temp):
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
     build_look(temp, FLAGS)
+    run("cc", *FLAGS, "-Wl,--as-needed", "vr_audio.c", "-o", temp / "vr_audio", "-lasound")
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:

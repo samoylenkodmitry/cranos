@@ -583,8 +583,7 @@ static void place_windows(Display *d, Window root, int w, int h,
         XFree(children);
 }
 
-// Shows the lowest window. A window manager must do this itself, because it
-// decides the order and the keyboard focus of its windows.
+// Asks a window manager for the lowest window. It decides the order and the keyboard focus of its windows.
 static void next_window(Display *d, Window root) {
     Atom type = None;
     int format = 0;
@@ -611,7 +610,7 @@ static void next_window(Display *d, Window root) {
         if (!XGetWindowAttributes(d, children[i], &attr) || !is_app_window(&attr))
             continue;
         XRaiseWindow(d, children[i]);
-        // Without a window manager the keys go to the window below the pointer.
+        // This window manager has no list. The keys can go to the window below the pointer.
         XWarpPointer(d, None, children[i], 0, 0, 0, 0, attr.width / 2, attr.height / 2);
         break;
     }
@@ -643,6 +642,8 @@ static void ask_window_to_close(Display *d, Window w) {
 static int same_program(Display *d, Window a, Window b) {
     return !((a ^ b) & ~((_XPrivDisplay)d)->private4);
 }
+
+#include "x11_front.h"
 
 static int program_takes_close_request(Display *d, Window w, const Window *windows, unsigned long n) {
     for (unsigned long i = 0; i < n; ++i)
@@ -865,6 +866,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     c.has_damage = XDamageQueryExtension(d, &damage_event, &damage_error);
     c.damage = c.has_damage ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
     int started = 0, dirty = 1, moved = 1, resize_present = 0;
+    struct x11_front front;
+    if (!front_open(&front))
+        return 2;
     unsigned idle = 0;
     c.copy = XCreatePixmap(d, root, c.w, c.h, (unsigned)DefaultDepth(d, 0));
     XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
@@ -924,7 +928,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         if (moved) {
             moved = 0;
             place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
+            XFlush(d);
         }
+        front_tick(&front, probe_clock() / 1000000);
 #ifndef CRANOS_X11_TEST
         const uint64_t now_ms = probe_clock() / 1000000;
         xclip_tick(d, &xclip, now_ms);
@@ -1026,15 +1032,20 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pending_rh = 0;
                 }
                 if (a < c.w && b < c.h)
-                    XTestFakeMotionEvent(d, 0, (int)a, (int)b, 0);
+                    XTestFakeMotionEvent(front.d, 0, (int)a, (int)b, 0);
                 break;
             case 2:
-                if (a == 272)
-                    XTestFakeButtonEvent(d, 1, pressed = !!b, 0);
+                if (a != 272)
+                    break;
+                pressed = !!b;
+                if (pressed)
+                    front_press(&front, 1);
+                else
+                    XTestFakeButtonEvent(front.d, 1, False, 0);
                 break;
             case 3:
                 if (a < 248)
-                    XTestFakeKeyEvent(d, a + 8, keys[a + 8] = !!b, 0);
+                    front_key(&front, a + 8, keys[a + 8] = !!b);
                 break;
             case CRANOS_EV_KEYBOARD:
                 set_keyboard(d, a, b, layouts);
@@ -1042,8 +1053,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 4:
                 if (a >= 4 && a <= 7 && b <= 32) {
                     for (unsigned i = 0; i < b; ++i) {
-                        XTestFakeButtonEvent(d, a, True, 0);
-                        XTestFakeButtonEvent(d, a, False, 0);
+                        XTestFakeButtonEvent(front.d, a, True, 0);
+                        XTestFakeButtonEvent(front.d, a, False, 0);
                     }
                 }
                 break;
@@ -1056,17 +1067,18 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 6:
                 if (!a) {
                     if (pressed)
-                        XTestFakeButtonEvent(d, 1, 0, 0);
+                        XTestFakeButtonEvent(front.d, 1, False, 0);
                     pressed = 0;
                     for (int i = 8; i < 256; ++i)
                         if (keys[i])
-                            XTestFakeKeyEvent(d, i, keys[i] = 0, 0);
+                            front_key(&front, (unsigned)i, keys[i] = 0);
                 }
                 break;
             case 8:
-                if (b)
-                    next_window(d, root);
-                else if (ctl_fifo) {
+                if (b) {
+                    if (!front_next(&front))
+                        next_window(d, root);
+                } else if (ctl_fifo) {
                     int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {
                         char msg[32];
@@ -1088,7 +1100,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 }
                 break;
             }
-            XFlush(d);
+            // The next key uses the other connection. The server must know this event before it.
+            XSync(d, False);
+            XFlush(front.d);
             probe_flush(&probe);
         }
     }

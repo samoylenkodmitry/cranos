@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """Count the wakes of the cores while five Linux programs do nothing.
 
-A sixth program asks a web server for a page after each pause and tells how long it waited. The host
-needs KVM with nested AMD SVM. The image comes from scripts/linux_app/build.py with --calculator,
---web and --audio.
+A sixth program sends each packet of a server back, after a pause and in a series. The host needs KVM
+with nested AMD SVM. The image comes from scripts/linux_app/build.py with --calculator, --web and
+--audio.
 """
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 from cranos_ctl import CranosClient
@@ -28,52 +27,30 @@ from test_task_boot import probe
 IDLE = 5
 SERVER = "9.9.9.5"  # A guest can reach a public address only. The test runs in a network of its own.
 CALCULATOR = "exec /usr/bin/xcalc -geometry 540x580+285+60"
-APPS = {"calc": CALCULATOR, "pages": f"/mnt/pages {SERVER} &\n{CALCULATOR}"}
-# Each page after a pause of three seconds, then a series of pages. The next request names the result.
-PAGES = r"""
+APPS = {"calc": CALCULATOR, "echo": f"/mnt/echo {SERVER} &\n{CALCULATOR}"}
+# One connection for all packets. The network of the emulator needs up to 200 ms for a new connection.
+ECHO = r"""
 #include <arpa/inet.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
-static double now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
-static double page(const char *server, const char *path) {
-    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(80)};
-    char text[256];
-    double start = now();
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    inet_pton(AF_INET, server, &to.sin_addr);
-    if (s < 0 || connect(s, (struct sockaddr *)&to, sizeof(to))) {
-        if (s >= 0) close(s);
-        return -1;
-    }
-    int n = snprintf(text, sizeof(text), "GET %s HTTP/1.0\r\n\r\n", path);
-    if (write(s, text, n) != n) n = -1;
-    while (n > 0) n = read(s, text, sizeof(text));
-    close(s);
-    return n < 0 ? -1 : now() - start;
-}
 int main(int argc, char **argv) {
-    char path[64] = "/first";
-    if (argc != 2) return 1;
-    while (page(argv[1], path) < 0) sleep(1);
-    for (;;) {
-        for (int i = 0; i < 5; i++) {
-            sleep(3);
-            snprintf(path, sizeof(path), "/pause?%.2f", page(argv[1], path));
-        }
-        double start = now();
-        for (int i = 0; i < 20; i++) page(argv[1], "/series");
-        snprintf(path, sizeof(path), "/twenty?%.2f", now() - start);
-        page(argv[1], path);
-        snprintf(path, sizeof(path), "/again");
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(80)};
+    char text[64];
+    int on = 1, s;
+    ssize_t n;
+    if (argc != 2 || inet_pton(AF_INET, argv[1], &to.sin_addr) != 1) return 1;
+    while ((s = socket(AF_INET, SOCK_STREAM, 0)) >= 0 && connect(s, (struct sockaddr *)&to, sizeof(to))) {
+        close(s);
+        sleep(1);
     }
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    while ((n = read(s, text, sizeof(text))) > 0)
+        if (write(s, text, n) != n) return 1;
+    return 0;
 }
 """
+
+
 def enter_network():
     """Start this script again in a network of its own. The address of the server exists only there."""
     if os.environ.get("CRANOS_TEST_NETWORK") != "1":
@@ -83,33 +60,35 @@ def enter_network():
     subprocess.run(["ip", "address", "add", f"{SERVER}/32", "dev", "lo"], check=True)
 
 
-def serve():
-    """Answer each page and return the list of the requested paths."""
-    paths = []
+def echoes(server):
+    """Send packets to the guest. Return the times to their echo in ms, after a pause and in a series."""
+    guest, _ = server.accept()
+    guest.settimeout(20)
+    guest.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-    class Pages(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+    def echo():
+        start = time.monotonic()
+        guest.sendall(b"packet")
+        assert guest.recv(64) == b"packet", "the guest ended the connection"
+        return (time.monotonic() - start) * 1000
 
-        def do_GET(self):
-            paths.append(self.path)
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
+    def after(pause):
+        time.sleep(pause)
+        return echo()
 
-    server = ThreadingHTTPServer((SERVER, 80), Pages)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return paths
+    with guest:
+        echo()
+        # The pauses differ, so the packets meet each part of a period of the guest.
+        return [after(3 + i / 300) for i in range(12)], [echo() for _ in range(500)]
 
 
 def fixture(tmp, source):
     # Never edit the original installation.
     image = tmp / "desktop.img"
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", "-x", "c", "-", "-o", tmp / "pages"],
-                   input=PAGES, text=True, check=True)
-    commands = ["write pages /pages", "sif /pages mode 0100755"]
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", "-x", "c", "-", "-o", tmp / "echo"],
+                   input=ECHO, text=True, check=True)
+    commands = ["write echo /echo", "sif /echo mode 0100755"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
         commands += [f"rm /apps/{name}.sh", f"write {name}.sh /apps/{name}.sh", f"sif /apps/{name}.sh mode 0100755"]
@@ -138,12 +117,9 @@ def rates(d, seconds):
             if value != before.get(key, 0)}
 
 
-def times(paths, name):
-    return [float(path.split("?")[1]) for path in paths if path.startswith(f"/{name}?")]
-
-
 def exercise(port, tmp, seconds):
-    paths = serve()
+    server = socket.create_server((SERVER, 80))
+    server.settimeout(100)
     d = Desktop(CranosClient("127.0.0.1", port), tmp)
     for _ in range(IDLE):
         start_entry(d, 0)
@@ -152,11 +128,8 @@ def exercise(port, tmp, seconds):
     idle = rates(d, seconds)
     print(f"{IDLE} idle programs, changes per second: {json.dumps(idle)}", flush=True)
     start_entry(d, 1)
-    end = time.monotonic() + 100
-    while len(times(paths, "twenty")) < 3:
-        assert time.monotonic() < end, "the guest gets no pages"
-        time.sleep(1)
-    return idle, times(paths, "pause"), times(paths, "twenty")
+    with server:
+        return idle, *echoes(server)
 
 
 def main():
@@ -174,7 +147,7 @@ def main():
         tmp = Path(directory)
         image = fixture(tmp, args.image)
         build_gpt_ext4_disk(str(image), str(tmp / "data.img"), str(tmp / "root"), kernel=args.kernel)
-        (tmp / "LINUX.CFG").write_text("desktop calc+audio+web Calculator\ndesktop pages+audio+web Pages\n")
+        (tmp / "LINUX.CFG").write_text("desktop calc+audio+web Calculator\ndesktop echo+audio+web Echo\n")
         build_image(str(args.efi), str(tmp / "esp.img"), None,
                     extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
@@ -185,8 +158,10 @@ def main():
         finally:
             if args.log:
                 shutil.copy(tmp / "serial.log", args.log)
-    print(f"a page after a pause of 3 s: {statistics.median(pauses):.1f} ms, longest {max(pauses):.1f} ms")
-    print(f"20 pages in a row: {statistics.median(series):.0f} ms, all {[round(value) for value in series]}")
+    for name, values in (("after a pause of 3 s", pauses), ("in a series", series)):
+        values.sort()
+        print(f"echo of a packet {name}: median {statistics.median(values):.1f} ms, "
+              f"90 % {values[len(values) * 9 // 10]:.1f} ms, longest {values[-1]:.1f} ms")
     if args.only_measure:
         return
     # Measured in an emulator with 8 processors, each program with sound and network:
@@ -197,7 +172,7 @@ def main():
     print(f"{calls:.0f} calls per second from one idle program, {moves:.2f} moves to another core for one halt")
     assert calls < 1000, "an idle program asks CranOS too often"
     assert moves < 0.25, "a virtual CPU goes to another core too often"
-    print(f"PASS {IDLE} idle programs and pages after a pause")
+    print(f"PASS {IDLE} idle programs and the echo of each packet")
 
 
 if __name__ == "__main__":

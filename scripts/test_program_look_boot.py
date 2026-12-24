@@ -76,6 +76,7 @@ for state in CONT STOP CONT STOP; do
 done
 kill -CONT $look
 kill $program
+exit 3
 """
 
 
@@ -130,7 +131,7 @@ def sleeps(d, session, index, name):
 
 
 def measure(d, index, log_path):
-    """The log gets the text of a program when it ends."""
+    """The log gets the text of a program that ends with an error."""
     start_entry(d, index)
     wait_windows(d, "the measured program", lambda found: found, timeout=300)
     lines = wait_until(lambda: (text := log_path.read_text(errors="replace")).count("WAKES STOP") >= 2 and text.splitlines(),

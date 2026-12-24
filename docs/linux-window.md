@@ -342,6 +342,37 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
 
+### Guest tests on GitHub
+
+The workflow [Guest test](../.github/workflows/guest-test.yml) runs one test with real Linux programs in CranOS on a GitHub runner. It starts only by hand. The branch can have no pull request.
+
+```sh
+gh workflow run guest-test.yml -f branch=my-branch -f test=test_guest_windows_boot.py
+gh run list --workflow guest-test.yml --limit 1
+gh run download RUN_ID --dir result
+```
+
+The workflow builds the EFI from the branch. A second run of the same commit takes the EFI of the first one. The results are the output of the test, the log of CranOS and the pictures. GitHub keeps them for three days.
+
+| Path for the arguments | Content |
+| :--- | :--- |
+| `dist/cranos.efi` | EFI of the branch |
+| `guest/desktop.img` | Image with the GTK 3 and GTK 4 demos, KeePassXC, Firefox and Chromium. The folder `guest` serves as `--bundle`. |
+| `guest/vmlinuz`, `guest/CRANOSBL.CPO` | Guest kernel `linux-lts` of Arch Linux and the initial file system from the branch |
+| `result/` | Everything in this folder comes back as a result. |
+
+The default arguments are `--efi dist/cranos.efi --kernel guest/vmlinuz --initrd guest/CRANOSBL.CPO --bundle guest --capture result/pictures`. Another test gets its own arguments with `-f args='...'`. Spaces separate the arguments, and quotes have no meaning.
+
+The image comes from a cache. The source of `main` builds a new one each week. A test of the image builder needs another way.
+
+CranOS starts guests only on an AMD processor with SVM. A runner has AMD or Intel by chance. A job on Intel ends after some seconds, and the workflow starts it again at most four times. At most four runs work at a time. The next ones wait.
+
+These runs are emulator results. They cannot do the following:
+
+- They measure no times, because CranOS and its guests run inside of a virtual machine of GitHub.
+- They have no graphics card. A program draws with the processor. A test must start the display server with `--no-vulkan --drm /dev/null`, as `test_guest_windows_boot.py` does.
+- They have 4 processors and 15 GB of memory for everything.
+
 
 ## Steam VR through the CranOS host
 

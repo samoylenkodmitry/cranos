@@ -210,7 +210,7 @@ fn a_reader_opens_a_stick_for_reading_after_a_fault() {
 fn some_sticks_stay_closed_for_changes() {
     let guid = [9; 16];
     let mut sticks = Sticks::new();
-    let mut closed = |vol: &str, sticks: &mut Sticks, word: &str| {
+    let closed = |vol: &str, sticks: &mut Sticks, word: &str| {
         let why = sticks.closed(vol).expect(word);
         assert!(why.contains(word) && why.contains("PHOTOS"), "{why}");
         assert_eq!(sticks.open_for_changes(vol), Err(why));

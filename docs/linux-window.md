@@ -123,13 +123,14 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 
 - A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
+- The start scripts can call a command that an image from an early builder lacks, for example `chroot`. The archive has [these commands](../scripts/linux_app/cranos_commands.c), and `launch.sh` looks for a command in the image first. A [host test](../scripts/linux_app/test_script_commands.py) reads the scripts. It fails for a command that neither the first images nor the archive have. A new command for a script goes into the archive.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.
 
-The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start.
+The archive needs a compiler for x86-64 Linux, so `scripts/build.sh` makes it on Linux only. An EFI from another system has no tools, and each image then uses its own. The CI run of a pull request has the archive as the artifact `guest-tools`. The [boot test](../scripts/test_guest_tools_boot.py) starts one disk with two sets of tools and with a set that does not start. Its image has none of the commands from the archive.
 
 ## Speaker output
 

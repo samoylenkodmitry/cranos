@@ -68,6 +68,7 @@ fn NoticeBody(notice: NoticeText, lines: usize) {
                         );
                     }
                     if let Some(show) = show_files.clone() {
+                        Spacer(Modifier::empty().height(space::XS));
                         PushButton(format!("notice:files:{id}"), "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
                     }
                 },
@@ -111,7 +112,7 @@ pub fn banner_height(notice: &NoticeText) -> f32 {
         .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
         .sum();
     let lines = wrapped.min(BANNER_LINES) + usize::from(!notice.title.is_empty());
-    let button = if notice.show_files.is_some() { metric::CONTROL_H + 2.0 } else { 0.0 };
+    let button = if notice.show_files.is_some() { metric::CONTROL_H + space::XS + 4.0 } else { 0.0 };
     let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
 }

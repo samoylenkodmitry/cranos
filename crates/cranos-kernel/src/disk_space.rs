@@ -12,7 +12,7 @@ use cranos_runtime::disk_space::DiskSpace;
 use cranos_runtime::snapshot_store_init::format_size_human;
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vfs_bridge::{OP_STATFS, STATUS_OK};
+use cranos_runtime::vfs_bridge::{OP_STATFS, STATUS_OK, VfsStatFs};
 
 use crate::cpu::now_nanos;
 use crate::shell_ui::Shared;
@@ -102,7 +102,7 @@ fn look(now: u64) -> Option<(String, u64, u64)> {
         return None;
     }
     if let Some(vol) = look.left.pop() {
-        let ticket = storage_bridge::submit_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, b"/".to_vec()).ok()?;
+        let ticket = storage_bridge::submit_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, format!("/{vol}").into_bytes()).ok()?;
         look.open = Some((vol, ticket));
     } else if now >= look.next_ns && storage_bridge::is_service_ready() && WRITTEN.swap(false, Ordering::Relaxed) {
         look.next_ns = now + LOOK_NS;
@@ -112,7 +112,6 @@ fn look(now: u64) -> Option<(String, u64, u64)> {
 }
 
 fn space(reply: &VfsMessage) -> Option<(u64, u64)> {
-    let field = |at: usize| Some(u64::from_le_bytes(reply.payload.get(at..at + 8)?.try_into().ok()?));
-    let (blocks, free, block) = (field(0)?, field(16)?, field(40)?);
-    (reply.status == STATUS_OK).then(|| (free.saturating_mul(block), blocks.saturating_mul(block)))
+    let disk = VfsStatFs::from_le_bytes(&reply.payload).filter(|_| reply.status == STATUS_OK)?;
+    Some((disk.bavail.saturating_mul(disk.bsize), disk.blocks.saturating_mul(disk.bsize)))
 }

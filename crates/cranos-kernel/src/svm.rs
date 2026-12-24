@@ -2084,6 +2084,8 @@ impl Uart16550 {
 
 enum PciPassthroughMode<'a> {
     BareMetal(&'a [crate::iommu::PciFuncInfo]),
+    /// The guest can also reset the card. See [`TestCard::WithReset`].
+    BareMetalWithReset(&'a [crate::iommu::PciFuncInfo]),
     Synthetic(Vec<cranos_runtime::pci_passthrough::PassthroughFuncSpec>),
 }
 
@@ -4087,7 +4089,7 @@ async unsafe fn run_guest_sliced_ex(
     // runtime (unless NVIDIA console preservation is verified), and FLR teardown, then restores
     // only after `iommu_guard` completes FLR without quarantine and physical BAR1 is verified.
     let bare_metal_func0 = match pci_passthrough {
-        Some(PciPassthroughMode::BareMetal(funcs)) => {
+        Some(PciPassthroughMode::BareMetal(funcs) | PciPassthroughMode::BareMetalWithReset(funcs)) => {
             funcs.iter().copied().find(|f| f.func == 0).or_else(|| funcs.first().copied())
         }
         _ => None,
@@ -4161,12 +4163,18 @@ async unsafe fn run_guest_sliced_ex(
         Arc::new(GuestMemTable::linear(phys_base, ram_size))
     };
     let mut pci_rt = match (pci_passthrough, dynamic_npt.as_mut()) {
-        (Some(PciPassthroughMode::BareMetal(funcs)), Some(npt)) => {
+        (
+            Some(
+                mode @ (PciPassthroughMode::BareMetal(funcs) | PciPassthroughMode::BareMetalWithReset(funcs)),
+            ),
+            Some(npt),
+        ) => {
             if iommu_guard.is_none() {
                 return Err(String::from("bare-metal PCI passthrough requires an active AMD-Vi domain"));
             }
             Some(crate::pci_passthrough::GpuPassthroughRuntime::attach_bare_metal(
                 funcs,
+                matches!(mode, PciPassthroughMode::BareMetalWithReset(_)),
                 ram_size as u64,
                 npt,
                 || {},
@@ -5214,6 +5222,15 @@ fn json_escape_bytes(bytes: &[u8], limit: usize) -> String {
     out
 }
 
+/// The graphics card of a test guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestCard {
+    None,
+    Given,
+    /// The guest can reset the card, for the test of a driver that must survive the loss of its card.
+    WithReset,
+}
+
 /// Direct-boots a Linux x86-64 `bzImage` (with optional initramfs `initrd_path`) read-only
 /// from ext4 into `startup_64` (`0x0100_0200`) inside a disposable upper-arena AMD `SVM`
 /// micro-VM, captures `COM1` early console output, and reclaims 100% of guest RAM on return.
@@ -5224,8 +5241,10 @@ pub fn boot_linux_bzimage_from_ext4(
     mem_mib: usize,
     max_exits: u32,
     cmdline: Option<&str>,
-    gpu_passthrough: bool,
+    card: TestCard,
+    max_seconds: Option<u64>,
 ) -> Result<String, String> {
+    let gpu_passthrough = card != TestCard::None;
     let baseline = mem::vm_arena_used_bytes();
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
@@ -5320,11 +5339,15 @@ pub fn boot_linux_bzimage_from_ext4(
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
-                deadline_ns: None,
+                deadline_ns: max_seconds.map(|s| crate::cpu::now_nanos() + s.min(3600) * 1_000_000_000),
                 gpu_iommu: iommu_info.as_ref(),
                 pci_passthrough: passthrough_funcs
                     .as_deref()
-                    .map(PciPassthroughMode::BareMetal),
+                    .map(if card == TestCard::WithReset {
+                        PciPassthroughMode::BareMetalWithReset
+                    } else {
+                        PciPassthroughMode::BareMetal
+                    }),
                 gpu_service_ctrl: false,
                 direct_gpu: false,
                 dedicated_ap: None,

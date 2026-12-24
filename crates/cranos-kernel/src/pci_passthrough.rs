@@ -95,6 +95,7 @@ enum BackendKind {
 
 struct BareMetalPciBackend {
     allowed: Vec<PciAddress>,
+    may_reset: bool,
 }
 
 impl HostConfigBackend for BareMetalPciBackend {
@@ -102,6 +103,15 @@ impl HostConfigBackend for BareMetalPciBackend {
         if self.allowed.contains(&addr) {
             pci_write16(addr.bus, addr.dev, addr.func, 0x04, cmd);
         }
+    }
+
+    fn reset_function(&mut self, addr: PciAddress) -> bool {
+        if !self.may_reset || !self.allowed.contains(&addr) {
+            return false;
+        }
+        let result = crate::iommu::pcie_flr(addr.bus, addr.dev, addr.func);
+        crate::kprintln!("[pci-passthrough] the guest resets {addr:?}: {result:?}");
+        result.is_ok()
     }
 }
 
@@ -418,8 +428,11 @@ pub struct GpuPassthroughRuntime {
 impl GpuPassthroughRuntime {
     /// Attaches bare-metal host GPU functions (already isolated inside an active
     /// [`crate::iommu::GpuIsolationGuard`]) to `npt`, installing initial active BAR mappings.
+    ///
+    /// With `may_reset` the guest can reset its card. The memory of the card is then lost.
     pub fn attach_bare_metal(
         funcs: &[PciFuncInfo],
+        may_reset: bool,
         guest_ram_bytes: u64,
         npt: &mut NptTable,
         flush_tlb: impl FnMut(),
@@ -433,7 +446,7 @@ impl GpuPassthroughRuntime {
         let mut rt = match Self::from_specs(
             instance_id,
             specs,
-            BackendKind::BareMetal(BareMetalPciBackend { allowed }),
+            BackendKind::BareMetal(BareMetalPciBackend { allowed, may_reset }),
             true,
             guest_ram_bytes,
         ) {

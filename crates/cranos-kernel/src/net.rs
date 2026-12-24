@@ -3783,8 +3783,13 @@ impl NetStack {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(50_000);
             let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
-            let gpu_pt = query_param(path, "gpu_passthrough")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let wants = |name| query_param(path, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let card = match (wants("gpu_passthrough"), wants("gpu_reset")) {
+                (false, _) => crate::svm::TestCard::None,
+                (true, false) => crate::svm::TestCard::Given,
+                (true, true) => crate::svm::TestCard::WithReset,
+            };
+            let max_seconds = query_param(path, "max_seconds").and_then(|s| s.parse().ok());
             match crate::svm::boot_linux_bzimage_from_ext4(
                 &img_path,
                 initrd_path.as_deref(),
@@ -3792,7 +3797,8 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                card,
+                max_seconds,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {

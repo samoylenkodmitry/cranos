@@ -78,7 +78,7 @@ impl Disk for Esp {
         }
     }
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), &'static str> {
-        crate::fat32::write_file_safe(path, bytes).map(|_| ())
+        crate::fat32::save(path, bytes)
     }
 }
 

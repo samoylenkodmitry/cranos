@@ -1863,6 +1863,8 @@ impl NetStack {
         c.tx_buf.extend_from_slice(body);
         c.close_after_tx = true;
         c.rx_buf.clear();
+        let newest = crate::fat32::number();
+        c.waits_for_change = (newest > c.changes_before).then_some(newest);
         self.api_requests_served += 1;
         self.pump_tx(conn_idx);
     }
@@ -1966,6 +1968,21 @@ impl NetStack {
             return;
         }
 
+        // A remote caller can cut the power after the answer, so the change is on the disk before it.
+        if let Some(number) = self.api_conns[conn_idx].waits_for_change {
+            let c = &mut self.api_conns[conn_idx];
+            c.last_ns = now;
+            let Some(result) = crate::fat32::result(number) else { return };
+            c.waits_for_change = None;
+            if let Err(why) = result {
+                c.tx_buf.clear();
+                c.changes_before = number;
+                let body = format!("{{\"ok\":false,\"error\":\"the boot disk did not take the change ({why})\"}}\n");
+                self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                return;
+            }
+        }
+
         // Handle RTO retransmission if in-flight segments have not been ACKed within 180 ms
         let in_flight = self.api_conns[conn_idx].tx_sent.saturating_sub(self.api_conns[conn_idx].tx_acked);
         if in_flight > 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
@@ -2059,6 +2076,9 @@ impl NetStack {
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
         let path_base = path.split('?').next().unwrap_or(path);
+        // A question changes nothing. Its answer waits for no disk.
+        let is_question = matches!(method, "GET" | "HEAD" | "OPTIONS");
+        self.api_conns[conn_idx].changes_before = if is_question { u64::MAX } else { crate::fat32::number() };
 
         if method == "OPTIONS" {
             self.send_api_http_response(conn_idx, "204 No Content", "text/plain", "");
@@ -2563,8 +2583,10 @@ impl NetStack {
                 return;
             }
             let content = crate::tools::extract_json_str(body_part, "content").unwrap_or_default();
-            match crate::fat32::write_file_safe(&p, content.as_bytes()) {
-                Ok(msg) => {
+            // The answer leaves after the file is on the disk. See `waits_for_change`.
+            match crate::fat32::save(&p, content.as_bytes()) {
+                Ok(()) => {
+                    let msg = format!("wrote {} bytes to '{p}' with readback verified", content.len());
                     let body = format!("{{\"ok\":true,\"message\":\"{}\"}}\n", json_escape(&msg));
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }
@@ -4468,7 +4490,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/desktop/pause" {
-            let body = format!("{{\"longest_us\":{}}}\n", crate::pass_time::take_longest_us());
+            let ((longest, disk), saving) = (crate::pass_time::take_longest_us(), crate::fat32::is_saving());
+            let body = format!("{{\"longest_us\":{longest},\"disk_us\":{disk},\"saving\":{saving}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/snapshots" {
             let body = format!("{}\n", crate::vm_snapshot_host::status_json());

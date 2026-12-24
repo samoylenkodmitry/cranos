@@ -26,9 +26,19 @@ use crate::sync::SpinMutex;
 use crate::ui::UiShared;
 use crate::{ext4, live_window, ntfs, system_config, tools, vr_games};
 
-#[derive(Clone, Debug, Default)]
+/// What the disks have for the list of programs.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub images: Vec<ext4::DiscoveredContainerImage>,
+    windows_apps: Vec<AppRecord>,
+    /// Images of a managed Windows that CranOS can read.
+    windows_images: Vec<String>,
+    has_firmware: bool,
+}
+
+#[derive(Clone, Debug)]
 struct RegistryCache {
-    scanned: bool,
+    found: Option<Found>,
     profiles: Vec<ContainerProfile>,
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
@@ -36,7 +46,7 @@ struct RegistryCache {
 }
 
 static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
-    scanned: false,
+    found: None,
     profiles: Vec::new(),
     apps: Vec::new(),
     win11_vm_available: false,
@@ -120,16 +130,20 @@ fn normalize_windows_image_path(raw: &str) -> String {
     }
 }
 
-fn has_any_managed_windows_image(profiles: &[ContainerProfile]) -> bool {
+fn is_readable(image: &str) -> bool {
+    ext4::OpenFile::open(image).is_ok()
+}
+
+fn has_any_managed_windows_image(profiles: &[ContainerProfile], readable: &mut dyn FnMut(&str) -> bool) -> bool {
     for prof in profiles {
         if is_windows_vm_profile(prof) {
             let path = normalize_windows_image_path(&prof.image);
-            if ext4::OpenFile::open(&path).is_ok() {
+            if readable(&path) {
                 return true;
             }
         }
     }
-    ext4::OpenFile::open(DEFAULT_WIN11_IMAGE_PATH).is_ok()
+    readable(DEFAULT_WIN11_IMAGE_PATH)
 }
 
 fn pick_fresh_shared_windows_profile_id(profiles: &[ContainerProfile]) -> String {
@@ -155,16 +169,17 @@ fn pick_fresh_shared_windows_profile_id(profiles: &[ContainerProfile]) -> String
 /// Never probes physical host NVMe disks and never binds shared default apps to a dedicated image.
 fn managed_shared_windows_profile_source(
     profiles: &[ContainerProfile],
+    readable: &mut dyn FnMut(&str) -> bool,
 ) -> Option<(String, String, bool)> {
     for prof in profiles {
         if prof.shared && is_windows_vm_profile(prof) {
             let path = normalize_windows_image_path(&prof.image);
-            if ext4::OpenFile::open(&path).is_ok() {
+            if readable(&path) {
                 return Some((prof.id.clone(), path, false));
             }
         }
     }
-    if ext4::OpenFile::open(DEFAULT_WIN11_IMAGE_PATH).is_ok() {
+    if readable(DEFAULT_WIN11_IMAGE_PATH) {
         let fresh_id = pick_fresh_shared_windows_profile_id(profiles);
         return Some((fresh_id, String::from(DEFAULT_WIN11_IMAGE_PATH), true));
     }
@@ -173,7 +188,7 @@ fn managed_shared_windows_profile_source(
 
 fn detect_win11_vm_available() -> bool {
     let cfg = system_config::snapshot();
-    has_ovmf_firmware() && has_any_managed_windows_image(&cfg.profiles)
+    has_ovmf_firmware() && has_any_managed_windows_image(&cfg.profiles, &mut is_readable)
 }
 
 fn is_ignored_windows_exe(lower: &str) -> bool {
@@ -410,9 +425,45 @@ fn is_internal_container_program(prog: &str) -> bool {
         .any(|app| app.id.eq_ignore_ascii_case(prog))
 }
 
-/// Rescans Native, Linux/AUR container images, `LINUX.CFG`, and Windows NTFS applications,
-/// merging any user overrides persisted in `/esp/CRANCFG.DAT`.
-pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
+/// Reads the disks for the list of programs. It changes nothing, so it can run as a background look.
+pub fn find() -> Found {
+    let mut found = Found {
+        images: ext4::discover_container_images(),
+        windows_apps: discover_windows_apps(),
+        windows_images: Vec::new(),
+        has_firmware: has_ovmf_firmware(),
+    };
+    let mut windows_images = Vec::new();
+    list(&found, &mut |image| {
+        let readable = is_readable(image);
+        if readable {
+            windows_images.push(String::from(image));
+        }
+        readable
+    });
+    found.windows_images = windows_images;
+    found
+}
+
+/// Shows a new look at the disks. Returns the number of programs.
+pub fn show(found: Found) -> usize {
+    let list = list(&found, &mut |image| found.windows_images.iter().any(|known| known == image));
+    let programs = list.apps.len();
+    *CACHE.lock() = RegistryCache { found: Some(found), ..list };
+    programs
+}
+
+/// Takes the changes of the settings and of the catalog over. The programs in the images and on the
+/// Windows disks come from the last look at the disks. A new look starts and shows its result later.
+pub fn refresh() {
+    let known = CACHE.lock().found.clone();
+    show(known.unwrap_or_else(find));
+    crate::disk_look::start();
+}
+
+/// Merges the programs of CranOS, of the catalog, of the images and of Windows with the saved choices
+/// of the person.
+fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache {
     let catalog = live_window::catalog();
     let cfg = system_config::snapshot();
     let mut ids = LinuxIds::new(&cfg);
@@ -429,8 +480,8 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
     let mut program_types = Vec::new();
-    for mut img in ext4::discover_container_images() {
-        program_types.append(&mut img.program_types);
+    for img in &found.images {
+        program_types.extend(img.program_types.iter().cloned());
         let already_configured = profiles.iter().any(|p| p.image == img.image);
         if !already_configured && is_legacy_unconfigured_image(&img.image) {
             continue;
@@ -496,7 +547,7 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     // Register explicit shared managed Windows 11 profile + built-in guest programs ONLY when a
     // compatible shared managed Windows image exists on storage (never physical host disks, and
     // never binding both default guest programs onto a dedicated profile or stale profile ID).
-    if let Some((prof_id, img_path, needs_insert)) = managed_shared_windows_profile_source(&profiles) {
+    if let Some((prof_id, img_path, needs_insert)) = managed_shared_windows_profile_source(&profiles, readable) {
         if needs_insert {
             let mut prof = ContainerProfile::new_default(
                 prof_id.clone(),
@@ -528,40 +579,36 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
 
     // Auto-discover Windows Steam games and desktop apps from mounted NTFS volumes (strictly
     // `LinuxWine`; host NTFS paths are never routed into managed Windows 11 VM images).
-    for wa in discover_windows_apps() {
+    for wa in &found.windows_apps {
         if !merged_apps.iter().any(|a| a.id == wa.id) {
-            merged_apps.push(wa);
+            merged_apps.push(wa.clone());
         }
     }
 
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
-    let win11_ok = has_ovmf_firmware() && has_any_managed_windows_image(&profiles);
-    let mut cache = CACHE.lock();
-    cache.scanned = true;
-    cache.profiles = profiles.clone();
-    cache.apps = merged_apps.clone();
-    cache.win11_vm_available = win11_ok;
-    cache.program_types = program_types;
-    (profiles, merged_apps, win11_ok)
+    let win11_vm_available = found.has_firmware && has_any_managed_windows_image(&profiles, readable);
+    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types }
+}
+
+/// The desktop looks at the disks after its start. A use before the end of this look reads the disks at
+/// once. A reader beside the desktop has no answers for this scan and gets an empty list.
+fn look_first() {
+    if CACHE.lock().found.is_none() && !crate::read_later::is_reading() {
+        show(find());
+    }
 }
 
 pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
-    {
-        let c = CACHE.lock();
-        if c.scanned {
-            return (c.profiles.clone(), c.apps.clone(), c.win11_vm_available);
-        }
-    }
-    refresh()
+    look_first();
+    let c = CACHE.lock();
+    (c.profiles.clone(), c.apps.clone(), c.win11_vm_available)
 }
 
 /// Returns what the packages say about the files of the installed programs. The last scan of the
 /// images found it, so this reads no disk after the first call.
 pub fn program_types() -> Vec<ProgramTypes> {
-    if !CACHE.lock().scanned {
-        refresh();
-    }
+    look_first();
     CACHE.lock().program_types.clone()
 }
 

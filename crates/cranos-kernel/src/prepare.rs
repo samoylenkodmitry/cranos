@@ -23,7 +23,7 @@ use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::prepare::{Computer, Look, Pictures, Signs, order};
-use cranos_runtime::program_note::use_now;
+use cranos_runtime::program_note::{ProgramNote, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
 
@@ -146,6 +146,25 @@ pub fn click(entry: &Entry) -> Option<u64> {
     Some(job.surface)
 }
 
+/// The settings of a container as a number that is never 0. The name in the launcher is no setting.
+fn settings(entry: &Entry) -> u32 {
+    let mut unnamed = entry.clone();
+    unnamed.label = String::from("x");
+    let text = cranos_runtime::linux_app::format_catalog(&[unnamed]).unwrap_or_default();
+    text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)).max(1)
+}
+
+/// A prepared copy runs with the settings of its own start. After a change of the settings it is worthless.
+fn drop_changed(key: &str) {
+    let Some(now) = catalog().iter().find(|entry| crate::session_end::memory_name(entry) == key).map(settings) else {
+        return;
+    };
+    let changed = |note: &ProgramNote| note.key == key && note.settings != 0 && note.settings != now;
+    if copies::is_prepared(key) && store::notes().iter().any(changed) {
+        crate::session_end::delete_memory(key);
+    }
+}
+
 /// A person starts this program. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
     note_used(key);
@@ -163,6 +182,7 @@ pub async fn make_way(target: &Entry, key: &str) {
         }
         cranos_runtime::checkpoint().await;
     }
+    drop_changed(key);
     let prepared = copies::is_prepared(key);
     let mut started = STARTED.lock();
     started.retain(|(other, _)| other != key);
@@ -265,6 +285,7 @@ async fn next_program() -> Option<Candidate> {
             continue;
         }
         let key = crate::session_end::memory_name(entry);
+        drop_changed(&key);
         let disk = entry.disk();
         let image = crate::read_later::read_later(|| {
             crate::svm_mmio::GuestDiskFile::open(&disk).ok().and_then(|mut file| file.snapshot_image())
@@ -464,6 +485,8 @@ fn finish(job: &Job, now: u64) {
         now.saturating_sub(job.began_ns) / 1_000_000,
         snap.chunk_frames.len() * 2,
     );
+    let settings = settings(&job.entry);
+    store::change_note(&job.key, |note| note.settings = settings);
 }
 
 fn forget_try(key: &str) {

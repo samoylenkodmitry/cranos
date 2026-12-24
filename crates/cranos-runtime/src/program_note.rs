@@ -19,6 +19,8 @@ pub struct ProgramNote {
     pub prepared: bool,
     /// The build of CranOS that could not keep this version. Another build tries again. 0: none.
     pub refused: u32,
+    /// The settings of the container in its prepared copy. 0: unknown.
+    pub settings: u32,
     /// Rises with each start by a person. 0: never.
     pub used: u32,
 }
@@ -29,7 +31,7 @@ impl ProgramNote {
     }
 
     fn bytes(&self) -> usize {
-        1 + self.key.len() + 8 + 4 + 1 + 4 + 4
+        1 + self.key.len() + 8 + 4 + 1 + 4 + 4 + 4
     }
 }
 
@@ -75,6 +77,7 @@ pub fn encode(notes: &[ProgramNote], room: usize) -> Vec<u8> {
         out.extend_from_slice(&note.mib.to_le_bytes());
         out.push(if note.prepared { PREPARED } else { 0 });
         out.extend_from_slice(&note.refused.to_le_bytes());
+        out.extend_from_slice(&note.settings.to_le_bytes());
         out.extend_from_slice(&note.used.to_le_bytes());
     }
     out
@@ -101,6 +104,7 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
             let mib = u32::from_le_bytes(take(4)?.try_into().ok()?);
             let marks = take(1)?[0];
             let refused = u32::from_le_bytes(take(4)?.try_into().ok()?);
+            let settings = u32::from_le_bytes(take(4)?.try_into().ok()?);
             let used = u32::from_le_bytes(take(4)?.try_into().ok()?);
             Some(ProgramNote {
                 key: key.into(),
@@ -108,6 +112,7 @@ fn read(bytes: &[u8]) -> Option<Vec<ProgramNote>> {
                 mib,
                 prepared: marks & PREPARED != 0,
                 refused,
+                settings,
                 used,
             })
         })

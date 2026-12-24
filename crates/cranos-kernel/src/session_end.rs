@@ -222,7 +222,7 @@ fn forget_memory(name: &str) {
     delete_memory(name);
 }
 
-fn delete_memory(name: &str) {
+pub fn delete_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }

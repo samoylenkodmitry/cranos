@@ -31,7 +31,7 @@ fn full() -> SnapshotStoreIndex {
 #[test]
 fn the_index_keeps_its_notes() {
     let mut index = full();
-    change(&mut index.notes, "refused", |note| (note.version, note.refused) = (9, 5));
+    change(&mut index.notes, "refused", |note| (note.version, note.refused, note.settings) = (9, 5, 77));
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(read.slots, index.slots);
     let sorted = |index: &SnapshotStoreIndex| {

@@ -1778,7 +1778,7 @@ fn a_stopped_controller_ends_admin_log_early() {
     }
 }
 
-/// The bytes of a piece of the disk after the start.
+/// The bytes of a piece of the disk after the start. [`works_again`] changes the piece 0.
 fn is_piece(answer: &Answer, piece: usize) -> bool {
     let first = piece * BOUNCE / 4096;
     answer.bytes().len() == BOUNCE
@@ -1791,19 +1791,27 @@ fn stream() -> Stream {
     Stream::new(OpenDisk::new(0).unwrap())
 }
 
-/// Sends as many reads as the driver takes now. Read `i` asks for the piece `i % PIECES`.
+/// The piece of read `i` in [`send`].
+fn piece_of(i: usize) -> usize {
+    1 + i % (PIECES - 1)
+}
+
+/// Sends as many reads as the driver takes now.
 fn send(stream: &mut Stream, urgent: bool) -> Vec<Ticket> {
     let mut tickets = Vec::new();
-    while let Some(ticket) = stream.read(((tickets.len() % PIECES) * BOUNCE) as u64, BOUNCE, urgent).unwrap() {
+    while let Some(ticket) = stream.read((piece_of(tickets.len()) * BOUNCE) as u64, BOUNCE, urgent).unwrap() {
         tickets.push(ticket);
         assert!(tickets.len() <= 32, "the driver takes requests without an end");
     }
+    // The device sees the last command.
+    device().tick();
     tickets
 }
 
 /// The time goes on, and the desktop polls the driver.
 fn pass(ms: u64) {
-    for _ in 0..ms {
+    let end = device().now + ms * MS;
+    while device().now < end {
         background::poll();
         device().now += MS;
         device().tick();
@@ -1842,7 +1850,7 @@ fn many_reads_run_at_one_time_and_end_in_any_order() {
     }
     background::poll();
     for (i, ticket) in tickets.iter_mut().enumerate() {
-        assert!(is_piece(&ticket.poll().unwrap().unwrap(), i % PIECES), "read {i}");
+        assert!(is_piece(&ticket.poll().unwrap().unwrap(), piece_of(i)), "read {i}");
     }
     assert_eq!((device().resets, device().events.len()), (0, 0));
     drop(tickets);
@@ -1875,7 +1883,7 @@ fn a_failed_read_leaves_the_other_ones() {
     device().answer(4, 0);
     background::poll();
     assert_eq!(tickets[4].poll().unwrap().map(|_| ()), Err("NVMe command failed"));
-    assert!(is_piece(&tickets[5].poll().unwrap().unwrap(), 5));
+    assert!(is_piece(&tickets[5].poll().unwrap().unwrap(), piece_of(5)));
     assert!(tickets[6].poll().is_none());
     assert_eq!(device().events, []);
 }
@@ -1909,7 +1917,7 @@ fn a_core_that_reads_an_answer_keeps_its_buffer() {
         device().answer(0, 0);
     }
     pass(3);
-    assert!(is_piece(&kept, 3), "a later read writes into the buffer of an answer");
+    assert!(is_piece(&kept, piece_of(3)), "a later read writes into the buffer of an answer");
     drop((kept, next));
     background::poll();
     assert_eq!(send(&mut self::stream(), true).len(), PLACES);
@@ -1931,7 +1939,7 @@ fn a_cancelled_load_leaves_its_buffers_to_the_drive() {
         device().answer(0, 0);
     }
     background::poll();
-    assert!(is_piece(&tickets[0].poll().unwrap().unwrap(), 0), "a late answer reaches another load");
+    assert!(is_piece(&tickets[0].poll().unwrap().unwrap(), piece_of(0)), "a late answer reaches another load");
     assert_eq!((device().resets, device().events.len()), (0, 0));
 }
 
@@ -1970,8 +1978,9 @@ fn an_abort_ends_one_lost_read_of_many() {
     let mut tickets = send(&mut stream, true);
     while device().waiting.len() > 1 {
         device().answer(1, 0);
-        pass(400);
+        pass(300);
     }
+    pass(600);
     // Each answer of an older command starts the time again. The first one was the oldest all the time.
     all_failed(&mut tickets[..1], "NVMe command timeout");
     pass(10);
@@ -2068,7 +2077,7 @@ fn one_after_the_other() {
         assert!(device().waiting.is_empty(), "a controller without a second queue got a command in it");
         background::poll();
         if let Some(answer) = tickets[0].poll() {
-            assert!(is_piece(&answer.unwrap(), 0));
+            assert!(is_piece(&answer.unwrap(), piece_of(0)));
             drop(tickets);
             assert_eq!(send(&mut stream, true).len(), 1);
             return works_again();
@@ -2111,7 +2120,7 @@ fn a_prefetch_leaves_the_drive_to_a_guest_but_never_stops() {
         assert_eq!(read_page(3), Ok(4));
         device().answer(0, 0);
         background::poll();
-        assert!(is_piece(&one[0].poll().unwrap().unwrap(), 0));
+        assert!(is_piece(&one[0].poll().unwrap().unwrap(), piece_of(0)));
     }
 }
 

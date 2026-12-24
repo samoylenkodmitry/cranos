@@ -43,6 +43,13 @@ while True:
 """
 
 
+def is_spoiled(wrote, read):
+    """The process outside reads a byte, clears the bit and writes the byte. CranOS can write between
+    these steps. Then the whole byte is old, and the bit is 0 in any case."""
+    byte = 0xff << BIT // 8 * 8
+    return wrote != read and (wrote ^ read) & ~byte == 0 and read & 1 << BIT == 0
+
+
 def place(address):
     return address if address < LOW else address - (4 << 30) + LOW
 
@@ -159,7 +166,7 @@ def run(args, tmp, ram):
         text = log()
         for word in WORDS:
             wrote, read = re.search(rf"wrong word at {word:#x}: wrote (\w+), read (\w+)", text).groups()
-            assert int(read, 16) == int(wrote, 16) & ~(1 << BIT) != int(wrote, 16), (wrote, read)
+            assert is_spoiled(int(wrote, 16), int(read, 16)), (wrote, read)
         found = re.findall(r"page \w+ is bad, .*", text)
         print(found, flush=True)
         assert len(found) == 2, found

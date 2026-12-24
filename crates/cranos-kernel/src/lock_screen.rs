@@ -348,7 +348,8 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
             if let Some(name) = view.field {
                 let dots = "•".repeat(view.letters);
                 let cursor = Some(TextEdit::at_end(&dots));
-                TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), || {});
+                let nothing = cranos_shell::text_mouse::OnEdit::new(|_| {});
+                TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), nothing);
             }
             // The line keeps its place, so nothing moves when a message appears.
             let message = if view.busy { "Checking…".into() } else { view.message.clone() };

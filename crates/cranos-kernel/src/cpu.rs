@@ -3,6 +3,7 @@ use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::clock_rate::{self, Clock, Rate, Reading};
+use cranos_runtime::session_end::Goal;
 
 use crate::kprintln;
 use crate::serial::{inb, outb};
@@ -449,32 +450,74 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
     (hz, source)
 }
 
-/// Quiesces all PCIe DMA controllers, restores auto fan control, and triggers
-/// a firmware-sanctioned platform reset (ACPI FADT `RESET_REG`, PCI `0xCF9`, `i8042`, triple fault).
+/// Restarts after a fault, or for a caller that does not wait for programs. It ejects the volumes,
+/// stops all devices and resets the computer.
 pub fn reboot() -> ! {
     // Guard against re-entrancy if a fault triggers reboot mid-teardown.
     if !REBOOTING.swap(true, Ordering::AcqRel) {
         crate::storage_bridge::unmount_before_restart();
-        crate::wifi::shutdown_for_reboot();
-        crate::net::shutdown_for_reboot();
-        crate::hda::shutdown();
-        crate::nvgpu::shutdown_if_active();
-        crate::xhci::shutdown();
-        crate::ahci::shutdown();
-        crate::nvme::shutdown();
-        crate::power::restore_auto_fans();
-        if let Some((space, addr, val)) = crate::acpi::fadt_reset_info() {
-            kprintln!(
-                "[reboot] DMA quiesced; reset via ACPI FADT space={} addr={:#x} val={:#x}",
-                space,
-                addr,
-                val
-            );
-        } else {
-            kprintln!("[reboot] DMA quiesced; reset via PCI 0xCF9");
-        }
-        busy_wait_us(5_000);
+        stop_devices();
     }
+    reset()
+}
+
+/// Restarts the computer or turns it off after [`crate::session_end`] has ended the session.
+pub fn finish(goal: Goal) -> ! {
+    let plan = match goal {
+        Goal::Restart { entry: Some(id) } => {
+            match crate::forensics::set_uefi_boot_next(id) {
+                Ok(()) => kprintln!("[reboot] UEFI BootNext={id:04X} programmed"),
+                Err(why) => kprintln!("[reboot] UEFI BootNext={id:04X} skipped ({why})"),
+            }
+            None
+        }
+        Goal::Restart { entry: None } => None,
+        Goal::PowerOff => crate::acpi::power_off_plan(),
+    };
+    let by_hand = goal == Goal::PowerOff && plan.is_none();
+    if by_hand {
+        crate::fb::diag_panic_banner(OFF_BY_HAND);
+    }
+    if !REBOOTING.swap(true, Ordering::AcqRel) {
+        stop_devices();
+    }
+    if goal != Goal::PowerOff {
+        reset()
+    }
+    if let Some(plan) = plan {
+        kprintln!("[reboot] power off");
+        crate::acpi::power_off(plan);
+        crate::fb::diag_panic_banner(OFF_BY_HAND);
+    }
+    kprintln!("[reboot] {OFF_BY_HAND}");
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
+const OFF_BY_HAND: &str = "Everything is saved.\nHold the power button to turn the computer off.";
+
+/// Stops all controllers with DMA and gives the fans back to the firmware.
+fn stop_devices() {
+    crate::wifi::shutdown_for_reboot();
+    crate::net::shutdown_for_reboot();
+    crate::hda::shutdown();
+    crate::nvgpu::shutdown_if_active();
+    crate::xhci::shutdown();
+    crate::ahci::shutdown();
+    crate::nvme::shutdown();
+    crate::power::restore_auto_fans();
+}
+
+/// Triggers a reset by the firmware (ACPI FADT `RESET_REG`), PCI `0xCF9`, `i8042` or a triple fault.
+fn reset() -> ! {
+    match crate::acpi::fadt_reset_info() {
+        Some((space, addr, val)) => {
+            kprintln!("[reboot] DMA quiesced; reset via ACPI FADT space={space} addr={addr:#x} val={val:#x}");
+        }
+        None => kprintln!("[reboot] DMA quiesced; reset via PCI 0xCF9"),
+    }
+    busy_wait_us(5_000);
     unsafe {
         asm!("cli", options(nomem, nostack));
         // 1. Official ACPI FADT RESET_REG (matches Linux acpi_reboot(); fires vendor SMM/EC reset when present).

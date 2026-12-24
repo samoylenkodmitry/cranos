@@ -43,7 +43,7 @@ static Status query_tree(Display *d, Window root, Window *r, Window *p, Window *
     if (scans != 0) {
         int only_stable = scans == 2 || scans == 4;
         assert(reported_windows == (only_stable ? 1u : 2u));
-        assert(reported_flags == (SURFACE_META_LAYOUTS | (only_stable ? SURFACE_META_CSD : 0)));
+        assert(reported_flags == (SURFACE_META_ASKS | SURFACE_META_LAYOUTS | (only_stable ? SURFACE_META_CSD : 0)));
     }
     if (!victim)
         victim = window(100);
@@ -126,7 +126,32 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
             assert(ev.xclient.window == covered && ev.xclient.data.l[0] == 2);
             assert(ev.xclient.message_type == XInternAtom(client, "_NET_ACTIVE_WINDOW", False));
             puts("PASS the window manager gets the request for the lowest window");
-            exit(0);
+            // This program reads the close request of one of its two windows only.
+            XDeleteProperty(client, DefaultRootWindow(client),
+                            XInternAtom(client, "_NET_CLIENT_LIST_STACKING", False));
+            Atom close = XInternAtom(client, "WM_DELETE_WINDOW", False);
+            XSetWMProtocols(client, cover, &close, 1);
+            XSync(client, False);
+            ++switches;
+            return 9ULL << 48;
+        }
+        if (switches == 4) {
+            assert(XCheckTypedEvent(client, ClientMessage, &ev));
+            assert(ev.xclient.window == cover);
+            assert(ev.xclient.message_type == XInternAtom(client, "WM_PROTOCOLS", False));
+            assert((Atom)ev.xclient.data.l[0] == XInternAtom(client, "WM_DELETE_WINDOW", False));
+            assert(!XCheckTypedEvent(client, ClientMessage, &ev));
+            puts("PASS a close request goes to each window that takes it");
+            XDestroyWindow(client, covered);
+            XDestroyWindow(client, cover);
+            XSync(client, False);
+            ++switches;
+        }
+        if (switches == 5) {
+            if (reported_windows)
+                return 0; // The bridge reads the window list from time to time.
+            puts("PASS a program without a window is known to the host");
+            return 9ULL << 48 | 1ULL << 24;
         }
         ++switches;
         return 8ULL << 48 | 1;
@@ -148,5 +173,8 @@ int main(void) {
     XChangeProperty(client, DefaultRootWindow(client), XInternAtom(client, "_NET_SUPPORTING_WM_CHECK", False),
                     XA_WINDOW, 32, PropModeReplace, (const unsigned char *)&stable, 1);
     XSync(client, False);
-    return run_x11(NULL, NULL);
+    // No session listens here, so the last event ends the bridge.
+    int status = run_x11(NULL, NULL);
+    assert(!status && switches == 5);
+    return status;
 }

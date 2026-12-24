@@ -5,6 +5,9 @@ first  starts CranOS with an empty disk. It shows what a new user reads before t
 day    installs a browser, a second program in the same container and a package from the AUR. Then it
        types, copies, downloads, opens files, plays a sound, restarts and ends programs.
 full   starts from the disks of the case install and saves files until the disk is full.
+cold   starts from the disks of the case install, opens and closes one program and turns the computer off.
+       After the next power on it starts each installed program once. A start must fork a stored
+       container or a kept program. A cold start of Linux is a failure.
 old    starts one program of each --old image two times. Take images that an older CranOS made. A new
        CranOS must start them without a new install. Their homes are on an NTFS disk, as on a computer
        with Windows. A browser also starts with a very small window that its profile saved.
@@ -35,6 +38,7 @@ from make_usb_image import build_image
 from test_disk_faults_boot import Monitor
 from test_file_ops_boot import WINDOWS, write_disk
 from test_ext4_boot import build_gpt_ext4_disk
+from test_shell_boot import turns_off
 from test_task_boot import probe
 
 HERE = Path(__file__).resolve().parent
@@ -249,8 +253,8 @@ class Person:
 
         A second program of the same container comes into the window of the first one."""
         known, frames = self.sessions(), self.d.get("/vm/window").get("frames") or 0
-        began = time.monotonic()
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
+        began = time.monotonic()
 
         def drawn():
             text = self.message()
@@ -261,7 +265,7 @@ class Person:
             shared = any("," in text and entry["label"] in text.split(", ") for text in self.labels())
             return state["surface_id"] if shared and state["frames"] > frames else None
 
-        surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.3)
+        surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.05)
         self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
         time.sleep(6)
         self.steps.picture(entry["label"])
@@ -763,6 +767,66 @@ def old_programs(p):
                 p.end_all()
 
 
+def quiet(p, seconds=100, limit=1500):
+    """Wait until CranOS makes no container and writes no memory for some time. A person leaves the computer."""
+    marks = ("[base-pool]", "[warm-pool]", "[vm-snapshot-s", "[guest-boot-ms]")
+
+    def work():
+        saved = p.d.get("/vm/snapshots")
+        return (sum(line.startswith(marks) for line in p.log.read_text(errors="replace").splitlines()),
+                len(saved["saving"]), saved["loading_percent"])
+
+    began = changed = time.monotonic()
+    last = work()
+    while time.monotonic() - changed < seconds:
+        assert time.monotonic() - began < limit, f"CranOS still works after {limit} s: {last}"
+        time.sleep(2)
+        if (now := work()) != last:
+            last, changed = now, time.monotonic()
+    p.steps.note(f"quiet after {changed - began:.0f} s")
+
+
+def before_power_off(p):
+    """Open and close one of the installed programs. Nobody opens the others."""
+    steps, d = p.steps, p.d
+    rows = [row for row in p.kept["rows"] if row]
+    with steps("open and close one program"):
+        quiet(p)
+        p.start(rows[-1])
+        p.end_all()
+        quiet(p)
+    with steps("turn the computer off"):
+        d.press(tag="bar:system")
+        d.press(tag="menu:shutdown")
+        point = d.center(d.control(tag="restart:confirm", clickable=True))
+        steps.picture("question")
+        turns_off(d.client, p.log, lambda: d.click(point))
+
+
+def after_power_on(p):
+    """Start each installed program once. The log names the source of its container."""
+    steps, d = p.steps, p.d
+    with steps("turn the computer on"):
+        d.client.post_json("/storage/service/start", {}, timeout=60)
+        wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
+        quiet(p)
+        stored = [s["name"] for s in d.get("/vm/snapshots")["snapshots"]]
+        steps.note(f"stored: {stored}")
+    for entry in [row for row in p.kept["rows"] if row]:
+        with steps(f"first start of {entry['label']} after the power on", needs=["turn the computer on"]):
+            steps.ready()
+            at = len(p.log.read_text(errors="replace"))
+            p.start(entry)
+            text = p.log.read_text(errors="replace")[at:]
+            forks = re.findall(r"\[vm-snapshot\] forked '(base|app):([^'/~]+)", text)
+            source = next(({"base": "stored container", "app": "kept program"}[kind] for kind, image in forks
+                           if image == entry["image"]), "cold")
+            seconds = steps.numbers[f"start of {entry['label']}"]
+            steps.note(f"{entry['label']}: {source}, {seconds} s to the first window")
+            p.end_all()
+            assert source != "cold", f"Linux started for this click, {seconds} s to the first window"
+
+
 def save_size(p, home, width, height):
     """Change the size of the main window in the profile of Firefox. Firefox opens with it."""
     bases = [home + base for base in ("/.mozilla/firefox", "/.config/mozilla/firefox")]
@@ -937,6 +1001,15 @@ def boot(case, args):
         if case == "first":
             seed = tmp / "empty.txt"
             seed.write_text("\n")
+        elif case == "old":
+            # The programs start without a new pkgbuilder.img beside them.
+            seed = tmp / "room.img"
+            subprocess.run(["truncate", "-s", f"{args.room}G", seed], check=True)
+            files.update({f"/cranos/{path.name}": path for path, _ in args.old})
+            # The first volume with NTFS is the small one at the end of the test disk.
+            homes = "/ntfs1/homes" if windows else "/vol0/homes"
+            catalog = "".join(f"{path.stem} {program}+web+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
+                              for path, program in args.old)
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -945,13 +1018,7 @@ def boot(case, args):
             files["/docs/work-day.html"] = HERE / "work_day_page.html"
             (tmp / "note.txt").write_text(NOTE)
             files["/docs/note.txt"] = tmp / "note.txt"
-            if case == "old":
-                files.update({f"/cranos/{path.name}": path for path, _ in args.old})
-                # The first volume with NTFS is the small one at the end of the test disk.
-                homes = "/ntfs1/homes" if windows else "/vol0/homes"
-                catalog += "".join(f"{path.stem} {program}+web+home=dir:{homes}/{path.stem}-{program} Old {program}\n"
-                                   for path, program in args.old)
-            elif args.image:
+            if args.image:
                 files["/cranos/desktop.img"] = test_image(tmp, args.image)
                 catalog += ("desktop refuses+home=dir:/vol0/homes/refuses Refuses\n"
                             "desktop crash+audio+home=dir:/vol0/homes/crash Crash\n"
@@ -979,14 +1046,23 @@ def boot(case, args):
         endpoint, record = tmp / "monitor", folder / "sound.wav"
         folder.mkdir(parents=True, exist_ok=True)
 
-        def exercise(port):
+        if case == "cold" and not kept:
+            raise SystemExit("the case cold needs the disks of the case install in --keep")
+        turns = {"cold": [before_power_off, after_power_on]}.get(case, [None])
+        steps = None
+
+        def exercise(port, turn):
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(60)
                 sock.connect(str(endpoint))
                 with sock.makefile("rb") as stream:
                     person = Person(port, args, folder, tmp / "serial.log", token, Monitor(sock, stream))
                     person.kept = kept
-                    if case == "install":
+                    if steps:  # The same table goes on after a power off.
+                        steps.desktop, person.steps = person.d, steps
+                    if turn:
+                        turn(person)
+                    elif case == "install":
                         kept.update(rows=installs(person))
                         kept["catalog"] = person.d.client.get("/esp/read?path=/EFI/CRANOS/LINUX.CFG")[0].decode()
                         time.sleep(40)  # The end of the emulator is a power cut for the disks.
@@ -999,10 +1075,16 @@ def boot(case, args):
                     return person.steps
 
         try:
-            return probe(tmp, esp, model_disk=disk, volumes=[windows] if windows else [],
-                         memory_mib=8192 if case == "first" else 20480, cpus=8,
-                         allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
-                         extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"], exercise=exercise)
+            for number, turn in enumerate(turns):
+                endpoint.unlink(missing_ok=True)
+                steps = probe(tmp, esp, model_disk=disk, volumes=[windows] if windows else [],
+                              memory_mib=8192 if case == "first" else 20480, cpus=8,
+                              allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
+                              extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"],
+                              exercise=lambda port, turn=turn: exercise(port, turn))
+                if number + 1 < len(turns):
+                    shutil.copyfile(tmp / "serial.log", folder / f"serial-{number + 1}.log")
+            return steps
         finally:
             shutil.copyfile(tmp / "serial.log", folder / "serial.log")
             if case == "install" and kept:
@@ -1018,7 +1100,7 @@ def main():
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
     parser.add_argument("--image", type=Path,
                         help="desktop.img from linux_app/build.py --audio, for the hanging program")
-    parser.add_argument("--case", choices=("first", "install", "day", "full", "old"), action="append",
+    parser.add_argument("--case", choices=("first", "install", "day", "full", "cold", "old"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path,
                         help="folder with the disks of the case install. A second install adds the missing programs")
@@ -1034,10 +1116,10 @@ def main():
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     args = parser.parse_args()
     cases = args.case or ["first", "day"]
-    if cases != ["first"] and not args.builder:
-        parser.error("the cases install and day need --builder")
-    if {"install", "full"} & set(cases) and not args.keep:
-        parser.error("the cases install and full need --keep")
+    if not {"first", "old"} >= set(cases) and not args.builder:
+        parser.error("the other cases than first and old need --builder")
+    if {"install", "full", "cold"} & set(cases) and not args.keep:
+        parser.error("the cases install, full and cold need --keep")
     if "old" in cases and not args.old:
         parser.error("the case old needs --old")
     results = [boot(case, args) for case in cases]
@@ -1047,6 +1129,8 @@ def main():
             last.not_tested("a program with the graphics card, because the emulator has none and the installer got no for it")
         if "chrome" in args.aur:
             last.not_tested(f"pages in {args.aur}, because it asks a person to accept its terms first")
+    if "cold" not in cases and {"day", "install"} & set(cases):
+        last.not_tested("the first click after a power on, see --case cold")
     if cases != ["first"] and "old" not in cases:
         last.not_tested("programs and homes from an older CranOS, see --case old")
     print("\n".join(steps.table() for steps in results), flush=True)

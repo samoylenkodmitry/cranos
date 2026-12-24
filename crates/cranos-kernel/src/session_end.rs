@@ -202,6 +202,13 @@ pub fn memory_name(entry: &Entry) -> String {
     app_slot(&container_key(entry), home.as_deref())
 }
 
+/// The same name for a start without the saved home.
+pub fn temporary_memory_name(entry: &Entry) -> String {
+    let mut entry = entry.clone();
+    (entry.home, entry.home_dir) = (None, None);
+    memory_name(&entry)
+}
+
 pub fn forget_memory(name: &str) {
     let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
     let _ = crate::vm_snapshot_store::delete_slot(name);

@@ -17,7 +17,7 @@ image: another image of the programs lies on the disk.
 missing: the disk with the memory is not there, with both answers of the person.
 layout: another CranOS has another GUEST_LAYOUT. It must run no copy. Give it with --other-layout.
 older: the copies come from a CranOS without this number. The next one starts the closed programs new and
-  leaves the home as it was. Give the old one with --older.
+  says so. The home stays as it was. Give the old one with --older.
 newer: another CranOS with the same number goes on with the copies. Give it with --newer.
 
 It needs the same tools as test_guest_windows_boot.py."""
@@ -37,11 +37,12 @@ from make_usb_image import build_image
 from test_close_boot import Person
 from test_pooled_vfs_boot import build_storage_initrd
 from test_ext4_boot import build_gpt_ext4_disk
-from test_guest_windows_boot import START, build_desktop, wait_windows, windows
+from test_guest_windows_boot import START, add_files, build_desktop, wait_windows, windows
 from test_shell_boot import turns_off
 from test_task_boot import probe
 from test_uefi_vm_boot import build_ext4_with_files
 
+HERE = Path(__file__).resolve().parent
 MIB = 1 << 20
 BLOCK = 4096
 # The first partition of the test disk begins here.
@@ -142,6 +143,11 @@ class Computer:
         note = typing.replace("set -euo pipefail\n", 'set -euo pipefail\necho start >>"$HOME/starts"\n')
         assert note != typing
         self.image = build_desktop(tmp, args.bundle, [], scripts={"notes": note, "letters": typing}, own_tools=False)
+        # A home folder needs the file service in the image.
+        files, one = tmp / "vfs_ro", tmp / "one"
+        subprocess.run(["cc", "-O2", "-static", HERE / "linux_app/vfs_ro.c", "-o", files], check=True)
+        one.write_text("1\n")
+        add_files(self.image, {"/vfs_ro": files, "/etc/cran-vfs-ro-v1": one, "/etc/cran-vfs-daemon-v1": one})
         (tmp / "diary").write_text("a file from before\n")
         build_ext4_with_files(self.homes, {"cranos_root/notes/diary": tmp / "diary"})
         # Every image of CranOS gets the same size, so one can take the place of another.
@@ -159,7 +165,6 @@ class Computer:
             others["cranos/snapshots.img"] = store
         build_gpt_ext4_disk(str(self.image), str(disk), str(self.tmp / "root"), kernel=str(self.args.kernel),
                             others=others)
-        shutil.rmtree(self.tmp / "root")
         store.unlink(missing_ok=True)
 
     def padded(self, efi):
@@ -218,9 +223,9 @@ class Computer:
 
 
 def same_places(d, places):
-    for title, (x, y, w, h) in places.items():
-        now = d.places()[title]
-        assert max(abs(a - b) for a, b in zip(now, (x, y, w, h))) <= 1, (title, now, places)
+    now = d.places()
+    return now.keys() == places.keys() and all(
+        abs(a - b) <= 1 for title, place in places.items() for a, b in zip(now[title], place))
 
 
 def normal(pc):
@@ -240,7 +245,7 @@ def normal(pc):
     def next_start(d):
         d.shows(*places)
         d.control(tag="window:close", owner="desktop:files", reachable=True)
-        d.wait("the old places", lambda: d.places() and not time.sleep(0.5) and same_places(d, places) is None, 10)
+        d.wait(f"the old places {places}", lambda: same_places(d, places), 10)
         d.screen("save-after")
         print("PASS two programs and Files come back at their places after Save and Shut Down", flush=True)
         d.type("Typed abc", "d")
@@ -378,10 +383,14 @@ def full(pc):
     print("PASS Shut Down Anyway starts the programs new", flush=True)
 
 
+def refused(d, name):
+    d.told(f"{name} started new after a change of CranOS or of {name}. Text that you did not save in it before is gone.")
+
+
 def starts_new(d):
     """The programs come back, but not from their copies."""
     for name in NAMES.values():
-        d.told(f"{name} changed after its memory was saved. It starts new.")
+        refused(d, name)
     d.shows("Typed ", "Typed ")
     d.stays("Typed ", "Typed ")
 
@@ -459,9 +468,9 @@ def older(pc):
         for name, others in (("notes", []), ("letters", ["Typed "])):
             d.open(name)
             d.shows("Typed ", *others)
-        # Nobody waits for the open work of a closed program.
-        assert "changed after its memory was saved" not in d.log(), d.log()[-3000:]
-        assert not d.copies(), d.copies()
+            refused(d, NAMES[name])
+        # The older CranOS could still use these copies. The next close replaces them.
+        assert len(d.copies()) == 2, d.copies()
         assert d.new_starts() == 2
         diary = d.post("/storage/vfs", dict(action="read", path=f"{HOME}/diary"))
         assert diary["text"] == "a file from before\n", diary

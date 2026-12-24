@@ -1,3 +1,4 @@
+use cranos_runtime::copy_loss::Loss;
 use cranos_runtime::home_mark::*;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
@@ -133,19 +134,17 @@ fn only_a_known_number_continues() {
     for answer in [None, Some(STATUS_EIO), Some(STATUS_ENOSYS)] {
         assert_eq!(Start::decide(Some(42), answer), Start::Unknown);
     }
-    // No copy, or one from an older CranOS. The service must not turn it into a valid one.
-    for number in [None, Some(0)] {
-        assert_eq!(Start::decide(number, Some(0)), Start::New);
-        assert_eq!(Start::decide(number, None), Start::New);
+    // A copy without a number. The service must not turn it into a valid one.
+    for answer in [None, Some(0)] {
+        assert_eq!(Start::decide(None, answer), Start::New);
+        assert_eq!(Start::decide(Some(0), answer), Start::Unknown);
     }
 }
 
 #[test]
 fn a_lost_session_gets_a_notice() {
-    let changed = Start::Changed.notice("Text Editor").unwrap();
-    assert_eq!(changed, "Text Editor started fresh, because its files changed.");
-    assert!(Start::Unknown.notice("Text Editor").unwrap().starts_with("Text Editor started fresh."));
-    assert!(Start::New.notice("Text Editor").is_none() && Start::Continue(1).notice("Text Editor").is_none());
+    assert_eq!([Start::Changed, Start::Unknown].map(Start::loss), [Some(Loss::HomeChanged), Some(Loss::HomeUnknown)]);
+    assert_eq!([Start::New, Start::Continue(1)].map(Start::loss), [None, None]);
 }
 
 #[test]

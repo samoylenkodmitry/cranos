@@ -156,16 +156,15 @@ pub fn keep(surface: u64) -> Option<u64> {
 
 /// Decides before the program starts and before anything touches the folder. `slot` names the copy.
 /// Returns the number that the copy must have. No copy has 0.
-pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
+pub async fn start(slot: &str, folder: &Folder) -> u64 {
     let number = crate::vm_snapshot_host::saved_home_seq(slot);
     let answer = match number {
         None | Some(0) => None,
         Some(number) => Some(ask(number, folder).await),
     };
     let start = Start::decide(number, answer);
-    if let Some(notice) = start.notice(label) {
-        crate::kprintln!("[home-mark] {notice}");
-        crate::zygote_bridge::set_notice(notice);
+    if let Some(loss) = start.loss() {
+        crate::vm_snapshot_host::tell_loss(slot, loss);
     }
     match start {
         Start::Continue(number) => number,

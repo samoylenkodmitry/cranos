@@ -17,12 +17,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
+use cranos_runtime::copy_loss::LOST_INDEX;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
     DiskSnapshotHeader, SNAPSHOT_STORE_INDEX_BYTES, SnapshotManifest, SnapshotPrefetch,
     SnapshotStoreIndex, SnapshotStoreSlot, cache_name, decode_disk_header, encode_store_index,
-    newest_store_index, sha256_chunk,
+    has_lost_index, newest_store_index, sha256_chunk,
 };
 
 use crate::ext4;
@@ -39,7 +40,7 @@ pub mod create;
 mod number;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
-pub use number::{found_no_place, is_of_other_guest, look, number, prepare_for_copies, saved_number, takes_copies};
+pub use number::{found_no_place, is_of_other, look, number, prepare_for_copies, saved_number, takes_copies};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;
@@ -297,6 +298,10 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
     backing.read_bytes(BANK_A_OFF, &mut banks[0])?;
     backing.read_bytes(BANK_B_OFF, &mut banks[1])?;
     backing.index = newest_store_index(&banks);
+    if has_lost_index(&banks) {
+        crate::kprintln!("[vm-snapshot-store] both copies of the index are damaged");
+        crate::zygote_bridge::set_notice(LOST_INDEX.into());
+    }
     backing.prefetch = SnapshotPrefetch::new(&backing.index);
     crate::kprintln!(
         "[vm-snapshot-store] mounted {} ({} MiB, {} slot(s), seq={})",

@@ -27,6 +27,7 @@ use crate::svm::{
     get_or_alloc_pages, rd_u64, rdmsr, read_seg, require_svm_caps, wr_u8, wr_u32, wr_u64,
     write_seg, wrmsr,
 };
+use cranos_runtime::copy_loss::{Loss, only_in_ram as only_in_ram_text};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
@@ -521,26 +522,30 @@ pub async fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let other = |now| crate::vm_snapshot_store::is_of_other_guest(app_key, now);
-    let other_image = other(Expected { image_size: image.size, ..Expected::default() });
-    let other_size = other(Expected { mem_mib, vcpus, ..Expected::default() });
+    let had = has_app_snapshot(app_key);
     let old = AtomicBool::new(false);
     let found = load_checked(app_key, Some(program), image, home, mem_mib, vcpus, &old).await;
-    // A copy without the proof of its home has a text of its own.
-    if found.is_none() && home != Some(0) {
-        let never_fits = other_image || old.load(Ordering::Relaxed);
-        if never_fits {
-            let _ = crate::vm_snapshot_store::forget(app_key);
-        }
-        // A person expects the open work of the last shutdown back. Nobody waits for a closed program.
-        if (never_fits || other_size)
-            && crate::reopen::has_promised(app_key)
-            && let Some(label) = program_label(app_key)
-        {
-            tell(format!("{label} changed after its memory was saved. It starts new."));
-        }
+    if found.is_none() && had {
+        let other = |now| crate::vm_snapshot_store::is_of_other(app_key, now);
+        let guest = Expected { image_size: image.size, home_write_seq: 0, mem_mib, vcpus };
+        let home = Expected { home_write_seq: home.unwrap_or(0), ..Expected::default() };
+        let loss = if old.load(Ordering::Relaxed) || other(guest) {
+            Loss::Refused
+        } else if other(home) {
+            Loss::HomeChanged
+        } else {
+            Loss::Unreadable
+        };
+        // The next copy of the program takes the place of this one. Until then an older CranOS could
+        // still use it.
+        tell_loss(app_key, loss);
     }
     found
+}
+
+/// The program has a saved memory. Nobody knows yet if it fits.
+pub fn has_app_snapshot(app_key: &str) -> bool {
+    get_snapshot(&cache_name(app_key)).is_some() || crate::vm_snapshot_store::has_slot(app_key)
 }
 
 /// Returns the memory of a program or template from the RAM. The name alone proves nothing.
@@ -589,19 +594,40 @@ async fn load_checked(
     Some(snap)
 }
 
-/// Tells the person why a program starts new.
+/// The store cannot read the memory of `slot`. The start of the program tells the person.
 pub fn tell_unreadable(slot: &str) {
-    if let Some(label) = program_label(slot) {
-        tell(format!("CranOS cannot read the saved memory of {label}. It starts new."));
+    crate::kprintln!("[vm-snapshot] the saved memory of '{slot}' is not readable");
+}
+
+/// The person read that the memories of these programs are gone.
+static TOLD: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+/// Tells the person why a program has no saved memory any more. The first reason counts.
+pub fn tell_loss(slot: &str, loss: Loss) {
+    let mut told = TOLD.lock();
+    if !told.iter().any(|key| key == slot)
+        && let Some(label) = program_label(slot)
+    {
+        told.push(slot.into());
+        tell(loss.text(&label));
     }
 }
 
 /// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
 pub fn tell_removed(slot: &str) {
-    if get_snapshot(&cache_name(slot)).is_none()
+    if get_snapshot(&cache_name(slot)).is_some() {
+        tell_unsaved(slot, true);
+    } else {
+        tell_loss(slot, Loss::DiskFull);
+    }
+}
+
+/// The memory of `slot` stays in the RAM only. The panel of a restart has a text of its own.
+pub fn tell_unsaved(slot: &str, full: bool) {
+    if !crate::session_end::is_active()
         && let Some(label) = program_label(slot)
     {
-        tell(format!("The disk was not large enough to keep {label}. It starts new next time."));
+        tell(only_in_ram_text(&label, full));
     }
 }
 
@@ -625,6 +651,7 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
 
 /// Keeps the memory of a program in the RAM and starts its way to the disk.
 pub fn keep(copy: save::Copy) {
+    TOLD.lock().retain(|key| *key != copy.key);
     insert_snapshot(Arc::clone(&copy.snap));
     save::start(copy);
 }
@@ -683,9 +710,7 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
         let _ = crate::vm_snapshot_store::forget(snap.store_key());
-        if let Some(label) = program_label(snap.store_key()) {
-            tell(format!("The memory was not enough to keep {label}. It starts new next time."));
-        }
+        tell_loss(snap.store_key(), Loss::RamFull);
     }
 }
 
@@ -702,7 +727,9 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let entry = catalog.iter().find(|entry| crate::session_end::memory_name(entry) == key)?;
+    let entry = catalog.iter().find(|entry| {
+        crate::session_end::memory_name(entry) == key || crate::session_end::temporary_memory_name(entry) == key
+    })?;
     Some(entry.label.clone())
 }
 

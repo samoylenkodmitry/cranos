@@ -31,7 +31,7 @@ from test_pooled_vfs_boot import (NET_CFG, build_data_disk, build_initrd, build_
                                   read_launches, start_qemu, vfs, wait_app_released, wait_present, wait_storage_ready)
 from test_rust_app import Desktop
 
-CHANGED = "Keeps started fresh, because its files changed."
+CHANGED = "Keeps started new, because its files changed."
 CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
 pvfs calc_shared1+home={volume} Volume

@@ -15,6 +15,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::copy_loss::Loss;
 use crate::storage_rpc::RpcTicket;
 use crate::surface::Binding;
 use crate::vfs_bridge::{STATUS_ENOENT, STATUS_OK};
@@ -219,7 +220,7 @@ pub enum Start {
     New,
     /// Somebody changed the folder after the copy.
     Changed,
-    /// The storage service did not answer or it is too old.
+    /// The storage service did not answer, it is too old, or the copy has no number.
     Unknown,
 }
 
@@ -227,8 +228,7 @@ impl Start {
     /// `number` belongs to the saved copy. `answer` is the status of [`STEP_ASK`].
     pub fn decide(number: Option<u64>, answer: Option<i16>) -> Self {
         match (number, answer) {
-            // An older CranOS saved copies without a number.
-            (None | Some(0), _) => Self::New,
+            (None, _) => Self::New,
             (Some(number), Some(STATUS_OK)) => Self::Continue(number),
             (_, Some(STATUS_ENOENT)) => Self::Changed,
             _ => Self::Unknown,
@@ -236,11 +236,11 @@ impl Start {
     }
 
     /// The person loses text that was never saved, so CranOS says it.
-    pub fn notice(self, label: &str) -> Option<String> {
+    pub fn loss(self) -> Option<Loss> {
         match self {
             Self::Continue(_) | Self::New => None,
-            Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
-            Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
+            Self::Changed => Some(Loss::HomeChanged),
+            Self::Unknown => Some(Loss::HomeUnknown),
         }
     }
 }

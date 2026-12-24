@@ -143,11 +143,7 @@ pub fn plan(desktop: &DesktopState) -> Plan {
 }
 
 fn memory_name(entry: &Entry, temporary: bool) -> String {
-    let mut entry = entry.clone();
-    if temporary {
-        (entry.home, entry.home_dir) = (None, None);
-    }
-    session_end::memory_name(&entry)
+    if temporary { session_end::temporary_memory_name(entry) } else { session_end::memory_name(entry) }
 }
 
 pub fn begin(plan: Plan) {
@@ -314,14 +310,9 @@ pub fn opened(item: Item) {
 /// The copy of this program belongs to one start. Another start must not continue from it again. This
 /// also holds for a program that a person opens while the old list is still on the disk.
 pub fn works_once(key: &str) -> bool {
-    has_promised(key) || STALE.load(Ordering::Acquire)
-}
-
-/// The list opened this program with its copy, and nobody asked about it yet.
-pub fn has_promised(key: &str) -> bool {
     let mut once = ONCE.lock();
     let at = once.iter().position(|name| name == key);
-    at.map(|at| once.swap_remove(at)).is_some()
+    at.map(|at| once.swap_remove(at)).is_some() || STALE.load(Ordering::Acquire)
 }
 
 /// Moves the new windows of the opened programs. `area`: the size of the work area.

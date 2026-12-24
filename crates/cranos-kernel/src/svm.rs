@@ -20,6 +20,7 @@ use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::close_wait::{Order, SaveOrder};
+use cranos_runtime::copy_loss::Loss;
 use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -5577,7 +5578,7 @@ pub async fn run_installed_with_handoff(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
-        home_number = Some(crate::home_mark::start(&app_key, &folder, &target.label).await);
+        home_number = Some(crate::home_mark::start(&app_key, &folder).await);
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
         Some(parsed)
@@ -5751,21 +5752,33 @@ pub async fn run_installed_with_handoff(
         )
         .await
         .filter(|snap| {
-            snap.manifest.platform.as_ref().is_some_and(|p| {
+            let fits = snap.manifest.platform.as_ref().is_some_and(|p| {
                 p.cookie_gpa == 0
                     || cranos_runtime::vm_snapshot::can_restore_app_cookie(
                         snap.cookie_version(),
                         open_path_arg.unwrap_or(""),
                     )
-            })
+            });
+            if !fits {
+                crate::vm_snapshot_host::tell_loss(&app_key, Loss::Refused);
+            }
+            fits
         })
         // The program changes its home without a trace in the proof. After a loss of power the same
         // copy must not continue again. The mark does this work for a home folder.
         .filter(|_| {
             let once = target.home.is_some() || crate::reopen::works_once(&app_key);
-            !once || crate::vm_snapshot_store::forget(&app_key)
+            let works = !once || crate::vm_snapshot_store::forget(&app_key);
+            if !works {
+                crate::vm_snapshot_host::tell_loss(&app_key, Loss::Stuck);
+            }
+            works
         })
     } else {
+        // The settings of the program changed, for example its folders.
+        if crate::vm_snapshot_host::has_app_snapshot(&app_key) {
+            crate::vm_snapshot_host::tell_loss(&app_key, Loss::Refused);
+        }
         None
     };
     // The template is large too. A program with its own memory does not need it.

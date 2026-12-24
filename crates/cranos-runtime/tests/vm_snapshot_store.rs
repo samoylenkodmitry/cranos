@@ -62,6 +62,8 @@ struct Disk {
     unreadable: usize,
     /// The person read that the copies of these programs left the disk.
     removed: Vec<String>,
+    /// The person read that these copies stay in the RAM only, and if the disk has no place.
+    unsaved: Vec<(String, bool)>,
     /// The time for a read of one chunk.
     read_ns: u64,
     now: u64,
@@ -109,6 +111,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     cached: Vec::new(),
     unreadable: 0,
     removed: Vec::new(),
+    unsaved: Vec::new(),
     read_ns: 0,
     now: 0,
     svc_enabled: false,
@@ -585,6 +588,9 @@ mod vm_snapshot_host {
     pub fn tell_removed(key: &str) {
         super::disk().removed.push(key.into());
     }
+    pub fn tell_unsaved(key: &str, full: bool) {
+        super::disk().unsaved.push((key.into(), full));
+    }
     pub fn insert_snapshot(snapshot: Arc<LiveVmSnapshot>) {
         let first = unsafe { *(snapshot.chunk_frames[0].1 as *const u8) };
         super::disk().cached.push((snapshot.manifest.name.clone(), first));
@@ -690,6 +696,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     disk.broken_resets = false;
     (disk.unreadable, disk.read_ns) = (0, 0);
     disk.removed.clear();
+    disk.unsaved.clear();
     disk.cached.clear();
     disk.svc_enabled = false;
     disk.svc_running = false;
@@ -774,6 +781,21 @@ fn an_invalid_bank_is_not_an_error() {
     disk().data[BANK_A as usize] ^= 1;
     disk().resets += 1;
     assert_eq!((load("one"), load("two")), (Some(1), None));
+    assert!(disk().notices.is_empty());
+}
+
+#[test]
+fn a_store_without_a_valid_index_tells_the_person() {
+    let _lock = boot();
+    assert_eq!(load("one"), None);
+    assert!(disk().notices.is_empty(), "a new store");
+    save("one", 1).unwrap();
+    save("two", 2).unwrap();
+    disk().data[BANK_A as usize + 9] ^= 1;
+    disk().data[BANK_B as usize + 9] ^= 1;
+    disk().resets += 1;
+    assert_eq!((load("one"), load("two")), (None, None));
+    assert_eq!(disk().notices, [cranos_runtime::copy_loss::LOST_INDEX]);
 }
 
 /// The entries of the index in `data`.
@@ -957,6 +979,7 @@ fn an_older_copy_does_not_count_as_the_newest_one() {
     idle(5);
     assert_eq!(entries().len(), 1);
     assert!(!save::is_saved("one"), "the disk has only the older copy");
+    assert_eq!(disk().unsaved, [("one".into(), false)]);
     save("one", 3).unwrap();
     assert_eq!(load("one"), Some(3));
 }
@@ -1027,6 +1050,7 @@ fn a_copy_that_can_never_fit_keeps_the_others() {
     start_large("big", 4, 40);
     while pass() {}
     assert!(!save::is_saved("big"));
+    assert_eq!(disk().unsaved, [("big".into(), true)]);
     assert_eq!(entries().len(), 3);
 }
 

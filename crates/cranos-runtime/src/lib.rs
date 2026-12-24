@@ -18,6 +18,7 @@ pub mod clipboard;
 pub mod clock_rate;
 pub mod close_wait;
 pub mod compositor;
+pub mod copy_loss;
 pub mod desktop_look;
 pub mod dock;
 pub mod dev_loop;

@@ -91,6 +91,10 @@ pub fn step() -> bool {
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(error)) => {
             crate::kprintln!("[vm-snapshot-store] persist '{}' skipped: {error}", job.key);
+            // A computer without a usable store tells its reason once.
+            if super::create::unavailable_reason().is_none() {
+                vm_snapshot_host::tell_unsaved(&job.key, super::found_no_place(&job.key));
+            }
             FAILED.lock().push(job.key);
         }
     }

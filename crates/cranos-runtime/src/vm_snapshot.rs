@@ -1743,6 +1743,12 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     Ok(SnapshotStoreIndex { seq, slots })
 }
 
+/// No bank is valid, but one of them once was. A new store has no bank with the mark of an index.
+pub fn has_lost_index(banks: &[[u8; SNAPSHOT_STORE_INDEX_BYTES]; 2]) -> bool {
+    banks.iter().all(|bank| decode_store_index(bank).is_err())
+        && banks.iter().any(|bank| bank.starts_with(SNAPSHOT_STORE_INDEX_MAGIC))
+}
+
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must
 /// have read both banks from the disk: a bank without an answer can hold the newest index.
 pub fn newest_store_index(banks: &[[u8; SNAPSHOT_STORE_INDEX_BYTES]; 2]) -> SnapshotStoreIndex {

@@ -15,13 +15,12 @@ pub fn number(key: &str) -> Option<u64> {
     Some(slots.iter().find(|slot| slot.app_key == key)?.generation)
 }
 
-/// The copy of a program belongs to a guest with another image, memory size or number of processors.
-/// The mark of the home is no part of this answer.
-pub fn is_of_other_guest(key: &str, now: Expected) -> bool {
+/// The copy of a program belongs to something else than `now`.
+pub fn is_of_other(key: &str, now: Expected) -> bool {
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else { return false };
     let slot = store.index.slots.iter().find(|slot| slot.app_key == key);
-    slot.is_some_and(|slot| Expected { home_write_seq: 0, ..now }.difference(slot).is_some())
+    slot.is_some_and(|slot| now.difference(slot).is_some())
 }
 
 /// The same number when the newest copy is on the disk.

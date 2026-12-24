@@ -4,6 +4,7 @@
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <assert.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -24,12 +25,40 @@ static uint64_t reported_windows, reported_flags;
 static Window covered, cover;
 static unsigned keycode;
 static unsigned switches;
+// Two more programs. One of them takes no close request. The other one has a hidden window that takes it.
+static Display *silent, *hidden;
+static int silent_ended;
 
 static Window window(int x) {
     Window w = XCreateSimpleWindow(client, DefaultRootWindow(client), x, 0, 100, 100, 0, 0, 0x1122cc);
     XMapWindow(client, w);
     XSync(client, False);
     return w;
+}
+
+static Window window_of(Display *d, int mapped, int asks) {
+    Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 100, 100, 0, 0, 0x44aa22);
+    Atom close = XInternAtom(d, "WM_DELETE_WINDOW", False);
+    if (asks)
+        XSetWMProtocols(d, w, &close, 1);
+    if (mapped)
+        XMapWindow(d, w);
+    XSync(d, False);
+    return w;
+}
+
+// Xlib ends the program after this function. The test goes on.
+static jmp_buf after_end;
+static int connection_ended(Display *d) {
+    assert(d == silent);
+    silent_ended = 1;
+    longjmp(after_end, 1);
+}
+
+static int goes_on(Display *d) {
+    if (!setjmp(after_end))
+        XSync(d, True);
+    return !silent_ended;
 }
 
 static void destroy(void) {
@@ -132,6 +161,14 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
             Atom close = XInternAtom(client, "WM_DELETE_WINDOW", False);
             XSetWMProtocols(client, cover, &close, 1);
             XSync(client, False);
+            XSetIOErrorHandler(connection_ended);
+            silent = XOpenDisplay(NULL);
+            hidden = XOpenDisplay(NULL);
+            assert(silent && hidden);
+            window_of(silent, 1, 0);
+            window_of(silent, 1, 0);
+            window_of(hidden, 1, 0);
+            window_of(hidden, 0, 1);
             ++switches;
             return 9ULL << 48;
         }
@@ -141,7 +178,13 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
             assert(ev.xclient.message_type == XInternAtom(client, "WM_PROTOCOLS", False));
             assert((Atom)ev.xclient.data.l[0] == XInternAtom(client, "WM_DELETE_WINDOW", False));
             assert(!XCheckTypedEvent(client, ClientMessage, &ev));
+            XWindowAttributes still;
+            assert(XGetWindowAttributes(client, covered, &still) && still.map_state == IsViewable);
             puts("PASS a close request goes to each window that takes it");
+            assert(goes_on(hidden));
+            assert(!goes_on(silent));
+            puts("PASS a program ends when none of its windows takes the close request");
+            XCloseDisplay(hidden);
             XDestroyWindow(client, covered);
             XDestroyWindow(client, cover);
             XSync(client, False);

@@ -3,16 +3,18 @@
 
 A close keeps the memory of a program, so all its windows come back. "Quit" forgets this memory. A
 program that hangs ends after "Force Quit", also one of two programs in a guest. A program whose
-memory CranOS cannot keep gets the close request and stays open while it asks. It needs the same tools
-as test_guest_windows_boot.py."""
+memory CranOS cannot keep gets the close request and stays open while it asks. An X11 program that takes
+no close request ends at once. It needs the same tools as test_guest_windows_boot.py."""
 import time
 
 from linux_guest import start_entry
 from test_dock_boot import Dock
 from test_guest_windows_boot import SHARED, run, wait_windows, windows
 from test_rust_app import Desktop
+from test_shell_boot import turns_off
 
 THREE, KEEPS, OLD = range(3)
+MUTE, ASKS = range(2)
 FLAG = "#define SURFACE_META_RESTORES 16ULL"
 
 
@@ -191,9 +193,50 @@ def shared_guest(client, log_path, capture):
     print("PASS Force Quit ends one of two programs in a guest", flush=True)
 
 
+def without_request(client, log_path, capture):
+    """X11 programs that cannot show a question, because they do not know the close request."""
+    d = Person(client, log_path, capture)
+
+    def sessions():
+        return {s["surface_id"] for s in d.get("/vm/window").get("sessions", [])}
+
+    def starts(program):
+        session = start_entry(d, program)
+        d.wait("a picture", lambda: d.get("/vm/window")["frames"], timeout=60)
+        time.sleep(1)
+        return session
+
+    session = starts(MUTE)
+    began = time.monotonic()
+    d.quit_menu()
+    d.wait("the end of the program", lambda: session not in sessions())
+    took = time.monotonic() - began
+    assert took < 7, f"the program ended after {took:.0f} s"
+    assert "Force Quit" not in str(d.controls()), d.controls()
+    print("PASS an X11 program without the close request quits at once", flush=True)
+
+    # One of its two windows takes the request, so the program can have a question.
+    session = starts(ASKS)
+    d.quit_menu()
+    time.sleep(5)
+    assert session in sessions(), "the program ended without a question"
+    d.force()
+    d.wait("the end of the program", lambda: session not in sessions())
+    print("PASS an X11 program with one window that takes the request stays open", flush=True)
+
+    starts(MUTE)
+    d.press(tag="bar:system")
+    d.press(tag="menu:shutdown")
+    turns_off(client, log_path, lambda: d.press(tag="restart:confirm"))
+    print("PASS an X11 program without the close request does not hold a shutdown", flush=True)
+
+
 if __name__ == "__main__":
     run(__doc__, [("twins", "Three"), ("keep", "Keeps"), ("keep-old", "Keeps old")], exercise,
         old_server=without_flag)
     # A shared guest needs two processors of its own.
     run(__doc__, [("fine+share=pair", "Fine"), ("stuck+share=pair", "Stuck")], shared_guest,
         {"fine": SHARED.replace("{arguments}", "own"), "stuck": SHARED.replace("{arguments}", "keep")}, cpus=4)
+    paint = "guest_windows/paint.c"
+    run(__doc__, [("mute", "Mute"), ("asks", "Asks")], without_request, allow_reboot=True,
+        x11_programs={"mute": (paint, "1", "mute"), "asks": (paint, "2", "asks")})

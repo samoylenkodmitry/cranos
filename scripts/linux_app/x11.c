@@ -655,8 +655,6 @@ static int takes_close_request(Display *d, Window w) {
 }
 
 static void ask_window_to_close(Display *d, Window w) {
-    if (!takes_close_request(d, w))
-        return;
     XEvent ev = {.xclient = {.type = ClientMessage, .window = w, .format = 32}};
     ev.xclient.message_type = XInternAtom(d, "WM_PROTOCOLS", False);
     ev.xclient.data.l[0] = (long)XInternAtom(d, "WM_DELETE_WINDOW", False);
@@ -664,8 +662,45 @@ static void ask_window_to_close(Display *d, Window w) {
     XSendEvent(d, w, False, NoEventMask, &ev);
 }
 
-// Asks each window of a program to close. The program can show a question and stay.
+// The X server gives each connection its own range of numbers. So two windows of one program have the same
+// upper bits. Xlib.h has the mask of the lower bits under the name `private4`.
+static int same_program(Display *d, Window a, Window b) {
+    return !((a ^ b) & ~((_XPrivDisplay)d)->private4);
+}
+
+static int program_takes_close_request(Display *d, Window w, const Window *windows, unsigned long n) {
+    for (unsigned long i = 0; i < n; ++i)
+        if (same_program(d, w, windows[i]) && takes_close_request(d, windows[i]))
+            return 1;
+    return 0;
+}
+
+// Closes these windows of all programs. A program that takes the close request for one of its windows can
+// show a question and stay. Another program cannot, so its connection ends, as a window manager does it.
+// `all` also has the windows that nobody sees, because such a window can take the request too.
+static void close_list(Display *d, const Window *windows, unsigned long n, const Window *all, unsigned all_n,
+                       int may_end) {
+    for (unsigned long i = 0; i < n; ++i) {
+        if (takes_close_request(d, windows[i])) {
+            ask_window_to_close(d, windows[i]);
+            continue;
+        }
+        if (!may_end)
+            continue;
+        unsigned long first = 0;
+        while (!same_program(d, windows[first], windows[i]))
+            ++first;
+        if (first == i && !program_takes_close_request(d, windows[i], windows, n) &&
+            !program_takes_close_request(d, windows[i], all, all_n))
+            XKillClient(d, windows[i]);
+    }
+}
+
 static void close_windows(Display *d, Window root) {
+    Window r, p, *children = NULL;
+    unsigned child_count = 0, shown = 0;
+    if (!XQueryTree(d, root, &r, &p, &children, &child_count))
+        children = NULL, child_count = 0;
     Atom type = None;
     int format = 0;
     unsigned long count = 0, rest = 0;
@@ -674,22 +709,22 @@ static void close_windows(Display *d, Window root) {
     XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST", False), 0, 1024, False,
                        XA_WINDOW, &type, &format, &count, &rest, &list);
     if (type == XA_WINDOW && format == 32 && count) {
-        for (unsigned long i = 0; i < count; ++i)
-            ask_window_to_close(d, ((Window *)list)[i]);
-        XFree(list);
-        return;
+        close_list(d, (const Window *)list, count, children, child_count, 1);
+    } else if (child_count) {
+        Window *apps = malloc(child_count * sizeof(*apps));
+        for (unsigned i = 0; apps && i < child_count; ++i) {
+            XWindowAttributes attr;
+            if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr))
+                apps[shown++] = children[i];
+        }
+        // Below a window manager without a list these windows are its own frames. It must not end.
+        XWindowAttributes attr;
+        int managed = !XGetWindowAttributes(d, root, &attr) || (attr.all_event_masks & SubstructureRedirectMask);
+        close_list(d, apps, shown, children, child_count, !managed);
+        free(apps);
     }
     if (list)
         XFree(list);
-    Window r, p, *children = NULL;
-    unsigned n = 0;
-    if (!XQueryTree(d, root, &r, &p, &children, &n))
-        return;
-    for (unsigned i = 0; i < n; ++i) {
-        XWindowAttributes attr;
-        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr))
-            ask_window_to_close(d, children[i]);
-    }
     if (children)
         XFree(children);
 }

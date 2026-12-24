@@ -66,7 +66,7 @@ try() { local name=$1; shift; "$@" 2>/dev/null && echo "$name=yes" >>/tmp/said |
 put() { echo "$2" >&"$1"; }
 show() { echo "$1: $(cat "$1" 2>&1 | paste -sd,)" >>/tmp/said; }
 crash() { cat @CRASH@; } 2>/dev/null
-step() { : >"$1"; sync "$1" .; }
+step() { until : >"$1" && sync "$1" .; do sleep .2; done 2>/dev/null; }
 after() { while [[ ! -e $1 ]]; do sleep .2; done; }
 read_note() {
   declare -A seen

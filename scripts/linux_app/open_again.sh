@@ -32,5 +32,8 @@ if [[ -f ${CRANOS_WL_OPAQUE_FD_FILE:-} ]]; then
 fi
 unset CRANOS_WL_OPAQUE_FD_FILE
 export CRANOS_OPEN_AGAIN=1
+# This process leads its own group. The supervisor of the session ends the groups in this list, so
+# the program can write its files before the end.
+printf '%s\n' "$$" >>/tmp/cranos-programs
 cd "$HOME"
 exec /usr/bin/bash "$CRANOS_OPEN_APP" >>/tmp/output 2>&1

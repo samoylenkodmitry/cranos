@@ -475,6 +475,8 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
 
     pid_t helper = fork();
     if (helper != 0) return;
+    /* The end of the session finds the program by its own group. See open_again.sh. */
+    (void)setsid();
     /* Child drops to unprivileged UID 1000 matching the running desktop session. */
     if (setgid(1000) != 0 || setuid(1000) != 0)
         _exit(1);

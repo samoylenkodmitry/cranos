@@ -2031,7 +2031,8 @@ static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
         return;
     srv->last_meta_csd = csd;
     srv->last_meta_wins = active_wins;
-    (void)cranos_vmmcall(HC_SURFACE_META, (csd ? SURFACE_META_CSD : 0ULL) | request, (uint64_t)active_wins, 0);
+    request |= (csd ? SURFACE_META_CSD : 0ULL) | (srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL);
+    (void)cranos_vmmcall(HC_SURFACE_META, request, (uint64_t)active_wins, 0);
 }
 
 static void sync_host_surface_meta(struct server_state *srv, int start_move) {
@@ -5448,7 +5449,6 @@ static void show_again(struct surface_state *s, int depth) {
 
 static void present_cached_canvas(struct server_state *srv) {
     if (srv->wm_v2 && srv->hypercall && !srv->shutting_down) {
-        (void)cranos_vmmcall(HC_SURFACE_META, SURFACE_META_RESTORES, 1, 0);
         /* After a restore the desktop has a new and empty table of windows. The guest gets two signals
          * then, and it gets the same signals after a checkpoint, where the desktop still has its table.
          * So a window that the desktop knows keeps its number and only gets its picture again. */
@@ -5831,10 +5831,8 @@ int main(int argc, char **argv) {
         uint64_t magic = cranos_vmmcall(CRANOS_HC_SURFACE_META,
                                         CRANOS_WM_V2_PROBE_RBX,
                                         CRANOS_WM_V2_PROBE_RCX, 0);
-        if (magic == CRANOS_WM_V2_MAGIC) {
+        if (magic == CRANOS_WM_V2_MAGIC)
             srv.wm_v2 = 1;
-            (void)cranos_vmmcall(HC_SURFACE_META, SURFACE_META_RESTORES, 1, 0);
-        }
     }
 
     srv.timing.fd = -1;

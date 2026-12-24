@@ -171,13 +171,28 @@ def start(guest: Guest, disk: int, network: str, container: bool) -> None:
     guest.begin = time.monotonic()
 
 
-def in_container(guest: Guest, disk: int, seconds: int) -> None:
+def wait_quiet(guest: Guest, seconds: int) -> None:
+    """Waits until Windows finished the work after its start: it reads its disk less than 50 times in a second
+    and its processor halts more than 10 times in a second."""
+    last = []
+
+    def quiet(state: dict) -> bool:
+        last.append((time.monotonic(), state["nvme_reads"], state["hlt_count"]))
+        (since, reads, halts), (now, *new) = last[max(len(last) - 4, 0)], last[-1]
+        return len(last) > 3 and new[0] - reads < 50 * (now - since) and new[1] - halts > 10 * (now - since)
+
+    begin = time.monotonic()
+    watch(guest, begin - guest.begin + seconds, lambda state: quiet(state) or time.monotonic() - begin > seconds - 30)
+    say(f"Windows works on for {time.monotonic() - begin:.0f} s, "
+        f"{(last[-1][2] - last[0][2]) / (last[-1][0] - last[0][0] + 1):.0f} halts in a second")
+
+
+def in_container(guest: Guest, disk: int, seconds: int, quiet: int) -> None:
     """The agent opens instead of the desktop. CranOS stores this Windows and opens a program in two copies."""
     start(guest, disk, "agent", True)
     ready = watch(guest, seconds, lambda state: state["win_agent"]["phase"] == "ready")
     say(f"the agent is ready after {ready:.0f} s")
-    end = time.monotonic() + 60
-    watch(guest, seconds + 120, lambda state: time.monotonic() > end)
+    wait_quiet(guest, quiet)
     guest.call("/vm/uefi/store", {})
     begin = time.monotonic()
     state = wait_ended(guest, 60)
@@ -214,7 +229,7 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     others = len(packets_of_guest(heads))
     try:
         if args.container:
-            in_container(guest, disk, args.seconds)
+            in_container(guest, disk, args.seconds, args.quiet)
         else:
             with_desktop(guest, disk, args.network, args.seconds)
     finally:
@@ -257,6 +272,7 @@ def main() -> None:
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--seconds", type=int, default=1500)
+    args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()
     if os.environ.get(MARK):
         return run(args)

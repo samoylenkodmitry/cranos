@@ -1647,13 +1647,20 @@ impl SnapshotStoreIndex {
             removed.extend(prepared);
             return Some((at, removed));
         }
-        let place = next.take_place(capacity_bytes, need_bytes, 1, |_, _| true);
-        if place.is_some() {
-            *self = next;
-        } else {
-            self.remove(key);
+        // The common Linux is small, and each other program starts from it. It leaves only when the other
+        // entries give no place.
+        for keeps_linux in [true, false] {
+            let mut index = next.clone();
+            let place = index.take_place(capacity_bytes, need_bytes, 1, |_, slot| {
+                !keeps_linux || slot.app_key != crate::linux_base::KEY
+            });
+            if place.is_some() {
+                *self = index;
+                return place;
+            }
         }
-        place
+        self.remove(key);
+        None
     }
 
     /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
@@ -1724,18 +1731,12 @@ impl SnapshotStoreIndex {
     }
 
     /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
-    /// system copy of one image yields to the memory of a program that a person used. The common Linux
-    /// leaves last: it is small, and each other program starts from it.
+    /// reproducible system copy yields to the memory of a program that a person used.
     fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
-        let class = match slot.app_key.as_str() {
-            key if self.is_prepared(key) => {
-                return (0, self.note(key).map_or(0, |note| note.used), slot.generation);
-            }
-            crate::linux_base::KEY => 3,
-            key if key.starts_with("base:") => 1,
-            _ => 2,
-        };
-        (class, 0, slot.generation)
+        if self.is_prepared(&slot.app_key) {
+            return (0, self.note(&slot.app_key).map_or(0, |note| note.used), slot.generation);
+        }
+        (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
     }
 
     pub fn note(&self, key: &str) -> Option<&ProgramNote> {
@@ -1852,6 +1853,17 @@ fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static 
     Ok(slot)
 }
 
+/// Splits the end of the index into the notes and the entries behind them. Their length stands at the end.
+fn later_slots(rest: &[u8]) -> Option<(&[u8], Vec<SnapshotStoreSlot>)> {
+    let (rest, len) = rest.split_last_chunk()?;
+    let (notes, later) = rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
+    let (mut slots, mut pos) = (Vec::new(), 0);
+    while pos < later.len() {
+        slots.push(rd_slot(later, &mut pos).ok()?);
+    }
+    (!slots.is_empty()).then_some((notes, slots))
+}
+
 /// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
 pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
     if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
@@ -1901,13 +1913,11 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     }
     let seq = rd_u64(page, &mut pos)?;
     let mut slots = (0..count).map(|_| rd_slot(page, &mut pos)).collect::<Result<Vec<_>, _>>()?;
-    let (rest, len) = page[pos..].split_last_chunk().ok_or("truncated snapshot store index")?;
-    let at = rest.len().checked_sub(u16::from_le_bytes(*len) as usize).ok_or("truncated snapshot store index")?;
-    let (notes, later) = rest.split_at(at);
-    let mut pos = 0;
-    while pos < later.len() && slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
-        slots.push(rd_slot(later, &mut pos)?);
-    }
+    // The notes of an older CranOS can reach the end of the page. Then no later entries stand there.
+    let notes = &page[pos..];
+    let (notes, later) = later_slots(notes).unwrap_or((notes, Vec::new()));
+    slots.extend(later);
+    slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
     Ok(SnapshotStoreIndex { seq, slots, notes: program_note::decode(notes) })
 }
 

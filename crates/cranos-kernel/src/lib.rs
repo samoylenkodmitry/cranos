@@ -2796,6 +2796,7 @@ fn kernel_main(
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
             | disk_look::poll(&shared)
             | triage_busy
+            | memory_check::poll()
             | tools_look::poll(&shared)
             | app_installer::poll(&shared);
         if let Some(report) = triage_for_llm {

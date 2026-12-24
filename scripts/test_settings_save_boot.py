@@ -37,9 +37,21 @@ class Sound:
     def __init__(self, port):
         self.d = Desktop(CranosClient("127.0.0.1", port), None)
         self.d.post("/desktop", dict(action="open", app="triage"))
-        self.d.press(tag="settings:audio")
+        self.page("audio")
         self.slider = self.d.control(tag="sound:volume")
         self.longest = 0
+
+    def page(self, name):
+        self.d.press(tag=f"settings:{name}")
+
+    def tour(self):
+        """Change the look twice and visit the pages of the settings."""
+        for page in ("general", "appearance", "apps", "storage", "installer"):
+            self.page(page)
+            for look in ("light", "dark") if page == "appearance" else ():
+                self.d.press(tag=f"look:{look}")
+        self.page("audio")
+        self.d.control(tag="sound:volume")
 
     def volume(self):
         return self.d.get("/audio")["volume_pct"]
@@ -87,32 +99,42 @@ def run(efi, tmp):
         disk.cut_power()
         check_image(image, tmp)
 
+    def pauses(sound, work):
+        """The longest pause of the desktop during the same work with a fast disk and with a slow one."""
+        found = []
+        for slow in ({}, {"flush": FLUSH_SECONDS}):
+            wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
+            time.sleep(1)
+            disk.slow = slow
+            sound.pause()
+            work()
+            assert not slow or sound.saving(), "the disk was too fast for this test"
+            wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
+            found.append(sound.pause())
+        disk.slow = {}
+        return found
+
     def change(sound):
         nonlocal last
+        # The first use of a page takes longer.
+        sound.tour()
         sound.change(0.9, 0.2, CHANGES)
-        wait(lambda: not sound.saving(), "the fast disk still saves")
-        time.sleep(1)
-        # The picture of the desktop takes this time without a slow disk.
-        sound.pause()
-        sound.change(0.2, 0.9, CHANGES)
-        usual = sound.pause()
-        wait(lambda: not sound.saving(), "the fast disk still saves")
         disk.slow = {"flush": FLUSH_SECONDS}
-        flushes = disk.count["flush"]
-        sound.pause()
-        start = time.monotonic()
-        seen = sound.change(0.9, 0.1, CHANGES)
+        flushes, start = disk.count["flush"], time.monotonic()
+        seen = sound.change(0.2, 0.9, CHANGES)
         changed = time.monotonic() - start
-        assert sound.saving(), "the disk was too fast for this test"
         wait(lambda: not sound.saving(), lambda: f"still not saved: {disk.count}")
-        saved, longest = time.monotonic() - start, sound.pause()
-        print(f"  {len(seen)} volumes in {changed:.1f} s, on the disk after {saved:.1f} s with "
-              f"{disk.count['flush'] - flushes} flushes of {FLUSH_SECONDS} s", flush=True)
-        print(f"  longest pause of the desktop: {longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
+        flushes = disk.count["flush"] - flushes
+        print(f"  {len(seen)} volumes in {changed:.1f} s, on the disk after {time.monotonic() - start:.1f} s with "
+              f"{flushes} flushes of {FLUSH_SECONDS} s", flush=True)
         assert len(seen) > CHANGES // 2, seen
-        assert longest < max(20, usual + 10), (longest, usual)
         # The first volume and the last one. Each change of a file with its backup needs four flushes.
-        assert disk.count["flush"] - flushes <= 12, disk.count
+        assert flushes <= 12, disk.count
+        for name, work in (("50 volumes", lambda: sound.change(0.9, 0.1, CHANGES)), ("the pages of the settings", sound.tour)):
+            usual, longest = pauses(sound, work)
+            print(f"  longest pause of the desktop for {name}: {longest:.1f} ms, with a fast disk {usual:.1f} ms", flush=True)
+            assert longest < max(20, usual + 10), (name, longest, usual)
+        disk.slow = {"flush": FLUSH_SECONDS}
         # The change and then the restart, without a pause.
         sound.change(0.1, 0.6, 3)
         last = sound.volume()

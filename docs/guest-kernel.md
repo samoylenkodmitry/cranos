@@ -22,6 +22,7 @@ any more. An older CranOS still needs these files.
 - A program from its kept memory comes back as it was after an update. It runs on with its old kernel
   and its old memory size until the person quits it. A size that the person sets in the settings
   still counts.
+- An idle processor of a guest sleeps until its next timer. It does not wake 250 times in a second.
 - A request can name another kernel as a file. The name `cranos` means this one.
 
 ## Build
@@ -74,12 +75,17 @@ read-only ext4 image. The VM has no network interface or host mounts.
 python3 -B scripts/guest_kernel/test_builder.py
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" --invalid
+python3 -B scripts/guest_kernel/test_late_disks.py --kernel "$out/bzImage"
 ```
 
 The probe checks block read-only status and writes through a temporary overlay.
 It checks the virtual GPU, two distinct console numbers, FUSE, TUN and ALSA
 device nodes. The negative test requires the specific missing app marker error.
 A kernel panic or timeout fails the test.
+
+The third test stores a running guest without a disk and wakes copies of it with their own disks.
+It uses one, two and three processors. A sleep from before the wake must end after it. The guest must
+keep the TSC as its clock, and an idle processor must have less than 50 ticks in a second.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

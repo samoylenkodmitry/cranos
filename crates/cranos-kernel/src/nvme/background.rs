@@ -4,7 +4,7 @@
 use super::controller::NvmeController;
 use super::disk::{OpenDisk, locate};
 use super::queue::NvmeCmd;
-use super::{NVME_CTRLS, cpu};
+use super::{NVME_CTRLS, cpu, pass_time};
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
@@ -105,6 +105,7 @@ impl NvmeController {
     /// Progress only owns a reply slot. It never reenters the application.
     /// The desktop core waits here, so a slow flush of another user gives an error. It goes on.
     pub(super) fn prepare_sync(&mut self) -> Result<()> {
+        let _wait = pass_time::disk_wait();
         while self.progress_io() {
             let command = self.background.command.as_ref();
             if command.is_some_and(|c| cpu::now_nanos() >= c.started + COMMAND_LIMIT) {

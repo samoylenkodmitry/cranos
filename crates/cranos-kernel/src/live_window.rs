@@ -124,7 +124,7 @@ pub fn catalog() -> Arc<[linux_app::Entry]> {
         .unwrap_or_else(|| Arc::from(Vec::new()))
 }
 
-/// Atomically persists a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG`
+/// Saves a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG` in the background
 /// and updates the live in-memory catalog immediately without requiring a reboot.
 pub fn save_catalog_edit(
     entries: Vec<linux_app::Entry>,
@@ -138,7 +138,7 @@ pub fn save_catalog_edit(
         ));
     }
     let formatted = linux_app::format_catalog(&entries).map_err(String::from)?;
-    crate::fat32::write_file_safe("/esp/EFI/cranos/LINUX.CFG", formatted.as_bytes())
+    crate::fat32::save("/esp/EFI/cranos/LINUX.CFG", formatted.as_bytes())
         .map_err(|e| format!("ESP LINUX.CFG write failed: {e}"))?;
     let next: Arc<[linux_app::Entry]> = Arc::from(entries);
     *CATALOG.lock() = Some(Arc::clone(&next));
@@ -154,7 +154,7 @@ pub fn save_catalog_edit(
     }
     // Refresh the app registry snapshot after releasing CATALOG and window locks so newly
     // installed, edited, or removed catalog entries appear immediately in `/apps` and Apps UI.
-    let _ = crate::app_registry::refresh();
+    crate::app_registry::refresh();
     crate::program_icons::look_again();
     Ok(next)
 }

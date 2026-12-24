@@ -1,12 +1,13 @@
 //! Synchronous and cooperative transfers share one bounded DMA region.
 use super::controller::NvmeController;
 use super::queue::NvmeCmd;
-use super::{background, cpu};
+use super::{background, cpu, pass_time};
 
 impl NvmeController {
     /// Waits for one command. The wait ends early when the controller stops or leaves the bus.
     /// The next request starts the recovery after an error.
     fn run(&mut self, cmd: NvmeCmd) -> Result<(), &'static str> {
+        let _wait = pass_time::disk_wait();
         let cid = self.io_q.submit(cmd);
         let start = cpu::now_nanos();
         self.command_started(start);

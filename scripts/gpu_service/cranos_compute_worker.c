@@ -75,15 +75,26 @@
 #define VA_LIMIT  (1ull << 40)    /* 1 TiB; matches card_link.rs MOST_ADDRESS */
 #define VA_ALIGN  (2ull << 20)    /* 2 MiB alignment + 2 MiB guard gap */
 
+struct window_chunk {
+    uint32_t rm_handle;
+    uint64_t offset;
+    uint64_t bytes;
+};
+
 struct alloc_entry {
     bool in_use;
     bool is_shared;
+    bool is_window;
     uint32_t id;
     uint32_t rm_handle;
     uint64_t va;
     uint64_t span;
     uint64_t bytes;
     void *cpu;
+    struct window_chunk *window_chunks;
+    uint32_t window_count;
+    uint32_t window_cap;
+    uint64_t window_mapped;
 };
 
 struct worker_ctx {
@@ -238,7 +249,8 @@ static NvU32 rm_free(struct worker_ctx *ctx, NvHandle parent, NvHandle obj) {
     return p.status;
 }
 
-static NvU32 rm_map_dma(struct worker_ctx *ctx, NvHandle mem, uint64_t va, uint64_t size) {
+static NvU32 rm_map_dma_flags(struct worker_ctx *ctx, NvHandle mem, uint64_t va,
+                              uint64_t size, NvU32 extra_flags) {
     NVOS46_PARAMETERS p = {
         .hClient = ctx->client,
         .hDevice = ctx->device,
@@ -247,12 +259,35 @@ static NvU32 rm_map_dma(struct worker_ctx *ctx, NvHandle mem, uint64_t va, uint6
         .length = size,
         .dmaOffset = va,
         .flags = DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE)
-               | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE),
+               | DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE)
+               | extra_flags,
     };
     if (rm_ioctl(ctx->ctl_fd, NV_ESC_RM_MAP_MEMORY_DMA, &p, sizeof(p)) < 0)
         return NV_ERR_OPERATING_SYSTEM;
     if (!p.status && p.dmaOffset != va) return NV_ERR_INVALID_ADDRESS;
     return p.status;
+}
+
+static NvU32 rm_map_dma(struct worker_ctx *ctx, NvHandle mem, uint64_t va, uint64_t size) {
+    return rm_map_dma_flags(ctx, mem, va, size, 0);
+}
+
+static NvU32 rm_register_dmabuf_ro(struct worker_ctx *ctx, int dmabuf_fd, uint64_t size,
+                                   NvHandle *out_handle) {
+    NV_OS_DESC_MEMORY_ALLOCATION_PARAMS p = {
+        .type = NVOS32_TYPE_IMAGE,
+        .flags = NVOS32_ALLOC_FLAGS_DEVICE_READ_ONLY
+               | NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED,
+        .attr = DRF_DEF(OS32, _ATTR, _LOCATION, _PCI)
+              | DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED)
+              | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS),
+        .attr2 = DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES)
+               | DRF_DEF(OS32, _ATTR2, _PROTECTION_DEVICE, _READ_ONLY),
+        .descriptor = (NvP64)(uint64_t)(uint32_t)dmabuf_fd,
+        .limit = size - 1u,
+        .descriptorType = NVOS32_DESCRIPTOR_TYPE_OS_FILE_HANDLE,
+    };
+    return rm_alloc(ctx, ctx->device, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, &p, sizeof(p), out_handle);
 }
 
 static void rm_unmap_dma(struct worker_ctx *ctx, NvHandle mem, uint64_t va, uint64_t size) {
@@ -467,7 +502,34 @@ static uint32_t nv_take(struct worker_ctx *ctx, bool is_shared, uint64_t bytes,
     return CRANOS_GPU_OK;
 }
 
+static uint32_t nv_map_window_chunk(struct worker_ctx *ctx, struct alloc_entry *slot,
+                                    int dmabuf_fd, uint64_t offset, uint64_t bytes) {
+    NvHandle handle = 0;
+    if (rm_register_dmabuf_ro(ctx, dmabuf_fd, bytes, &handle))
+        return CRANOS_GPU_ERR_RENDERER;
+    if (rm_map_dma_flags(ctx, handle, slot->va + offset, bytes,
+                         DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_ONLY))) {
+        (void)rm_free(ctx, ctx->device, handle);
+        return CRANOS_GPU_ERR_CAPACITY;
+    }
+    slot->window_chunks[slot->window_count++] = (struct window_chunk){
+        .rm_handle = handle,
+        .offset = offset,
+        .bytes = bytes,
+    };
+    return CRANOS_GPU_OK;
+}
+
 static void nv_give(struct worker_ctx *ctx, struct alloc_entry *slot) {
+    if (slot->is_window) {
+        for (uint32_t i = 0; i < slot->window_count; i++) {
+            rm_unmap_dma(ctx, slot->window_chunks[i].rm_handle,
+                         slot->va + slot->window_chunks[i].offset,
+                         slot->window_chunks[i].bytes);
+            (void)rm_free(ctx, ctx->device, slot->window_chunks[i].rm_handle);
+        }
+        return;
+    }
     rm_unmap_dma(ctx, slot->rm_handle, slot->va, slot->bytes);
     (void)rm_free(ctx, ctx->device, slot->rm_handle);
 }
@@ -498,6 +560,7 @@ static void teardown_all(struct worker_ctx *ctx) {
         struct alloc_entry *e = &ctx->allocs[i];
         if (!e->in_use) continue;
         if (e->is_shared && e->cpu) munmap(e->cpu, (size_t)e->bytes);
+        free(e->window_chunks);
         memset(e, 0, sizeof(*e));
     }
     if (ctx->open_cpu) {
@@ -730,6 +793,88 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (req.op == CARD_WORKER_WINDOW_BEGIN) {
+            if (fd >= 0) close(fd);
+            if (req.kind != 0 || req.arg < CRANOS_GPU_CARD_WINDOW_ALIGN
+                || req.arg > CRANOS_GPU_CARD_MAX_WINDOW
+                || (req.arg & (CRANOS_GPU_CARD_WINDOW_ALIGN - 1u)) != 0) {
+                resp.status = CRANOS_GPU_ERR_INVALID;
+                if (!send_resp(0, &resp)) break;
+                continue;
+            }
+            struct alloc_entry *slot = find_free_slot(&ctx);
+            uint32_t id = slot ? alloc_next_id(&ctx) : 0;
+            uint64_t cap = (req.arg + CRANOS_GPU_CARD_WINDOW_CHUNK - 1u) / CRANOS_GPU_CARD_WINDOW_CHUNK;
+            if (!slot || id == 0 || cap == 0 || cap > CRANOS_GPU_CARD_MAX_WINDOW_CHUNKS) {
+                resp.status = CRANOS_GPU_ERR_CAPACITY;
+                if (!send_resp(0, &resp)) break;
+                continue;
+            }
+            uint64_t va = 0, span = 0;
+            if (!alloc_va_range(&ctx, req.arg, &va, &span)) {
+                resp.status = CRANOS_GPU_ERR_CAPACITY;
+                if (!send_resp(0, &resp)) break;
+                continue;
+            }
+            struct window_chunk *chunks = calloc((size_t)cap, sizeof(*chunks));
+            if (!chunks) {
+                resp.status = CRANOS_GPU_ERR_CAPACITY;
+                if (!send_resp(0, &resp)) break;
+                continue;
+            }
+            memset(slot, 0, sizeof(*slot));
+            slot->in_use = true;
+            slot->is_window = true;
+            slot->id = id;
+            slot->va = va;
+            slot->span = span;
+            slot->bytes = req.arg;
+            slot->window_chunks = chunks;
+            slot->window_cap = (uint32_t)cap;
+            resp.status = CRANOS_GPU_OK;
+            resp.id = id;
+            resp.address = va;
+            if (!send_resp(0, &resp)) break;
+            continue;
+        }
+
+        if (req.op == CARD_WORKER_WINDOW_CHUNK) {
+            struct alloc_entry *slot = req.kind ? find_alloc(&ctx, req.kind) : NULL;
+            if (fd < 0 || !slot || !slot->is_window
+                || req.arg < CRANOS_GPU_CARD_WINDOW_ALIGN
+                || req.arg > CRANOS_GPU_CARD_WINDOW_CHUNK
+                || (req.arg & (CRANOS_GPU_CARD_WINDOW_ALIGN - 1u)) != 0
+                || slot->window_count >= slot->window_cap
+                || req.arg > slot->bytes - slot->window_mapped) {
+                if (fd >= 0) close(fd);
+                resp.status = CRANOS_GPU_ERR_INVALID;
+                if (!send_resp(0, &resp)) break;
+                continue;
+            }
+            uint32_t st = CRANOS_GPU_OK;
+            if (ctx.software) {
+                slot->window_chunks[slot->window_count++] = (struct window_chunk){
+                    .rm_handle = 0,
+                    .offset = slot->window_mapped,
+                    .bytes = req.arg,
+                };
+            } else {
+#ifdef CRANOS_COMPUTE_NVIDIA
+                st = nv_map_window_chunk(&ctx, slot, fd, slot->window_mapped, req.arg);
+#else
+                st = CRANOS_GPU_ERR_UNSUPPORTED;
+#endif
+            }
+            close(fd);
+            fd = -1;
+            if (st == CRANOS_GPU_OK) {
+                slot->window_mapped += req.arg;
+            }
+            resp.status = st;
+            if (!send_resp(0, &resp)) break;
+            continue;
+        }
+
         if (req.op == CARD_WORKER_GIVE) {
             if (fd >= 0) close(fd);
             struct alloc_entry *slot = (req.arg > 0 && req.arg <= UINT32_MAX)
@@ -745,6 +890,8 @@ int main(int argc, char **argv) {
 #endif
             if (slot->is_shared) {
                 if (slot->cpu) munmap(slot->cpu, (size_t)slot->bytes);
+            } else if (slot->is_window) {
+                free(slot->window_chunks);
             } else {
                 ctx.vram_used -= slot->bytes;
             }

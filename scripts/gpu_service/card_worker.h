@@ -15,6 +15,12 @@
 
 #define CRANOS_GPU_CARD_KIND_VRAM   0u
 #define CRANOS_GPU_CARD_KIND_SHARED 1u
+#define CRANOS_GPU_CARD_KIND_WINDOW 2u
+
+#define CRANOS_GPU_CARD_WINDOW_ALIGN      (2ull << 20)
+#define CRANOS_GPU_CARD_WINDOW_CHUNK      (256ull << 20)
+#define CRANOS_GPU_CARD_MAX_WINDOW        (64ull << 30)
+#define CRANOS_GPU_CARD_MAX_WINDOW_CHUNKS 256u
 
 struct cranos_gpu_card_open_resp {
     uint32_t compute_token;
@@ -25,8 +31,8 @@ struct cranos_gpu_card_open_resp {
 };
 
 struct cranos_gpu_card_take_req {
-    uint64_t kind;  /* 0 = card memory (VRAM), 1 = shared memory (RAM) */
-    uint64_t bytes; /* page-aligned, non-zero */
+    uint64_t kind;  /* 0 = card VRAM, 1 = shared RAM, 2 = read-only IOMMU weights window */
+    uint64_t bytes; /* page-aligned (2 MiB-aligned for window), non-zero */
 };
 
 struct cranos_gpu_card_take_resp {
@@ -49,10 +55,12 @@ _Static_assert(sizeof(struct cranos_gpu_card_open_resp)
                <= CRANOS_GPU_MAX_PAYLOAD, "card shared PFN runs exceed wire limit");
 
 enum card_worker_op {
-    CARD_WORKER_OPEN  = 1,
-    CARD_WORKER_TAKE  = 2,
-    CARD_WORKER_GIVE  = 3,
-    CARD_WORKER_CLOSE = 4,
+    CARD_WORKER_OPEN         = 1,
+    CARD_WORKER_TAKE         = 2,
+    CARD_WORKER_GIVE         = 3,
+    CARD_WORKER_CLOSE        = 4,
+    CARD_WORKER_WINDOW_BEGIN = 5,
+    CARD_WORKER_WINDOW_CHUNK = 6,
 };
 
 struct card_worker_req {

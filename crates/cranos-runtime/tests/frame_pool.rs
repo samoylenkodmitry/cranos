@@ -305,3 +305,29 @@ fn a_bad_frame_and_the_memory_of_a_snapshot_stay_out_of_reach_together() {
     assert_eq!((pool.free_frames(0), pool.free_frames_above(0)), (3, 3));
     assert!(!pool.has_free_frame(at(2), 0) && !pool.keep_frames(vm, [at(2)].into_iter()));
 }
+
+#[test]
+fn quarantine_range_withholds_weight_frames_from_models_and_guests() {
+    let mut pool = FramePool::new(BASE, 10 * FRAME_2M);
+    // Quarantine frames 0..3 (simulating a failed IOMMU ReadWindow close over model weights).
+    assert!(pool.quarantine_range(at(0), 3 * FRAME_2M));
+    assert_eq!(pool.quarantined_bytes(), 3 * FRAME_2M);
+    assert!(!pool.quarantine_range(at(0) + 4096, FRAME_2M));
+    assert!(!pool.quarantine_range(at(0), 0));
+
+    // Re-placing models skips the quarantined run and starts at frame 3.
+    pool.place_models();
+    assert_eq!((pool.model_offset(), pool.model_limit_bytes()), (3 * FRAME_2M, 7 * FRAME_2M));
+    assert_eq!(pool.free_frames(0), 7);
+    assert_eq!(pool.free_frames_above(0), 7);
+
+    // Neither sparse guests nor contiguous leases ever receive frames 0..3.
+    let vm = SparseVmId(9);
+    let mut got = Vec::new();
+    while let Some(hpa) = pool.alloc_sparse_frame(vm, 0) {
+        assert!(hpa >= at(3), "guest received quarantined weight frame {hpa:#x}");
+        got.push(hpa);
+    }
+    assert_eq!(got.len(), 7);
+    assert_eq!(pool.free_frames(0), 0);
+}

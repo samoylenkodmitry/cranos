@@ -1029,6 +1029,24 @@ pub fn try_attach_shared_compute() -> bool {
     }
 }
 
+/// Ensures any active shared-card weights `ReadWindow` is unmapped before releasing the model arena.
+/// If normal `CardGive` cannot run (e.g. lost worker), tears down the shared compute link first so
+/// the worker is reaped before closing the IOMMU window.
+pub fn release_shared_weights_window() {
+    let need_teardown = unsafe {
+        match (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() {
+            Some(st) => match &mut st.backend {
+                ComputeBackend::Shared(s) => s.ensure_weights_window_closed().is_err(),
+                ComputeBackend::Native(_) => false,
+            },
+            None => false,
+        }
+    };
+    if need_teardown {
+        teardown_shared();
+    }
+}
+
 /// Tears down only the shared compute backend (leaving native bare-metal compute untouched).
 pub fn teardown_shared() {
     crate::nvgpu_card::set_compute_paused(false);
@@ -1220,16 +1238,14 @@ impl ComputeState {
         Ok(va)
     }
 
-    /// Returns a cached read-only GPU VA mapping covering the full 2 MiB-aligned host Model Arena.
+    /// Returns a cached read-only GPU VA mapping covering the 2 MiB-aligned weights-only range.
     pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
         if phys == 0 || cap == 0 {
             return Ok(0);
         }
         let n = match &mut self.backend {
             ComputeBackend::Native(n) => n,
-            ComputeBackend::Shared(_) => {
-                return Err(String::from("shared card uses staged DMA until weights window is active"));
-            }
+            ComputeBackend::Shared(s) => return s.ensure_model_arena_ro(phys, cap),
         };
         if let Some((mp, ml, mva)) = n.arena_ro_map
             && mp == phys

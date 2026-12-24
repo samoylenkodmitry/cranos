@@ -18,6 +18,7 @@ use crate::gpu_protocol::{
     validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::HOST_CARD_GEN;
+use crate::iommu_domain::{MAX_READ_WINDOW_PD_PAGES, PAGE_SIZE_2M};
 
 const PAGE: u64 = 4096;
 /// Two queues, then one page for each queue where the driver writes why it stopped.
@@ -28,6 +29,8 @@ pub const fn error_at(queue: usize) -> usize {
 }
 /// The most bytes of one shared memory. The service pins no more at a time.
 pub const MOST_SHARED: u64 = 64 << 20;
+/// Maximum byte length of a read-only IOMMU weights window mapped into the card.
+pub const MOST_WINDOW: u64 = (MAX_READ_WINDOW_PD_PAGES as u64) << 30;
 const MOST_ADDRESS: u64 = 1 << 40;
 /// The id of the memory with the queues.
 const QUEUES: u32 = 0;
@@ -38,6 +41,8 @@ pub enum MemoryKind {
     Card,
     /// Memory of the graphics service that the card and CranOS both use.
     Shared,
+    /// Read-only host weights exposed through the IOMMU [`crate::iommu_domain::ReadWindow`].
+    Window,
 }
 
 /// The queues for kernels and for copies.
@@ -169,12 +174,28 @@ impl CardLink {
 
     pub fn take(&mut self, kind: MemoryKind, bytes: u64) -> Result<(), CardError> {
         self.may_send()?;
-        let most = if kind == MemoryKind::Shared { MOST_SHARED } else { MOST_ADDRESS };
-        if bytes == 0 || bytes > most {
-            return Err(CardError::NoMemory);
-        }
-        let bytes = bytes.next_multiple_of(PAGE);
-        let mut payload = Vec::from((kind == MemoryKind::Shared).then_some(1u64).unwrap_or(0).to_le_bytes());
+        let (wire_kind, bytes) = match kind {
+            MemoryKind::Card => {
+                if bytes == 0 || bytes > MOST_ADDRESS {
+                    return Err(CardError::NoMemory);
+                }
+                (0u64, bytes.next_multiple_of(PAGE))
+            }
+            MemoryKind::Shared => {
+                if bytes == 0 || bytes > MOST_SHARED {
+                    return Err(CardError::NoMemory);
+                }
+                (1u64, bytes.next_multiple_of(PAGE))
+            }
+            MemoryKind::Window => {
+                let page_2m = PAGE_SIZE_2M as u64;
+                if bytes == 0 || bytes > MOST_WINDOW || !bytes.is_multiple_of(page_2m) {
+                    return Err(CardError::NoMemory);
+                }
+                (2u64, bytes)
+            }
+        };
+        let mut payload = Vec::from(wire_kind.to_le_bytes());
         payload.extend(bytes.to_le_bytes());
         self.send(Want::Take(kind, bytes), Opcode::CardTake, payload);
         Ok(())

@@ -63,4 +63,21 @@ struct cranos_pfnmap_pin_req {
 
 #define CRANOS_PFNMAP_IOC_PIN _IOWR(CRANOS_PFNMAP_IOC_MAGIC, 2, struct cranos_pfnmap_pin_req)
 
+/* Read-only DMA-BUF exporter for CranOS's IOMMU ReadWindow ([64 GiB, 128 GiB)).
+ * The returned fd refuses CPU mmap (-EPERM) and only permits DMA_TO_DEVICE SGT
+ * mappings with sg_page == NULL (DMA-addr-only SGT supported by NVIDIA open-rm). */
+#define CRANOS_PFNMAP_WINDOW_GPA_BASE   (64ULL << 30)
+#define CRANOS_PFNMAP_WINDOW_GPA_LIMIT  (128ULL << 30)
+#define CRANOS_PFNMAP_WINDOW_ALIGN      (2ULL << 20)
+#define CRANOS_PFNMAP_WINDOW_MAX_CHUNK  (256ULL << 20)
+
+struct cranos_pfnmap_window_req {
+    __u64 gpa;       /* input: 2 MiB-aligned GPA inside [64 GiB, 128 GiB) */
+    __u64 size;      /* input: 2 MiB-aligned non-zero byte length <= 256 MiB */
+    __s32 dmabuf_fd; /* output: O_RDONLY|O_CLOEXEC dma_buf fd */
+    __u32 reserved;  /* input: must be 0 */
+};
+
+#define CRANOS_PFNMAP_IOC_WINDOW _IOWR(CRANOS_PFNMAP_IOC_MAGIC, 3, struct cranos_pfnmap_window_req)
+
 #endif

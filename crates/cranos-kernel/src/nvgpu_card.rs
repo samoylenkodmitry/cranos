@@ -17,6 +17,7 @@ use cranos_runtime::card_link::{CardError, CardMemory, MemoryKind, OpenCard, err
 use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
+use cranos_runtime::iommu_domain::ReadWindow;
 
 use crate::cpu;
 use crate::gpu_bridge;
@@ -37,6 +38,7 @@ const STAGE_USABLE_BYTES: usize = SCRATCH_QMD_OFF;
 const SHARED_VRAM_BUDGET_MIB: u64 = 5120;
 const CARD_OPEN_TIMEOUT_MS: u64 = 1_500;
 const CARD_RPC_TIMEOUT_MS: u64 = 1_000;
+const CARD_WINDOW_TIMEOUT_MS: u64 = 4_000;
 const CARD_LEAVE_TIMEOUT_MS: u64 = 1_500;
 
 /// GPU-visible coherent sysmem buffer abstracting native contiguous RAM vs discontiguous
@@ -247,6 +249,7 @@ pub struct SharedCardState {
     vram_allocs: Vec<CardMemory>,
     vram_bytes_used: u64,
     sys_allocs: Vec<CardMemory>,
+    weights_window: Option<(u32, ReadWindow, u64)>,
     last_copy_sem: u32,
     last_compute_sem: u32,
     planned_compute_sem: u32,
@@ -366,6 +369,7 @@ impl SharedCardState {
             vram_allocs: Vec::new(),
             vram_bytes_used: LMEM_BYTES + CODE_BYTES,
             sys_allocs: Vec::new(),
+            weights_window: None,
             last_copy_sem: 0,
             last_compute_sem: 0,
             planned_compute_sem: 0,
@@ -592,7 +596,64 @@ impl SharedCardState {
     }
 
     pub fn model_arena_empty(&self) -> bool {
-        self.vram_allocs.is_empty() && self.sys_allocs.is_empty()
+        self.vram_allocs.is_empty() && self.sys_allocs.is_empty() && self.weights_window.is_none()
+    }
+
+    /// Maps the 2 MiB-aligned weights-only [`ReadWindow`] through AMD-Vi (`IR=1, IW=0`) and
+    /// NVIDIA RM (`dma_buf` `DMA_TO_DEVICE`) into a single contiguous read-only GPU VA range.
+    pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
+        if let Some((_, win, va)) = self.weights_window
+            && win.hpa() == phys
+            && win.bytes() == cap
+        {
+            return Ok(va);
+        }
+        self.close_weights_window()?;
+        let expected = crate::mem::model_weights_window()
+            .ok_or_else(|| String::from("no weights-only physical range available for ReadWindow"))?;
+        if expected.hpa() != phys || expected.bytes() != cap {
+            return Err(format!(
+                "weights window mismatch: requested {phys:#x}+{cap:#x}, active {:#x}+{:#x}",
+                expected.hpa(),
+                expected.bytes()
+            ));
+        }
+        crate::iommu::open_gpu_read_window(expected)?;
+        let mem = match gpu_bridge::card_take(MemoryKind::Window, expected.bytes(), CARD_WINDOW_TIMEOUT_MS) {
+            Ok(mem) => mem,
+            Err(err) => {
+                if !crate::iommu::close_gpu_read_window() {
+                    crate::mem::quarantine_model_weights(expected);
+                }
+                if err == CardError::Lost {
+                    self.lost = true;
+                }
+                return Err(format!("shared weights window map failed: {err:?}"));
+            }
+        };
+        let va = mem.address;
+        self.weights_window = Some((mem.id, expected, va));
+        Ok(va)
+    }
+
+    pub fn ensure_weights_window_closed(&mut self) -> Result<(), String> {
+        self.close_weights_window()
+    }
+
+    fn close_weights_window(&mut self) -> Result<(), String> {
+        let Some((id, window, _)) = self.weights_window else {
+            return Ok(());
+        };
+        self.drain_idle(2_000)?;
+        if let Err(err) = gpu_bridge::card_give(id, CARD_RPC_TIMEOUT_MS) {
+            self.lost = true;
+            return Err(format!("shared weights window give failed: {err:?}"));
+        }
+        self.weights_window = None;
+        if !crate::iommu::close_gpu_read_window() {
+            crate::mem::quarantine_model_weights(window);
+        }
+        Ok(())
     }
 
     pub fn vram_cursor(&self) -> u64 {
@@ -648,6 +709,9 @@ impl SharedCardState {
     pub fn reset_model_arena(&mut self) {
         if self.drain_idle(2_000).is_err() {
             // Do not call CardGive on un-drained memory; keep handles until teardown -> CardClose.
+            return;
+        }
+        if self.close_weights_window().is_err() {
             return;
         }
         while let Some(id) = self.vram_allocs.last().map(|m| m.id) {
@@ -943,8 +1007,11 @@ impl SharedCardState {
     }
 
     /// Tears down all allocations, drops every [`SharedMemory`] handle, and closes `CardLink`.
+    /// Closes any active weights [`ReadWindow`] ONLY after `card_leave` finishes reaping the
+    /// worker, quarantining the weights pages if the IOMMU fails to confirm removal.
     pub fn teardown(mut self) {
         let _ = self.drain_idle(500);
+        let active_window = self.weights_window.take();
         self.vram_allocs.clear();
         self.sys_allocs.clear();
         drop(self.stage_buf);
@@ -956,6 +1023,11 @@ impl SharedCardState {
         drop(self.copy_q);
         drop(self.open);
         gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
+        if let Some((_, window, _)) = active_window
+            && !crate::iommu::close_gpu_read_window()
+        {
+            crate::mem::quarantine_model_weights(window);
+        }
     }
 }
 
@@ -1026,6 +1098,20 @@ pub fn run_card_link_smoke() -> Result<String, String> {
     let shared_id = shared.id;
     let vram_va = vram.address;
     let shared_va = shared.address;
+    let window_res = if software {
+        match gpu_bridge::card_take(MemoryKind::Window, 4 << 20, CARD_WINDOW_TIMEOUT_MS) {
+            Ok(win) => {
+                let win_id = win.id;
+                let win_va = win.address;
+                gpu_bridge::card_give(win_id, CARD_RPC_TIMEOUT_MS)
+                    .map(|()| Some((win_id, win_va)))
+                    .map_err(|e| format!("card_give(window) failed: {e:?}"))
+            }
+            Err(e) => Err(format!("card_take(window) failed: {e:?}")),
+        }
+    } else {
+        Ok(None)
+    };
     drop(buf);
     drop(shared);
     drop(vram);
@@ -1036,13 +1122,18 @@ pub fn run_card_link_smoke() -> Result<String, String> {
     gpu_bridge::card_leave(3_000);
 
     rw_res?;
+    let win_info = window_res?;
     give_shared.map_err(|e| format!("card_give(shared) failed: {e:?}"))?;
     give_vram.map_err(|e| format!("card_give(vram) failed: {e:?}"))?;
     if gpu_bridge::is_card_link_open() {
         return Err(String::from("card link still open after card_leave"));
     }
+    let win_text = match win_info {
+        Some((id, va)) => format!(" window={id}@{va:#x}"),
+        None => String::new(),
+    };
     Ok(format!(
-        "software={software} tokens={:#x}/{:#x} open_va={:#x} vram={vram_id}@{vram_va:#x} shared={shared_id}@{shared_va:#x}",
+        "software={software} tokens={:#x}/{:#x} open_va={:#x} vram={vram_id}@{vram_va:#x} shared={shared_id}@{shared_va:#x}{win_text}",
         tokens[0], tokens[1], open_va
     ))
 }

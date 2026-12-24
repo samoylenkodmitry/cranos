@@ -14,10 +14,12 @@
 #include <linux/capability.h>
 #include <linux/dma-buf.h>
 #include <linux/errno.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/shmem_fs.h>
 #include <linux/uaccess.h>
@@ -186,6 +188,125 @@ fail:
 	return ret;
 }
 
+struct window_dmabuf {
+	u64 gpa;
+	u64 size;
+};
+
+static struct sg_table *window_map_dma_buf(struct dma_buf_attachment *attach,
+					   enum dma_data_direction dir)
+{
+	struct window_dmabuf *win = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	int ret;
+
+	/* Strictly read-only for the PCIe device: reject writable or bidirectional imports. */
+	if (dir != DMA_TO_DEVICE)
+		return ERR_PTR(-EPERM);
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+	/* DMA-addr-only SGT (sg_page == NULL): no guest struct page or CPU access exists. */
+	sg_dma_address(sgt->sgl) = (dma_addr_t)win->gpa;
+	sg_dma_len(sgt->sgl) = (unsigned int)win->size;
+	sgt->sgl->length = (unsigned int)win->size;
+	sgt->sgl->offset = 0;
+	sgt->nents = 1;
+	sgt->orig_nents = 1;
+	return sgt;
+}
+
+static void window_unmap_dma_buf(struct dma_buf_attachment *attach,
+				 struct sg_table *sgt,
+				 enum dma_data_direction dir)
+{
+	(void)attach;
+	(void)dir;
+	if (!sgt)
+		return;
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static int window_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+	(void)dmabuf;
+	(void)vma;
+	return -EPERM;
+}
+
+static void window_release(struct dma_buf *dmabuf)
+{
+	kfree(dmabuf->priv);
+}
+
+static const struct dma_buf_ops window_dmabuf_ops = {
+	.map_dma_buf = window_map_dma_buf,
+	.unmap_dma_buf = window_unmap_dma_buf,
+	.mmap = window_mmap,
+	.release = window_release,
+};
+
+static long export_window_dmabuf(void __user *arg)
+{
+	struct cranos_pfnmap_window_req req;
+	struct window_dmabuf *win;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+	struct dma_buf *dmabuf;
+	u64 end;
+	int fd;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved != 0
+	    || req.size < CRANOS_PFNMAP_WINDOW_ALIGN
+	    || req.size > CRANOS_PFNMAP_WINDOW_MAX_CHUNK
+	    || ((req.gpa | req.size) & (CRANOS_PFNMAP_WINDOW_ALIGN - 1ULL)) != 0
+	    || req.gpa < CRANOS_PFNMAP_WINDOW_GPA_BASE
+	    || check_add_overflow(req.gpa, req.size, &end)
+	    || end > CRANOS_PFNMAP_WINDOW_GPA_LIMIT)
+		return -EINVAL;
+
+	win = kzalloc(sizeof(*win), GFP_KERNEL);
+	if (!win)
+		return -ENOMEM;
+	win->gpa = req.gpa;
+	win->size = req.size;
+
+	exp_info.exp_name = "cranos-read-window";
+	exp_info.owner = THIS_MODULE;
+	exp_info.ops = &window_dmabuf_ops;
+	exp_info.size = (size_t)req.size;
+	exp_info.flags = O_RDONLY | O_CLOEXEC;
+	exp_info.priv = win;
+
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR(dmabuf)) {
+		kfree(win);
+		return PTR_ERR(dmabuf);
+	}
+
+	fd = get_unused_fd_flags(O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(dmabuf);
+		return fd;
+	}
+	req.dmabuf_fd = fd;
+	if (copy_to_user(arg, &req, sizeof(req))) {
+		put_unused_fd(fd);
+		dma_buf_put(dmabuf);
+		return -EFAULT;
+	}
+	fd_install(fd, dmabuf->file);
+	return 0;
+}
+
 static long cranos_pfnmap_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct cranos_pfnmap_resolve_req req;
@@ -203,6 +324,8 @@ static long cranos_pfnmap_ioctl(struct file *filp, unsigned int cmd, unsigned lo
 		return -EPERM;
 	if (cmd == CRANOS_PFNMAP_IOC_PIN)
 		return pin_slot(filp, (void __user *)arg);
+	if (cmd == CRANOS_PFNMAP_IOC_WINDOW)
+		return export_window_dmabuf((void __user *)arg);
 	if (cmd != CRANOS_PFNMAP_IOC_RESOLVE)
 		return -ENOTTY;
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))

@@ -4110,7 +4110,7 @@ async unsafe fn run_guest_sliced_ex(
             let (phys_base, lease) = ram
                 .contiguous_lease()
                 .ok_or_else(|| String::from("IOMMU passthrough requires contiguous guest RAM"))?;
-            Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+            Some(crate::iommu::GpuIsolationGuard::attach_active_with_quarantine(
                 info,
                 phys_base,
                 ram_size,

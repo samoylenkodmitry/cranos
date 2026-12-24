@@ -2398,7 +2398,11 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
     let max_pools = (max_seq / kpool).max(1);
     let sel_stride = c.idx_top_k + kpool + 4;
     let t0 = cpu::now_nanos();
-    let (arena_pa, arena_cap) = mem::model_arena_cap_range();
+    let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
+        (w.hpa(), w.bytes() as usize)
+    } else {
+        mem::model_arena_cap_range()
+    };
 
     let engine = nvgpu_exec::with_compute(|st| {
         st.reset_model_arena();

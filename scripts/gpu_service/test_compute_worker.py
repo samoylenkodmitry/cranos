@@ -12,6 +12,7 @@ remain held, pin release only on CARD_CLOSE, and clean reopen.
 """
 import argparse
 from contextlib import ExitStack
+import errno
 import fcntl
 import mmap
 import os
@@ -52,11 +53,18 @@ OP_CARD_LOST = 39
 OPEN_BYTES = 2 * (0x10000 + 4096)
 KIND_VRAM = 0
 KIND_SHARED = 1
+KIND_WINDOW = 2
 
 WORKER_OPEN = 1
 WORKER_TAKE = 2
 WORKER_GIVE = 3
 WORKER_CLOSE = 4
+WORKER_WINDOW_BEGIN = 5
+WORKER_WINDOW_CHUNK = 6
+
+PFNMAP_IOC_WINDOW = 0xC0184303  # _IOWR('C', 3, struct cranos_pfnmap_window_req)
+WINDOW_GPA_BASE = 64 << 30
+WINDOW_ALIGN = 2 << 20
 
 WREQ = struct.Struct("<IIQ")
 WRESP = struct.Struct("<IIIIQQ")
@@ -285,20 +293,66 @@ def test_supervisor(service_exe: Path, worker_exe: Path, pinned: bool):
             assert call(OP_CARD_GIVE, struct.pack("<Q", sh_id))[0] == OK
             assert count_pfnmap_fds(proc.pid) == 1
 
-            # Allocate another shared block, then kill worker mid-session -> unsolicited CARD_LOST
-            # MUST fire AND pins MUST remain held until CranOS sends CARD_CLOSE!
+            # Verify CRANOS_PFNMAP_IOC_WINDOW enforces bounds & denies guest CPU mmap (-EPERM).
+            pfd = os.open("/dev/cranos_pfnmap", os.O_RDONLY)
+            try:
+                for bad_gpa, bad_sz, bad_rsv in (
+                    (0, WINDOW_ALIGN, 0),
+                    (WINDOW_GPA_BASE - WINDOW_ALIGN, WINDOW_ALIGN, 0),
+                    (128 << 30, WINDOW_ALIGN, 0),
+                    (WINDOW_GPA_BASE, 4096, 0),
+                    (WINDOW_GPA_BASE, 512 << 20, 0),
+                    (WINDOW_GPA_BASE, WINDOW_ALIGN, 1),
+                ):
+                    try:
+                        fcntl.ioctl(pfd, PFNMAP_IOC_WINDOW, bytearray(struct.pack("<QQiI", bad_gpa, bad_sz, -1, bad_rsv)))
+                        raise AssertionError(f"expected EINVAL for {(bad_gpa, bad_sz, bad_rsv)}")
+                    except OSError as exc:
+                        assert exc.errno == errno.EINVAL, exc
+                buf = bytearray(struct.pack("<QQiI", WINDOW_GPA_BASE, WINDOW_ALIGN, -1, 0))
+                fcntl.ioctl(pfd, PFNMAP_IOC_WINDOW, buf)
+                _, _, dmabuf_fd, _ = struct.unpack("<QQiI", buf)
+                assert dmabuf_fd >= 0
+                try:
+                    try:
+                        mmap.mmap(dmabuf_fd, 4096, access=mmap.ACCESS_READ)
+                        raise AssertionError("window dma_buf allowed CPU mmap!")
+                    except OSError as exc:
+                        assert exc.errno == errno.EPERM, exc
+                finally:
+                    os.close(dmabuf_fd)
+            finally:
+                os.close(pfd)
+
+            # Weights-only ReadWindow allocation across 2 chunks (300 MiB > 256 MiB chunk size)
+            # exports dma_bufs, maps contiguous GPU VA, leaks zero pfnmap FDs, and unmaps on GIVE.
+            win_size = 300 << 20
+            st, data = call(OP_CARD_TAKE, struct.pack("<QQ", KIND_WINDOW, win_size))
+            assert st == OK and len(data) == 16, (st, len(data))
+            win_id, win_va = struct.unpack("<QQ", data)
+            assert win_id > 0 and win_va % (2 << 20) == 0
+            assert count_pfnmap_fds(proc.pid) == 1
+            assert call(OP_CARD_GIVE, struct.pack("<Q", win_id))[0] == OK
+            assert count_pfnmap_fds(proc.pid) == 1
+
+            # Allocate another shared block + VRAM slab, then kill worker mid-session -> unsolicited
+            # CARD_LOST MUST fire AND pins MUST remain held across failed GIVE until CARD_CLOSE!
             st, data = call(OP_CARD_TAKE, struct.pack("<QQ", KIND_SHARED, sh_size))
             assert st == OK
+            sh2_id, _ = struct.unpack_from("<QQ", data)
             assert count_pfnmap_fds(proc.pid) == 2
 
             worker_pid = find_child_worker(proc.pid)
             os.kill(worker_pid, signal.SIGKILL)
             lost_hdr = struct.unpack(HDR_FMT, recv_exact(host, HDR_SIZE))
             assert lost_hdr == (MAGIC, VERSION, OP_CARD_LOST, OK, 0, HOST_CARD_GEN, 0, 0), lost_hdr
-            # Pins MUST stay held until explicit CARD_CLOSE!
+            # Pins MUST stay held across failed TAKE and failed reclaim GIVE until explicit CARD_CLOSE!
             time.sleep(0.05)
             assert count_pfnmap_fds(proc.pid) == 2, "supervisor unpinned pages before CARD_CLOSE"
             assert call(OP_CARD_TAKE, struct.pack("<QQ", KIND_VRAM, 4096))[0] == ERR_WORKER_DEAD
+            assert call(OP_CARD_GIVE, struct.pack("<Q", vram_id))[0] == ERR_WORKER_DEAD
+            assert call(OP_CARD_GIVE, struct.pack("<Q", sh2_id))[0] == ERR_WORKER_DEAD
+            assert count_pfnmap_fds(proc.pid) == 2, "supervisor unpinned pages on failed GIVE"
 
             # Explicit CARD_CLOSE reaps worker and releases ALL pins; reopen works cleanly.
             assert call(OP_CARD_CLOSE)[0] == OK

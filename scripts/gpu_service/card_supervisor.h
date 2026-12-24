@@ -276,6 +276,114 @@ static size_t card_append_map(uint8_t *dst, const struct card_pin *pin) {
     return sizeof(map) + runs_bytes;
 }
 
+static bool card_handle_take_window(struct card_state *card, int out_fd,
+                                    const struct cranos_gpu_msg_hdr *hdr,
+                                    uint64_t total_bytes, uint8_t *resp_buf) {
+    if (total_bytes < CRANOS_GPU_CARD_WINDOW_ALIGN
+        || total_bytes > CRANOS_GPU_CARD_MAX_WINDOW
+        || (total_bytes & (CRANOS_GPU_CARD_WINDOW_ALIGN - 1u)) != 0) {
+        return send_msg(out_fd, hdr->opcode, CRANOS_GPU_ERR_INVALID,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+    int dev_fd = open(CRANOS_PFNMAP_DEV_PATH, O_RDONLY | O_CLOEXEC);
+    if (dev_fd < 0) {
+        return send_msg(out_fd, hdr->opcode, CRANOS_GPU_ERR_UNSUPPORTED,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+    struct card_worker_req begin_req = {
+        .op = CARD_WORKER_WINDOW_BEGIN,
+        .kind = 0,
+        .arg = total_bytes,
+    };
+    struct card_worker_resp begin_resp = {0};
+    bool rpc_ok = card_worker_rpc(card->sock_fd, &begin_req, -1, &begin_resp,
+                                  deadline_after_ms(g_worker_reply_timeout_ms));
+    if (!rpc_ok) {
+        close(dev_fd);
+        if (!card_mark_lost(card, out_fd)) return false;
+        return send_msg(out_fd, hdr->opcode, CRANOS_GPU_ERR_WORKER_DEAD,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+    if (begin_resp.status != CRANOS_GPU_OK) {
+        close(dev_fd);
+        return send_msg(out_fd, hdr->opcode, begin_resp.status,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+    if (begin_resp.id == 0 || begin_resp.id > UINT32_MAX
+        || card_has_pin_id(card, (uint32_t)begin_resp.id)
+        || begin_resp.address == 0 || (begin_resp.address & 4095u) != 0
+        || begin_resp.address > (1ull << 40) - total_bytes) {
+        close(dev_fd);
+        if (!card_mark_lost(card, out_fd)) return false;
+        return send_msg(out_fd, hdr->opcode, CRANOS_GPU_ERR_RENDERER,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+
+    uint32_t id = (uint32_t)begin_resp.id;
+    uint64_t va = begin_resp.address;
+    uint32_t err_status = CRANOS_GPU_OK;
+    bool worker_dead = false;
+
+    for (uint64_t off = 0; off < total_bytes; off += CRANOS_GPU_CARD_WINDOW_CHUNK) {
+        uint64_t chunk = total_bytes - off;
+        if (chunk > CRANOS_GPU_CARD_WINDOW_CHUNK) chunk = CRANOS_GPU_CARD_WINDOW_CHUNK;
+
+        struct cranos_pfnmap_window_req wio = {
+            .gpa = CRANOS_PFNMAP_WINDOW_GPA_BASE + off,
+            .size = chunk,
+            .dmabuf_fd = -1,
+            .reserved = 0,
+        };
+        if (ioctl(dev_fd, CRANOS_PFNMAP_IOC_WINDOW, &wio) != 0 || wio.dmabuf_fd < 0) {
+            err_status = (errno == ENOTTY || errno == EOPNOTSUPP)
+                         ? CRANOS_GPU_ERR_UNSUPPORTED
+                         : CRANOS_GPU_ERR_CAPACITY;
+            break;
+        }
+        struct card_worker_req creq = {
+            .op = CARD_WORKER_WINDOW_CHUNK,
+            .kind = id,
+            .arg = chunk,
+        };
+        struct card_worker_resp cresp = {0};
+        bool chunk_ok = card_worker_rpc(card->sock_fd, &creq, wio.dmabuf_fd, &cresp,
+                                        deadline_after_ms(g_worker_reply_timeout_ms));
+        close(wio.dmabuf_fd);
+        if (!chunk_ok) {
+            worker_dead = true;
+            err_status = CRANOS_GPU_ERR_WORKER_DEAD;
+            break;
+        }
+        if (cresp.status != CRANOS_GPU_OK) {
+            err_status = cresp.status;
+            break;
+        }
+    }
+    close(dev_fd);
+
+    if (err_status != CRANOS_GPU_OK) {
+        if (!worker_dead) {
+            struct card_worker_req give_req = {.op = CARD_WORKER_GIVE, .kind = 0, .arg = id};
+            struct card_worker_resp give_resp = {0};
+            if (!card_worker_rpc(card->sock_fd, &give_req, -1, &give_resp,
+                                 deadline_after_ms(g_worker_reply_timeout_ms))) {
+                worker_dead = true;
+            }
+        }
+        if (worker_dead && !card_mark_lost(card, out_fd)) return false;
+        return send_msg(out_fd, hdr->opcode, worker_dead ? CRANOS_GPU_ERR_WORKER_DEAD : err_status,
+                        CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);
+    }
+
+    struct cranos_gpu_card_take_resp tresp = {
+        .id = id,
+        .address = va,
+    };
+    memcpy(resp_buf, &tresp, sizeof(tresp));
+    return send_msg(out_fd, hdr->opcode, CRANOS_GPU_OK,
+                    CRANOS_GPU_HOST_CARD_GEN, hdr->seq, resp_buf, sizeof(tresp));
+}
+
 static bool card_handle_msg(struct card_state *card, int out_fd,
                             const struct cranos_gpu_msg_hdr *hdr,
                             const uint8_t *req_buf, uint8_t *resp_buf) {
@@ -458,6 +566,9 @@ static bool card_handle_msg(struct card_state *card, int out_fd,
         }
         struct cranos_gpu_card_take_req req;
         memcpy(&req, req_buf, sizeof(req));
+        if (req.kind == CRANOS_GPU_CARD_KIND_WINDOW) {
+            return card_handle_take_window(card, out_fd, hdr, req.bytes, resp_buf);
+        }
         if (req.kind > CRANOS_GPU_CARD_KIND_SHARED || req.bytes == 0 || (req.bytes & 4095u) != 0) {
             return send_msg(out_fd, hdr->opcode, CRANOS_GPU_ERR_INVALID,
                             CRANOS_GPU_HOST_CARD_GEN, hdr->seq, NULL, 0);

@@ -411,3 +411,36 @@ fn queue_loss_during_pause_and_reclaim_holds_allocations_until_close_then_fresh_
     service.reply(Opcode::CardClose, Vec::new()).unwrap();
     assert!(service.link.is_closed() && service.reserved.is_empty());
 }
+
+#[test]
+fn window_memory_requires_2m_alignment_and_releases_cleanly() {
+    let mut service = Service::new();
+    let _card = service.opened();
+    // Unaligned, zero, or >64 GiB windows are rejected locally before wire send.
+    assert_eq!(service.link.take(MemoryKind::Window, 0), Err(CardError::NoMemory));
+    assert_eq!(service.link.take(MemoryKind::Window, 4096), Err(CardError::NoMemory));
+    assert_eq!(service.link.take(MemoryKind::Window, (2 << 20) + 4096), Err(CardError::NoMemory));
+    assert_eq!(service.link.take(MemoryKind::Window, (64 << 30) + (2 << 20)), Err(CardError::NoMemory));
+
+    // Valid 2 MiB-aligned weights window sends kind = 2 and receives a non-shared GPU VA.
+    let bytes = 6 << 20;
+    service.link.take(MemoryKind::Window, bytes).unwrap();
+    let frame = service.next(Opcode::CardTake);
+    assert_eq!(frame.payload, words(&[2, bytes]));
+    service.say(Opcode::CardTake, frame.header.seq, WireStatus::Ok, words(&[42, 0x30_0000_0000])).unwrap();
+    let Some(Ok(CardAnswer::Taken(win))) = service.link.answer() else {
+        panic!("expected Window take answer");
+    };
+    assert_eq!((win.id, win.address, win.bytes), (42, 0x30_0000_0000, bytes));
+    assert!(win.shared.is_none());
+
+    // Giving back the window releases it cleanly without touching shared queue pins.
+    service.link.give(win.id).unwrap();
+    let give_frame = service.next(Opcode::CardGive);
+    assert_eq!(give_frame.payload, words(&[42]));
+    service.say(Opcode::CardGive, give_frame.header.seq, WireStatus::Ok, Vec::new()).unwrap();
+    assert!(matches!(service.link.answer(), Some(Ok(CardAnswer::Given))));
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+}

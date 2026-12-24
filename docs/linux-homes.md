@@ -35,7 +35,7 @@ The builder accepts `--home shared=ID` for an explicit trusted group. A saved la
 -drive if=none,id=calculator,format=raw,file=dist/homes/calculator.img -device nvme,drive=calculator,serial=CALCULATOR
 ```
 
-The 4096-byte header contains a magic value and the volume ID followed by the little-endian payload length. The header can declare a smaller payload than the namespace. The host excludes the header and any unused tail. The guest sees only the ext4 payload through a third virtio-blk device at `0xd0004000` on IRQ 3. The host checks every request against the assigned range and waits for an NVMe flush on writes. The guest identifies storage by the virtual device serial. A failed host write blocks further writes for that session.
+The 4096-byte header contains a magic value and the volume ID followed by the little-endian payload length. The header can declare a smaller payload than the namespace. The host excludes the header and any unused tail. The guest sees only the ext4 payload through a third virtio-blk device at `0xd0004000` on IRQ 3. The host checks every request against the assigned range. A flush of the guest becomes a flush of the drive. The guest identifies storage by the virtual device serial. A failed host write blocks further writes for that session.
 
 ## Privacy and verification
 

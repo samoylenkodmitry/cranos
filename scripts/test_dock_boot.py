@@ -47,19 +47,20 @@ def linux_image(tmp):
     return disk
 
 
-def green(bmp, control):
-    """Size of the green part of a control on the screen."""
+def pixel(bmp, column, row):
+    """Red, green and blue of a pixel on the screen."""
     offset, = struct.unpack_from("<I", bmp, 10)
     width, height = struct.unpack_from("<ii", bmp, 18)
     stride = (width * 3 + 3) // 4 * 4
+    start = offset + (height - 1 - row if height > 0 else row) * stride + column * 3
+    return tuple(reversed(bmp[start:start + 3]))
+
+
+def green(bmp, control):
+    """Size of the green part of a control on the screen."""
     x, y, w, h = (round(control[key]) for key in ("x", "y", "w", "h"))
-    found = []
-    for row in range(y, y + h):
-        start = offset + (height - 1 - row if height > 0 else row) * stride
-        for column in range(x, x + w):
-            blue, middle, red = bmp[start + column * 3:start + column * 3 + 3]
-            if max(abs(red - GREEN[0]), abs(middle - GREEN[1]), abs(blue - GREEN[2])) < 8:
-                found.append((column, row))
+    found = [(column, row) for row in range(y, y + h) for column in range(x, x + w)
+             if max(abs(a - b) for a, b in zip(pixel(bmp, column, row), GREEN)) < 8]
     if not found:
         return 0, 0
     columns, rows = zip(*found)
@@ -174,6 +175,16 @@ def keep_and_remove(port, capture):
     dock.choose("item:quit")
     wait(lambda: "dock:chat" not in [c["tag"] for c in dock.icons()], "the icon of a closed app stays")
     print("PASS the menus keep programs in the dock and remove them without a gap", flush=True)
+
+    # The window of a label ends with the label. The blue wallpaper is below it.
+    x, y = d.center(d.control(tag="dock:files"))
+    d.post("/input", dict(type="mouse", action="move", x=x, y=y))
+    label = wait(lambda: d.controls(tag="dock:label"), "no label")[0]
+    shot = d.screen("dock-label", settle=0.5)
+    x, y = round(label["x"] + label["w"] / 2), round(label["y"] + label["h"])
+    below = [pixel(shot, x, y + step) for step in range(1, 5)]
+    assert all(blue - red > 20 for red, _, blue in below), (label, below)
+    print("PASS nothing covers the wallpaper below the label of an icon", flush=True)
 
     # The icons change places during a pull. The settings change at the end.
     release = dock.pull(DRAWING, files, release=False)

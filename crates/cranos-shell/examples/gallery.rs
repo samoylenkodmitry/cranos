@@ -239,6 +239,8 @@ fn Launch(query: &'static str) {
     let mut items = vec![
         item(apps, "Google Chrome", "Linux app, Venus GPU, Saved", AppIcon::Letter("Google Chrome".into()), true),
         item(apps, "Calculator", "Process", AppIcon::Letter("Calculator".into()), false),
+        item(apps, "Picture Editor for Animation", "Linux app", AppIcon::Letter("Picture".into()), true),
+        item(apps, "Reader of long documents with notes and pictures", "Linux app", AppIcon::Letter("Reader".into()), false),
         item(apps, "App Installer", "Arch and AUR packages", AppIcon::Installer, false),
     ];
     for (name, icon) in [

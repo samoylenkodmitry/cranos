@@ -10,10 +10,12 @@
 //! folder. The kernel checks the result, moves the image into place and registers it.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::app_model::{
@@ -33,9 +35,11 @@ use cranos_runtime::linux_app::{
 use cranos_runtime::net_tasks::DesktopSearchState;
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 
+use crate::read_later::{Look, read_later};
 use crate::storage_bridge::GuestFolder;
 use crate::svm_mmio::{GuestDiskFile, ImageReplacement};
 use crate::sync::SpinMutex;
+use crate::ui::UiShared;
 use crate::{ext4, live_window, system_config, web};
 
 /// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
@@ -155,10 +159,11 @@ pub struct InstallerSnapshot {
     pub active_install: Option<ActiveInstallSnapshot>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+type Catalog = Arc<[cranos_runtime::linux_app::Entry]>;
+
+#[derive(Clone, PartialEq, Eq)]
 struct BuilderProbeKey {
-    catalog_ptr: usize,
-    catalog_len: usize,
+    catalog: Catalog,
     storage_ready: bool,
     guests_stay_in_folder: bool,
     probe_epoch: u64,
@@ -167,10 +172,9 @@ struct BuilderProbeKey {
 #[derive(Clone, PartialEq, Eq)]
 struct TargetProbeKey {
     image: String,
-    in_use: bool,
+    has_explicit_target: bool,
     storage_ready: bool,
-    catalog_ptr: usize,
-    catalog_len: usize,
+    catalog: Catalog,
     probe_epoch: u64,
 }
 
@@ -180,6 +184,21 @@ struct TargetProbeResult {
     not_installer_built: bool,
     missing_target_disk: bool,
 }
+
+/// Images that the page of the installer has to know.
+#[derive(Default)]
+struct Wanted {
+    builder: Option<BuilderProbeKey>,
+    target: Option<TargetProbeKey>,
+}
+
+struct Probed {
+    builder: Option<(BuilderProbeKey, BuilderCapabilities)>,
+    target: Option<(TargetProbeKey, TargetProbeResult)>,
+}
+
+/// The page shows the last look at the images until this one ends.
+static LOOK: SpinMutex<Look<Probed>> = SpinMutex::new(Look::new());
 
 struct InstallerState {
     search: DesktopSearchState<PackageSearchHit, PackageSource>,
@@ -195,6 +214,7 @@ struct InstallerState {
     probe_epoch: u64,
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
     target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
+    wanted: Wanted,
     last_ui_tick: (u64, u8, u16, u64),
 }
 
@@ -306,6 +326,7 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     probe_epoch: 1,
     builder_cache: None,
     target_cache: None,
+    wanted: Wanted { builder: None, target: None },
     last_ui_tick: (0, 0, 0, 0),
 });
 
@@ -461,88 +482,136 @@ fn probe_builder_capabilities_uncached(
 }
 
 fn cached_builder_capabilities(
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
 ) -> (BuilderCapabilities, u64) {
     let storage_ready = crate::storage_bridge::is_service_ready();
     let guests_stay_in_folder = crate::storage_bridge::guests_stay_in_folder();
     let probe_epoch = STATE.lock().probe_epoch;
     let key = BuilderProbeKey {
-        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
-        catalog_len: catalog.len(),
+        catalog: Arc::clone(catalog),
         storage_ready,
         guests_stay_in_folder,
         probe_epoch,
     };
-    if let Some((cached_key, caps)) = STATE.lock().builder_cache.as_ref()
-        && *cached_key == key
-    {
-        return (caps.clone(), probe_epoch);
+    let mut st = STATE.lock();
+    let known = st.builder_cache.clone();
+    if known.as_ref().is_none_or(|(known, _)| *known != key) {
+        st.wanted.builder = Some(key);
     }
-    let caps = probe_builder_capabilities_uncached(catalog, storage_ready, guests_stay_in_folder);
-    STATE.lock().builder_cache = Some((key, caps.clone()));
-    (caps, probe_epoch)
+    let unknown = || BuilderCapabilities { presence: BuilderPresence::Unknown, ..Default::default() };
+    (known.map_or_else(unknown, |(_, caps)| caps), probe_epoch)
 }
 
+impl Wanted {
+    fn is_empty(&self) -> bool {
+        self.builder.is_none() && self.target.is_none()
+    }
+}
+
+fn probe_builder(key: &BuilderProbeKey) -> BuilderCapabilities {
+    probe_builder_capabilities_uncached(&key.catalog, key.storage_ready, key.guests_stay_in_folder)
+}
+
+fn show(probed: Probed) {
+    let mut st = STATE.lock();
+    st.builder_cache = probed.builder.or(st.builder_cache.take());
+    st.target_cache = probed.target.or(st.target_cache.take());
+}
+
+/// Looks at the images that the page asked for. Returns `true` while it looks.
+pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
+    let mut look = LOOK.lock();
+    if let Some(probed) = look.poll() {
+        show(probed);
+        shared.borrow_mut().notify();
+    }
+    if !look.is_running() {
+        let Wanted { builder, target } = core::mem::take(&mut STATE.lock().wanted);
+        if builder.is_none() && target.is_none() {
+            return false;
+        }
+        look.start(async move {
+            let mut probed = Probed { builder: None, target: None };
+            if let Some(key) = builder {
+                let caps = read_later(|| probe_builder(&key)).await;
+                probed.builder = Some((key, caps));
+            }
+            if let Some(key) = target {
+                let result = read_later(|| probe_target(&key)).await;
+                probed.target = Some((key, result));
+            }
+            probed
+        });
+    }
+    true
+}
+
+/// The state for a remote program. It waits for the disk, because it has only one answer.
+fn snapshot_now() -> InstallerSnapshot {
+    let known = snapshot();
+    let wanted = core::mem::take(&mut STATE.lock().wanted);
+    if wanted.is_empty() {
+        return known;
+    }
+    show(Probed {
+        builder: wanted.builder.map(|key| (key.clone(), probe_builder(&key))),
+        target: wanted.target.map(|key| (key.clone(), probe_target(&key))),
+    });
+    snapshot()
+}
+
+/// `None`: the look at this image did not end yet.
 fn cached_target_probe(
     image: &str,
     in_use: bool,
     has_explicit_target: bool,
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
     probe_epoch: u64,
-) -> TargetProbeResult {
+) -> Option<TargetProbeResult> {
     if !in_use {
-        return TargetProbeResult::default();
+        return Some(TargetProbeResult::default());
     }
-    let storage_ready = crate::storage_bridge::is_service_ready();
     let key = TargetProbeKey {
         image: String::from(image),
-        in_use,
-        storage_ready,
-        catalog_ptr: Arc::as_ptr(catalog) as *const () as usize,
-        catalog_len: catalog.len(),
+        has_explicit_target,
+        storage_ready: crate::storage_bridge::is_service_ready(),
+        catalog: Arc::clone(catalog),
         probe_epoch,
     };
-    if let Some((cached_key, res)) = STATE.lock().target_cache.as_ref()
-        && *cached_key == key
-    {
-        return *res;
+    let mut st = STATE.lock();
+    if let Some((_, result)) = st.target_cache.as_ref().filter(|(known, _)| *known == key) {
+        return Some(*result);
     }
+    st.wanted.target = Some(key);
+    None
+}
+
+fn probe_target(key: &TargetProbeKey) -> TargetProbeResult {
     let out_vol = preferred_native_home_vol();
-    let disk = cranos_runtime::linux_app::image_disk(&image);
-    let res = match GuestDiskFile::open(&disk) {
+    let disk = cranos_runtime::linux_app::image_disk(&key.image);
+    match GuestDiskFile::open(&disk) {
         Ok(GuestDiskFile::Storage { vol, .. }) if vol == out_vol => {
             let has_aur = ext4::read_container_root_file(&disk, PACKAGE_LIST)
                 .ok()
                 .flatten()
                 .is_some_and(|list| package_list_has_aur(&list));
-            TargetProbeResult {
-                has_aur,
-                not_installer_built: false,
-                missing_target_disk: false,
-            }
+            TargetProbeResult { has_aur, ..TargetProbeResult::default() }
         }
-        Ok(_) => TargetProbeResult {
-            has_aur: false,
-            not_installer_built: true,
-            missing_target_disk: false,
-        },
+        Ok(_) => TargetProbeResult { not_installer_built: true, ..TargetProbeResult::default() },
+        // Installer-built images live under storage-service (`/cranos/images/`); before the
+        // storage service starts we cannot distinguish absent from unmounted yet.
         Err(_) => TargetProbeResult {
-            has_aur: false,
-            not_installer_built: false,
-            // Installer-built images live under storage-service (`/cranos/images/`); before the
-            // storage service starts we cannot distinguish absent from unmounted yet.
-            missing_target_disk: has_explicit_target && storage_ready,
+            missing_target_disk: key.has_explicit_target && key.storage_ready,
+            ..TargetProbeResult::default()
         },
-    };
-    STATE.lock().target_cache = Some((key, res));
-    res
+    }
 }
 
 fn compute_install_block_reason(
     builder_caps: &BuilderCapabilities,
     selected: Option<&(String, PackageSource)>,
     target_container: Option<&str>,
-    catalog: &Arc<[cranos_runtime::linux_app::Entry]>,
+    catalog: &Catalog,
     probe_epoch: u64,
 ) -> Option<String> {
     let (pkg, source) = selected?;
@@ -564,7 +633,9 @@ fn compute_install_block_reason(
         .map_or_else(|| package_image(pkg), |t| t.image.clone());
     let in_use = target.is_some()
         || plan_install(catalog, &image, None).is_ok_and(|used| !used.programs.is_empty());
-    let probe = cached_target_probe(&image, in_use, target.is_some(), catalog, probe_epoch);
+    let Some(probe) = cached_target_probe(&image, in_use, target.is_some(), catalog, probe_epoch) else {
+        return Some(format!("CranOS reads {image}.img."));
+    };
     if probe.not_installer_built {
         return Some(format!(
             "The installer did not build {image}.img. Add the package on a host."
@@ -1389,8 +1460,7 @@ fn join_container_profile(
 }
 
 pub fn status_json() -> String {
-    let s = snapshot();
-    format_snapshot_json(&s)
+    format_snapshot_json(&snapshot_now())
 }
 
 /// Formats a read-only `GET /apps/search` response without mutating desktop search state.
@@ -1399,7 +1469,7 @@ pub fn http_search_json(
     hits: &[PackageSearchHit],
     errors: &[String],
 ) -> String {
-    let mut s = snapshot();
+    let mut s = snapshot_now();
     s.searching = false;
     s.query = String::from(query);
     if query.is_empty() {
@@ -1444,6 +1514,7 @@ fn format_snapshot_json(s: &InstallerSnapshot) -> String {
     });
     let builder_caps = serde_json::json!({
         "presence": match s.builder_caps.presence {
+            BuilderPresence::Unknown => "unknown",
             BuilderPresence::Missing => "missing",
             BuilderPresence::CatalogMissingDisk => "catalog_missing_disk",
             BuilderPresence::Ready => "ready",

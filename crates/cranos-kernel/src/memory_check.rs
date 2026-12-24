@@ -309,8 +309,8 @@ fn read_pages(file: &str, modules: u64) -> Option<BadPages> {
 fn write_pages(file: &str, list: &BadPages) {
     let mut raw = [0; MAX_BYTES];
     let len = list.encode(&mut raw);
-    match fat32::write_file_safe(&alloc::format!("/esp/{file}"), &raw[..len]) {
-        Ok(_) => kprintln!("[memory] saved {} pages in {} for the next start", list.pages(), file),
+    match fat32::save(&alloc::format!("/esp/{file}"), &raw[..len]) {
+        Ok(()) => kprintln!("[memory] saves {} pages in {} for the next start", list.pages(), file),
         Err(error) => kprintln!("[memory] cannot save {}: {}", file, error),
     }
 }

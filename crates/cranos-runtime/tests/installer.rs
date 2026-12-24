@@ -21,6 +21,12 @@ fn builder_readiness_blocks_missing_stale_and_official_into_aur_shared_image() {
     );
     assert!(missing.block_reason(false, false, false, false).is_some());
 
+    // The page does not call the builder missing while the disk has no answer yet.
+    let unknown = BuilderCapabilities { presence: BuilderPresence::Unknown, ..BuilderCapabilities::default() };
+    assert!(!unknown.is_ready());
+    assert!(!unknown.readiness_notice().unwrap().contains("not installed"));
+    assert!(unknown.block_reason(false, false, false, false).is_some());
+
     // 2. Stale LINUX.CFG entry pointing at a missing disk is NOT treated as ready.
     let stale = BuilderCapabilities {
         presence: BuilderPresence::CatalogMissingDisk,

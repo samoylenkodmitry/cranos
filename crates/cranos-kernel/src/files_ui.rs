@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::future::Future;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as DownloadsRow, Target};
@@ -24,7 +25,10 @@ use crate::desktop::{AppId, InputTarget};
 use crate::ext4::FsDirEntry;
 use crate::file_ops::{self, Running};
 use crate::input::KeyCode;
+use crate::intents::Preview as FilePreview;
+use crate::read_later::{Look, read_later};
 use crate::search_index::IndexHit;
+use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiHandle, UiShared};
 use crate::ui_kit;
 
@@ -178,6 +182,11 @@ pub enum Step {
 }
 
 impl FilesUiState {
+    /// The window showed no folder yet.
+    fn is_new(&self) -> bool {
+        self.entries.is_empty() && self.current_path == FilesUiState::default().current_path
+    }
+
     /// Shows a folder and remembers the last one.
     pub fn enter(&mut self, path: String, entries: Vec<FsDirEntry>) {
         if path != self.current_path {
@@ -416,15 +425,15 @@ fn volumes([linux, windows, data, boot]: Disks) -> Vec<Volume> {
 
 /// Shows the first disk that has a readable folder. The window opens there after the start.
 pub fn load_first(s: &mut UiShared) {
-    if !s.files.entries.is_empty() || s.files.current_path != FilesUiState::default().current_path {
+    // The person can open a folder before this.
+    if !s.files.is_new() || REQUEST.lock().look.is_running() {
         return;
     }
-    for volume in volumes(disks(s)) {
-        if let Ok(entries) = crate::desktop::list_any_dir(&volume.root) {
-            s.files.show(volume.root, entries);
-            return;
-        }
-    }
+    let volumes = volumes(disks(s));
+    ask(s, async move {
+        let first = || volumes.iter().find_map(|volume| Some((volume.root.clone(), crate::desktop::list_any_dir(&volume.root).ok()?)));
+        Found::First(read_later(first).await)
+    });
 }
 
 /// Full form of the short names `/data` and `/esp`.
@@ -1078,75 +1087,144 @@ pub fn FilesView(
     BrowserView(browser(&state, disks, cursors, has_model, &shared), width, list_scroll, preview_scroll);
 }
 
-/// Shows a folder. The Trash is empty before its first item, and a program without a download has no
-/// folder for them.
-pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
-    let listing = crate::desktop::list_any_dir(&path).or_else(|error| {
-        let place = DiskPlace::parse(&full_path(&path)).ok();
-        match place {
-            Some(place) if trash_files(place.vol()) == place && is_missing(&path) => Ok(Vec::new()),
-            Some(place) if place.name() == DOWNLOADS && is_missing(&path) => Err(Bar::Said("This program has saved no downloads yet.".into())),
-            _ => Err(Bar::Said(format!("The folder did not open: {error}"))),
+/// What the window waits for.
+enum Found {
+    Folder { path: String, step: Option<Step>, listing: Result<Vec<FsDirEntry>, Bar> },
+    /// The first disk with a readable folder.
+    First(Option<(String, Vec<FsDirEntry>)>),
+    File { path: String, preview: Result<FilePreview, String> },
+}
+
+/// The last request of the person. A new one replaces it.
+struct Request {
+    look: Look<Found>,
+    since: u64,
+    /// The window says that it waits.
+    shown: bool,
+}
+
+static REQUEST: SpinMutex<Request> = SpinMutex::new(Request { look: Look::new(), since: 0, shown: false });
+/// The window says that it waits after this time.
+const SHOW_WAIT_NS: u64 = 300_000_000;
+const WAITS: &str = "Reading the disk...";
+
+/// Reads a disk beside the desktop. A fast disk answers at once.
+fn ask(s: &mut UiShared, work: impl Future<Output = Found> + Send + 'static) {
+    {
+        let mut request = REQUEST.lock();
+        request.look.start(work);
+        request.since = crate::cpu::now_nanos();
+        if core::mem::take(&mut request.shown) && s.files.status == WAITS {
+            s.files.status.clear();
         }
-    });
-    let mut s = shared.borrow_mut();
-    match listing {
-        Ok(entries) => {
+    }
+    poll_request(s);
+}
+
+fn poll_request(s: &mut UiShared) -> bool {
+    let found = {
+        let mut request = REQUEST.lock();
+        let found = request.look.poll();
+        let late = crate::cpu::now_nanos().saturating_sub(request.since) >= SHOW_WAIT_NS;
+        if found.is_some() {
+            if core::mem::take(&mut request.shown) && s.files.status == WAITS {
+                s.files.status.clear();
+            }
+        } else if request.look.is_running() && late && !request.shown {
+            request.shown = true;
+            s.files.status = WAITS.into();
+            s.notify();
+        }
+        if found.is_none() {
+            return request.look.is_running();
+        }
+        found
+    };
+    match found {
+        Some(Found::Folder { path, step: None, listing: Ok(entries) }) => {
             s.files.enter(path, entries);
             s.scroll_app_to_top(AppId::Files);
         }
-        Err(bar) => s.files.bar = Some(bar),
+        Some(Found::Folder { path, step: Some(step), listing: Ok(entries) }) => {
+            if s.files.step_target(step) == Some(&path) {
+                s.files.step(step, entries);
+                s.scroll_app_to_top(AppId::Files);
+            }
+        }
+        Some(Found::Folder { listing: Err(bar), .. }) => s.files.bar = Some(bar),
+        Some(Found::First(Some((path, entries)))) if s.files.is_new() => s.files.show(path, entries),
+        // Another row or no row can have the selection now.
+        Some(Found::File { path, preview }) if s.files.selected_path == path => match preview {
+            Ok(FilePreview { resolution, text }) => {
+                s.files.intent_resolution = Some(resolution);
+                match text {
+                    Ok(text) => (s.files.preview_path, s.files.preview_text) = (path, text),
+                    Err(e) => s.files.status = format!("Error: {e}"),
+                }
+                if let Some(scroll) = s.files_preview_scroll {
+                    scroll.scroll_to(0.0);
+                }
+            }
+            Err(e) => s.files.status = format!("Error: {e}"),
+        },
+        _ => {}
     }
     s.notify();
+    false
+}
+
+/// Shows a folder. The Trash is empty before its first item, and a program without a download has no
+/// folder for them.
+pub fn navigate(shared: &Rc<RefCell<UiShared>>, path: String) {
+    let read = |path: &str| {
+        crate::desktop::list_any_dir(path).or_else(|error| {
+            let place = DiskPlace::parse(&full_path(path)).ok();
+            match place {
+                Some(place) if trash_files(place.vol()) == place && is_missing(path) => Ok(Vec::new()),
+                Some(place) if place.name() == DOWNLOADS && is_missing(path) => Err(Bar::Said("This program has saved no downloads yet.".into())),
+                _ => Err(Bar::Said(format!("The folder did not open: {error}"))),
+            }
+        })
+    };
+    ask(&mut shared.borrow_mut(), async move {
+        let listing = read_later(|| read(&path)).await;
+        Found::Folder { path, step: None, listing }
+    });
 }
 
 /// Runs a step of the history. The folder can be gone, then the window stays where it is.
 pub fn step(shared: &UiHandle, step: Step) {
-    let Some(path) = shared.0.borrow().files.step_target(step).cloned() else { return };
-    let listing = crate::desktop::list_any_dir(&path);
     let mut s = shared.0.borrow_mut();
-    match listing {
-        Ok(entries) => {
-            s.files.step(step, entries);
-            s.scroll_app_to_top(AppId::Files);
-        }
-        Err(e) => s.files.status = format!("Error: {e}"),
-    }
-    s.notify();
+    let Some(path) = s.files.step_target(step).cloned() else { return };
+    ask(&mut s, async move {
+        let listing = read_later(|| crate::desktop::list_any_dir(&path)).await;
+        let listing = listing.map_err(|error| Bar::Said(format!("The folder did not open: {error}")));
+        Found::Folder { path, step: Some(step), listing }
+    });
 }
 
 /// Selects a row. A file shows its first lines beside the list.
 pub fn select(path: &str, shared: &Rc<RefCell<UiShared>>) {
-    // The preview brings the window to the front. This closes menus, but not the one of this row.
-    let menu = shared.borrow_mut().desktop.choices.take();
-    load_preview(path, shared);
-    shared.borrow_mut().desktop.choices = menu;
-}
-
-fn load_preview(path: &str, shared: &Rc<RefCell<UiShared>>) {
-    let is_dir = {
-        let s = shared.borrow();
-        s.files.entries.iter().any(|e| e.is_dir && s.files.path_of(e) == path)
-    };
+    let mut s = shared.borrow_mut();
+    // This closes menus, but not the one of this row.
+    let menu = s.desktop.choices.take();
+    s.desktop.open_or_focus(AppId::Files);
+    s.desktop.choices = menu;
+    let is_dir = s.files.entries.iter().any(|e| e.is_dir && s.files.path_of(e) == path);
+    s.files.forget_preview();
+    s.files.selected_path = String::from(path);
+    s.files.reading = false;
+    s.files.status.clear();
     if is_dir {
-        let mut s = shared.borrow_mut();
-        s.files.selected_path = String::from(path);
-        s.files.intent_resolution = Some(crate::intents::resolve_for_path(path, None));
-        s.files.status.clear();
+        s.files.intent_resolution = Some(crate::intents::resolve_folder(path));
         s.notify();
         return;
     }
-    let show = IntentTarget::Native(NativeHandler::FilesPreview);
-    let shown = crate::intents::dispatch_open(path, None, Some(show), shared);
-    let mut s = shared.borrow_mut();
-    s.files.reading = false;
-    match shown {
-        Ok(_) => s.files.status.clear(),
-        Err(e) => {
-            s.files.preview_text.clear();
-            s.files.status = format!("Error: {e}");
-        }
-    }
+    let path = String::from(path);
+    ask(&mut s, async move {
+        let preview = read_later(|| crate::intents::read_preview(&path)).await;
+        Found::File { path, preview }
+    });
     s.notify();
 }
 
@@ -1272,6 +1350,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
     if let Some(look) = step.look {
         take_look(&mut s, look);
     }
+    let reads = poll_request(&mut s);
     show_work(&mut s, now);
     // Another window has the keyboard now, so the name is ready.
     if s.files.rename.is_some() && s.desktop.active_input != InputTarget::FilesName {
@@ -1282,7 +1361,7 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         SETTLED.store(now, Ordering::Relaxed);
         settle(&mut s);
     }
-    step.busy
+    step.busy || reads
 }
 
 /// Time of the last call of [`settle`].

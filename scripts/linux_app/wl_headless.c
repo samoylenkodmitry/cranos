@@ -56,6 +56,9 @@
 
 #define MAX_CANVAS_W 1920
 #define MAX_CANVAS_H 1080
+/* The desktop accepts a picture of this size for one window (`MAX_SURFACE_W` in cranos-runtime). */
+#define MAX_PICTURE_W 3840
+#define MAX_PICTURE_H 2160
 #define MAX_FRAME_CBS 16
 
 #define HC_POLL_EVENT 0xc4a00002ULL
@@ -63,7 +66,6 @@
 #define HC_PRESENT_XRGB 0xc4a00008ULL
 #define HC_VENUS_PRESENT 0xc4a0000dULL
 #define HC_SURFACE_META 0xc4a00021ULL
-#define SURFACE_META_CSD 1ULL
 #define SURFACE_META_START_MOVE 2ULL
 // Each window comes back once after the start from saved memory. An older desktop ignores the flag.
 #define SURFACE_META_RESTORES 16ULL
@@ -229,10 +231,8 @@ struct surface_state {
 
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
-    struct wl_resource *xdg_decoration;
     struct wl_resource *xdg_dialog;
     int is_modal;
-    int csd_mode;
     struct wl_resource *xdg_popup;
     struct surface_state *popup_parent;
     int32_t geom_x, geom_y, pending_geom_x, pending_geom_y;
@@ -362,7 +362,6 @@ struct server_state {
     uint32_t button_window_id;
     unsigned char pressed_keys[256];
     int seat_focused;
-    int last_meta_csd;
     int last_meta_wins;
     int switch_windows;
     int switch_alt;
@@ -781,7 +780,7 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
         fprintf(stderr, "wl_headless: unsupported dmabuf format 0x%x\n", db->format);
         return -1;
     }
-    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H) {
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_PICTURE_W || db->height > MAX_PICTURE_H) {
         fprintf(stderr, "wl_headless: invalid dmabuf dims %dx%d\n", db->width, db->height);
         return -1;
     }
@@ -1567,8 +1566,6 @@ static void wm_v2_fill_meta(struct surface_state *s, uint32_t op, uint64_t seria
             ? CRANOS_MODAL_PARENT_WINDOW
             : CRANOS_MODAL_NONE;
     uint32_t flags = 0;
-    if (s->csd_mode || s->xdg_popup)
-        flags |= CRANOS_META_FLAG_CSD;
     if (!s->xdg_popup)
         flags |= CRANOS_META_FLAG_RESIZABLE;
     if (s->xdg_popup && s->popup_grab)
@@ -1765,8 +1762,8 @@ static void wm_v2_present_window(struct surface_state *root) {
     wm_v2_tree_bounds(root, 0, 0, &rw, &rh, &any_alpha);
     if (rw <= 0 || rh <= 0)
         return;
-    if (rw > 3840) rw = 3840;
-    if (rh > 2160) rh = 2160;
+    if (rw > MAX_PICTURE_W) rw = MAX_PICTURE_W;
+    if (rh > MAX_PICTURE_H) rh = MAX_PICTURE_H;
 
     const uint32_t *src_pixels = NULL;
     int keep_alpha = any_alpha || root->xdg_popup != NULL;
@@ -2028,12 +2025,10 @@ static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
     }
     if (active_wins < 1)
         active_wins = 1;
-    int csd = srv->focused_surface ? srv->focused_surface->csd_mode : 0;
-    if (!request && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
+    if (!request && active_wins == srv->last_meta_wins)
         return;
-    srv->last_meta_csd = csd;
     srv->last_meta_wins = active_wins;
-    request |= (csd ? SURFACE_META_CSD : 0ULL) | (srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL);
+    request |= srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL;
     (void)cranos_vmmcall(HC_SURFACE_META, request, (uint64_t)active_wins, 0);
 }
 
@@ -2611,7 +2606,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         break;
     }
     case 5: /* RESIZE (per-window logical dimensions) */
-        if (a >= 64 && b >= 64 && a <= 3840 && b <= 2160) {
+        if (a >= 64 && b >= 64 && a <= MAX_PICTURE_W && b <= MAX_PICTURE_H) {
             target->target_w = (int32_t)a;
             target->target_h = (int32_t)b;
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
@@ -2904,7 +2899,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     int32_t h = wl_shm_buffer_get_height(shm);
     int32_t stride = wl_shm_buffer_get_stride(shm);
     uint32_t fmt = wl_shm_buffer_get_format(shm);
-    if (w <= 0 || h <= 0 || w > MAX_CANVAS_W || h > MAX_CANVAS_H)
+    if (w <= 0 || h <= 0 || w > MAX_PICTURE_W || h > MAX_PICTURE_H)
         return -1;
     if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
         return -1;
@@ -3137,6 +3132,14 @@ static void send_xdg_configure(struct surface_state *s) {
             if (s->is_resizing) {
                 uint32_t *st = wl_array_add(&states, sizeof(*st));
                 if (st) *st = XDG_TOPLEVEL_STATE_RESIZING;
+            }
+            // The title bar of the desktop lies directly over the picture and the desktop draws the edge
+            // and the shadow. A program with neighbors at all sides draws square corners and no shadow.
+            if (wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_STATE_TILED_LEFT_SINCE_VERSION) {
+                static const uint32_t sides[] = { XDG_TOPLEVEL_STATE_TILED_LEFT, XDG_TOPLEVEL_STATE_TILED_RIGHT,
+                                                  XDG_TOPLEVEL_STATE_TILED_TOP, XDG_TOPLEVEL_STATE_TILED_BOTTOM };
+                void *st = wl_array_add(&states, sizeof(sides));
+                if (st) memcpy(st, sides, sizeof(sides));
             }
             xdg_toplevel_send_configure(s->xdg_toplevel, s->target_w, s->target_h, &states);
         } else {
@@ -4729,79 +4732,43 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
         return;
     }
     s->xdg_toplevel = tr;
-    s->csd_mode = 1;
     s->wants_maximized = 0;
     s->is_fullscreen = 0;
     s->wants_fullscreen = 0;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 
-/* ---- zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 ---- */
+/* ---- Title bars ---- */
 
-static void xdg_deco_destroy_handler(struct wl_resource *res) {
-    struct surface_state *s = wl_resource_get_user_data(res);
-    if (s && s->xdg_decoration == res)
-        s->xdg_decoration = NULL;
+// The desktop draws the title bar of each window. Two protocols tell this to a program: the one of
+// Wayland, for example for Qt and SDL, and the one of KDE, which GTK 3 and GTK 4 read.
+
+static void xdg_deco_answer(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
 static void xdg_deco_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
-    (void)client;
-    struct surface_state *s = wl_resource_get_user_data(res);
-    if (!s)
-        return;
-    uint32_t chosen = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)
-        ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
-        : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
-    s->csd_mode = (chosen == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) ? 1 : 0;
-    zxdg_toplevel_decoration_v1_send_configure(res, chosen);
-    if (s->server) {
-        if (s->server->wm_v2 && s->v2_mapped)
-            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
-        else
-            sync_host_surface_meta(s->server, 0);
-    }
-}
-
-static void xdg_deco_unset_mode(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    struct surface_state *s = wl_resource_get_user_data(res);
-    if (!s)
-        return;
-    s->csd_mode = 1;
-    zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (s->server) {
-        if (s->server->wm_v2 && s->v2_mapped)
-            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
-        else
-            sync_host_surface_meta(s->server, 0);
-    }
+    (void)mode;
+    xdg_deco_answer(client, res);
 }
 
 static const struct zxdg_toplevel_decoration_v1_interface xdg_deco_impl = {
     .destroy = destroy_resource_cb,
     .set_mode = xdg_deco_set_mode,
-    .unset_mode = xdg_deco_unset_mode,
+    .unset_mode = xdg_deco_answer,
 };
 
-static void xdg_deco_mgr_get_toplevel_decoration(struct wl_client *client,
-                                                 struct wl_resource *res,
-                                                 uint32_t id,
-                                                 struct wl_resource *toplevel) {
-    (void)res;
-    struct surface_state *s = wl_resource_get_user_data(toplevel);
+static void xdg_deco_mgr_get_toplevel_decoration(struct wl_client *client, struct wl_resource *res,
+                                                 uint32_t id, struct wl_resource *toplevel) {
+    (void)res; (void)toplevel;
     struct wl_resource *dr = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
     if (!dr) {
         wl_client_post_no_memory(client);
         return;
     }
-    if (s) {
-        s->xdg_decoration = dr;
-        s->csd_mode = 1;
-    }
-    wl_resource_set_implementation(dr, &xdg_deco_impl, s, xdg_deco_destroy_handler);
-    zxdg_toplevel_decoration_v1_send_configure(dr, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (s && s->server)
-        sync_host_surface_meta(s->server, 0);
+    wl_resource_set_implementation(dr, &xdg_deco_impl, NULL, NULL);
+    xdg_deco_answer(client, dr);
 }
 
 static const struct zxdg_decoration_manager_v1_interface xdg_deco_mgr_impl = {
@@ -4817,6 +4784,92 @@ static void bind_xdg_deco_mgr(struct wl_client *client, void *data, uint32_t ver
         return;
     }
     wl_resource_set_implementation(res, &xdg_deco_mgr_impl, data, NULL);
+}
+
+// org_kde_kwin_server_decoration: 0 is no title bar, 1 is one of the program, 2 is one of the desktop.
+#define KDE_DECORATION_SERVER 2u
+
+struct kde_decoration_interface {
+    void (*release)(struct wl_client *client, struct wl_resource *resource);
+    void (*request_mode)(struct wl_client *client, struct wl_resource *resource, uint32_t mode);
+};
+
+struct kde_decoration_manager_interface {
+    void (*create)(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+                   struct wl_resource *surface);
+};
+
+static const struct wl_interface *kde_decoration_mode_types[] = { NULL };
+
+static const struct wl_message kde_decoration_requests[] = {
+    { "release", "", kde_decoration_mode_types },
+    { "request_mode", "u", kde_decoration_mode_types },
+};
+
+static const struct wl_message kde_decoration_events[] = {
+    { "mode", "u", kde_decoration_mode_types },
+};
+
+static const struct wl_interface kde_decoration_interface_def = {
+    "org_kde_kwin_server_decoration", 1,
+    2, kde_decoration_requests,
+    1, kde_decoration_events,
+};
+
+static const struct wl_interface *kde_decoration_create_types[] = {
+    &kde_decoration_interface_def,
+    &wl_surface_interface,
+};
+
+static const struct wl_message kde_decoration_manager_requests[] = {
+    { "create", "no", kde_decoration_create_types },
+};
+
+static const struct wl_message kde_decoration_manager_events[] = {
+    { "default_mode", "u", kde_decoration_mode_types },
+};
+
+static const struct wl_interface kde_decoration_manager_interface_def = {
+    "org_kde_kwin_server_decoration_manager", 1,
+    1, kde_decoration_manager_requests,
+    1, kde_decoration_manager_events,
+};
+
+static void kde_decoration_request_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
+    (void)client; (void)mode;
+    wl_resource_post_event(res, 0, KDE_DECORATION_SERVER);
+}
+
+static const struct kde_decoration_interface kde_decoration_impl = {
+    .release = destroy_resource_cb,
+    .request_mode = kde_decoration_request_mode,
+};
+
+static void kde_decoration_create(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                                  struct wl_resource *surface) {
+    (void)res; (void)surface;
+    struct wl_resource *dr = wl_resource_create(client, &kde_decoration_interface_def, 1, id);
+    if (!dr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(dr, &kde_decoration_impl, NULL, NULL);
+    wl_resource_post_event(dr, 0, KDE_DECORATION_SERVER);
+}
+
+static const struct kde_decoration_manager_interface kde_decoration_manager_impl = {
+    .create = kde_decoration_create,
+};
+
+static void bind_kde_decoration_mgr(struct wl_client *client, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *res = wl_resource_create(client, &kde_decoration_manager_interface_def, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &kde_decoration_manager_impl, data, NULL);
+    wl_resource_post_event(res, 0, KDE_DECORATION_SERVER);
 }
 
 /* ---- xdg_wm_dialog_v1 / xdg_dialog_v1 (Wayland staging modal dialog protocol) ---- */
@@ -5971,10 +6024,10 @@ int main(int argc, char **argv) {
     wl_global_create(srv.display, &wl_output_interface, 3, &srv, bind_output);
     wl_global_create(srv.display, &wl_seat_interface, 5, &srv, bind_seat);
     wl_global_create(srv.display, &wl_data_device_manager_interface, 3, &srv, bind_ddm);
-    srv.last_meta_csd = -1;
     srv.last_meta_wins = -1;
     wl_global_create(srv.display, &xdg_wm_base_interface, 2, &srv, bind_wm_base);
     wl_global_create(srv.display, &zxdg_decoration_manager_v1_interface, 1, &srv, bind_xdg_deco_mgr);
+    wl_global_create(srv.display, &kde_decoration_manager_interface_def, 1, &srv, bind_kde_decoration_mgr);
     wl_global_create(srv.display, &cranos_xdg_wm_dialog_v1_interface_def, 1, &srv, bind_xdg_wm_dialog_v1);
     wl_global_create(srv.display, &wp_viewporter_interface, 1, &srv, bind_viewporter);
     wl_global_create(srv.display, &zwp_linux_dmabuf_v1_interface, 4, &srv, bind_dmabuf);

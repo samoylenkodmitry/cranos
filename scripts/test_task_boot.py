@@ -595,6 +595,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         # requests must surface failure without publishing an ELF or hanging.
         def vm(**args):
             return request("/tool", {"name": "vm_exec", "args": args})["result"]
+        def failed(build_id):
+            """CranOS has a Linux kernel. The job ends when it finds no start files on the disk."""
+            end = time.monotonic() + 10
+            while not (status := vm(action="status", build_id=build_id)).startswith("error:"):
+                assert time.monotonic() < end, status
+                time.sleep(0.05)
         assert vm(cmd="true").startswith("error:")
         svm_ready = request("/vm/status")["ready_for_vmrun"]
         expected_linux = "available" if svm_ready else "unsupported"
@@ -639,12 +645,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             raise AssertionError("Expected HTTP 400 from stale elf_run_build")
         ticket = vm(action="start", cmd="true")
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
-        assert vm(action="status", build_id=build_id).startswith("error:")
+        failed(build_id)
         # A failed launch must retire its surface even before the first frame.
         ticket = vm(action="window")
         assert "surface_id=" in ticket, ticket
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
-        assert vm(action="status", build_id=build_id).startswith("error:")
+        failed(build_id)
         assert not request("/vm/window")["active"]
         assert request("/vm/status")["vm_arena_used_bytes"] == 0
         assert not next(w for w in request("/desktop")["windows"] if w["app"] == "guest")["open"]

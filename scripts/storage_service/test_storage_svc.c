@@ -217,11 +217,25 @@ static int mark(uint32_t step, const char *folder, uint64_t number, uint16_t gue
     return (int16_t)rd_u16(buf + 6);
 }
 static int asks(uint64_t number) { return mark(MARK_ASK, HOME, number, 0) == 0; }
+/* This desktop asks again. */
+static int question(uint64_t number) {
+    size_t len = strlen(HOME);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_HOME_MARK);
+    wr_u64(buf + 8, number);
+    wr_u32(buf + 16, MARK_ASK);
+    wr_u32(buf + 20, (uint32_t)len);
+    wr_u32(buf + 24, 1);
+    memcpy(buf + VFS_HEADER_BYTES, HOME, len);
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
 
 /* The end of a program without a change, and the mark on the disk. */
 static void closes(uint64_t number) {
     assert(mark(MARK_WATCH, HOME, number, 5) == 0 && !asks(number));
-    assert(mark(MARK_KEEP, HOME, number, 0) == 0 && asks(number) && (on_disk.len > 0) == g_parts[0].stamped);
+    assert(mark(MARK_KEEP, HOME, number, 0) == 0 && asks(number) && (on_disk.len > 0) == g_parts[0].marked);
 }
 
 /* A write of the guest 5 or of the desktop. */
@@ -248,7 +262,7 @@ static void test_marks(void) {
     strcpy(part->vol, "vol0");
     strcpy(part->fs, "ext4");
     strcpy(part->mp, "parts/vol0");
-    part->rw = part->stamped = 1;
+    part->rw = part->marked = part->stamped = 1;
     part->stamp = (struct mount_stamp){1000, 1, 3};
     g_part_count = 1;
     assert(guest(OP_CREATE, HOME "/f") == 0 && host(OP_MKDIR, "/vol0/homes/app2") == 0);
@@ -359,21 +373,21 @@ static void test_marks(void) {
     struct mount_stamp before = part->stamp;
     part->stamp = (struct mount_stamp){2000, 1, 4};
     g_marks.count = 0;
-    load_marks(0, &before);
+    load_marks(0, &before, 0);
     assert(asks(60) && strncmp(on_disk.text, "1 2000 1 4\n", 11) == 0);
     g_marks.count = 0;
-    load_marks(0, &before);
+    load_marks(0, &before, 1);
     assert(!asks(60) && on_disk.len == 0);
     closes(61);
     g_marks.count = 0;
-    load_marks(0, NULL);
+    load_marks(0, NULL, 1);
     assert(!asks(61) && on_disk.len == 0);
 
     /* Without a stamp the mark lives until the eject. FAT gets none. */
     strcpy(part->fs, "btrfs");
-    part->stamped = 0;
+    part->marked = part->stamped = 0;
     assert(mark(MARK_WATCH, HOME, 70, 5) == 0 && mark(MARK_KEEP, HOME, 70, 0) == 0 && asks(70) && on_disk.len == 0);
-    assert(writes(HOME "/f", 0, 0) == 0 && !asks(70) && mark(MARK_ASK, HOME, 70, 0) == -ESTALE);
+    assert(writes(HOME "/f", 0, 0) == 0 && !asks(70) && mark(MARK_ASK, HOME, 70, 0) == -ENOENT);
     /* The desktop writes disk files in these folders past the service. FAT volumes too. */
     assert(host(OP_MKDIR, "/vol0/cranos") == 0 && host(OP_MKDIR, "/vol0/cranos/homes") == 0);
     assert(host(OP_MKDIR, "/vol0/cranos/homes/a") == 0 && mark(MARK_WATCH, "/vol0/cranos/homes/a", 71, 5) == 0);
@@ -387,6 +401,7 @@ static void test_marks(void) {
     const uint32_t below = strlen(SPELLING);
     for (int exact = 1; exact >= 0; exact--) {
         strcpy(part->fs, exact ? "btrfs" : "ntfs3");
+        part->marked = !exact;
         for (uint32_t base = 0; base <= below; base += below) {
             closes(80);
             assert(rename("parts" HOME, "parts" SPELLING) == 0);
@@ -430,9 +445,200 @@ static void test_marks(void) {
     FILE *f = fopen("image", "w");
     assert(f && fwrite(image, 1, sizeof(image), f) == sizeof(image) && fclose(f) == 0);
     struct mount_stamp stamp;
-    assert(read_stamp("image", &stamp) && stamp.mounted == 0x1FFFFFFFEULL && stamp.checked == 99 && stamp.mounts == 7);
-    assert(truncate("image", 2047) == 0 && !read_stamp("image", &stamp) && !read_stamp("none", &stamp));
+    int clean;
+    assert(read_stamp("image", &stamp, &clean) && stamp.mounted == 0x1FFFFFFFEULL && stamp.checked == 99 && stamp.mounts == 7);
+    /* The state, and the feature of a journal that somebody has to read first. */
+    const struct { uint16_t state; uint32_t features; int clean; } states[] = {
+        {1, 0x2C2, 1}, {1, 0x2C6, 0}, {0, 0x2C2, 0}, {3, 0x2C2, 0}, {5, 0x2C2, 1},
+    };
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        int fd = open("image", O_WRONLY);
+        uint8_t field[4];
+        wr_u16(field, states[i].state);
+        assert(fd >= 0 && pwrite(fd, field, 2, 1024 + 0x3A) == 2);
+        wr_u32(field, states[i].features);
+        assert(pwrite(fd, field, 4, 1024 + 0x60) == 4 && close(fd) == 0);
+        assert(read_stamp("image", &stamp, &clean) && clean == states[i].clean);
+    }
+    assert(truncate("image", 2047) == 0 && !read_stamp("image", &stamp, &clean) && !read_stamp("none", &stamp, &clean));
     printf("PASS a change of the home removes the mark of a saved program\n");
+}
+
+static void finish(void) {
+    while (work_on_sums()) {}
+}
+
+/* The next start of the service, after another system used the volume. NTFS has no stamp. */
+static void comes_back(int clean) {
+    static struct mount_stamp stamp = {5000, 1, 10};
+    int ntfs = has_spellings(g_parts[0].fs);
+    g_marks = (struct marks){0};
+    sum_end(&g_sum);
+    stamp.mounts++;
+    if (!ntfs) g_parts[0].stamp = stamp;
+    stamp.mounts++;
+    load_marks(0, ntfs ? NULL : &stamp, clean);
+}
+
+/* What another system can do in the home. */
+static void keeps_time(void) {
+    struct stat st;
+    assert(stat("parts" HOME "/sub/file", &st) == 0);
+    put("parts" HOME "/sub/file", "BBBB");
+    const struct timespec times[] = {st.st_atim, st.st_mtim};
+    assert(utimensat(AT_FDCWD, "parts" HOME "/sub/file", times, 0) == 0);
+}
+static void adds_file(void) { put("parts" HOME "/sub/new", ""); }
+static void adds_folder(void) { assert(mkdir("parts" HOME "/sub/folder", 0755) == 0); }
+static void deletes_file(void) { assert(unlink("parts" HOME "/sub/new") == 0); }
+static void deletes_folder(void) { assert(rmdir("parts" HOME "/sub/folder") == 0); }
+static void renames_folder(void) { assert(rename("parts" HOME "/sub", "parts" HOME "/sub2") == 0); }
+static void renames_back(void) { assert(rename("parts" HOME "/sub2", "parts" HOME "/sub") == 0); }
+static void changes_mode(void) { assert(chmod("parts" HOME "/sub", 0700) == 0); }
+static void moves_link(void) {
+    assert(unlink("parts" HOME "/link") == 0 && symlink("sub/2", "parts" HOME "/link") == 0);
+}
+static void copies_home(void) {
+    assert(system("mv parts" HOME " parts/vol0/homes/old && cp -a parts/vol0/homes/old parts" HOME) == 0);
+    assert(system("rm -r parts/vol0/homes/old") == 0);
+}
+
+static void test_sums(const char *fs) {
+    int ntfs = has_spellings(fs);
+    strcpy(g_parts[0].fs, fs);
+    g_part_count = 1;
+    g_parts[0].rw = g_parts[0].marked = 1;
+    g_parts[0].stamped = !ntfs;
+    g_parts[0].stamp = (struct mount_stamp){0};
+    g_marks = (struct marks){0};
+    assert(mkdir("parts" HOME "/sub", 0755) == 0 && symlink("sub/1", "parts" HOME "/link") == 0);
+    put("parts" HOME "/sub/file", "AAAA");
+    for (int i = 0; i < 3 * SUM_ENTRIES; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "parts" HOME "/sub/%d", i);
+        put(name, "x");
+    }
+
+    /* Without a change the program continues, at the first question of an older desktop too. The sum counts
+     * for more than one start. */
+    closes(100);
+    finish();
+    for (int i = 0; i < 3; i++) {
+        comes_back(1);
+        assert(g_marks.count == 1 && question(100) == -EAGAIN);
+        int steps = 0;
+        if (i == 1) assert(asks(100));
+        else while (question(100) == -EAGAIN) assert(work_on_sums() && ++steps < 100);
+        assert(i == 1 || steps > 3);
+        /* The answer tells the time and the number of entries once. */
+        assert(rd_u64(buf + 8) > 0 && rd_u32(buf + 16) >= 3 * SUM_ENTRIES);
+        assert(question(100) == 0 && rd_u32(buf + 16) == 0 && !work_on_sums());
+    }
+    /* A file that came and went is no change. A neighbour is none. */
+    comes_back(1);
+    adds_file();
+    deletes_file();
+    put("parts/vol0/homes/app2/f", "other");
+    assert(asks(100) && mark(MARK_FORGET, HOME, 100, 0) == 0);
+
+    /* Every change by another system. The next close starts from the changed home. */
+    void (*const changes[])(void) = {keeps_time, adds_file, deletes_file, adds_folder, deletes_folder, renames_folder,
+                                     renames_back, changes_mode, moves_link, copies_home};
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        for (int waits = 0; waits < 2; waits++) {
+            /* The second time there is no change. */
+            closes(110);
+            finish();
+            /* An older kernel changes the time of a file only every few milliseconds. */
+            usleep(20000);
+            if (waits == 0) changes[i]();
+            comes_back(1);
+            if (waits == 1) finish();
+            assert(question(110) == (waits ? 0 : -EAGAIN) && mark(MARK_ASK, HOME, 110, 0) == (waits ? 0 : -ENOENT));
+            assert((on_disk.len > 0) == waits);
+            assert(mark(MARK_FORGET, HOME, 110, 0) == 0);
+        }
+    }
+
+    /* The other system lost its power, so its change times can be old. */
+    closes(120);
+    finish();
+    comes_back(0);
+    assert(question(120) == -ESTALE && on_disk.len == 0);
+
+    /* The power goes away before the sum is ready. */
+    closes(121);
+    assert(work_on_sums() && work_on_sums() && g_sum.home >= 0);
+    comes_back(1);
+    assert(question(121) == -ESTALE && on_disk.len == 0);
+
+    /* A change by CranOS stops the work on the sum: by the desktop, and by another program. */
+    for (uint16_t other = 0; other < 7; other += 6) {
+        closes(122);
+        assert(work_on_sums() && work_on_sums() && g_sum.home >= 0);
+        assert(writes(HOME "/sub/file", BASE, other) == 0 && on_disk.len == 0);
+        assert(!work_on_sums() && g_sum.home < 0 && on_disk.len == 0 && question(122) == -ENOENT);
+        comes_back(1);
+        assert(question(122) == -ESTALE);
+    }
+    /* The same after the sum and before the proof. */
+    closes(123);
+    finish();
+    comes_back(1);
+    assert(work_on_sums() && writes(HOME "/sub/file", 0, 0) == 0 && on_disk.len == 0);
+    assert(question(123) == -ENOENT && !work_on_sums());
+
+    /* A second start before the proof. The mark stays open. */
+    closes(124);
+    finish();
+    comes_back(1);
+    comes_back(1);
+    assert(question(124) == -EAGAIN && asks(124));
+
+    /* An eject gives the last sum its time. */
+    closes(125);
+    struct mounted_part part = g_parts[0];
+    char failed[64];
+    (void)sync_and_unmount_all(failed, sizeof(failed));
+    g_parts[0] = part;
+    g_part_count = 1;
+    comes_back(1);
+    assert(question(125) == -EAGAIN && asks(125) && mark(MARK_FORGET, HOME, 125, 0) == 0);
+
+    /* The program that waits comes first. */
+    closes(126);
+    closes(127);
+    finish();
+    comes_back(1);
+    assert(question(127) == -EAGAIN && work_on_sums() && g_sum_number == 127);
+    while (question(127) == -EAGAIN) assert(work_on_sums());
+    assert(question(127) == 0 && question(126) == -EAGAIN && asks(126));
+
+    /* A service from before the sums left a text without them. */
+    closes(128);
+    comes_back(1);
+    assert(question(128) == -ESTALE);
+
+    /* A folder that this service cannot read. Root can read each one. */
+    if (geteuid() != 0) {
+        closes(129);
+        assert(chmod("parts" HOME "/sub", 0) == 0);
+        finish();
+        assert(question(129) == 0 && !work_on_sums());
+        comes_back(1);
+        assert(question(129) == -ESTALE && chmod("parts" HOME "/sub", 0755) == 0);
+        closes(130);
+        finish();
+        assert(chmod("parts" HOME "/sub", 0) == 0);
+        comes_back(1);
+        assert(mark(MARK_ASK, HOME, 130, 0) == -ESTALE && chmod("parts" HOME "/sub", 0755) == 0);
+    }
+    assert(system("rm -r parts" HOME "/sub parts" HOME "/link") == 0);
+    g_marks = (struct marks){0};
+    finish();
+    g_part_count = 0;
+    on_disk.len = 0;
+    printf("PASS a home on %s has a sum\n", fs);
 }
 
 static struct { struct fiemap_extent list[100]; uint32_t count; uint64_t pages; int flags, remounts; } told;
@@ -499,7 +705,7 @@ static void test_claims(void) {
     memset(text, 'a', sizeof(text) - 1);
     text[sizeof(text) - 1] = '\0';
     g_part_count = 1;
-    g_parts[0].rw = g_parts[0].stamped = 1;
+    g_parts[0].rw = g_parts[0].marked = g_parts[0].stamped = 1;
     strcpy(g_parts[0].fs, "ext4");
     assert(host(OP_STAT, "/vol0/cranos/homes") == 0);
     put("parts" IMAGE, text);
@@ -697,6 +903,8 @@ int main(void) {
     assert(send(OP_RENAME, BASE, HOME "/g", NULL, 0, 0) < 0 && guest(99, HOME "/g") == -ENOSYS);
 
     test_marks();
+    test_sums("ext4");
+    test_sums("ntfs3");
     test_claims();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */

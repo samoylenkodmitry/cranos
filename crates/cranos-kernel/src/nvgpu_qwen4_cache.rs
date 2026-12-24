@@ -10,6 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_llm::{GgmlType, Qwen4ExpModel};
+use cranos_runtime::vram_layout::{PartClass, divide_parts};
 
 use crate::kprintln;
 use crate::nvgpu_exec::ComputeState;
@@ -57,6 +58,8 @@ pub struct CacheBucket {
     pub stride: usize,
     pub base_va: u64,
     pub slots: Vec<SlotEntry>,
+    /// The slots in use. A limit leaves the slots behind them empty. See [`ExpertVramCache::set_limit`].
+    pub in_use: usize,
     pub clock_hand: usize,
     pub layers: Vec<usize>,
 }
@@ -168,6 +171,7 @@ impl ExpertVramCache {
                     stride,
                     base_va: 0,
                     slots: Vec::new(),
+                    in_use: 0,
                     clock_hand: 0,
                     layers: vec![il],
                 });
@@ -181,31 +185,12 @@ impl ExpertVramCache {
         let mut total_bytes = 0u64;
 
         if supported_layers > 0 && budget_bytes >= (8 << 20) {
-            // Allocate proportional byte share by total layer weight bytes in each bucket.
-            let total_weight: u128 = buckets
+            let classes: Vec<PartClass> = buckets
                 .iter()
-                .map(|b| (b.layers.len() as u128) * (b.stride as u128))
-                .sum();
-            let mut slot_counts = vec![0usize; buckets.len()];
-            let mut used = 0u64;
-            for (bi, b) in buckets.iter().enumerate() {
-                let share = ((budget_bytes as u128) * (b.layers.len() as u128) * (b.stride as u128)
-                    / total_weight.max(1)) as u64;
-                let max_possible = b.layers.len() * model.config.n_experts;
-                let cnt = ((share as usize) / b.stride).min(max_possible);
-                slot_counts[bi] = cnt;
-                used += (cnt as u64) * (b.stride as u64);
-            }
-            // Top off leftover bytes into the largest bucket first.
-            let mut rem = budget_bytes.saturating_sub(used);
-            for (bi, b) in buckets.iter().enumerate() {
-                let max_possible = b.layers.len() * model.config.n_experts;
-                while rem >= b.stride as u64 && slot_counts[bi] < max_possible {
-                    slot_counts[bi] += 1;
-                    rem -= b.stride as u64;
-                    used += b.stride as u64;
-                }
-            }
+                .map(|b| PartClass { parts: b.layers.len() * model.config.n_experts, part_bytes: b.stride })
+                .collect();
+            let slot_counts = divide_parts(budget_bytes, &classes);
+            let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
             if used > 0 {
                 let slab_bytes = (used + (2 << 20) - 1) & !((2 << 20) - 1);
                 let actual_alloc = slab_bytes.min(free_mib << 20);
@@ -226,6 +211,7 @@ impl ExpertVramCache {
                         };
                         cnt
                     ];
+                    b.in_use = cnt;
                     cur_va += (cnt as u64) * (b.stride as u64);
                     total_slots += cnt;
                 }
@@ -425,7 +411,7 @@ impl ExpertVramCache {
         if sg == 0 || su == 0 || sd == 0 {
             return;
         }
-        let n_slots = self.buckets[bi as usize].slots.len();
+        let n_slots = self.buckets[bi as usize].in_use;
         if n_slots == 0 {
             return;
         }
@@ -562,6 +548,35 @@ impl ExpertVramCache {
             self.last_ce_sem = 0;
             self.inflight_len = 0;
         }
+    }
+
+    /// Uses at most `mib` of the memory of the cache, or all of it with 0. The experts behind the limit leave
+    /// the cache and compute on the processor. The model calls it between two steps. A higher limit fills again
+    /// with the experts of the next steps. The memory itself stays with the cache.
+    pub fn set_limit(&mut self, mib: u64) {
+        let classes: Vec<PartClass> =
+            self.buckets.iter().map(|b| PartClass { parts: b.slots.len(), part_bytes: b.stride }).collect();
+        let counts = match mib {
+            0 => classes.iter().map(|class| class.parts).collect(),
+            mib => divide_parts(mib.saturating_mul(1 << 20), &classes),
+        };
+        let mut bytes = 0u64;
+        for (b, count) in self.buckets.iter_mut().zip(counts) {
+            bytes += count as u64 * b.stride as u64;
+            for ent in &mut b.slots[count.min(b.in_use)..] {
+                if ent.layer != u8::MAX {
+                    self.slot_of[ent.layer as usize][ent.eid as usize] = INVALID_SLOT;
+                    // A copy into the slot can still run. The next expert waits for it.
+                    ent.layer = u8::MAX;
+                }
+            }
+            if count < b.in_use {
+                b.clock_hand = 0;
+            }
+            b.in_use = count;
+        }
+        self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
+        self.stats.total_mib = bytes >> 20;
     }
 
     pub fn set_tuning(&mut self, min_freq: u16, max_promote: usize, max_inflight: usize) {

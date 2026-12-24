@@ -21,4 +21,6 @@ insmod /mnt/modules/virtio_mmio.ko device=4K@0xd0005000:3 2>/dev/null || true
 insmod /mnt/modules/cranos_pfnmap.ko
 # The memory of the driver leaves its process as a buffer of the kernel.
 [[ -c /dev/udmabuf && -c /dev/hvc0 ]]
+# Each program has its own user in the service.
+chmod 666 /dev/udmabuf
 exec /usr/bin/cranos_gpu_service --device /dev/hvc0

@@ -109,7 +109,7 @@ Limits: The check does not see memory that is in use. The firmware, the loader a
 
 A person can ask the offline model a question while using accelerated windows. This is a design requirement for native apps and for apps in containers. The order of launches must make no difference. CranOS must never save the last user of the card as a boot preference.
 
-The design gives one driver control of the display and the physical card. CranOS schedules work from each client. The model stays in CranOS. A container has its own graphics context. A stored container has no live GPU addresses. A restored app requests a fresh context.
+The design gives one driver control of the display and the physical card. The model stays in CranOS. Each container has its own graphics context.
 
 ```mermaid
 flowchart TD
@@ -121,7 +121,7 @@ flowchart TD
     Driver --> GPU["Physical GPU and display"]
 ```
 
-**Scheduling.** CranOS gives display deadlines priority. Inference can use the remaining time. The scheduler limits each compute batch so a long prompt cannot block the next frame. It pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
+**Scheduling.** The driver sets the time slices and priorities for its queues. The GPU divides execution time between them. CranOS protects frame deadlines by limiting the length and number of outstanding compute chains from the model. A long prompt can use spare capacity. CranOS pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
 
 **Memory.** The driver reserves space for the display and active windows. The model uses spare memory for cached experts. It returns cold blocks after their last copy and compute fences complete. A loss of the model cache requires a separate recovery path. The host keeps the exact committed token IDs and the pending sample. It can rebuild attention and recurrent state in ordinary prefill batches. A replay never emits earlier text or executes a tool again. Cancellation discards the partial cache.
 
@@ -130,6 +130,12 @@ flowchart TD
 The native driver (`nvgpu.rs`, GSP-RM 570.144) runs supported GGUF models on the RTX 2070. CranOS already reserves separate desktop surfaces and uses the native GPU between inference batches. A Venus app currently needs the Linux graphics service. The service owns the card through AMD-Vi and runs the NVIDIA driver for Vulkan and NVENC. Its display path uses KMS. A PCI function reset on this Turing laptop can blank the panel until the next power-on. CranOS keeps that driver alive while it owns the display.
 
 The two drivers still take turns. The current service cannot run the native inference kernels. The default model session rebuilds on the CPU if it loses its GPU cache. It can return to an available native engine with a free model arena. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. The [session code](../crates/cranos-kernel/src/llm_session.rs) applies these rules to desktop chat and HTTP requests.
+
+### GPU state in a stored container
+
+A portable snapshot contains no live GPU addresses. CranOS can save a container for a later power-on only after every app releases its GPU objects. A running Venus app can exit or stop drawing if it loses those objects. A fresh context cannot restore them.
+
+The [graphics bridge](https://github.com/samoylenkodmitry/cranos/pull/533) can keep a worker and its Vulkan objects in the running graphics service after all commands and fences finish. CranOS can then associate the saved memory of one app with that worker. A single-use token identifies the exact copy and worker. The token expires when the worker exits or the service restarts. [Kernel integration](https://github.com/samoylenkodmitry/cranos/pull/547) tracks this same-session restore. The shared Linux and Windows base snapshots must remain independent of any worker.
 
 ### Next step for shared compute
 
@@ -214,14 +220,14 @@ The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app
 | The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
 | Windows 11 boots at each launch. A start on hardware took about seven minutes. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
-| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot hold the proof of unchanged files. Its program keeps its memory only until the storage service ends, so it starts new after a restart. | 3 | 84, 87 |
+| Shared groups and apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
 | The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. The program then goes on, and a close asks it to end. The next start is new. | 5, 9 | 111 |
 | A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
 | Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
-| The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
+| The graphics service and a container with a graphics card of its own take their kernel from `/boot` of an installed Linux system. All other guests start with the [Linux kernel in the EFI](guest-kernel.md). | 6 | 104 |
 | `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
 
 ### How the memory of a container is kept
@@ -256,7 +262,7 @@ sequenceDiagram
 - **Snapshot container format**:
   - The `CRANSNP1` v4 manifest records the guest image size and the SHA-256 digest of its 1 KiB ext4 superblock. Each image build creates a filesystem UUID. The digest also covers the write time. Image builders must issue a new UUID when replacing content outside the filesystem.
   - The host checks the container key and image identity before any base or application restore. It also checks guest memory, vCPU count and the home volume fingerprint. A mismatch or an unreadable image identity forces a cold launch. The decoder still accepts v1 through v3 manifests. Installed guests cold start once because those manifests lack an image fingerprint. The slot index and home volume formats stay unchanged.
-  - A program with a host folder as its home continues only when nobody changed that folder. The storage service watches the folder from the click on the close button. The copy of the memory holds a random number. The service forgets the number at the first change. The [rules](../crates/cranos-runtime/src/home_mark.rs) describe the three steps. The [boot test](../scripts/test_home_mark_boot.py) changes the home in each way that a person can use. The marks exist on ext4, btrfs, XFS, F2FS and NTFS. NTFS can find one folder under several spellings, so the service compares the numbers of the folders there. An ext4 volume keeps the marks across an eject, unless another system mounted it for writing. On the other volumes they end with the storage service, so a restart makes no copy of these programs. With exFAT, FAT or an older `STORAGE.CPO` such a program starts fresh after each close. `/logs` has a `[close]` line with the reason each time when CranOS keeps no memory.
+  - A program with a host folder as its home continues only when nobody changed that folder. The storage service watches the folder from the click on the close button. The copy of the memory holds a random number. The service forgets the number at the first change. The [rules](../crates/cranos-runtime/src/home_mark.rs) describe the three steps. The [boot test](../scripts/test_home_mark_boot.py) changes the home in each way that a person can use. The marks exist on ext4, btrfs, XFS, F2FS and NTFS. NTFS can find one folder under several spellings, so the service compares the numbers of the folders there. Volumes with ext4 and NTFS keep the marks across an eject. When another system mounted the ext4 volume for writing, and after each restart on NTFS, the service compares a sum over the home with the sum from the close. The [sum](../scripts/storage_service/home_sum.h) holds the path, the size, the inode number and the change time of each entry. Linux reads each record of an NTFS file alone, so the service first asks the disk for [all records of a folder](../scripts/storage_service/file_table.h) together. A program waits for this check. A home that the service cannot read completely counts as changed. So does a home on a volume that another system did not unmount. On btrfs, XFS and F2FS the marks end with the storage service, so a restart makes no copy of these programs. With exFAT, FAT or an older `STORAGE.CPO` such a program starts fresh after each close. `/logs` has a `[close]` line with the reason each time when CranOS keeps no memory.
   - **`CRANDSK2` + `CRANIDX1` persistent store**: Raw verified non-sparse NVMe extents inside `vol0:/cranos/snapshots.img` with alternating power-loss-atomic A/B SHA-256 index banks, 16-core SHA-256 verification, and incremental post-boot background prefetch in short steps.
 - **Memory of a closed program**: The guest never runs again after a close, so its snapshot takes over its 2 MiB blocks. No copy happens in the RAM. A block can belong to several snapshots after a restore. [`FramePool`](../crates/cranos-runtime/src/frame_pool.rs) counts them. A guest with a passed-through device and a snapshot of a running guest still need a copy.
   - The way to the disk is a [job](../crates/cranos-kernel/src/vm_snapshot_store/save.rs) of the main loop. A step hashes at most 512 KiB and gives it to the drive. The index names a copy only after the flush of all its chunks. A power cut or a failed write thus leaves no half copy. The load checks each hash. A restart first completes the jobs.

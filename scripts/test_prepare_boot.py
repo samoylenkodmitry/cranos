@@ -106,7 +106,7 @@ class Session:
         """Open a program. Return its surface, its time to the first picture and the log lines."""
         at = self.log.stat().st_size
         began = time.monotonic()
-        surface = start_entry(self.d, list(COLORS).index(name), saved=True)
+        surface = start_entry(self.d, list(COLORS).index(name), saved=name == HOME)
         _, ms, _, _ = wait_visible_app(self.d, surface, COLORS[name], name, t0=began, max_rtt_ms=3000, timeout_s=60)
         return surface, ms, self.log.read_bytes()[at:].decode(errors="replace")
 

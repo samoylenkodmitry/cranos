@@ -591,7 +591,9 @@ def day(p, record):
         after = d.get("/audio")
         steps.note(f"{saves} saves, {silent} quiet samples, underruns {before['underruns']} to {after['underruns']}, "
                    f"restarts {before['output_restarts']} to {after['output_restarts']}")
-        assert after["output_restarts"] == before["output_restarts"] and silent == 0
+        steps.note(f"load {os.getloadavg()[0]:.1f}")
+        assert after["output_restarts"] == before["output_restarts"], "the sound output started again"
+        assert silent == 0, f"the sound was away at {silent} of {saves} moments"
 
     with steps("change a setting"):
         old = d.get("/config")["desktop"]["appearance"]

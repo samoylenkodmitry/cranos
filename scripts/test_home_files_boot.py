@@ -8,11 +8,16 @@ files   test_home_files.c runs in a folder home and in a mounted folder. Every c
         the latest, because it keeps the answer for a missing name for one second.
 memory  A program has a deleted file open. A click closes its window and CranOS keeps its memory. After
         the next start the program must still read the file. Its end must delete the file.
-crash   A program replaces the text of a file and saves it to the drive. Then the storage service ends in
-        the middle of its work, so the change is only in the journal of the disk. The program reads the
-        file all the time. It must never see the old text, and CranOS must start the service again. The
-        program also writes a text and saves it to the drive only after the crash. The service lost it,
-        so the program must get an error.
+crash   The storage service ends without an unmount in the middle of its work, so the last changes are only in
+        the journal of the disk or nowhere. A program reads a file all the time that it saved to the
+        drive. It must see its text or an error, and never the old text.
+        First everything is saved. The service starts again by itself, a program goes on with its open
+        file, and the person gets no message.
+        Then a change without a save and a new name of one second ago are lost. The program must get an
+        error for both open files until it closes them. No write may go into the file that has the name
+        now. The person gets one message with the name of the program.
+        Last the service ends at its next start too. It must stay off, and the person gets one message.
+        A person can start it later.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
@@ -51,30 +56,65 @@ exec 5<&-
 exec /usr/bin/xcalc -geometry 540x580+10+60
 """
 
-# The lists keep each text and the longest read, because no write works without the service.
-CRASH = """#!/bin/bash
-cd "$HOME"
-{ while [[ ! -e go ]]; do sleep .2; done
-  exec 7<>draft
-  echo "new text" >note.new && sync note.new && mv note.new note && sync . && echo yes >saved && sync saved .
-  echo "NEW TEXT" >&7
-  declare -A seen
-  longest=0
-  while [[ ! -e done ]]; do
-      began=${EPOCHREALTIME/./}
-      answer=$(cat note 2>&1)
-      seen[${answer:-nothing}]=1
-      spent=$((${EPOCHREALTIME/./} - began))
-      ((spent > longest)) && longest=$spent
-      sleep .02
-  done
-  # The service lost this text. The program must hear of it when it saves.
-  sync draft && saved=yes || saved=no
-  printf '%s\\n' "$longest" "draft saved: $saved" "draft: $(cat draft)" "${!seen[@]}" >answer; } &
-exec /usr/bin/xcalc -geometry 540x580+10+60
-"""
 # The test build of the service ends without an unmount when it gets a request for this name.
 CRASH_NAME = "end-of-the-service"
+# One byte of this file ends one start of the service.
+CRASH_STARTS = "vol0/homes/crash/starts"
+CRASH = """#!/bin/bash
+cd "$HOME"
+try() { local name=$1; shift; "$@" 2>/dev/null && echo "$name=yes" >>/tmp/said || echo "$name=no" >>/tmp/said; }
+put() { echo "$2" >&"$1"; }
+show() { echo "$1: $(cat "$1" 2>&1 | paste -sd,)" >>/tmp/said; }
+crash() { cat @CRASH@; } 2>/dev/null
+step() { : >"$1"; sync "$1" .; }
+after() { while [[ ! -e $1 ]]; do sleep .2; done; }
+read_note() {
+  declare -A seen
+  local answer began spent longest=0
+  while [[ ! -e done ]]; do
+    began=${EPOCHREALTIME/./}
+    answer=$(cat note 2>&1)
+    seen[${answer:-nothing}]=1
+    spent=$((${EPOCHREALTIME/./} - began))
+    ((spent > longest)) && longest=$spent
+    sleep .02
+  done
+  printf '%s\n' "$longest" "${!seen[@]}" >/tmp/seen
+}
+{ after go
+  exec 5<>kept 6<>draft
+  put 5 "new text"; sync kept
+  echo "new text" >note.new; sync note.new; mv note.new note; sync .
+  read_note & reader=$!
+  crash
+  try kept-in-gap put 5 "more"; try kept-saved sync kept
+  step first; after second
+
+  exec 7<>swap.new; put 7 "new text"; sync swap.new
+  put 6 "NEW TEXT"
+  mv swap.new swap
+  crash
+  try draft-write put 6 "tail"; try draft-saved sync draft
+  try swap-write put 7 "tail"; try swap-saved sync swap
+  show draft; show swap
+  exec 6>&- 7>&-
+  exec 6<>draft
+  try draft-again put 6 "again"; try draft-again-saved sync draft
+  show draft
+  step third; after fourth
+
+  printf x >starts; sync starts .
+  crash
+  # The service ends at the next start too. Every request must have an answer.
+  for ((n = 0; n < 100; n++)); do put 5 "end" 2>/dev/null || { sleep .2; continue; }; break; done
+  try off test "$n" = 100
+  after done; wait $reader
+  try kept-last put 5 "end"; try kept-last-saved sync kept
+  show kept
+  cat /tmp/seen /tmp/said >answer.new; mv answer.new answer; } &
+exec /usr/bin/xcalc -geometry 540x580+10+60
+""".replace("@CRASH@", CRASH_NAME)
+LOST, CLOSED = "Crash could not save", "CranOS cannot open the disks"
 
 
 def build_guest(out, programs, commands):
@@ -183,44 +223,93 @@ def memory(d):
     return faults
 
 
+def messages(d):
+    """The texts in the list of the messages."""
+    d.press(tag="bar:notices")
+    time.sleep(0.5)
+    found = [c["label"] for c in d.controls(window="__notices") if c["label"]]
+    d.press(tag="bar:notices")
+    return found
+
+
 def crash(d):
-    home = "/vol0/homes/crash"
+    home, faults = "/vol0/homes/crash", []
+
+    def service():
+        return d.get("/storage/service")
+
+    def check(good, fault):
+        if not good:
+            faults.append(fault)
+
+    def comes_back(first):
+        """The service has another start without a click of a person."""
+        began = time.monotonic()
+        while time.monotonic() < began + 20:
+            now = service()
+            if now["state"] == "ready" and now["generation"] > first:
+                print(f"  the storage service works again after {time.monotonic() - began:.1f} s", flush=True)
+                return
+            time.sleep(0.1)
+        faults.append("CranOS does not start the storage service again")
+        wait_storage_ready(d)
+
     vfs(d, "mkdir", "/vol0/homes")
     must(vfs(d, "mkdir", home))
-    for name in ("note", "draft"):
+    for name in ("note", "kept", "draft", "swap"):
         must(vfs(d, "write", f"{home}/{name}", "old text\n"))
     # A clean stop writes the old texts to their places on the disk.
     must(json.loads(d.client.post_json("/storage/service/stop", {}, timeout=60)[1]))
-    wait("end of the storage service", 60, lambda: d.get("/storage/service")["state"] == "stopped")
+    wait("end of the storage service", 60, lambda: service()["state"] == "stopped")
     wait_storage_ready(d)
     surface = start_entry(d, 2, saved=True)
     wait_present(d, surface, max_rtt_ms=5000)
+    known = len(messages(d))
+
+    first = service()["generation"]
     must(vfs(d, "write", f"{home}/go", "now"))
-    wait("new text on the drive", 20, lambda: text(d, f"{home}/saved"))
-    first = d.get("/storage/service")["generation"]
-    time.sleep(0.3)  # The program writes the draft. Linux keeps it in the memory for some seconds.
-    vfs(d, "stat", f"{home}/{CRASH_NAME}")
-    ended, faults = time.monotonic(), []
-
-    def is_back():
-        state = d.get("/storage/service")
-        return state["state"] == "ready" and state["generation"] > first
-
-    while not is_back() and time.monotonic() < ended + 20:
-        time.sleep(0.1)
-    if not is_back():
-        faults.append("CranOS does not start the storage service again")
-        wait_storage_ready(d)
-    print(f"  the storage service works again after {time.monotonic() - ended:.1f} s", flush=True)
+    wait("crash", 20, lambda: service()["generation"] != first)
+    comes_back(first)
+    wait("first step of the program", 60, lambda: text(d, f"{home}/first") is not None)
     time.sleep(3)
+    now = messages(d)
+    check(len(now) == known, f"nothing was lost, but the person reads {now}")
+
+    first = service()["generation"]
+    must(vfs(d, "write", f"{home}/second", "now"))
+    wait("crash", 20, lambda: service()["generation"] != first)
+    comes_back(first)
+    wait("second step of the program", 60, lambda: text(d, f"{home}/third") is not None)
+    time.sleep(3)
+    now = messages(d)
+    d.screen("lost")
+    print(f"  the person reads {now}", flush=True)
+    check(now.count(LOST) == 1 and any("draft" in line or "swap" in line for line in now),
+          f"the program lost a text, but the person reads {now}")
+
+    first = service()["generation"]
+    must(vfs(d, "write", f"{home}/fourth", "now"))
+    wait("crash", 20, lambda: service()["generation"] != first)
+    time.sleep(45)
+    check(service()["state"] == "stopped", f"the service has no limit: {service()}")
+    now = messages(d)
+    d.screen("closed")
+    check((now.count(CLOSED), now.count(LOST)) == (1, 1), f"the service stays off, but the person reads {now}")
+
+    wait_storage_ready(d)
+    starts = service()["generation"] - first
+    check(starts == 2, f"the service had {starts} starts, one by itself and one by a person are right")
     must(vfs(d, "write", f"{home}/done", "now"))
-    longest, saved, draft, *seen = wait("answer of the program", 30, lambda: text(d, f"{home}/answer")).splitlines()
-    print(f"  the program reads {sorted(seen)}, the longest read took {int(longest) / 1e6:.2f} s", flush=True)
-    print(f"  {saved}, {draft}", flush=True)
-    if seen != ["new text"]:
-        faults.append(f"the program reads {sorted(seen)} after it saved a new text")
-    if saved != "draft saved: no" and draft != "draft: NEW TEXT":
-        faults.append(f"the program saves a text to the drive without an error, but {draft}")
+    lines = wait("answer of the program", 40, lambda: text(d, f"{home}/answer")).splitlines()
+    print("  the longest read took %.2f s" % (int(lines[0]) / 1e6), flush=True)
+    print(f"  {lines[1:]}", flush=True)
+    read = {line for line in lines[1:] if line in ("new text", "old text", "nothing") or line.startswith("cat:")}
+    check("new text" in read and not read & {"old text", "nothing"}, f"the program reads {sorted(read)} after it saved a new text")
+    for want in ("kept-in-gap=yes", "kept-saved=yes", "draft-write=no", "draft-saved=no", "swap-write=no", "swap-saved=no",
+                 "draft-again=yes", "draft-again-saved=yes", "off=yes", "kept-last=yes", "kept-last-saved=yes",
+                 "kept: new text,more,end"):
+        check(want in lines, f"no line {want!r}")
+    check({"swap: new text", "swap: old text"} & set(lines), "a write went into another file")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     return faults
 
@@ -235,9 +324,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-files-boot-") as directory:
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
-        build_storage_initrd(tmp / "STORAGE.CPO", f"-DSTORAGE_TEST_CRASH_NAME=\"{CRASH_NAME}\"")
+        build_storage_initrd(tmp / "STORAGE.CPO", f'-DSTORAGE_TEST_CRASH_NAME="{CRASH_NAME}"',
+                             f'-DSTORAGE_TEST_CRASH_STARTS="{CRASH_STARTS}"')
         build_guest(tmp / "guest.img", {"files": FILES, "memory": MEMORY, "crash": CRASH},
-                    ("cat", "rm", "sleep", "sync", "mv"))
+                    ("cat", "rm", "sleep", "sync", "mv", "paste"))
         (tmp / "LINUX.CFG").write_text(
             f"guest files+home=dir:{HOME}+mount=docs={DOCS}:rw Open Files\n"
             "guest memory+home=dir:/vol0/homes/memory Memory\n"

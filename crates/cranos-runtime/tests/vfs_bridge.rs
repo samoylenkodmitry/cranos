@@ -290,6 +290,7 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
     wbuf[8..16].copy_from_slice(&128u64.to_le_bytes());
     wbuf[20..24].copy_from_slice(&((path.len() + body.len()) as u32).to_le_bytes());
     wbuf[24..28].copy_from_slice(&(path.len() as u32).to_le_bytes());
+    wbuf[28..32].copy_from_slice(&77u32.to_le_bytes());
     wbuf[HEADER_BYTES..HEADER_BYTES + path.len()].copy_from_slice(path);
     wbuf[HEADER_BYTES + path.len()..].copy_from_slice(body);
     assert_eq!(
@@ -301,6 +302,7 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
                 offset: 128,
                 flags: 0,
                 data: body.to_vec(),
+                unsaved: Unsaved::at(77),
             }
         ))
     );
@@ -342,6 +344,23 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
         assert_eq!(decode_request_v2(&buf, MAX_VFS_BULK_PAYLOAD_BYTES), Ok((VFS_MAGIC, stat)));
     }
 
+    // A read and a save to the drive say which changes of the file are not on the disk yet.
+    for (magic, op, unsaved) in [
+        (VFS_MAGIC, OP_READ, Unsaved::at(77)),
+        (VFS2_MAGIC, OP_READ, Unsaved::at(77)),
+        (VFS2_MAGIC, OP_FSYNC, Unsaved { first: 60, last: 77 }),
+    ] {
+        let mut buf = vec![0u8; HEADER_BYTES + path.len()];
+        buf[0..4].copy_from_slice(&magic.to_le_bytes());
+        buf[4..6].copy_from_slice(&op.to_le_bytes());
+        buf[20..24].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        buf[24..28].copy_from_slice(&60u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&77u32.to_le_bytes());
+        buf[HEADER_BYTES..].copy_from_slice(path);
+        let (_, request) = decode_request_v2(&buf, MAX_VFS_BULK_PAYLOAD_BYTES).unwrap();
+        assert_eq!((request.opcode(), request.unsaved()), (op, unsaved));
+    }
+
     let lpath = b"/home/link";
     let ltarget = b"target.txt";
     let mut sbuf = vec![0u8; HEADER_BYTES + lpath.len() + ltarget.len()];
@@ -380,6 +399,7 @@ fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
                 offset: 4096,
                 len: 65536,
                 mode: 0,
+                unsaved: Unsaved::NONE,
             }
         ))
     );

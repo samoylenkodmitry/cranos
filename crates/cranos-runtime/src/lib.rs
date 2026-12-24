@@ -128,6 +128,7 @@ pub mod tool_completion;
 pub mod toolchain;
 pub mod touchpad;
 pub mod unix_clock;
+pub mod unsaved_files;
 pub mod usb_adb;
 pub mod usb_generic;
 pub mod usb_hub;

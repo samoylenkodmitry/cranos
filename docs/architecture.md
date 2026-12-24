@@ -59,8 +59,8 @@ sequenceDiagram
 - **Clock**: The time since the boot comes from the TSC. The first rate comes from the hypervisor, the table of the processor or a measurement of 2 ms. The nominal rate of a processor can be 0.2 % wrong. The short measurement in a loaded virtual machine was up to 1.6 % wrong. The firmware or the host can also stop the processor during it, and one such result was 35 % too high. A stop makes a result higher. A short measurement thus counts when it is the lowest one and a second one agrees with it. CranOS then [measures the rate](../crates/cranos-runtime/src/clock_rate.rs) against the ACPI timer until its readings allow an error of 20 ppm. This takes about 0.1 s on hardware and 1 s in QEMU. The quartz of the timer adds up to about 50 ppm. The clock goes on at the same value with the new rate, so it never jumps. A result more than 5 % away from the first rate needs a second measurement of at least four times the length. When both agree, the new rate counts. CranOS keeps the first rate when no two results agree or when the timer is missing. `GET /health` shows both rates and their source in `clock`. The Diagnostics page has a line for them.
   - A guest takes the rate at its start, so each guest waits for the end of the measurement. It ends about 2 s after the boot at the latest, then with a larger error if necessary. When the results do not agree, it can take 12 s. A program from a saved memory still knows the rate of its own boot. The processor then [scales the TSC](../crates/cranos-kernel/src/guest_clock.rs) of this guest. The [boot test](../scripts/test_clock_rate_boot.py) compares the clocks of CranOS and of such a program with the clock of the host.
   - [One clock](../crates/cranos-runtime/src/unix_clock.rs) gives the date and the time to the desktop, the Linux guests, the storage service and the check of certificates. It starts with the hardware clock. [Time servers](../crates/cranos-runtime/src/sntp.rs) correct it. CranOS never writes the hardware clock, because another system on the same computer can use it. One module reads it. A [host test](../crates/cranos-runtime/tests/unix_clock.rs) finds any other reader. Without a time server CranOS looks at the hardware clock every ten minutes.
-  - An answer of a time server never counts when it is before the last change of this CranOS. `scripts/build.sh` takes this day from Git or from `CRANOS_BUILD_TIME`. One answer is enough when it is less than one hour from the present time. A second server must agree within five seconds otherwise. CranOS keeps its time until then and asks again after 15 seconds, later after longer pauses. `net.cfg` can name servers with several `ntp=` entries. When it names one server, this server must give the same time two times. The entry `ntp=off` removes the servers before it. `GET /time` shows the present state.
-  - Linux reads its first time from the [clock registers](../crates/cranos-runtime/src/win_platform.rs) of the computer. CranOS answers with its own time in UTC. A program also asks CranOS for the time at its start and when it continues from its memory. The storage service asks again before each request that changes a file. It corrects its clock at a difference of two seconds. A program that already runs keeps its clock when CranOS gets a new time. While CranOS does not know the time, a program that asks gets the day of the build, and the registers are zero. Linux then starts in 1999. The [date test](../scripts/test_file_dates_boot.py) makes files in each way.
+  - An answer of a time server never counts when it is before the last change of this CranOS. `scripts/build.sh` takes this day from Git or from `CRANOS_BUILD_TIME`. One answer is enough when it is less than one hour from the present time. A second server must agree within five seconds otherwise. CranOS keeps its time until then and asks again after 15 seconds, later after longer pauses. `net.cfg` can name servers with several `ntp=` entries. When it names one server, this server must give the same time two times. The entry `ntp=off` removes the servers before it. System Settings names the source of the time and has a switch for the time servers. `GET /time` shows the present state.
+  - Linux reads its first time from the [clock registers](../crates/cranos-runtime/src/win_platform.rs) of the computer. CranOS answers with its own time in UTC. A program also asks CranOS for the time at its start and when it continues from its memory. The storage service asks again before each request that changes a file. A small process of the [guest tools](../scripts/linux_app/guest_tools.c) asks once in a second. Both [correct their clock](../scripts/linux_app/host_clock.h) at a difference of half a second. The time jumps for a program that runs, as it does after a wake of a computer. While CranOS does not know the time, a program that asks gets the day of the build, and the registers are zero. Linux then starts in 1999. The [date test](../scripts/test_file_dates_boot.py) makes files in each way.
   - The hardware clock has the UTC time. The desktop takes the time zone from the choice of the person. Without a choice it makes one guess: it [reads the link](../crates/cranos-runtime/src/zone_search.rs) `/etc/localtime` of each Linux system on the disks of the computer and writes the zone into its settings. A later start does not read these files again. The kernel reads ext4. The storage service reads Btrfs, XFS and F2FS, also inside the subvolumes in the top folder of a Btrfs disk. CranOS does not start the service for this search. It sends nothing over the network. The keyboard layouts get their first value once too, from the ext4 disk of a Linux system. Two systems with different zones give no zone. The desktop then shows UTC and asks for the city once after each start. It does not ask behind the lock screen. The [local time test](../scripts/test_local_time_boot.py) covers ext4 and the question. The [disk test](../scripts/test_zone_disks_boot.py) covers Btrfs and XFS.
   - The desktop, the dates in Files and each guest use one [table of time zones](../crates/cranos-runtime/src/time_zones.txt). A [script](../scripts/make_time_zones.py) writes it from the public zone data. The table has the present rule of a zone and at most one rule before it. A date under an older law can thus be an hour off. This is the case for Cuba in the winter before March 2026 and for Morocco in the month of Ramadan.
 - **Three-generation kernel safety**: Immutable embedded **Recovery** + **Stable** (last-known-good) + **Candidate** (trial with durable debit counter and hardware watchdog). Failed trial automatically rolls back to Stable; failed Stable boots Recovery.
@@ -106,35 +106,43 @@ Limits: The check does not see memory that is in use. The firmware, the loader a
 
 ## 4. GPU Ownership & Acceleration Architecture
 
-A single physical RTX Turing GPU (`TU106M`) currently serves two acceleration domains with automatic activation and zero manual UI toggles:
+### Shared GPU
+
+A person can ask the offline model a question while using accelerated windows. This is a design requirement for native apps and for apps in containers. The order of launches must make no difference. CranOS must never save the last user of the card as a boot preference.
+
+The design gives one driver control of the display and the physical card. The model stays in CranOS. Each container has its own graphics context.
 
 ```mermaid
-flowchart TB
-    GPU["Physical NVIDIA RTX GPU (TU106M, 8 GiB GDDR6)"]
-
-    subgraph MODE1["Mode A: Bare-Metal Native Compute (Default for LLMs)"]
-        GSP["Direct GSP-RM 570.144 (Ring-0 nvgpu.rs)<br/>5-Level MMU · 54 Audited sm_75 SASS Kernels<br/>40L LFU-LRU MoE Cache + DFlash2 Q4_0"]
-        DMA["TURING_DMA_COPY_A (64 us UI Blit)<br/>GOP BAR1 [0..16 MiB) Preserved"]
-    end
-
-    subgraph MODE2["Mode B: Virtualized Graphics (AMD-Vi GPU-Service)"]
-        IOMMU["AMD-Vi Hardware IOMMU Isolation"]
-        SVC["gpu-service Micro-VM (nvidia.ko + virglrenderer)"]
-        VENUS["Mesa Venus (capset 4) · Two-Phase NPT Blob Revocation"]
-        NVENC["Hardware NVENC + KMS Multi-Display"]
-    end
-
-    GPU <-->|"Auto on Model Load<br/>Clean booter_unload on Release"| GSP
-    GSP --- DMA
-    GPU <-->|"Auto on Venus/VR Launch<br/>Resident once Display Owned"| IOMMU --> SVC
-    SVC --> VENUS & NVENC
+flowchart TD
+    UI["Cranpose windows"] --> Frames["Display and rendering queues"]
+    Guest["Container graphics contexts"] --> Frames
+    LLM["Native offline model"] --> Compute["Private compute and copy queues"]
+    Frames --> Driver["One driver and one VRAM budget"]
+    Compute --> Driver
+    Driver --> GPU["Physical GPU and display"]
 ```
 
-- **Automatic GPU ownership**:
-  - Loading a GGUF model automatically activates bare-metal GSP-RM (`nvgpu::init_gsp()`) when the GPU is idle (`RTX 2070 · Auto`), runs inference at up to **183.6 tok/s**, and cleanly releases GSP (`booter_unload`, keeping GOP BAR1 intact) on model unload.
-  - Launching any Venus/VR container automatically unloads bare-metal GSP if active, binds the GPU behind AMD-Vi into `gpu-service`, and exposes isolated Mesa Venus Vulkan + hardware NVENC to any number of concurrent Linux/Wine/SteamVR containers.
-  - **Hardware constraint on Turing**: Once `gpu-service` owns the physical display GPU, tearing it down via PCIe FLR resets `PDISP` (blanking eDP/HDMI until reboot), so `gpu-service` stays resident for the rest of the session (LLMs loaded afterward fall back cleanly to 16-core AVX2 CPU).
-  - **Target unification**: Replace the `gpu-service` Linux VM with a single native CranOS GPU/Vulkan driver owning display scanout, native Cranpose shaders, bare-metal LLM compute, and guest Venus queues simultaneously under one VRAM arbiter with zero mode switching.
+**Scheduling.** The driver sets the time slices and priorities for its queues. The GPU divides execution time between them. CranOS protects frame deadlines by limiting the length and number of outstanding compute chains from the model. A long prompt can use spare capacity. CranOS pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
+
+**Memory.** The driver reserves space for the display and active windows. The model uses spare memory for cached experts. It returns cold blocks after their last copy and compute fences complete. A loss of the model cache requires a separate recovery path. The host keeps the exact committed token IDs and the pending sample. It can rebuild attention and recurrent state in ordinary prefill batches. A replay never emits earlier text or executes a tool again. Cancellation discards the partial cache.
+
+### Current GPU support
+
+The native driver (`nvgpu.rs`, GSP-RM 570.144) runs supported GGUF models on the RTX 2070. CranOS already reserves separate desktop surfaces and uses the native GPU between inference batches. A Venus app currently needs the Linux graphics service. The service owns the card through AMD-Vi and runs the NVIDIA driver for Vulkan and NVENC. Its display path uses KMS. A PCI function reset on this Turing laptop can blank the panel until the next power-on. CranOS keeps that driver alive while it owns the display.
+
+The two drivers still take turns. The current service cannot run the native inference kernels. The default model session rebuilds on the CPU if it loses its GPU cache. It can return to an available native engine with a free model arena. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. The [session code](../crates/cranos-kernel/src/llm_session.rs) applies these rules to desktop chat and HTTP requests.
+
+### GPU state in a stored container
+
+A portable snapshot contains no live GPU addresses. CranOS can save a container for a later power-on only after every app releases its GPU objects. A running Venus app can exit or stop drawing if it loses those objects. A fresh context cannot restore them.
+
+The [graphics bridge](https://github.com/samoylenkodmitry/cranos/pull/533) can keep a worker and its Vulkan objects in the running graphics service after all commands and fences finish. CranOS can then associate the saved memory of one app with that worker. A single-use token identifies the exact copy and worker. The token expires when the worker exits or the service restarts. [Kernel integration](https://github.com/samoylenkodmitry/cranos/pull/547) tracks this same-session restore. The shared Linux and Windows base snapshots must remain independent of any worker.
+
+### Next step for shared compute
+
+The [hardware test for point 117](https://github.com/samoylenkodmitry/cranos/issues/415) must run one existing model kernel through a private channel of the service driver while a Venus window draws. The driver must allocate an isolated GPU address space. Shared command buffers and completion records should allow CranOS to submit a chain and observe its fence without a round trip per kernel. The driver may map only the required weight ranges read-only. The service must never receive the whole host model arena.
+
+The test must compare results with CPU inference. It must measure submission latency and frame intervals with each client alone and both together. The full test must cover both launch orders, memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.
 
 ## 5. Containers and app sessions
 
@@ -202,7 +210,7 @@ The next power-on loads the same slot. CranOS checks the [boot files and layout]
 
 Each new VM maps the saved pages read-only. A write gives the VM a private page. Each clone reseeds Linux before it probes its own devices. The launch supplies a read-only app image and a private workspace. The container profile controls access to a home and files. The same process handles Wine and a new shared group. A compatible live group can accept another app without a VM fork. A compatible saved program can resume directly.
 
-The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time.
+The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app after the first machine stops. It checks the same NVMe generation across launches. It also checks the window of the second program after the first one closes. The test records the time to visible app pixels separately from the fork time. The option `--service` starts a graphics service on two cores before the first program. The stored system keeps its processors, because its size comes from the cores of the computer. The cores that are free at a start do not change it. The [image of this service](../scripts/gpu_service/build_software.py) draws with the processor and works in the emulator.
 
 ## Implementation gaps
 
@@ -213,14 +221,14 @@ The [power-cycle test](../scripts/test_linux_base_boot.py) publishes another app
 | The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
 | Windows 11 boots at each launch. A start on hardware took about seven minutes. Its changes stay in the RAM and are gone after the stop. | 3, 5, 8 | 102 |
-| Shared groups and apps with mounted folders skip app snapshots. A home on NTFS cannot hold the proof of unchanged files. Its program keeps its memory only until the storage service ends, so it starts new after a restart. | 3 | 84, 87 |
+| Shared groups and apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |
 | The container lacks a switch to disable saved memory. The store currently holds unencrypted app memory. | 5 | 88, 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
 | The [Linux snapshot helper](../scripts/linux_app/cranos_snap_wait.c) skips a save when a process still holds a graphics buffer or device open. The program then goes on, and a close asks it to end. The next start is new. | 5, 9 | 111 |
 | A cold read of 808 MiB took 1,615 ms. The target for a 390 MiB template is under 200 ms. | 3 | 106 |
 | Automatic [store creation](../crates/cranos-runtime/src/snapshot_store_init.rs) caps the file at 8 GiB. CranOS can use a larger existing file. The store cannot grow automatically. | 4 | 103 |
-| The graphics service, a container with a graphics card of its own and the compiler guest take their kernel from `/boot` of an installed Linux system. Other guests do it when `/cranos` has no kernel for them. | 6 | 104 |
+| The graphics service and a container with a graphics card of its own take their kernel from `/boot` of an installed Linux system. All other guests start with the [Linux kernel in the EFI](guest-kernel.md). | 6 | 104 |
 | `build.py` and `arch_pkg.py` copy programs from an Arch system. The App Installer in CranOS does not need them. | 6 | 105 |
 
 ### How the memory of a container is kept
@@ -255,7 +263,7 @@ sequenceDiagram
 - **Snapshot container format**:
   - The `CRANSNP1` v4 manifest records the guest image size and the SHA-256 digest of its 1 KiB ext4 superblock. Each image build creates a filesystem UUID. The digest also covers the write time. Image builders must issue a new UUID when replacing content outside the filesystem.
   - The host checks the container key and image identity before any base or application restore. It also checks guest memory, vCPU count and the home volume fingerprint. A mismatch or an unreadable image identity forces a cold launch. The decoder still accepts v1 through v3 manifests. Installed guests cold start once because those manifests lack an image fingerprint. The slot index and home volume formats stay unchanged.
-  - A program with a host folder as its home continues only when nobody changed that folder. The storage service watches the folder from the click on the close button. The copy of the memory holds a random number. The service forgets the number at the first change. The [rules](../crates/cranos-runtime/src/home_mark.rs) describe the three steps. The [boot test](../scripts/test_home_mark_boot.py) changes the home in each way that a person can use. The marks exist on ext4, btrfs, XFS, F2FS and NTFS. NTFS can find one folder under several spellings, so the service compares the numbers of the folders there. An ext4 volume keeps the marks across an eject, unless another system mounted it for writing. On the other volumes they end with the storage service, so a restart makes no copy of these programs. With exFAT, FAT or an older `STORAGE.CPO` such a program starts fresh after each close. `/logs` has a `[close]` line with the reason each time when CranOS keeps no memory.
+  - A program with a host folder as its home continues only when nobody changed that folder. The storage service watches the folder from the click on the close button. The copy of the memory holds a random number. The service forgets the number at the first change. The [rules](../crates/cranos-runtime/src/home_mark.rs) describe the three steps. The [boot test](../scripts/test_home_mark_boot.py) changes the home in each way that a person can use. The marks exist on ext4, btrfs, XFS, F2FS and NTFS. NTFS can find one folder under several spellings, so the service compares the numbers of the folders there. Volumes with ext4 and NTFS keep the marks across an eject. When another system mounted the ext4 volume for writing, and after each restart on NTFS, the service compares a sum over the home with the sum from the close. The [sum](../scripts/storage_service/home_sum.h) holds the path, the size, the inode number and the change time of each entry. Linux reads each record of an NTFS file alone, so the service first asks the disk for [all records of a folder](../scripts/storage_service/file_table.h) together. A program waits for this check. A home that the service cannot read completely counts as changed. So does a home on a volume that another system did not unmount. On btrfs, XFS and F2FS the marks end with the storage service, so a restart makes no copy of these programs. With exFAT, FAT or an older `STORAGE.CPO` such a program starts fresh after each close. `/logs` has a `[close]` line with the reason each time when CranOS keeps no memory.
   - **`CRANDSK2` + `CRANIDX1` persistent store**: Raw verified non-sparse NVMe extents inside `vol0:/cranos/snapshots.img` with alternating power-loss-atomic A/B SHA-256 index banks, 16-core SHA-256 verification, and incremental post-boot background prefetch in short steps.
 - **Memory of a closed program**: The guest never runs again after a close, so its snapshot takes over its 2 MiB blocks. No copy happens in the RAM. A block can belong to several snapshots after a restore. [`FramePool`](../crates/cranos-runtime/src/frame_pool.rs) counts them. A guest with a passed-through device and a snapshot of a running guest still need a copy.
   - The way to the disk is a [job](../crates/cranos-kernel/src/vm_snapshot_store/save.rs) of the main loop. A step hashes at most 512 KiB and gives it to the drive. The index names a copy only after the flush of all its chunks. A power cut or a failed write thus leaves no half copy. The load checks each hash. A restart first completes the jobs.

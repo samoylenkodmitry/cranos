@@ -57,6 +57,9 @@
 
 #define MAX_CANVAS_W 1920
 #define MAX_CANVAS_H 1080
+/* The desktop accepts a picture of this size for one window (`MAX_SURFACE_W` in cranos-runtime). */
+#define MAX_PICTURE_W 3840
+#define MAX_PICTURE_H 2160
 #define MAX_FRAME_CBS 16
 
 #define HC_POLL_EVENT 0xc4a00002ULL
@@ -201,6 +204,7 @@ struct surface_state {
      * number stays with the commit, and each present names the number of its picture. */
     uint32_t request, request_serial, acked, queued_answer, answered;
     int32_t shown_w, shown_h; /* Size of the last picture. */
+    int32_t place_x, place_y; /* Place of the window in the work area of the desktop. */
     int32_t min_w, min_h, max_w, max_h;
     struct surface_state *toplevel_parent;
     char title[64];
@@ -241,7 +245,7 @@ struct surface_state {
     int32_t popup_y;
     int32_t popup_w;
     int32_t popup_h;
-    int configured;
+    int configured; // The program has its first size. A surface that comes back needs a new one.
 
     struct wl_resource *subsurface;
     struct surface_state *parent;
@@ -284,6 +288,7 @@ struct server_state {
     struct wl_event_source *input_timer;
     int32_t width;
     int32_t height;
+    int32_t work_w, work_h; // Work area of the desktop. 0 before the first window has its place.
     const char *drm_path;
     dev_t drm_rdev;
     struct dmabuf_format_entry format_entries[128];
@@ -782,7 +787,7 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
         fprintf(stderr, "wl_headless: unsupported dmabuf format 0x%x\n", db->format);
         return -1;
     }
-    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H) {
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_PICTURE_W || db->height > MAX_PICTURE_H) {
         fprintf(stderr, "wl_headless: invalid dmabuf dims %dx%d\n", db->width, db->height);
         return -1;
     }
@@ -1766,8 +1771,8 @@ static void wm_v2_present_window(struct surface_state *root) {
     wm_v2_tree_bounds(root, 0, 0, &rw, &rh, &any_alpha);
     if (rw <= 0 || rh <= 0)
         return;
-    if (rw > 3840) rw = 3840;
-    if (rh > 2160) rh = 2160;
+    if (rw > MAX_PICTURE_W) rw = MAX_PICTURE_W;
+    if (rh > MAX_PICTURE_H) rh = MAX_PICTURE_H;
 
     const uint32_t *src_pixels = NULL;
     int keep_alpha = any_alpha || root->xdg_popup != NULL;
@@ -2120,6 +2125,22 @@ static struct surface_state *pick_pointer_target(struct server_state *srv,
 
 static void send_xdg_configure(struct surface_state *s);
 
+static int32_t screen_size(const struct server_state *srv, int vertical) {
+    int32_t work = vertical ? srv->work_h : srv->work_w;
+    return work ? work : vertical ? srv->height : srv->width;
+}
+
+// Some programs limit their menus to the size of the screen.
+static void send_screen_size(struct server_state *srv) {
+    struct seat_resource *out;
+    wl_list_for_each(out, &srv->outputs, link) {
+        wl_output_send_mode(out->res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                            screen_size(srv, 0), screen_size(srv, 1), 60000);
+        if (wl_resource_get_version(out->res) >= 2)
+            wl_output_send_done(out->res);
+    }
+}
+
 static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t new_h) {
     /* Align width down to 64 px (256-byte linear pitch alignment for NVIDIA Turing). */
     new_w = (new_w / 64) * 64;
@@ -2136,13 +2157,7 @@ static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t
     if (ensure_canvas(srv, new_w, new_h) != 0)
         return;
 
-    struct seat_resource *out;
-    wl_list_for_each(out, &srv->outputs, link) {
-        wl_output_send_mode(out->res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                            srv->width, srv->height, 60000);
-        if (wl_resource_get_version(out->res) >= 2)
-            wl_output_send_done(out->res);
-    }
+    send_screen_size(srv);
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
         if (s->xdg_toplevel)
@@ -2602,7 +2617,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         break;
     }
     case 5: /* RESIZE (per-window logical dimensions) */
-        if (a >= 64 && b >= 64 && a <= 3840 && b <= 2160) {
+        if (a >= 64 && b >= 64 && a <= MAX_PICTURE_W && b <= MAX_PICTURE_H) {
             target->target_w = (int32_t)a;
             target->target_h = (int32_t)b;
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
@@ -2654,6 +2669,19 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         else if (target->xdg_popup)
             xdg_popup_send_popup_done(target->xdg_popup);
         break;
+    case CRANOS_EV_PLACE: {
+        int32_t w = (int32_t)(state_r10 & 0xffff), h = (int32_t)(state_r10 >> 16 & 0xffff);
+        if (w < 64 || h < 64)
+            break;
+        target->place_x = (int32_t)a - (int32_t)CRANOS_PLACE_ZERO;
+        target->place_y = (int32_t)b - (int32_t)CRANOS_PLACE_ZERO;
+        if (w != srv->work_w || h != srv->work_h) {
+            srv->work_w = w;
+            srv->work_h = h;
+            send_screen_size(srv);
+        }
+        break;
+    }
     case CRANOS_EV_POINTER_LEAVE:
         if (srv->pointer_surface && surface_root(srv->pointer_surface) == target) {
             send_pointer_leave(srv, srv->pointer_surface);
@@ -2885,7 +2913,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     int32_t h = wl_shm_buffer_get_height(shm);
     int32_t stride = wl_shm_buffer_get_stride(shm);
     uint32_t fmt = wl_shm_buffer_get_format(shm);
-    if (w <= 0 || h <= 0 || w > MAX_CANVAS_W || h > MAX_CANVAS_H)
+    if (w <= 0 || h <= 0 || w > MAX_PICTURE_W || h > MAX_PICTURE_H)
         return -1;
     if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
         return -1;
@@ -3549,6 +3577,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         if (!buf || (db && !srv->vk.enabled)) {
             if (db)
                 release_reader(db);
+            // A window or a menu without a picture is closed. Its next commit opens it again.
+            if (!buf && s->mapped && !s->parent)
+                s->configured = 0;
             set_mapped(s, 0, 0);
             updated = 1;
         } else {
@@ -3907,7 +3938,7 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
     wl_output_send_geometry(res, 0, 0, 300, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
                             "CranOS", "Venus", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                        srv->width, srv->height, 60000);
+                        screen_size(srv, 0), screen_size(srv, 1), 60000);
     if (v >= 2) {
         wl_output_send_scale(res, 1);
         wl_output_send_done(res);
@@ -4522,6 +4553,8 @@ static void xdg_popup_destroy_handler(struct wl_resource *r) {
         wm_v2_unmap_surface(s);
         s->xdg_popup = NULL;
         s->popup_parent = NULL;
+        s->popup_grab = 0;
+        s->configured = 0;
         s->mapped = 0;
         if (was_visible && !srv->wm_v2)
             present_canvas(srv);
@@ -4675,6 +4708,8 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
         }
         s->is_modal = 0;
         s->xdg_toplevel = NULL;
+        s->target_w = s->target_h = 0;
+        s->configured = 0;
         s->mapped = 0;
         if (!srv->wm_v2 && srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
             set_focused_surface(srv, next_window(srv, s));
@@ -4961,11 +4996,20 @@ static int32_t place_axis(const struct positioner_state *p, int vertical, int64_
     return coordinate(pos - parent);
 }
 
+// The menu stays on the desktop. Its window can lie anywhere there.
 static void place_popup(struct surface_state *s, const struct positioner_state *p) {
+    const struct surface_state *window = s->popup_parent;
+    while (window && window->xdg_popup && window->popup_parent)
+        window = window->popup_parent;
+    int64_t x = window_origin(s->popup_parent, 0), y = window_origin(s->popup_parent, 1);
+    if (window && s->server->work_w) {
+        x += window->place_x - window_origin(window, 0);
+        y += window->place_y - window_origin(window, 1);
+    }
     s->popup_w = p->width;
     s->popup_h = p->height;
-    s->popup_rel_x = place_axis(p, 0, window_origin(s->popup_parent, 0), s->server->width, &s->popup_w);
-    s->popup_rel_y = place_axis(p, 1, window_origin(s->popup_parent, 1), s->server->height, &s->popup_h);
+    s->popup_rel_x = place_axis(p, 0, x, screen_size(s->server, 0), &s->popup_w);
+    s->popup_rel_y = place_axis(p, 1, y, screen_size(s->server, 1), &s->popup_h);
 }
 
 static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *res,

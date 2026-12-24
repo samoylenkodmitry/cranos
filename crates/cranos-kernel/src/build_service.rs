@@ -23,7 +23,7 @@ use crate::toolchain;
 use crate::worker::{self, HeadlessProcess, WorkerConfig};
 use cranos_runtime::worker::Workspace;
 
-pub const DEFAULT_LINUX_KERNEL: &str = "vol0:/boot/vmlinuz-linux-lts";
+pub const DEFAULT_LINUX_KERNEL: &str = cranos_runtime::guest_kernel::OWN;
 pub const DEFAULT_LINUX_INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
 pub const DEFAULT_LINUX_BLK: &str = "vol0:/cranos/slotb_builder.img";
 pub const DEFAULT_LINUX_MEM_MIB: usize = 768;

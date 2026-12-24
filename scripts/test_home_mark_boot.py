@@ -7,7 +7,8 @@ program replaces a file, the settings give the program another home. The storage
 and starts between two starts.
 A program with an own volume and a temporary start keep their behavior. Every case runs with two
 processors and with one, because CranOS copies the memory in two ways. A program with its home on an NTFS
-disk continues too, but not after the storage service stopped. Without mkntfs the test fails at once.
+disk continues too. After each start of the storage service a sum over the files proves such a home.
+Without mkntfs the test fails at once.
 
 --old-storage takes a STORAGE.CPO from before the marks. The program must start fresh then.
 The host needs KVM with nested AMD SVM. The image has XCalc and Bash of the host.
@@ -18,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,7 @@ from test_pooled_vfs_boot import (NET_CFG, build_data_disk, build_initrd, build_
 from test_rust_app import Desktop
 
 CHANGED = "Keeps started fresh, because its files changed."
-STALE = "Windows started fresh, because its files changed or the computer restarted."
+NTFS_CHANGED = "Windows started fresh, because its files changed."
 MOUNTED = "[close] Replaces: CranOS keeps no memory, because it has a folder of the computer"
 CATALOG = """pvfs calc_persist+home=dir:/vol0/homes/one Keeps
 pvfs calc_replace+mount=one=/vol0/homes/one:rw Replaces
@@ -42,6 +44,7 @@ pvfs calc_shared1+home={volume} Volume
 # The disk with the guest images has an NTFS volume already, so the first one here is the second. The catalog
 # takes each program once.
 ON_NTFS = "pvfs calc_shared2+home=dir:/ntfs1/homes/one Windows\n"
+COMPARED = "Windows: CranOS compared"
 
 
 class Test:
@@ -162,7 +165,8 @@ def marks(test):
 
 
 def ntfs(test):
-    """A home on an NTFS disk. The disk cannot hold the marks, so they end with the storage service."""
+    """A home on an NTFS disk. The disk does not tell whether another system used it, so each start of the
+    storage service needs the sum over the files."""
     d, test.index, test.vol = test.d, 3, "ntfs1"
     for folder in ("", "/one", "/two"):
         test.ok(vfs(d, "mkdir", f"/ntfs1/homes{folder}"))
@@ -176,24 +180,46 @@ def ntfs(test):
         test.ok(vfs(d, "write", "/ntfs1/homes/two/note", "beside the home"))
         test.expect("a change beside the home", "one", True)
         test.ok(vfs(d, "write", "/ntfs1/homes/one/note", "in the home"))
-        text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(STALE))
-        test.check(f"[home-mark] {STALE}" in text, "the log has no message")
+        text = test.expect("the desktop writes a file", "one", False, lambda: test.toast(NTFS_CHANGED))
+        test.check(f"[home-mark] {NTFS_CHANGED}" in text, "the log has no message")
         test.expect("no change", "one", True)
         found = vfs(d, "write", "/ntfs1/HOMES/One/note", "another spelling").get("ok")
         print(f"  this disk {'finds' if found else 'does not find'} the home under another spelling", flush=True)
         test.expect("a change under another spelling", "one", not found)
         test.expect("no change", "one", True)
-        test.restart_storage()
-        test.expect("the storage service stops and starts", "one", False, lambda: test.toast(STALE))
-        test.expect("no change", "one", True)
+        for _ in range(2):
+            test.restart_storage()
+            text = test.expect("the storage service stops and starts", "one", True)
+            test.check(COMPARED in text, "the log has no line about the files")
+    # The last system did not unmount this disk. CranOS only reads it, so no home on it has a mark.
+    test.check(vfs(d, "write", "/ntfs2/note", "x").get("ok") is not True, "CranOS writes on a dirty disk")
+
+
+def leave_dirty(part):
+    """Set the mark of a volume that a system left without an unmount. It is in the record 3 of the MFT."""
+    with open(part, "r+b") as image:
+        boot = image.read(512)
+        sector, cluster = struct.unpack_from("<HB", boot, 11)
+        record = struct.unpack_from("<Q", boot, 48)[0] * sector * cluster + 3 * 1024
+        image.seek(record)
+        text = image.read(1024)
+        at = struct.unpack_from("<H", text, 20)[0]
+        while (kind := struct.unpack_from("<I", text, at)[0]) != 0x70:
+            assert kind != 0xFFFFFFFF, "no volume information"
+            at += struct.unpack_from("<I", text, at + 4)[0]
+        flags = at + struct.unpack_from("<H", text, at + 20)[0] + 10
+        image.seek(record + flags)
+        image.write(struct.pack("<H", struct.unpack_from("<H", text, flags)[0] | 1))
 
 
 def ntfs_disk(tmp):
-    """Make a disk with an NTFS file system."""
-    part, disk = tmp / "ntfs.part", tmp / "ntfs.img"
-    subprocess.run(["truncate", "-s", "64M", part], check=True)
-    subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
-    write_disk(disk, [(part, WINDOWS)])
+    """Make a disk with two NTFS file systems. Nobody unmounted the second one."""
+    parts, disk = (tmp / "ntfs.part", tmp / "dirty.part"), tmp / "ntfs.img"
+    for part in parts:
+        subprocess.run(["truncate", "-s", "64M", part], check=True)
+        subprocess.run(["mkntfs", "-F", "-Q", "-q", part], check=True, stdout=subprocess.DEVNULL)
+    leave_dirty(parts[1])
+    write_disk(disk, [(part, WINDOWS) for part in parts])
     return disk
 
 

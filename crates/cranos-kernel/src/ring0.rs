@@ -531,20 +531,19 @@ pub fn gpu_report() -> String {
             let gsp_ctl = safe_mmio_read32(g.bar0 + 0x0011_0100);
             let sec2_ctl = safe_mmio_read32(g.bar0 + 0x0084_0100);
             let fecs_ctl = safe_mmio_read32(g.bar0 + 0x0040_9100);
-            let mut fw_dir: Option<&'static str> = None;
             if let Ok(b0) = boot0 {
                 let chip_id = (b0 >> 20) & 0x1FF;
                 let rev = b0 & 0xFF;
                 let chip_name = match chip_id {
-                    0x162 => { fw_dir = Some("tu102"); "TU102 (Turing)" }
-                    0x164 => { fw_dir = Some("tu104"); "TU104 (Turing)" }
-                    0x166 => { fw_dir = Some("tu106"); "TU106 (Turing)" }
-                    0x167 => { fw_dir = Some("tu116"); "TU116 (Turing)" }
-                    0x168 => { fw_dir = Some("tu117"); "TU117 (Turing)" }
-                    0x172 => { fw_dir = Some("ga102"); "GA102 (Ampere)" }
-                    0x174 => { fw_dir = Some("ga104"); "GA104 (Ampere)" }
-                    0x176 => { fw_dir = Some("ga106"); "GA106 (Ampere)" }
-                    0x192 => { fw_dir = Some("ad102"); "AD102 (Ada)" }
+                    0x162 => "TU102 (Turing)",
+                    0x164 => "TU104 (Turing)",
+                    0x166 => "TU106 (Turing)",
+                    0x167 => "TU116 (Turing)",
+                    0x168 => "TU117 (Turing)",
+                    0x172 => "GA102 (Ampere)",
+                    0x174 => "GA104 (Ampere)",
+                    0x176 => "GA106 (Ampere)",
+                    0x192 => "AD102 (Ada)",
                     _ => "NVIDIA GPU",
                 };
                 out.push_str(&format!(
@@ -582,16 +581,9 @@ pub fn gpu_report() -> String {
                 sec2_ctl.unwrap_or(0),
                 fecs_ctl.unwrap_or(0)
             ));
-            if let Some(sub) = fw_dir {
-                let path = format!("/usr/lib/firmware/nvidia/{}", sub);
-                if let Ok(entries) = crate::ext4::list_dir(&path) {
-                    let names: Vec<String> = entries.into_iter().take(12).map(|e| e.name).collect();
-                    out.push_str(&format!(
-                        "    SSD Firmware ({}): [{}]\n",
-                        path,
-                        names.join(", ")
-                    ));
-                }
+            let image = crate::svm::GRAPHICS_IMAGE;
+            if let Some(versions) = crate::ext4::container_folder(image, "usr/lib/firmware/nvidia") {
+                out.push_str(&format!("    Firmware in {image}: [{}]\n", versions.join(", ")));
             }
         }
     }

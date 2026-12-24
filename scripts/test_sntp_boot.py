@@ -15,7 +15,8 @@ Boot 2 (`ntp=off`, hardware RTC pinned to 2021-03-14T08:15:00Z):
   Proves disabling network time sends zero SNTP packets and falls back cleanly to hardware RTC.
 
 Boot 3 (two servers, hardware RTC some minutes from the time of the first one):
-  One reply sets the clock and nobody asks the second server.
+  One reply sets the clock and nobody asks the second server. The settings name the source of the time.
+  The person turns the time servers off. The next start asks nobody until the person turns them on.
 
 Boot 4 (two servers, hardware RTC wrong by a day):
   The servers disagree, so the clock stays. It changes when both give one time at a later question.
@@ -331,7 +332,7 @@ def run_disabled_boot(tmp: Path, efi: Path) -> None:
             assert re.fullmatch(r"Sun Mar 14   08:1\d UTC", desktop.get("/desktop")["clock"]), (
                 desktop.get("/desktop")["clock"]
             )
-            assert desktop.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+            assert desktop.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h", "network": True}
             assert server.request_count() == 0, f"unexpected SNTP traffic: {server.request_count()}"
             print(f"PASS SNTP disabled (ntp=off): clock={info['clock']!r}", flush=True)
 
@@ -372,21 +373,38 @@ def hardware_clock(off: float) -> tuple[str, str]:
     return "-rtc", f"base={date:%Y-%m-%dT%H:%M:%S}"
 
 
-def two_servers(tmp: Path, efi: Path, offs: tuple[float, float], clock: float, exercise) -> None:
+def two_servers(tmp: Path, efi: Path, offs: tuple[float, float], clock: float, *steps) -> None:
     servers = [TimeServer(off) for off in offs]
     esp = tmp / "esp-two.img"
     names = " ".join(f"ntp=10.0.2.2:{server.port}" for server in servers)
     build_image(str(efi), str(esp), None, self_test=False,
                 net_cfg=f"ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3 {names}")
 
-    def run(port: int) -> None:
-        exercise(Desktop(CranosClient("127.0.0.1", port), None), servers)
+    for step in steps:
+        # CranOS can ask before it answers this script.
+        for server in servers:
+            server.asked = 0
 
-    probe(tmp, esp, extra_devices=hardware_clock(clock), exercise=run, allow_web=True)
+        def run(port: int) -> None:
+            step(Desktop(CranosClient("127.0.0.1", port), None), servers)
+
+        probe(tmp, esp, extra_devices=hardware_clock(clock), exercise=run, allow_web=True)
 
 
 def error_of(desktop: Desktop) -> float:
     return desktop.get("/time")["unix"] - time.time()
+
+
+def turned_off(desktop: Desktop, servers: list[TimeServer]) -> None:
+    time.sleep(4)
+    now = desktop.get("/time")
+    assert not now["synced"] and abs(error_of(desktop) - 2400) < 30, now
+    assert [server.asked for server in servers] == [0, 0]
+    # CranOS asks at once when the person turns the time servers on.
+    desktop.post("/config", {"network_time": True})
+    wait(lambda: desktop.get("/time")["synced"], lambda: desktop.get("/time"), timeout=15.0)
+    assert abs(error_of(desktop)) < 5, desktop.get("/time")
+    print("PASS the choice stays after a restart and turning it on asks at once", flush=True)
 
 
 def one_answer(desktop: Desktop, servers: list[TimeServer]) -> None:
@@ -395,6 +413,17 @@ def one_answer(desktop: Desktop, servers: list[TimeServer]) -> None:
     time.sleep(3)
     assert [server.asked for server in servers] == [1, 0], [server.asked for server in servers]
     print("PASS a near answer counts alone", flush=True)
+
+    # The settings name the source of the time and turn it off.
+    desktop.post("/desktop", dict(action="open", app="triage"))
+    desktop.press(tag="settings:general")
+    texts = lambda: " | ".join(control["label"] for control in desktop.controls())
+    wait(lambda: re.search(r"Time from the network, last at \d\d:\d\d", texts()), texts)
+    desktop.press(tag="time:network")
+    wait(lambda: re.search(r"CranOS asks no time server. The last answer came at \d\d:\d\d.", texts()), texts)
+    assert desktop.get("/config")["time"]["network"] is False
+    assert abs(error_of(desktop)) < 5, desktop.get("/time")
+    print("PASS the settings name the source of the time and turn the time servers off", flush=True)
 
 
 def disagree(desktop: Desktop, servers: list[TimeServer]) -> None:
@@ -430,7 +459,7 @@ def main() -> None:
         tmp = Path(folder)
         run_sync_boot(tmp, args.efi)
         run_disabled_boot(tmp, args.efi)
-        two_servers(tmp, args.efi, (0.0, 0.0), 40 * 60.0, one_answer)
+        two_servers(tmp, args.efi, (0.0, 0.0), 40 * 60.0, one_answer, turned_off)
         two_servers(tmp, args.efi, (9 * DAY, 0.0), DAY, disagree)
         two_servers(tmp, args.efi, (OLD, OLD), 0.0, too_old)
         print("SNTP_BOOT_PASS", flush=True)

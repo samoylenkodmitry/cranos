@@ -63,7 +63,24 @@ static void own_mounts(void) {
     assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL));
 }
 
+static void clock_steps(void) {
+    const int64_t second = CLOCK_SECOND, at = 1798079879;
+    struct timespec now = {.tv_sec = at, .tv_nsec = 200000000}, right = {0};
+    /* CranOS does not know the time, or it refuses. */
+    assert(!clock_is_wrong(0, now, &right) && !clock_is_wrong(UINT64_MAX, now, &right));
+    /* An answer in seconds has no part of a second. */
+    assert(!clock_is_wrong(at + 1, now, &right) && !clock_is_wrong(at - 1, now, &right) && !right.tv_sec);
+    assert(clock_is_wrong(at + 3, now, &right) && right.tv_sec == at + 3 && right.tv_nsec == 0);
+    assert(clock_is_wrong(at - 86400, now, &right) && right.tv_sec == at - 86400);
+    /* An exact answer corrects half a second. */
+    assert(!clock_is_wrong(at * second + 600000000, now, &right));
+    assert(!clock_is_wrong((at - 1) * second + 800000000, now, &right));
+    assert(clock_is_wrong(at * second + 700000000, now, &right) && right.tv_sec == at && right.tv_nsec == 700000000);
+    assert(clock_is_wrong((at + 157680000) * second + 5, now, &right) && right.tv_sec == at + 157680000 && right.tv_nsec == 5);
+}
+
 int main(void) {
+    clock_steps();
     own_mounts();
     assert(mkdtemp(g_root));
     const char *folders[] = {"image", "image/etc", "image/etc/fonts", "image/usr", "image/usr/bin", "image/apps",

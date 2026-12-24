@@ -102,6 +102,12 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     cap_single_line(&msg, MAX_TOAST_CHARS)
 }
 
+/// The title of the panel for a program that had a window and then ended without a wish of the person.
+pub fn app_ended(app_label: &str) -> String {
+    let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");
+    format!("{name} ended without a warning")
+}
+
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
     app_launch_failure("Windows 11", raw_reason)

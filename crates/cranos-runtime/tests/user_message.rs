@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
+    MAX_TOAST_CHARS, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
     network_refresh_failure, windows_vm_failure,
 };
 
@@ -324,5 +324,15 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     let long = format!("/data0/{}.txt", "a long name ".repeat(20));
     for path in ["/esp0/NEW.CFG", "", &long] {
         assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));
+    }
+}
+
+#[test]
+fn an_ended_program_has_its_name_and_no_word_about_the_start() {
+    assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
+    for name in ["", "Two\nlines", &"long name ".repeat(30)] {
+        let title = app_ended(name);
+        assert_clean_toast(&title);
+        assert!(!title.contains("start"), "{title:?}");
     }
 }

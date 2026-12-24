@@ -129,6 +129,7 @@ mod native;
 mod private_volume;
 mod guest_volume;
 mod services;
+mod ended_programs;
 mod session_end;
 mod process;
 mod program_icons;
@@ -2619,7 +2620,7 @@ fn kernel_main(
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     // The panel of a restart on the screen.
-    let mut end_panels = Vec::new();
+    let (mut end_panels, mut ended_panels) = (Vec::new(), Vec::new());
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
@@ -2754,6 +2755,11 @@ fn kernel_main(
         }
         // The copies of closed programs go to the disk in short steps.
         let saving = vm_snapshot_host::step();
+        if vm_snapshot_store::create::take_ui_changed()
+            && shared.borrow().desktop.is_visible(desktop::AppId::Triage)
+        {
+            shared.borrow_mut().notify();
+        }
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {
@@ -6642,6 +6648,12 @@ fn kernel_main(
                 UiAction::CancelEnd(panel) => session_end::cancel(panel),
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
+                UiAction::CloseEnded(panel) => ended_programs::close(panel),
+                UiAction::OpenAgain(panel) => {
+                    if let Err(why) = ended_programs::open_again(panel) {
+                        zygote_bridge::set_notice(why);
+                    }
+                }
                 // Without a password the page says how to set one.
                 UiAction::LockScreen => {
                     if !lock_screen::lock() {
@@ -7300,6 +7312,11 @@ fn kernel_main(
         let panels = session_end::panels();
         if panels != end_panels {
             end_panels = panels;
+            shared.borrow_mut().notify();
+        }
+        let panels = ended_programs::panels();
+        if panels != ended_panels {
+            ended_panels = panels;
             shared.borrow_mut().notify();
         }
         if certify_trial && deferred.is_none() {

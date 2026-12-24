@@ -56,7 +56,8 @@ fn wake(program: &str) -> Option<u64> {
 
 fn state_of(surface: u64) -> Guest {
     match live_window::running().iter().find(|guest| guest.id.surface == surface) {
-        Some(guest) if guest.open => Guest::Open,
+        // The request goes to each window, so all of them must be there.
+        Some(guest) if guest.open && !guest.adds_windows => Guest::Open,
         Some(_) => Guest::Starting,
         None => Guest::Gone,
     }

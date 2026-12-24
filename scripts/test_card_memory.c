@@ -1,6 +1,7 @@
 // Fills memory of the graphics card once and compares it again and again. The title of its window names the
 // run, the round and the number of wrong words. The content is only on the card, so a program that wakes with
-// another card finds wrong words. See test_kept_card_boot.py.
+// another card finds wrong words. See test_kept_card_boot.py. Built with NO_WINDOW it prints the same text for
+// gpu_service/suspend_test.sh.
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdint.h>
@@ -11,13 +12,26 @@
 #include <sys/random.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
-#include <wayland-client.h>
-#include "xdg-shell-client-protocol.h"
 
+#ifndef BYTES
 #define BYTES (32u << 20)
+#endif
 #define WIDTH 320
 #define HEIGHT 80
 #define CHECK(call) do { VkResult r = (call); if (r) { say(#call " = %d", r); sleep(60); return 1; } } while (0)
+
+// With the argument "stay" the program does not close on a request, like a program with an open question.
+static int stays;
+
+#ifdef NO_WINDOW
+static int open_window(void) { return 0; }
+static void show(const char *text) {
+    puts(text);
+    fflush(stdout);
+}
+#else
+#include <wayland-client.h>
+#include "xdg-shell-client-protocol.h"
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
@@ -59,7 +73,8 @@ static void on_configure(void *data, struct xdg_toplevel *from, int32_t w, int32
 static void on_close(void *data, struct xdg_toplevel *from) {
     (void)data;
     (void)from;
-    exit(0);
+    if (!stays)
+        exit(0);
 }
 
 static int open_window(void) {
@@ -90,14 +105,19 @@ static int open_window(void) {
     return wl_display_roundtrip(display) < 0;
 }
 
+static void show(const char *text) {
+    xdg_toplevel_set_title(window, text);
+    wl_display_roundtrip(display);
+}
+#endif
+
 static __attribute__((format(printf, 1, 2))) void say(const char *format, ...) {
     char text[200];
     va_list words;
     va_start(words, format);
     vsnprintf(text, sizeof text, format, words);
     va_end(words);
-    xdg_toplevel_set_title(window, text);
-    wl_display_roundtrip(display);
+    show(text);
 }
 
 static VkPhysicalDevice physical;
@@ -125,7 +145,8 @@ static int make_buffer(VkMemoryPropertyFlags want, VkBuffer *buffer, VkDeviceMem
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    stays = argc > 1 && !strcmp(argv[1], "stay");
     uint32_t run = 0;
     if (open_window() || getrandom(&run, sizeof run, 0) != sizeof run)
         return 1;

@@ -6564,7 +6564,12 @@ async fn workspace_job_ex(
             }
         } else {
             let pool_cap = crate::svm_smp::shared_pool_capacity_aps();
-            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap);
+            // The stored Linux has a fixed number of processors. They can share the cores of the pool.
+            let target_n = if (linux_restore.is_some() || diskless) && pool_cap > 0 {
+                requested_vcpus as usize
+            } else {
+                cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap)
+            };
             if target_n >= 2 {
                 crate::kprintln!(
                     "[guest-smp] slot={} {} {}-vCPU Linux guest on shared AP pool (pool_cap={})",

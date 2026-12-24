@@ -48,8 +48,12 @@ class Person(Desktop):
         self.press(tag="bar:app")
         self.press(tag="menu:quit")
 
-    def quit_dock(self, icon):
-        self.dock.menu(icon)
+    def keep(self, *programs):
+        """Only a program that a person keeps in the dock has one icon with "Quit" there."""
+        self.post("/config", {"dock": [f"container:desktop/{program}" for program in programs]})
+
+    def quit_dock(self, program):
+        self.dock.menu(f"dock:container:desktop/{program}")
         self.dock.choose("item:quit")
 
     def force(self):
@@ -125,7 +129,8 @@ def exercise(client, log_path, capture):
     print("PASS Force Quit ends a program that hangs and it starts fresh", flush=True)
 
     # 4. "Cancel" keeps the program. The dock has the same "Quit".
-    d.quit_dock("dock:container:desktop/keep")
+    d.keep("keep")
+    d.quit_dock("keep")
     wait("the question", lambda: panel("cancel"))
     d.click(d.center(panel("cancel")[0]))
     wait("no panel", lambda: not panel("cancel"))
@@ -166,7 +171,8 @@ def shared_guest(client, log_path, capture):
     d.wait("the shared guest", ready, timeout=60)
     spawn("fine")
     [fine] = wait_windows(d, "the first program", lambda ws: len(ws) == 1 and ws)
-    for quits in (d.quit_menu, lambda: d.quit_dock("dock:container:desktop/stuck")):
+    d.keep("fine", "stuck")
+    for quits in (d.quit_menu, lambda: d.quit_dock("stuck")):
         spawn("stuck")
         both = wait_windows(d, "both programs", lambda ws: len(ws) == 2 and ws)
         [stuck] = both.keys() - {fine}

@@ -866,6 +866,7 @@ def before_power_off(p):
     with steps("open and close one program"):
         quiet(p)
         p.start(rows[-1])
+        p.kept["opened"] = [rows[-1]["label"]]
         p.end_all()
         quiet(p)
     with steps("install a program after the stored container was made"):
@@ -897,8 +898,10 @@ def after_power_on(p):
             quiet(p, 15)  # CranOS writes the memory of the program before this one.
             p.start(entry)
             source, seconds = container_source(p.start_log, entry["image"]), steps.numbers[f"start of {entry['label']}"]
-            starts[entry["label"]] = f"{source}, {seconds} s"
-            steps.note(f"{entry['label']}: {source}, {seconds} s from the click to the first window")
+            if source == "kept program" and entry["label"] not in p.kept["opened"]:
+                source = "prepared after the install, never opened by a person"
+            starts[entry["label"]] = f"{source}, {seconds} s, load {os.getloadavg()[0]:.0f}"
+            steps.note(f"{entry['label']}: {starts[entry['label']]}")
             p.end_all()
             assert source, "the log does not name the source of the container"
             assert source != "cold", f"Linux started for this click, {seconds} s to the first window"

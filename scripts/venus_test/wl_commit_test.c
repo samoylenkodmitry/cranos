@@ -875,6 +875,8 @@ static struct wl_resource *answered(uint32_t number) {
 /* The desktop draws the title bar of each program, also when the program asks for its own one. */
 static void check_title_bars(void) {
     const uint32_t desktop = ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
     drain_wire();
     struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
     xdg_deco_mgr_get_toplevel_decoration(client, NULL, 0, s->xdg_toplevel);
@@ -898,6 +900,7 @@ static void check_title_bars(void) {
     wl_resource_destroy(s->xdg_toplevel);
     wl_resource_destroy(s->resource);
     drain_wire();
+    srv.wm_v2 = prev_v2;
     puts("PASS the desktop draws the title bar of each program");
 }
 

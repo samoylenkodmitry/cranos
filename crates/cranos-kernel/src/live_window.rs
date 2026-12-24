@@ -2650,7 +2650,8 @@ fn V2GuestWindowFrame(
     let setup = WindowSetup::new(move |config| {
         let sh_res = Rc::clone(&sh_res);
         let config = config
-            .with_shadow(!is_overlay && !maximized && !fullscreen)
+            // The shadow that a program draws around its menu is outside of the picture.
+            .with_shadow(!maximized && !fullscreen)
             .with_resizable(can_resize)
             .with_min_size(least.0, least.1)
             .on_moved(move |sx, sy| {
@@ -2665,7 +2666,7 @@ fn V2GuestWindowFrame(
                 request_v2_window_close(hid);
             });
         if is_overlay {
-            // A menu of a guest draws its own shape.
+            // A menu can have clear corners.
             config.with_transparent(true).with_level(WindowLevel::AlwaysOnTop)
         } else {
             config

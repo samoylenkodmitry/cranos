@@ -7168,12 +7168,18 @@ fn kernel_main(
         if let Some(msg) = svm_uefi::take_temp_disk_fatal_notice()
             .or_else(svm_uefi::take_error_toast)
             .or_else(cranpose_services_host::take_toast)
-            .or_else(zygote_bridge::take_notice)
             .or_else(|| {
-                if !check_windows_notices || !shared.borrow().desktop.toast_text.is_empty() {
+                // Each notice stays for the time of one toast. The next one waits.
+                if !shared.borrow().desktop.toast_text.is_empty() {
                     return None;
                 }
-                // Drain one notice per toast interval. An empty queue sleeps until its next change.
+                if let Some(notice) = zygote_bridge::take_notice() {
+                    return Some(notice);
+                }
+                if !check_windows_notices {
+                    return None;
+                }
+                // An empty queue sleeps until its next change.
                 let notice = win_agent_host::take_launch_failure_notice();
                 check_windows_notices = notice.is_some();
                 notice

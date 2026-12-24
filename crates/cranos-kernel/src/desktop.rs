@@ -384,8 +384,6 @@ pub struct DesktopState {
     pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
     next_open_gen: u64,
-    last_title_click_ns: u64,
-    last_title_click_app: Option<AppId>,
 }
 
 fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
@@ -473,8 +471,6 @@ impl DesktopState {
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             next_open_gen: 1,
-            last_title_click_ns: 0,
-            last_title_click_app: None,
         }
     }
 
@@ -945,14 +941,6 @@ impl DesktopState {
         win.rect.w = nw;
         win.rect.h = nh;
         true
-    }
-
-    pub fn record_title_click_is_double(&mut self, id: AppId, now_ns: u64) -> bool {
-        let is_dbl = self.last_title_click_app == Some(id)
-            && now_ns.saturating_sub(self.last_title_click_ns) < 400_000_000;
-        self.last_title_click_app = Some(id);
-        self.last_title_click_ns = now_ns;
-        is_dbl
     }
 
     pub fn snap_zone_for(&self, sx: f32, sy: f32) -> Option<SnapZone> {

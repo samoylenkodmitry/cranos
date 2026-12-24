@@ -9,9 +9,9 @@ use cranos_shell::controls::{Action, IconButton};
 use cranos_shell::icons::Symbol;
 use cranos_shell::theme::palette;
 use cranpose::{WindowModifierExt, key, prelude::*, rememberWindowStateAt};
-use cranpose_foundation::PointerButton;
 use cranpose_ui::{Point, Size};
 
+use crate::app_window::on_double_press;
 use crate::desktop::{APP_COUNT, AppId, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
@@ -70,30 +70,12 @@ fn title_drag(
     }
     if floating {
         let shared = Rc::clone(shared);
-        drag = drag.pointer_input(id, move |scope| {
-            let shared = Rc::clone(&shared);
-            async move {
-                scope
-                    .await_pointer_event_scope(|events| async move {
-                        loop {
-                            let ev = events.await_pointer_event().await;
-                            if ev.kind == PointerEventKind::Down
-                                && ev.buttons.contains(PointerButton::Primary)
-                            {
-                                if !current() {
-                                    break;
-                                }
-                                let now = crate::cpu::now_nanos();
-                                let mut s = shared.borrow_mut();
-                                if s.desktop.record_title_click_is_double(id, now) {
-                                    s.actions.push(UiAction::WinMaximize(id));
-                                }
-                            }
-                        }
-                    })
-                    .await;
+        let zoom = move || {
+            if current() {
+                shared.borrow_mut().actions.push(UiAction::WinMaximize(id));
             }
-        });
+        };
+        drag = on_double_press(drag, id.index() as u64, Rc::new(zoom));
     }
     drag
 }

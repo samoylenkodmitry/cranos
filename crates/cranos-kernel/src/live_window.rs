@@ -2943,6 +2943,12 @@ pub fn focus_surface(target_surface: u64) -> bool {
     true
 }
 
+/// Shows the guest of this surface. See [`focus_live_surface`].
+pub fn focus_session(surface: u64) -> bool {
+    let binding = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+    binding.is_some_and(focus_live_surface)
+}
+
 /// Metadata for one live Linux or remote window surface, keyed by its monotonic [`Binding`].
 #[derive(Clone, Debug)]
 pub struct LiveSurfaceInfo {

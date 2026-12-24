@@ -24,9 +24,9 @@ use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, PLACE, POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
-    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -666,6 +666,8 @@ struct V2HostWindow {
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
+    /// Place of the picture and size of the work area that the program knows.
+    told_place: Option<((i32, i32), (u32, u32))>,
     window_state: Option<cranpose::WindowState>,
 }
 
@@ -686,6 +688,13 @@ impl V2HostWindow {
         } else {
             (self.rect.x, TOP_BAR_H + self.rect.y)
         }
+    }
+
+    /// Place of the picture of the program in the work area. The program counts the place of a menu
+    /// from here.
+    fn picture_pos(&self) -> (f32, f32) {
+        let (x, y) = self.screen_pos();
+        (x, y - TOP_BAR_H + self.bar())
     }
 
     /// Smallest size of the window. The three lights and a short title fit into the title bar.
@@ -2342,6 +2351,7 @@ fn sync_v2_windows(
                 .parent_host_id
                 .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid));
             let parent_rect = parent.map(|w| w.rect);
+            let parent_picture = parent.map(V2HostWindow::picture_pos);
             let minimized = parent.is_some_and(|w| w.minimized);
 
             if let Some(idx) = existing {
@@ -2367,11 +2377,11 @@ fn sync_v2_windows(
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 hw.grab_input = sn.grab_input;
                 if is_overlay
-                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
                 {
                     let clamped = LogicalRect {
-                        x: pr.x as i32 + anc.x,
-                        y: pr.y as i32 + anc.y,
+                        x: px as i32 + anc.x,
+                        y: py as i32 + anc.y,
                         w: sn.front.as_ref().map_or(anc.w, |f| f.geom_w).max(1),
                         h: sn.front.as_ref().map_or(anc.h, |f| f.geom_h).max(1),
                     }
@@ -2429,15 +2439,16 @@ fn sync_v2_windows(
                     frame_geom_w: fw,
                     frame_geom_h: fh,
                     last_sent_resize: (0, 0),
+                    told_place: None,
                     window_state: None,
                 };
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 if is_overlay
-                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                    && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
                 {
                     let clamped = LogicalRect {
-                        x: pr.x as i32 + anc.x,
-                        y: pr.y as i32 + anc.y,
+                        x: px as i32 + anc.x,
+                        y: py as i32 + anc.y,
                         w: fw.max(anc.w).max(1),
                         h: fh.max(anc.h).max(1),
                     }
@@ -2591,8 +2602,26 @@ fn sync_v2_windows(
             }
         }
     }
+    tell_v2_places((work_w as u32, work_h as u32));
 
     changed
+}
+
+/// Tells each program the new places of its windows. A program without them opens a menu of a large
+/// window at a wrong place. Windows places its menus itself and ignores this event.
+fn tell_v2_places(work: (u32, u32)) {
+    let mut moved = Vec::new();
+    for w in &mut V2_HOST_WINDOWS.lock().windows {
+        let (x, y) = w.picture_pos();
+        let place = Some(((x as i32, y as i32), work));
+        if w.told_place != place && !w.is_overlay() {
+            w.told_place = place;
+            moved.push((w.host_id, place_event((x as i32, y as i32), work)));
+        }
+    }
+    for (host_id, (a, b, work)) in moved {
+        let _ = push_v2_event_by_host_id(host_id, PLACE, a, b, work);
+    }
 }
 
 /// Renders every mapped Wire ABI v2 guest window as an independent CranOS floating/CSD/popup window.

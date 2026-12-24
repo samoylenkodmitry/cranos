@@ -2098,7 +2098,7 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
                 nic_name,
                 up,
                 mbps,
@@ -2144,7 +2144,8 @@ impl NetStack {
                 self.receive.late_syns,
                 self.receive.overlaps,
                 self.receive.gaps,
-                self.receive.full
+                self.receive.full,
+                crate::memory_check::report().json()
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && (path_base == "/kvm" || path_base == "/ui") {

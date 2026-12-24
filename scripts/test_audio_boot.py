@@ -71,6 +71,9 @@ def exercise(port, capture, phase):
         time.sleep(0.5)
         app("stop", restored)
         time.sleep(0.4)
+        # A failure of the recording needs the cause of each gap. The end of a stream counts too.
+        for gap in d.get("/audio")["gaps"]:
+            print(f"gap {json.dumps(gap)}", flush=True)
         return
     if phase == "unavailable":
         color("unavailable", bytes.fromhex("00ffff"), run)
@@ -133,7 +136,8 @@ def inspect(path):
         restored = [i for i, (_, _, c) in enumerate(levels) if c > 1000]
         assert len(mixed) >= 48 and len(restored) >= 6, (mixed, restored)
         assert all(a > 900 and b < 300 for a, b, _ in levels[:5]), levels[:5]
-        assert all(min(a, b) > 900 for a, b, _ in levels[mixed[0]+1:mixed[-1]]), mixed
+        weak = {i: levels[i][:2] for i in range(mixed[0] + 1, mixed[-1]) if min(levels[i][:2]) <= 900}
+        assert not weak, f"level of 480 and 960 Hz in blocks of 50 ms after {active[0] / 48000:.2f} s: {weak}"
         solo = levels[mixed[-1]+2:mixed[-1]+8]
         assert len(solo) == 6 and all(a > 1000 and b < 200 for a, b, _ in solo), solo
         assert any(max(row) < 10 for row in levels[mixed[-1]:restored[0]])

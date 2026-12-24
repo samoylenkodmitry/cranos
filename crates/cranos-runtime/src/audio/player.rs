@@ -4,6 +4,7 @@
 //! that enter the speaker buffer.
 use super::{
     AudioConfig, FRAME_BYTES, PACKET_BYTES, RATE,
+    gaps::Moment,
     mixer::{CAPACITY, Cursor, GUARD, Mixer, RESERVE, Source},
 };
 use alloc::collections::VecDeque;
@@ -15,8 +16,18 @@ const QUEUE_FRAMES: usize = CAPACITY / FRAME_BYTES;
 pub const STALL_NS: u64 = 250_000_000;
 /// The clock runs through short gaps of a client with bursty output.
 const PARK_NS: u64 = 200_000_000;
+/// A device can fill its own buffer at its start. It has done so after this time.
+const WARM_NS: u64 = 500_000_000;
 
 pub type Frame = [i16; 2];
+
+const fn nanos(frames: u64) -> u64 {
+    frames * 1_000_000_000 / RATE as u64
+}
+
+const fn frames(nanos: u64) -> u64 {
+    (nanos as u128 * RATE as u128 / 1_000_000_000) as u64
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -62,6 +73,14 @@ pub struct Player {
     polled_ns: u64,
     /// The time of the last step with a new device position.
     moved_ns: u64,
+    /// The start of the device and the frames that it took since then.
+    started_ns: u64,
+    played: u64,
+    /// The frames that the device took beyond the nominal rate in the first half second after its last
+    /// start. They are missing in the lead from then on. A later value would also contain the difference
+    /// of the two clocks.
+    pub start_ahead: Option<i64>,
+    measured: bool,
     /// The real time up to which a route without speakers consumed the queues.
     drained_ns: u64,
     idle_since: Option<u64>,
@@ -80,6 +99,10 @@ impl Player {
             },
             polled_ns: 0,
             moved_ns: 0,
+            started_ns: 0,
+            played: 0,
+            start_ahead: None,
+            measured: false,
             drained_ns: 0,
             idle_since: None,
             flush: false,
@@ -120,13 +143,32 @@ impl Player {
         self.drained_ns = 0;
         let size = buffer.len();
         if let Some(position) = position {
-            if now.saturating_sub(self.polled_ns) >= size as u64 * 1_000_000_000 / RATE as u64 {
+            let elapsed = now.saturating_sub(self.polled_ns);
+            // The device plays these frames before a refill comes too late.
+            let spare = self.cursor.queued.saturating_sub(GUARD) as u64;
+            let mut moment = Moment {
+                now,
+                since_step_ns: Some(elapsed),
+                lead: Some(0),
+                device_ahead: None,
+            };
+            if elapsed >= nanos(size as u64) {
                 // The position is ambiguous after a whole lap.
-                self.mixer.starved();
+                self.mixer.moment = moment;
+                self.mixer.starved(self.polled_ns + nanos(spare));
                 return Action::Stop;
             }
             let old = self.cursor.position;
             let played = self.cursor.advance(position, size);
+            self.played += played as u64;
+            moment.lead = Some(self.cursor.queued);
+            let nominal = frames(now.saturating_sub(self.started_ns));
+            moment.device_ahead = Some(self.played as i64 - nominal as i64);
+            if !self.measured && now.saturating_sub(self.started_ns) >= WARM_NS {
+                self.measured = true;
+                self.start_ahead = moment.device_ahead;
+            }
+            self.mixer.moment = moment;
             if played != 0 {
                 self.moved_ns = now;
             } else if now.saturating_sub(self.moved_ns) >= STALL_NS {
@@ -134,7 +176,9 @@ impl Player {
             }
             if self.cursor.queued < GUARD {
                 // Restore the whole lead with one gap instead of many short ones.
-                self.mixer.starved();
+                // The device can run faster than the clock, so use its own frames.
+                let empty_ns = self.polled_ns + elapsed * spare / played.max(1) as u64;
+                self.mixer.starved(empty_ns);
                 self.cursor.queued = 0;
             }
             let first = played.min(size - old);
@@ -154,7 +198,11 @@ impl Player {
             }
             buffer.fill([0; 2]);
             self.cursor = Cursor::default();
+            self.mixer.moment = Moment::without_device(now);
             self.moved_ns = now;
+            self.started_ns = now;
+            self.played = 0;
+            self.measured = false;
         }
         self.polled_ns = now;
         if core::mem::take(&mut self.flush) {
@@ -197,6 +245,7 @@ impl Player {
     /// Consume the queues in real time without a device clock.
     fn drain(&mut self, now: u64, route: Route) {
         self.peak = 0;
+        self.mixer.moment = Moment::without_device(now);
         // The headset keeps its own reserve.
         self.mixer.admit(now, 0);
         if self.mixer.pending() == 0 {

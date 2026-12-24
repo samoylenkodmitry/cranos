@@ -1719,3 +1719,21 @@ pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
     out.sort_by(|a, b| a.image.cmp(&b.image));
     out
 }
+
+/// Reads the file `name` in the folder `apps` of a container image. Returns `None` for an image
+/// without this file. The file has at most 256 KiB.
+pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut file = crate::svm_mmio::GuestDiskFile::Ext4(OpenFile::open(disk_path)?);
+    let broken = || String::from("cannot read the installed image");
+    let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
+    let mut ino = ROOT_INO;
+    for part in ["apps", name] {
+        let entries = nested_list_dir(&mut file, &sb, ino).ok_or_else(broken)?;
+        let Some((_, found)) = entries.into_iter().find(|(entry, _)| entry == part) else {
+            return Ok(None);
+        };
+        ino = found;
+    }
+    let inode = nested_read_inode(&mut file, &sb, ino).filter(Inode::is_regular).ok_or_else(broken)?;
+    nested_read_bytes(&mut file, &sb, &inode).ok_or_else(broken).map(Some)
+}

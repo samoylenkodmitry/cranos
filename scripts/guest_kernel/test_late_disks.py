@@ -31,7 +31,7 @@ def start_disk(tmp):
 
 
 def disk(path, name):
-    tree = path.with_suffix(".tree")
+    tree = path.with_name(path.name + ".tree")
     tree.mkdir()
     (tree / "name").write_text(name)
     with path.open("wb") as out:

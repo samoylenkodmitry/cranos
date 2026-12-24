@@ -211,8 +211,9 @@ fn write_folder(folder: &str, data: &[u8]) {
     }
 }
 
-/// Each file has a whole chain of its own, and each name in a folder is there once.
-fn check_filesystem() {
+/// Each file has a whole chain of its own, and each name in a folder is there once. Returns the
+/// number of clusters that belong to no file.
+fn check_filesystem() -> usize {
     let table = |copy: usize| bytes((RESERVED + copy * FAT_SECTORS) * SECTOR, FAT_SECTORS * SECTOR);
     assert!(table(0) == table(1), "the copies of the table are different");
     let mut used = BTreeSet::new();
@@ -248,11 +249,13 @@ fn check_filesystem() {
             }
         }
     }
+    let in_use = table(0)[8..(CLUSTERS + 2) * 4].chunks(4).filter(|entry| number(entry) != 0).count();
+    in_use - used.len()
 }
 
 /// The filesystem is right, and no cluster is lost. A program of another project agrees.
 fn check_all() {
-    check_filesystem();
+    assert_eq!(check_filesystem(), 0, "clusters without a file");
     let Some(fsck) = ["/usr/sbin/fsck.fat", "/usr/bin/fsck.fat"].into_iter().find(|path| std::path::Path::new(path).exists())
     else {
         assert!(std::env::var_os("CI").is_none(), "the CI needs dosfstools");
@@ -347,20 +350,25 @@ fn cut_everywhere(change: impl Fn() -> Result<(), &'static str>, check: impl Fn(
 }
 
 /// Makes a folder as older versions of CranOS left it. The end mark stays in the first cluster when
-/// the folder grows. Then each save of a new long name adds an entry that nobody can read.
+/// the folder grows. Then each save of a new long name adds an entry that nobody can read. Only the
+/// last save of a name has the contents that `check_files` expects.
 fn old_folder(cluster_sectors: usize, saves: &[usize]) -> (MutexGuard<'static, ()>, usize) {
     let guard = format(cluster_sectors);
     let slots = cluster_sectors * SECTOR / 32;
     let visible = (slots - 2) / 5;
     fill(visible);
+    let version = |i: usize| {
+        let old = saves[i + 1..].contains(&saves[i]);
+        contents(saves[i] + if old { i + 1 } else { 0 }, if old { 3000 } else { 700 })
+    };
     // The first name after the growth.
-    save(&path(saves[0]), &contents(saves[0], 700)).unwrap();
+    save(&path(saves[0]), &version(0)).unwrap();
     let mut data = folder_bytes("EFI");
     data[(2 + visible * 5) * 32..slots * 32].fill(0);
     // The older writer did not know the short names of the hidden files.
     for (i, number) in saves.iter().enumerate().skip(1) {
         fat32::ensure_dir("/esp/OLD").unwrap();
-        save(&path(*number).replace("EFI", "OLD"), &contents(*number, 700)).unwrap();
+        save(&path(*number).replace("EFI", "OLD"), &version(i)).unwrap();
         let mut other = folder_bytes("OLD");
         data[(slots + i * 5) * 32..][..5 * 32].copy_from_slice(&other[2 * 32..7 * 32]);
         other[2 * 32..].fill(0);
@@ -519,10 +527,39 @@ fn unknown_bytes_after_the_end_of_a_folder_stay() {
 }
 
 #[test]
+fn an_unclear_folder_of_an_older_version_stays() {
+    // A visible file has the name of a hidden file.
+    let (guard, _) = old_folder(8, &[90, 91]);
+    let mut data = folder_bytes("EFI");
+    let visible = data[64..64 + 5 * 32].to_vec();
+    data.copy_within(133 * 32..138 * 32, 64);
+    data[133 * 32..138 * 32].copy_from_slice(&visible);
+    data.copy_within(64..64 + 4 * 32, 133 * 32);
+    write_folder("EFI", &data);
+    assert!(save(&path(92), b"new").is_err());
+    assert!(folder_bytes("EFI") == data);
+    drop(guard);
+    // Two hidden folders have the same name, and the first one has a file.
+    let (_guard, _) = old_folder(8, &[90]);
+    let mut data = folder_bytes("EFI");
+    for i in 0..2 {
+        fat32::ensure_dir("/esp/OLD/a folder with a long name").unwrap();
+        save("/esp/OLD/a folder with a long name/file", b"one").unwrap();
+        let mut other = folder_bytes("OLD");
+        data[(133 + i * 3) * 32..][..3 * 32].copy_from_slice(&other[64..64 + 96]);
+        other[64..].fill(0);
+        write_folder("OLD", &other);
+    }
+    write_folder("EFI", &data);
+    assert!(save(&path(92), b"new").is_err());
+    assert!(folder_bytes("EFI") == data);
+}
+
+#[test]
 fn hidden_folders_and_empty_files_come_back() {
     let (_guard, visible) = old_folder(8, &[90, 91]);
     let empty = |i| format!("/esp/EFI/an empty file with a long name, {i}.txt");
-    // Save an empty file and a folder twice after the end mark.
+    // Add three empty files, three copies of another one and three copies of a folder.
     let mut data = folder_bytes("EFI");
     let mut at = (128 + 10) * 32;
     for i in 0..3 {
@@ -552,7 +589,16 @@ fn hidden_folders_and_empty_files_come_back() {
 #[test]
 fn a_save_changes_only_its_own_folder() {
     let (_guard, _) = old_folder(8, &[90, 91]);
+    // One of the visible files becomes a folder. The save goes through the old folder.
+    fat32::ensure_dir("/esp/OLD/SUB").unwrap();
+    let mut data = folder_bytes("EFI");
+    data[64..5 * 32].chunks_mut(32).for_each(|entry| entry[0] = 0xE5);
+    data[6 * 32..7 * 32].copy_from_slice(&folder_bytes("OLD")[64..96]);
+    data[5 * 32] = 0xE5;
+    write_folder("EFI", &data);
     let folder = folder_bytes("EFI");
+    fat32::ensure_dir("/esp/EFI/SUB").unwrap();
+    fat32::write_file_verified("/esp/EFI/SUB/a new file with a long name.txt", b"new", 1 << 20, 0).unwrap();
     fat32::ensure_dir("/esp/OTHER").unwrap();
     save("/esp/OTHER/a new file with a long name.txt", b"new").unwrap();
     assert!(read("/esp/OTHER/a new file with a long name.txt").is_some());

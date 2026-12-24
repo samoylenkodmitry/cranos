@@ -608,7 +608,9 @@ impl Fat32Volume {
         let mut clusters: Vec<_> = visible.iter().map(|file| file.first_cluster).filter(|at| *at != 0).collect();
         let mut copies = Vec::new();
         for (i, file) in files.iter().enumerate() {
-            if !self.has_whole_chain(file) || clusters.contains(&file.first_cluster) {
+            let same = |other: &FatDirEntry| other.name.eq_ignore_ascii_case(&file.name);
+            // Nothing shows which one is newer when a visible file has the same name.
+            if visible.iter().any(same) || !self.has_whole_chain(file) || clusters.contains(&file.first_cluster) {
                 return Ok(None);
             }
             if file.first_cluster != 0 {
@@ -617,8 +619,7 @@ impl Fat32Volume {
             let at = file.entry_disk_byte as usize;
             let parts = data[..at].rchunks(32).take_while(|entry| entry[0] != DELETED && entry[11] == LONG_NAME);
             let start = at - parts.count() * 32;
-            let same = |other: &FatDirEntry| other.name.eq_ignore_ascii_case(&file.name);
-            if visible.iter().chain(&files[i + 1..]).any(same) {
+            if files[i + 1..].iter().any(same) {
                 if !file.is_dir {
                     copies.push(file.clone());
                 } else if self.has_files(file.first_cluster, 8)? {
@@ -672,11 +673,13 @@ impl Fat32Volume {
     }
 
     fn ensure_subdir(&self, parent_cluster: u32, dir_name: &str) -> Result<u32, &'static str> {
-        let entries = self.open_folder(parent_cluster)?;
-        if let Some(existing) = entries
-            .into_iter()
-            .find(|e| e.name.eq_ignore_ascii_case(dir_name))
-        {
+        let find = |entries: Vec<FatDirEntry>| entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(dir_name));
+        // A save goes through this folder. Change it only when the name is not there.
+        let mut existing = find(self.list_dir_cluster(parent_cluster)?);
+        if existing.is_none() {
+            existing = find(self.open_folder(parent_cluster)?);
+        }
+        if let Some(existing) = existing {
             if !existing.is_dir {
                 return Err("path component is not a directory");
             }

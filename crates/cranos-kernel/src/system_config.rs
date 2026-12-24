@@ -418,13 +418,26 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
     StorageSnapshot {
         disks,
         volumes,
-        discovered_images: ext4::discover_container_images(),
+        discovered_images: container_images(),
         writable_volumes: fat32::data_volume_infos(),
         esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
         captures_root: crate::vr_captures::active_storage_root(),
         shares: share_folders(),
     }
+}
+
+/// The images that a person copied to the disk and the images of the App Installer.
+fn container_images() -> Vec<DiscoveredContainerImage> {
+    let mut images = ext4::discover_container_images();
+    for entry in live_window::catalog().iter() {
+        if images.iter().all(|known| known.image != entry.image())
+            && let Ok(Some(found)) = ext4::inspect_installed_image(entry.image())
+        {
+            images.push(found);
+        }
+    }
+    images
 }
 
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)

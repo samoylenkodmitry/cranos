@@ -102,6 +102,9 @@ static int program(int holds_card) {
     return 0;
 }
 
+/* The display server draws with the card and gives it back. */
+static int g_display_card = -1;
+
 static void on_display(int number) {
     if (number == SIGHUP) {
         g_seen->shown = 1;
@@ -111,6 +114,7 @@ static void on_display(int number) {
         g_seen->attached = 1;
         return;
     }
+    (void)close(g_display_card);
     g_seen->detached = 1;
     int fd = open("/tmp/cranos-venus-detached", O_WRONLY | O_CREAT, 0666);
     if (fd >= 0) close(fd);
@@ -139,6 +143,7 @@ static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t an
     int table = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
     pid_t display = fork();
     if (display == 0) {
+        g_display_card = open(files[1], O_RDONLY);
         for (;;) pause();
     }
     assert(table >= 0 && !close(table));

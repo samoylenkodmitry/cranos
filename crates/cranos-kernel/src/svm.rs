@@ -5783,6 +5783,9 @@ pub async fn run_installed_with_handoff(
             Err(why) => {
                 crate::kprintln!("[kept-card] '{app_key}' starts new: {why}");
                 crate::vm_snapshot_host::tell_lost_card(&app_key);
+                if crate::session_end::is_active() {
+                    return Err(why);
+                }
                 app_snap_candidate = None;
             }
         }

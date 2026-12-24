@@ -168,6 +168,11 @@ impl Storage for Live {
 
 /// Facts for the rules about one partition.
 fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
+    // One lock for both facts. A second `lock()` in the same expression would wait for the first one.
+    let (linux_sleeps, windows) = {
+        let leases = bridge::LEASES.lock();
+        (leases.linux_is_asleep, leases.closed_by_windows(&part.vol))
+    };
     Partition {
         fs: rules::kind_of(&part.fs),
         boot: part.esp,
@@ -177,7 +182,8 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
         service_keeps_inside: bridge::requests_stay_inside(&part.vol),
-        linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
+        linux_sleeps,
+        windows,
     }
 }
 
@@ -204,26 +210,12 @@ fn volumes(sleep: bool) -> Vec<Volume> {
             Volume {
                 access: rules::access(facts(&part, ready)),
                 mounted,
-                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
+                hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { crate::ntfs::hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
                 name: part.vol,
                 fs,
             }
         })
         .collect()
-}
-
-/// Reads the start of the hibernation file with the reader of CranOS.
-fn hiberfile(disk: usize, part: usize) -> Hiberfile {
-    let Some(index) = crate::ntfs::volume_at(disk, part) else { return Hiberfile::Unknown };
-    let root = format!("/ntfs{index}/");
-    let Ok(entries) = crate::ntfs::list_dir(&root) else { return Hiberfile::Unknown };
-    let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(rules::HIBERFILE)) else {
-        return Hiberfile::Missing;
-    };
-    match crate::ntfs::read_file_range(&format!("{root}{}", entry.name), 0, rules::HIBERFILE_BYTES) {
-        Ok((start, size)) => Hiberfile::Found(size, start),
-        Err(_) => Hiberfile::Unknown,
-    }
 }
 
 /// Files and folders that a setting names or a running program uses.

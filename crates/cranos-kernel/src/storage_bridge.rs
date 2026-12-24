@@ -33,6 +33,7 @@ use cranos_runtime::vfs_bridge::{
     OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
     unpack_readdir_page,
 };
+use cranos_runtime::windows_disk::WindowsDisk;
 
 use crate::blk_channel::{ApBlkChannel, Bytes, Reply, Request};
 use crate::file_claim::Opening;
@@ -482,6 +483,24 @@ pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<Leas
     (generation, slots)
 }
 
+/// Finds the NTFS volumes that Windows left open, before the service mounts them. The service opens
+/// them for reading.
+fn look_at_windows() {
+    let parts = LEASES.lock().snapshot();
+    let found: Vec<_> = parts
+        .into_iter()
+        .filter(|(part, _)| part.fs_kind == FsKind::Ntfs && part.writable_backing)
+        .map(|(part, _)| (part.vol_name, crate::ntfs::windows_disk(part.disk_idx, part.part_num, part.byte_start)))
+        .collect();
+    let mut leases = LEASES.lock();
+    if leases.windows != found {
+        for (vol, state) in found.iter().filter(|(_, state)| *state != WindowsDisk::Closed) {
+            crate::kprintln!("[storage] {vol} is {state:?}, so the service only reads there");
+        }
+        leases.windows = found;
+    }
+}
+
 /// Acquires exclusive single-owner partition leases for a new `storage-service` launch.
 pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
@@ -491,6 +510,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
         crate::kprintln!("[storage] {ASLEEP}");
         crate::zygote_bridge::set_notice(String::from(ASLEEP));
     }
+    look_at_windows();
     let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index < crate::block::inside_count());
     main_service().begin(generation, &slots);
     (generation, slots)
@@ -582,13 +602,24 @@ pub fn vol_file_map(
 
 /// Says why the service cannot write to this volume.
 pub fn why_read_only(vol: &str) -> String {
-    if LEASES.lock().linux_is_asleep {
+    let leases = LEASES.lock();
+    if leases.linux_is_asleep {
         return String::from(ASLEEP);
     }
     if sticks::is_stick(vol) {
         return String::from("CranOS only reads USB sticks.");
     }
+    if let Some(why) = leases.closed_by_windows(vol) {
+        return String::from(why);
+    }
     format!("The storage service cannot write to '{vol}'. Eject the disks and try again. An old STORAGE.CPO can be the reason too.")
+}
+
+/// Says why a program cannot have its home in this folder, when the service only reads there.
+pub fn why_home_is_closed(folder: &str) -> Option<String> {
+    let (vol, _) = parse_host_path(folder).ok()?.service_path()?;
+    let (_, writes) = active_service_vol(&vol)?;
+    (!writes).then(|| why_read_only(&vol))
 }
 
 /// Returns true when the running service follows no link that a guest made.

@@ -452,6 +452,7 @@ jobs:
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py
@@ -509,8 +510,9 @@ jobs:
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py
           python3 scripts/linux_app/test_launch.py
-          # A test runs the dynamic loader in a package root of its own.
+          # Two tests use mounts or a root of their own.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          python3 scripts/linux_app/test_script_commands.py
           python3 scripts/linux_app/test_arch_pkg.py
           python3 scripts/linux_app/test_program_icon.py
           python3 scripts/linux_app/test_image_packages.py

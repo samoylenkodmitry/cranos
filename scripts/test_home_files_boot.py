@@ -85,7 +85,8 @@ read_note() {
   exec 5<>kept 6<>draft
   put 5 "new text"; sync kept
   echo "new text" >note.new; sync note.new; mv note.new note; sync .
-  read_note & reader=$!
+  # An error stays until no process has the file open.
+  read_note 5>&- 6>&- & reader=$!
   crash
   try kept-in-gap put 5 "more"; try kept-saved sync kept
   step first; after second
@@ -96,8 +97,8 @@ read_note() {
   crash
   try draft-write put 6 "tail"; try draft-saved sync draft
   try swap-write put 7 "tail"; try swap-saved sync swap
-  show draft; show swap
   exec 6>&- 7>&-
+  show swap
   exec 6<>draft
   try draft-again put 6 "again"; try draft-again-saved sync draft
   show draft

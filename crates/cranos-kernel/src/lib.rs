@@ -6047,7 +6047,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if !temporary && entry.is_some_and(live_window::open_after_close) {
+                    if entry.is_some_and(|app| live_window::open_after_close(app, temporary)) {
                         continue;
                     }
                     if !temporary
@@ -6075,7 +6075,7 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
                         s.notify();
-                    } else if live_window::open_after_close(idx) {
+                    } else if live_window::open_after_close(idx, false) {
                         let mut s = shared.borrow_mut();
                         s.desktop.close_popovers();
                         s.notify();

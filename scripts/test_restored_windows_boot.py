@@ -74,7 +74,7 @@ def comes_back(d, entry, count, prepare=None):
 
 def red_button(d, entry):
     """The red button of the last window keeps the program. Quit ends it."""
-    start_entry(d, entry, saved=True)
+    start_entry(d, entry)
     wait_windows(d, "all windows", lambda ws: len(ws) == 3)
     for left in (2, 1):
         d.press(window_id=min(windows(d)), tag="window:close")
@@ -88,14 +88,14 @@ def red_button(d, entry):
     # The person starts the program again at once. The program still saves then.
     d.press(window_id=min(windows(d)), tag="window:close")
     wait_windows(d, "the close", lambda ws: not ws)
-    start_entry(d, entry, saved=True)
+    start_entry(d, entry)
     wait_windows(d, "the window from the kept memory", lambda ws: len(ws) >= 1)
     time.sleep(3)
     assert titles(d) == before, ("the red button", before, titles(d))
     d.press(tag="bar:app")
     d.press(tag="menu:quit")
     wait_windows(d, "the end after Quit", lambda ws: not ws)
-    start_entry(d, entry, saved=True)
+    start_entry(d, entry)
     wait_windows(d, "all windows of a new start", lambda ws: len(ws) == 3)
     d.press(tag="bar:app")
     d.press(tag="menu:quit")

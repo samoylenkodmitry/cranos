@@ -128,8 +128,9 @@ impl Corners {
             return if x == 0 || y == 0 { 1.0 } else { 0.0 };
         }
         let (dx, dy) = ((r - x) as f32 - 0.5, (r - y) as f32 - 0.5);
-        let out = r as f32 - libm::sqrtf(dx * dx + dy * dy);
-        (out + 0.5).clamp(0.0, 1.0) - (out - 0.5).clamp(0.0, 1.0)
+        // Distance from the middle of the line. Cranpose uses the same smooth step.
+        let far = (r as f32 - libm::sqrtf(dx * dx + dy * dy) - 0.5).abs().min(1.0);
+        1.0 - far * far * (3.0 - 2.0 * far)
     }
 }
 

@@ -188,7 +188,10 @@ impl NvmeController {
 
     /// Admin commands change no recovery state. They wait for a working controller.
     pub(super) fn admin_ready(&mut self) -> bool {
-        self.recovery.is_ready() && self.admin_q.prepare().is_ok()
+        self.recovery.is_ready()
+            && !self.is_recovering()
+            && !self.background.has_admin()
+            && self.admin_q.prepare().is_ok()
     }
 
     pub(super) fn epoch(&self) -> Epoch {
@@ -207,6 +210,16 @@ impl NvmeController {
 
     pub(super) fn command_started(&mut self, now: u64) {
         self.next_check = now + SECOND / 100;
+    }
+
+    /// Tightens the status-check schedule for an admin command without delaying an active I/O check.
+    pub(super) fn admin_command_started(&mut self, now: u64) {
+        self.next_check = self.next_check.min(now + SECOND / 100);
+    }
+
+    /// Forces the next `recover()` step to re-check controller status immediately.
+    pub(super) fn check_now(&mut self) {
+        self.next_check = 0;
     }
 
     /// Advances the recovery by one step. No call waits. No command may be in flight.
@@ -278,7 +291,7 @@ impl Controller for NvmeController {
     }
 
     fn abort(&mut self, cid: u16) -> bool {
-        if self.admin_q.prepare().is_err() {
+        if self.background.has_admin() || self.admin_q.prepare().is_err() {
             return false;
         }
         let mut cmd = NvmeCmd::ZERO;

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
+use crate::read_later::read_later;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save};
 use cranos_runtime::npt_plan::PAGE_2M;
@@ -560,6 +561,10 @@ async fn load_checked(
         None => {
             // Nobody deletes this file. A program with a home could continue from it again and again.
             let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
+            // Almost no computer has this file. It comes from a developer.
+            if read_later(|| crate::ext4::OpenFile::open(&path).is_err()).await {
+                return None;
+            }
             LiveVmSnapshot::from_disk_file(&path, accept).ok()?
         }
     };

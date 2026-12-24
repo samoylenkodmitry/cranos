@@ -1051,22 +1051,8 @@ pub fn stats_json() -> String {
 }
 
 async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
-    use crate::fat32;
-    for _ in 0..3 {
-        let revision = fat32::settled().await;
-        let result = async {
-            let mut dir = fat32::Snapshot::open("/esp/EFI/cranos").await?;
-            dir.file(elf_name, WORKER_IMAGE_LIMIT).await
-        }
-        .await;
-        if revision != fat32::revision() {
-            continue;
-        }
-        return result.map_err(|e| format!("cannot read /esp/EFI/cranos/{elf_name}: {e}"));
-    }
-    Err(format!(
-        "cannot read /esp/EFI/cranos/{elf_name}: FAT revision changed during load"
-    ))
+    let path = format!("/esp/EFI/cranos/{elf_name}");
+    crate::fat32::read_complete_later(&path, WORKER_IMAGE_LIMIT).await.map_err(|e| format!("cannot read {path}: {e}"))
 }
 
 enum WorkerSource {

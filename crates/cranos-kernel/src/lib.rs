@@ -3847,10 +3847,6 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
                         .unwrap_or(true);
-                    let background = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("background").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
                     let title = parsed
                         .as_ref()
                         .and_then(|v| v.get("title").and_then(|x| x.as_str()))
@@ -3887,22 +3883,10 @@ fn kernel_main(
                         backing_override: None,
                         container_label: None,
                     };
-                    let reply = if background {
-                        match svm_uefi::spawn_background(cfg) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
-                    } else {
-                        match cranos_runtime::drive(
-                            Box::pin(svm_uefi::boot_uefi_vm_http(cfg)),
-                            || {
-                                net::poll();
-                                Ok(())
-                            },
-                        ) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
+                    // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
+                    let reply = match svm_uefi::spawn_background(cfg) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                     };
                     net::finish_http_response(
                         conn_idx,

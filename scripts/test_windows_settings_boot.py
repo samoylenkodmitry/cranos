@@ -40,7 +40,7 @@ NONE = 0xFFFFFFFF
 LINE = re.compile(r"SETTINGS_PROBE disk=(\d+) mib=(\d+) shell=(\d+) explorer=(\d+) letter=(\d+) place=(\d+) "
                   r"update=(\d+) agent=(\d+)")
 CASES = {
-    "asleep": "sleeps",
+    "asleep": "not fully shut down",
     "open": "did not close this disk",
     "unsaved": "did not write all its settings",
     "empty": "no Windows",

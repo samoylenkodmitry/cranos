@@ -2190,9 +2190,8 @@ impl UefiDebugView<'_> {
 
 /// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
 ///
-/// Called from `POST /vm/uefi/boot` on BSP via `cranos_runtime::drive(...)` so the desktop,
-/// HTTP API, audio, and CranVR remain responsive during boot and interactive execution.
-pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
+/// [`spawn_background`] starts it, and [`poll`] runs it beside the desktop.
+async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let called_ns = cpu::now_nanos();
     let firmware_path = cfg.firmware_path.as_deref();
     let disk_spec = cfg.disk_spec.as_deref();

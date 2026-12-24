@@ -17,7 +17,7 @@ use crate::theme::{palette, radius, size, space, strong, text};
 pub const COLUMNS: usize = 6;
 const TILE_W: f32 = 108.0;
 /// Room for the icon and two lines of the name.
-const TILE_H: f32 = 106.0;
+const TILE_H: f32 = 110.0;
 const RESULT_H: f32 = 44.0;
 const SECTION_H: f32 = 30.0;
 const SEARCH_H: f32 = 56.0;

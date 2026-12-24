@@ -109,7 +109,7 @@ Limits: The check does not see memory that is in use. The firmware, the loader a
 
 A person can ask the offline model a question while using accelerated windows. This is a design requirement for native apps and for apps in containers. The order of launches must make no difference. CranOS must never save the last user of the card as a boot preference.
 
-The design gives one driver control of the display and the physical card. CranOS schedules work from each client. The model stays in CranOS. A container has its own graphics context. A stored container has no live GPU addresses. A restored app requests a fresh context.
+The design gives one driver control of the display and the physical card. The model stays in CranOS. Each container has its own graphics context.
 
 ```mermaid
 flowchart TD
@@ -121,7 +121,7 @@ flowchart TD
     Driver --> GPU["Physical GPU and display"]
 ```
 
-**Scheduling.** CranOS gives display deadlines priority. Inference can use the remaining time. The scheduler limits each compute batch so a long prompt cannot block the next frame. It pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
+**Scheduling.** The driver sets the time slices and priorities for its queues. The GPU divides execution time between them. CranOS protects frame deadlines by limiting the length and number of outstanding compute chains from the model. A long prompt can use spare capacity. CranOS pauses new submissions under load. The model resumes with its cache intact when the pressure drops. A pause never resets the card or closes a window.
 
 **Memory.** The driver reserves space for the display and active windows. The model uses spare memory for cached experts. It returns cold blocks after their last copy and compute fences complete. A loss of the model cache requires a separate recovery path. The host keeps the exact committed token IDs and the pending sample. It can rebuild attention and recurrent state in ordinary prefill batches. A replay never emits earlier text or executes a tool again. Cancellation discards the partial cache.
 
@@ -130,6 +130,12 @@ flowchart TD
 The native driver (`nvgpu.rs`, GSP-RM 570.144) runs supported GGUF models on the RTX 2070. CranOS already reserves separate desktop surfaces and uses the native GPU between inference batches. A Venus app currently needs the Linux graphics service. The service owns the card through AMD-Vi and runs the NVIDIA driver for Vulkan and NVENC. Its display path uses KMS. A PCI function reset on this Turing laptop can blank the panel until the next power-on. CranOS keeps that driver alive while it owns the display.
 
 The two drivers still take turns. The current service cannot run the native inference kernels. The default model session rebuilds on the CPU if it loses its GPU cache. It can return to an available native engine with a free model arena. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. The [session code](../crates/cranos-kernel/src/llm_session.rs) applies these rules to desktop chat and HTTP requests.
+
+### GPU state in a stored container
+
+A portable snapshot contains no live GPU addresses. CranOS can save a container for a later power-on only after every app releases its GPU objects. A running Venus app can exit or stop drawing if it loses those objects. A fresh context cannot restore them.
+
+The [graphics bridge](https://github.com/samoylenkodmitry/cranos/pull/533) can keep a worker and its Vulkan objects in the running graphics service after all commands and fences finish. CranOS can then associate the saved memory of one app with that worker. A single-use token identifies the exact copy and worker. The token expires when the worker exits or the service restarts. [Kernel integration](https://github.com/samoylenkodmitry/cranos/pull/547) tracks this same-session restore. The shared Linux and Windows base snapshots must remain independent of any worker.
 
 ### Next step for shared compute
 

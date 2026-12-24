@@ -8,11 +8,11 @@ CranOS boots from UEFI on x86_64 hardware into a native [Cranpose](https://githu
 
 **Each legacy app has a dedicated container or shares one with other apps.** CranOS gives each app its own windows. The same desktop controls apply to native and legacy apps. The design forbids special cases based on app names or window titles. Closing an editor leaves a viewer in the same container running.
 
-The design borrows the idea of Android's Zygote. CranOS should keep prewarmed Linux and Windows containers on disk. An empty container is ready for its first app. A launch reuses a compatible running container or creates an instance from stored state. The app then starts or resumes its saved session. The goal is an instant first launch even after a complete power-off.
+The design borrows the idea of Android's Zygote. CranOS should keep one booted Linux and one booted Windows on disk. Every app gets an isolated fork of that common system. An empty container is ready for its first app. A launch reuses a compatible running container or creates an instance from stored state. The app then starts or resumes its saved session. The goal is an instant first launch even after a complete power-off.
 
 The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
 
-The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today.
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today. An app from an image without a stored container still boots Linux.
 
 ```mermaid
 flowchart TB

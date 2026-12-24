@@ -13,6 +13,11 @@
  * With the argument "slow" the program opens one window with the title bar of the desktop. It
  * needs 700 ms for each answer to the desktop. The title shows the same numbers.
  *
+ * With "late" the program draws its title bar too. Its first picture has one point, like the
+ * placeholder of a program that waits for the graphics card. The real picture comes after 700 ms.
+ * "fills" does the same and asks for the whole desktop before. "tiny" stays with 40 x 30 points.
+ * "strip" comes back with the least size that it accepts.
+ *
  * With the argument "typing" the program opens one window and shows the typed text in its title and
  * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text.
  * A click looks like [click] or [ctrl+shift+click] and a turn of the wheel like [ctrl+wheel].
@@ -58,7 +63,7 @@ static struct xdg_wm_dialog_v1 *dialogs;
 static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
-static int own_bar, slow, keep, pointer_x, pointer_y;
+static int own_bar, slow, keep, late, fills, tiny, strip, pointer_x, pointer_y;
 static struct xkb_context *typing;
 static struct xkb_state *letters;
 static char text[80];
@@ -113,6 +118,7 @@ static void draw(struct twin *t) {
 
 static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial) {
     struct twin *t = data;
+    int first = !t->drawn;
     if (slow && t->drawn)
         usleep(700000);
     xdg_surface_ack_configure(xdg, serial);
@@ -122,8 +128,15 @@ static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial) 
             show_counts(t);
         draw(t);
         /* The next size can wait in the same queue. This picture must go out before it. */
-        if (slow)
+        if (slow || late)
             wl_display_flush(display);
+        if (late && first) {
+            usleep(700000);
+            t->width = 900;
+            t->height = 600;
+            show_counts(t);
+            draw(t);
+        }
     }
 }
 static const struct xdg_surface_listener xdg_listener = {.configure = xdg_configure};
@@ -192,6 +205,19 @@ static void open_window(struct twin *t, struct twin *owner) {
         t->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dialogs, t->toplevel);
         xdg_dialog_v1_set_modal(t->dialog);
         fix_size(t, 240, 160);
+    }
+    if (late)
+        t->width = t->height = 1;
+    if (fills)
+        xdg_toplevel_set_maximized(t->toplevel);
+    if (tiny) {
+        t->width = 40;
+        t->height = 30;
+    }
+    if (strip) {
+        t->width = 500;
+        t->height = 120;
+        xdg_toplevel_set_min_size(t->toplevel, t->width, t->height);
     }
     if (!own_bar) {
         /* The host draws the title bar of a window with server side decoration. */
@@ -412,7 +438,11 @@ static const struct wl_registry_listener registry_listener = {.global = global,
 
 int main(int argc, char **argv) {
     display = wl_display_connect(NULL);
-    own_bar = argc > 1 && !strcmp(argv[1], "own");
+    fills = argc > 1 && !strcmp(argv[1], "fills");
+    late = fills || (argc > 1 && !strcmp(argv[1], "late"));
+    tiny = argc > 1 && !strcmp(argv[1], "tiny");
+    strip = argc > 1 && !strcmp(argv[1], "strip");
+    own_bar = late || tiny || strip || (argc > 1 && !strcmp(argv[1], "own"));
     slow = argc > 1 && !strcmp(argv[1], "slow");
     typing = argc > 1 && !strcmp(argv[1], "typing") ? xkb_context_new(XKB_CONTEXT_NO_FLAGS) : NULL;
     keep = argc > 1 && !strcmp(argv[1], "keep");

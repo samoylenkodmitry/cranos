@@ -3,6 +3,8 @@
 import argparse
 import json
 from pathlib import Path
+import socket
+import struct
 import tempfile
 import time
 from urllib.parse import quote
@@ -15,7 +17,20 @@ from test_task_boot import probe
 NOTE = "The quick brown walrus reads the boot order.\n"
 
 
-def exercise(port, capture):
+def remote_ctrl_c(port):
+    """Press Ctrl and C at the remote screen (RFB 3.8) and let both go."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as screen:
+        for size, answer in ((12, b"RFB 003.008\n"), (2, b"\x01"), (4, b"\x01")):
+            assert len(screen.recv(size, socket.MSG_WAITALL)) == size
+            screen.sendall(answer)
+        *_, length = struct.unpack(">HH16xI", screen.recv(24, socket.MSG_WAITALL))
+        screen.recv(length, socket.MSG_WAITALL)
+        for down, key in ((1, 0xFFE3), (1, ord("c")), (0, ord("c")), (0, 0xFFE3)):
+            screen.sendall(struct.pack(">BBxxI", 4, down, key))
+        time.sleep(1)
+
+
+def exercise(port, screen_port, capture):
     client = CranosClient("127.0.0.1", port)
     d = Desktop(client, capture)
 
@@ -63,6 +78,16 @@ def exercise(port, capture):
     d.press(tag="files:up")
     wait(lambda: folders() == ["Boot Volume"], "up does not reach the disk")
     print("PASS A double click opens a folder, and the history goes both ways", flush=True)
+
+    # A click after a key with Ctrl is a plain click. With Ctrl two clicks open no folder.
+    for name, press in (("network", lambda: d.post("/input", dict(type="key", code="c", ctrl=True))),
+                        ("remote screen", lambda: remote_ctrl_c(screen_port))):
+        press()
+        open_row("EFI")
+        wait(lambda: folders() == ["Boot Volume", "EFI"], f"Ctrl stays down after a key of the {name}")
+        d.press(tag="files:up")
+        wait(lambda: folders() == ["Boot Volume"], "up does not reach the disk")
+        print(f"PASS Ctrl goes up after a key of the {name}", flush=True)
 
     # One click selects a file and shows its text. The arrow keys move the selection.
     open_row("EFI")
@@ -254,7 +279,11 @@ def main():
             capture = args.capture / name if args.capture else None
             if capture:
                 capture.mkdir(exist_ok=True)
-            probe(folder, folder / "esp.img", vga=vga, exercise=lambda port: exercise(port, capture))
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                screen = sock.getsockname()[1]
+            probe(folder, folder / "esp.img", vga=vga, remote_screen=screen,
+                  exercise=lambda port: exercise(port, screen, capture))
 
 
 if __name__ == "__main__":

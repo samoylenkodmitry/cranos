@@ -530,8 +530,8 @@ pub fn keep(copy: save::Copy) {
     save::start(copy);
 }
 
-/// The person can change the switch "Keep memory after a close" of a program at any time. The copies of
-/// a program with the switch off leave the RAM here and the disk soon.
+/// The person can change the switch "Keep programs after a close" of a container at any time. The copies
+/// of a container with the switch off leave the RAM here and the disk soon.
 fn follow_catalog() {
     static SEEN: SpinMutex<Option<Arc<[Entry]>>> = SpinMutex::new(None);
     let Some(catalog) = crate::live_window::saved_catalog() else { return };

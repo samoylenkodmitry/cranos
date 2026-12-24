@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 
 use crate::block_volume;
 use crate::clipboard::ClipboardPolicy;
-use crate::kept_memory::by_default;
 use crate::linux_app::{Entry, OpenVrRuntime, WineLaunchSpec};
 use crate::render::Backend;
 use crate::system_config::LaunchPersistence;
@@ -168,8 +167,8 @@ pub struct ContainerProfile {
     pub memory_mib: usize,
     /// `0` = automatic pool-balanced vCPU budget.
     pub vcpus: usize,
-    /// The switch "Keep memory after a close". `None` = the default of the program.
-    pub keep_memory: Option<bool>,
+    /// The switch "Keep programs after a close".
+    pub keep_memory: bool,
 }
 
 impl ContainerProfile {
@@ -195,7 +194,7 @@ impl ContainerProfile {
             openvr: None,
             memory_mib: 0,
             vcpus: 0,
-            keep_memory: None,
+            keep_memory: true,
         }
     }
 
@@ -231,10 +230,7 @@ impl ContainerProfile {
         if let Some(ref hd) = self.home_dir {
             entry = entry.with_home_dir(Some(hd.clone()))?;
         }
-        if let Some(keeps) = self.keep_memory {
-            entry = entry.with_keep_memory(keeps);
-        }
-        Ok(entry)
+        Ok(entry.with_keep_memory(self.keep_memory))
     }
 
     /// Returns the catalog entry of an application in this container.
@@ -402,6 +398,8 @@ pub fn add_app_to_container(
     let mut shared_target = target.clone();
     shared_target.shared = true;
     shared_target.share_group = Some(group.clone());
+    // The row in the catalog decides, see [`entry_matches_profile_boundary`].
+    shared_target.keep_memory = members.first().map_or(target.keep_memory, |&index| entries[index].keep_memory);
     let added = shared_target.app_entry(program, app_label).map_err(String::from)?;
 
     let mut promoted = !target.shared;
@@ -704,8 +702,7 @@ pub fn synthesize_linux_catalog(
                 openvr: entry.openvr,
                 memory_mib: entry.memory_mib,
                 vcpus: entry.vcpus,
-                keep_memory: (entry.keep_memory != by_default(entry.image(), entry.program()))
-                    .then_some(entry.keep_memory),
+                keep_memory: entry.keep_memory,
             });
         }
         let app_id = ids.app_id(entry.image(), entry.program());
@@ -829,8 +826,8 @@ pub fn encode_profiles(profiles: &[ContainerProfile], out: &mut String) -> Resul
         if p.vcpus > 0 {
             out.push_str(&format!("profile.{}.vcpus={}\n", p.id, p.vcpus));
         }
-        if let Some(keeps) = p.keep_memory {
-            out.push_str(&format!("profile.{}.keep_memory={}\n", p.id, if keeps { "on" } else { "off" }));
+        if !p.keep_memory {
+            out.push_str(&format!("profile.{}.keep_memory=off\n", p.id));
         }
     }
     Ok(())
@@ -943,8 +940,8 @@ pub fn decode_profile_field(
         "vcpus" => p.vcpus = value.parse().map_err(|_| "invalid profile vcpus")?,
         "keep_memory" => {
             p.keep_memory = match value {
-                "on" => Some(true),
-                "off" => Some(false),
+                "on" => true,
+                "off" => false,
                 _ => return Err("invalid profile memory switch"),
             };
         }
@@ -1306,7 +1303,7 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
     }
 }
 
-/// The switch "Keep memory after a close" limits nothing that the program may do. The row in the catalog
+/// The switch "Keep programs after a close" limits nothing that the program may do. The row in the catalog
 /// decides it, so a profile with another switch still finds its row.
 fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bool {
     !is_demo_or_combo_entry(catalog_entry)

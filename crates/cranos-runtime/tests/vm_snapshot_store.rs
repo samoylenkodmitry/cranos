@@ -1614,7 +1614,7 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     assert_eq!(disk().svc_writes, writes_before);
 }
 
-/// The person sets the switch "Keep memory after a close" of these programs.
+/// The person sets the switch "Keep programs after a close" of these programs.
 fn switch(rows: &[(&str, bool)]) {
     let rows = rows.iter().map(|(key, keeps)| (key.to_string(), *keeps)).collect();
     vm_snapshot_store::wipe::set_rules(Rules::new(rows));
@@ -1692,13 +1692,13 @@ fn the_memory_of_a_program_with_the_switch_off_leaves_the_disk() {
 fn a_program_continued_before_the_update_leaves_no_memory_on_the_disk() {
     let _lock = boot();
     // The older version of CranOS keeps each program and writes no marks.
-    switch(&[("pkg_keepassxc/keepassxc", true)]);
-    save_large("pkg_keepassxc/keepassxc", 1, 4).unwrap();
-    assert!(forget("pkg_keepassxc/keepassxc"));
+    switch(&[("safe/safe", true)]);
+    save_large("safe/safe", 1, 4).unwrap();
+    assert!(forget("safe/safe"));
     restart();
     assert!(entries().is_empty() && has_memory());
-    switch(&[("pkg_keepassxc/keepassxc", false)]);
-    assert_eq!(load("pkg_keepassxc/keepassxc"), None);
+    switch(&[("safe/safe", false)]);
+    assert_eq!(load("safe/safe"), None);
     while pass() {}
     assert!(!has_memory());
     check_free_blocks_are_zero("after the update");
@@ -1707,17 +1707,13 @@ fn a_program_continued_before_the_update_leaves_no_memory_on_the_disk() {
 #[test]
 fn a_catalog_without_an_answer_destroys_no_copy() {
     let _lock = boot();
-    let key = "pkg_keepassxc/keepassxc";
-    switch(&[(key, true)]);
-    save(key, 1).unwrap();
+    switch(&[("safe/safe", true)]);
+    save("safe/safe", 1).unwrap();
     restart();
-    // CranOS cannot read the switch, so it does not use the memory with the passwords.
     vm_snapshot_store::wipe::set_rules(Rules::unknown());
     disk().writes = 0;
     idle(2_000);
-    assert_eq!((load(key), cached().len(), disk().writes), (None, 0, 0));
-    switch(&[(key, true)]);
-    assert_eq!(load(key), Some(1));
+    assert_eq!((load("safe/safe"), disk().writes), (Some(1), 0));
 }
 
 #[test]

@@ -305,16 +305,10 @@ pub struct ContainerEditorDraft {
     pub home_dir: Option<String>,
     pub extra: Option<cranos_runtime::guest_net::Ports>,
     pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
-    /// `None` = the default of the program.
-    pub keep_memory: Option<bool>,
+    pub keep_memory: bool,
 }
 
 impl ContainerEditorDraft {
-    pub fn keeps_memory(&self) -> bool {
-        self.keep_memory
-            .unwrap_or_else(|| cranos_runtime::kept_memory::by_default(&self.image, &self.program))
-    }
-
     pub fn from_entry(index: usize, entry: &cranos_runtime::linux_app::Entry) -> Self {
         Self {
             index: Some(index),
@@ -338,7 +332,7 @@ impl ContainerEditorDraft {
             home_dir: entry.home_dir.clone(),
             extra: entry.extra,
             vr_grant: entry.vr_grant,
-            keep_memory: Some(entry.keep_memory),
+            keep_memory: entry.keep_memory,
         }
     }
 
@@ -385,7 +379,7 @@ impl ContainerEditorDraft {
             home_dir: None,
             extra: None,
             vr_grant: None,
-            keep_memory: None,
+            keep_memory: true,
         }
     }
 
@@ -413,7 +407,7 @@ impl ContainerEditorDraft {
             self.share_group.clone(),
         )?
         .with_clipboard_policy(self.clipboard_policy)
-        .with_keep_memory(self.keeps_memory())
+        .with_keep_memory(self.keep_memory)
         .with_home_dir(self.home_dir.clone())
     }
 }

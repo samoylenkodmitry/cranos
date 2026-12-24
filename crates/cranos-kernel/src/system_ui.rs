@@ -1097,12 +1097,12 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
             d.share_group = if d.share_group.is_some() { None } else { Some("desktop".into()) };
         }));
         let why = if dr.share_group.is_some() || !dr.mounts.is_empty() {
-            "A container with a shared session or a folder never keeps its memory."
+            "CranOS cannot keep the programs of a shared session or with a folder yet."
         } else {
-            "Off: the program closes completely. Its memory, with open passwords, is never saved."
+            "Off: a closed program ends. CranOS never saves its memory."
         };
-        rows.switch("container:keep-memory", "Keep memory after a close", why, dr.keeps_memory(), toggle(|d| {
-            d.keep_memory = Some(!d.keeps_memory());
+        rows.switch("container:keep-memory", "Keep programs after a close", why, dr.keep_memory, toggle(|d| {
+            d.keep_memory = !d.keep_memory;
         }));
         if dr.render == Some(Backend::Venus) {
             rows.switch("container:nvenc", "Video encoder", "NVENC of the graphics card", dr.nvenc, toggle(|d| {

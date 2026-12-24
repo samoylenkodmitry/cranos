@@ -517,8 +517,8 @@ def _append_home_to_row(row: str, home: str) -> str:
 
 # CranOS gives the row after this line the saved home of its share group.
 GROUP_HOME_LINE = "#group-home\n"
-# The person changed the switch "Keep memory after a close" of the application in the row after such a line.
-KEEP_MEMORY_LINES = ("#keep-memory=on\n", "#keep-memory=off\n")
+# The person switched off "Keep programs after a close" for the container of the row after this line.
+NO_MEMORY_LINE = "#keep-memory=off\n"
 
 
 def merge_catalog(
@@ -542,8 +542,8 @@ def merge_catalog(
         line = raw.strip()
         if line == GROUP_HOME_LINE.strip():
             mark = GROUP_HOME_LINE
-        if line + "\n" in KEEP_MEMORY_LINES:
-            switch = line + "\n"
+        if line == NO_MEMORY_LINE.strip():
+            switch = NO_MEMORY_LINE
         if not line or line.startswith("#"):
             continue
         parsed_existing.append((switch + mark + line, _entry_identity(line)))

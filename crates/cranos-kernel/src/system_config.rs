@@ -442,7 +442,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
                 }
             }
         }
-        None => next.push(entry),
+        None => cranos_runtime::linux_app::add_entry(&mut next, entry),
     }
     let next = live_window::save_catalog_edit(next, None)?;
     if let Some(index) = index {
@@ -1033,10 +1033,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
             };
             let keep_memory = match obj.get("keep_memory") {
                 Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
-                None => match &existing {
-                    Some(e) if e.image() == image && e.program() == program => e.keep_memory,
-                    _ => cranos_runtime::kept_memory::by_default(&image, &program),
-                },
+                None => existing.as_ref().is_none_or(|e| e.keep_memory),
             };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);

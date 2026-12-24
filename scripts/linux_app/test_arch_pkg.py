@@ -278,9 +278,8 @@ def test_catalog_merge_and_runtime_roundtrip():
     group = "pkg_a one+share=work+home=dir:/vol0/homes/a One\n#group-home\npkg_a two+share=work Two\n"
     assert arch_pkg.merge_catalog("# a comment\n" + group, row_gimp) == group + row_gimp
 
-    # The choice of the person about the memory of a program survives another install and a new build.
+    # The choice of the person about the memory of a container survives another install and a new build.
     switched = group.replace("#group-home\n", "#keep-memory=off\n#group-home\n")
-    switched = "#keep-memory=on\n" + switched
     assert arch_pkg.merge_catalog(switched, row_gimp) == switched + row_gimp
     off = "#keep-memory=off\n"
     rebuilt = arch_pkg.merge_catalog(off + row_gimp + group, row_gimp_updated, replace=True)

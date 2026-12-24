@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""A program with the switch "Keep memory after a close" off leaves no memory on a disk.
+"""A program with the switch "Keep programs after a close" off leaves no memory on a disk.
 
-Two programs hold a known text in their memory. One has the name of a password manager. The test
-searches the raw disks for the texts.
+Two programs hold a known text in their memory. The test searches the raw disks for the texts.
 
-1. The settings keep the memory of both programs, like a CranOS without the switch. The disk then has
-   both texts, also after the password manager took its copy back. Without this result the other
-   searches would prove nothing.
-2. The same catalog comes from an older CranOS, so it names no switch. The first start removes the text
-   of the password manager. The other program goes on with its memory. The password manager runs and
-   closes. A copy of the other program follows, because it can get the same RAM.
-3. A person switches the memory on and off on the page of the container. The copy comes and goes.
-4. The computer restarts while the password manager runs.
-5. The next start finds nothing. The password manager starts new.
+1. The switch is on for both programs, because nobody changed it. The disk then has both texts, also
+   after the safe took its copy back. Without this result the other searches would prove nothing.
+2. The next start keeps both texts. A person switches the memory of the safe off on the page of its
+   container. The text goes away. The other program goes on with its memory. The safe runs and closes. A
+   copy of the other program follows, because it can get the same RAM.
+3. The person switches the memory on and off again. The copy comes and goes.
+4. The computer restarts while the safe runs.
+5. The next start finds nothing. The safe starts new, and its switch is still off.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
@@ -31,8 +29,8 @@ from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_s
 from test_task_boot import probe
 from test_uefi_vm_boot import build_ext4_with_files
 
-SAFE, NOTES = "keepassxc", "notes"
-PROGRAMS = {SAFE: "Password Safe", NOTES: "Notes"}
+SAFE, NOTES = "safe", "notes"
+PROGRAMS = {SAFE: "Safe", NOTES: "Notes"}
 TEXTS = {SAFE: "the-open-password-of-the-safe", NOTES: "the-open-words-of-the-notes"}
 LIMIT = 200
 
@@ -97,48 +95,55 @@ def count_text(disk, text):
         return count
 
 
-def older_version(session):
+def switch_on(session):
     safe = session.use(SAFE)
     notes = session.use(NOTES)
     safe = same(session.use(SAFE), safe)
     session.start(SAFE)
     slots = [slot["app_key"] for slot in session.memory()["store"]["slots"]]
     assert not any(SAFE in slot for slot in slots) and any(NOTES in slot for slot in slots), slots
-    session.expect_texts("after the last start of the older version", keepassxc=True, notes=True)
+    session.expect_texts("with the switch on", safe=True, notes=True)
     print("PASS the disk keeps the memory also after the program took it back", flush=True)
     return notes
 
 
-def update(session, notes):
+def switch_off(session, notes):
+    session.wait_wiped()
+    session.expect_texts("after the next start", safe=True, notes=True)
+    assert session.container(SAFE)["keep_memory"] and session.container(NOTES)["keep_memory"]
+    print("PASS each program keeps its memory until a person says no", flush=True)
+    session.switch(SAFE)
+    wait_for("switch", lambda: not session.container(SAFE)["keep_memory"], 10)
+    session.longest_ms()
     began = time.monotonic()
     session.wait_wiped()
-    print(f"  the wipe ended {time.monotonic() - began:.1f} s after the storage service, "
+    print(f"  the wipe ended {time.monotonic() - began:.1f} s after the click, "
           f"longest pause {session.longest_ms():.1f} ms", flush=True)
-    session.expect_texts("after the first start", keepassxc=False, notes=True)
-    assert not session.container(SAFE)["keep_memory"] and session.container(NOTES)["keep_memory"]
-    print("PASS the first start overwrites the old memory of the password manager", flush=True)
+    session.expect_texts("after the click", safe=False, notes=True)
+    assert session.container(NOTES)["keep_memory"]
+    print("PASS the click overwrites the old memory of this program", flush=True)
     surface, again = session.start(NOTES)
     notes = same(again, notes)
     print("PASS the other program goes on", flush=True)
 
     safe = session.use(SAFE, saved=False)
     assert not session.copies(SAFE), session.memory()
-    # The copy of the other program can have RAM of the password manager.
+    # The copy of the other program can have RAM of the safe.
     session.close(NOTES, surface, LIMIT)
     session.wait_saved(LIMIT)
-    session.expect_texts("after a close", keepassxc=False, notes=True)
+    session.expect_texts("after a close", safe=False, notes=True)
     print("PASS a close keeps nothing", flush=True)
 
     session.switch(SAFE)
     wait_for("switch", lambda: session.container(SAFE)["keep_memory"], 10)
     again = session.use(SAFE)
     assert again["run"] != safe["run"], (again, safe)
-    session.expect_texts("with the switch on", keepassxc=True)
+    session.expect_texts("with the switch on", safe=True)
     session.switch(SAFE)
     wait_for("switch", lambda: not session.container(SAFE)["keep_memory"], 10)
     wait_for("end of the copy", lambda: not session.copies(SAFE), 10)
     session.wait_wiped()
-    session.expect_texts("after the switch went off", keepassxc=False, notes=True)
+    session.expect_texts("after the switch went off", safe=False, notes=True)
     print("PASS the switch brings the copy and takes it away", flush=True)
 
     surface, safe = session.start(SAFE)
@@ -151,8 +156,9 @@ def update(session, notes):
 
 def after_restart(session, notes, safe):
     session.wait_wiped()
-    session.expect_texts("after the restart", keepassxc=False, notes=True)
+    session.expect_texts("after the restart", safe=False, notes=True)
     assert not session.copies(SAFE), session.memory()
+    assert not session.container(SAFE)["keep_memory"]
     surface, again = session.start(SAFE)
     assert again["run"] != safe["run"] and surface in surfaces(session.desktop.get("/vm/window")), (again, safe)
     same(session.start(NOTES)[1], notes)
@@ -187,13 +193,10 @@ def main():
             for text in TEXTS.values():
                 assert not count_text(disk, text), f"{disk.name} has a text before the test"
 
-        def catalog(*lines):
-            """The boot partition with this catalog. The other disks stay."""
-            rows = [f"programs {name}+ram=576+home=dir:/vol1/{name} {label}\n" for name, label in PROGRAMS.items()]
-            (tmp / "LINUX.CFG").write_text("".join(lines) + "".join(rows))
-            (tmp / "esp.img").unlink(missing_ok=True)
-            build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
-                (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+        rows = [f"programs {name}+ram=576+home=dir:/vol1/{name} {label}\n" for name, label in PROGRAMS.items()]
+        (tmp / "LINUX.CFG").write_text("".join(rows))
+        build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+            (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
 
         def boot(name, case, *more):
             print(f"--- {name}", flush=True)
@@ -205,10 +208,8 @@ def main():
             finally:
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
 
-        catalog("#keep-memory=on\n")
-        notes = boot("older-version", older_version)
-        catalog()
-        reports = boot("update", update, notes)
+        notes = boot("switch-on", switch_on)
+        reports = boot("switch-off", switch_off, notes)
         boot("after-restart", after_restart, *reports)
     print("PASS KEEP MEMORY")
 

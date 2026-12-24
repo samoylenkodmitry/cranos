@@ -1594,14 +1594,14 @@ impl SnapshotStoreIndex {
     pub fn needs_wipe(&self, rules: &Rules) -> bool {
         self.wiping
             || rules.off().iter().any(|mark| !self.clean.contains(mark))
-            || self.slots.iter().any(|slot| rules.destroys(&slot.app_key))
+            || self.slots.iter().any(|slot| !rules.allows(&slot.app_key))
     }
 
     /// Removes the entries of the programs without copies. All free blocks can have old memory of these
     /// programs, because a removed or replaced copy leaves its blocks as they are. Returns the names of
     /// the removed entries, `None` when a wipe with these rules runs already.
     pub fn begin_wipe(&mut self, rules: &Rules) -> Option<Vec<String>> {
-        let refused = |slot: &SnapshotStoreSlot| rules.destroys(&slot.app_key);
+        let refused = |slot: &SnapshotStoreSlot| !rules.allows(&slot.app_key);
         let names: Vec<String> =
             self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
         let mut off = rules.off();

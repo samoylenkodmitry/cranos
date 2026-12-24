@@ -55,6 +55,7 @@ const FAT32_EOF_WRITE: u32 = 0x0FFF_FFFF;
 const FAT32_MASK: u32 = 0x0FFF_FFFF;
 const DAMAGED: &str = "the folder on the EFI partition has unknown bytes after its end";
 pub(crate) const NOT_FOUND: &str = "path not found on ESP FAT32";
+pub(crate) const EXISTS: &str = "a file with this name exists";
 /// The driver uses at most this number of clusters of one folder.
 const MAX_FOLDER_CLUSTERS: usize = 64;
 /// The first byte of a deleted entry.
@@ -1170,7 +1171,8 @@ impl Fat32Volume {
         if rest.is_empty() { Ok(()) } else { WRONG }
     }
 
-    /// Writes a file that can be large. The volume keeps `free` bytes free.
+    /// Writes a file that can be large. The volume keeps `free` bytes free. An older file with this name
+    /// stays.
     async fn write_new(&self, io: &mut Io, rel: &str, data: &[u8], free: u64) -> Result<()> {
         let (folder, name) = split_name(rel)?;
         let needed = (data.len() as u64).saturating_add(self.cluster_bytes as u64 * 4).saturating_add(free);
@@ -1180,6 +1182,10 @@ impl Fat32Volume {
         let mut cluster = self.root_cluster;
         for part in folder.split('/').filter(|part| !part.is_empty()) {
             cluster = self.ensure_subdir(io, cluster, part).await?;
+        }
+        let entries = self.open_folder(io, cluster).await?;
+        if entries.into_iter().any(|entry| entry.name.eq_ignore_ascii_case(name)) {
+            return Err(EXISTS);
         }
         self.update_or_create_in_dir(io, cluster, name, data).await?;
         self.verify(io, rel, data).await

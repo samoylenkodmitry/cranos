@@ -37,7 +37,8 @@ pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
 }
 
 /// Writes a new file in the background, for example a picture. It makes missing folders. The volume keeps
-/// `free` bytes free. Returns the number for [`result`]. The caller tells the person about a failure.
+/// `free` bytes free. An older file stays, and the result is then [`super::EXISTS`]. Returns the number for
+/// [`result`]. The caller tells the person about a failure.
 pub(crate) fn save_new(path: &str, data: Arc<Vec<u8>>, free: u64) -> Result<u64> {
     if data.len() > u32::MAX as usize {
         return Err("FAT32 write exceeds size limit");

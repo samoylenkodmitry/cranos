@@ -303,6 +303,7 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
                 vcpu_count: 6,
             },
         ],
+        notes: Vec::new(),
     };
     let page = encode_store_index(&idx).unwrap();
     assert_eq!(page.len(), SNAPSHOT_STORE_INDEX_BYTES);

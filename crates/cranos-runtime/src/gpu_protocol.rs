@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_service::{
-    BlobCacheMode, ClientGrant, HOST_NVENC_GEN_MIN, RevocationId, is_host_nvenc_generation,
+    BlobCacheMode, ClientGrant, HOST_CARD_GEN, RevocationId, is_host_nvenc_generation,
 };
 use crate::npt_plan::{MAX_PHYS_ADDR, NptMemoryType, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 
@@ -93,6 +93,11 @@ pub enum Opcode {
     DisplaySetMode = 32,
     DisplayScanoutSetup = 33,
     DisplayScanoutBlit = 34,
+    CardOpen = 35,
+    CardTake = 36,
+    CardGive = 37,
+    CardClose = 38,
+    CardLost = 39,
 }
 
 impl Opcode {
@@ -132,6 +137,11 @@ impl Opcode {
             32 => Some(Self::DisplaySetMode),
             33 => Some(Self::DisplayScanoutSetup),
             34 => Some(Self::DisplayScanoutBlit),
+            35 => Some(Self::CardOpen),
+            36 => Some(Self::CardTake),
+            37 => Some(Self::CardGive),
+            38 => Some(Self::CardClose),
+            39 => Some(Self::CardLost),
             _ => None,
         }
     }
@@ -1560,7 +1570,7 @@ impl GrantedBlobPageTable {
     ) -> Result<(), String> {
         let cgen = u32::try_from(grant.client_generation)
             .map_err(|_| String::from("host span grant client_generation overflows u32"))?;
-        if !is_host_nvenc_generation(cgen) || slot_generation == 0 || host_ranges.is_empty() {
+        if cgen < HOST_CARD_GEN || slot_generation == 0 || host_ranges.is_empty() {
             return Err(String::from(
                 "host span reservation requires reserved host generation, non-zero slot_generation, and non-empty ranges",
             ));
@@ -1641,14 +1651,14 @@ impl GrantedBlobPageTable {
     pub fn release_all_host_spans(&mut self) -> usize {
         let before = self.entries.len();
         self.entries
-            .retain(|_, e| e.grant.client_generation < HOST_NVENC_GEN_MIN as u64);
+            .retain(|_, e| e.grant.client_generation < HOST_CARD_GEN as u64);
         before - self.entries.len()
     }
 
     pub fn host_span_count(&self) -> usize {
         self.entries
             .values()
-            .filter(|e| e.grant.client_generation >= HOST_NVENC_GEN_MIN as u64)
+            .filter(|e| e.grant.client_generation >= HOST_CARD_GEN as u64)
             .count()
     }
 

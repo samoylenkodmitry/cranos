@@ -30,6 +30,8 @@ pub const MAX_BLOBS_PER_CLIENT: usize = 4096;
 pub const HOST_NVENC_CHANNELS: usize = 4;
 /// Lowest `client_generation` reserved for host-only NVENC channels (`0xFFFF_FFFC..=0xFFFF_FFFF`).
 pub const HOST_NVENC_GEN_MIN: u32 = u32::MAX - (HOST_NVENC_CHANNELS as u32) + 1;
+/// The `client_generation` of the worker that gives CranOS its own queues of the card (`card_link.rs`).
+pub const HOST_CARD_GEN: u32 = HOST_NVENC_GEN_MIN - 1;
 
 /// Returns `true` when `client_generation` lies in the reserved host-only NVENC range.
 pub const fn is_host_nvenc_generation(client_generation: u32) -> bool {

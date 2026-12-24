@@ -63,9 +63,13 @@ class Keyboard(Desktop):
         self.monitor = monitor
 
     def tap(self, *keys):
-        """Press the keys together, then release them."""
-        keys = [{"type": "qcode", "data": key} for key in keys]
-        qmp_exec(self.monitor, "send-key", {"keys": keys, "hold-time": 40})
+        """Press the keys together, then release them. The command `send-key` of QEMU would return before
+        the release, so a later press could overtake it."""
+        for key in keys:
+            self.key(key, True)
+        time.sleep(0.04)
+        for key in reversed(keys):
+            self.key(key, False)
 
     def key(self, name, down):
         event = {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}

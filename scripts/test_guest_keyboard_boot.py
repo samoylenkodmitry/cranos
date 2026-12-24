@@ -44,7 +44,7 @@ class Guest(Keyboard):
 
 def clicks(d):
     d.tap("esc")
-    # The keys come from QEMU after a delay, and the clicks come over the network.
+    # The keys come from the keyboard of QEMU, and the clicks come over the network.
     d.shows("")
     x, y = d.in_window()
     d.click((x, y))

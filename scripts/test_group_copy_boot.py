@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""A container with two programs and one home keeps its memory at a close, under nested AMD SVM.
+
+1. Both programs run. A close keeps the memory of the container. A start of one program brings both back with
+   their numbers and without a new start.
+2. Only the first program runs at the close. A start of the second one brings the first one back and starts
+   the second one beside it.
+3. The container comes back after a restart of the computer.
+4. Quit keeps nothing. The next start is new.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
+
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces
+from make_usb_image import build_image
+from test_close_copy_boot import wait_for
+from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd, start_qemu, vfs, wait_present, wait_storage_ready
+from test_rust_app import Desktop
+from test_shared_container_home_boot import ALPHA_HOME, build_app_image
+
+ROWS = f"pkg_alpha alpha+share=pair+home=dir:{ALPHA_HOME} Alpha\n#group-home\npkg_alpha beta+share=pair Beta\n"
+
+
+class Session:
+    def __init__(self, port, log, capture):
+        self.d, self.log = Desktop(CranosClient("127.0.0.1", port), capture), log
+
+    def start(self, name):
+        """Start a program. Return its surface, the time to a picture and the new log lines."""
+        at, began = self.log.stat().st_size, time.monotonic()
+        surface = start_entry(self.d, ["alpha", "beta"].index(name), saved=True)
+        wait_present(self.d, surface, max_rtt_ms=5000, timeout_s=60)
+        return surface, (time.monotonic() - began) * 1000, self.log.read_bytes()[at:].decode(errors="replace")
+
+    def join(self, name, surface):
+        """Start a program in the running container."""
+        start_entry(self.d, ["alpha", "beta"].index(name), saved=True, wait=lambda: self.runs(name))
+        assert self.open() == {surface}, self.d.get("/vm/window")
+
+    def programs(self):
+        groups = self.d.get("/zygote/status")["groups"]
+        return {app["program"]: (app["app_id"], app["pid"]) for group in groups for app in group["apps"]
+                if app["state"] == "running"}
+
+    def runs(self, name):
+        return wait_for(f"program {name}", lambda: name in self.programs(), 60)
+
+    def starts(self):
+        return vfs(self.d, "read", f"{ALPHA_HOME}/launches.log")["text"].split()
+
+    def open(self):
+        return surfaces(self.d.get("/vm/window"))
+
+    def copies(self):
+        state = self.d.get("/vm/snapshots")
+        return [slot["app_key"] for slot in state["store"].get("slots", []) if not slot["app_key"].startswith("base:")]
+
+    def end(self, surface, how):
+        began = time.monotonic()
+        self.d.post("/desktop", dict(action=how, app="guest", surface_id=surface))
+        wait_for("end", lambda: surface not in self.open(), 60)
+        return time.monotonic() - began
+
+    def close(self, surface):
+        seconds = self.end(surface, "close")
+        keys = wait_for("copy of the container", self.copies, 60)
+        assert len(keys) == 1 and keys[0].startswith("pkg_alpha/zygote+pair~"), keys
+        return seconds
+
+
+def comes_back(s, name, before, limit):
+    surface, ms, lines = s.start(name)
+    assert "forked 'app:pkg_alpha/zygote" in lines and "launching" not in lines, lines[-3000:]
+    assert before.items() <= s.programs().items(), (before, s.programs())
+    assert ms < limit, f"{ms:.0f} ms"
+    return surface, ms
+
+
+def first_boot(s, limit):
+    wait_for("common Linux", lambda: "base:@linux" in s.d.client.get("/vm/snapshots")[1], 120)
+    surface, ms, _ = s.start("alpha")
+    s.runs("alpha")
+    print(f"first start of the container: {ms:.0f} ms", flush=True)
+    s.join("beta", surface)
+    both, starts = s.programs(), s.starts()
+    assert sorted(starts) == ["alpha", "beta"], starts
+    seconds = s.close(surface)
+    print(f"PASS a close keeps the container, {seconds:.1f} s", flush=True)
+
+    surface, ms = comes_back(s, "beta", both, limit)
+    time.sleep(2)
+    assert s.programs() == both and s.starts() == starts, (s.programs(), s.starts())
+    print(f"PASS one start brings both programs back after {ms:.0f} ms", flush=True)
+
+    s.d.post("/zygote/kill", dict(group="pair", app_id=both["beta"][0]))
+    wait_for("end of one program", lambda: "beta" not in s.programs(), 20)
+    s.close(surface)
+    surface, ms = comes_back(s, "beta", {"alpha": both["alpha"]}, limit)
+    s.runs("beta")
+    now = s.programs()
+    assert now["alpha"] == both["alpha"] and now["beta"][0] > both["beta"][0], (both, now)
+    wait_for("start of beta", lambda: s.starts() == starts + ["beta"], 20)
+    print(f"PASS a start of the other program continues the first one after {ms:.0f} ms", flush=True)
+    s.close(surface)
+    wait_for("saved copy", lambda: not s.d.get("/vm/snapshots")["saving"], 60)
+    return now
+
+
+def second_boot(s, limit, before):
+    wait_for("open store", s.copies, 60)
+    starts = s.starts()
+    surface, ms = comes_back(s, "alpha", before, limit)
+    time.sleep(2)
+    assert s.programs() == before and s.starts() == starts, (before, s.programs(), s.starts())
+    print(f"PASS the container continues after a restart, {ms:.0f} ms", flush=True)
+    s.end(surface, "quit")
+    assert not s.copies(), s.copies()
+    _, ms, lines = s.start("beta")
+    s.runs("beta")
+    assert "forked 'app:" not in lines and list(s.programs()) == ["beta"], (lines[-3000:], s.programs())
+    print(f"PASS Quit keeps nothing, new start {ms:.0f} ms", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=float, default=2000, help="the longest time from the click to the picture in ms")
+    for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cranos-group-") as directory:
+        tmp = Path(directory)
+        build_initrd(tmp / "CRANOSBL.CPO")
+        build_storage_initrd(tmp / "STORAGE.CPO")
+        (tmp / "LINUX.CFG").write_text(ROWS)
+        build_app_image(tmp / "pkg_alpha.img", include_beta=True)
+        build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+            (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+        store = tmp / "snapshots.img"
+        with store.open("wb") as out:
+            for _ in range(1024):
+                out.write(b"\1" * (1 << 20))
+        build_data_disk(tmp / "pkg_alpha.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
+                        store=store)
+        before = None
+        for number, boot in enumerate([lambda s: first_boot(s, args.limit), lambda s: second_boot(s, args.limit, before)]):
+            proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, memory_mib=10240)
+            try:
+                session = Session(port, log, args.capture)
+                wait_storage_ready(session.d)
+                before = boot(session)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=20)
+                shutil.copyfile(log, args.capture / f"boot{number}.log")
+
+
+if __name__ == "__main__":
+    main()

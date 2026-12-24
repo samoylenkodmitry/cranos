@@ -647,7 +647,7 @@ pub fn status_json() -> String {
         })
         .collect();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
         mem::free_guest_ram_bytes(),
@@ -655,6 +655,7 @@ pub fn status_json() -> String {
         saving.join(","),
         crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
         only_in_ram(),
+        crate::prepare::status_json(),
         store,
     )
 }

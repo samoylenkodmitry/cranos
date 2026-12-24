@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""CranOS starts programs before a person needs them, under nested AMD SVM.
+
+The first boot starts no program. CranOS prepares all of them, and nothing of it is on the screen, in the
+sound or in the network. After a power off the first click continues each program. An older CranOS starts
+it from the common Linux.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces
+from make_usb_image import build_image
+from test_base_template_boot import build_multi_image_disk, wait_visible_app, write_xcalc_app
+from test_close_copy_boot import wait_for
+from test_linux_base_boot import GuestImage
+from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, start_qemu, wait_storage_ready
+from test_rust_app import Desktop
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
+
+# This program talks to the network from its start.
+TALKS, HOME = "talks", "home"
+COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118)}
+ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home"]
+
+
+class Listener:
+    """A server on the host. The guest reaches it at 10.0.2.2."""
+
+    def __init__(self):
+        self.calls = []
+        self.socket = socket.create_server(("127.0.0.1", 0))
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            peer, _ = self.socket.accept()
+            with peer:
+                peer.settimeout(5)
+                self.calls.append((time.monotonic(), peer.recv(100)))
+
+
+def make_program(tmp, name, body):
+    root = tmp / name
+    image = GuestImage(root)
+    image.base(tmp)
+    image.calculator()
+    write_xcalc_app(root, name, "#%02x%02x%02x" % COLORS[name], "540x580+285+60", body)
+    path = tmp / f"{name}.img"
+    with path.open("wb") as out:
+        out.truncate(512 << 20)
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, path], check=True)
+    shutil.rmtree(root)
+    return path
+
+
+class Session:
+    def __init__(self, port, log, capture):
+        self.d, self.log = Desktop(CranosClient("127.0.0.1", port), capture), log
+
+    def text(self):
+        return self.log.read_text(errors="replace")
+
+    def copies(self):
+        """The prepared programs and those that a person closed, on the disk."""
+        state = self.d.get("/vm/snapshots")
+        slots = state["store"].get("slots", []) if not state["saving"] else []
+        return {slot["app_key"].partition("/")[0]: slot.get("prepared", False) for slot in slots}
+
+    def nobody_sees(self):
+        window = self.d.get("/vm/window")
+        assert not surfaces(window) and not window.get("v2_windows"), window
+        said = [c["label"] for c in self.d.controls() if any(row.split(" ", 2)[2] in c["label"] for row in ROWS)]
+        assert not said, said
+
+    def prepared(self, names, seconds):
+        def ready():
+            self.nobody_sees()
+            state = self.d.get("/vm/snapshots").get("prepare")
+            assert state is not None, "this CranOS prepares no program"
+            copies = self.copies()
+            return all(copies.get(name) for name in names)
+
+        try:
+            wait_for(f"prepared {names}", ready, seconds, 0.3)
+        except AssertionError:
+            print(self.d.get("/vm/snapshots"), "\n", self.text()[-6000:])
+            raise
+
+    def click(self, name):
+        """Open a program. Return its surface, its time to the first picture and the log lines."""
+        at = self.log.stat().st_size
+        began = time.monotonic()
+        surface = start_entry(self.d, list(COLORS).index(name), saved=True)
+        _, ms, _, _ = wait_visible_app(self.d, surface, COLORS[name], name, t0=began, max_rtt_ms=3000, timeout_s=60)
+        return surface, ms, self.log.read_bytes()[at:].decode(errors="replace")
+
+    def instant(self, name, limit):
+        surface, ms, lines = self.click(name)
+        assert "launching" not in lines and "forked 'base:" not in lines, lines[-3000:]
+        assert f"forked 'app:{name}/" in lines, lines[-3000:]
+        assert ms < limit, f"{name}: {ms:.0f} ms"
+        print(f"PASS {name} continues after {ms:.0f} ms", flush=True)
+        return surface
+
+    def end(self, surface, how):
+        self.d.post("/desktop", dict(action=how, app="guest", surface_id=surface))
+        if how == "quit":
+            wait_for("question", lambda: self.press_force_quit() or surface not in self.open(), 20)
+        wait_for("end", lambda: surface not in self.open(), 40)
+
+    def press_force_quit(self):
+        found = [c for c in self.d.controls(clickable=True) if c["label"] == "Force Quit"]
+        if found:
+            self.d.click(self.d.center(found[0]))
+        return bool(found)
+
+    def open(self):
+        return surfaces(self.d.get("/vm/window"))
+
+
+def first_boot(s, server):
+    s.prepared(COLORS, 240)
+    ready = [line for line in s.text().splitlines() if "[prepare]" in line]
+    print("\n".join(ready), flush=True)
+    assert sum("is ready after" in line for line in ready) == len(COLORS), ready
+    assert not server.calls, server.calls
+    print("PASS CranOS prepared the programs. No window, no message, no connection", flush=True)
+
+
+def second_boot(s, server, limit):
+    wait_for("open store", lambda: len(s.copies()) >= len(COLORS), 60)
+    # The programs of the last boot come back into the memory first.
+    wait_for("loaded copies", lambda: s.d.get("/vm/snapshots")["count"] > len(COLORS), 90)
+    assert not server.calls, server.calls
+    talks = s.instant(TALKS, limit)
+    wait_for("connection after the click", lambda: server.calls, 30)
+    print("PASS the network works after the click", flush=True)
+    home = s.instant(HOME, limit)
+
+    # A copy of a program without a home is good for more than one start.
+    s.end(talks, "quit")
+    assert s.copies().get(TALKS), s.copies()
+    talks = s.instant(TALKS, limit)
+    # The home goes on after a start, so its copy is gone. CranOS makes the next one.
+    assert HOME not in s.copies(), s.copies()
+    s.end(home, "quit")
+    wait_for(f"new copy of {HOME}", lambda: s.copies().get(HOME), 120, 0.3)
+    print("PASS CranOS prepared the program again after Quit", flush=True)
+
+    # The memory of a closed program belongs to the person.
+    s.end(talks, "close")
+    wait_for("kept program", lambda: s.copies().get(TALKS) is False, 60)
+    s.d.client.delete("/vm/snapshots", {"name": f"app:{next(iter(key for key in keys(s) if key.startswith(HOME)))}"})
+    wait_for("preparation", lambda: (s.d.get("/vm/snapshots")["prepare"]["now"] or {}).get("step") == "starts", 90)
+    now = s.d.get("/vm/snapshots")["prepare"]["now"]
+    assert now["app_key"].startswith(HOME), now
+    surface, ms, lines = s.click(HOME)
+    assert surface == now["surface"], (surface, now, lines[-2000:])
+    assert "a person opened" in lines, lines[-2000:]
+    print(f"PASS a click takes over a preparation, picture after {ms:.0f} ms", flush=True)
+    assert s.copies().get(TALKS) is False, s.copies()
+
+
+def keys(s):
+    return [slot["app_key"] for slot in s.d.get("/vm/snapshots")["store"]["slots"]]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=float, default=1000, help="the longest time from the click to the picture in ms")
+    for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    server = Listener()
+    with tempfile.TemporaryDirectory(prefix="cranos-prepare-") as directory:
+        tmp = Path(directory)
+        build_initrd(tmp / "CRANOSBL.CPO")
+        build_storage_initrd(tmp / "STORAGE.CPO")
+        call = f"( until exec 3<>/dev/tcp/10.0.2.2/{server.port}; do sleep 1; done; echo hello >&3 ) 2>/dev/null &"
+        images = [make_program(tmp, TALKS, call), make_program(tmp, HOME, "echo start >> $HOME/starts")]
+        (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in ROWS))
+        build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+            (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+        store = tmp / "snapshots.img"
+        with store.open("wb") as out:
+            for _ in range(2048):
+                out.write(b"\1" * (1 << 20))
+        build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
+        for number, boot in enumerate([lambda s: first_boot(s, server), lambda s: second_boot(s, server, args.limit)]):
+            proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True)
+            try:
+                session = Session(port, log, args.capture)
+                wait_storage_ready(session.d)
+                boot(session)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=20)
+                shutil.copyfile(log, args.capture / f"boot{number}.log")
+
+
+if __name__ == "__main__":
+    main()

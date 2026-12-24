@@ -3406,6 +3406,7 @@ fn start_guest_inner(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
+    let whole = !temporary || !target.has_persistent_home();
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -3423,7 +3424,7 @@ fn start_guest_inner(
             target.mounts.push(mount);
         }
     }
-    if !temporary
+    if whole
         && handoff.is_none()
         && profile_id.is_none()
         && catalog_target

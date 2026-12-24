@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import build as linux_build
+import image_packages
 
 APP_BUILTINS = (
     "drivers/net/tun.ko",
@@ -522,7 +523,7 @@ def main() -> None:
                 "apps/tiny-app.sh",
                 "apps/tiny-app.open",
                 "apps/tiny-app.icon",
-                "cranos-packages",
+                image_packages.NAME,
                 "usr/bin/tiny-app",
                 "usr/lib/libtinygreet.so",
             ):
@@ -530,7 +531,7 @@ def main() -> None:
                 assert p.is_file() and p.stat().st_size > 0, f"missing or empty {rel} in output image"
             assert (app_tree / "cranos/bus.conf").read_bytes() == (HERE / "bus.conf").read_bytes()
             assert (app_tree / "apps/tiny-app.open").read_text(encoding="utf-8") == "text/plain\ntext/x-tiny\n"
-            assert (app_tree / "cranos-packages").read_text(encoding="utf-8") == "tiny-app official tiny-app\n"
+            assert (app_tree / image_packages.NAME).read_text(encoding="utf-8") == "tiny-app official tiny-app\n"
             check_icon(app_tree / "apps/tiny-app.icon", (0x22, 0x66, 0xDD))
 
             stdout = run_in_app_image(app_tree, "tiny-app", base / "case-install-run")
@@ -565,7 +566,7 @@ def main() -> None:
             assert list(images2) == [image_file], (images2, log2)
             app_tree2 = base / "case-add-unpacked"
             unpack_ext4(images2[image_file], app_tree2)
-            assert (app_tree2 / "cranos-packages").read_text(encoding="utf-8") == (
+            assert (app_tree2 / image_packages.NAME).read_text(encoding="utf-8") == (
                 "tiny-app official tiny-app\ntiny-note official tiny-note\n"
             )
             check_icon(app_tree2 / "apps/tiny-note.icon", (0xDD, 0x66, 0x22))
@@ -588,6 +589,19 @@ def main() -> None:
             assert "signature from" in receipt3["error"], (receipt3, log3)
             assert images3 == {}, (images3, log3)
             print("PASS built pkgbuilder.img rejected tampered package offline", flush=True)
+
+            # 4. Control: removing bus.conf from the unpacked builder must fail the install.
+            (unpacked_builder / "bus.conf").unlink()
+            receipt4, images4, log4 = run_in_builder(
+                unpacked_builder,
+                mirror,
+                {"package": "tiny-app", "job_id": 45, "gpu": False, "audio": False, "web": True},
+                base / "case-missing-bus-conf",
+            )
+            assert receipt4["ok"] is False, (receipt4, log4)
+            assert "bus.conf" in receipt4["error"], (receipt4, log4)
+            assert images4 == {}, (images4, log4)
+            print("PASS control: missing /mnt/bus.conf in builder fails install cleanly", flush=True)
         finally:
             subprocess.run(["gpgconf", "--homedir", gpg_home, "--kill", "all"], check=False)
 

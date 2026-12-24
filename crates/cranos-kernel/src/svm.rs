@@ -2003,10 +2003,6 @@ pub(crate) struct Uart16550 {
 
 impl Uart16550 {
     pub(crate) fn for_window(window: Option<Window>) -> Self {
-        // The clock registers of the guest use the time that this call finds. Other cores read them too.
-        if crate::power::unix_secs_fast().is_none() {
-            let _ = crate::power::rtc_utc();
-        }
         let builder_job_id = match window {
             Some(Window::Application(binding, _, _)) => {
                 crate::app_installer::builder_job_for_session(binding.instance)
@@ -2037,7 +2033,7 @@ impl Uart16550 {
                 self.port61_toggle as u64
             }
             // Linux takes its first time from here.
-            0x071 => u64::from(self.rtc.answer(crate::power::unix_secs_fast())),
+            0x071 => u64::from(self.rtc.answer(crate::local_time::unix_now())),
             0xCFC..=0xCFF => 0xFFFF_FFFF,
             _ => 0,
         }
@@ -2815,17 +2811,15 @@ impl VmExecState<'_> {
                     unsafe { rd_u64(v, SAVE_RIP) + 3 }
                 };
                 match hc {
-                    HC_CLOCK | HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
+                    HC_CLOCK => unsafe {
+                        wr_u64(v, SAVE_RAX, crate::local_time::unix_or_built());
+                        wr_u64(v, SAVE_RIP, next_pc);
+                    },
+                    HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
                         let result = (|| -> Option<u64> {
                             let Window::Application(id, ..) = self.window? else {
                                 return None;
                             };
-                            if hc == HC_CLOCK {
-                                let rtc = crate::power::rtc_utc();
-                                return Some(crate::openai::rtc_to_unix_secs(
-                                    rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
-                                ));
-                            }
                             let len = self.regs.rcx as usize;
                             if !(1..=cranos_runtime::guest_net::MTU).contains(&len) {
                                 return None;

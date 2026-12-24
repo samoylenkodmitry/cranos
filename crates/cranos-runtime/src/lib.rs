@@ -127,6 +127,7 @@ pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
 pub mod touchpad;
+pub mod unix_clock;
 pub mod usb_adb;
 pub mod usb_generic;
 pub mod usb_hub;

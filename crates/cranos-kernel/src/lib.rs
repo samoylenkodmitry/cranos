@@ -2312,6 +2312,7 @@ fn kernel_main(
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    local_time::follow_hardware_clock();
     trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
@@ -4223,15 +4224,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let rtc = power::rtc_utc();
-                let created = openai::rtc_to_unix_secs(
-                    rtc.year,
-                    rtc.month,
-                    rtc.day,
-                    rtc.hour,
-                    rtc.minute,
-                    rtc.second,
-                );
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {

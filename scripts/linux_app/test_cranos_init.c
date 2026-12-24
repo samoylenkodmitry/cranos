@@ -22,7 +22,39 @@ static const char *test_path(const char *name) {
     return path;
 }
 
+/* vfs_ro writes an odd number while it has changes for the desktop. */
+static void write_changes(const char *number) {
+    FILE *file = fopen(CRANOS_VFS_CHANGES_PATH, "w");
+    assert(file && fputs(number, file) >= 0 && fclose(file) == 0);
+}
+
+static void test_wait_for_writes(void) {
+    write_changes("4\n");
+    int64_t began = init_mono_ms();
+    wait_for_writes(2000);
+    assert(init_mono_ms() - began < 1000);
+    write_changes("5\n");
+    pid_t bridge = fork();
+    if (bridge == 0) {
+        usleep(100000);
+        write_changes("6\n");
+        _exit(0);
+    }
+    began = init_mono_ms();
+    wait_for_writes(5000);
+    int64_t waited = init_mono_ms() - began;
+    assert(waited >= 90 && waited < 4000);
+    assert(waitpid(bridge, NULL, 0) == bridge);
+    /* A bridge without an answer from the desktop holds no end for ever. */
+    write_changes("7\n");
+    began = init_mono_ms();
+    wait_for_writes(60);
+    assert(init_mono_ms() - began >= 55);
+    assert(unlink(CRANOS_VFS_CHANGES_PATH) == 0);
+}
+
 static void run_self_tests(void) {
+    test_wait_for_writes();
     /* 1. Mount CSV parser parity with launch.sh regex. */
     struct mount_spec specs[MAX_MOUNTS];
     assert(parse_mounts_csv(NULL, specs, MAX_MOUNTS) == 0);

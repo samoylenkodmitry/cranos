@@ -162,6 +162,7 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         service_can_run: ready || crate::svm::is_supported(),
         service_keeps_inside: bridge::guests_stay_in_folder(),
         linux_sleeps: bridge::LEASES.lock().linux_is_asleep,
+        windows: bridge::LEASES.lock().closed_by_windows(&part.vol),
     }
 }
 
@@ -198,7 +199,7 @@ fn volumes(sleep: bool) -> Vec<Volume> {
 }
 
 /// Reads the start of the hibernation file with the reader of CranOS.
-fn hiberfile(disk: usize, part: usize) -> Hiberfile {
+pub(crate) fn hiberfile(disk: usize, part: usize) -> Hiberfile {
     let Some(index) = crate::ntfs::volume_at(disk, part) else { return Hiberfile::Unknown };
     let root = format!("/ntfs{index}/");
     let Ok(entries) = crate::ntfs::list_dir(&root) else { return Hiberfile::Unknown };

@@ -496,6 +496,12 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
 }
 
 /* `name` gets the first letters of the process that has the file open. */
+/* `target` is the name of an open file in /proc. The kernel names a graphics buffer "/dmabuf:" and an own
+ * name. The display server has a table of formats open, "/memfd:cranos-dmabuf-fmt", and the copy keeps it. */
+static int is_card_file(const char *target) {
+    return strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0;
+}
+
 static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, uint64_t *name) {
     if (out && out_sz > 0) out[0] = '\0';
     *name = 0;
@@ -519,7 +525,7 @@ static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz, 
             ssize_t n = readlink(link_path, target, sizeof(target) - 1);
             if (n <= 0) continue;
             target[n] = '\0';
-            if (strncmp(target, "/dev/dri/", 9) == 0 || strstr(target, "dmabuf") != NULL) {
+            if (is_card_file(target)) {
                 if (out && out_sz > 0) {
                     char comm[64] = "?";
                     char cpath[64];

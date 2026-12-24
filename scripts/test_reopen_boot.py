@@ -80,7 +80,7 @@ class Desk(Person):
             time.sleep(0.2)
 
     def open(self, name):
-        start_entry(self, list(NAMES).index(name), saved=True)
+        start_entry(self, list(NAMES).index(name), saved=name == "notes")
 
     def type(self, title, letters, at=None):
         """Type into the window with this title. Then move it."""

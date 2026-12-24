@@ -1443,7 +1443,7 @@ fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
     // The person makes the window larger. It keeps this size with each later frame.
     let larger = FixedGuestRect {
         w: 1400.0,
-        h: 900.0,
+        h: 800.0,
         ..settled
     };
     for _ in 0..2 {
@@ -1451,7 +1451,7 @@ fn a_window_that_settled_keeps_its_place_and_follows_only_the_frame() {
     }
 
     // A guest that follows this size settles again, and a new mode of it counts again.
-    fit.settled(1400, 835, default_guest_ws(larger, 65.0));
+    fit.settled(1400, 735, default_guest_ws(larger, 65.0));
     let mode = fit
         .on_frame(800, 600, default_guest_ws(larger, 65.0))
         .expect("the guest has another mode");

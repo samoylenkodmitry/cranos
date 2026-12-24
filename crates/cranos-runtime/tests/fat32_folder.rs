@@ -190,13 +190,6 @@ fn next(cluster: usize) -> usize {
     number(&bytes(RESERVED * SECTOR + cluster * 4, 4))
 }
 
-fn set_next(cluster: usize, next: usize) {
-    for copy in 0..2 {
-        let at = (RESERVED + copy * FAT_SECTORS) * SECTOR + cluster * 4;
-        disk(|d| d.write(at, &(next as u32).to_le_bytes()));
-    }
-}
-
 /// The clusters of a folder in the root folder.
 fn clusters(folder: &str) -> Vec<usize> {
     let root = bytes(place(2), disk(|d| d.cluster));

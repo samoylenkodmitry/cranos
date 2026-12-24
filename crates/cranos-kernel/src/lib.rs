@@ -2719,7 +2719,7 @@ fn kernel_main(
             if let Some(msg) = app_installer::poll_install_completion() {
                 program_icons::look_again();
                 let mut s = shared.borrow_mut();
-                s.desktop.show_toast(msg, cpu::now_nanos());
+                s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
                 s.notify();
             } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
                 shared.borrow_mut().notify();
@@ -5504,7 +5504,7 @@ fn kernel_main(
                     let msg = app_installer::install_selected(confirmed);
                     let mut s = shared.borrow_mut();
                     if let Some(msg) = msg {
-                        s.desktop.show_toast(msg, cpu::now_nanos());
+                        s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
                     }
                     s.notify();
                 }

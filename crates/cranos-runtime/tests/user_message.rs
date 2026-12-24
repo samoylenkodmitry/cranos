@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
-    MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, file_not_saved, file_open_status, gpu_busy_notice,
-    network_refresh_failure, windows_vm_failure,
+    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, file_not_saved, file_open_status,
+    gpu_busy_notice, install_notice, network_refresh_failure, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -344,6 +344,53 @@ fn a_fault_of_one_site_does_not_blame_the_network() {
         for word in ["DNS", "DHCP", "TLS", "TCP", "HTTP"] {
             assert!(!failure.text.contains(word), "{failure:?}");
         }
+    }
+}
+
+#[test]
+fn an_install_says_what_works_and_what_is_missing() {
+    let slow = "VLC media player is installed. It cannot use the graphics card, so videos and games can be slow.";
+    for (raw, text) in [
+        ("Installed 'VLC media player' without the GPU, because pkgbuilder.img has no Venus driver", slow),
+        (
+            "Installed 'VLC media player' from the AUR package vlc-git without the GPU, because pkgbuilder.img has no Venus driver",
+            slow,
+        ),
+        ("Installed 'Editor' — ready to launch in Apps", "Editor is installed. The launcher has it."),
+        ("Installed 'Joe's Editor' from the AUR package joe — ready to launch in Apps", "Joe's Editor is installed. The launcher has it."),
+        ("Installing 'vlc' (Arch) into pkg_a.img of 'Editor'...", "Installing vlc"),
+        ("Starting the storage service for the install of 'vlc'.", "Installing vlc"),
+        ("Added 'hunspell-de' to pkg_a.img. It has no application of its own.", "This package has no window of its own, but it is installed: hunspell-de"),
+        ("Cancelled install of 'vlc'", "Cancelled install of 'vlc'"),
+        ("Already installing 'vlc'.", "Already installing 'vlc'."),
+    ] {
+        assert_eq!(install_notice(raw), text, "{raw}");
+    }
+}
+
+#[test]
+fn a_failed_install_does_not_blame_a_site_and_names_no_file() {
+    for (raw, text) in [
+        ("pkgbuilder.img is too old for this install. Build a new one.", "A file of App Installer is too old"),
+        ("STORAGE.CPO is too old for a package from the AUR. Install a new one.", "A file of App Installer is too old"),
+        ("pkgbuilder.img has no Venus driver for the installed container", "App Installer has no graphics driver"),
+        ("The installer did not build tool.img. Add the package on a host.", "App Installer did not make this container"),
+        ("Cannot install 'vlc': the storage service did not start.", "The service that writes to the disk did not start."),
+        ("Install failed: failed to commit transaction (not enough free disk space)", "The disk or the memory is full."),
+        ("Install failed: failed retrieving file 'vlc.pkg' from mirror.example : Could not resolve host", "The packages did not arrive"),
+        ("Install failed: target not found: vlc", "The package is not in the list any more."),
+        ("Install failed: vlc: signature from \"Someone\" is unknown trust", "The package has no valid signature"),
+        ("Install failed: the builder ended without a result (os error 2)", "The install did not work."),
+        ("Install failed: ", "The install did not work."),
+    ] {
+        let notice = install_notice(raw);
+        assert!(notice.starts_with(text), "{raw}: {notice}");
+        assert!(notice.chars().count() <= MAX_TOAST_CHARS && !notice.ends_with("..."), "{notice}");
+        for word in FORBIDDEN_JARGON.iter().chain(&[".img", "the site", "builder", "Venus"]) {
+            assert!(!notice.contains(word), "{raw}: {notice}");
+        }
+        let reason = raw.strip_prefix("Install failed: ").unwrap_or(raw);
+        assert!(notice.starts_with(InstallFailure::new(reason).text), "{raw}: {notice}");
     }
 }
 

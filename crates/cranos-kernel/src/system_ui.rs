@@ -34,7 +34,7 @@ use cranos_runtime::system_config::{
 };
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
-use cranos_runtime::user_message::NetFailure;
+use cranos_runtime::user_message::{InstallFailure, NetFailure, install_notice};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::controls::{
@@ -1578,14 +1578,31 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             });
         });
     } else if !state.status.is_empty() {
-        Note(state.status.clone(), palette().label);
+        Note(install_notice(&state.status), palette().label);
+        // The person can do something about it, so the reason is one click away.
+        if state.status.contains("without the GPU") {
+            Details("installer:cause".into(), || Note(NO_DRIVER.into(), palette().label_secondary));
+        }
     }
-    if let Some(error) = &state.error {
+    // The page shows two kinds of errors in one place. Those of a search name the list of packages.
+    let (search, install) = match &state.error {
+        Some(error) if error.starts_with("Arch API") || error.starts_with("AUR API") => (Some(error), None),
+        other => (None, other.as_ref()),
+    };
+    if let Some(error) = install {
+        let (failure, cause) = (InstallFailure::new(error), error.clone());
+        Group(move || {
+            Rows::default().row(failure.text, failure.help, || {});
+            let cause = cause.clone();
+            Details("installer:cause".into(), move || Note(cause.clone(), palette().label_secondary));
+        });
+    }
+    if let Some(error) = search {
         let (failure, sh) = (NetFailure::new(error), Rc::clone(shared));
         let text = if state.results.is_empty() { failure.text } else { "One of the two package lists did not answer. Some packages are missing here." };
         Group(move || {
             Rows::default().row(text, "", || {});
-            NetworkHelp(&sh, "installer", &failure);
+            NetworkHelp(&sh, "installer:search", &failure);
         });
     }
     if let Some(name) = &state.selected_pkg {
@@ -1609,6 +1626,12 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
 }
+
+/// Behind "Details" of an install without the graphics card.
+const NO_DRIVER: &str = "The file pkgbuilder.img has no driver for the graphics card. Copy a file with the driver to the disk. \
+    Set Graphics of the container to Venus GPU in Containers & Storage. Then install the program again. \
+    scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds such a file with the option --venus. \
+    docs/venus-guest.md has the steps.";
 
 /// Icon, name and description of a package with a button that selects it.
 #[composable]

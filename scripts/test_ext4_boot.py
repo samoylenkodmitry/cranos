@@ -855,7 +855,7 @@ def main() -> None:
             )
         st_cl, body_cl = post_json("/desktop", {"action": "close", "app": "editor"})
         cl_obj = json.loads(body_cl)
-        assert st_cl == 200 and cl_obj.get("dock_apps") == ["launcher", "files", "chat", "models"], f"idle dock must hold 4 daily anchors: {cl_obj}"
+        assert st_cl == 200 and cl_obj.get("dock_apps") == ["launcher", "files", "chat", "installer", "system"], f"the dock of a new installation: {cl_obj}"
         post_json("/desktop", {"action": "workspace", "id": 1})
         post_json("/desktop", {"action": "open", "app": "chat"})
         print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, 4-anchor daily dock, and right-click context menu verified", flush=True)

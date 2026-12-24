@@ -17,6 +17,7 @@ from cranos_ctl import CranosClient
 from make_guest_volume import HEADER, MIB, create_gpt
 from make_usb_image import build_image
 from test_task_boot import probe
+EARLIER_DOCK = ["builtin:files", "builtin:chat", "builtin:models"]
 
 
 def post_raw(port, path, payload):
@@ -68,6 +69,11 @@ def exercise_boot1(port, home_id, file_home_id, capture):
     assert calc_row["boot_on_start"] is False, calc_row
     assert scratch_row["key"] == "desktop/notes" and scratch_row["default_persistence"] == "temporary", scratch_row
     assert cfg["boot_apps"] == [], cfg["boot_apps"]
+    new_dock = ["builtin:files", "builtin:chat", "builtin:installer", "builtin:triage"]
+    assert cfg["dock"] == new_dock, cfg["dock"]
+    # An installation of an earlier version has these programs. Its file has no line about them.
+    code, updated = post_raw(port, "/config", {"dock": EARLIER_DOCK})
+    assert code == 200 and updated["dock"] == EARLIER_DOCK, (code, updated)
 
     # Reject unknown fields and out-of-range values without mutating config.
     code, err = post_raw(port, "/config", {"unknown_field": 1})
@@ -288,8 +294,8 @@ def exercise_boot2_persisted(port):
     assert cfg["vr"]["codec"] == "h264", cfg["vr"]
     assert cfg["vr"]["predict_poses"] is True, cfg["vr"]
     assert cfg["vr"]["floor_offset_mm"] == -120, cfg["vr"]
-    # The file has no line for the dock, as each file of an older version.
-    assert cfg["dock"] == ["builtin:files", "builtin:chat", "builtin:models"], cfg["dock"]
+    # A person who has the earlier dock keeps it.
+    assert cfg["dock"] == EARLIER_DOCK, cfg["dock"]
     assert cfg["catalog"][0]["default_persistence"] == "temporary", cfg["catalog"][0]
     assert cfg["catalog"][0]["boot_on_start"] is True, cfg["catalog"][0]
     assert len(cfg["catalog"]) == 3, cfg["catalog"]

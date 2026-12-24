@@ -61,10 +61,15 @@ def exercise(client, _, capture):
             d.post("/input", {"type": "mouse", "action": action, "x": point[0], "y": point[1]})
             time.sleep(0.1)
 
+    def start_paint():
+        """Start the red program in the upper left part of the desktop."""
+        surface = start_entry(d, 0)
+        shows(RED)
+        d.post("/desktop", dict(action="focus", app="guest", surface_id=surface, x=20, y=20, w=1120, h=735))
+        return surface
+
     # A program of the X11 display. A key goes to it.
-    paint = start_entry(d, 0)
-    shows(RED)
-    d.post("/desktop", dict(action="focus", app="guest", surface_id=paint, x=20, y=20, w=1120, h=735))
+    paint = start_paint()
     short = d.get("/vm/window")["fast_blits"]
     key()
     shows(GREEN)
@@ -134,6 +139,8 @@ def exercise(client, _, capture):
     d.press(tag=f"guest:session:{blue}")
     key()
     shows(YELLOW, "strip")
+    shared = common()
+    assert (shared["x"], shared["y"]) == (20, 20), f"the start of a second program moved the window: {shared}"
     dock.menu(f"dock:guest:{blue}")
     dock.choose("item:quit")
     shows(CYAN)
@@ -171,8 +178,7 @@ def exercise(client, _, capture):
     print("PASS the page with all containers opened beside a program with own windows", flush=True)
 
     # The end of the front program leaves the keys to the X11 program.
-    paint = start_entry(d, 0)
-    shows(RED)
+    paint = start_paint()
     front(last)
     d.post("/desktop", dict(action="close", app="guest", surface_id=twins))
     wait(lambda: surfaces(d.get("/vm/window")) == {paint}, lambda: d.get("/vm/window"), timeout=30)

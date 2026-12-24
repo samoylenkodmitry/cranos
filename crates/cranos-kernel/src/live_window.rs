@@ -22,6 +22,7 @@ use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
+use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
     PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
@@ -533,7 +534,7 @@ struct Window {
     profile_id: Option<String>,
     profile_program: Option<String>,
     fixed_mode: bool,
-    fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
+    fixed_fit: FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
     kept_open: Option<KeptOpen>,
@@ -3231,6 +3232,7 @@ impl Lease {
         };
         // Windows and other systems with an own start have their own layout setting.
         let layouts = if fixed_mode { GuestLayouts::Own } else { GuestLayouts::Us };
+        let fixed_fit = if slots.common().is_some() { FixedGuestFit::in_place() } else { FixedGuestFit::new() };
         slots.items.push(Window {
             saved,
             app,
@@ -3272,7 +3274,7 @@ impl Lease {
             profile_id,
             profile_program,
             fixed_mode,
-            fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
+            fixed_fit,
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
             kept_open: None,

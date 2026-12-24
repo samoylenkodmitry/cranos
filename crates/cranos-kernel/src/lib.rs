@@ -2739,6 +2739,11 @@ fn kernel_main(
         }
         // The copies of closed programs go to the disk in short steps.
         let saving = vm_snapshot_host::step();
+        if vm_snapshot_store::create::take_ui_changed()
+            && shared.borrow().desktop.is_visible(desktop::AppId::Triage)
+        {
+            shared.borrow_mut().notify();
+        }
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {

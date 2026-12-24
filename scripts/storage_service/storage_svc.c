@@ -63,6 +63,7 @@
 #define OP_FALLOCATE    17U
 #define OP_HOME_MARK    18U
 #define OP_CLAIM_FILE   19U
+#define OP_REPLACE      20U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -84,6 +85,10 @@
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
 #define HOME_MARK_FEATURE "home-mark-v1"
 #define FILE_CLAIM_FEATURE "file-claim-v1"
+#define REPLACE_FEATURE "replace-v1"
+
+/* OP_REPLACE: the old content gets the name of the new file. */
+#define REPLACE_KEEP_OLD 1U
 
 #define MAX_PARTS 16
 
@@ -287,6 +292,51 @@ static void take_folder_owner(const struct place *p) {
         fprintf(stderr, "[storage-svc] a new entry stays with root: %s\n", strerror(errno));
 }
 
+/* Gives the document `to` the complete content of the file `from`. The document has its old or its
+ * new content at every moment, also after a power loss. It keeps its owner and its permissions.
+ * `*kept` tells if the old content now has the name of `from`. Returns 0 or an errno. */
+static int replace_document(const struct place *from, const struct place *to, int keep_old, int *kept) {
+    *kept = 0;
+    int fd = open_place(from, O_RDONLY, 0);
+    if (fd < 0) return errno;
+    struct stat file, old;
+    int error = 0;
+    if (fstat(fd, &file) != 0) {
+        error = errno;
+    } else if (!S_ISREG(file.st_mode)) {
+        error = EINVAL;
+    } else if (fstatat(to->dir, to->name, &old, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(old.st_mode)) {
+            error = EINVAL;
+        } else {
+            /* FAT and NTFS volumes keep no owner. */
+            int owner = fchown(fd, old.st_uid, old.st_gid);
+            if (owner != 0 && errno != EPERM && errno != EOPNOTSUPP && errno != EINVAL) error = errno;
+            if (error == 0 && fchmod(fd, old.st_mode & 07777) != 0 && errno != EPERM && errno != EOPNOTSUPP)
+                error = errno;
+        }
+    } else if (errno != ENOENT) {
+        error = errno;
+    } else {
+        keep_old = 0;
+    }
+    /* A full disk can show only now. The new name must not come before the content. */
+    if (error == 0 && fsync(fd) != 0) error = errno;
+    close(fd);
+    if (error != 0) return error;
+    if (keep_old && renameat2(from->dir, from->name, to->dir, to->name, RENAME_EXCHANGE) == 0) {
+        *kept = 1;
+    } else if (renameat2(from->dir, from->name, to->dir, to->name, 0) != 0) {
+        return errno;
+    }
+    int folder = openat(to->dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder >= 0) {
+        if (fsync(folder) != 0 && errno != EINVAL) error = errno;
+        close(folder);
+    }
+    return error;
+}
+
 /* Reads the superblock of an ext4 file system, mounted or not. */
 static int read_stamp(const char *device, struct mount_stamp *stamp) {
     uint8_t sb[1024];
@@ -351,10 +401,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
-     * gets the owner of its folder, a change of a home folder removes its marks and a file of the
-     * desktop keeps its blocks. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
-                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, FILE_CLAIM_FEATURE);
+     * gets the owner of its folder, a change of a home folder removes its marks, a file of the desktop
+     * keeps its blocks and a new file can replace a document in one step. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, FILE_CLAIM_FEATURE,
+                                   REPLACE_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -433,6 +484,9 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
                     dev_path, fs, mp, strerror(errno));
             continue;
         }
+        /* Linux mounts an ext4 volume with the feature "read-only" without an error. */
+        struct statvfs volume;
+        if (actual_rw && statvfs(mp, &volume) == 0 && (volume.f_flag & ST_RDONLY)) actual_rw = 0;
         struct mounted_part *p = &g_parts[g_part_count++];
         snprintf(p->vol, sizeof(p->vol), "%s", vol);
         snprintf(p->fs, sizeof(p->fs), "%s", fs);
@@ -548,7 +602,7 @@ static int only_reads(uint16_t op) {
 static int changes_places(uint16_t op) {
     switch (op) {
     case OP_WRITE: case OP_CREATE: case OP_MKDIR: case OP_UNLINK: case OP_RMDIR: case OP_RENAME:
-    case OP_TRUNCATE: case OP_CHMOD: case OP_SYMLINK: case OP_UTIMENS: case OP_FALLOCATE:
+    case OP_TRUNCATE: case OP_CHMOD: case OP_SYMLINK: case OP_UTIMENS: case OP_FALLOCATE: case OP_REPLACE:
         return 1;
     default:
         return 0;
@@ -576,7 +630,8 @@ static int before_change(const struct place *p, uint16_t op, uint16_t origin) {
         exists = stat(path, &st) == 0;
     }
     /* The other name of this file can be in a home. The requests for a folder do not change the file. */
-    int in_folder = op == OP_UNLINK || op == OP_RENAME || op == OP_SYMLINK || op == OP_MKDIR || op == OP_RMDIR;
+    int in_folder = op == OP_UNLINK || op == OP_RENAME || op == OP_SYMLINK || op == OP_MKDIR || op == OP_RMDIR
+        || op == OP_REPLACE;
     if (exists && S_ISREG(st.st_mode) && st.st_nlink > 1 && !in_folder)
         parts |= drop_part(&g_marks, part_of(path));
     return save_lost(parts, part < 0 ? ~0U : parts | 1U << part);
@@ -898,7 +953,9 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, error ? errno_to_status(error) : 0, 0, 0, names, 0, 0);
         return 1; /* request clean exit after sending reply */
     }
+    case OP_REPLACE:
     case OP_RENAME: {
+        uint64_t answer = 0;
         if (aux0 == 0 || aux0 >= pay_len) {
             write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
             return 0;
@@ -911,12 +968,20 @@ static int handle_rpc(uint8_t *buf) {
                 if (status == 0) status = check_claims(&to, op);
                 if (status == 0) status = before_change(&from, op, origin);
                 if (status == 0) status = before_change(&to, op, origin);
-                if (status == 0 && renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) status = errno_to_status(errno);
+                if (status == 0 && op == OP_REPLACE) {
+                    int kept = 0;
+                    int error = from.guest && to.guest
+                        ? replace_document(&from, &to, (arg1 & REPLACE_KEEP_OLD) != 0, &kept) : EINVAL;
+                    if (error != 0) status = errno_to_status(error);
+                    answer = (uint64_t)kept;
+                } else if (status == 0 && renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) {
+                    status = errno_to_status(errno);
+                }
                 leave_place(&to);
             }
             leave_place(&from);
         }
-        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        write_reply_hdr(buf, op, (int16_t)status, answer, 0, 0, 0, 0);
         return 0;
     }
     case OP_WRITE:

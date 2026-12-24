@@ -566,6 +566,27 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
 
+    let files = crate::vfs_ro::open_files();
+    if !files.is_empty() {
+        SectionTitle("Open Files".into());
+        let sh = Rc::clone(shared);
+        Group(move || {
+            let rows = Rows::default();
+            for file in files.clone() {
+                let program = crate::live_window::trusted_label(file.guest, 0);
+                let right = if file.change { "can change this file" } else { "can only read this file" };
+                let sh = Rc::clone(&sh);
+                rows.row(file.name, format!("{program} {right}. {}", file.path), move || {
+                    if file.change {
+                        let stop = UiAction::StopFileChanges { guest: file.guest, grant: file.grant };
+                        let tag = format!("file:stop:{}:{}", file.guest.instance, file.grant);
+                        button(&sh, &tag, "Make Read-Only", ButtonKind::Normal, stop);
+                    }
+                });
+            }
+        });
+    }
+
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());
     Group(move || {

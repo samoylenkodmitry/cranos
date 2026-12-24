@@ -53,11 +53,13 @@ static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
+const REPLACE_FEATURE: &str = "replace-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static NEW_ENTRIES_TAKE_OWNER: AtomicBool = AtomicBool::new(false);
 static MARKS_HOMES: AtomicBool = AtomicBool::new(false);
+static CAN_REPLACE: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
 /// The service took an eject. It ends by itself when everything is saved.
 static EJECT_RECEIVED: AtomicBool = AtomicBool::new(false);
@@ -270,7 +272,8 @@ pub fn refresh_partitions() {
         if parts.is_empty() {
             // Whole-disk filesystem (e.g. raw ISO-9660 or raw ext4/exfat USB flash).
             let total_bytes = info.total_sectors.saturating_mul(info.sector_size as u64);
-            let fs = crate::block::probe_partition_fs(disk_idx, 0, total_bytes);
+            let probe = crate::block::probe_partition(disk_idx, 0, total_bytes);
+            let fs = probe.kind();
             if fs != FsKind::Unknown {
                 let s = fs_slot(fs);
                 let num = next_idx[s];
@@ -285,12 +288,14 @@ pub fn refresh_partitions() {
                     fs_kind: fs,
                     is_esp: false,
                     writable_backing,
+                    volume_id: probe.volume_id().to_vec(),
                 });
             }
             continue;
         }
         for p in parts {
-            let fs = crate::block::probe_partition_fs(disk_idx, p.byte_start, p.byte_len);
+            let probe = crate::block::probe_partition(disk_idx, p.byte_start, p.byte_len);
+            let fs = probe.kind();
             if fs == FsKind::Unknown {
                 continue;
             }
@@ -312,6 +317,7 @@ pub fn refresh_partitions() {
                 fs_kind: fs,
                 is_esp: p.is_esp,
                 writable_backing,
+                volume_id: probe.volume_id().to_vec(),
             });
         }
     }
@@ -392,6 +398,13 @@ pub fn service_volumes() -> Vec<(String, FsKind)> {
     volumes.into_iter().filter(|(_, owner)| mounted(*owner)).map(|(desc, _)| (desc.vol_name, desc.fs_kind)).collect()
 }
 
+/// The number that the format of this volume gave to it, or nothing. It stays when the disks change
+/// their order.
+pub fn volume_id(vol_name: &str) -> Vec<u8> {
+    let parts = LEASES.lock().snapshot();
+    parts.into_iter().find(|(part, _)| part.vol_name == vol_name).map(|(part, _)| part.volume_id).unwrap_or_default()
+}
+
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
 pub fn linux_is_asleep() -> bool {
     LEASES.lock().linux_is_asleep
@@ -432,6 +445,11 @@ pub fn marks_homes() -> bool {
     MARKS_HOMES.load(Ordering::Acquire)
 }
 
+/// Returns true when the running service can replace a document in one step (`OP_REPLACE`).
+pub fn can_replace() -> bool {
+    CAN_REPLACE.load(Ordering::Acquire)
+}
+
 /// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
 /// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
@@ -460,6 +478,7 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
         crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
     }
     MARKS_HOMES.store(marks, Ordering::Release);
+    CAN_REPLACE.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
     let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
     let mut opening = OPENING.lock();
     let now = crate::cpu::now_nanos();

@@ -3053,10 +3053,9 @@ pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
 pub fn start_guest_with_grant(
     entry: Option<usize>,
     temporary: bool,
-    host_path: String,
-    is_dir: bool,
+    grant: crate::vfs_ro::PendingGrant,
 ) -> String {
-    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant { host_path, is_dir }), Vec::new(), None)
+    start_guest_inner(entry, temporary, Some(OpenHandoff::LiveGrant(grant)), Vec::new(), None)
 }
 
 /// Starts a program that opens this address first.
@@ -3169,9 +3168,7 @@ fn start_with_shared_home(
         true,
     )?;
     let open_file = match &handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
-            Some(crate::vfs_ro::PendingGrant { host_path: host_path.clone(), is_dir: *is_dir }.guest_path())
-        }
+        Some(OpenHandoff::LiveGrant(grant)) => Some(grant.guest_path()),
         Some(OpenHandoff::Link(address)) => Some(address.clone()),
         _ => None,
     };
@@ -3226,9 +3223,7 @@ fn add_to_running(
     handoff: Option<&OpenHandoff>,
 ) -> Result<Option<String>, String> {
     match handoff {
-        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => {
-            crate::vfs_ro::add_live_grant(host, host_path, *is_dir).map(Some)
-        }
+        Some(OpenHandoff::LiveGrant(grant)) => crate::vfs_ro::add_live_grant(host, grant).map(Some),
         Some(OpenHandoff::Link(address)) => Ok(Some(address.clone())),
         _ => Ok(None),
     }

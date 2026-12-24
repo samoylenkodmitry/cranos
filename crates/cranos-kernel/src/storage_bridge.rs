@@ -384,6 +384,13 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// The volumes that the running service mounted, with their file systems.
+pub fn service_volumes() -> Vec<(String, FsKind)> {
+    let mounted = |owner| matches!(owner, PartitionOwner::StorageService { mounted: true, .. });
+    let volumes = LEASES.lock().snapshot();
+    volumes.into_iter().filter(|(_, owner)| mounted(*owner)).map(|(desc, _)| (desc.vol_name, desc.fs_kind)).collect()
+}
+
 /// Returns `true` when the latest scan detected a hibernated Linux system on disk.
 pub fn linux_is_asleep() -> bool {
     LEASES.lock().linux_is_asleep

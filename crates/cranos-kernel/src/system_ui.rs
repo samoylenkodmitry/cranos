@@ -48,7 +48,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{PopUp, Shared, act, choice, edit, open_choices};
+use crate::ui_kit::{Choice, PopUp, Shared, act, choice, edit, open_choices};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -421,39 +421,68 @@ fn lock_page(shared: &Shared) {
     }
 }
 
+/// The tag of the choice of the city.
+pub const TIME_ZONE: &str = "time:zone";
+
+/// Shows the page with a setting and then its choice. `tag` is the tag of its control.
+pub fn show_setting(s: &mut UiShared, tag: &'static str) {
+    let page = match tag {
+        TIME_ZONE => SystemTab::General,
+        _ => return,
+    };
+    select_tab(s, page);
+    // A window that opens closes the menus, so the choice comes after it.
+    s.actions.extend([UiAction::WinOpen(AppId::Triage), UiAction::OpenSetting(tag)]);
+}
+
+/// Opens the choice of a setting at the pointer.
+pub fn open_choice_of(shared: &Shared, tag: &str) {
+    if tag == TIME_ZONE {
+        open_choices(shared, zone_choices(shared));
+    }
+}
+
+/// The first line shows the present value on the button. A region opens the menu of its cities.
+fn zone_choices(shared: &Shared) -> Vec<Choice> {
+    let chosen = crate::system_config::time().zone;
+    let set = |zone| act(shared, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
+    let found = crate::local_time::found_zone();
+    let none = found.map_or_else(|| "Not set, the clock shows UTC".into(), |zone| format!("Automatic ({})", zone.city()));
+    let mut lines = vec![choice(none, chosen.is_none(), set(None))];
+    if let Some(zone) = chosen.filter(|zone| *zone != Zone::UTC) {
+        lines.push(choice(zone.city(), true, || {}));
+    }
+    let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
+    regions.sort_unstable();
+    regions.dedup();
+    for region in regions {
+        let sh = Rc::clone(shared);
+        lines.push(choice(format!("{region}…"), false, move || {
+            let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
+            cities.sort_by(|a, b| a.0.cmp(&b.0));
+            let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
+            open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, chosen == Some(zone), set(zone))).collect());
+        }));
+    }
+    lines.push(choice("UTC", chosen == Some(Zone::UTC), set(Some(Zone::UTC))));
+    lines
+}
+
 /// Time zone and form of the clock.
 fn date_rows(shared: &Shared) {
     let rows = Rows::default();
     let time = crate::system_config::time();
-    let found = crate::local_time::found_zone();
-    let detail = match (time.zone, found) {
+    let detail = match (time.zone, crate::local_time::found_zone()) {
         (Some(_), _) => "",
         (None, Some(_)) => "CranOS uses the time zone of the Linux system on this computer.",
-        (None, None) => "The clock shows UTC until you choose a city.",
+        (None, None) if crate::local_time::zones_differ() => {
+            "The Linux systems on this computer have different time zones. Choose your city."
+        }
+        (None, None) => "Choose your city.",
     };
     let sh = Rc::clone(shared);
     rows.row("Time zone", detail, move || {
-        let automatic = found.map_or_else(|| "Automatic".into(), |zone| format!("Automatic ({})", zone.city()));
-        let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
-        // The first line shows the present value on the button. A region opens the menu of its cities.
-        let mut lines = vec![choice(automatic, time.zone.is_none(), set(None))];
-        if let Some(zone) = time.zone.filter(|zone| *zone != Zone::UTC) {
-            lines.push(choice(zone.city(), true, || {}));
-        }
-        let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
-        regions.sort_unstable();
-        regions.dedup();
-        for region in regions {
-            let sh = Rc::clone(&sh);
-            lines.push(choice(format!("{region}…"), false, move || {
-                let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
-                cities.sort_by(|a, b| a.0.cmp(&b.0));
-                let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
-                open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, time.zone == Some(zone), set(zone))).collect());
-            }));
-        }
-        lines.push(choice("UTC", time.zone == Some(Zone::UTC), set(Some(Zone::UTC))));
-        PopUp(&sh, "time:zone", "Time zone", lines);
+        PopUp(&sh, TIME_ZONE, "Time zone", zone_choices(&sh));
     });
     let hours = time.clock == ClockStyle::Hours24;
     let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };

@@ -137,6 +137,7 @@ pub mod win_platform;
 pub mod worker;
 pub mod xhci_init;
 pub mod xhci_quirks;
+pub mod zone_search;
 pub mod zygote;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

@@ -46,6 +46,12 @@ class Clock(Desktop):
             time.sleep(0.2)
         raise AssertionError((label, [c["label"] for c in self.choices()]))
 
+    def question(self):
+        """The banner that asks for the city."""
+        texts = [c for c in self.controls() if c["window"].startswith("__notice_") and "Choose your city" in c["label"]]
+        return [c["tag"] for c in self.controls(clickable=True) if texts and c["tag"].startswith("notice:banner:")
+                and c["window"] == texts[0]["window"]]
+
     def to(self, tag):
         """Scroll the page of the settings down to a control."""
         row = self.control(tag="settings:general")
@@ -64,12 +70,53 @@ def without_a_zone(port, capture):
     assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
     print("PASS A computer without a Linux system shows UTC and says so", flush=True)
 
+    # A click on the question opens the settings and the regions.
+    wait(d.question, "nothing asks for the city")
+    d.screen("question")
+    time.sleep(0.6)  # The banner takes no click at once.
+    d.press(tag=d.question()[0])
+    wait(d.choices, "no regions")
+    assert any(c["label"] == "Not set, the clock shows UTC" for c in d.choices()), d.choices()
+    assert d.controls(tag="settings:general"), "the settings are closed"
+    d.screen("regions")
+    d.choose("Asia…")
+    d.choose("Tokyo")
+    d.shows(r"Fri Jul 2   0[678]:\d\d")
+    wait(lambda: not d.question(), "the question stays after the answer")
+    d.press(tag="bar:notices")
+    d.control(window="__notices", label="No Messages")
+    d.post("/input", dict(type="key", code="Escape"))
+    print("PASS The desktop asks for the city and a click leads to the choice", flush=True)
+
+    # The question comes once at each start.
+    d.post("/config", {"time_zone": None})
+    d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
+    d.to("time:24h")
+    value = d.control(tag="time:zone")["label"]
+    assert "Not set, the clock shows UTC" in value, value
+    time.sleep(3)
+    assert not d.question()
+    d.screen("not-set")
+
+
+def ask_again(port, capture):
+    d = Clock(CranosClient("127.0.0.1", port), capture)
+    wait(d.question, "the second start asks nothing")
+    # A person who wants UTC says so.
+    d.post("/config", {"time_zone": "UTC"})
+    wait(lambda: not d.question(), "the question stays")
+    d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
+    d.post("/config", {"time_zone": None})
+    print("PASS The next start asks again until a city is chosen", flush=True)
+
 
 def choose_a_city(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     # The disk has the old name of the zone, as many installations do.
     d.shows(r"Fri Jul 2   0[345]:\d\d")
     assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h"}
+    time.sleep(2)
+    assert not d.question(), "the desktop asks for a city that it knows"
     print("PASS The clock follows the Linux system on the disk", flush=True)
 
     # The calendar turns its pages. Escape closes it. It opens again at the present month.
@@ -124,11 +171,32 @@ def choose_a_city(port, capture):
 def after_a_restart(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     d.shows(r"Fri Jul 2   [678]:\d\d AM")
+    time.sleep(2)
+    assert not d.question(), "the desktop asks for a city that the person chose"
     d.post("/config", {"time_zone": "America/New_York", "clock": "24h"})
     d.shows(r"Thu Jul 1   1[789]:\d\d")
     d.post("/config", {"time_zone": None})
     d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
     print("PASS The choice stays after a restart without the Linux disk", flush=True)
+
+
+def two_systems(port, capture):
+    d = Clock(CranosClient("127.0.0.1", port), capture)
+    d.shows(r"Thu Jul 1   2[123]:\d\d UTC")
+    assert d.get("/config")["time"] == {"zone": None, "found": None, "clock": "24h"}
+    wait(d.question, "nothing asks for the city")
+    print("PASS Two Linux systems with different zones give none and the desktop asks", flush=True)
+
+
+def linux_disk(tmp, zone):
+    """An ext4 disk of a Linux system."""
+    root, disk = tmp / zone.split("/")[1], tmp / f"{zone.split('/')[1]}.img"
+    (root / "etc").mkdir(parents=True)
+    (root / "etc/localtime").symlink_to(f"../usr/share/zoneinfo/{zone}")
+    with disk.open("wb") as file:
+        file.truncate(64 << 20)
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, disk], check=True)
+    return disk
 
 
 def main():
@@ -140,14 +208,11 @@ def main():
         args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        root, linux, esp = tmp / "root", tmp / "linux.img", tmp / "esp.img"
-        (root / "etc").mkdir(parents=True)
-        (root / "etc/localtime").symlink_to("../usr/share/zoneinfo/Asia/Calcutta")
-        with linux.open("wb") as disk:
-            disk.truncate(64 << 20)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, linux], check=True)
+        esp = tmp / "esp.img"
+        linux, other = linux_disk(tmp, "Asia/Calcutta"), linux_disk(tmp, "Europe/Paris")
         build_image(str(args.efi), str(esp), None, net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        for step, volumes in ((without_a_zone, ()), (choose_a_city, (linux,)), (after_a_restart, ())):
+        for step, volumes in ((without_a_zone, ()), (ask_again, ()), (two_systems, (linux, other)),
+                              (choose_a_city, (linux,)), (after_a_restart, ())):
             probe(tmp, esp, volumes=volumes, extra_devices=RTC, exercise=lambda port: step(port, args.capture))
 
 

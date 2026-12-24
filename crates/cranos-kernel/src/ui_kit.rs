@@ -9,6 +9,7 @@ use core::cell::RefCell;
 use cranos_runtime::user_message::NetFailure;
 use cranos_shell::controls::{Action, ButtonKind, Details, Note, PopUpButton, PushButton};
 use cranos_shell::menu::{Command, MenuItem};
+use cranos_shell::text_mouse::OnEdit;
 
 use cranos_shell::theme::palette;
 
@@ -38,9 +39,14 @@ pub fn edit(shared: &Shared, change: impl Fn(&mut UiShared) + 'static) -> impl F
     }
 }
 
-/// Callback that gives the keyboard to a field.
-pub fn type_into(shared: &Shared, field: InputTarget) -> impl Fn() + 'static {
-    edit(shared, move |s| s.desktop.active_input = field)
+/// Callback that gives the keyboard to a field and moves its cursor.
+pub fn type_into(shared: &Shared, field: InputTarget) -> OnEdit {
+    let shared = Rc::clone(shared);
+    OnEdit::new(move |edit| {
+        let mut s = shared.borrow_mut();
+        s.edit_field(field, edit);
+        s.notify();
+    })
 }
 
 /// Opens a menu at the pointer, or under the control that a key pressed. The desktop draws it, so the

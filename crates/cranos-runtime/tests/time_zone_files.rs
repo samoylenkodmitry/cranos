@@ -36,20 +36,24 @@ fn library_offset(at: i64) -> i32 {
     out.offset as i32
 }
 
-/// First moment from December 2026 to 2035 at which the C library and the table differ.
+/// First moment from January 2026 to 2035 at which the C library and the table differ.
 ///
 /// The Palestinian zones have changes in the month of Ramadan that no rule holds. From 2036 they
-/// fall into the summer, so the comparison ends before.
+/// fall into the summer, so the comparison ends before. Morocco had such a change until March 2026.
+/// The table has one earlier rule for a zone. Cuba had two in 2026, the older one until March.
 fn difference(zone: Zone) -> Option<(i64, i32, i32)> {
-    const START: i64 = 1_796_083_200;
+    const YEAR_2026: i64 = 1_767_225_600;
+    const APRIL_2026: i64 = 1_775_001_600;
+    let later = ["Africa/Casablanca", "Africa/El_Aaiun", "America/Havana"].contains(&zone.name());
+    let start = if later { APRIL_2026 } else { YEAR_2026 };
     const END: i64 = 2_082_758_400;
     const STEP: i64 = 43_200;
     let check = |at| {
         let (library, own) = (library_offset(at), zone.offset(at));
         (library != own).then_some((at, library, own))
     };
-    let mut before = library_offset(START);
-    for at in (START..END).step_by(STEP as usize) {
+    let mut before = library_offset(start);
+    for at in (start..END).step_by(STEP as usize) {
         let now = library_offset(at);
         if now != before {
             // Find the second of the change and look at both sides of it.

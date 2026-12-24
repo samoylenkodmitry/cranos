@@ -284,6 +284,20 @@ pub enum InputTarget {
 }
 
 impl InputTarget {
+    /// The app with this field.
+    pub const fn app(self) -> Option<AppId> {
+        Some(match self {
+            Self::None => return None,
+            Self::ChatDraft => AppId::Chat,
+            Self::KiwixQuery => AppId::Kiwix,
+            Self::FilesSearch | Self::FilesName => AppId::Files,
+            Self::EditorBody | Self::EditorName => AppId::Editor,
+            Self::WebQuery => AppId::Web,
+            Self::TerminalCmd => AppId::Terminal,
+            Self::WifiSsid | Self::WifiPassphrase | Self::ContainerLabel | Self::InstallerQuery => AppId::Triage,
+        })
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",

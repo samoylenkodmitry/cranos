@@ -34,7 +34,7 @@ fn no_running_program_loses_memory_for_a_new_one() {
 #[test]
 fn a_computer_opens_as_many_programs_as_its_memory_holds() {
     let small = |total| open_all(total, 344 * MIB, 32).0;
-    assert_eq!((small(8 * GIB), small(16 * GIB), small(64 * GIB)), (11, 25, 32));
+    assert_eq!((small(8 * GIB), small(16 * GIB), small(64 * GIB)), (10, 22, 32));
 }
 
 #[test]

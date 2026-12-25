@@ -62,6 +62,8 @@ pub mod vram_layout;
 pub mod volume_path;
 pub mod vr_bus;
 pub mod vr_presentation;
+#[forbid(unsafe_code)]
+pub mod warm_handoff;
 pub mod guest;
 pub mod guest_acpi;
 pub mod guest_eth;

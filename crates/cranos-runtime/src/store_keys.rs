@@ -198,21 +198,34 @@ impl Closed {
     }
 }
 
-impl MainKey {
-    /// Closes this key. A door has a salt of its own, and one number belongs to one key. So a nonce from the
-    /// number never comes twice with another key.
-    fn close(&self, door: &Key, kind: Kind) -> [u8; 48] {
-        door.wrap(&self.key, &nonce(&self.id), &[LABEL, &[kind as u8], &self.id])
+/// What lies readable beside a closed key. Without the password nobody can change it. A person can know a key that
+/// lay open, so this person must not make CranOS use it for new copies.
+struct Label {
+    text: Vec<u8>,
+    /// The same text always closes the same key, because one number belongs to one key. Another text has another
+    /// nonce. Each door has a salt of its own.
+    nonce: [u8; 12],
+}
+
+impl Label {
+    fn new(kind: Kind, lay_open: bool, id: &Id) -> Self {
+        let text = [LABEL, &[kind.code(lay_open)], id].concat();
+        let hash = Sha256::digest(&text);
+        Self { nonce: core::array::from_fn(|at| hash[at]), text }
     }
 }
 
-fn nonce(id: &Id) -> [u8; 12] {
-    core::array::from_fn(|at| id[at])
-}
-
 impl ClosedKey {
+    fn new(main: &Main, door: &Key) -> Self {
+        let Main { kind, lay_open, key } = main;
+        let label = Label::new(*kind, *lay_open, &key.id);
+        let closed = door.wrap(&key.key, &label.nonce, &[&label.text]);
+        Self { kind: *kind, lay_open: *lay_open, id: key.id, closed }
+    }
+
     fn open(&self, door: &Key) -> Option<MainKey> {
-        let key = door.unwrap(&self.closed, &nonce(&self.id), &[LABEL, &[self.kind as u8], &self.id])?;
+        let label = Label::new(self.kind, self.lay_open, &self.id);
+        let key = door.unwrap(&self.closed, &label.nonce, &[&label.text])?;
         Some(MainKey { id: self.id, key })
     }
 }
@@ -223,13 +236,7 @@ impl Door {
     }
 
     fn fill(&mut self, key: &Key, all: &[&Main]) {
-        let close = |main: &&Main| ClosedKey {
-            kind: main.kind,
-            lay_open: main.lay_open,
-            id: main.key.id,
-            closed: main.key.close(key, main.kind),
-        };
-        self.keys = all.iter().map(close).collect();
+        self.keys = all.iter().map(|main| ClosedKey::new(main, key)).collect();
     }
 }
 
@@ -581,6 +588,8 @@ impl Keys {
         self.ring = self.open_keys();
         for closed in &door.keys {
             let Some(key) = closed.open(&password) else {
+                // A file with one wrong key gives none of its keys.
+                self.ring = self.open_keys();
                 self.problem = Some(UNFIT);
                 return None;
             };

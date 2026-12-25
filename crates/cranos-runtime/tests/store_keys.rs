@@ -8,6 +8,8 @@ use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Protection, Scr
 use cranos_runtime::sealed::{self, MainKey, Save};
 use cranos_runtime::store_keys::{Closed, Found, Id, Keys, Kind, Name, Outside, State, Write};
 
+use sha2::{Digest, Sha256};
+
 type Files = BTreeMap<Name, Vec<u8>>;
 
 const OLD: &str = "open sesame";
@@ -430,6 +432,56 @@ fn a_key_that_lay_open_closes_no_new_copy() {
             }
         },
     );
+}
+
+/// Somebody kept the key that lay open. This person changes `STORE.KEY` and its copy, so that CranOS uses this key
+/// for new copies.
+#[test]
+fn nobody_brings_a_key_that_lay_open_back_without_the_password() {
+    // One door: its lock, its salt, its cost and the number of its keys. Then the keys: kind, number, closed key.
+    const KEYS: usize = 8 + 2 + 2 + 16 + 16 + 4 + 2;
+    const ROW: usize = 1 + 16 + 48;
+    const LAY_OPEN: u8 = 2;
+    let (files, program, _) = with_password();
+    let mut computer = Computer::start(&files).unlock(OLD);
+    computer.change(OLD, "");
+    computer.change("", NEW);
+    let files = computer.files();
+    let old = sealed::key_id(&program.0).unwrap();
+    let new = sealed::key_id(&computer.save(Kind::Programs).0).unwrap();
+    let whole = &files[&Name::StoreKey];
+    assert_eq!((whole.len() - KEYS - 32) % ROW, 0);
+    let rows: Vec<[u8; ROW]> = whole[KEYS..whole.len() - 32].chunks(ROW).map(|row| row.try_into().unwrap()).collect();
+    assert!(rows.iter().any(|row| row[1..17] == old && row[0] & LAY_OPEN != 0));
+    let changed = |change: &dyn Fn(&mut Vec<[u8; ROW]>)| {
+        let mut rows = rows.clone();
+        change(&mut rows);
+        let count = (rows.len() as u16).to_le_bytes();
+        let mut file = [&whole[..KEYS - 2], &count, &rows.concat()].concat();
+        file.extend_from_slice(&Sha256::digest(&file));
+        let mut files = files.clone();
+        files.insert(Name::StoreKey, file.clone());
+        files.insert(Name::StoreCopy, file);
+        Computer::start(&files).unlock(NEW)
+    };
+    let same = changed(&|_| ());
+    assert!(same.opens(&program) && sealed::key_id(&same.save(Kind::Programs).0) == Some(new));
+    let clear = |rows: &mut Vec<[u8; ROW]>| rows.iter_mut().for_each(|row| row[0] &= !LAY_OPEN);
+    let without_new = |rows: &mut Vec<[u8; ROW]>| rows.retain(|row| row[1..17] != new);
+    let both = |rows: &mut Vec<[u8; ROW]>| {
+        clear(rows);
+        without_new(rows);
+    };
+    for change in [&clear as &dyn Fn(&mut Vec<_>), &both] {
+        let computer = changed(change);
+        for kind in [Kind::Programs, Kind::Systems] {
+            assert!(computer.hands.keys.for_save(kind).is_err(), "CranOS uses a key of a changed file");
+        }
+        assert!(computer.hands.disk.writes.is_empty(), "CranOS overwrites the file");
+    }
+    // Without the new key CranOS makes another one.
+    let id = sealed::key_id(&changed(&without_new).save(Kind::Programs).0).unwrap();
+    assert!(id != old && id != new);
 }
 
 #[test]

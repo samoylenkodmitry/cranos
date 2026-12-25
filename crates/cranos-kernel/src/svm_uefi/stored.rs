@@ -444,8 +444,10 @@ pub(super) fn current() -> Option<Arc<StoredGuest>> {
 
 /// The memory that [`forget_unused`] can give to another program.
 pub fn unused_bytes() -> u64 {
+    let saving = disk::is_saving();
     let stored = STORED.lock();
-    stored.as_ref().filter(|copy| Arc::strong_count(copy) == 1).map_or(0, |copy| copy.ram.len() as u64 * PAGE_2M)
+    let unused = stored.as_ref().filter(|copy| Arc::strong_count(copy) == 1 + saving as usize);
+    unused.map_or(0, |copy| copy.ram.len() as u64 * PAGE_2M)
 }
 
 /// Gives the memory of the copy to another program, but not while a container runs from it.

@@ -109,6 +109,11 @@ pub fn check(need: Need) -> Result<(), String> {
     }
 }
 
+/// The free memory for work that needs `bytes` and leaves the reserves of the guests alone.
+pub fn with_reserves(bytes: usize) -> usize {
+    bytes + RESERVES.lock().held() as usize
+}
+
 /// So many programs run in the shared guest with this instance.
 pub fn set_programs(id: u64, programs: usize) {
     RESERVES.lock().set_programs(id, programs);

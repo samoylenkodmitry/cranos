@@ -2903,6 +2903,12 @@ fn a_refused_system_leaves_no_block_on_the_disk() {
         pass();
     }
     vm_snapshot_store::wipe::set_rules(Rules::unknown().without_system(SYSTEM));
+    // CranOS saves the system again with another key at the end of this work. A power cut must find the end too.
+    while vm_snapshot_store::wipe::is_due() {
+        assert!(pass());
+    }
+    let banks = [BANK_A, BANK_B].map(|at| disk().flushed[at as usize..at as usize + 4096].try_into().unwrap());
+    assert!(!newest_store_index(&banks).wiping, "the disk still waits for the end");
     while pass() {}
     assert_eq!(load_system(), Err(Missing::NoCopy));
     let program = START + entries()[0].offset;

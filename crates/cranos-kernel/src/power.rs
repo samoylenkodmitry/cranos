@@ -22,6 +22,8 @@ use crate::kprintln;
 use crate::pci::{pci_read32, pci_write32};
 use crate::serial::{inb, outb};
 use crate::smp;
+use crate::sync::SpinMutex;
+use cranos_runtime::energy::EnergyMeter;
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
@@ -37,6 +39,10 @@ const HWCR_CPB_DIS_BIT: u64 = 1 << 25;
 const MSR_AMD_PSTATE_CUR_LIM: u32 = 0xC001_0061;
 const MSR_AMD_PSTATE_CTL: u32 = 0xC001_0062;
 const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
+
+// The energy of the whole processor and its units, for AMD and for Intel
+const AMD_ENERGY: [u32; 2] = [0xC001_0299, 0xC001_029B];
+const INTEL_ENERGY: [u32; 2] = [0x606, 0x611];
 
 // AMD Zen 2/3 SMN thermal sensor (k10temp F17H_M01H_THM_TCON_CUR_TMP)
 const AMD_SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
@@ -84,6 +90,8 @@ pub struct PowerSnapshot {
     pub pstate: u8,
     pub pstate_mhz: u32,
     pub boost_enabled: bool,
+    /// The mean power of the processor in the last second. Some processors have no counter for it.
+    pub cpu_w: Option<u32>,
     pub fan_duty: Option<u8>,
     pub gpu_fan_duty: Option<u8>,
     pub has_pstate: bool,
@@ -98,6 +106,10 @@ static HAS_INTEL_DTS_TEMP: AtomicBool = AtomicBool::new(false);
 static INTEL_USE_PKG_DTS: AtomicBool = AtomicBool::new(false);
 static INTEL_TJMAX_C: AtomicU8 = AtomicU8::new(100);
 static INTEL_CUR_MHZ: AtomicU32 = AtomicU32::new(0);
+/// The meter and the register with the energy.
+static ENERGY: SpinMutex<Option<(EnergyMeter, u32)>> = SpinMutex::new(None);
+/// `u32::MAX`: no number yet.
+static CPU_W: AtomicU32 = AtomicU32::new(u32::MAX);
 static HAS_CLEVO_EC: AtomicBool = AtomicBool::new(false);
 static CLEVO_SUBSYS: AtomicU32 = AtomicU32::new(0);
 static CLEVO_MANUAL_MASK: AtomicU8 = AtomicU8::new(0);
@@ -479,6 +491,13 @@ pub fn init() {
         return;
     }
 
+    let has_amd_energy = is_amd && __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 14) != 0;
+    if has_amd_energy || is_intel {
+        let [units, energy] = if is_amd { AMD_ENERGY } else { INTEL_ENERGY };
+        let read = |register| crate::ring0::safe_rdmsr(register).ok();
+        *ENERGY.lock() = read(energy).and_then(|_| read(units)).and_then(EnergyMeter::new).map(|meter| (meter, energy));
+    }
+
     if is_amd && matches!(family, 0x17 | 0x19 | 0x1A) {
         let cur_lim = unsafe { cpu::rdmsr(MSR_AMD_PSTATE_CUR_LIM) };
         let max_p = ((cur_lim >> 4) & 0x7) as u8;
@@ -745,6 +764,10 @@ pub fn tick(busy: bool) -> bool {
         (now.saturating_sub(last) / 1_000_000).clamp(100, 2000)
     };
     LAST_TICK_NS.store(now, Ordering::Relaxed);
+    if let Some((meter, register)) = ENERGY.lock().as_mut().filter(|(meter, _)| meter.is_due(now)) {
+        let power = meter.read(unsafe { cpu::rdmsr(*register) } as u32, now);
+        CPU_W.store(power.map_or(u32::MAX, |milliwatts| (milliwatts + 500) / 1000), Ordering::Relaxed);
+    }
 
     let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
     let prev_boost = TARGET_BOOST.load(Ordering::Relaxed);
@@ -1003,6 +1026,7 @@ pub fn snapshot() -> PowerSnapshot {
         pstate: p,
         pstate_mhz: mhz,
         boost_enabled: TARGET_BOOST.load(Ordering::Acquire),
+        cpu_w: Some(CPU_W.load(Ordering::Relaxed)).filter(|&watts| watts != u32::MAX),
         fan_duty: if HAS_CLEVO_EC.load(Ordering::Acquire) && fan > 0 {
             Some(fan)
         } else {

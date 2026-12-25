@@ -1667,6 +1667,30 @@ impl SharedCardState {
         }
     }
 
+    /// Summarizes the fixed shared-card GPU VA regions for fault diagnostics.
+    pub fn debug_va_summary(&self) -> String {
+        let win = self.weights_window.map_or(0, |(_, _, va)| va);
+        format!(
+            "open={:#x} lmem={:#x} code={:#x}+{:#x} stage={:#x} win={:#x} vram={} sys={}",
+            self.open.address,
+            self.local_mem.address,
+            self.code_mem.address,
+            self.code_cur,
+            self.stage_mem.address,
+            win,
+            self.vram_allocs.len(),
+            self.sys_allocs.len()
+        )
+    }
+
+    fn log_recent_service_dmesg(label: &str) {
+        let lines = gpu_bridge::recent_service_serial_lines();
+        let skip = lines.len().saturating_sub(8);
+        for line in &lines[skip..] {
+            kprintln!("[nvgpu-card] {label} svc_dmesg: {line}");
+        }
+    }
+
     pub fn wait_copy_sem(&mut self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
         let now0 = cpu::now_nanos();
         let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
@@ -1683,6 +1707,7 @@ impl SharedCardState {
                     if now >= deadline {
                         let (info, st) = self.read_error_words(1);
                         self.lost = true;
+                        Self::log_recent_service_dmesg(label);
                         return Err(format!("{label}: copy timeout (target={target}, err={info}/{st:#x})"));
                     }
                     if now.saturating_sub(last_pump) >= 8_000_000 {
@@ -1739,6 +1764,7 @@ impl SharedCardState {
                     if now >= deadline {
                         let (info, st) = self.read_error_words(0);
                         self.lost = true;
+                        Self::log_recent_service_dmesg(label);
                         return Err(format!("{label}: compute timeout (target={target}, err={info}/{st:#x})"));
                     }
                     if now.saturating_sub(last_pump) >= 8_000_000 {

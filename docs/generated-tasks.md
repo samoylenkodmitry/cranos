@@ -24,7 +24,7 @@ Any CranScript program can query `task_value("heat", "peak")` or `task_value("he
 
 | Definition field | Accepted values |
 | --- | --- |
-| Source | `gpu_c`, `cpu_c`, `cpu_mhz`, `gpu_fan_pct`, `cpu_fan_pct` |
+| Source | `gpu_c`, `cpu_c`, `cpu_mhz`, `cpu_w`, `gpu_fan_pct`, `cpu_fan_pct` |
 | Sample period | 250 to 60000 milliseconds |
 | Samples retained | 2 to 600 |
 | Moving average width | 1 through the sample count |

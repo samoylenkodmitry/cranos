@@ -2281,6 +2281,11 @@ pub fn probe_report() -> String {
         ));
         out.push_str(&format!("diag={}\n", st.diag_string()));
     }
+    let svc_lines = crate::gpu_bridge::recent_service_serial_lines();
+    let skip = svc_lines.len().saturating_sub(12);
+    for line in &svc_lines[skip..] {
+        out.push_str(&format!("svc_dmesg={line}\n"));
+    }
     out
 }
 

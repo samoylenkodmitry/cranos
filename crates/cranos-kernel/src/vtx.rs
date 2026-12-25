@@ -76,6 +76,12 @@ use cranos_runtime::vtx_virtio::{
     VtxVirtioBlk, VtxVirtioBlkSnapshot, build_vtx_virtio_probe_disk, populate_vtx_virtio_probe_ram,
     virtio_probe_guest_state,
 };
+use cranos_runtime::vtx_zygote::{
+    VTX_ZYGOTE_BUF_VA, VTX_ZYGOTE_CHECKPOINT_BANNER, VTX_ZYGOTE_CLONE_A_ID, VTX_ZYGOTE_CLONE_B_ID,
+    VTX_ZYGOTE_SENTINEL, VTX_ZYGOTE_VMCALL_DONE, VTX_ZYGOTE_VMCALL_READY, VtxSyscallMsrState,
+    VtxZygoteCloneOutcome, VtxZygoteDecodedParts, VtxZygoteIsolationVerdict, VtxZygoteSnapshot,
+    build_vtx_zygote_initramfs,
+};
 
 use crate::sync::SpinMutex;
 use crate::{core_tls, cpu, idt, mem, ring0, svm};
@@ -1653,8 +1659,17 @@ impl VtxVcpu {
 
     fn new_linux(
         caps: VmxCapabilities,
-        mut ept: EptTable,
+        ept: EptTable,
         arena: VmArenaGuard,
+        plan: &VtxLinuxBootPlan,
+    ) -> Result<Self, String> {
+        Self::new_linux_with_backing(caps, ept, GuestRamBacking::Arena(arena), plan)
+    }
+
+    fn new_linux_with_backing(
+        caps: VmxCapabilities,
+        mut ept: EptTable,
+        backing: GuestRamBacking,
         plan: &VtxLinuxBootPlan,
     ) -> Result<Self, String> {
         let _ = ept.enable_ad_bits()?;
@@ -1674,14 +1689,19 @@ impl VtxVcpu {
         let mut vcpu = Self::new_configured(
             caps,
             ept,
-            GuestRamBacking::Arena(arena),
+            backing,
             guest,
             initial_regs,
             VtxIrqInjector::new(),
         )?;
-        // Enable the ~1 ms hardware VMX preemption timer so the single-vCPU Linux guest can run
+        vcpu.enable_linux_preemption_timer()?;
+        Ok(vcpu)
+    }
+
+    fn enable_linux_preemption_timer(&mut self) -> Result<(), String> {
+        // Enable the ~1 ms hardware VMX preemption timer so a single-vCPU Linux guest can run
         // `PAUSE` natively without hanging Core 0 or starving legacy PIT `jiffies` ticks.
-        if vcpu.caps.pinbased.allows_one(PIN_VMX_PREEMPTION_TIMER) {
+        if self.caps.pinbased.allows_one(PIN_VMX_PREEMPTION_TIMER) {
             let misc = idt::safe_rdmsr_local(MSR_IA32_VMX_MISC).unwrap_or(5);
             let rate = (misc & 0x1F) as u32;
             let tsc_per_ms = (cpu::tsc_hz() / 1_000).max(1_000_000);
@@ -1695,13 +1715,13 @@ impl VtxVcpu {
                 vmwrite(VmcsField::VmxPreemptionTimerValue, ticks)
                     .map_err(|err| format!("VMWRITE(PreemptTimer, {ticks:#x}) failed: {err:?}"))?;
             }
-            vcpu.preempt_ticks = ticks;
-            if vcpu.caps.procbased.allows_zero(PROC_PAUSE_EXITING) {
-                vcpu.base_proc_based &= !PROC_PAUSE_EXITING;
-                vcpu.set_window_exiting_bits(0)?;
+            self.preempt_ticks = ticks;
+            if self.caps.procbased.allows_zero(PROC_PAUSE_EXITING) {
+                self.base_proc_based &= !PROC_PAUSE_EXITING;
+                self.set_window_exiting_bits(0)?;
             }
         }
-        Ok(vcpu)
+        Ok(())
     }
 
     fn from_snapshot_cow(
@@ -2733,48 +2753,12 @@ impl VtxVcpu {
                 }
                 VmxExitReason::Cpuid => {
                     cpuid_exits += 1;
-                    let leaf = self.regs.rax as u32;
-                    let subleaf = self.regs.rcx as u32;
-                    let (mut eax, mut ebx, mut ecx, mut edx) = match leaf {
-                        0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
-                        0xD | 0x8000_001F => (0, 0, 0, 0),
-                        _ => ring0::cpuid_read(leaf, subleaf),
-                    };
-                    if leaf == 0 {
-                        eax = eax.min(0x9);
-                    } else if leaf == 1 {
-                        // Hide MONITOR/MWAIT, VMX, FMA, PCID, x2APIC, TSC-deadline, XSAVE/AVX/F16C
-                        // and advertise hypervisor presence.
-                        ecx = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(
-                            ecx, 0, false, false,
-                        ) & !((1 << 5) | (1 << 17));
-                    } else if leaf == 7 && subleaf == 0 {
-                        eax = 0;
-                        ebx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(ebx, false, true)
-                            & !((1 << 2) | (1 << 10) | (1 << 14));
-                        // Hide PKU/OSPKE, WAITPKG (TPAUSE/UMWAIT/UMONITOR #UD without secondary
-                        // VMX enable), CET_SS, VAES/VPCLMULQDQ (require AVX), and SGX_LC.
-                        ecx &= !((1 << 3)
-                            | (1 << 4)
-                            | (1 << 5)
-                            | (1 << 7)
-                            | (1 << 9)
-                            | (1 << 10)
-                            | (1 << 30));
-                        // Hide unemulated speculation MSRs, HYBRID, and CET_IBT.
-                        edx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(edx)
-                            & !((1 << 15) | (1 << 20));
-                    } else if leaf == 7 {
-                        (eax, ebx, ecx, edx) = (0, 0, 0, 0);
-                    } else if leaf == 0x8000_0001 {
-                        ecx &= !((1 << 2) | (1 << 29));
-                    } else if leaf == 0x8000_0008 {
-                        ebx = cranos_runtime::svm_xstate::filter_cpuid_ext8_ebx(ebx);
-                    }
-                    self.regs.rax = eax as u64;
-                    self.regs.rbx = ebx as u64;
-                    self.regs.rcx = ecx as u64;
-                    self.regs.rdx = edx as u64;
+                    let (eax, ebx, ecx, edx) =
+                        filter_linux_cpuid(self.regs.rax as u32, self.regs.rcx as u32);
+                    self.regs.rax = eax;
+                    self.regs.rbx = ebx;
+                    self.regs.rcx = ecx;
+                    self.regs.rdx = edx;
                 }
                 VmxExitReason::IoInstruction => {
                     io_exits += 1;
@@ -2799,80 +2783,7 @@ impl VtxVcpu {
                         error = Some(format!("failed to decode MSR exit {decoded:?}"));
                         break;
                     };
-                    match msr_info.kind {
-                        MsrAccessKind::Rdmsr => {
-                            let val = match msr_info.msr {
-                                MSR_IA32_EFER => {
-                                    unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0)
-                                }
-                                MSR_IA32_PAT => {
-                                    unsafe { vmread(VmcsField::GuestIa32Pat) }.unwrap_or(0)
-                                }
-                                MSR_IA32_FS_BASE => {
-                                    unsafe { vmread(VmcsField::GuestFsBase) }.unwrap_or(0)
-                                }
-                                MSR_IA32_GS_BASE => {
-                                    unsafe { vmread(VmcsField::GuestGsBase) }.unwrap_or(0)
-                                }
-                                MSR_IA32_STAR => syscall_msrs.guest_star,
-                                MSR_IA32_LSTAR => syscall_msrs.guest_lstar,
-                                MSR_IA32_CSTAR => syscall_msrs.guest_cstar,
-                                MSR_IA32_FMASK => syscall_msrs.guest_fmask,
-                                MSR_IA32_KERNEL_GS_BASE => syscall_msrs.guest_kernel_gs_base,
-                                MSR_IA32_APIC_BASE => *shadow_msrs
-                                    .get(&MSR_IA32_APIC_BASE)
-                                    .unwrap_or(&0x0000_0000_FEE0_0900),
-                                MSR_IA32_MISC_ENABLE => *shadow_msrs
-                                    .get(&MSR_IA32_MISC_ENABLE)
-                                    .unwrap_or(&0x0000_0000_0000_0001),
-                                MSR_IA32_TSC => unsafe { core::arch::x86_64::_rdtsc() },
-                                other => shadow_msrs.get(&other).copied().unwrap_or(0),
-                            };
-                            let (lo, hi) = MsrExitInfo::split_msr_value(val);
-                            self.regs.rax = lo;
-                            self.regs.rdx = hi;
-                        }
-                        MsrAccessKind::Wrmsr => {
-                            let val = msr_info.write_value.unwrap_or(0);
-                            match msr_info.msr {
-                                MSR_IA32_EFER => {
-                                    let _ = unsafe { vmwrite(VmcsField::GuestIa32Efer, val) };
-                                }
-                                MSR_IA32_PAT => {
-                                    let _ = unsafe { vmwrite(VmcsField::GuestIa32Pat, val) };
-                                }
-                                MSR_IA32_FS_BASE => {
-                                    let _ = unsafe { vmwrite(VmcsField::GuestFsBase, val) };
-                                }
-                                MSR_IA32_GS_BASE => {
-                                    let _ = unsafe { vmwrite(VmcsField::GuestGsBase, val) };
-                                }
-                                MSR_IA32_STAR => syscall_msrs.guest_star = val,
-                                MSR_IA32_LSTAR => {
-                                    if is_canonical_addr(val) {
-                                        syscall_msrs.guest_lstar = val;
-                                    }
-                                }
-                                MSR_IA32_CSTAR => {
-                                    if is_canonical_addr(val) {
-                                        syscall_msrs.guest_cstar = val;
-                                    }
-                                }
-                                MSR_IA32_FMASK => syscall_msrs.guest_fmask = val & 0xFFFF_FFFF,
-                                MSR_IA32_KERNEL_GS_BASE => {
-                                    if is_canonical_addr(val) {
-                                        syscall_msrs.guest_kernel_gs_base = val;
-                                    }
-                                }
-                                MSR_IA32_APIC_BASE | MSR_IA32_MISC_ENABLE => {
-                                    shadow_msrs.insert(msr_info.msr, val);
-                                }
-                                other => {
-                                    shadow_msrs.insert(other, val);
-                                }
-                            }
-                        }
-                    }
+                    self.handle_linux_msr_exit(msr_info, &mut syscall_msrs, &mut shadow_msrs);
                 }
                 VmxExitReason::Vmcall => {
                     self.regs.rax = 0;
@@ -4871,6 +4782,29 @@ impl GuestSyscallMsrGuard {
         }
         self.guest_loaded = false;
     }
+    fn export_guest(&self) -> VtxSyscallMsrState {
+        VtxSyscallMsrState {
+            star: self.guest_star,
+            lstar: self.guest_lstar,
+            cstar: self.guest_cstar,
+            fmask: self.guest_fmask,
+            kernel_gs_base: self.guest_kernel_gs_base,
+        }
+    }
+
+    fn import_guest(&mut self, state: VtxSyscallMsrState) {
+        self.guest_star = state.star;
+        if is_canonical_addr(state.lstar) {
+            self.guest_lstar = state.lstar;
+        }
+        if is_canonical_addr(state.cstar) {
+            self.guest_cstar = state.cstar;
+        }
+        self.guest_fmask = state.fmask & 0xFFFF_FFFF;
+        if is_canonical_addr(state.kernel_gs_base) {
+            self.guest_kernel_gs_base = state.kernel_gs_base;
+        }
+    }
 }
 
 impl Drop for GuestSyscallMsrGuard {
@@ -5766,6 +5700,870 @@ fn format_smp_probe_err(supported: bool, error: String) -> String {
         "bsp_halted": false,
         "ap_halted": false,
         "smp_snapshot_crc_ok": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Live Linux Ring-3 Userspace Zygote Checkpoint & Dual-Clone CoW Fork Probe
+// (`POST /vm/vtx_zygote_probe`)
+// ============================================================================
+
+fn filter_linux_cpuid(leaf: u32, subleaf: u32) -> (u64, u64, u64, u64) {
+    let (mut eax, mut ebx, mut ecx, mut edx) = match leaf {
+        0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
+        0xD | 0x8000_001F => (0, 0, 0, 0),
+        _ => ring0::cpuid_read(leaf, subleaf),
+    };
+    if leaf == 0 {
+        eax = eax.min(0x9);
+    } else if leaf == 1 {
+        // Hide MONITOR/MWAIT, VMX, FMA, PCID, x2APIC, TSC-deadline, XSAVE/AVX/F16C
+        // and advertise hypervisor presence.
+        ecx = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(ecx, 0, false, false)
+            & !((1 << 5) | (1 << 17));
+    } else if leaf == 7 && subleaf == 0 {
+        eax = 0;
+        ebx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(ebx, false, true)
+            & !((1 << 2) | (1 << 10) | (1 << 14));
+        // Hide PKU/OSPKE, WAITPKG (TPAUSE/UMWAIT/UMONITOR #UD without secondary
+        // VMX enable), CET_SS, VAES/VPCLMULQDQ (require AVX), and SGX_LC.
+        ecx &= !((1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 30));
+        // Hide unemulated speculation MSRs, HYBRID, and CET_IBT.
+        edx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(edx) & !((1 << 15) | (1 << 20));
+    } else if leaf == 7 {
+        (eax, ebx, ecx, edx) = (0, 0, 0, 0);
+    } else if leaf == 0x8000_0001 {
+        ecx &= !((1 << 2) | (1 << 29));
+    } else if leaf == 0x8000_0008 {
+        ebx = cranos_runtime::svm_xstate::filter_cpuid_ext8_ebx(ebx);
+    }
+    (eax as u64, ebx as u64, ecx as u64, edx as u64)
+}
+
+#[derive(Default)]
+struct ZygoteStageTelemetry {
+    exits: u32,
+    intr_exits: u32,
+    cow_faults: u32,
+    stopped_at_vmcall: bool,
+    vmcall_cpl: u8,
+    vmcall_args: Option<VmcallArgs>,
+    vm_error: Option<u32>,
+    error: Option<String>,
+}
+
+impl VtxVcpu {
+    fn handle_linux_msr_exit(
+        &mut self,
+        msr_info: MsrExitInfo,
+        syscall_msrs: &mut GuestSyscallMsrGuard,
+        shadow_msrs: &mut BTreeMap<u32, u64>,
+    ) {
+        match msr_info.kind {
+            MsrAccessKind::Rdmsr => {
+                let val = match msr_info.msr {
+                    MSR_IA32_EFER => unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0),
+                    MSR_IA32_PAT => unsafe { vmread(VmcsField::GuestIa32Pat) }.unwrap_or(0),
+                    MSR_IA32_FS_BASE => unsafe { vmread(VmcsField::GuestFsBase) }.unwrap_or(0),
+                    MSR_IA32_GS_BASE => unsafe { vmread(VmcsField::GuestGsBase) }.unwrap_or(0),
+                    MSR_IA32_STAR => syscall_msrs.guest_star,
+                    MSR_IA32_LSTAR => syscall_msrs.guest_lstar,
+                    MSR_IA32_CSTAR => syscall_msrs.guest_cstar,
+                    MSR_IA32_FMASK => syscall_msrs.guest_fmask,
+                    MSR_IA32_KERNEL_GS_BASE => syscall_msrs.guest_kernel_gs_base,
+                    MSR_IA32_APIC_BASE => *shadow_msrs
+                        .get(&MSR_IA32_APIC_BASE)
+                        .unwrap_or(&0x0000_0000_FEE0_0900),
+                    MSR_IA32_MISC_ENABLE => *shadow_msrs
+                        .get(&MSR_IA32_MISC_ENABLE)
+                        .unwrap_or(&0x0000_0000_0000_0001),
+                    MSR_IA32_TSC => unsafe { core::arch::x86_64::_rdtsc() },
+                    other => shadow_msrs.get(&other).copied().unwrap_or(0),
+                };
+                let (lo, hi) = MsrExitInfo::split_msr_value(val);
+                self.regs.rax = lo;
+                self.regs.rdx = hi;
+            }
+            MsrAccessKind::Wrmsr => {
+                let val = msr_info.write_value.unwrap_or(0);
+                match msr_info.msr {
+                    MSR_IA32_EFER => {
+                        let _ = unsafe { vmwrite(VmcsField::GuestIa32Efer, val) };
+                    }
+                    MSR_IA32_PAT => {
+                        let _ = unsafe { vmwrite(VmcsField::GuestIa32Pat, val) };
+                    }
+                    MSR_IA32_FS_BASE => {
+                        let _ = unsafe { vmwrite(VmcsField::GuestFsBase, val) };
+                    }
+                    MSR_IA32_GS_BASE => {
+                        let _ = unsafe { vmwrite(VmcsField::GuestGsBase, val) };
+                    }
+                    MSR_IA32_STAR => syscall_msrs.guest_star = val,
+                    MSR_IA32_LSTAR => {
+                        if is_canonical_addr(val) {
+                            syscall_msrs.guest_lstar = val;
+                        }
+                    }
+                    MSR_IA32_CSTAR => {
+                        if is_canonical_addr(val) {
+                            syscall_msrs.guest_cstar = val;
+                        }
+                    }
+                    MSR_IA32_FMASK => syscall_msrs.guest_fmask = val & 0xFFFF_FFFF,
+                    MSR_IA32_KERNEL_GS_BASE => {
+                        if is_canonical_addr(val) {
+                            syscall_msrs.guest_kernel_gs_base = val;
+                        }
+                    }
+                    MSR_IA32_APIC_BASE | MSR_IA32_MISC_ENABLE => {
+                        shadow_msrs.insert(msr_info.msr, val);
+                    }
+                    other => {
+                        shadow_msrs.insert(other, val);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_linux_zygote_stage(
+        &mut self,
+        bus: &mut VtxDeviceBus,
+        virtio_blk: &mut VtxVirtioBlk,
+        syscall_msrs: &mut GuestSyscallMsrGuard,
+        shadow_msrs: &mut BTreeMap<u32, u64>,
+        stop_vmcall: u64,
+        allow_cow: bool,
+        max_exits: u32,
+    ) -> ZygoteStageTelemetry {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(4096);
+        let start_ns = cpu::now_nanos();
+        let mut last_ns = start_ns;
+        let mut t = ZygoteStageTelemetry::default();
+        let mut last_exit_reason: Option<u16> = None;
+
+        while t.exits < max_exits {
+            let now = cpu::now_nanos();
+            if now.saturating_sub(start_ns) >= VTX_LINUX_MAX_WALL_NS {
+                let rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                let cs = unsafe { vmread(VmcsField::GuestCsSelector) }.unwrap_or(0);
+                t.error = Some(format!(
+                    "VT-x Linux zygote stage exceeded wall timeout ({} ms) exits={} last_exit={last_exit_reason:?} rip={rip:#x} cs={cs:#x}",
+                    VTX_LINUX_MAX_WALL_NS / 1_000_000,
+                    t.exits
+                ));
+                break;
+            }
+            let elapsed = now.saturating_sub(last_ns);
+            last_ns = now;
+            bus.poll_interrupts(elapsed, &mut self.irq_injector);
+            if let Err(err) = self.prepare_irq_injection() {
+                t.error = Some(err);
+                break;
+            }
+
+            syscall_msrs.load_guest();
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            syscall_msrs.save_guest_and_restore_host();
+            if status != 0 {
+                if status == 2 {
+                    t.vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                t.error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!(
+                        "VMLAUNCH/VMRESUME failed (VMfailValid, err={:?})",
+                        t.vm_error
+                    ),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    t.error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+            last_exit_reason = Some(decoded.basic_code);
+
+            if decoded.vm_entry_failure {
+                t.error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                t.intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if t.intr_exits >= max_intr_exits {
+                    t.error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({}) at rip={guest_rip:#x}",
+                        t.intr_exits
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            t.exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => continue,
+                VmxExitReason::VmxPreemptionTimerExpired => {
+                    if self.preempt_ticks != 0 {
+                        let _ = unsafe {
+                            vmwrite(VmcsField::VmxPreemptionTimerValue, self.preempt_ticks)
+                        };
+                    }
+                    continue;
+                }
+                VmxExitReason::Cpuid => {
+                    let (eax, ebx, ecx, edx) =
+                        filter_linux_cpuid(self.regs.rax as u32, self.regs.rcx as u32);
+                    self.regs.rax = eax;
+                    self.regs.rbx = ebx;
+                    self.regs.rcx = ecx;
+                    self.regs.rdx = edx;
+                }
+                VmxExitReason::IoInstruction => {
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        t.error = Some(format!("invalid IO_INSTRUCTION qualification {qual:#x}"));
+                        break;
+                    };
+                    self.dispatch_device_pio(bus, io);
+                    if bus.reset_requested() {
+                        t.error = Some(String::from("unexpected guest reset before zygote VMCALL"));
+                        break;
+                    }
+                }
+                VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                    let Some(msr_info) = MsrExitInfo::decode(
+                        decoded.reason,
+                        self.regs.rcx,
+                        self.regs.rax,
+                        self.regs.rdx,
+                    ) else {
+                        t.error = Some(format!("failed to decode MSR exit {decoded:?}"));
+                        break;
+                    };
+                    self.handle_linux_msr_exit(msr_info, syscall_msrs, shadow_msrs);
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                        t.error = Some(format!(
+                            "invalid VMCALL insn_len={inst_len} at rip={guest_rip:#x}"
+                        ));
+                        break;
+                    };
+                    if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                        t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                        break;
+                    }
+                    if args.nr == stop_vmcall {
+                        let cs = unsafe { vmread(VmcsField::GuestCsSelector) }.unwrap_or(0);
+                        t.vmcall_cpl = (cs & 3) as u8;
+                        t.vmcall_args = Some(args);
+                        t.stopped_at_vmcall = true;
+                        break;
+                    }
+                    self.regs.rax = 0;
+                    continue;
+                }
+                VmxExitReason::Pause | VmxExitReason::Mwait | VmxExitReason::Monitor => {}
+                VmxExitReason::Hlt => {
+                    match self.handle_interruptible_hlt(
+                        bus,
+                        &mut last_ns,
+                        guest_rip,
+                        inst_len,
+                        VTX_HLT_TIMER_WAIT_CAP_NS,
+                    ) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            t.error = Some(String::from(
+                                "guest halted permanently before zygote VMCALL",
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    if allow_cow && info.is_write_protect() {
+                        if let Err(err) = self.handle_ept_cow_fault(gpa) {
+                            t.error = Some(err);
+                            break;
+                        }
+                        t.cow_faults += 1;
+                        continue;
+                    }
+                    match self.dispatch_virtio_mmio(virtio_blk, bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_device_mmio(bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            t.error = Some(format!(
+                                "EPT violation at GPA {gpa:#x} (r={} w={} x={} not_present={} wp={})",
+                                info.read,
+                                info.write,
+                                info.execute,
+                                info.is_not_present(),
+                                info.is_write_protect()
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptMisconfiguration => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    t.error = Some(format!("EPT misconfiguration at GPA {gpa:#x}"));
+                    break;
+                }
+                other => {
+                    t.error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                t.error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
+            }
+        }
+        t
+    }
+}
+
+fn read_arena_u64(arena: &VmArenaGuard, gpa: u64) -> Option<u64> {
+    let off = usize::try_from(gpa).ok()?;
+    let end = off.checked_add(8)?;
+    if end > arena.size_bytes {
+        return None;
+    }
+    let ptr = (arena.phys_addr() + gpa) as *const u8;
+    let mut buf = [0u8; 8];
+    unsafe {
+        core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), 8);
+    }
+    Some(u64::from_le_bytes(buf))
+}
+
+fn run_zygote_clone(
+    caps: VmxCapabilities,
+    snap: &VtxZygoteSnapshot,
+    parts: &VtxZygoteDecodedParts,
+    base_ram_hpa: u64,
+    base_ram_bytes: usize,
+    clone_id: u32,
+) -> Result<VtxZygoteCloneOutcome, String> {
+    let t0 = cpu::now_nanos();
+    let mut clone_vcpu =
+        VtxVcpu::from_snapshot_cow(caps, &parts.vcpu, base_ram_hpa, base_ram_bytes)?;
+    clone_vcpu.enable_linux_preemption_timer()?;
+    clone_vcpu.regs.rax = u64::from(clone_id);
+
+    let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+    bus.restore_snapshot(&parts.device_bus)
+        .map_err(|err| format!("clone {clone_id:#x} device bus restore failed: {err:?}"))?;
+    bus.restore_pic_uart_extended_state(snap.pic_uart_ext);
+
+    let mut virtio_blk = VtxVirtioBlk::new(
+        VTX_LINUX_VIRTIO_MMIO_GPA,
+        VTX_VIRTIO_GSI,
+        build_vtx_virtio_probe_disk(),
+    );
+    virtio_blk
+        .restore_snapshot(&parts.virtio_blk)
+        .map_err(|err| format!("clone {clone_id:#x} virtio restore failed: {err:?}"))?;
+
+    let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    syscall_msrs.import_guest(snap.syscall_msrs);
+    let mut shadow_msrs: BTreeMap<u32, u64> = snap.shadow_msrs.iter().copied().collect();
+
+    let stage = clone_vcpu.run_linux_zygote_stage(
+        &mut bus,
+        &mut virtio_blk,
+        &mut syscall_msrs,
+        &mut shadow_msrs,
+        VTX_ZYGOTE_VMCALL_DONE,
+        true,
+        50_000,
+    );
+    let resume_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+    let vpid = clone_vcpu.vpid();
+    let cow_pages = clone_vcpu.cow_pages.len();
+    let serial_out = String::from_utf8_lossy(bus.serial_bytes()).into_owned();
+    drop(clone_vcpu);
+
+    if let Some(err) = stage.error {
+        return Err(format!(
+            "clone {clone_id:#x} failed ({err}); serial={serial_out:?}"
+        ));
+    }
+    if !stage.stopped_at_vmcall {
+        return Err(format!(
+            "clone {clone_id:#x} did not reach DONE VMCALL in {} exits; serial={serial_out:?}",
+            stage.exits
+        ));
+    }
+    let args = stage
+        .vmcall_args
+        .ok_or_else(|| format!("clone {clone_id:#x} missing DONE VMCALL args"))?;
+
+    Ok(VtxZygoteCloneOutcome {
+        clone_id,
+        vpid,
+        done_cpl: stage.vmcall_cpl,
+        reported_clone_id: args.arg0,
+        reported_mutated: args.arg1,
+        observed_before: args.arg2,
+        resume_us,
+        exits: stage.exits,
+        cow_pages,
+        serial_out,
+    })
+}
+
+/// Runs the live Ring-3 Linux 6.18.65 zygote checkpoint -> `CRNVTXZ1` snapshot -> dual-clone
+/// EPT CoW warm-resume isolation proof (`POST /vm/vtx_zygote_probe`).
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without `#GP`.
+pub fn run_vtx_zygote_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_zygote_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_zygote_probe_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    if EMBEDDED_LINUX_KERNEL.is_empty() {
+        return (
+            "422 Unprocessable Entity",
+            format_zygote_probe_err(true, String::from(guest_kernel::MISSING)),
+        );
+    }
+
+    let initrd = build_vtx_zygote_initramfs();
+    let cmdline_text =
+        match guest_kernel::command_line(guest_kernel::OWN, DEFAULT_VTX_LINUX_CMDLINE) {
+            Ok(line) => line,
+            Err(err) => {
+                return (
+                    "422 Unprocessable Entity",
+                    format_zygote_probe_err(true, err),
+                );
+            }
+        };
+    let requested_bytes = (128usize * 1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let plan = match VtxLinuxBootPlan::plan(
+        EMBEDDED_LINUX_KERNEL,
+        initrd.len(),
+        &cmdline_text,
+        requested_bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "422 Unprocessable Entity",
+                format_zygote_probe_err(true, format!("invalid zygote Linux boot plan: {err:?}")),
+            );
+        }
+    };
+
+    let mut arena = match VmArenaGuard::acquire(plan.ram_bytes) {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                "503 Service Unavailable",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = plan.write_into_guest_ram(
+        arena.as_mut_slice(),
+        EMBEDDED_LINUX_KERNEL,
+        &initrd,
+        &cmdline_text,
+    ) {
+        drop(arena);
+        return (
+            "422 Unprocessable Entity",
+            format_zygote_probe_err(true, format!("populate zygote Linux RAM failed: {err:?}")),
+        );
+    }
+
+    let base_ram_hpa = arena.phys_addr();
+    let base_ram_bytes = plan.ram_bytes;
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: base_ram_hpa,
+            size: base_ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, format!("build zygote EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let base_ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+
+    // Stage 1: Cold-boot Linux 6.18.65 once to Ring-3 `/init` zygote checkpoint `VMCALL`.
+    let boot_t0 = cpu::now_nanos();
+    let mut base_vcpu = match VtxVcpu::new_linux_with_backing(
+        caps,
+        base_ept,
+        GuestRamBacking::ExternalBorrowed,
+        &plan,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+    let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+    let mut virtio_blk = VtxVirtioBlk::new(
+        VTX_LINUX_VIRTIO_MMIO_GPA,
+        VTX_VIRTIO_GSI,
+        build_vtx_virtio_probe_disk(),
+    );
+    let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+
+    let boot_stage = base_vcpu.run_linux_zygote_stage(
+        &mut bus,
+        &mut virtio_blk,
+        &mut syscall_msrs,
+        &mut shadow_msrs,
+        VTX_ZYGOTE_VMCALL_READY,
+        false,
+        200_000,
+    );
+    let boot_to_checkpoint_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
+    let boot_serial = String::from_utf8_lossy(bus.serial_bytes()).into_owned();
+
+    if let Some(err) = boot_stage.error {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_zygote_probe_err(
+                true,
+                format!(
+                    "base zygote boot failed ({err}); serial_tail={:?}",
+                    &boot_serial[boot_serial.len().saturating_sub(400)..]
+                ),
+            ),
+        );
+    }
+    if !boot_stage.stopped_at_vmcall {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_zygote_probe_err(
+                true,
+                format!(
+                    "base zygote did not reach READY VMCALL in {} exits; serial_tail={:?}",
+                    boot_stage.exits,
+                    &boot_serial[boot_serial.len().saturating_sub(400)..]
+                ),
+            ),
+        );
+    }
+    let Some(ready_args) = boot_stage.vmcall_args else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_zygote_probe_err(true, String::from("missing READY VMCALL args")),
+        );
+    };
+    let checkpoint_cpl = boot_stage.vmcall_cpl;
+    let checkpoint_buf_va = ready_args.arg0;
+    let checkpoint_sentinel = ready_args.arg1;
+    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+    let Some(checkpoint_buf_gpa) =
+        base_vcpu.translate_guest_gva_to_gpa(guest_cr3, checkpoint_buf_va)
+    else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_zygote_probe_err(
+                true,
+                format!(
+                    "failed to translate Ring-3 buf VA {checkpoint_buf_va:#x} under CR3 {guest_cr3:#x}"
+                ),
+            ),
+        );
+    };
+    let base_vpid = base_vcpu.vpid();
+    let vcpu_snap = match base_vcpu.capture_snapshot(base_ram_bytes as u64) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(base_vcpu);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+    // Exit VMX cleanly on base vCPU before launching CoW clones on Core 0.
+    drop(base_vcpu);
+
+    let zygote_snap = VtxZygoteSnapshot {
+        vcpu_snapshot_blob: vcpu_snap.encode(),
+        device_bus_blob: bus.capture_snapshot().encode(),
+        pic_uart_ext: bus.pic_uart_extended_state(),
+        virtio_blk_blob: virtio_blk.capture_snapshot().encode(),
+        syscall_msrs: syscall_msrs.export_guest(),
+        shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        checkpoint_buf_va,
+        checkpoint_buf_gpa,
+        checkpoint_sentinel,
+        checkpoint_cpl,
+    };
+    let encoded_snap = zygote_snap.encode();
+    let decoded_snap = match VtxZygoteSnapshot::decode(&encoded_snap) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, format!("CRNVTXZ1 decode failed: {err:?}")),
+            );
+        }
+    };
+    let decoded_parts = match decoded_snap.validate_sub_blobs() {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, format!("CRNVTXZ1 sub-blob verify failed: {err:?}")),
+            );
+        }
+    };
+    let snapshot_crc_ok = decoded_snap == zygote_snap;
+    let base_sentinel_initial = read_arena_u64(&arena, checkpoint_buf_gpa).unwrap_or(0);
+
+    // Stage 2: Fork & resume Clone A directly in Ring-3 Linux userspace over read-only CoW EPT.
+    let clone_a = match run_zygote_clone(
+        caps,
+        &decoded_snap,
+        &decoded_parts,
+        base_ram_hpa,
+        base_ram_bytes,
+        VTX_ZYGOTE_CLONE_A_ID,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+    let base_sentinel_after_a = read_arena_u64(&arena, checkpoint_buf_gpa).unwrap_or(0);
+
+    // Stage 3: Fork & resume Clone B from the exact same untouched base snapshot & RAM.
+    let clone_b = match run_zygote_clone(
+        caps,
+        &decoded_snap,
+        &decoded_parts,
+        base_ram_hpa,
+        base_ram_bytes,
+        VTX_ZYGOTE_CLONE_B_ID,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_zygote_probe_err(true, err),
+            );
+        }
+    };
+    let base_sentinel_after_b = read_arena_u64(&arena, checkpoint_buf_gpa).unwrap_or(0);
+
+    // Release 128 MiB VM arena completely before reporting `arena_bytes_after`.
+    drop(arena);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    let verdict = VtxZygoteIsolationVerdict::evaluate(
+        VTX_ZYGOTE_SENTINEL,
+        base_vpid,
+        base_sentinel_after_a,
+        base_sentinel_after_b,
+        &clone_a,
+        &clone_b,
+    );
+    let checkpoint_banner_seen = boot_serial.contains(VTX_ZYGOTE_CHECKPOINT_BANNER.trim_end());
+    let ok = snapshot_crc_ok
+        && checkpoint_cpl == 3
+        && checkpoint_buf_va == VTX_ZYGOTE_BUF_VA
+        && checkpoint_sentinel == VTX_ZYGOTE_SENTINEL
+        && base_sentinel_initial == VTX_ZYGOTE_SENTINEL
+        && checkpoint_banner_seen
+        && verdict.all_passed
+        && arena_bytes_after == 0;
+    let error = if ok {
+        None
+    } else {
+        Some(format!(
+            "zygote isolation assertion failed: crc={snapshot_crc_ok} cpl={checkpoint_cpl} banner={checkpoint_banner_seen} verdict={verdict:?} arena_after={arena_bytes_after}"
+        ))
+    };
+
+    let mut out = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "boot_exits": boot_stage.exits,
+        "boot_to_checkpoint_us": boot_to_checkpoint_us,
+        "checkpoint_cpl": checkpoint_cpl,
+        "checkpoint_buf_va": checkpoint_buf_va,
+        "checkpoint_buf_gpa": checkpoint_buf_gpa,
+        "checkpoint_sentinel": checkpoint_sentinel,
+        "checkpoint_banner_seen": checkpoint_banner_seen,
+        "base_vpid": base_vpid,
+        "snapshot_bytes": encoded_snap.len(),
+        "snapshot_crc_ok": snapshot_crc_ok,
+        "clone_a_vpid": clone_a.vpid,
+        "clone_a_cpl": clone_a.done_cpl,
+        "clone_a_resume_us": clone_a.resume_us,
+        "clone_a_exits": clone_a.exits,
+        "clone_a_cow_pages": clone_a.cow_pages,
+        "clone_a_mutated": clone_a.reported_mutated,
+        "clone_a_serial": clone_a.serial_out,
+        "clone_b_vpid": clone_b.vpid,
+        "clone_b_cpl": clone_b.done_cpl,
+        "clone_b_resume_us": clone_b.resume_us,
+        "clone_b_exits": clone_b.exits,
+        "clone_b_cow_pages": clone_b.cow_pages,
+        "clone_b_observed_before": clone_b.observed_before,
+        "clone_b_mutated": clone_b.reported_mutated,
+        "clone_b_serial": clone_b.serial_out,
+        "base_sentinel_preserved": verdict.base_sentinel_preserved,
+        "clone_b_observed_base_sentinel": verdict.clone_b_observed_base_sentinel,
+        "clone_a_isolated_from_b": verdict.clone_a_isolated_from_b,
+        "distinct_vpids": verdict.distinct_vpids,
+        "arena_bytes_after": arena_bytes_after,
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_zygote_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "snapshot_crc_ok": false,
+        "base_sentinel_preserved": false,
+        "clone_b_observed_base_sentinel": false,
+        "clone_a_isolated_from_b": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

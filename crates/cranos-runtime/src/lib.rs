@@ -100,6 +100,7 @@ pub mod vtx_ept;
 pub mod vtx_mmio;
 pub mod vtx_smp;
 pub mod vtx_virtio;
+pub mod vtx_zygote;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;
 pub mod warm_handoff_quiesce;

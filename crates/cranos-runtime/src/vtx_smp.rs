@@ -928,10 +928,9 @@ fn push_cpio_newc_entry(out: &mut Vec<u8>, entry: CpioEntry<'_>) {
 }
 
 /// Builds a minimal SVR4 `070701` newc CPIO initramfs containing `/dev`, `/dev/console` (`c 5 1`),
-/// and a static x86-64 ELF `/init` binary for live Intel VT-x Linux userspace verification.
-pub fn build_vtx_linux_probe_initramfs() -> Vec<u8> {
-    let init_elf = build_vtx_linux_init_elf();
-    let mut cpio = Vec::with_capacity(1024);
+/// and the provided static x86-64 ELF `/init` executable.
+pub fn build_vtx_initramfs_with_init(init_elf: &[u8]) -> Vec<u8> {
+    let mut cpio = Vec::with_capacity(init_elf.len().saturating_add(512));
     push_cpio_newc_entry(
         &mut cpio,
         CpioEntry {
@@ -965,7 +964,7 @@ pub fn build_vtx_linux_probe_initramfs() -> Vec<u8> {
             rdev_maj: 0,
             rdev_min: 0,
             name: "init",
-            data: &init_elf,
+            data: init_elf,
         },
     );
     push_cpio_newc_entry(
@@ -981,4 +980,10 @@ pub fn build_vtx_linux_probe_initramfs() -> Vec<u8> {
         },
     );
     cpio
+}
+
+/// Builds a minimal SVR4 `070701` newc CPIO initramfs containing `/dev`, `/dev/console` (`c 5 1`),
+/// and a static x86-64 ELF `/init` binary for live Intel VT-x Linux userspace verification.
+pub fn build_vtx_linux_probe_initramfs() -> Vec<u8> {
+    build_vtx_initramfs_with_init(&build_vtx_linux_init_elf())
 }

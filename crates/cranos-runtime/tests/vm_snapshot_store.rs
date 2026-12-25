@@ -3128,7 +3128,10 @@ fn a_new_try_to_close_an_older_copy_takes_another_key() {
     disk().heads.clear();
     for steps in 1.. {
         // A program closes and ends the work.
-        save("mine", 9).unwrap();
+        start("mine", 9);
+        while !save::busy().is_empty() {
+            pass();
+        }
         if !(0..steps).all(|_| pass()) {
             break;
         }
@@ -3196,7 +3199,7 @@ fn a_person_goes_before_the_older_copies() {
             if let Some(memory) = start.pass() {
                 break memory;
             }
-            pass();
+            (0..20).for_each(|_| _ = pass());
         };
         assert_eq!(found, Some(7), "{at}");
         assert!(disk().writes <= writes + 1, "{at}: the program shares the disk with the older copies");
@@ -3290,10 +3293,10 @@ fn a_copy_that_leaves_the_store_loses_its_head() {
     // The next close takes another place, and a person quits the other program.
     save("mine", 7).unwrap();
     assert!(vm_snapshot_store::delete_slot("other"));
-    while entries().iter().any(|slot| slot.app_key == "other") {
+    while !is_empty(other) {
+        assert!(save::holds_eject(true), "a power-off does not wait for the heads");
         pass();
     }
-    assert!(!is_empty(other) && save::holds_eject(true), "a power-off does not wait for the heads");
     work("the heads");
     assert!(!save::holds_eject(true));
     assert!(place("mine") == other || is_empty(other), "the head of a removed copy is on the disk");

@@ -17,6 +17,7 @@ use crate::sync::SpinMutex;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -133,7 +134,8 @@ async fn wait_for_loads() {
 
 async fn clear_heads() -> Result<(), String> {
     let mut out = Output::open().await?;
-    while let Some(at) = out.store(|store| store.left.last().copied())? {
+    let mut done = Vec::new();
+    while let Some(at) = out.store(|store| store.left.iter().find(|place| !done.contains(*place)).copied())? {
         wait_for_loads().await;
         // After a failed flush the disk can name a copy that the RAM does not know.
         write_index(out.number).await.map_err(String::from)?;
@@ -145,9 +147,11 @@ async fn clear_heads() -> Result<(), String> {
         if out.store(|store| store.index.next_free(store.capacity, at, head.1) == Some(head))? {
             out.write(at, &[0; sealed::PREFIX]).await?;
         }
-        out.store(|store| store.left.retain(|place| *place != at))?;
+        done.push(at);
     }
-    out.flush().await
+    out.flush().await?;
+    // The last eject before a restart waits until here.
+    out.store(|store| store.left.retain(|place| !done.contains(place)))
 }
 
 async fn wipe() -> Result<(), String> {

@@ -32,6 +32,8 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
 // The host tests also load this file, from another folder.
+#[path = "vm_snapshot_store/close.rs"]
+pub mod close;
 #[path = "vm_snapshot_store/closed.rs"]
 mod closed;
 #[path = "vm_snapshot_store/create.rs"]
@@ -72,6 +74,10 @@ struct StoreBacking {
     saved: u64,
     /// CranOS knows the copies without a key, see [`closed::look`].
     looked: bool,
+    /// The places of the copies in the index on the disk.
+    named: Vec<u64>,
+    /// These copies left the index on the disk. Their heads can still be there, see [`wipe`].
+    left: Vec<u64>,
     prefetch: SnapshotPrefetch,
 }
 
@@ -86,6 +92,8 @@ static OPENED: AtomicBool = AtomicBool::new(false);
 static NO_FILE: AtomicBool = AtomicBool::new(false);
 /// The store starts the storage service at most once.
 static ASKED_SERVICE: AtomicBool = AtomicBool::new(false);
+/// The store closed during a work that is not at its end.
+static LOST: AtomicBool = AtomicBool::new(false);
 const NEVER: u64 = u64::MAX;
 const RETRY: u64 = 1_000_000_000;
 type Opening = Pin<Box<dyn Future<Output = Result<Option<StoreBacking>, &'static str>> + Send>>;
@@ -164,6 +172,10 @@ impl StoreBacking {
         Ok(nvme::Job::write(self.disk, ranges, page.to_vec()))
     }
 
+    fn places(&self) -> Vec<u64> {
+        self.index.slots.iter().map(|slot| slot.offset).collect()
+    }
+
     /// Removes the entry of a program in the RAM. Returns false when it has none.
     fn remove(&mut self, app_key: &str) -> bool {
         let removed = self.index.remove(app_key);
@@ -185,13 +197,13 @@ async fn run(job: nvme::Job) -> (nvme::OpenDisk, Result<Vec<u8>, &'static str>) 
 async fn write_index(number: u64) -> Result<(), &'static str> {
     const REOPENED: &str = "the store opened again";
     let _turn = IndexTurn::begin().await;
-    let (job, changes) = {
+    let (job, changes, named) = {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == number).ok_or(REOPENED)?;
         if store.saved == store.changes {
             return Ok(());
         }
-        (store.write_index()?, store.changes)
+        (store.write_index()?, store.changes, store.places())
     };
     let (disk, written) = run(job).await;
     written?;
@@ -199,6 +211,9 @@ async fn write_index(number: u64) -> Result<(), &'static str> {
     let mut guard = STORE.lock();
     let store = guard.as_mut().filter(|store| store.number == number).ok_or(REOPENED)?;
     store.saved = changes;
+    let gone = store.named.iter().filter(|place| !named.contains(place));
+    store.left.extend(gone);
+    store.named = named;
     Ok(())
 }
 
@@ -262,6 +277,22 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
     guard.as_mut()
 }
 
+/// The number of changes of the store after a work on it failed. `None`: the store closed or opens again, for example
+/// after a reset of the disk or for a larger file. This is no fault of the disk, and the work begins again.
+fn changes_after_fault(number: u64) -> Option<u64> {
+    let mut guard = STORE.lock();
+    let store = ensure_store_open(&mut guard);
+    LOST.store(store.is_none(), Ordering::Release);
+    store.filter(|store| store.number == number).map(|store| store.changes)
+}
+
+/// Opens the store again for the work that lost it. A program that starts does this too.
+fn find_lost() {
+    if LOST.load(Ordering::Acquire) && ensure_store_open(&mut STORE.lock()).is_some() {
+        LOST.store(false, Ordering::Release);
+    }
+}
+
 /// Returns `None` without a usable store file. After an error a later try can open it.
 async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
     let (cap, claim) = if create::service_owns_vol() {
@@ -300,6 +331,8 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         changes: 0,
         saved: 0,
         looked: false,
+        named: Vec::new(),
+        left: Vec::new(),
         prefetch: SnapshotPrefetch::default(),
     };
     let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
@@ -308,6 +341,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         bank.copy_from_slice(&page);
     }
     backing.index = newest_store_index(&banks);
+    backing.named = backing.places();
     backing.prefetch = SnapshotPrefetch::new(&backing.index);
     crate::kprintln!(
         "[vm-snapshot-store] mounted {} ({} MiB, {} slot(s), seq={})",
@@ -712,6 +746,7 @@ pub fn home_seq(app_key: &str) -> Option<u64> {
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.
 pub fn status_json() -> String {
     let wipes = wipe::is_due();
+    let open = close::open_copies().map_or_else(|| String::from("null"), |count| format!("{count}"));
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
         return create::unmounted_status_json();
@@ -731,7 +766,7 @@ pub fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"wipes\":{wipes},\"slots\":[{}]}}",
+        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"wipes\":{wipes},\"open_copies\":{open},\"slots\":[{}]}}",
         store.capacity >> 20,
         store.index.seq,
         items.join(",")

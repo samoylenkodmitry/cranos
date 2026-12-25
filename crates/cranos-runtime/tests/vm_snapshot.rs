@@ -635,6 +635,32 @@ fn a_copy_can_grow_without_the_place_of_another_program() {
     assert!(save("c", 1000).is_empty());
 }
 
+/// A copy moves inside the store. The old place stays its place until the end.
+#[test]
+fn a_copy_moves_beside_itself() {
+    use cranos_runtime::vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot};
+    const MIB: u64 = 1 << 20;
+    let mut index = SnapshotStoreIndex::default();
+    for (key, offset) in [("a", 2), ("b", 12)] {
+        index.add(SnapshotStoreSlot { app_key: key.into(), offset: offset * MIB, byte_len: 10 * MIB, ..Default::default() });
+    }
+    let slots = index.slots.clone();
+    let place = index.place_beside(32 * MIB, 10 * MIB, "a").unwrap();
+    assert_eq!((place, &index.slots), (22 * MIB, &slots));
+    // No other copy leaves for it.
+    assert_eq!(index.place_beside(32 * MIB, 11 * MIB, "a"), None);
+    assert_eq!(index.slots, slots);
+    // The program closed again in the meantime.
+    let old = SnapshotStoreSlot { generation: slots[0].generation + 9, ..slots[0].clone() };
+    assert!(!index.move_copy(&old, place, 10 * MIB));
+    assert_eq!(index.slots, slots);
+    // The age stays, so the same copy leaves the store first.
+    assert!(index.move_copy(&slots[0], place, 9 * MIB));
+    let moved = SnapshotStoreSlot { offset: place, byte_len: 9 * MIB, ..slots[0].clone() };
+    assert!(index.slots.contains(&moved) && index.slots.contains(&slots[1]) && index.slots.len() == 2);
+    assert_eq!(index.place_beside(32 * MIB, 10 * MIB, "b"), Some(2 * MIB));
+}
+
 #[test]
 fn a_copy_on_the_disk_leaves_the_ram_first() {
     use cranos_runtime::vm_snapshot::{MemoryNeed::*, memory_of_closed_programs as choose};

@@ -974,6 +974,13 @@ mod store_key {
     pub fn state() -> State {
         computer().keys.state()
     }
+    pub fn program_key() -> Option<Id> {
+        let computer = computer();
+        if computer.keys.state() != State::Ready || computer.keys.comes_soon() {
+            return None;
+        }
+        computer.keys.for_save(Kind::Programs).ok().flatten().map(|main| main.id)
+    }
     pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
         while computer().keys.comes_soon() {
             cranos_runtime::checkpoint().await;
@@ -1194,6 +1201,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     save::abandon();
     reset_probe();
     vm_snapshot_store::wipe::set_rules(Rules::unknown());
+    svm_uefi::AGAIN.store(0, Ordering::Relaxed);
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = vec![0; START as usize + CAPACITY];
@@ -1503,7 +1511,7 @@ fn a_deleted_copy_never_comes_back() {
         let running = (0..steps).all(|_| pass());
         // The program starts again with its home. The old memory must not continue later.
         assert!(forget("new"));
-        assert!(!pass(), "the job goes on after a delete");
+        assert!(save::busy().is_empty(), "the job goes on after a delete");
         assert_eq!(load("new"), None, "after {steps} steps");
         power_cut(|_, _| false);
         assert_eq!(load("new"), None, "after {steps} steps and a power cut");
@@ -3092,9 +3100,465 @@ fn a_password_closes_the_memory_of_a_program() {
     assert_eq!((load("mine"), load("sparse"), load("before")), (Some(9), Some(SPARSE), Some(7)));
     assert_eq!(load_system(), Ok(5));
     assert_eq!(load_all("mine").unwrap(), memory(9).repeat(3));
-    // The next close of the older program closes its memory. Its old blocks stay for now.
     save("before", 6).unwrap();
     assert_eq!((readable(6), load("before")), (0, Some(6)));
+}
+
+fn slot(key: &str) -> SnapshotStoreSlot {
+    entries().into_iter().find(|slot| slot.app_key == key).unwrap()
+}
+
+/// CranOS does all its work without a person.
+fn all_closed(at: &str) {
+    for turn in 0.. {
+        idle(1);
+        if !pass() && vm_snapshot_store::close::open_copies() == Some(0) && !vm_snapshot_store::wipe::is_due() {
+            break;
+        }
+        assert!(turn < 1000, "{at}: the work does not end");
+    }
+}
+
+/// No free block has memory after the work, also no encrypted one.
+fn check_free_blocks(at: &str) {
+    disk().flush();
+    check_free_blocks_are_zero(at);
+}
+
+/// The drive has these programs from the time before the password. Each one has a different memory.
+const EARLY: [(&str, u8, usize); 3] = [("early", 7, 3), ("sparse", SPARSE, 1), ("later", 8, 1)];
+
+fn save_early() {
+    EARLY.iter().for_each(|&(key, fill, chunks)| save_large(key, fill, chunks).unwrap());
+}
+
+/// The computer has older copies and gets a password. The work on them begins with the next pass.
+fn first_password() {
+    save_early();
+    while !vm_snapshot_store::prefetch_is_done() {
+        idle(1);
+    }
+    store_key::change("", PASSWORD);
+}
+
+fn check_early(at: &str) {
+    for (key, fill, chunks) in EARLY {
+        assert_eq!(load_all(key).unwrap(), memory(fill).repeat(chunks), "{at}: {key}");
+    }
+}
+
+fn readable_early() -> usize {
+    EARLY.iter().map(|&(_, fill, _)| readable(fill)).sum()
+}
+
+#[test]
+fn the_first_password_also_closes_the_older_copies() {
+    use cranos_runtime::linux_base::KEY;
+    let _lock = boot();
+    save(KEY, 4).unwrap();
+    save_early();
+    prepare("prepared", 5).unwrap();
+    // Without a password nothing happens.
+    idle(20);
+    let before = disk().data.clone();
+    while pass() {}
+    assert!(disk().data == before && vm_snapshot_store::close::open_copies().is_none());
+    let says = || vm_snapshot_store::close::progress().map(|(word, _)| word);
+    assert_eq!(says(), None);
+    let order = entries();
+    store_key::change("", PASSWORD);
+    assert_eq!(says(), Some("Working"));
+    while vm_snapshot_store::close::open_copies().is_none() {
+        idle(1);
+        pass();
+    }
+    // The old places still have the memory.
+    assert_eq!((says(), readable_early() > 0), (Some("Working"), true));
+    all_closed("the first password");
+    assert_eq!(says(), Some("Encrypted"));
+    check_free_blocks("the first password");
+    assert_eq!((readable_early(), readable(5)), (0, 0));
+    check_early("the first password");
+    let ages = |slots: &[SnapshotStoreSlot]| -> Vec<_> { slots.iter().map(|s| (s.app_key.clone(), s.generation)).collect() };
+    assert_eq!(ages(&entries()), ages(&order), "the work changes the age of a copy");
+    assert!(vm_snapshot_store::is_prepared("prepared") && !vm_snapshot_store::is_prepared("early"));
+    // The common Linux loads before the password.
+    assert!(readable(4) > 0);
+    start_computer();
+    assert_eq!(load(KEY), Some(4));
+    assert!(store_key::unlock(PASSWORD));
+    idle(20);
+    let now = disk().data.clone();
+    all_closed("the next start");
+    assert!(disk().data == now, "the next start does the work again");
+    check_early("the next start");
+}
+
+/// The main key of the programs lies open after a removal of the password. The next password has another key.
+#[test]
+fn a_new_password_also_closes_the_copies_with_a_key_that_lay_open() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save_early();
+    store_key::change(PASSWORD, "");
+    save("open", 3).unwrap();
+    while pass() {}
+    let key = |name: &str| {
+        let at = START as usize + slot(name).offset as usize;
+        cranos_runtime::sealed::key_id(&disk().data[at..at + 4096])
+    };
+    let old = key("early");
+    assert!(old.is_some() && key("open").is_none());
+    store_key::change("", "tomorrow");
+    all_closed("the new password");
+    check_free_blocks("the new password");
+    let new = key("early");
+    assert!(new.is_some() && new != old, "the copy still has the key that lay open");
+    assert!(EARLY.iter().all(|&(name, ..)| key(name) == new) && key("open") == new);
+    start_computer();
+    assert!(store_key::unlock("tomorrow"));
+    check_early("the new password");
+    assert_eq!((load("open"), readable(3)), (Some(3), 0));
+}
+
+/// Does the work until nothing is left to do now.
+fn work(at: &str) {
+    idle(30);
+    for turn in 0.. {
+        idle(1);
+        if !pass() {
+            return;
+        }
+        assert!(turn < 1000, "{at}: the work does not end");
+    }
+}
+
+/// A save ends the work at each step, and it begins again. A key that closes two different texts would open both.
+#[test]
+fn a_new_try_to_close_an_older_copy_takes_another_key() {
+    let _lock = boot();
+    first_password();
+    disk().heads.clear();
+    for steps in 1.. {
+        // A program closes and ends the work.
+        start("mine", 9);
+        while !save::busy().is_empty() {
+            pass();
+        }
+        if !(0..steps).all(|_| pass()) {
+            break;
+        }
+        assert!(steps < 1000, "the work does not end");
+    }
+    all_closed("many tries");
+    let mut heads = std::mem::take(&mut disk().heads);
+    // The wipe writes zeros.
+    heads.retain(|head| *head != [0; 32]);
+    let different: std::collections::HashSet<_> = heads.iter().collect();
+    assert!(heads.len() > 2 * EARLY.len(), "no try reached the disk before the last one: {}", heads.len());
+    assert_eq!(different.len(), heads.len(), "two tries have the same bytes on the disk");
+    check_early("many tries");
+}
+
+#[test]
+fn an_older_copy_without_a_free_place_waits_for_one() {
+    let _lock = boot();
+    full_store();
+    store_key::change("", PASSWORD);
+    work("the full store");
+    assert_eq!(vm_snapshot_store::close::open_copies(), Some(2));
+    assert!(vm_snapshot_store::status_json().contains("\"open_copies\":2"));
+    assert_eq!(vm_snapshot_store::close::progress().unwrap().0, "Not encrypted");
+    assert!(readable(1) > 0 && readable(2) > 0);
+    assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
+    let before = disk().data.clone();
+    work("the full store again");
+    assert!(disk().data == before, "the work has no end without a place");
+    assert!(forget("filler"));
+    all_closed("the free place");
+    assert_eq!((readable(1), readable(2), load("old"), load("other")), (0, 0, Some(1), Some(2)));
+}
+
+/// CranOS makes a prepared program again, so its copy can leave.
+#[test]
+fn a_prepared_program_gives_its_place_to_an_older_copy() {
+    let _lock = boot();
+    save("old", 1).unwrap();
+    full_store_after(|| prepare("prepared", 5).unwrap());
+    store_key::change("", PASSWORD);
+    all_closed("the store with a prepared program");
+    assert_eq!((load("old"), load("prepared")), (Some(1), None));
+    assert_eq!((readable(1), readable(5)), (0, 0));
+    drop(_lock);
+    // It also goes when it is the older copy itself.
+    let _lock = boot();
+    full_store_after(|| prepare("prepared", 5).unwrap());
+    store_key::change("", PASSWORD);
+    all_closed("the store with only a prepared program");
+    assert_eq!((load("prepared"), readable(5)), (None, 0));
+}
+
+#[test]
+fn a_person_goes_before_the_older_copies() {
+    for steps in (0..).step_by(13) {
+        let _lock = boot();
+        first_password();
+        let running = (0..steps).all(|_| pass());
+        let at = format!("after {steps} steps");
+        // A program starts while its copy moves. The work goes on beside it.
+        let mut start = begin_start("early");
+        let writes = disk().writes;
+        let found = loop {
+            if let Some(memory) = start.pass() {
+                break memory;
+            }
+            (0..20).for_each(|_| _ = pass());
+        };
+        assert_eq!(found, Some(7), "{at}");
+        assert!(disk().writes <= writes + 1, "{at}: the program shares the disk with the older copies");
+        (0..steps % 7).for_each(|_| _ = pass());
+        // It uses up its copy. Another one closes.
+        assert!(forget("early"));
+        save("later", 6).unwrap();
+        all_closed(&at);
+        assert_eq!((load("early"), load("later"), load("sparse")), (None, Some(6), Some(SPARSE)), "{at}");
+        assert_eq!((readable_early(), readable(6)), (0, 0), "{at}");
+        if !running {
+            assert!(steps > 40, "the work ends before its middle");
+            break;
+        }
+        assert!(steps < 1000, "the work does not end");
+    }
+}
+
+#[test]
+fn a_damaged_older_copy_stays_and_stops_nothing() {
+    let _lock = boot();
+    save_early();
+    let at = START as usize + slot("early").offset as usize;
+    let hit = (at + 4096..).find(|&at| disk().data[at] == 7).unwrap();
+    disk().edit(hit, 1)[0] = 8;
+    disk().flush();
+    store_key::change("", PASSWORD);
+    work("a damaged copy");
+    assert_eq!(vm_snapshot_store::close::open_copies(), Some(1));
+    assert_eq!((load("early"), load("later"), load("sparse")), (None, Some(8), Some(SPARSE)));
+    assert_eq!((readable(8), readable(SPARSE)), (0, 0));
+    // A change of the store does not bring a new look at the whole copy.
+    let read = disk().read_bytes;
+    save("mine", 9).unwrap();
+    work("a damaged copy again");
+    assert!(disk().read_bytes - read < MIB, "CranOS reads the damaged copy again and again");
+    save("early", 6).unwrap();
+    all_closed("a new copy");
+    assert_eq!(readable_early(), 0);
+}
+
+#[test]
+fn a_disk_that_takes_no_write_keeps_the_older_copies() {
+    for steps in (0..60).step_by(6) {
+        let _lock = boot();
+        first_password();
+        (0..steps).for_each(|_| _ = pass());
+        let now = disk().writes;
+        disk().failing_write = now;
+        work("a write fails");
+        power_cut(|_, _| true);
+        store_key::restart();
+        disk().failing_write = usize::MAX;
+        assert!(store_key::unlock(PASSWORD));
+        check_early("a write failed");
+        all_closed("the next start");
+        assert_eq!(readable_early(), 0);
+        check_early("the next start");
+    }
+}
+
+/// The store can close for a moment and open again. This is no fault, so the work begins again.
+#[test]
+fn a_store_that_opens_again_does_not_end_the_work() {
+    use cranos_runtime::sealed::PREFIX;
+    let opens_again = |steps, by_a_start: bool, in_a_wipe: bool| {
+        // A wipe ends after fewer faults.
+        for _ in 0..4 {
+            while !vm_snapshot_store::prefetch_is_done() || in_a_wipe && vm_snapshot_store::close::open_copies().is_none() {
+                idle(1);
+                pass();
+            }
+            (0..steps).for_each(|_| _ = pass());
+            disk().resets += 1;
+            let mut opened = std::pin::pin!(vm_snapshot_store::opened());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            while by_a_start && opened.as_mut().poll(&mut context).is_pending() {
+                disk().now += 1_000_000;
+                nvme::background::poll();
+            }
+            pass();
+        }
+    };
+    for (steps, by_a_start) in (1..60).step_by(8).flat_map(|steps| [(steps, false), (steps, true)]) {
+        let _lock = boot();
+        first_password();
+        opens_again(steps, by_a_start, false);
+        opens_again(steps, by_a_start, true);
+        all_closed("a store that opened again");
+        assert_eq!((readable_early(), entries().len()), (0, 3), "{steps}");
+        check_early("a store that opened again");
+        // A wipe that lost its store does not stop the later work on the heads.
+        let place = START as usize + slot("later").offset as usize;
+        assert!(vm_snapshot_store::delete_slot("later"));
+        work("the head");
+        assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+    }
+}
+
+/// The growth closes the store. It waits for the open copies, the zeros and the heads of removed copies.
+#[test]
+fn a_small_store_grows_after_the_work_of_the_password() {
+    use cranos_runtime::sealed::PREFIX;
+    for steps in (0..40).step_by(4) {
+        let _lock = boot();
+        small_store(2 << 10);
+        first_password();
+        // The time for the growth comes in the middle of the work.
+        disk().now += 61_000_000_000;
+        (0..steps).for_each(|_| _ = pass());
+        disk().now += 61_000_000_000;
+        let is_closed = || vm_snapshot_store::close::open_copies() == Some(0) && !vm_snapshot_store::wipe::is_due();
+        while !is_closed() {
+            assert_eq!(disk().svc_writes, 0, "{steps}: the growth comes before the work");
+            step_prefetch();
+            pass();
+        }
+        assert_eq!((readable_early(), svc_mib()), (0, 64), "{steps}");
+        // A person quits a program at the same time.
+        let place = START as usize + slot("later").offset as usize;
+        assert!(vm_snapshot_store::delete_slot("later"));
+        disk().now += 2_000_000_000;
+        while svc_mib() == 64 {
+            step_prefetch();
+            pass();
+        }
+        assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+        rest(75);
+        assert_eq!(svc_mib(), (2048 - 64 - 819 + 64) / 2);
+        assert_eq!(vm_snapshot_store::close::open_copies(), Some(0));
+        assert_eq!(load_all("early").unwrap(), memory(7).repeat(3));
+    }
+}
+
+/// A program closes and another one leaves while the store is closed for a piece of the growth.
+#[test]
+fn a_save_and_a_removal_wait_for_the_piece_of_the_growth() {
+    use cranos_runtime::sealed::PREFIX;
+    for (saves, removes) in [(true, false), (false, true), (true, true)] {
+        let _lock = boot();
+        small_store(2 << 10);
+        store_key::change("", PASSWORD);
+        all_closed("an empty store");
+        save("early", 7).unwrap();
+        save("later", 8).unwrap();
+        let place = START as usize + slot("later").offset as usize;
+        disk().now += 61_000_000_000;
+        while disk().svc_writes < 10 {
+            step_prefetch();
+            pass();
+        }
+        assert_eq!(disk().claims, 0);
+        if saves {
+            start("mine", 9);
+        }
+        if removes {
+            vm_snapshot_store::delete_slot("later");
+        }
+        let mut passes = 0;
+        while pass() || disk().claims == 0 {
+            passes += 1;
+            assert!(passes < 20_000, "{saves} {removes}: the store does not open");
+        }
+        rest(1);
+        assert_eq!(load("mine"), saves.then_some(9), "{removes}");
+        assert_eq!(load("later"), (!removes).then_some(8), "{saves}");
+        let is_reused = saves && START as usize + slot("mine").offset as usize == place;
+        assert!(!removes || is_reused || disk().flushed[place..place + PREFIX] == [0; PREFIX], "{saves}: the head stays");
+        assert_eq!(load("early"), Some(7));
+    }
+}
+
+#[test]
+fn a_removal_of_the_password_ends_the_work() {
+    for steps in (0..60).step_by(6) {
+        let _lock = boot();
+        first_password();
+        (0..steps).for_each(|_| _ = pass());
+        store_key::change(PASSWORD, "");
+        work("the removal");
+        check_early("the removal");
+        assert_eq!(vm_snapshot_store::close::open_copies(), None);
+        store_key::change("", "tomorrow");
+        all_closed("the new password");
+        check_early("the new password");
+        assert_eq!(readable_early(), 0);
+    }
+}
+
+/// The head of a copy has its key. Without the head nobody opens the rest, also with the password.
+#[test]
+fn a_copy_that_leaves_the_store_loses_its_head() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    all_closed("an empty store");
+    save("mine", 9).unwrap();
+    save("other", 8).unwrap();
+    let place = |key| START as usize + slot(key).offset as usize;
+    let is_empty = |at: usize| disk().flushed[at..at + 4096] == [0; 4096];
+    let (mine, other) = (place("mine"), place("other"));
+    assert!(!is_empty(mine) && !is_empty(other));
+    // The next close takes another place, and a person quits the other program.
+    save("mine", 7).unwrap();
+    assert!(vm_snapshot_store::delete_slot("other"));
+    while !is_empty(other) {
+        assert!(save::holds_eject(true), "a power-off does not wait for the heads");
+        pass();
+    }
+    work("the heads");
+    assert!(!save::holds_eject(true));
+    assert!(place("mine") == other || is_empty(other), "the head of a removed copy is on the disk");
+    assert!(place("mine") == mine || is_empty(mine), "the head of a replaced copy is on the disk");
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!((load("mine"), load("other")), (Some(7), None));
+}
+
+#[test]
+fn a_power_cut_while_older_copies_close_loses_none() {
+    let lost: [(&str, fn(usize, usize) -> bool); 3] =
+        [("no write", |_, _| false), ("all writes", |_, _| true), ("the last write", |i, len| i + 1 == len)];
+    for (begin, (name, kept)) in lost.into_iter().enumerate() {
+        let mut steps = 1 + 3 * begin;
+        loop {
+            let _lock = boot();
+            first_password();
+            let running = (0..steps).all(|_| pass());
+            // The wipe after the last copy has many equal steps.
+            let next = steps + if vm_snapshot_store::close::open_copies().is_some() { 60 } else { 11 };
+            let at = format!("{name} after {steps} steps");
+            power_cut(kept);
+            store_key::restart();
+            assert!(store_key::unlock(PASSWORD));
+            check_early(&at);
+            all_closed(&at);
+            assert_eq!(readable_early(), 0, "{at}");
+            check_free_blocks(&at);
+            check_early(&at);
+            if !running {
+                assert!(steps > 40, "the work ends before its middle");
+                break;
+            }
+            assert!(steps < 1000, "the work does not end");
+            steps = next;
+        }
+    }
 }
 
 /// A program that starts with CranOS asks before the first answer of the disk.

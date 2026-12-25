@@ -22,7 +22,7 @@
 
 use super::pack::{Chunks, Memory, Packed};
 use super::{
-    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
+    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for, close,
     ensure_store_open, run, wipe, write_index,
 };
 use crate::chunk_writer::ChunkWriter;
@@ -51,9 +51,9 @@ use cranos_runtime::vm_snapshot::{
 };
 
 /// One step gives this many bytes to the disk. This takes less than a millisecond.
-const PIECE: usize = 512 * 1024;
+pub(super) const PIECE: usize = 512 * 1024;
 /// A flush of some GiB can take longer than the limit of a flush. A flush after so many bytes stays short.
-const FLUSH_BYTES: usize = 256 << 20;
+pub(super) const FLUSH_BYTES: usize = 256 << 20;
 /// The store can open late, for example when the storage service must start first.
 const OPEN_LIMIT_NS: u64 = 30_000_000_000;
 /// The expected time for 1 MiB before the first measurement.
@@ -144,6 +144,10 @@ pub(super) fn remove_later(work: impl Future<Output = bool> + Send + 'static) {
 
 /// Does one short step. Returns false when nothing waits.
 pub fn step() -> bool {
+    // All other work waits for the store that the growth closed.
+    if super::grow::is_away() {
+        return super::grow::step();
+    }
     // A removal of an old copy comes before a new copy of the same program.
     let mut removals = core::mem::take(&mut *REMOVALS.lock());
     removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
@@ -156,12 +160,16 @@ pub fn step() -> bool {
         // A cancelled job can leave work without a processor for it. This work still holds the memory.
         crate::spare_work::help(now_nanos() + super::STEP_NS);
         if super::create::is_ending() {
+            close::stop();
             wipe::stop();
             return creating;
         }
-        return creating || super::grow::step() || wipe::step();
+        super::find_lost();
+        // The store closes for the growth and then forgets the heads of removed copies, so this work comes last.
+        return creating || close::step() || wipe::step() || super::grow::step();
     };
-    // The copy can take a block that gets zeros now.
+    // The copy can take a block that gets zeros or an older copy now.
+    close::stop();
     wipe::stop();
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
@@ -244,7 +252,7 @@ pub fn cancel_prepared() {
 /// Returns true while a copy or a removal can still reach the disk. The last eject before a restart waits for it.
 /// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
 pub fn holds_eject(service_runs: bool) -> bool {
-    let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty();
+    let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty() || wipe::has_heads();
     crate::prepare::is_running()
         || (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
         || (service_runs && (super::create::is_running() || super::grow::is_away()))
@@ -255,7 +263,9 @@ pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
     REMOVALS.lock().clear();
+    close::stop();
     wipe::stop();
+    wipe::leave_heads();
     super::create::abandon();
     super::grow::abandon();
 }
@@ -589,6 +599,14 @@ impl Output {
     fn ranges(&self, at: u64, len: usize) -> Result<Vec<(u64, usize)>, String> {
         let ranges = self.store(|store| store.translate_slices(at, len))?;
         ranges.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
+    }
+
+    pub(super) async fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {
+        let ranges = self.ranges(at, len)?;
+        let (disk, result) = run(nvme::Job::read(self.disk, ranges)).await;
+        self.disk = disk;
+        checkpoint().await;
+        result.map_err(|error| format!("read a copy: {error}"))
     }
 
     pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {

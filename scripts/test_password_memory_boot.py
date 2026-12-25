@@ -5,13 +5,14 @@ Two programs hold a known text in their memory. The test searches the raw disks 
 presses the keys for the password, because the lock screen takes no key from the network.
 
 1. A computer without a password. The text of the closed safe is on the disk. Without this result the
-   other searches would prove nothing. The person sets a password. Then the notes close, and their text is
-   not on the disk.
+   other searches would prove nothing. The person sets a password. CranOS also closes the copy of the safe
+   from before, without a start of the safe. Then the notes close. No text is on the disk.
 2. The computer starts locked. No program can start with its memory. The notes start by themselves after the
    password, and they go on. The safe goes on too. Then the person changes the password.
 3. The old password opens nothing. With the new one both programs go on. The person removes the password.
    Both programs go on, and a new copy lies open again.
-4. The computer starts without a question, and both programs go on. The person sets a password again.
+4. The computer starts without a question, and both programs go on. The person sets a password again. The
+   open copies go away without a start of a program.
 5. The files with the keys are gone. CranOS tells the person before the notes start new. Their files are
    there. The memory of the safe stays on the disk.
 6. The files are back. The safe goes on.
@@ -63,6 +64,21 @@ class Session(KeepSession):
         print(f"  {re.findall('the password gave a key after [0-9]+ ms', self.text())[-1]}, "
               f"longest pause {self.longest_ms():.1f} ms", flush=True)
 
+    def wait_closed(self):
+        """Wait until CranOS closed the copies from before the password and overwrote their places."""
+        def copies():
+            return {key: slot["generation"] for key, slot in self.on_disk().items()}
+
+        before = copies()
+        self.longest_ms()
+        began = time.monotonic()
+        wait_for("end of the open copies", lambda: self.memory()["store"]["open_copies"] == 0, 120)
+        closed = time.monotonic() - began
+        self.wait_wiped()
+        assert copies() == before, (before, copies())
+        print(f"  {len(before)} copies closed after {closed:.1f} s, zeros after {time.monotonic() - began:.1f} s, "
+              f"longest pause {self.longest_ms():.1f} ms", flush=True)
+
     def notes_by_themselves(self, seconds=30):
         """The notes start by themselves after the password."""
         def first():
@@ -94,10 +110,13 @@ def without_password(session, reports):
     session.switch(NOTES)
     wait_for("switch", lambda: session.container(NOTES)["keep_memory"], 10)
     set_password(session.desktop)
+    session.wait_closed()
+    session.expect_texts("after the first password", safe=False, notes=False)
+    print("PASS a password also closes the memory from before", flush=True)
     began = time.monotonic()
     reports[NOTES] = session.use(NOTES)
     print(f"  the notes ran and closed in {time.monotonic() - began:.1f} s", flush=True)
-    session.expect_texts("with a password", notes=False)
+    session.expect_texts("with a password", safe=False, notes=False)
     print("PASS the memory of a program is not readable on the disk with a password", flush=True)
     session.desktop.post("/config", {"boot_app": f"container:programs/{NOTES}", "boot_on_start": True})
     assert session.container(NOTES)["boot_on_start"], session.container(NOTES)
@@ -163,7 +182,11 @@ def password_removed(session, reports):
     session.wait_saved(LIMIT)
     reports[SAFE] = same(session.use(SAFE), reports[SAFE])
     print("PASS both programs go on after the removal of the password", flush=True)
+    session.expect_texts("without a password again", safe=True, notes=True)
     set_password(session.desktop)
+    session.wait_closed()
+    session.expect_texts("after the next password", safe=False, notes=False)
+    print("PASS the next password closes the open copies too", flush=True)
     for program in SAFE, NOTES:
         reports[program] = same(session.use(program), reports[program])
     session.restart()

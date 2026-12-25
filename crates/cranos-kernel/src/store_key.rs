@@ -113,6 +113,14 @@ pub fn can_save(kind: Kind) -> bool {
     is_settled() && KEYS.lock().for_save(kind).is_ok()
 }
 
+/// The number of the main key for the programs. `None`: the computer has no password, or its key is not there.
+pub fn program_key() -> Option<Id> {
+    if !is_settled() {
+        return None;
+    }
+    KEYS.lock().for_save(Kind::Programs).ok().flatten().map(|main| main.id)
+}
+
 /// A new key for one save. `None`: the copy lies open, because the computer has no password.
 pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
     while KEYS.lock().comes_soon() {

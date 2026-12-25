@@ -78,6 +78,7 @@ mod gpu_fault_recovery;
 mod guest_clock;
 mod vr_games;
 mod gpu_hal;
+mod gpu_queue_arbiter;
 mod gpu_status;
 mod gsp_autostart;
 mod hda;

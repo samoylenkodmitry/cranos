@@ -63,18 +63,21 @@ LINKS = {
 }
 
 
-def dconf_file(key, value):
-    """Return a dconf database with one text (a GVDB file: header, hash table, one item, value)."""
-    name, data = key.encode(), value.encode() + b"\0\0s"
-    number = 5381
-    for byte in name:
-        number = (number * 33 + byte) & 0xffffffff
-    table, end = 24, 24 + 8 + 4 + 24
-    value_at = -(-(end + len(name)) // 8) * 8
-    header = struct.pack("<6I", 0x72615647, 0x746e6169, 0, 0, table, end)
-    bucket = struct.pack("<3I", 0, 1, 0)
-    item = struct.pack("<3IHcx2I", number, 0xffffffff, end, len(name), b"v", value_at, value_at + len(data))
-    return (header + bucket + item + name).ljust(value_at, b"\0") + data
+def dconf_file(texts):
+    """Return a dconf database with these texts (a GVDB file: header, hash table with one bucket, items)."""
+    table = 24
+    end = table + 8 + 4 + 24 * len(texts)
+    items, rest = b"", b""
+    for key, value in texts.items():
+        name, data = key.encode(), value.encode() + b"\0\0s"
+        number = 5381
+        for byte in name:
+            number = (number * 33 + byte) & 0xffffffff
+        name_at = end + len(rest)
+        value_at = -(-(name_at + len(name)) // 8) * 8
+        items += struct.pack("<3IHcx2I", number, 0xffffffff, name_at, len(name), b"v", value_at, value_at + len(data))
+        rest += name.ljust(value_at - name_at, b"\0") + data
+    return struct.pack("<6I", 0x72615647, 0x746e6169, 0, 0, table, end) + struct.pack("<3I", 0, 1, 0) + items + rest
 
 
 # The desktop draws the title bar, so a program that draws one of its own puts no buttons there.
@@ -84,8 +87,18 @@ TITLE_BARS = {
     "cranos/window/gtk-3.0/settings.ini": GTK3_NO_BUTTONS.encode(),
     "cranos/window/gtk-4.0/settings.ini": GTK4_NO_BUTTONS.encode(),
     "cranos/window/gsettings": f"[org/gnome/desktop/wm/preferences]\nbutton-layout='{NO_BUTTONS}'\n".encode(),
-    "cranos/window/dconf-profile": b"user-db:user\nfile-db:/mnt/cranos/window/dconf\n",
-    "cranos/window/dconf": dconf_file("/org/gnome/desktop/wm/preferences/button-layout", NO_BUTTONS),
+    "cranos/window/dconf-profile": b"user-db:user\nservice-db:cranos_look\nfile-db:/mnt/cranos/window/dconf\n",
+    "cranos/window/dconf": dconf_file({"/org/gnome/desktop/wm/preferences/button-layout": NO_BUTTONS}),
+    # GTK 3 has its dark colors inside. An image without a theme of this name takes them from here.
+    "cranos/window/themes/Adwaita-dark/gtk-3.0/gtk.css":
+        b'@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");\n',
+}
+# GTK 3 does not ask a portal. It follows these values of dconf. guest_tools.c shows one of the files to dconf
+# as the database "cranos_look". The names are the answers of the desktop.
+LOOKS = {
+    f"look-{answer}": dconf_file({f"/org/gnome/desktop/interface/{key}": value for key, value in
+                                  (("color-scheme", scheme), ("gtk-theme", theme))})
+    for answer, scheme, theme in ((1, "prefer-dark", "Adwaita-dark"), (2, "default", "Adwaita"))
 }
 # The session bus starts these programs. A portal of the image keeps its name, so the service of CranOS for
 # this name goes only into an image without the file after the "!". Both services need their tool.
@@ -178,6 +191,8 @@ def entries(programs):
     for path, data in (TITLE_BARS | PORTAL_FILES).items():
         files[f"tools/{path}"] = (data, 0o100644)
         lines.append(f"{path} {'cranos_look' if path in PORTAL_FILES else 'launch.sh'}")
+    for name, data in LOOKS.items():
+        files[f"tools/{name}"] = (data, 0o100644)
     for name, (text, need) in SERVICES.items():
         files[f"tools/cranos/bus/{name}.service"] = (text.encode(), 0o100644)
         lines.append(f"cranos/bus/{name}.service {need}")

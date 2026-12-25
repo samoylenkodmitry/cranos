@@ -594,6 +594,8 @@ def test_the_guest_tools_hold_the_default_for_the_window_buttons():
 
     data = guest_tools.TITLE_BARS["cranos/window/dconf"]
     assert len(data) % 8 == 3 and data.endswith(b":appmenu\0\0s")
+    themes = (guest_tools.LOOKS["look-1"], b"Adwaita-dark\0\0s"), (guest_tools.LOOKS["look-2"], b"Adwaita\0\0s")
+    assert all(look.endswith(end) and len(look) < 4096 for look, end in themes)
     reader = shutil.which("dconf")
     if not reader:
         print("SKIP dconf is not installed")

@@ -5806,7 +5806,6 @@ pub async fn run_installed_with_handoff_mode(
         && target.mounts.is_empty()
         && target.keep_memory
         && (!is_zygote || is_group && requested_vcpus >= 2);
-    let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
     crate::vm_snapshot_host::make_room(&[copy], room.room).await;
     // A kept program continues with the size that it has, unless the person chose another one.
     let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);

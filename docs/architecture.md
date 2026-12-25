@@ -88,6 +88,7 @@ flowchart TB
 ```
 
 - **Dynamic container sizing (`frame_pool::auto_guest_resources`)**: Every container with `ram=0` / `vcpus=0` (default) receives a host-scaled virtual E820 ceiling (`(arena/2).clamp(1 GiB, 8 GiB)`) backed by **zero** upfront physical frames beyond the initial `128 MiB` boot window, plus dynamic vCPUs up to `min(pool_aps, MAX_VM_VCPUS)` multiplexed across `vcpu_pool`.
+- **Timers of idle guests**: One idle core has the alarm for the next timer of all sleeping vCPUs. Each other idle core sleeps until a timer of a vCPU that ran on it before. So one timer wakes one core, and the vCPU continues with a warm cache. `vcpu_pool` in `GET /vm/status` counts the sleeps of the cores (`empty_looks`), their time in guests (`guest_us`) and their time awake without a guest (`look_us`). The [idle test](../scripts/test_idle_guests_boot.py) measures five programs that do nothing.
 - **Reclamation**: `virtio-balloon` free-page reporting unmaps freed 2 MiB chunks back into `FramePool` (skipping immutable shared CoW snapshot frames).
 
 ### Memory with a fault

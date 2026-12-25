@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "idle_wait.h"
+
 enum { MTU = 1500, ETH_MAX = 1518 };
 #define CLOCK_OP    0xc4a00005u
 #define SEND_OP     0xc4a00006u
@@ -164,6 +166,7 @@ int main(void) {
         npfds++;
     }
 
+    uint64_t last_packet = cranos_clock_ms();
     for (;;) {
         int busy = 0;
         if (lan_fd >= 0) {
@@ -176,8 +179,11 @@ int main(void) {
             if (rc != 0)
                 return rc;
         }
-        if (!busy) {
-            int ready = poll(pfds, npfds, 1);
+        if (busy) {
+            last_packet = cranos_clock_ms();
+        } else {
+            // A packet of the guest ends the wait.
+            int ready = poll(pfds, npfds, cranos_idle_wait_ms(cranos_clock_ms() - last_packet));
             if (ready > 0) {
                 int link_down = 0;
                 for (nfds_t i = 0; i < npfds; i++) {

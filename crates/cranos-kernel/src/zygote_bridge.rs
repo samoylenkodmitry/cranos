@@ -475,6 +475,8 @@ pub fn enqueue_spawn_entry_on_binding(
         None => ("", "", String::new()),
     };
 
+    // This question takes other locks, so it comes before the lock of the groups.
+    let has_room = crate::guest_room::check(Need::LINUX);
     let mut guard = GROUPS.lock();
     let Some(slot) = guard.iter_mut().find(|g| g.binding == host_binding) else {
         return Err(String::from("The shared container has stopped. Try again."));
@@ -487,7 +489,7 @@ pub fn enqueue_spawn_entry_on_binding(
     }
     // The first program came with the guest, and a running one only opens a file.
     if slot.table.active_app_count() > 0 && !slot.table.is_running(entry.program()) {
-        crate::guest_room::check(Need::LINUX)?;
+        has_room?;
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;

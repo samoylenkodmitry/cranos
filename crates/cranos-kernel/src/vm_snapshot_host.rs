@@ -488,11 +488,11 @@ pub fn is_prepared(slot: &str) -> bool {
 /// A guest can get this memory at once, because the disk has the same copies. The copies of the slots
 /// `own` belong to the guest and stay.
 pub fn spare_bytes(own: &[&str]) -> u64 {
-    let spare = |snap: &&Arc<LiveVmSnapshot>| {
-        Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key()) && save::is_saved(snap.store_key())
-    };
-    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(spare).cloned().collect();
-    copies.iter().map(|snap| mem::kept_alone_bytes(&snap.chunk_frames)).sum()
+    let unused = |snap: &&Arc<LiveVmSnapshot>| Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key());
+    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(unused).cloned().collect();
+    // The store looks into the list of the copies while it is locked, so the list is free before this question.
+    let saved = copies.iter().filter(|snap| save::is_saved(snap.store_key()));
+    saved.map(|snap| mem::kept_alone_bytes(&snap.chunk_frames)).sum()
 }
 
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {

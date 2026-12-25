@@ -80,6 +80,25 @@ fn two_starts_at_the_same_time_do_not_get_the_same_memory() {
 }
 
 #[test]
+fn a_start_that_fails_gives_its_whole_reserve_back() {
+    let mut reserves = Reserves::new();
+    let memory = Memory { free: 2 * Need::LINUX.total(), saved_copies: 0 };
+    reserves.claim(1, Need::LINUX, memory).unwrap();
+    let held = reserves.held();
+    // The guest ends before its first picture. It never told that it has its memory.
+    reserves.claim(2, Need::LINUX, memory).unwrap();
+    assert_eq!(reserves.held(), 2 * held);
+    reserves.release(2);
+    assert_eq!(reserves.held(), held);
+    // Late news from the ended guest changes nothing for the others.
+    reserves.started(2);
+    reserves.set_grown(2, GIB);
+    reserves.set_programs(2, 5);
+    assert_eq!(reserves.held(), held);
+    assert_eq!(reserves.claim(3, Need::LINUX, memory), Ok(()));
+}
+
+#[test]
 fn only_a_copy_with_its_place_on_a_disk_is_free_memory() {
     let mut reserves = Reserves::new();
     let free = Need::LINUX.total() - 200 * MIB;

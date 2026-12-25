@@ -11,6 +11,8 @@ use crate::cpu::now_nanos;
 use crate::sync::SpinMutex;
 use crate::{mem, prepare, vm_snapshot_host as copies};
 
+/// Each processor can take this lock at any time, also with other locks. So the code that holds it takes
+/// no other lock, and it asks for the free memory before.
 static RESERVES: SpinMutex<Reserves> = SpinMutex::new(Reserves::new());
 
 /// The reserve of a guest. It ends with the guest.
@@ -34,9 +36,8 @@ fn memory(own: &[&str]) -> Memory {
 
 /// The memory that no program needs, also not later.
 pub fn free_bytes() -> u64 {
-    let held = RESERVES.lock().held();
     let Memory { free, saved_copies } = memory(&[]);
-    (free + saved_copies).saturating_sub(held)
+    (free + saved_copies).saturating_sub(RESERVES.lock().held())
 }
 
 /// Takes the memory for a guest with this instance, or explains to a person why it does not start. A
@@ -46,18 +47,20 @@ pub fn free_bytes() -> u64 {
 pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lease, String> {
     let limit = now_nanos() + copies::SAVE_WAIT_NS;
     loop {
-        let missing = {
+        let memory = memory(own);
+        let (claimed, held) = {
             let mut reserves = RESERVES.lock();
-            let room = (need.total() + reserves.held()) as usize;
-            match reserves.claim(id, need, memory(own)) {
-                Ok(()) => {
-                    if waits {
-                        crate::ended_programs::forget_refusal();
-                    }
-                    return Ok(Lease { id, room });
+            let held = reserves.held();
+            (reserves.claim(id, need, memory), held)
+        };
+        let missing = match claimed {
+            Ok(()) => {
+                if waits {
+                    crate::ended_programs::forget_refusal();
                 }
-                Err(missing) => missing,
+                return Ok(Lease { id, room: (need.total() + held) as usize });
             }
+            Err(missing) => missing,
         };
         let time_left = limit.saturating_sub(now_nanos());
         let comes = || prepare::gives_memory() || crate::svm_uefi::gives_memory() || copies::saves_within(time_left);
@@ -103,7 +106,9 @@ pub fn started(id: u64) {
 /// Refuses a guest that no person waits for, or one more program in a running guest, under the same
 /// rule. It holds no reserve.
 pub fn check(need: Need) -> Result<(), String> {
-    match RESERVES.lock().missing(need, memory(&[])) {
+    let memory = memory(&[]);
+    let missing = RESERVES.lock().missing(need, memory);
+    match missing {
         0 => Ok(()),
         missing => Err(memory_is_missing(missing)),
     }

@@ -789,3 +789,219 @@ fn decodes_io_msr_vmcall_exits_and_builds_probe_guest_ram() {
     );
     assert_eq!(VTX_PROBE_GUEST_CODE.len(), 42);
 }
+
+#[test]
+fn splits_2m_ept_leaf_preserving_ad_bits_and_tracks_dirty_summary() {
+    // 2 MiB RWX Write-Back leaf with Ignore-PAT, Accessed, and Dirty bits set.
+    let hpa_2m = 0x0040_0000u64;
+    let leaf_2m = hpa_2m
+        | EptPermissions::RWX.bits()
+        | ((EptMemoryType::WriteBack as u64) << 3)
+        | (1 << 6)
+        | EPT_PS_2M_BIT
+        | EPT_ACCESSED_BIT
+        | EPT_DIRTY_BIT;
+
+    assert!(ept_entry_is_accessed(leaf_2m));
+    assert!(ept_entry_is_dirty(leaf_2m));
+    assert!(!ept_entry_is_dirty(ept_entry_clear_dirty(leaf_2m)));
+    assert!(ept_entry_is_accessed(ept_entry_clear_dirty(leaf_2m)));
+    assert!(!ept_entry_is_accessed(ept_entry_clear_ad(leaf_2m)));
+
+    let ro = ept_entry_make_read_only(leaf_2m).unwrap();
+    assert_eq!(ro & 0x7, 0x5); // R + X, W cleared
+    assert_eq!(ept_entry_make_read_only(0), None);
+
+    let ptes = split_ept_2m_leaf_into_4k(leaf_2m).expect("valid 2 MiB leaf splits cleanly");
+    assert_eq!(ptes.len(), 512);
+    for (i, &pte) in ptes.iter().enumerate() {
+        assert_eq!(pte & EPT_ADDR_MASK_4K, hpa_2m + (i as u64) * PAGE_4K);
+        assert_eq!(pte & EPT_PS_2M_BIT, 0);
+        assert_eq!(pte & EPT_PRESENT_MASK, EptPermissions::RWX.bits());
+        assert_eq!((pte >> 3) & 0x7, EptMemoryType::WriteBack as u64);
+        assert_ne!(pte & (1 << 6), 0);
+        assert!(ept_entry_is_accessed(pte));
+        assert!(ept_entry_is_dirty(pte));
+    }
+
+    // Reject non-2M, non-present, misaligned low bits, and >= 52-bit reserved bits.
+    assert_eq!(
+        split_ept_2m_leaf_into_4k(leaf_2m & !EPT_PS_2M_BIT),
+        Err(VtxSupportError::InvalidEptLeaf)
+    );
+    assert_eq!(
+        split_ept_2m_leaf_into_4k(leaf_2m & !EPT_PRESENT_MASK),
+        Err(VtxSupportError::InvalidEptLeaf)
+    );
+    assert_eq!(
+        split_ept_2m_leaf_into_4k(leaf_2m | PAGE_4K),
+        Err(VtxSupportError::InvalidEptLeaf)
+    );
+    assert_eq!(
+        split_ept_2m_leaf_into_4k(leaf_2m | (1u64 << 52)),
+        Err(VtxSupportError::InvalidEptLeaf)
+    );
+
+    let summary = EptDirtySummary {
+        dirty_4k_gpas: vec![0x1000, 0x2000],
+        dirty_2m_gpas: vec![0x0020_0000],
+        accessed_4k_count: 5,
+        accessed_2m_count: 2,
+    };
+    assert_eq!(summary.total_dirty_pages(), 3);
+    assert_eq!(summary.dirty_bytes(), 2 * PAGE_4K + PAGE_2M);
+    assert!(!summary.is_empty());
+    assert!(EptDirtySummary::default().is_empty());
+}
+
+#[test]
+fn allocates_releases_and_exhausts_non_zero_vpids_deterministically() {
+    let mut alloc = VpidAllocator::with_max_vpid(4);
+    assert_eq!(alloc.capacity(), 4);
+    assert_eq!(alloc.active_count(), 0);
+    assert!(!alloc.release_after_invvpid(0));
+    assert!(!alloc.release_after_invvpid(1));
+
+    let a = alloc.allocate().unwrap();
+    let b = alloc.allocate().unwrap();
+    let c = alloc.allocate().unwrap();
+    let d = alloc.allocate().unwrap();
+    assert_eq!([a, b, c, d], [1, 2, 3, 4]);
+    assert_eq!(alloc.active_count(), 4);
+    assert_eq!(alloc.allocate(), Err(VtxSupportError::VpidExhausted));
+
+    // Releasing VPID 2 makes only VPID 2 available again after INVVPID.
+    assert!(alloc.release_after_invvpid(2));
+    assert!(!alloc.release_after_invvpid(2)); // double release rejected
+    assert!(!alloc.is_allocated(2));
+    assert!(alloc.is_allocated(3));
+    assert_eq!(alloc.allocate(), Ok(2));
+    assert_eq!(alloc.allocate(), Err(VtxSupportError::VpidExhausted));
+
+    // Full architectural range never returns 0.
+    let mut full = VpidAllocator::new();
+    assert_eq!(full.capacity(), 65535);
+    let first = full.allocate().unwrap();
+    assert_eq!(first, 1);
+    assert!(full.is_allocated(1));
+    assert!(!full.is_allocated(0));
+}
+
+#[test]
+fn validates_unrestricted_real_mode_vmcs_and_linux_direct_boot_plan() {
+    let caps = VmxCapabilities::from_msrs(realistic_intel_alder_lake_msrs()).unwrap();
+    let eptp = build_eptp(0x0020_0000, EptMemoryType::WriteBack, true).unwrap();
+    assert_ne!(eptp & EPTP_ENABLE_AD_BITS, 0);
+
+    let real = VmcsGuestState::unrestricted_real_mode(&caps, 0xF000, 0xFFF0, 0x0000, 0x7C00)
+        .expect("valid unrestricted 16-bit real-mode guest state");
+    assert_eq!(real.cs.selector, 0xF000);
+    assert_eq!(real.cs.base, 0x000F_0000);
+    assert_eq!(real.rip, 0xFFF0);
+    assert_eq!(real.cr0 & (CR0_PE | CR0_PG), 0);
+    assert_eq!(real.ia32_efer, 0);
+
+    // Reject UnrestrictedBoot when EFER.LMA is erroneously set.
+    let mut bad_real = real;
+    bad_real.ia32_efer = EFER_LMA;
+    assert_eq!(
+        bad_real.validate(&caps),
+        Err(VmcsValidationError::InvalidGuestEfer)
+    );
+
+    // Reject UnrestrictedBoot on a CPU lacking Unrestricted Guest.
+    let mut no_ug_caps = caps;
+    no_ug_caps.unrestricted_guest = false;
+    assert_eq!(
+        VmcsGuestState::unrestricted_real_mode(&no_ug_caps, 0, 0x7C00, 0, 0x7000),
+        Err(VmcsValidationError::UnsupportedCapability(
+            VtxSupportError::MissingUnrestrictedGuest
+        ))
+    );
+
+    // Synthetic Linux bzImage (setup_sects = 4 => payload at 2560 bytes) + initrd.
+    let mut bz = vec![0u8; 0x2000];
+    bz[0x1F1] = 4;
+    bz[0x201] = 0x66;
+    bz[0x202..0x206].copy_from_slice(b"HdrS");
+    bz[0x206..0x208].copy_from_slice(&0x020Fu16.to_le_bytes());
+    bz[0x22C..0x230].copy_from_slice(&0x37FF_FFFFu32.to_le_bytes());
+    // Stamp recognizable bytes at startup_64 (+0x200 into payload).
+    let payload_off = (4 + 1) * 512;
+    bz[payload_off + 0x200..payload_off + 0x204].copy_from_slice(&[0x90, 0x90, 0xF4, 0xEB]);
+
+    let initrd = vec![0xA5u8; 8192];
+    let cmdline = "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr";
+    let ram_bytes = VTX_LINUX_MIN_RAM_BYTES; // 64 MiB
+
+    // Reject malformed header, misaligned/small RAM, oversized cmdline, and overlapping initrd.
+    let mut bad_bz = bz.clone();
+    bad_bz[0x202] = b'X';
+    assert_eq!(
+        VtxLinuxBootPlan::plan(&bad_bz, 0, cmdline, ram_bytes),
+        Err(VtxLinuxBootError::InvalidBzImageHeader)
+    );
+    assert_eq!(
+        VtxLinuxBootPlan::plan(&bz, 0, cmdline, 32 * 1024 * 1024),
+        Err(VtxLinuxBootError::RamTooSmall)
+    );
+    assert_eq!(
+        VtxLinuxBootPlan::plan(&bz, 0, cmdline, ram_bytes + PAGE_4K as usize),
+        Err(VtxLinuxBootError::RamMisaligned)
+    );
+    let long_cmd = "a".repeat(VTX_LINUX_MAX_CMDLINE_BYTES + 1);
+    assert_eq!(
+        VtxLinuxBootPlan::plan(&bz, 0, &long_cmd, ram_bytes),
+        Err(VtxLinuxBootError::CommandLineTooLong)
+    );
+    assert_eq!(
+        VtxLinuxBootPlan::plan(
+            &bz,
+            ram_bytes - (VTX_LINUX_KERNEL_LOAD_GPA as usize),
+            cmdline,
+            ram_bytes,
+        ),
+        Err(VtxLinuxBootError::InitrdOverlapsKernel)
+    );
+
+    let plan = VtxLinuxBootPlan::plan(&bz, initrd.len(), cmdline, ram_bytes)
+        .expect("valid Linux direct-boot plan");
+    assert_eq!(plan.entry_gpa, VTX_LINUX_ENTRY_GPA);
+    assert_eq!(plan.boot_protocol, 0x020F);
+    let initrd_gpa = plan.initrd_gpa.expect("initrd placed");
+    assert_eq!(initrd_gpa & (PAGE_4K - 1), 0);
+    assert!(initrd_gpa >= plan.kernel_load_gpa + plan.payload_len as u64);
+    assert_eq!(initrd_gpa + initrd.len() as u64, ram_bytes as u64);
+
+    let mut guest_ram = vec![0u8; ram_bytes];
+    plan.write_into_guest_ram(&mut guest_ram, &bz, &initrd, cmdline)
+        .expect("populates guest RAM cleanly");
+    let bp = plan.boot_params_gpa as usize;
+    assert_eq!(&guest_ram[bp + 0x202..bp + 0x206], b"HdrS");
+    assert_eq!(guest_ram[bp + 0x210], 0xFF);
+    assert_ne!(guest_ram[bp + 0x211] & 0x80, 0);
+    assert_eq!(guest_ram[bp + 0x1E8], 3);
+    assert_eq!(
+        u32::from_le_bytes(guest_ram[bp + 0x218..bp + 0x21C].try_into().unwrap()) as u64,
+        initrd_gpa
+    );
+    assert_eq!(
+        u32::from_le_bytes(guest_ram[bp + 0x228..bp + 0x22C].try_into().unwrap()) as u64,
+        plan.cmdline_gpa
+    );
+    let entry_off = plan.entry_gpa as usize;
+    assert_eq!(
+        &guest_ram[entry_off..entry_off + 4],
+        &[0x90, 0x90, 0xF4, 0xEB]
+    );
+    let cmd_off = plan.cmdline_gpa as usize;
+    assert_eq!(
+        &guest_ram[cmd_off..cmd_off + cmdline.len()],
+        cmdline.as_bytes()
+    );
+    assert_eq!(guest_ram[cmd_off + cmdline.len()], 0);
+    assert_eq!(
+        &guest_ram[initrd_gpa as usize..initrd_gpa as usize + initrd.len()],
+        initrd.as_slice()
+    );
+}

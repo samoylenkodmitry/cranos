@@ -147,6 +147,44 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
+            linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
+            linux_resp = json.loads(raw_linux)
+            print(
+                f"POST /vm/vtx_boot_linux -> HTTP {linux_code}: {json.dumps(linux_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert linux_resp["supported"] is True, linux_resp
+                assert linux_code in (200, 422), (linux_code, linux_resp)
+                if linux_code == 200:
+                    assert linux_resp["ok"] is True, linux_resp
+                    assert linux_resp["arena_bytes_after"] == 0, linux_resp
+                    assert "Linux version" in linux_resp["serial"], linux_resp["serial"][:300]
+                    if virt["vtx"]["vpid"]:
+                        assert linux_resp["vpid"] >= 1, linux_resp
+                    if linux_resp["ept_ad_enabled"]:
+                        assert linux_resp["dirty_bytes"] > 0, linux_resp
+                    print(
+                        f"PASS Intel VT-x Linux direct boot: exits={linux_resp['exits']} "
+                        f"intr_exits={linux_resp['intr_exits']} vpid={linux_resp['vpid']} "
+                        f"dirty_bytes={linux_resp['dirty_bytes']} "
+                        f"serial_len={linux_resp['serial_len']}",
+                        flush=True,
+                    )
+            else:
+                assert linux_code == 501, (linux_code, linux_resp)
+                assert linux_resp["supported"] is False, linux_resp
+                assert linux_resp["ok"] is False, linux_resp
+                assert isinstance(linux_resp["error"], str) and linux_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), linux_resp
+                print(
+                    f"PASS Intel VT-x Linux boot non-VMX graceful fallback (HTTP 501): "
+                    f"{linux_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1
@@ -171,7 +209,7 @@ def main() -> int:
     )
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
     parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
-    parser.add_argument("--memory-mib", type=int, default=2048, help="Guest RAM in MiB")
+    parser.add_argument("--memory-mib", type=int, default=4096, help="Guest RAM in MiB")
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
     parser.add_argument(
         "--require-vtx",

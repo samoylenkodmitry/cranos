@@ -3884,6 +3884,25 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/vtx_probe" {
             let (status, body) = crate::vtx::run_vtx_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
+            let img_path = query_param(path, "path")
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
+            let initrd_path = query_param(path, "initrd");
+            let mem_mib = query_param(path, "mem_mib")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(128);
+            let max_exits = query_param(path, "max_exits")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(50_000);
+            let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
+            let (status, body) = crate::vtx::boot_linux_bzimage_vtx(
+                &img_path,
+                initrd_path.as_deref(),
+                mem_mib,
+                max_exits,
+                cmdline.as_deref(),
+            );
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/window_probe" {
             match crate::svm::run_window_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

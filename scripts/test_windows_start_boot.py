@@ -350,7 +350,9 @@ def with_programs(guest: Guest, disk: int, seconds: int) -> None:
         becomes(desktop, host, "the Windows program", wanted[0], seconds=1)
         for other in wanted[1:]:
             look(desktop, other)
+            began = time.monotonic()
             becomes(desktop, host, "the Windows program", other)
+            say(f"the open Windows program is {other} {time.monotonic() - began:.1f} s after the desktop")
         guest.call("/input", {"type": "key", "code": "F4", "alt": True})
         end = time.monotonic() + 30
         while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:

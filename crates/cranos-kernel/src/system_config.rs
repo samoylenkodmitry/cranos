@@ -7,7 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use cranos_runtime::app_model::{
     AddedToContainer, AppRecord, ContainerProfile, add_app_to_container,
@@ -17,6 +17,7 @@ use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
+use cranos_runtime::gpu_startup_policy::GpuModePreference;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
 use cranos_runtime::keyboard::Layout;
 use cranos_runtime::idle::IdleConfig;
@@ -53,6 +54,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
     idle: IdleConfig::new(),
+    gpu_mode: GpuModePreference::Auto,
     containers: Vec::new(),
     muted: Vec::new(),
     intents: Vec::new(),
@@ -160,6 +162,8 @@ pub enum ConfigChange {
 
 /// CranOS read the settings file, or the disk has none yet.
 static KNOWN: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `CONFIG.gpu_mode` for hot startup/model-load policy checks.
+static GPU_MODE_PREF: AtomicU8 = AtomicU8::new(GpuModePreference::Auto.to_u8());
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
 pub fn restore() {
@@ -185,6 +189,7 @@ pub fn restore() {
                 cfg.unknown.len()
             );
             *CONFIG.lock() = cfg.clone();
+            GPU_MODE_PREF.store(cfg.gpu_mode.to_u8(), Ordering::Release);
             vr_host::sync_from_system_config(&cfg.vr);
             crate::audio::sync_from_system_config(cfg.audio);
             cranos_shell::theme::set_look(cfg.look);
@@ -215,6 +220,10 @@ pub fn keyboard_layouts() -> Vec<Layout> {
 
 pub fn idle() -> IdleConfig {
     CONFIG.lock().idle
+}
+
+pub fn gpu_mode() -> GpuModePreference {
+    GpuModePreference::from_u8(GPU_MODE_PREF.load(Ordering::Acquire))
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -255,6 +264,7 @@ fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     fat32::save(STORE_PATH, &bytes)
         .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
     *CONFIG.lock() = next.clone();
+    GPU_MODE_PREF.store(next.gpu_mode.to_u8(), Ordering::Release);
     Ok(next)
 }
 
@@ -747,6 +757,9 @@ async fn status_json() -> String {
             "appearance": cfg.look.appearance.as_str(),
             "accent": cfg.look.accent.as_str(),
         },
+        "gpu": {
+            "mode": cfg.gpu_mode.as_str(),
+        },
         "dock": cfg.dock.programs().iter().filter_map(|app| app.encode().ok()).collect::<Vec<_>>(),
         "time": {
             "zone": cfg.time.zone.map(Zone::name),
@@ -800,6 +813,7 @@ pub fn apply_json_patch(body: &str) -> Result<(), String> {
                 | "clock"
                 | "network_time"
                 | "keyboard_layouts"
+                | "gpu_mode"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -901,6 +915,14 @@ pub fn apply_json_patch(body: &str) -> Result<(), String> {
                 None if v.is_null() => Vec::new(),
                 None => return Err("invalid keyboard_layouts"),
             });
+        }
+        if let Some(v) = obj.get("gpu_mode") {
+            let mode = match v.as_str() {
+                Some(s) => GpuModePreference::parse(s).ok_or("unsupported gpu_mode")?,
+                None if v.is_null() => GpuModePreference::Auto,
+                None => return Err("invalid gpu_mode"),
+            };
+            cfg.set_gpu_mode(mode);
         }
         cfg.vr.validate()
     })?;

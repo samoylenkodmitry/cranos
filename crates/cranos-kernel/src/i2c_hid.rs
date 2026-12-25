@@ -177,6 +177,15 @@ pub fn init(pml4: u64) {
     ACTIVE.store(true, Ordering::Release);
 }
 
+/// Re-triggers non-blocking I2C-HID touchpad bringup after ACPI S3 resume when active.
+pub fn resume_after_s3(pml4: u64) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    cpu::set_identity_range_cache_attr(pml4, BASE, 4096, cpu::PAT_UC_BITS);
+    *PAD.lock().unwrap_or_else(|e| e.into_inner()) = State::Connecting(Bringup::new());
+}
+
 fn emit(previous: u8, e: Pointer) -> bool {
     let mut emitted = false;
     if e.dx != 0 || e.dy != 0 {

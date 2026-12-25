@@ -85,6 +85,67 @@ pub fn shutdown() {
     }
 }
 
+/// Restores PCI configuration and re-enables every NVMe controller after ACPI S3 resume,
+/// reusing existing queue DMA memory and namespace indices so mounted filesystems remain valid.
+pub fn resume_after_s3() -> usize {
+    use cranos_runtime::nvme_recovery::{READY, Setup};
+
+    let mut resumed = 0usize;
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        for ctrl in ctrls.iter_mut() {
+            let (bus, dev, func) = ctrl.pci_loc;
+            if !ctrl.restore() {
+                kprintln!("[nvme] {:02x}:{:02x}.{} PCI restore failed after S3", bus, dev, func);
+                continue;
+            }
+            ctrl.disable();
+            let disable_dl = cpu::now_nanos().saturating_add(1_500_000_000);
+            while (rd32(ctrl.bar0 + 0x1C) & READY) != 0 && cpu::now_nanos() < disable_dl {
+                cpu::busy_wait_us(100);
+            }
+            ctrl.enable();
+            let ready_dl = cpu::now_nanos().saturating_add(2_000_000_000);
+            let mut ready = false;
+            while cpu::now_nanos() < ready_dl {
+                let csts = rd32(ctrl.bar0 + 0x1C);
+                if (csts & READY) != 0 && csts != u32::MAX {
+                    ready = true;
+                    break;
+                }
+                cpu::busy_wait_us(100);
+            }
+            if !ready {
+                kprintln!("[nvme] {:02x}:{:02x}.{} failed to become ready after S3", bus, dev, func);
+                continue;
+            }
+            let setup_dl = cpu::now_nanos().saturating_add(3_000_000_000);
+            let mut ok = false;
+            while cpu::now_nanos() < setup_dl {
+                match ctrl.setup() {
+                    Setup::Done => {
+                        ok = true;
+                        break;
+                    }
+                    Setup::Pending => cpu::busy_wait_us(50),
+                    Setup::Refused(why) => {
+                        kprintln!("[nvme] {:02x}:{:02x}.{} S3 resume setup refused: {}", bus, dev, func, why);
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let limit_ms = ctrl.ready_limit_ms();
+                ctrl.mark_resumed(limit_ms);
+                resumed += 1;
+            } else {
+                kprintln!("[nvme] {:02x}:{:02x}.{} S3 resume setup timed out", bus, dev, func);
+            }
+        }
+    }
+    resumed
+}
+
 #[inline]
 fn rd32(addr: u64) -> u32 {
     unsafe { (addr as *const u32).read_volatile() }

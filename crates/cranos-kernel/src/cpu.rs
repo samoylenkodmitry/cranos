@@ -703,6 +703,22 @@ pub fn now_nanos() -> u64 {
     clock().now(unsafe { _rdtsc() })
 }
 
+/// Re-anchors the monotonic TSC clock after ACPI S3 resume so `now_nanos()` stays monotonic
+/// even when firmware/hardware resets the CPU TSC to 0 across deep sleep.
+pub fn reanchor_clock_after_resume(pre_sleep_ns: u64) {
+    let cur_hz = clock().hz.max(1);
+    let now_tsc = unsafe { _rdtsc() };
+    let anchored = Clock {
+        tsc: now_tsc,
+        ns: pre_sleep_ns,
+        hz: cur_hz,
+    };
+    CLOCK[0].set(anchored);
+    CLOCK[1].set(anchored);
+    let mut rate = RATE.lock();
+    rate.check = None;
+}
+
 pub fn busy_wait_us(us: u64) {
     let target = now_nanos().saturating_add(us * 1_000);
     while now_nanos() < target {

@@ -14,6 +14,8 @@ shared  Two programs share one home. One writes many small files and ends. The o
 slow    The disk answers each flush late. The program is gone from the screen at once, and it can start again.
         CranOS says that it still saves. A stop of the storage service, as before a restart, waits for the disk.
 refused The disk refuses each write. The person reads that the program could not save.
+own     Two programs share a home on its own disk. One writes many small files and ends, and the other one
+        stays open. Then the first one ends on a slow disk, and the person reads that it still saves.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It uses disk
 images only.
@@ -28,6 +30,7 @@ import tempfile
 import time
 
 from fault_disk import SECTOR, FaultDisk
+from make_guest_volume import HEADER, create
 from test_home_files_boot import build_guest, messages, must, text, wait
 from test_pooled_vfs_boot import (
     NET_CFG, CranosClient, Desktop, build_data_disk, build_image, build_initrd, build_storage_initrd,
@@ -81,6 +84,9 @@ guest runner+home=dir:/vol0/homes/runner Runner
 guest first+share=work+home=dir:/vol0/homes/work First
 #group-home
 guest second+share=work Second
+guest first+share=own+home=VOLUME Own First
+#group-home
+guest second+share=own Own Second
 """
 
 
@@ -101,11 +107,11 @@ class EndDisk(FaultDisk):
         return len(cache) - len(kept)
 
 
-def home_of(copy, name, out):
+def home_of(copy, folder, out, start=MIB):
     """Repairs the file system as Linux does at the next mount and reads one home from it."""
     volume = copy.with_suffix(".ext4")
     with copy.open("rb") as source, volume.open("wb") as target:
-        source.seek(MIB)
+        source.seek(start)
         shutil.copyfileobj(source, target, MIB)
     # The first run repeats the journal. The second run must find no error.
     for flags, allowed in (("-fp", (0, 1)), ("-fn", (0,))):
@@ -113,10 +119,10 @@ def home_of(copy, name, out):
         assert done.returncode in allowed, (flags, done.stdout, done.stderr)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
-    subprocess.run(["debugfs", "-R", f"rdump /homes/{name} {out}", volume], check=True, capture_output=True)
+    subprocess.run(["debugfs", "-R", f"rdump {folder} {out}", volume], check=True, capture_output=True)
     volume.unlink()
     copy.unlink()
-    return out / name
+    return out / Path(folder).name
 
 
 def faults_in(folder, files):
@@ -130,8 +136,8 @@ def faults_in(folder, files):
 
 
 class Run:
-    def __init__(self, d, disk, tmp, log):
-        self.d, self.disk, self.tmp, self.log = d, disk, tmp, log
+    def __init__(self, d, disk, own, tmp, log):
+        self.d, self.disk, self.own, self.tmp, self.log = d, disk, own, tmp, log
 
     def saving(self):
         # An older CranOS does not know this list.
@@ -142,6 +148,11 @@ class Run:
 
     def ended(self, surface):
         return not self.is_open(surface) and not self.saving()
+
+    def launches(self, group, program):
+        """The starts of a program in a shared container."""
+        groups = self.d.get("/zygote/status")["groups"]
+        return [app for one in groups if one["group"] == group for app in one["apps"] if app["program"] == program]
 
     def time(self, program):
         """The last time from an end to the files on the disk, in ms."""
@@ -155,7 +166,7 @@ class Run:
         for (out, seed), sectors in zip(now, lost):
             kind = "without its cache" if seed is None else "with a random half of its cache"
             print(f"  the disk {kind}: {sectors} sectors are lost", flush=True)
-            yield kind, home_of(out, name, self.tmp / "home")
+            yield kind, home_of(out, f"/homes/{name}", self.tmp / "home")
 
 
 def exit_(run):
@@ -191,8 +202,7 @@ def shared(run):
     time.sleep(3)
 
     def first():
-        groups = run.d.get("/zygote/status")["groups"]
-        return next((app for group in groups for app in group["apps"] if app["program"] == "first"), None)
+        return next(iter(run.launches("work", "first")), None)
 
     start_entry(run.d, 2, saved=True, wait=lambda: wait("first program", 30, first))
     wait("end of the first program", 90, lambda: first()["state"] == "exited" and not run.saving())
@@ -260,7 +270,33 @@ def refused(run):
     return [] if "Runner could not save" in now else ["the disk lost files, and the person reads nothing"]
 
 
-CASES = {"exit": exit_, "quit": quit_, "shared": shared, "slow": slow, "refused": refused}
+def own(run):
+    def state(program):
+        return [app["state"] for app in run.launches("own", program)]
+
+    def end_of_first():
+        known = len(state("first"))
+        start_entry(run.d, 4, saved=True, wait=lambda: wait("first program", 30, lambda: len(state("first")) > known))
+        wait("end of the first program", 90, lambda: state("first")[-1] == "exited")
+
+    start_entry(run.d, 5, saved=True, wait=lambda: wait("second program", 60, lambda: state("second") == ["running"]))
+    time.sleep(3)
+    end_of_first()
+    out = run.tmp / "own.copy"
+    print(f"  the disk without its cache: {run.own.copy(out)} sectors are lost", flush=True)
+    faults = faults_in(home_of(out, "/files", run.tmp / "home", HEADER) / "first", FILES)
+    run.own.slow = {"flush": 3}
+    end_of_first()
+    now = messages(run.d)
+    run.own.slow = {}
+    print(f"  on a slow disk the person reads {now[:6]}", flush=True)
+    if not any("Own First still saves" in text for text in now):
+        faults.append("the disk is slow, and the person reads nothing")
+    assert state("second") == ["running"], "the second program ended"
+    return faults
+
+
+CASES = {"exit": exit_, "quit": quit_, "shared": shared, "slow": slow, "refused": refused, "own": own}
 
 
 def main():
@@ -275,17 +311,17 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         build_guest(tmp / "guest.img", PROGRAMS, ("mkdir", "mv", "sleep", "sync"))
-        (tmp / "LINUX.CFG").write_text(ROWS)
+        (tmp / "LINUX.CFG").write_text(ROWS.replace("VOLUME", create(tmp / "own.img", 256)))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         build_data_disk(tmp / "guest.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-        disk = EndDisk(tmp / "data.img", tmp / "disk")
-        process, port, log = start_qemu(tmp, tmp / "esp.img", disk.uri, cpus=6)
+        disk, volume = EndDisk(tmp / "data.img", tmp / "disk"), EndDisk(tmp / "own.img", tmp / "own")
+        process, port, log = start_qemu(tmp, tmp / "esp.img", disk.uri, cpus=8, volumes=[volume.uri])
         faults = []
         try:
             desktop = Desktop(CranosClient("127.0.0.1", port), args.capture)
             wait_storage_ready(desktop)
-            run = Run(desktop, disk, tmp, log)
+            run = Run(desktop, disk, volume, tmp, log)
             # `slow` needs the files of `exit`.
             wanted = [name for name in CASES if not args.case or name in args.case or name == "exit" and "slow" in args.case]
             for name in wanted:
@@ -298,6 +334,7 @@ def main():
             process.terminate()
             process.wait()
             disk.close()
+            volume.close()
     assert not faults, faults
     print("PASS a power cut after the end of a program takes no file")
 

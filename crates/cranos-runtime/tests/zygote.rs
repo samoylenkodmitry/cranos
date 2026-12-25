@@ -1,5 +1,5 @@
 use cranos_runtime::zygote::{
-    CAP_CGROUP2, CAP_VENUS, CAP_VFS, CAP_WAYLAND, CAP_X11, EVT_EXITED, EVT_SPAWNED,
+    CAP_CGROUP2, CAP_VENUS, CAP_VFS, CAP_WAYLAND, CAP_X11, EVT_EXITED, EVT_SPAWNED, HomeSave,
     MAX_ZYGOTE_APPS_PER_GROUP, SPAWN_FLAG_DIR_HOME, SPAWN_FLAG_WAYLAND, ZYGOTE_MAGIC,
     ZygoteAppState, ZygoteCommand, ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_command, decode_event,
     encode_command, keep_only,
@@ -80,8 +80,13 @@ fn zygote_commands_and_events_round_trip_and_reject_malformed_inputs() {
         ZygoteEvent::Exited {
             app_id: 7,
             exit_code: 0,
+            home: HomeSave::Done,
         }
     );
+    for (mark, save) in [(1u32, HomeSave::Late), (2, HomeSave::Refused)] {
+        exit_evt[12..16].copy_from_slice(&mark.to_le_bytes());
+        assert!(matches!(decode_event(&exit_evt), Ok(ZygoteEvent::Exited { home, .. }) if home == save));
+    }
 }
 
 #[test]
@@ -146,6 +151,7 @@ fn zygote_group_table_enforces_readiness_limits_and_independent_lifecycle() {
     assert!(grp.apply_event(&ZygoteEvent::Exited {
         app_id: ids[0],
         exit_code: 0,
+        home: HomeSave::Done,
     }));
     assert_eq!(grp.active_app_count(), MAX_ZYGOTE_APPS_PER_GROUP - 1);
     // Releasing one slot immediately permits another spawn.
@@ -220,7 +226,7 @@ fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
         table.enqueue_spawn(7, None, program.into(), program.into(), SPAWN_FLAG_DIR_HOME, 0,
             String::from("/vol0/homes/a"), String::new(), String::new())
     };
-    let exited = |app_id| ZygoteEvent::Exited { app_id, exit_code: 0 };
+    let exited = |app_id| ZygoteEvent::Exited { app_id, exit_code: 0, home: HomeSave::Done };
     let spawned = |app_id| ZygoteEvent::Spawned { app_id, guest_pid: 1, spawn_us: 1 };
 
     // Two launches arrive before the guest is ready.
@@ -321,14 +327,14 @@ fn a_shared_guest_is_saved_only_with_the_state_of_all_its_programs() {
     assert_eq!(table.saved().unwrap().apps.len(), 3);
 
     // A program that has ended is no part of the copy.
-    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 0 });
+    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 0, home: HomeSave::Done });
     let left = table.saved().unwrap();
     assert!(!left.has("one") && left.apps.len() == 2 && left.next_app_id == 4);
     table.enqueue_kill(2).unwrap();
     assert_eq!(table.saved(), None);
     table.pop_command().unwrap();
     for app_id in [2, 3] {
-        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0 });
+        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0, home: HomeSave::Done });
     }
     assert_eq!(table.saved(), None);
 }
@@ -355,7 +361,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     assert_eq!(launch(&mut table, "three", ""), 3);
     assert_eq!(spawns(&mut table), [(3, "three".into(), String::new())]);
     for app_id in [1, 2, 3] {
-        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0 });
+        table.apply_event(&ZygoteEvent::Exited { app_id, exit_code: 0, home: HomeSave::Done });
     }
     assert!(table.is_closing());
 
@@ -410,7 +416,7 @@ fn a_program_that_nobody_asked_for_ends_after_the_new_one_has_started() {
     assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id: 2, .. })));
     assert_eq!(table.pop_command(), Some(ZygoteCommand::Kill { app_id: 1 }));
     table.apply_event(&ZygoteEvent::Spawned { app_id: 2, guest_pid: 42, spawn_us: 9 });
-    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 143 });
+    table.apply_event(&ZygoteEvent::Exited { app_id: 1, exit_code: 143, home: HomeSave::Done });
     assert!(!table.is_closing() && table.is_running("two") && !table.is_running("one"));
 }
 

@@ -67,6 +67,10 @@ __attribute__((used)) static const char GROUP_HOME[] = "cran-group-home-v1";
 #define EVT_EXITED  2U
 #define EVT_ERROR   3U
 
+/* The files of the home at the end of an application. */
+#define HOME_LATE    1U /* The disk needs more time. */
+#define HOME_REFUSED 2U
+
 #define SPAWN_FLAG_WAYLAND  (1U << 0)
 #define SPAWN_FLAG_X11      (1U << 1)
 #define SPAWN_FLAG_WEB      (1U << 2)
@@ -227,6 +231,7 @@ struct child_slot {
     int ending; /* It got the signal to end. */
     pid_t saver; /* It brings the home to the disk after the end. */
     int64_t save_end_ms;
+    uint32_t home_save;
 };
 
 static struct child_slot g_children[MAX_APPS];
@@ -849,10 +854,12 @@ static int saves_home(struct child_slot *c) {
         c->saver = fork();
         if (c->saver == 0) {
             int fd = open("/tmp/home", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            _exit(fd >= 0 && syncfs(fd) == 0 ? 0 : 1);
+            _exit(fd < 0 || syncfs(fd) == 0 ? 0 : 1); /* Not each group has a home. */
         }
     }
-    return c->saver > 0 && now_ms < c->save_end_ms;
+    if (c->saver > 0 && now_ms < c->save_end_ms) return 1;
+    if (c->saver > 0) c->home_save = HOME_LATE;
+    return 0;
 }
 
 static void finish_child(struct child_slot *c) {
@@ -864,7 +871,7 @@ static void finish_child(struct child_slot *c) {
     char ctx_path[128];
     snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", c->app_id);
     unlink(ctx_path);
-    send_event(EVT_EXITED, c->app_id, (uint64_t)(int64_t)c->code, 0, NULL);
+    send_event(EVT_EXITED, c->app_id, (uint64_t)(int64_t)c->code, c->home_save, NULL);
 }
 
 /* An application ends with its first process. The rest of its process group gets time to write its
@@ -883,6 +890,7 @@ static int reap_children(void) {
             }
             if (c->active && c->saver == pid) {
                 c->saver = -1;
+                if (status != 0) c->home_save = HOME_REFUSED;
                 break;
             }
         }

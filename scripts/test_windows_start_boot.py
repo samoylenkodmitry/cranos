@@ -397,7 +397,8 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
     say(f"the desktop without Windows: {guest.call('/desktop/pause')}")
     during = sorted(one[0] for one in times)[len(times) // 2]
     say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
-    assert during < 1.5 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"
+    # Windows works most at its own start. Without a rule the first program then needed 1.5 s and not 0.2 s.
+    assert max(times)[0] < 3 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"
 
 
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:

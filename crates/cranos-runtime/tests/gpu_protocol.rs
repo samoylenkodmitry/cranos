@@ -1,9 +1,10 @@
 use cranos_runtime::gpu_protocol::{
     ClientOpenResp, CreateBlobReq, CreateBlobResp, ExportBlobResp, FenceEvent,
-    FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable, HEADER_BYTES, HelloResp,
+    FenceSubmissionLedger, Frame, FrameDecoder, GPU_TELEMETRY_BYTES, GpuTelemetry,
+    GpuUtilTelemetry, GpuVramTelemetry, GrantedBlobPageTable, HEADER_BYTES, HelloResp,
     MAX_PAYLOAD, MAX_QUEUES_PER_CLIENT, MapBlobResp, NvencBindReq, NvencEncodeResp, NvencInitReq,
-    Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION, WireStatus,
-    validate_pfn_runs_to_spans,
+    Opcode, PfnRun, ServiceBackingRegions, TELEM_POWER_MW, TELEM_PSTATE, TELEM_TEMP_C, TELEM_UTIL,
+    TELEM_VRAM, WIRE_MAGIC, WIRE_VERSION, WireStatus, validate_pfn_runs_to_spans,
 };
 use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_2M, PAGE_4K};
@@ -723,4 +724,97 @@ fn large_fragmented_blob_32768_runs_decodes_grants_and_rejects_overlaps_and_3276
     assert_eq!(table.begin_unmap(chrome, 1, 1, rev), MAX_PFN_RUNS);
     assert_eq!(table.confirm_unmap_ack(rev), MAX_PFN_RUNS);
     assert_eq!(table.active_span_count(), 1);
+}
+
+#[test]
+fn gpu_telemetry_codec_round_trips_and_rejects_invalid_payloads() {
+    assert!(Frame::gpu_telemetry(0).is_err());
+    let req = Frame::gpu_telemetry(42).unwrap();
+    assert_eq!(req.header.opcode, Opcode::GpuTelemetry);
+    assert_eq!(req.header.client_generation, 0);
+    assert_eq!(req.header.seq, 42);
+    assert!(req.payload.is_empty());
+    let wire = req.encode().unwrap();
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&wire).unwrap();
+    assert_eq!(dec.next_frame().unwrap(), Some(req));
+
+    let full = GpuTelemetry {
+        pstate: Some(8),
+        power_mw: Some(18_820),
+        temp_c: Some(82),
+        util: Some(GpuUtilTelemetry {
+            gpu_pct: 3,
+            mem_pct: 12,
+        }),
+        vram: Some(GpuVramTelemetry {
+            used_bytes: 145 << 20,
+            free_bytes: 7824 << 20,
+            total_bytes: 8192 << 20,
+        }),
+    };
+    let encoded = full.encode().unwrap();
+    assert_eq!(encoded.len(), GPU_TELEMETRY_BYTES);
+    assert_eq!(
+        u32::from_le_bytes(encoded[0..4].try_into().unwrap()),
+        TELEM_PSTATE | TELEM_POWER_MW | TELEM_TEMP_C | TELEM_VRAM | TELEM_UTIL
+    );
+    assert_eq!(u32::from_le_bytes(encoded[4..8].try_into().unwrap()), 8);
+    assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 18_820);
+    assert_eq!(u32::from_le_bytes(encoded[12..16].try_into().unwrap()), 82);
+    assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(encoded[20..24].try_into().unwrap()), 12);
+    assert_eq!(
+        u64::from_le_bytes(encoded[24..32].try_into().unwrap()),
+        145 << 20
+    );
+    assert_eq!(
+        u64::from_le_bytes(encoded[32..40].try_into().unwrap()),
+        7824 << 20
+    );
+    assert_eq!(
+        u64::from_le_bytes(encoded[40..48].try_into().unwrap()),
+        8192 << 20
+    );
+    assert_eq!(GpuTelemetry::decode(&encoded).unwrap(), full);
+
+    let partial = GpuTelemetry {
+        pstate: Some(0),
+        power_mw: Some(115_000),
+        temp_c: None,
+        util: None,
+        vram: None,
+    };
+    let partial_wire = partial.encode().unwrap();
+    assert_eq!(GpuTelemetry::decode(&partial_wire).unwrap(), partial);
+
+    // Reject wrong length, zero flags, unknown flags, and out-of-range fields.
+    assert!(GpuTelemetry::decode(&encoded[..47]).is_err());
+    let mut too_long = encoded.to_vec();
+    too_long.push(0);
+    assert!(GpuTelemetry::decode(&too_long).is_err());
+
+    let mut zero_flags = encoded;
+    zero_flags[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(GpuTelemetry::decode(&zero_flags).is_err());
+
+    let mut unknown_flag = encoded;
+    unknown_flag[0..4].copy_from_slice(&(TELEM_PSTATE | (1 << 5)).to_le_bytes());
+    assert!(GpuTelemetry::decode(&unknown_flag).is_err());
+
+    let mut bad_pstate = encoded;
+    bad_pstate[4..8].copy_from_slice(&32u32.to_le_bytes());
+    assert!(GpuTelemetry::decode(&bad_pstate).is_err());
+
+    let mut bad_temp = encoded;
+    bad_temp[12..16].copy_from_slice(&256u32.to_le_bytes());
+    assert!(GpuTelemetry::decode(&bad_temp).is_err());
+
+    let mut bad_util = encoded;
+    bad_util[16..20].copy_from_slice(&101u32.to_le_bytes());
+    assert!(GpuTelemetry::decode(&bad_util).is_err());
+
+    let mut bad_vram = encoded;
+    bad_vram[40..48].copy_from_slice(&0u64.to_le_bytes());
+    assert!(GpuTelemetry::decode(&bad_vram).is_err());
 }

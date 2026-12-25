@@ -5,7 +5,7 @@
    their numbers and without a new start.
 2. Only the first program runs at the close. A start of the second one brings the first one back and starts
    the second one beside it.
-3. The container comes back after a restart of the computer.
+3. Both programs run at a restart of the computer. The restart asks them nothing, and the container comes back.
 4. Quit keeps nothing. The next start is new.
 5. CranOS then prepares the last used program. The next start continues it. Another program of the container
    starts there too, and the prepared one ends.
@@ -35,8 +35,8 @@ ROWS = f"pkg_alpha alpha+share=pair+home=dir:{ALPHA_HOME} Alpha\n#group-home\npk
 
 
 class Session:
-    def __init__(self, port, log, capture):
-        self.d, self.log = Desktop(CranosClient("127.0.0.1", port), capture), log
+    def __init__(self, proc, port, log, capture):
+        self.proc, self.d, self.log = proc, Desktop(CranosClient("127.0.0.1", port), capture), log
 
     def start(self, name):
         """Start a program. Return its surface, the time to a picture and the new log lines."""
@@ -80,6 +80,16 @@ class Session:
         assert len(keys) == 1 and keys[0].startswith("pkg_alpha/zygote+pair~"), keys
         return seconds
 
+    def restart(self):
+        """Restart the computer with open programs. The emulator ends at a restart."""
+        began = time.monotonic()
+        reply = self.d.post("/reboot", {})
+        assert reply["ok"] and len(reply["waiting_for"]) == 1, reply
+        wait_for("restart", lambda: self.proc.poll() is not None, 90)
+        steps = [line for line in self.log.read_text(errors="replace").splitlines() if line.startswith("[session]")]
+        assert any("Save(" in line for line in steps) and not any("Ask(" in line for line in steps), steps
+        return time.monotonic() - began
+
 
 def comes_back(s, name, before, limit):
     surface, ms, lines = s.start(name)
@@ -114,10 +124,7 @@ def first_boot(s, limit):
     assert now["alpha"] == both["alpha"] and now["beta"][0] > both["beta"][0], (both, now)
     wait_for("start of beta", lambda: s.starts() == starts + ["beta"], 20)
     print(f"PASS a start of the other program continues the first one after {ms:.0f} ms", flush=True)
-    s.close(surface)
-    wait_for("saved copy", lambda: not s.d.get("/vm/snapshots")["saving"], 60)
-    # The journal of the volume takes the mark of the home to the disk each second.
-    time.sleep(3)
+    print(f"PASS a restart with open programs asks nothing, {s.restart():.1f} s", flush=True)
     return now
 
 
@@ -192,7 +199,7 @@ def main():
         for number, boot in enumerate([lambda s: first_boot(s, args.limit), lambda s: second_boot(s, args.limit, before)]):
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, memory_mib=10240)
             try:
-                session = Session(port, log, args.capture)
+                session = Session(proc, port, log, args.capture)
                 wait_storage_ready(session.d)
                 before = boot(session)
             finally:

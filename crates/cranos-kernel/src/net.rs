@@ -5254,6 +5254,17 @@ impl NetStack {
         } else if method == "POST" && path_base == "/desktop/dnd/selftest" {
             let body = crate::notification_dnd_policy::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/desktop/dnd-transfer/policy" {
+            let body = crate::dnd_transfer_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/dnd-transfer/selftest" {
+            match crate::dnd_transfer_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/desktop/color/policy" {
             let body = crate::color_management_policy::policy_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

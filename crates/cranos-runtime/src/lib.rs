@@ -44,6 +44,7 @@ pub mod desktop_look;
 pub mod display_text_policy;
 pub mod display_topology;
 pub mod disk_look;
+pub mod dnd_transfer_policy;
 pub mod disk_space;
 pub mod dock;
 pub mod dev_acceptance;

@@ -1,6 +1,8 @@
+use cranos_boot_info::slots::LoaderTiming;
 use cranos_runtime::boot_profile::{
-    BootMilestones, BootModelPlan, BootProfile, FallbackPolicy, LoadPromptQueue, PreferredBackend,
-    enforce_fallback_policy, parse_model_cfg, resolve_boot_config,
+    BootMilestones, BootModelPlan, BootProfile, COLD_BOOT_TARGET_MS, ColdBootTrace,
+    FallbackPolicy, LoadPromptQueue, PreferredBackend, RawBootTrace, enforce_fallback_policy,
+    parse_model_cfg, resolve_boot_config,
 };
 
 #[test]
@@ -185,4 +187,110 @@ fn milestones_and_queued_prompt_track_readiness_recovery_and_cancellation() {
     q.enqueue("first question").unwrap();
     assert_eq!(q.take_ready().as_deref(), Some("first question"));
     assert_eq!(q.take_ready(), None);
+}
+
+#[test]
+fn cold_boot_trace_breaks_down_uefi_to_first_pixel_stages_and_handles_missing_handoff() {
+    let hz = 3_000_000_000u64; // 3 GHz => 3000 ticks == 1 us
+    let ms = |m: u64| m * 3_000_000;
+    let raw = RawBootTrace {
+        clock_source: String::from("CPUID"),
+        tsc_hz: hz,
+        has_efi_handoff: true,
+        base_tsc: 1_000_000,
+        kernel_entry_tsc: 1_000_000 + ms(220),
+        uefi_timing: Some(LoaderTiming::new(
+            1_000_000,
+            1_000_000 + ms(30),
+            1_000_000 + ms(60),
+            1_000_000 + ms(140),
+            1_000_000 + ms(150),
+            1_000_000 + ms(215),
+        )),
+        phases: vec![
+            ("cpu", 1_000_000 + ms(222)),
+            ("memory", 1_000_000 + ms(225)),
+            ("nvme", 1_000_000 + ms(245)),
+            ("smp", 1_000_000 + ms(260)),
+            ("frame", 1_000_000 + ms(310)),
+            ("ready", 1_000_000 + ms(420)),
+        ],
+        nic_link_tsc: Some(1_000_000 + ms(330)),
+        ipv4_ready_tsc: Some(1_000_000 + ms(390)),
+        dhcp_ready_tsc: Some(1_000_000 + ms(390)),
+        dns_configured_tsc: Some(1_000_000 + ms(390)),
+        dns_resolved_tsc: Some(1_000_000 + ms(450)),
+        snapshot_store_ready_tsc: Some(1_000_000 + ms(315)),
+        snapshot_ready_tsc: Some(1_000_000 + ms(510)),
+        snapshot_label: Some(String::from("base:@linux")),
+        zygote_ready_tsc: Some(1_000_000 + ms(540)),
+        first_app_pixel_tsc: Some(1_000_000 + ms(590)),
+    };
+    let trace = ColdBootTrace::from_raw(&raw);
+    assert_eq!(trace.target_first_pixel_ms, COLD_BOOT_TARGET_MS);
+    assert_eq!(trace.uefi_to_first_frame_ms, Some(310));
+    assert_eq!(trace.within_1500ms_target, Some(true));
+
+    assert_eq!(trace.milestones.efi_entry_us, Some(0));
+    assert_eq!(trace.milestones.uefi_gop_us, Some(30_000));
+    assert_eq!(trace.milestones.uefi_esp_us, Some(60_000));
+    assert_eq!(trace.milestones.uefi_kernel_load_us, Some(140_000));
+    assert_eq!(trace.milestones.uefi_paging_us, Some(150_000));
+    assert_eq!(trace.milestones.uefi_exit_us, Some(215_000));
+    assert_eq!(trace.milestones.kernel_entry_us, 220_000);
+    assert_eq!(trace.milestones.smp_ready_us, Some(260_000));
+    assert_eq!(trace.milestones.first_desktop_frame_us, Some(310_000));
+    assert_eq!(trace.milestones.nic_link_us, Some(330_000));
+    assert_eq!(trace.milestones.dhcp_ready_us, Some(390_000));
+    assert_eq!(trace.milestones.dns_configured_us, Some(390_000));
+    assert_eq!(trace.milestones.dns_resolved_us, Some(450_000));
+    assert_eq!(trace.milestones.dns_ready_us, Some(450_000));
+    assert_eq!(trace.milestones.snapshot_ready_us, Some(510_000));
+    assert_eq!(trace.milestones.zygote_ready_us, Some(540_000));
+    assert_eq!(trace.milestones.first_app_pixel_us, Some(590_000));
+
+    let deltas = trace.stage_durations_us;
+    assert_eq!(deltas.efi_total_us, Some(215_000));
+    assert_eq!(deltas.uefi_to_kernel_entry_us, Some(5_000));
+    assert_eq!(deltas.kernel_to_smp_us, Some(40_000));
+    assert_eq!(deltas.smp_to_first_desktop_frame_us, Some(50_000));
+    assert_eq!(deltas.efi_to_first_desktop_frame_us, Some(310_000));
+    assert_eq!(deltas.nic_link_to_dhcp_us, Some(60_000));
+    assert_eq!(deltas.efi_to_snapshot_ready_us, Some(510_000));
+    assert_eq!(deltas.efi_to_zygote_ready_us, Some(540_000));
+    assert_eq!(deltas.efi_to_first_app_pixel_us, Some(590_000));
+
+    // Phases preserve monotonic sequence and exact interval deltas across UEFI + kernel.
+    assert_eq!(trace.phases[0].name, "uefi_gop");
+    assert_eq!(trace.phases[5].name, "entry");
+    assert_eq!(trace.phases[5].delta_us, 5_000);
+    assert_eq!(trace.phases.last().unwrap().name, "ready");
+    assert!(trace.phases.windows(2).all(|w| w[0].at_us <= w[1].at_us));
+
+    let json = trace.to_json();
+    assert!(json.contains("\"clock_source\":\"CPUID\""));
+    assert!(json.contains("\"uefi_to_first_frame_ms\":310"));
+    assert!(json.contains("\"within_1500ms_target\":true"));
+    assert!(json.contains("\"snapshot_label\":\"base:@linux\""));
+    assert!(json.contains("\"first_app_pixel_us\":590000"));
+    assert!(json.contains("\"name\":\"uefi_kernel\",\"at_us\":140000,\"delta_us\":80000"));
+
+    // Without UEFI handoff, kernel entry is t=0 and UEFI target verdict stays null; over-budget flags false.
+    let mut no_handoff = raw.clone();
+    no_handoff.has_efi_handoff = false;
+    no_handoff.base_tsc = raw.kernel_entry_tsc;
+    no_handoff.uefi_timing = None;
+    let legacy = ColdBootTrace::from_raw(&no_handoff);
+    assert_eq!(legacy.uefi_to_first_frame_ms, None);
+    assert_eq!(legacy.within_1500ms_target, None);
+    assert_eq!(legacy.milestones.efi_entry_us, None);
+    assert_eq!(legacy.milestones.kernel_entry_us, 0);
+    assert_eq!(legacy.milestones.first_desktop_frame_us, Some(90_000));
+    assert!(legacy.to_json().contains("\"within_1500ms_target\":null"));
+
+    let mut slow = raw;
+    slow.phases = vec![("frame", 1_000_000 + ms(1650))];
+    let slow_trace = ColdBootTrace::from_raw(&slow);
+    assert_eq!(slow_trace.uefi_to_first_frame_ms, Some(1650));
+    assert_eq!(slow_trace.within_1500ms_target, Some(false));
 }

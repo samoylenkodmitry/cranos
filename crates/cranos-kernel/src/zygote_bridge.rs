@@ -189,6 +189,7 @@ pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup, prepared: bool
     let before = group.table.clone();
     let shown = group.table.continue_from(saved, binding.surface, prepared);
     drop(groups);
+    crate::boot_trace::record_zygote_ready();
     if let Some(launch) = shown {
         crate::live_window::continue_with(binding, launch);
     }
@@ -220,6 +221,7 @@ pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
     let grp = slot.table.group.clone();
     let img = slot.table.image.clone();
     drop(guard);
+    crate::boot_trace::record_zygote_ready();
     crate::kprintln!(
         "[zygote] group='{grp}' image='{img}' ready (caps={caps:#x}, surface={})",
         binding.surface

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Batch-compiles Cranpose framework and desktop-demo WGSL shader modules into
 NVIDIA CRNV binaries (40-byte header + 128-byte SPH v4 + SASS) via `wgsl2spv`
-(naga 31.0.1) + Mesa NAK, with optional packing into a single CRNP v1 archive."""
+(naga 31.0.1) + Mesa NAK, with optional packing into a CRNP v1/v2 archive."""
 
 import argparse
 import concurrent.futures
@@ -301,6 +301,38 @@ def fnv1a64(data: bytes) -> int:
     return h
 
 
+def canonical_overrides_hash(constants: dict[str, int | float]) -> int:
+    """Matches `cranos_runtime::shader_handles::canonical_overrides_hash` bit-for-bit."""
+    if not constants:
+        return 0
+    h = 0xCBF29CE484222325
+    for k, v in sorted(constants.items()):
+        payload = k.encode("utf-8") + b"\x00" + struct.pack("<d", float(v))
+        for b in payload:
+            h ^= b
+            h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def resolve_compiler_id(explicit_id: str | None, nak_path: str | None) -> int:
+    """Matches `crates/cranos-kernel/build.rs::pinned_compiler_id` priority and hash."""
+    raw = explicit_id if explicit_id is not None else os.environ.get("CRANOS_NAK_COMPILER_ID")
+    if raw is not None and raw.strip():
+        t = raw.strip()
+        return int(t, 16) if t.lower().startswith("0x") else int(t, 10)
+    candidate = nak_path or os.environ.get(
+        "CRANOS_NAK_COMPILE",
+        os.path.expanduser("~/develop/tools/mesa-nak/mesa/build/src/nouveau/compiler/cranos-nak-compile"),
+    )
+    if candidate:
+        p = pathlib.Path(candidate)
+        if p.is_file():
+            data = p.read_bytes()
+            if data:
+                return fnv1a64(data) or 1
+    return 0
+
+
 def write_crnp_pack(pack_path: pathlib.Path, sm: int, entries: list[tuple[int, int, bytes]]) -> int:
     # Deduplicate identical compiled CRNV blobs while keeping every (wgsl_hash, entry_hash) key.
     header_size = 16 + len(entries) * 24
@@ -317,6 +349,33 @@ def write_crnp_pack(pack_path: pathlib.Path, sm: int, entries: list[tuple[int, i
             payload.extend(blob)
         index.extend(struct.pack("<QQII", wgsl_hash, entry_hash, off, len(blob)))
     header = struct.pack("<IIII", CRNP_MAGIC, 1, sm, len(entries))
+    data = header + index + payload
+    pack_path.parent.mkdir(parents=True, exist_ok=True)
+    pack_path.write_bytes(data)
+    return len(data)
+
+
+def write_crnp_v2_pack(
+    pack_path: pathlib.Path,
+    sm: int,
+    compiler_id: int,
+    entries: list[tuple[int, int, int, bytes]],
+) -> int:
+    """Packs `(source_hash, overrides_hash, entry_hash, crnv_bytes)` into CRNP v2 stamped with `compiler_id`."""
+    header_size = 24 + len(entries) * 32
+    blob_offsets: dict[bytes, int] = {}
+    payload = bytearray()
+    index = bytearray()
+    for source_hash, overrides_hash, entry_hash, blob in entries:
+        off = blob_offsets.get(blob)
+        if off is None:
+            while len(payload) % 4 != 0:
+                payload.append(0)
+            off = header_size + len(payload)
+            blob_offsets[blob] = off
+            payload.extend(blob)
+        index.extend(struct.pack("<QQQII", source_hash, overrides_hash, entry_hash, off, len(blob)))
+    header = struct.pack("<IIIIQ", CRNP_MAGIC, 2, sm, len(entries), compiler_id)
     data = header + index + payload
     pack_path.parent.mkdir(parents=True, exist_ok=True)
     pack_path.write_bytes(data)
@@ -371,10 +430,14 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True, help="Output directory for compiled .crnv blobs")
     ap.add_argument("--sm", type=int, default=75, help="Target NVIDIA SM architecture (default: 75)")
     ap.add_argument("--include-demo", action="store_true", help="Also compile apps/desktop-demo .wgsl shaders")
-    ap.add_argument("--pack", default=None, help="Optional output path for packed CRNP v1 binary archive")
+    ap.add_argument("--pack", default=None, help="Optional output path for packed CRNP binary archive")
+    ap.add_argument("--pack-version", type=int, choices=(1, 2), default=2, help="CRNP pack format version (default: 2)")
+    ap.add_argument("--compiler-id", default=None, help="Explicit 64-bit Mesa NAK compiler_id (default: FNV-1a-64 of cranos-nak-compile)")
+    ap.add_argument("--nak", default=None, help="Optional path to cranos-nak-compile binary")
     args = ap.parse_args()
 
     drv = pathlib.Path(__file__).resolve().parent / "compile_wgsl_nak.py"
+    compiler_id = resolve_compiler_id(args.compiler_id, args.nak)
     root = pathlib.Path(args.cranpose_root)
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -391,7 +454,8 @@ def main() -> int:
     tot_bytes = 0
     tot_spills = 0
     manifest = []
-    pack_entries: list[tuple[int, int, bytes]] = []
+    pack_entries_v1: list[tuple[int, int, bytes]] = []
+    pack_entries_v2: list[tuple[int, int, int, bytes]] = []
     with tempfile.TemporaryDirectory(prefix="cranos_pack_src_") as tmp:
         tmp_dir = pathlib.Path(tmp)
         tasks: list[tuple[int, str, int, pathlib.Path, int, dict[str, int], pathlib.Path, str | None]] = []
@@ -418,6 +482,8 @@ def main() -> int:
         def run_one(t):
             mod_idx, label, wgsl_hash, src_file, v_idx, ov, v_dir, only_arg = t
             cmd = [sys.executable, str(drv), "--sm", str(args.sm), "--out-dir", str(v_dir)]
+            if args.nak:
+                cmd += ["--nak", args.nak]
             for k, v in sorted(ov.items()):
                 cmd += ["--override", f"{k}={v}"]
             if only_arg:
@@ -431,7 +497,8 @@ def main() -> int:
             completed = list(pool.map(run_one, tasks))
 
         mod_summary: dict[str, list[int | list[str]]] = {}
-        seen_pack_keys: set[tuple[int, int]] = set()
+        seen_pack_keys_v1: set[tuple[int, int]] = set()
+        seen_pack_keys_v2: set[tuple[int, int, int]] = set()
         for (mod_idx, label, wgsl_hash, _src, v_idx, ov, _v_dir, _only), r in completed:
             acc = mod_summary.setdefault(label, [0, 0, 0, []])
             if r.stdout.strip().startswith("{"):
@@ -445,16 +512,26 @@ def main() -> int:
                     s["module"] = label
                     s["entry_key"] = ekey
                     s["wgsl_fnv1a64"] = f"{wgsl_hash:#018x}"
+                    s["compiler_id"] = f"{compiler_id:#018x}"
                     manifest.append(s)
                     if s["ok"]:
                         sz = s["hdr_bytes"] + s["code_bytes"]
                         tot_bytes += sz
                         acc[2] += sz
                         tot_spills += s["spills_mem"]
-                        pk = (wgsl_hash, fnv1a64(ekey.encode("utf-8")))
-                        if pk not in seen_pack_keys:
-                            seen_pack_keys.add(pk)
-                            pack_entries.append((pk[0], pk[1], pathlib.Path(s["crnv"]).read_bytes()))
+                        blob = pathlib.Path(s["crnv"]).read_bytes()
+                        pk1 = (wgsl_hash, fnv1a64(ekey.encode("utf-8")))
+                        if pk1 not in seen_pack_keys_v1:
+                            seen_pack_keys_v1.add(pk1)
+                            pack_entries_v1.append((pk1[0], pk1[1], blob))
+                        pk2 = (
+                            wgsl_hash,
+                            canonical_overrides_hash(ov),
+                            fnv1a64(s["entry"].encode("utf-8")),
+                        )
+                        if pk2 not in seen_pack_keys_v2:
+                            seen_pack_keys_v2.add(pk2)
+                            pack_entries_v2.append((pk2[0], pk2[1], pk2[2], blob))
                 acc[3].extend(f"{s['entry']}:{s['error'][:65]}" for s in d["shaders"] if not s["ok"])
             else:
                 tot_fail += 1
@@ -469,8 +546,13 @@ def main() -> int:
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     pack_msg = ""
     if args.pack:
-        packed_bytes = write_crnp_pack(pathlib.Path(args.pack), args.sm, pack_entries)
-        pack_msg = f" crnp_bytes={packed_bytes} entries={len(pack_entries)}"
+        if args.pack_version == 1:
+            packed_bytes = write_crnp_pack(pathlib.Path(args.pack), args.sm, pack_entries_v1)
+            entry_cnt = len(pack_entries_v1)
+        else:
+            packed_bytes = write_crnp_v2_pack(pathlib.Path(args.pack), args.sm, compiler_id, pack_entries_v2)
+            entry_cnt = len(pack_entries_v2)
+        pack_msg = f" crnp_v{args.pack_version}_bytes={packed_bytes} entries={entry_cnt} compiler_id={compiler_id:#018x}"
     print(f"TOTAL sm_{args.sm}: modules={len(jobs)} ok={tot_ok} fail={tot_fail} bytes={tot_bytes} spills={tot_spills}{pack_msg}")
     return 0 if tot_fail == 0 else 1
 

@@ -6,8 +6,8 @@ use cranos_shell::controls::ToggleButton;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use cranos_runtime::lifecycle::Command;
-use cranos_runtime::tasks::{Action, Plot, Registry, Sensor, Task};
+use cranos_runtime::lifecycle::{ActionId, Command};
+use cranos_runtime::tasks::{Action, ActionCaller, ActionLaunch, Plot, Registry, Sensor, Task};
 use cranos_shell::controls::{Action as Click, IconButton};
 use cranos_shell::icons::Symbol;
 use cranos_shell::theme::{palette, radius, size, space, strong};
@@ -68,6 +68,35 @@ fn sensor(s: Sensor) -> Option<u32> {
         Sensor::Power => p.cpu_w,
         Sensor::Clock => (p.pstate_mhz != 0).then_some(p.pstate_mhz),
     }
+}
+
+pub(crate) fn sensor_reading(s: Sensor) -> Option<u32> {
+    sensor(s)
+}
+
+pub(crate) fn publish_action(
+    key: &str,
+    title: &str,
+    task_name: &str,
+    source: &str,
+    share_sampler: bool,
+) -> Result<ActionId, &'static str> {
+    registry().publish_action(key, title, task_name, source, share_sampler)
+}
+
+pub(crate) fn invoke_action(
+    id: ActionId,
+    caller: ActionCaller,
+    open_surface: bool,
+) -> Result<ActionLaunch, &'static str> {
+    let mut r = registry();
+    let launch = r.invoke_action(id, caller, open_surface, now_ms(), save)?;
+    ACTIVE.store(
+        r.tasks().iter().any(|t| t.instance().is_some()),
+        Ordering::Release,
+    );
+    DIRTY.store(true, Ordering::Release);
+    Ok(launch)
 }
 
 fn now_ms() -> u64 {
@@ -209,13 +238,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
 }
 
 pub fn value(name: &str, field: &str) -> Result<Option<u32>, &'static str> {
-    let r = registry();
-    let t = r.get(name)?;
-    match field {
-        "peak" => Ok(t.peak()),
-        "latest" => Ok(t.latest()),
-        _ => Err("expected peak or latest"),
-    }
+    registry().read_value(name, field)
 }
 
 pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static str> {
@@ -253,8 +276,56 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
                 .collect::<Vec<_>>()
                 .join("\n"));
         }
+        "actions" => {
+            let r = registry();
+            if r.actions().is_empty() {
+                return Ok("no published task actions".into());
+            }
+            return Ok(r
+                .actions()
+                .iter()
+                .map(|a| {
+                    format!(
+                        "action_id={} key={} task={} source='{}' share_sampler={}",
+                        a.id.0,
+                        a.key,
+                        a.task_name,
+                        a.program.source(),
+                        a.share_sampler
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        "publish_action" => {
+            let key = if name.is_empty() { "default" } else { name };
+            let id = publish_action(key, key, key, source, true)?;
+            return Ok(format!("published action_id={} key={key}", id.0));
+        }
+        "invoke_action" => {
+            let id = if let Ok(raw) = name.parse::<u64>() {
+                ActionId(raw)
+            } else {
+                registry()
+                    .action_by_key(name)
+                    .ok_or("unknown action id")?
+            };
+            let open_surface = source.eq_ignore_ascii_case("open");
+            let launch = invoke_action(id, ActionCaller::Chat, open_surface)?;
+            return Ok(format!(
+                "action_id={} task={} instance={} reused_sampler={} visible={}",
+                launch.action_id.0,
+                launch.task_name,
+                launch.instance.0,
+                launch.reused_sampler,
+                launch.surface.is_some()
+            ));
+        }
         "query" => return registry().get(name).map(Task::report),
-        "run" => Action::Run(source),
+        "run" => {
+            let _ = registry().preview_run(name, source)?;
+            Action::Run(source)
+        }
         "open" => Action::Open,
         "start" => Action::Start,
         "close" => Action::Close,

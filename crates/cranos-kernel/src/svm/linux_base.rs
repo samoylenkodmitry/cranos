@@ -108,7 +108,7 @@ pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     }
     let mut id = BootIdentity::start(OWN_KERNEL_ID.len(), initrd.len(), GUEST_TOOLS.len());
     for bytes in [OWN_KERNEL_ID.as_bytes(), initrd.as_slice(), GUEST_TOOLS.bytes()] {
-        for chunk in bytes.chunks(256 << 10) {
+        for chunk in bytes.chunks(4 << 20) {
             id.add(chunk);
             cranos_runtime::checkpoint().await;
         }

@@ -5,19 +5,37 @@
 //! - Sparse mode (`linear_base == 0`): O(1) atomic lookup in a flat 2 MiB chunk table so
 //!   demand-paged VMs claim physical 2 MiB frames only as touched and return reclaimed frames
 //!   live via `virtio-balloon` while handling host reads/writes that straddle 2 MiB boundaries.
+//! - A container of a stored guest can have a piece with pages in different places, see
+//!   [`crate::page_copies`]. Then the entry of the piece names a list with the place of each page.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::guest_memory::GuestRamLayout;
-use crate::npt_plan::PAGE_2M;
+use crate::npt_plan::{PAGE_2M, PAGE_4K};
+use crate::page_copies::PAGES;
+
+/// The entry of a piece whose pages lie in different places. No piece of 2 MiB begins at this address.
+const IN_PAGES: u64 = 1;
+
+type PageList = [AtomicU64; PAGES];
 
 /// Lock-free translation table from guest physical addresses (`GPA`) to host physical addresses (`HPA`).
 pub struct GuestMemTable {
     layout: GuestRamLayout,
     linear_base: u64,
     frames: Box<[AtomicU64]>,
+    /// The list of a piece stays until the end of the table, because a reader takes no lock.
+    lists: Box<[AtomicPtr<PageList>]>,
+}
+
+impl Drop for GuestMemTable {
+    fn drop(&mut self) {
+        for list in self.lists.iter_mut().map(|list| *list.get_mut()).filter(|list| !list.is_null()) {
+            drop(unsafe { Box::from_raw(list) });
+        }
+    }
 }
 
 impl GuestMemTable {
@@ -27,6 +45,7 @@ impl GuestMemTable {
             layout: GuestRamLayout::new(size_bytes),
             linear_base: base_hpa,
             frames: Vec::new().into_boxed_slice(),
+            lists: Vec::new().into_boxed_slice(),
         }
     }
 
@@ -42,6 +61,7 @@ impl GuestMemTable {
             layout,
             linear_base: 0,
             frames: vec.into_boxed_slice(),
+            lists: (0..chunks).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect(),
         }
     }
 
@@ -85,12 +105,56 @@ impl GuestMemTable {
     /// Clears and returns the backing 2 MiB host physical address for `chunk_idx` in sparse mode.
     #[inline]
     pub fn clear_chunk_hpa(&self, chunk_idx: usize) -> u64 {
-        self.frames
-            .get(chunk_idx)
-            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel))
+        let old = self.frames.get(chunk_idx).map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
+        if old == IN_PAGES { 0 } else { old }
     }
 
-    /// Returns the host physical base of 2 MiB chunk `chunk_idx` if backed.
+    /// Gives each page of the piece a place of its own. At first these are the places of today.
+    pub fn split_chunk(&self, chunk_idx: usize) -> bool {
+        let (Some(base), Some(list)) = (self.chunk_hpa(chunk_idx), self.lists.get(chunk_idx)) else {
+            return false;
+        };
+        let place = |page: usize| base + page as u64 * PAGE_4K;
+        let old = list.load(Ordering::Acquire);
+        if old.is_null() {
+            let new: Box<PageList> = Box::new(core::array::from_fn(|page| AtomicU64::new(place(page))));
+            list.store(Box::into_raw(new), Ordering::Release);
+        } else {
+            for (page, slot) in unsafe { &*old }.iter().enumerate() {
+                slot.store(place(page), Ordering::Release);
+            }
+        }
+        self.set_chunk_hpa(chunk_idx, IN_PAGES);
+        true
+    }
+
+    fn list(&self, chunk_idx: usize) -> Option<&PageList> {
+        let list = self.lists.get(chunk_idx)?.load(Ordering::Acquire);
+        // A list stays until the end of `self`.
+        unsafe { list.as_ref() }
+    }
+
+    /// `true` when the pages of the piece can lie in different places.
+    pub fn is_split(&self, chunk_idx: usize) -> bool {
+        self.frames.get(chunk_idx).is_some_and(|slot| slot.load(Ordering::Acquire) == IN_PAGES)
+    }
+
+    /// Moves one page of a split piece.
+    pub fn set_page_hpa(&self, chunk_idx: usize, page: usize, hpa: u64) {
+        if let Some(slot) = self.list(chunk_idx).and_then(|list| list.get(page)) {
+            slot.store(hpa, Ordering::Release);
+        }
+    }
+
+    /// The place of one page, in a split piece or in a whole one.
+    pub fn page_hpa(&self, chunk_idx: usize, page: usize) -> Option<u64> {
+        if self.is_split(chunk_idx) {
+            return Some(self.list(chunk_idx)?.get(page)?.load(Ordering::Acquire));
+        }
+        self.chunk_hpa(chunk_idx)?.checked_add(page as u64 * PAGE_4K)
+    }
+
+    /// Returns the host physical base of 2 MiB chunk `chunk_idx` if backed. A split piece has no such base.
     #[inline]
     pub fn chunk_hpa(&self, chunk_idx: usize) -> Option<u64> {
         if chunk_idx >= self.chunk_count() {
@@ -100,7 +164,7 @@ impl GuestMemTable {
             return self.linear_base.checked_add((chunk_idx as u64) * PAGE_2M);
         }
         let hpa = self.frames.get(chunk_idx)?.load(Ordering::Acquire);
-        (hpa != 0).then_some(hpa)
+        (hpa != 0 && hpa != IN_PAGES).then_some(hpa)
     }
 
     /// Translates the contiguous prefix of `[gpa, gpa + len)` within a single backing frame.
@@ -120,6 +184,11 @@ impl GuestMemTable {
         let chunk_hpa = self.frames.get(chunk_idx)?.load(Ordering::Acquire);
         if chunk_hpa == 0 {
             return None;
+        }
+        if chunk_hpa == IN_PAGES {
+            let in_page = in_chunk % PAGE_4K as usize;
+            let place = self.list(chunk_idx)?[in_chunk / PAGE_4K as usize].load(Ordering::Acquire);
+            return Some((place + in_page as u64, (PAGE_4K as usize - in_page).min(len)));
         }
         let avail = ((PAGE_2M as usize) - in_chunk).min(len);
         Some((chunk_hpa.checked_add(in_chunk as u64)?, avail))

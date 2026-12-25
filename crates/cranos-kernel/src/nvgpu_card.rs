@@ -221,10 +221,6 @@ pub fn is_shared_card_unsupported() -> bool {
     SHARED_CARD_UNSUPPORTED.load(Ordering::Acquire)
 }
 
-pub fn mark_shared_card_unsupported() {
-    SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
-}
-
 pub fn clear_shared_card_unsupported() {
     SHARED_CARD_UNSUPPORTED.store(false, Ordering::Release);
 }
@@ -260,6 +256,7 @@ pub struct SharedCardLeaveJob {
     window: Option<ReadWindow>,
     deadline_ns: u64,
     done: bool,
+    quarantined: bool,
 }
 
 impl SharedCardLeaveJob {
@@ -271,7 +268,29 @@ impl SharedCardLeaveJob {
             window: None,
             deadline_ns,
             done: false,
+            quarantined: false,
         }
+    }
+
+    /// Returns `true` if IOMMU `ReadWindow` close failed and weights pages were quarantined.
+    pub fn quarantined(&self) -> bool {
+        self.quarantined
+    }
+
+    /// Preserves any associated IOMMU window and extended deadline when deduplicating a second
+    /// leave handle onto an already active [`SharedCardLeaveJob`].
+    pub fn merge_from(&mut self, other: &mut Self) {
+        if self.window.is_none() {
+            self.window = other.window.take();
+        }
+        self.deadline_ns = self.deadline_ns.max(other.deadline_ns);
+    }
+
+    /// Marks this handle disarmed after handing ownership of the in-flight `CardClose` to an
+    /// existing coordinator so dropping it never blocks Core 0.
+    pub fn disarm(&mut self) {
+        self.window = None;
+        self.done = true;
     }
 
     /// Advances non-blocking `CardClose` teardown; returns `true` once closed (or timed out)
@@ -287,6 +306,7 @@ impl SharedCardLeaveJob {
             && !crate::iommu::close_gpu_read_window()
         {
             crate::mem::quarantine_model_weights(window);
+            self.quarantined = true;
         }
         self.done = true;
         true
@@ -301,6 +321,7 @@ impl Drop for SharedCardLeaveJob {
                 && !crate::iommu::close_gpu_read_window()
             {
                 crate::mem::quarantine_model_weights(window);
+                self.quarantined = true;
             }
             self.done = true;
         }
@@ -865,6 +886,16 @@ impl SharedCardOpenJob {
                 Some(Ok(*st))
             }
         }
+    }
+}
+
+impl SharedCardOpenJob {
+    /// Detaches an in-progress open into an asynchronous [`SharedCardLeaveJob`] so cancelling
+    /// never blocks Core 0 on synchronous `card_leave`.
+    pub fn into_leave_job(mut self) -> Option<SharedCardLeaveJob> {
+        let needs_leave = !matches!(self.phase, OpenCardPhase::Done(_));
+        self.phase = OpenCardPhase::Done(None);
+        needs_leave.then(SharedCardLeaveJob::start_link_only)
     }
 }
 
@@ -1842,7 +1873,21 @@ impl SharedCardState {
         self.scratch_qmd.write_bytes(0, &qmd.bytes)?;
         self.scratch_qmd.write_bytes(256, &cbuf)?;
         self.scratch_qmd.flush(0, 768);
-        self.submit_qmd_chain_sync(qmd_va, target, 4_000, kern.name)
+        let res = self.submit_qmd_chain_sync(qmd_va, target, 4_000, kern.name);
+        if res.is_err() {
+            kprintln!(
+                "[nvgpu-card] launch_single fault context: kern={} prog_va={:#x} qmd_va={:#x} cbuf_va={:#x} sem_va={:#x} grid={} block={} card=({})",
+                kern.name,
+                prog_va,
+                qmd_va,
+                cbuf_va,
+                sem_va,
+                grid_x,
+                block_x,
+                self.debug_va_summary()
+            );
+        }
+        res
     }
 
     /// Waits for all in-flight compute and copy work to finish at a batch boundary (used for
@@ -1891,11 +1936,16 @@ impl SharedCardState {
         drop(self.copy_q);
         drop(self.open);
         gpu_bridge::card_leave_start();
-        let deadline_ns = cpu::now_nanos().saturating_add(CARD_LEAVE_TIMEOUT_MS * 1_000_000);
+        let window = active_window.or(pending_window);
+        let timeout_ms = window.map_or(CARD_LEAVE_TIMEOUT_MS, |w| {
+            CARD_LEAVE_TIMEOUT_MS.max(window_give_timeout_ms(w.bytes()))
+        });
+        let deadline_ns = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
         SharedCardLeaveJob {
-            window: active_window.or(pending_window),
+            window,
             deadline_ns,
             done: false,
+            quarantined: false,
         }
     }
 

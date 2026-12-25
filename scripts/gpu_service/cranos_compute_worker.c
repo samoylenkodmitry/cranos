@@ -72,9 +72,10 @@
 #endif
 #endif /* CRANOS_COMPUTE_NVIDIA */
 
-#define VA_BASE   0x2000000000ull /* 128 GiB; above driver-reserved 4..4.5 GiB */
-#define VA_LIMIT  (1ull << 40)    /* 1 TiB; matches card_link.rs MOST_ADDRESS */
-#define VA_ALIGN  (2ull << 20)    /* 2 MiB alignment + 2 MiB guard gap */
+#define VA_BASE        0x2000000000ull /* 128 GiB; above driver-reserved 4..4.5 GiB */
+#define VA_WINDOW_BASE 0x8000000000ull /* 512 GiB; disjoint partition for RO ReadWindow */
+#define VA_LIMIT       (1ull << 40)    /* 1 TiB; matches card_link.rs MOST_ADDRESS */
+#define VA_ALIGN       (2ull << 20)    /* 2 MiB alignment + 2 MiB guard gap */
 
 struct window_chunk {
     uint32_t rm_handle;
@@ -130,19 +131,25 @@ static uint64_t va_span_for(uint64_t bytes) {
     return align_up_u64(bytes, VA_ALIGN) + VA_ALIGN;
 }
 
-/* First-fit GPU VA allocator over [VA_BASE, VA_LIMIT) so repeated CardTake/CardGive
- * cycles (e.g. expert cache pressure eviction) reuse freed VA ranges indefinitely. */
-static bool alloc_va_range(const struct worker_ctx *ctx, uint64_t bytes, uint64_t *out_va, uint64_t *out_span) {
+/* First-fit GPU VA allocator over disjoint partitions:
+ * - RW queues, VRAM slabs, and shared RAM: [VA_BASE, VA_WINDOW_BASE) (384 GiB)
+ * - RO host-weight ReadWindow mappings:    [VA_WINDOW_BASE, VA_LIMIT) (512 GiB)
+ * Partitioning ensures RW slabs never reuse a GPU VA or GMMU PDE previously mapped
+ * read-only for a multi-GiB weights window while keeping first-fit VRAM VA reuse. */
+static bool alloc_va_range(const struct worker_ctx *ctx, uint64_t bytes, bool is_window,
+                           uint64_t *out_va, uint64_t *out_span) {
+    uint64_t part_base = is_window ? VA_WINDOW_BASE : VA_BASE;
+    uint64_t part_limit = is_window ? VA_LIMIT : VA_WINDOW_BASE;
     uint64_t span = va_span_for(bytes);
-    if (span < bytes || span > VA_LIMIT - VA_BASE) return false;
+    if (span < bytes || span > part_limit - part_base) return false;
 
-    uint64_t cand = VA_BASE;
+    uint64_t cand = part_base;
     for (;;) {
-        if (cand > VA_LIMIT - span) return false;
+        if (cand > part_limit - span) return false;
         uint64_t end = cand + span;
         uint64_t conflict_end = 0;
 
-        if (ctx->open_span && cand < ctx->open_va + ctx->open_span && end > ctx->open_va) {
+        if (!is_window && ctx->open_span && cand < ctx->open_va + ctx->open_span && end > ctx->open_va) {
             conflict_end = ctx->open_va + ctx->open_span;
         }
         for (unsigned i = 0; i < CRANOS_GPU_CARD_MAX_ALLOCS; i++) {
@@ -301,7 +308,16 @@ static void rm_unmap_dma(struct worker_ctx *ctx, NvHandle mem, uint64_t va, uint
         .dmaOffset = va,
         .size = size,
     };
-    (void)rm_ioctl(ctx->ctl_fd, NV_ESC_RM_UNMAP_MEMORY_DMA, &p, sizeof(p));
+    int rc = rm_ioctl(ctx->ctl_fd, NV_ESC_RM_UNMAP_MEMORY_DMA, &p, sizeof(p));
+    if (rc < 0 || p.status != 0) {
+        fprintf(stderr,
+                "cranos_compute_worker: rm_unmap_dma(mem=0x%x va=0x%llx size=0x%llx) failed rc=%d status=0x%x\n",
+                mem,
+                (unsigned long long)va,
+                (unsigned long long)size,
+                rc,
+                p.status);
+    }
 }
 
 static NvU32 rm_register_os_desc(struct worker_ctx *ctx, void *ptr, uint64_t size,
@@ -426,7 +442,7 @@ static uint32_t nv_open(struct worker_ctx *ctx, void *open_cpu, struct card_work
         return CRANOS_GPU_ERR_RENDERER;
 
     uint64_t va = 0, span = 0;
-    if (!alloc_va_range(ctx, CRANOS_GPU_CARD_OPEN_BYTES, &va, &span))
+    if (!alloc_va_range(ctx, CRANOS_GPU_CARD_OPEN_BYTES, false, &va, &span))
         return CRANOS_GPU_ERR_CAPACITY;
 
     NvHandle queues_mem = 0, compute_err = 0, copy_err = 0;
@@ -470,7 +486,7 @@ static uint32_t nv_open(struct worker_ctx *ctx, void *open_cpu, struct card_work
 static uint32_t nv_take(struct worker_ctx *ctx, bool is_shared, uint64_t bytes,
                         void *cpu, struct alloc_entry *slot) {
     uint64_t va = 0, span = 0;
-    if (!alloc_va_range(ctx, bytes, &va, &span)) return CRANOS_GPU_ERR_CAPACITY;
+    if (!alloc_va_range(ctx, bytes, false, &va, &span)) return CRANOS_GPU_ERR_CAPACITY;
 
     NvHandle handle = 0;
     if (is_shared) {
@@ -687,7 +703,7 @@ int main(int argc, char **argv) {
 
             if (ctx.software) {
                 uint64_t va = 0, span = 0;
-                if (!alloc_va_range(&ctx, CRANOS_GPU_CARD_OPEN_BYTES, &va, &span)) {
+                if (!alloc_va_range(&ctx, CRANOS_GPU_CARD_OPEN_BYTES, false, &va, &span)) {
                     teardown_all(&ctx);
                     resp.status = CRANOS_GPU_ERR_CAPACITY;
                 } else {
@@ -772,7 +788,7 @@ int main(int argc, char **argv) {
             if (ctx.software) {
                 if (!is_shared && ctx.vram_limit && (req.arg > ctx.vram_limit || ctx.vram_used > ctx.vram_limit - req.arg)) {
                     st = CRANOS_GPU_ERR_CAPACITY;
-                } else if (!alloc_va_range(&ctx, req.arg, &slot->va, &slot->span)) {
+                } else if (!alloc_va_range(&ctx, req.arg, false, &slot->va, &slot->span)) {
                     st = CRANOS_GPU_ERR_CAPACITY;
                 }
             } else {
@@ -819,7 +835,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             uint64_t va = 0, span = 0;
-            if (!alloc_va_range(&ctx, req.arg, &va, &span)) {
+            if (!alloc_va_range(&ctx, req.arg, true, &va, &span)) {
                 resp.status = CRANOS_GPU_ERR_CAPACITY;
                 if (!send_resp(0, &resp)) break;
                 continue;

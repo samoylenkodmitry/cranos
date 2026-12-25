@@ -21,6 +21,10 @@ pub struct Need {
 
 impl Need {
     pub const LINUX: Self = Self { start: LINUX_START, growth: LINUX_GROWTH };
+
+    pub fn total(self) -> u64 {
+        self.start + self.growth
+    }
 }
 
 /// The memory that a new guest can use at this moment.
@@ -41,12 +45,14 @@ struct Guest {
     /// The guest still takes the memory for its start.
     starts: bool,
     programs: u64,
+    /// The guest took this much of its growth already.
+    grown: u64,
 }
 
 impl Guest {
     fn reserve(&self) -> u64 {
         let start = if self.starts { self.need.start } else { 0 };
-        start + self.need.growth * self.programs
+        start + (self.need.growth * self.programs).saturating_sub(self.grown)
     }
 }
 
@@ -64,17 +70,18 @@ impl Reserves {
         self.0.iter().map(Guest::reserve).sum()
     }
 
-    /// Returns how much memory is missing for a start with this need. Zero means that it can start.
-    pub fn missing(&self, start: u64, memory: Memory) -> u64 {
-        (start + self.held()).saturating_sub(memory.free + memory.saved_copies)
+    /// Returns how much memory is missing for a program with this need. Zero means that it can start. The
+    /// later growth of the new program counts too, or it takes the reserve of an older one.
+    pub fn missing(&self, need: Need, memory: Memory) -> u64 {
+        (need.total() + self.held()).saturating_sub(memory.free + memory.saved_copies)
     }
 
     /// Adds the reserve of a new guest. Without enough memory nothing changes, and the error has the
     /// missing bytes.
     pub fn claim(&mut self, id: u64, need: Need, memory: Memory) -> Result<(), u64> {
-        match self.missing(need.start, memory) {
+        match self.missing(need, memory) {
             0 => {
-                self.0.push(Guest { id, need, starts: true, programs: 1 });
+                self.0.push(Guest { id, need, starts: true, programs: 1, grown: 0 });
                 Ok(())
             }
             missing => Err(missing),
@@ -84,6 +91,11 @@ impl Reserves {
     /// The guest has the memory for its start. From now on the free memory does not contain it.
     pub fn started(&mut self, id: u64) {
         self.of(id).for_each(|guest| guest.starts = false);
+    }
+
+    /// The guest has this much more memory than at its first picture. The free memory does not contain it.
+    pub fn set_grown(&mut self, id: u64, bytes: u64) {
+        self.of(id).for_each(|guest| guest.grown = bytes);
     }
 
     /// So many programs run in the guest.

@@ -16,7 +16,7 @@ static RESERVES: SpinMutex<Reserves> = SpinMutex::new(Reserves::new());
 /// The reserve of a guest. It ends with the guest.
 pub struct Lease {
     id: u64,
-    /// The free memory that this start needs. The reserves of the other guests are part of it.
+    /// The free memory that this guest needs. The reserves of the other guests are part of it.
     pub room: usize,
 }
 
@@ -32,6 +32,13 @@ fn memory(own: &[&str]) -> Memory {
     Memory { free: mem::free_guest_ram_bytes() as u64, saved_copies }
 }
 
+/// The memory that no program needs, also not later.
+pub fn free_bytes() -> u64 {
+    let held = RESERVES.lock().held();
+    let Memory { free, saved_copies } = memory(&[]);
+    (free + saved_copies).saturating_sub(held)
+}
+
 /// Takes the memory for a guest with this instance, or explains to a person why it does not start. A
 /// refusal ends no program and changes nothing. `own` names the copies that the guest uses. With
 /// `waits` a person wants the guest: work in the background gives its memory, and a copy of a closed
@@ -41,7 +48,7 @@ pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lea
     loop {
         let missing = {
             let mut reserves = RESERVES.lock();
-            let room = (need.start + reserves.held()) as usize;
+            let room = (need.total() + reserves.held()) as usize;
             match reserves.claim(id, need, memory(own)) {
                 Ok(()) => {
                     if waits {
@@ -62,18 +69,28 @@ pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lea
     }
 }
 
-/// Waits for the first picture of a guest. The guest then has the memory for its start.
-pub struct FirstPicture(Option<(Binding, SparseVmId)>);
+/// Follows the memory of a running guest.
+pub struct Watch {
+    guest: Option<(Binding, SparseVmId)>,
+    shown: bool,
+}
 
-impl FirstPicture {
+impl Watch {
     pub fn of(window: Option<Binding>, memory: Option<SparseVmId>) -> Self {
-        Self(window.zip(memory))
+        Self { guest: window.zip(memory), shown: false }
     }
 
+    /// One look in each pass of the loop of the guest.
     pub fn look(&mut self) {
-        if let Some((id, memory)) = self.0.take_if(|(id, _)| crate::live_window::has_shown(*id, None)) {
+        let Some((id, memory)) = self.guest else { return };
+        if !self.shown && crate::live_window::has_shown(id, None) {
+            self.shown = true;
             mem::guest_shows_picture(memory);
             started(id.instance);
+        }
+        if self.shown {
+            let grown = mem::guest_frames(memory).grown_now_bytes() as u64;
+            RESERVES.lock().set_grown(id.instance, grown);
         }
     }
 }
@@ -85,8 +102,8 @@ pub fn started(id: u64) {
 
 /// Refuses a guest that no person waits for, or one more program in a running guest, under the same
 /// rule. It holds no reserve.
-pub fn check(start: u64) -> Result<(), String> {
-    match RESERVES.lock().missing(start, memory(&[])) {
+pub fn check(need: Need) -> Result<(), String> {
+    match RESERVES.lock().missing(need, memory(&[])) {
         0 => Ok(()),
         missing => Err(memory_is_missing(missing)),
     }

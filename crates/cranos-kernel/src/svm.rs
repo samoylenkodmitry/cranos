@@ -4753,7 +4753,7 @@ async unsafe fn run_guest_sliced_ex(
                 let v = state.pages.vmcb_pa;
                 let orig_efer = rdmsr(MSR_EFER);
                 let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
-                let mut picture = crate::guest_room::FirstPicture::of(surface, sparse_vm_id);
+                let mut memory = crate::guest_room::Watch::of(surface, sparse_vm_id);
                 wrmsr(MSR_EFER, orig_efer | EFER_SVME);
                 wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
                 loop {
@@ -4809,7 +4809,7 @@ async unsafe fn run_guest_sliced_ex(
                             // suspended future releases its arena via DisposableGuestRam.
                             wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
                             wrmsr(MSR_EFER, orig_efer);
-                            picture.look();
+                            memory.look();
                             cranos_runtime::checkpoint().await;
                             if state.gpu_service_ctrl && crate::gpu_bridge::is_service_stopping() {
                                 wrmsr(MSR_EFER, orig_efer | EFER_SVME);

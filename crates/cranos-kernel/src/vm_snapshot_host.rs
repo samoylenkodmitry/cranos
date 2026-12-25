@@ -664,17 +664,33 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     }
 }
 
-/// Names the closed programs that a restart starts new, because their copy has no place on a disk. A
-/// program with a graphics card wakes before the restart and is not one of them.
-pub fn only_in_ram() -> Vec<String> {
+/// The copy of a closed program without a place on a disk. It holds its memory until the person starts
+/// or quits the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedProgram {
+    pub key: String,
+    pub label: String,
+    pub bytes: u64,
+}
+
+pub fn closed_in_ram() -> Vec<ClosedProgram> {
     let list = SNAPSHOTS.lock();
     list.iter()
         .filter(|snap| !snap.prepared.load(Ordering::Acquire))
-        .map(|snap| snap.store_key())
-        .filter(|key| !save::is_saved(key) && save::time_left_ns(key).is_none())
-        .filter(|key| !crate::gpu_bridge::parking::waits_for(key))
-        .filter_map(program_label)
+        .filter(|snap| !save::is_saved(snap.store_key()) && save::time_left_ns(snap.store_key()).is_none())
+        .filter_map(|snap| {
+            let (key, bytes) = (snap.store_key(), snap.chunk_frames.len() as u64 * PAGE_2M);
+            Some(ClosedProgram { label: program_label(key)?, key: key.into(), bytes })
+        })
         .collect()
+}
+
+/// Names the closed programs that a restart starts new, because their copy has no place on a disk. A
+/// program with a graphics card wakes before the restart and is not one of them.
+pub fn only_in_ram() -> Vec<String> {
+    let mut programs = closed_in_ram();
+    programs.retain(|program| !crate::gpu_bridge::parking::waits_for(&program.key));
+    programs.into_iter().map(|program| program.label).collect()
 }
 
 /// The name of the program for a person. A template of a container has none.

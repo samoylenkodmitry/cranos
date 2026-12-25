@@ -443,7 +443,7 @@ fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
     for message in [&linux, &did_not_start("Notes", &format!("error: {}", memory_is_missing(62 << 20)))] {
         let (title, text) = memory_refusal(message).unwrap();
         assert!(title == "Notes cannot start" || title == "Notes did not start", "{title:?}");
-        assert!(text.starts_with("It needs 62 MB more memory. Close a program"), "{text:?}");
+        assert!(text.starts_with("It needs 62 MB more memory. Quit a program"), "{text:?}");
     }
     assert_eq!(memory_refusal(&app_launch_failure("Notes", "guest window busy")), None);
     assert_eq!(memory_refusal("Files: it needs a disk"), None);

@@ -74,6 +74,11 @@ impl GuestFrames {
     pub fn growth_bytes(self) -> Option<usize> {
         self.at_picture.map(|frames| (self.most_after_picture - frames) * FRAME_2M)
     }
+
+    /// The part of this growth that the guest still has.
+    pub fn grown_now_bytes(self) -> usize {
+        self.at_picture.map_or(0, |frames| self.now.saturating_sub(frames) * FRAME_2M)
+    }
 }
 
 /// Unified physical 2 MiB frame allocator sharing one contiguous arena with upward-growing models.

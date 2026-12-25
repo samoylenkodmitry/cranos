@@ -6653,6 +6653,7 @@ fn kernel_main(
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
                 UiAction::CloseEnded(panel) => ended_programs::close(panel),
+                UiAction::QuitClosed(name) => session_end::delete_memory(&name),
                 UiAction::OpenAgain(panel) if ended_programs::shows_programs(panel) => {
                     ended_programs::close(panel);
                     open_containers(&mut ui, &shared);

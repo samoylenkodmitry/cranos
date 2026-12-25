@@ -390,6 +390,7 @@ fn the_growth_of_a_guest_counts_from_its_first_picture() {
     assert!(pool.keep_frames(guest, [start[2], more[1]].into_iter()));
     let own = pool.guest_frames(guest);
     assert_eq!((own.now, own.most, own.growth_bytes()), (3, 5, Some(4 * FRAME_2M)));
+    assert_eq!(own.grown_now_bytes(), 2 * FRAME_2M);
     assert_eq!(pool.release_all_sparse(guest), 3);
     assert_eq!(pool.guest_frames(guest), Default::default());
     assert_eq!(pool.guest_frames(other).now, 1);

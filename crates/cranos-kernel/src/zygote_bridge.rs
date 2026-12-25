@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use cranos_runtime::guest_room::LINUX_START;
+use cranos_runtime::guest_room::Need;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
@@ -487,7 +487,7 @@ pub fn enqueue_spawn_entry_on_binding(
     }
     // The first program came with the guest, and a running one only opens a file.
     if slot.table.active_app_count() > 0 && !slot.table.is_running(entry.program()) {
-        crate::guest_room::check(LINUX_START)?;
+        crate::guest_room::check(Need::LINUX)?;
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;

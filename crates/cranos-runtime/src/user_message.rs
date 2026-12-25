@@ -149,7 +149,7 @@ const MEMORY_NEED: &str = "it needs ";
 pub fn memory_refusal(message: &str) -> Option<(String, String)> {
     let (title, reason) = message.split_once(": ")?;
     let size = reason.strip_prefix(MEMORY_NEED)?.split_once(" more memory")?.0;
-    let text = format!("It needs {size} more memory. Close a program that you do not use and start it again.");
+    let text = format!("It needs {size} more memory. Quit a program that you do not use and start it again.");
     Some((title.into(), text))
 }
 

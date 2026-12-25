@@ -4946,5 +4946,6 @@ pub fn GuestView(
         .collect();
     let names = entries.iter().map(|entry| entry.label.clone()).collect();
     let loaded_percent = crate::vm_snapshot_store::load_percent();
-    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, containers }, scroll, shared);
+    let closed = crate::vm_snapshot_host::closed_in_ram();
+    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, closed, containers }, scroll, shared);
 }

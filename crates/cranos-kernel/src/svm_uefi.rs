@@ -2359,12 +2359,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let _copy = uses_copy.then(stored::current).flatten();
     // Nobody waits for a preparation in the background, so other programs keep their copies.
     let _room = if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
-        let need = Need { start: need as u64, growth: one_container as u64 };
+        // A container holds the same reserve from its start until its end.
+        let need = Need { start: (need - one_container) as u64, growth: one_container as u64 };
         let room = crate::guest_room::claim(session_id, need, &[], true).await?;
         crate::vm_snapshot_host::make_room(&[], room.room).await;
         Some(room)
     } else {
-        crate::guest_room::check(need as u64)?;
+        crate::guest_room::check(Need { start: need as u64, growth: 0 })?;
         UEFI_NOBODY_WAITS.store(true, Ordering::Release);
         None
     };

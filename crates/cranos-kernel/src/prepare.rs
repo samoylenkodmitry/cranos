@@ -306,7 +306,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
             || live_window::is_starting()
             || crate::session_end::is_active(),
         hot: crate::power::snapshot().temp_c.is_some_and(|temp| temp >= HOT_C),
-        free_bytes: crate::mem::free_guest_ram_bytes() as u64 + copies::spare_bytes(&[]),
+        free_bytes: crate::guest_room::free_bytes(),
         free_places: crate::tools::free_places(),
     }
 }

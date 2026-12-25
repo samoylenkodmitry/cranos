@@ -11,6 +11,7 @@ mod audio;
 mod battery;
 mod blk_channel;
 mod block;
+mod boot_budget;
 mod boot_slots;
 mod boot_trace;
 mod brightness;
@@ -128,6 +129,7 @@ mod win_agent_host;
 mod sandbox;
 mod search_index;
 mod serial;
+mod shader_pack_store;
 mod smp;
 mod smp_selftest;
 mod spare_work;
@@ -168,6 +170,7 @@ mod usb_serial;
 mod triage_look;
 mod driver_host;
 mod driver_service;
+mod gpu_driver_sdk;
 mod toolchain;
 mod toolchain_bootstrap;
 mod tools;
@@ -1633,6 +1636,7 @@ struct ActiveApiStream {
     model: String,
     stream: bool,
     include_usage: bool,
+    return_token_ids: bool,
     external_tools: bool,
     stop: Vec<String>,
     prompt_tokens: usize,
@@ -1783,6 +1787,7 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
             &api.tool_calls,
             fr,
             usage,
+            api.return_token_ids.then(|| sess.completion_token_ids()),
         );
         net::finish_api_json(api.conn_idx, &body);
     }
@@ -2331,6 +2336,7 @@ fn kernel_main(
         driver_host::restore();
         dev_loop::restore();
         toolchain_bootstrap::restore();
+        shader_pack_store::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");
@@ -4125,6 +4131,7 @@ fn kernel_main(
                         model,
                         stream: req.stream,
                         include_usage: req.include_usage,
+                        return_token_ids: req.return_token_ids,
                         external_tools,
                         stop: req.stop,
                         prompt_tokens,

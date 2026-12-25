@@ -2525,6 +2525,29 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/trace" {
             let body = crate::boot_trace::trace_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/budget" {
+            let profile = query_param(path, "profile");
+            let persist = query_param(path, "persist")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let (code, body) = match crate::boot_budget::budget_json(profile.as_deref(), persist) {
+                Ok(body) => ("200 OK", body),
+                Err(error) => ("400 Bad Request", serde_json::json!({"error": error}).to_string()),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/budget/compare" {
+            let profile = query_param(path, "profile");
+            let pct = query_param(path, "max_regression_pct");
+            let us = query_param(path, "max_regression_us");
+            let (code, body) = match crate::boot_budget::compare_json(
+                body_part,
+                profile.as_deref(),
+                pct.as_deref(),
+                us.as_deref(),
+            ) {
+                Ok(body) => ("200 OK", body),
+                Err(error) => ("400 Bad Request", serde_json::json!({"error": error}).to_string()),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if matches!((method, path_base),
             ("POST", "/build/toolchain/verify" | "/build/toolchain/cancel") |
             ("GET", "/build/toolchain/status"))
@@ -3055,6 +3078,22 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/shaders/store" {
+            let body = crate::shader_pack_store::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/shaders/store/verify" {
+            match crate::shader_pack_store::verify_self_check_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/gpu/virtio_probe" {
             match crate::virtio_gpu::run_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
@@ -3656,6 +3695,22 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/drivers/gpu/status" {
+            let body = crate::gpu_driver_sdk::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && (path_base == "/drivers/gpu/probe" || path_base == "/drivers/gpu/reset") {
+            let result = if path_base == "/drivers/gpu/probe" {
+                crate::gpu_driver_sdk::probe_json()
+            } else {
+                crate::gpu_driver_sdk::reset_json()
+            };
+            match result {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/drivers/serial/status" {
             let body = crate::usb_serial::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3828,6 +3883,25 @@ impl NetStack {
             }
         } else if method == "POST" && path_base == "/vm/vtx_probe" {
             let (status, body) = crate::vtx::run_vtx_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
+            let img_path = query_param(path, "path")
+                .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
+            let initrd_path = query_param(path, "initrd");
+            let mem_mib = query_param(path, "mem_mib")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(128);
+            let max_exits = query_param(path, "max_exits")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(50_000);
+            let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
+            let (status, body) = crate::vtx::boot_linux_bzimage_vtx(
+                &img_path,
+                initrd_path.as_deref(),
+                mem_mib,
+                max_exits,
+                cmdline.as_deref(),
+            );
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/window_probe" {
             match crate::svm::run_window_probe() {
@@ -5460,7 +5534,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/hal\",\"/gpu/hal/status\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/vm/status\",\"/vm/virt/status\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/trace\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/hal\",\"/gpu/hal/status\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/vm/status\",\"/vm/virt/status\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/trace\",\"/boot/budget\",\"POST /boot/budget/compare\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

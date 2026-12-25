@@ -155,6 +155,16 @@ The [hardware probe](../scripts/capture_shared_gpu.py) needs one moving Venus ap
 
 The probe reports `cooling` when the kernel exposes the thermal hold. Its counters include only adjacent samples that both show a hold during the reply. The `resumes` count covers observed releases before further text. Short pauses between samples can escape detection. A test with no hold gives no evidence about cooling.
 
+The [prompt comparison](../scripts/capture_prompt_parity.py) checks the first reply after a model switch. The tester starts moving temporary Venus windows on a physical CranOS machine with no loaded model. The tester takes the model indices from `/models` and the surface IDs from `/vm/window`. This example compares model 0 on CPU and GPU. Model 1 runs on GPU before each GPU comparison. Model 3 runs on CPU between the two GPU loads.
+
+```sh
+python3 scripts/capture_prompt_parity.py HOST 0 --source 1 --interlude 3 --surface 9 --surface 11
+```
+
+Each comparison starts fresh conversations. The probe runs the same prompts with draft decoding enabled and disabled. It restores the original draft settings after the run. The probe checks window progress across each request and reads `/desktop/pause` before and after each prompt. Each read resets the maximum. The probe needs exclusive use of that counter. It reports a failure for a reply mismatch or a pause of at least 150 ms, the limit used by the CPU prompt test.
+
+A non-streaming request to `POST /v1/chat/completions` can set `return_token_ids` to `true`. The response includes `choices[0].token_ids` for the generated output of that turn before text trimming. The comparison reports the first differing index from zero. A difference at index zero precedes draft verification. A later difference alone cannot establish its cause. The optional `--trace PATH` writes reply text and IDs with driver diagnostics to a new private file. Keep that file outside the repository.
+
 The reload test keeps the moving window open after a failed compute request. The tester records the uptime and the window identity before retrying a model load with GPU required. One run replaces the failed session directly. Another run unloads it before the retry. Both paths must return a result without a restart. An unavailable card must produce a load error. A successful retry must pass the same streaming probe on the original window.
 
 The full test must also compare model results with CPU inference and measure frame intervals with each client alone and both together. It must cover memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.

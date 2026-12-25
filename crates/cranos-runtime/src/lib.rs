@@ -186,6 +186,7 @@ pub mod shader_handles;
 pub mod shader_pack_store;
 pub mod silence;
 pub mod sleeping_linux;
+pub mod snapshot_retention_policy;
 pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;

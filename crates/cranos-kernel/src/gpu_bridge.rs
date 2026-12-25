@@ -3450,6 +3450,14 @@ pub fn card_is_lost() -> bool {
     }
 }
 
+/// Returns `true` when no service is active or the compute-worker card link is fully closed.
+pub fn is_card_link_closed() -> bool {
+    match &*lock_state_ro() {
+        ServiceState::Idle => true,
+        ServiceState::Active(svc) => !svc.service_vm_alive || svc.card_link.is_closed(),
+    }
+}
+
 /// Polls once for a pending compute-worker `CardLink` answer without blocking Core 0.
 /// Returns `None` while the worker has not yet replied and `deadline_ns` has not passed.
 pub fn card_poll_answer(deadline_ns: u64) -> Option<Result<CardAnswer, CardError>> {
@@ -3578,8 +3586,8 @@ pub fn card_take(
     }
 }
 
-/// Returns a previously allocated card or shared-RAM block to the active compute worker.
-pub fn card_give(id: u32, timeout_ms: u64) -> Result<(), CardError> {
+/// Starts an asynchronous `CardGive` RPC without blocking Core 0; poll via [`card_poll_answer`].
+pub fn card_give_start(id: u32) -> Result<(), CardError> {
     {
         let mut guard = lock_state();
         let ServiceState::Active(svc) = &mut *guard else {
@@ -3592,6 +3600,12 @@ pub fn card_give(id: u32, timeout_ms: u64) -> Result<(), CardError> {
         svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
     }
     notify_service_tx_ready();
+    Ok(())
+}
+
+/// Returns a previously allocated card or shared-RAM block to the active compute worker.
+pub fn card_give(id: u32, timeout_ms: u64) -> Result<(), CardError> {
+    card_give_start(id)?;
     match wait_card_answer(timeout_ms) {
         Ok(CardAnswer::Given) => Ok(()),
         Ok(_) => Err(CardError::Lost),

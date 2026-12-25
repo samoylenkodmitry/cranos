@@ -1403,6 +1403,7 @@ impl BootAutostart {
         // The first launch of any app can use the same guest, even after a power-off.
         // Check again after installation when the catalog was empty at startup.
         if self.prepare_linux {
+            storage_bridge::start_early();
             svm::linux_base::poll();
             svm_uefi::windows_base::poll();
         }

@@ -15,7 +15,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/magic.h>
 #include <linux/openat2.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -25,7 +24,6 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -126,6 +124,8 @@ struct mounted_part {
     /* Only ext4 tells whether another system mounted the volume. Other marks need the sum over the home. */
     int stamped;
     struct mount_stamp stamp;
+    /* An ext4 volume with a journal. Linux mounts ext2 as ext4 too. */
+    int journal;
     /* The disk refused changes, so a file can be old. An errno. */
     int failed;
 };
@@ -329,13 +329,22 @@ static void take_folder_owner(const struct place *p) {
         fprintf(stderr, "[storage-svc] a new entry stays with root: %s\n", strerror(errno));
 }
 
+/* Tells if the file is on a volume with a journal of ext4. */
+static int has_journal(const struct stat *file) {
+    struct stat root;
+    for (int i = 0; i < g_part_count; i++) {
+        if (g_parts[i].journal && stat(g_parts[i].mp, &root) == 0 && root.st_dev == file->st_dev) return 1;
+    }
+    return 0;
+}
+
 /* Gives the document `to` the complete content of the file `from`. The document has its old or its
  * new content at every moment, also after a power loss. It keeps its owner and its permissions.
  * `later`: the answer does not wait for a flush of the disk. The service writes the content before it
  * changes the name. ext4 then puts the size and the blocks of the file into its journal not later than
  * the name, and a commit of the journal flushes the disk. ext4 alone does not promise this order. Its
- * early write at a rename starts only when the name exists, and nobody waits for its end. Another file
- * system gets an fsync. An exchange with the old content gets one too.
+ * early write at a rename starts only when the name exists, and nobody waits for its end. A volume
+ * without this journal gets an fsync. An exchange with the old content gets one too.
  * `*kept` tells if the old content now has the name of `from`. Returns 0 or an errno. */
 static int replace_document(const struct place *from, const struct place *to, int keep_old, int later, int *kept) {
     *kept = 0;
@@ -362,8 +371,7 @@ static int replace_document(const struct place *from, const struct place *to, in
     } else {
         keep_old = 0;
     }
-    struct statfs volume;
-    later = later && !keep_old && fstatfs(fd, &volume) == 0 && volume.f_type == EXT4_SUPER_MAGIC;
+    later = later && !keep_old && error == 0 && has_journal(&file);
     /* A full disk can show only now. The new name must not come before the content. */
     if (error == 0 && (later ? sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE_AND_WAIT) : fsync(fd)) != 0)
         error = errno;
@@ -383,7 +391,7 @@ static int replace_document(const struct place *from, const struct place *to, in
 }
 
 /* Reads the superblock of an ext4 file system, mounted or not. `clean`: the last system unmounted it. */
-static int read_stamp(const char *device, struct mount_stamp *stamp, int *clean) {
+static int read_stamp(const char *device, struct mount_stamp *stamp, int *clean, int *journal) {
     uint8_t sb[1024];
     int fd = open(device, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -395,6 +403,7 @@ static int read_stamp(const char *device, struct mount_stamp *stamp, int *clean)
     stamp->mounts = rd_u16(sb + 0x34);
     /* An open journal, a volume without a journal that is in use, and a volume with an error. */
     *clean = !(rd_u32(sb + 0x60) & 4) && (rd_u16(sb + 0x3A) & 3) == 1;
+    *journal = (rd_u32(sb + 0x5C) & 4) != 0;
     return 1;
 }
 
@@ -603,8 +612,8 @@ static int mount_part(const char *name, char *serial) {
     }
 
     struct mount_stamp before;
-    int clean = 0, still = 0;
-    int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before, &clean);
+    int clean = 0, still = 0, journal = 0;
+    int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before, &clean, &journal);
     int actual_rw = want_rw;
     int rc = mount(dev_path, mp, fs, mflags, opts);
     if (rc != 0 && opts[0] != '\0') {
@@ -639,7 +648,8 @@ static int mount_part(const char *name, char *serial) {
     char *root = realpath(mp, NULL);
     snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
     free(root);
-    p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still);
+    p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still, &journal);
+    p->journal = p->stamped && journal;
     /* The desktop gives an NTFS volume for writing only when the last system unmounted it. */
     int ntfs = actual_rw && has_spellings(fs);
     p->marked = p->stamped || ntfs;

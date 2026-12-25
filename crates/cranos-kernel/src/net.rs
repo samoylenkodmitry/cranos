@@ -2516,6 +2516,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/bundle.json" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::Bundle { conn_idx });
+        } else if method == "GET" && path_base == "/diagnostics/flight-recorder/status" {
+            let body = crate::flight_recorder::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/diagnostics/flight-recorder/selftest" {
+            match crate::flight_recorder::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/capture.pcap" {
             let ms = query_param(path, "ms")
                 .and_then(|s| s.parse::<u64>().ok())
@@ -2903,6 +2914,12 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/net/routes/policy/selftest" {
             let body = crate::net_route_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/net/firewall/policy" {
+            let body = crate::container_net_firewall::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/net/firewall/selftest" {
+            let body = crate::container_net_firewall::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/wifi/status" {
             let mut body = crate::wifi::status_json();
@@ -3765,6 +3782,12 @@ impl NetStack {
         } else if method == "POST" && path_base == "/toolchain/differential/selftest" {
             let body = crate::compiler_differential::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/security/vault/policy" {
+            let body = crate::secret_vault_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/security/vault/selftest" {
+            let body = crate::secret_vault_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers" {
             let body = crate::driver_host::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3994,6 +4017,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/vtx_device_probe" {
             let (status, body) = crate::vtx::run_vtx_device_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_virtio_probe" {
+            let (status, body) = crate::vtx::run_vtx_virtio_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
             let img_path = query_param(path, "path")
                 .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
@@ -4065,6 +4091,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/usb/net/status" {
             let body = format!("{}\n", crate::net::usb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/usb/policy/status" {
+            let body = crate::usb_device_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/usb/policy/selftest" {
+            match crate::usb_device_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/adb/status" {
             let body = format!("{}\n", crate::adb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -4884,6 +4921,14 @@ impl NetStack {
                 "500 Internal Server Error"
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "GET" && path_base == "/power/battery/policy" {
+            let body = crate::battery_power_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/power/battery/selftest" {
+            match crate::battery_power_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+            }
         } else if method == "GET" && path_base == "/reboot" {
             let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5097,6 +5142,17 @@ impl NetStack {
                 offset,
                 raw,
             });
+        } else if method == "GET" && path_base == "/desktop/text/policy" {
+            let body = crate::display_text_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/text/selftest" {
+            let (ok, body) = crate::display_text_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if (method == "GET" || method == "POST") && path_base == "/desktop" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::Desktop {
@@ -5196,6 +5252,24 @@ impl NetStack {
                 Err(err) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/cpu/topology/policy" {
+            let body = crate::cpu_topology_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/cpu/topology/selftest" {
+            match crate::cpu_topology_policy::selftest_json() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
                 }
             }
         } else if method == "GET" && path_base == "/zygote/status" {
@@ -5562,6 +5636,14 @@ impl NetStack {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
             }
+        } else if method == "GET" && path_base == "/media/sessions/status" {
+            let body = crate::media_session_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/media/sessions/selftest" {
+            match crate::media_session_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+            }
         } else if method == "GET" && path_base == "/system/quotas" {
             let body = crate::resource_quota::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5660,6 +5742,12 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/vr/stream/policy" {
+            let body = crate::vr_stream_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/stream/selftest" {
+            let body = crate::vr_stream_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vr/captures" {
             let body = format!("{}\n", crate::vr_captures::list_captures_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

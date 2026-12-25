@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -140,11 +141,29 @@ static const char *read_a_growing_log(int *reads) {
     return fault;
 }
 
+/* Linux sends the time of a deleted name again. An error in the answer would come back from the next syncfs. */
+static const char *sync_after_a_delete(void) {
+    int home = open(".", O_RDONLY | O_DIRECTORY);
+    /* An error from before, as of a full disk, comes back here one time. */
+    if (home < 0 || (syscall(SYS_syncfs, home) && syscall(SYS_syncfs, home))) return "a syncfs";
+    for (int turn = 0; turn < 3; turn++) {
+        int file = open("short", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (file < 0 || put_letters(file, 0, 10) || close(file)) return "a short file";
+        file = turn == 1 ? open("other", O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
+        if (turn == 0 && unlink("short")) return "a delete";
+        if (turn == 1 && (file < 0 || close(file) || rename("other", "short") || unlink("short"))) return "a new name";
+        if (turn == 2 && (unlink("short") || mkdir("empty", 0700) || rmdir("empty"))) return "the delete of a folder";
+        if (syscall(SYS_syncfs, home)) return "a syncfs after a delete";
+    }
+    return close(home) ? "the close of a folder" : NULL;
+}
+
 /* Returns NULL or the first fault. errno has its error. */
 static const char *check_unsent_files(int *reads) {
     const char *fault = write_behind_a_hole();
     fault = fault ? fault : append_to_an_old_file();
     fault = fault ? fault : write_to_the_last_page();
+    fault = fault ? fault : sync_after_a_delete();
     return fault ? fault : read_a_growing_log(reads);
 }
 #endif

@@ -233,6 +233,55 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_virtio_probe (modern virtio-mmio v2 blk + ring DMA + GSI 5 IRQ).
+            vio_code, raw_vio = client.post_json("/vm/vtx_virtio_probe", {})
+            vio_resp = json.loads(raw_vio)
+            print(
+                f"POST /vm/vtx_virtio_probe -> HTTP {vio_code}: {json.dumps(vio_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert vio_code == 200, (vio_code, vio_resp)
+                assert vio_resp["supported"] is True, vio_resp
+                assert vio_resp["ok"] is True, vio_resp
+                assert vio_resp["mmio_magic"] == 0x74726976, vio_resp
+                assert vio_resp["mmio_version"] == 2, vio_resp
+                assert vio_resp["mmio_device_id"] == 2, vio_resp
+                assert vio_resp["capacity_sectors"] == 16, vio_resp
+                assert vio_resp["write_status"] == 0, vio_resp
+                assert vio_resp["read_sec2_status"] == 0, vio_resp
+                assert vio_resp["read_sec0_status"] == 0, vio_resp
+                assert vio_resp["sector2_full_match"] is True, vio_resp
+                assert vio_resp["sector0_magic_match"] is True, vio_resp
+                assert vio_resp["used_idx"] == 3, vio_resp
+                assert vio_resp["guest_irq_count"] == 2, vio_resp
+                assert vio_resp["lapic_eois"] >= 2, vio_resp
+                assert vio_resp["sectors_written"] == 1, vio_resp
+                assert vio_resp["sectors_read"] == 2, vio_resp
+                assert vio_resp["dirty_sectors"] == [2], vio_resp
+                assert vio_resp["virtio_snapshot_crc_ok"] is True, vio_resp
+                assert vio_resp["halted"] is True, vio_resp
+                assert vio_resp["arena_bytes_after"] == 0, vio_resp
+                print(
+                    f"PASS Intel VT-x virtio-mmio v2 block probe: cap={vio_resp['capacity_sectors']}s "
+                    f"wr={vio_resp['sectors_written']} rd={vio_resp['sectors_read']} "
+                    f"used_idx={vio_resp['used_idx']} irqs={vio_resp['guest_irq_count']} "
+                    f"snap={vio_resp['virtio_snapshot_bytes']}B vpid={vio_resp['vpid']}",
+                    flush=True,
+                )
+            else:
+                assert vio_code == 501, (vio_code, vio_resp)
+                assert vio_resp["supported"] is False, vio_resp
+                assert vio_resp["ok"] is False, vio_resp
+                assert isinstance(vio_resp["error"], str) and vio_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), vio_resp
+                print(
+                    f"PASS Intel VT-x virtio probe non-VMX graceful fallback (HTTP 501): "
+                    f"{vio_resp['error']}",
+                    flush=True,
+                )
+
             # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
             linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
             linux_resp = json.loads(raw_linux)

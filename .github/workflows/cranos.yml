@@ -275,6 +275,11 @@ jobs:
     env:
       CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
       CARGO_BUILD_FINGERPRINT: content
+      # A stalled Git dependency download once consumed the full kernel job.
+      # Use Git's HTTP progress check so the build can retry the fetch.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+      GIT_HTTP_LOW_SPEED_TIME: "60"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -319,7 +324,15 @@ jobs:
             echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             cat dist/guest-kernel/manifest.json
           } > dist/linux-source.txt
-      - run: bash scripts/build.sh
+      - name: Build the kernel and retry a stalled Git download once
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/kernel-build.log"
+          if ! bash scripts/build.sh 2>&1 | tee "$log"; then
+            grep -Eq '^fatal: .*Operation too slow\.' "$log" || exit 1
+            bash scripts/build.sh
+          fi
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
       # It takes longer than the default build. The boot jobs of a pull request do not wait for it.

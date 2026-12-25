@@ -379,17 +379,22 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
             time.sleep(0.1)
         return picture / 1000, after["exits"] - before["exits"], after["nvme_reads"] - before["nvme_reads"]
 
+    guest.call("/desktop/pause")
     times, begin = [], time.monotonic()
     while not stored(guest)["quiet"]:
         assert time.monotonic() - begin < seconds, "Windows was not ready"
-        if len(times) < 8 and prepares(guest.call("/vm/uefi/status")):
+        state = guest.call("/vm/uefi/status")
+        if len(times) < 8 and prepares(state):
+            assert state["own_core"], "Windows takes the time of the desktop"
             times.append(open_linux())
             say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
         time.sleep(8)
     state = guest.call("/vm/uefi/status")
     say(f"Windows ready after {time.monotonic() - begin:.0f} s: windows={state['windows']} end={state['shutdown_reason']!r} copy={stored(guest)}")
     assert len(times) >= 4, "Windows was ready too early for this test"
+    say(f"the desktop with Windows: {guest.call('/desktop/pause')}")
     alone = [open_linux()[0] for _ in range(4)]
+    say(f"the desktop without Windows: {guest.call('/desktop/pause')}")
     during = sorted(one[0] for one in times)[len(times) // 2]
     say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
     assert during < 1.5 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"

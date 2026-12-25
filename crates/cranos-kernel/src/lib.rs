@@ -99,6 +99,7 @@ mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
 mod open_wait;
+mod own_core;
 mod openai;
 mod pal;
 mod pass_time;
@@ -7271,7 +7272,7 @@ fn kernel_main(
             && !checks_password
             && !net::has_pending_tx()
             && !vr_host::is_busy()
-            && !svm_uefi::is_running()
+            && !svm_uefi::is_on_desktop_core()
             && !saving
             && !xhci::keeps_awake()
             && !spare_work::is_busy()

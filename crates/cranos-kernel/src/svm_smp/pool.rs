@@ -234,7 +234,8 @@ pub async fn reclaim_pool_aps_for_dedicated(needed: usize) -> DedicatedApClaim {
     claim
 }
 
-fn ensure_pool_workers_for_demand() -> Result<usize, String> {
+/// Takes free cores for the waiting programs.
+pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     let _ = reap_drained_workers_inner(false);
     let avail = crate::smp::available_dedicated_aps();
     let (current_workers, add_count) = with_pool(|inner| {

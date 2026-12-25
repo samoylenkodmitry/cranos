@@ -86,7 +86,7 @@ use crate::svm::{
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::system::Missing;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
-use crate::{cpu, kprintln, live_window, mem};
+use crate::{cpu, kprintln, live_window, mem, own_core};
 
 mod settings;
 pub mod stored;
@@ -127,6 +127,8 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 }
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The guest runs on a core of its own.
+static UEFI_OWN_CORE: AtomicBool = AtomicBool::new(false);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -194,6 +196,11 @@ pub fn last_error() -> String {
 /// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
+}
+
+/// The desktop core runs the guest, so it must not sleep.
+pub fn is_on_desktop_core() -> bool {
+    is_running() && !UEFI_OWN_CORE.load(Ordering::Acquire)
 }
 
 /// CranOS starts a Windows for its copy. It shows nothing and takes no program.
@@ -382,8 +389,9 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     ))
 }
 
-/// Advances any background UEFI / Windows 11 guest VM by one 4 ms cooperative slice on BSP.
+/// Advances the guest by one step of 4 ms, or serves the guest on its own core.
 pub fn poll() {
+    own_core::serve_calls();
     let mut task = UEFI_BG_TASK.lock().take();
     if let Some(mut fut) = task.take() {
         let waker = Waker::noop();
@@ -650,6 +658,7 @@ pub fn status_json() -> String {
     });
     let mut out = serde_json::json!({
         "running": running || st.running,
+        "own_core": UEFI_OWN_CORE.load(Ordering::Acquire),
         "firmware": st.firmware,
         "disk": st.disk,
         "mem_mib": st.mem_mib,
@@ -886,8 +895,9 @@ enum DiskSource {
 impl DiskSource {
     fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
         match self {
-            Self::File { file, .. } => read_ext4_range(file, at, to),
-            Self::Raw { disk_idx, .. } => crate::nvme::read_bytes(*disk_idx, at, to).is_ok(),
+            // Only the desktop core uses the drives.
+            Self::File { file, .. } => own_core::on_desktop(|| read_ext4_range(file, at, to)),
+            Self::Raw { disk_idx, .. } => own_core::on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok()),
             Self::Memory { bytes, .. } => {
                 let bytes = bytes.get(at as usize..).unwrap_or_default();
                 let len = bytes.len().min(to.len());
@@ -2404,7 +2414,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let host_xsave = probe_host_xsave_avx();
     let use_v_intr_masking = crate::smp::lapic_timer_ready();
     let base_int_ctl = if use_v_intr_masking { V_INTR_MASKING } else { 0 };
-    let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
     let host_ucode_rev = unsafe { rdmsr(0x8B) };
 
     let fw_aligned_len = (fw_bytes.len() as u64).div_ceil(PAGE_2M) * PAGE_2M;
@@ -2821,6 +2830,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
     }
 
+    let rest = own_core::Rest::new();
+    let guest = async {
+    let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
+    UEFI_OWN_CORE.store(!crate::core_tls::is_bsp(), Ordering::Release);
     'boot: loop {
         // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
         // The memory of the guest uses the copy, so the copy goes last.
@@ -3120,6 +3133,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // A program of the person starts on the same processor, so the preparation stands still.
         if cfg.role == Role::Preparation
             && slice_exits == 0
+            && crate::core_tls::is_bsp()
             && !crate::win_agent_host::is_waited_for()
             && give_way.waits(cpu::now_nanos(), live_window::is_starting())
         {
@@ -3302,8 +3316,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             && net_lease.is_none()
             && net_recovery.should_retry(now_ns, false)
             && crate::net::guest::can_open(true, None)
-            && let Ok(lease) =
+            && let Ok(lease) = own_core::on_desktop(|| {
                 crate::net::guest::Lease::open_with_grants(net_binding, true, None, None)
+            })
         {
             net_lease = Some(lease);
             net_recovery.note_recovered();
@@ -3411,8 +3426,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     },
                     agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                 };
-                stored::source_of(&fw_bytes, &disk, ram_bytes)
-                    .and_then(|source| stored::keep(stopped, &mut disk, source, quiet))
+                own_core::on_desktop(|| {
+                    stored::source_of(&fw_bytes, &disk, ram_bytes)
+                        .and_then(|source| stored::keep(stopped, &mut disk, source, quiet))
+                })
             };
             match done {
                 Ok(()) => {
@@ -3479,7 +3496,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 sync_temp_disk_tracker(overlay_id, agent_mode, net_binding, &disk);
                 hlt_ctrl.on_yield();
                 let yield_t0 = cpu::now_nanos();
-                cranos_runtime::checkpoint().await;
+                let timer = exec.lapic.next_timer_deadline().map_or(u64::MAX, |tsc| {
+                    let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
+                    yield_t0.saturating_add((ticks * 1_000_000_000 / u128::from(tsc_hz)) as u64)
+                });
+                rest.until(timer).await;
                 let resume_ns = cpu::now_nanos();
                 let gap_ns = resume_ns.saturating_sub(yield_t0);
                 yield_count = yield_count.saturating_add(1);
@@ -3571,7 +3592,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 UEFI_STATUS.lock().waits_for_memory = true;
             }
             hlt_ctrl.on_yield();
-            cranos_runtime::checkpoint().await;
+            rest.until(u64::MAX).await;
             slice_start_ns = cpu::now_nanos();
             slice_exits = 0;
             continue;
@@ -5167,9 +5188,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // the window lease and reporting final telemetry so `cow_overlay_full`, stop, timeout,
         // or error exits leave zero stale floating windows or Dock tasks while preserving any
         // sibling guest's windows intact.
-        agent_host.shutdown_cleanup();
-        let _ = window_sess.take();
-        let _ = net_lease.take();
+        own_core::on_desktop(|| {
+            agent_host.shutdown_cleanup();
+            let _ = window_sess.take();
+            let _ = net_lease.take();
+        });
 
         let (nr, nw) = disk.stats();
         let (nr_us, nw_us) = disk.io_timing_us();
@@ -5349,6 +5372,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
         return Ok(out.to_string() + "\n");
     }
+    };
+    let result = own_core::run(&rest, guest).await;
+    UEFI_OWN_CORE.store(false, Ordering::Release);
+    result
 }
 
 /// The zone of the clock of the computer. Windows reads this clock as local time in its normal settings, and

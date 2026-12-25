@@ -265,12 +265,18 @@ pub fn set_identity_range_cache_attr(pml4_phys: u64, phys: u64, size: u64, cache
             addr += 2 << 20;
         }
 
-        // Flush TLB by reloading CR3.
+    }
+    reload_page_tables();
+    true
+}
+
+/// This core uses the page tables of now. Another core can have changed them.
+pub fn reload_page_tables() {
+    unsafe {
         let cr3: u64;
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
-        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
     }
-    true
 }
 
 pub const PAT_WC_BITS: u64 = 1 << 3; // PWT=1, PCD=0, PAT=0 -> PAT1 = WC

@@ -38,7 +38,7 @@ use cranos_runtime::vm_snapshot::{
     SmpVcpuSnapshot, SnapshotCookie, VcpuSnapshot,
 };
 
-pub(crate) use pool::vcpu_pool_stats_json;
+pub(crate) use pool::{ensure_pool_workers_for_demand, vcpu_pool_stats_json};
 pub use pool::{guests_run, reclaim_pool_aps_for_dedicated, shared_pool_capacity_aps};
 
 use crate::gpu_bridge::parking::may_copy;

@@ -14,6 +14,7 @@ use cranos_runtime::usb_generic::{
 };
 use cranos_runtime::keyboard::usb_lights;
 use cranos_runtime::usb_hub::{self, Port, Position, Started, Step};
+use cranos_runtime::usb_uvc::{UvcDeviceDescriptor, parse_uvc_config};
 use cranos_runtime::worker::{EACCES, EIO, EINVAL, ENOENT};
 use cranos_runtime::xhci_init::{
     ControllerFailReason, ControllerStart, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, ParallelXhciInit,
@@ -627,6 +628,7 @@ struct GenericUsbDevice {
     ep0_dma_phys: u64,
     ep0_state: GenericEp0State,
     interfaces: Vec<GenericUsbIface>,
+    uvc_camera: Option<UvcDeviceDescriptor>,
 }
 
 impl GenericUsbDevice {
@@ -678,6 +680,16 @@ pub struct GenericUsbSummary {
     pub speed: u8,
     pub device_interface_count: u8,
     pub endpoints: Vec<UsbEndpointDesc>,
+}
+
+/// Public discovery summary of an attached USB-UVC camera mediated for isolated Ring-3 drivers.
+#[derive(Clone, Debug)]
+pub struct GenericUvcCameraSummary {
+    pub instance_id: u64,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub speed: u8,
+    pub uvc: UvcDeviceDescriptor,
 }
 
 struct XhciGenericIo<'a> {
@@ -3263,6 +3275,7 @@ impl XhciController {
                 dev_vendor,
                 dev_product,
                 parsed,
+                cfg,
             );
         }
 
@@ -3583,6 +3596,7 @@ impl XhciController {
         vendor_id: u16,
         product_id: u16,
         parsed: ParsedGenericUsb,
+        raw_cfg: &[u8],
     ) -> ProbeOutcome {
         let mut allocated_pages: Vec<u64> = Vec::new();
         let Some(ep0_dma_phys) = self.alloc_generic_dma_page() else {
@@ -3681,6 +3695,7 @@ impl XhciController {
             return ProbeOutcome::Retryable;
         }
 
+        let uvc_camera = parse_uvc_config(raw_cfg).ok();
         let instance_id = NEXT_USB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         kprintln!(
             "[xhci] Bound mediated USB {:04x}:{:04x} (instance={}) on {:02x}:{:02x}.{} port={} (slot={} speed={} ifaces={} bulk_eps={})",
@@ -3696,6 +3711,18 @@ impl XhciController {
             interfaces.len(),
             ep_total,
         );
+        if let Some(ref uvc) = uvc_camera {
+            kprintln!(
+                "[xhci] Discovered mediated UVC {} camera {:04x}:{:04x} (instance={} vc_iface={} vs_iface={} formats={})",
+                uvc.version.as_str(),
+                vendor_id,
+                product_id,
+                instance_id,
+                uvc.vc_interface,
+                uvc.vs_interface,
+                uvc.formats.len(),
+            );
+        }
 
         let dev = GenericUsbDevice {
             instance_id,
@@ -3710,6 +3737,7 @@ impl XhciController {
             ep0_dma_phys,
             ep0_state: GenericEp0State::default(),
             interfaces,
+            uvc_camera,
         };
         if let Some(empty) = self.generic_usb_devices.iter_mut().find(|s| s.is_none()) {
             *empty = Some(dev);
@@ -4478,6 +4506,27 @@ pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
                         speed: dev.speed,
                         device_interface_count,
                         endpoints,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns attached USB-UVC cameras mediated behind trusted `xhci` for isolated Ring-3 drivers.
+pub fn generic_uvc_cameras() -> Vec<GenericUvcCameraSummary> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            for dev in ctrl.generic_usb_devices.iter().flatten() {
+                if let Some(ref uvc) = dev.uvc_camera {
+                    out.push(GenericUvcCameraSummary {
+                        instance_id: dev.instance_id,
+                        vendor_id: dev.vendor_id,
+                        product_id: dev.product_id,
+                        speed: dev.speed,
+                        uvc: uvc.clone(),
                     });
                 }
             }

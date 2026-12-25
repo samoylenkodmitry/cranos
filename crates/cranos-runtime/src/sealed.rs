@@ -54,6 +54,13 @@ impl Key {
         key
     }
 
+    /// Moves the secret bytes out for warm kernel handoff and overwrites `self`.
+    pub fn take_raw(&mut self) -> [u8; 32] {
+        let bytes = self.0;
+        wipe(&mut self.0);
+        bytes
+    }
+
     pub fn random(random: Random) -> Result<Self, &'static str> {
         let mut key = Self([0; 32]);
         random(&mut key.0).map(|()| key)

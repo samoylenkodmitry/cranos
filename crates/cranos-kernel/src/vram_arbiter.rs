@@ -18,6 +18,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use crate::cpu;
+use crate::fb;
 use crate::gpu_bridge;
 use crate::gpu_status::GpuStatus;
 use crate::nvgpu;
@@ -25,9 +27,16 @@ use crate::nvgpu_exec;
 use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
 use cranos_runtime::gpu_startup_policy::GpuStartupMode;
-use cranos_runtime::vram_layout::{UiVramPool, VramAllocHandle, VramAllocation};
+use cranos_runtime::vram_layout::{
+    ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, UiVramBudget, UiVramPool, VramAllocHandle,
+    VramAllocation, plan_prefill_chunk_tokens, responsive_ui_vram_budget,
+};
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
+/// Hold window treating the compositor as active after recent Venus presents or UI GPU attempts.
+const COMPOSITOR_ACTIVE_HOLD_NS: u64 = 250_000_000;
+const MIN_CHUNK_DEADLINE_US: u64 = 1_000;
+const MAX_CHUNK_DEADLINE_US: u64 = 64_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VramPoolMode {
@@ -74,6 +83,141 @@ static GOP_BUMP_OFF: AtomicU64 = AtomicU64::new(0);
 static ARENA_UI_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static YIELDS_DURING_LLM: AtomicU64 = AtomicU64::new(0);
 static STARTUP_GPU_MODE: AtomicU8 = AtomicU8::new(GpuStartupMode::None.to_u8());
+static LAST_UI_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+static CHUNK_DEADLINE_US: AtomicU64 = AtomicU64::new(ACTIVE_COMPOSITOR_DEADLINE_US);
+static MEASURED_US_PER_TOKEN: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_PLANNED: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_CLAMPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns live `(scanout_width, scanout_height, display_count)` from `fb`, `nvgpu_ui`, and
+/// `gpu_bridge` DRM display inventory (defaulting to `1920x1080`, `1` display if headless).
+pub fn live_scanout_geometry() -> (u32, u32, u32) {
+    let (w, h) = if let Some(info) = fb::live_fb_info()
+        && info.width > 0
+        && info.height > 0
+    {
+        (info.width, info.height)
+    } else if let Some((gw, gh, _, _)) = nvgpu_ui::gop_geometry()
+        && gw > 0
+        && gh > 0
+    {
+        (gw, gh)
+    } else {
+        (1920, 1080)
+    };
+    let display_count = gpu_bridge::display_outputs_snapshot()
+        .map(|inv| {
+            inv.items
+                .iter()
+                .filter(|c| c.connected == Some(true) || c.current.is_some())
+                .count() as u32
+        })
+        .unwrap_or(1)
+        .max(1);
+    (w, h, display_count)
+}
+
+/// Computes the live resolution- and display-scaled UI VRAM budget alongside remaining model and
+/// KV-cache budgets from current hardware geometry and active Venus clients.
+pub fn current_ui_vram_budget() -> UiVramBudget {
+    let (w, h, display_count) = live_scanout_geometry();
+    let total_vram_bytes = if nvgpu_exec::is_llm_compute_ready() {
+        nvgpu_exec::with_compute(|st| Ok(st.vram_total_mib() << 20))
+            .ok()
+            .filter(|&b| b > 0)
+            .unwrap_or(nvgpu::DEFAULT_VRAM_TOTAL_BYTES)
+    } else if let Some(layout) = nvgpu_ui::active_vram_layout() {
+        layout.vram_alloc_limit
+    } else {
+        nvgpu::DEFAULT_VRAM_TOTAL_BYTES
+    };
+    let active_venus = gpu_bridge::active_venus_client_count();
+    responsive_ui_vram_budget(total_vram_bytes, w, h, display_count, active_venus)
+}
+
+/// Returns `true` when Venus windows, the native UI compositor, or pending input indicate active
+/// interactive UI frames that must be protected by bounded GPU inference chunks.
+pub fn compositor_active() -> bool {
+    let now = cpu::now_nanos();
+    let venus_recent = {
+        let last = gpu_bridge::last_venus_present_ns();
+        last != 0 && now.saturating_sub(last) < COMPOSITOR_ACTIVE_HOLD_NS
+    };
+    let native_ui_recent = {
+        let last = LAST_UI_ACTIVITY_NS.load(Ordering::Relaxed);
+        last != 0 && now.saturating_sub(last) < COMPOSITOR_ACTIVE_HOLD_NS
+    };
+    venus_recent || native_ui_recent || crate::input::has_pending()
+}
+
+/// Returns the active interactive GPU inference chunk deadline in microseconds (default 8,000 us).
+pub fn chunk_deadline_us() -> u64 {
+    CHUNK_DEADLINE_US.load(Ordering::Acquire)
+}
+
+/// Updates the interactive GPU inference chunk deadline in microseconds (`0` resets to 8,000 us).
+#[allow(dead_code)]
+pub fn set_chunk_deadline_us(us: u64) -> u64 {
+    let clamped = if us == 0 {
+        ACTIVE_COMPOSITOR_DEADLINE_US
+    } else {
+        us.clamp(MIN_CHUNK_DEADLINE_US, MAX_CHUNK_DEADLINE_US)
+    };
+    CHUNK_DEADLINE_US.store(clamped, Ordering::Release);
+    clamped
+}
+
+/// Returns the exponentially smoothed measured GPU inference latency per token in milliseconds
+/// (`0.0` until the first chunk completes).
+pub fn measured_ms_per_token() -> f32 {
+    (MEASURED_US_PER_TOKEN.load(Ordering::Relaxed) as f32) / 1000.0
+}
+
+/// Updates the smoothed per-token GPU inference latency from a completed chunk.
+pub fn record_inference_chunk(tokens: usize, elapsed_us: u64) {
+    if tokens == 0 || elapsed_us == 0 {
+        return;
+    }
+    let sample = (elapsed_us / tokens as u64).max(1);
+    let prev = MEASURED_US_PER_TOKEN.load(Ordering::Relaxed);
+    let next = if prev == 0 {
+        sample
+    } else {
+        (prev.saturating_mul(3).saturating_add(sample)) / 4
+    };
+    MEASURED_US_PER_TOKEN.store(next.max(1), Ordering::Release);
+}
+
+/// Plans bounded prefill/inference tokens for one uninterrupted GPU dispatch chunk.
+pub fn plan_inference_chunk(max_batch_tokens: usize) -> InferenceChunkBudget {
+    let plan = plan_prefill_chunk_tokens(
+        chunk_deadline_us(),
+        measured_ms_per_token(),
+        max_batch_tokens,
+        compositor_active(),
+    );
+    if plan.chunk_tokens > 0 {
+        CHUNKS_PLANNED.fetch_add(1, Ordering::Relaxed);
+        if plan.clamped_for_compositor {
+            CHUNKS_CLAMPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    plan
+}
+
+/// Yields cleanly at a GPU inference chunk boundary so Core 0 services USB/PS2 input, live cursor,
+/// audio, thermal/power sampling (`power::tick`), network, and shared GPU-service Venus frames.
+/// Must be called strictly outside `nvgpu_exec::with_compute`.
+pub fn cooperative_chunk_yield(shared_card: bool) {
+    let was_busy = LLM_COMPUTE_BUSY.swap(false, Ordering::AcqRel);
+    fb::pump_live_mid_inference();
+    if shared_card {
+        crate::tools::tick_gpu_service_once();
+    }
+    if was_busy {
+        LLM_COMPUTE_BUSY.store(true, Ordering::Release);
+    }
+}
 
 /// Records the deterministic capability-based GPU startup policy resolved for this boot.
 pub fn set_startup_gpu_mode(mode: GpuStartupMode) {
@@ -170,6 +314,7 @@ pub fn reset_gop_scratch() {
 /// Returns `true` when `0xC5C0` / `0xC5B5` are idle between LLM decode batches.
 #[allow(dead_code)]
 pub fn can_submit_ui_gpu() -> bool {
+    LAST_UI_ACTIVITY_NS.store(cpu::now_nanos(), Ordering::Relaxed);
     if LLM_COMPUTE_BUSY.load(Ordering::Acquire) {
         YIELDS_DURING_LLM.fetch_add(1, Ordering::Relaxed);
         return false;
@@ -457,8 +602,14 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
     let (backend, gpu_attached) = live_backend(inference);
     let startup_policy = startup_gpu_mode().as_str();
     let gpu_owner = active_gpu_owner().as_str();
+    let budget = current_ui_vram_budget();
+    let deadline_us = chunk_deadline_us();
+    let comp_active = compositor_active();
+    let us_per_tok = MEASURED_US_PER_TOKEN.load(Ordering::Relaxed);
+    let chunks_planned = CHUNKS_PLANNED.load(Ordering::Relaxed);
+    let chunks_clamped = CHUNKS_CLAMPED.load(Ordering::Relaxed);
     format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"startup_policy\":\"{}\",\"gpu_owner\":\"{}\",\"llm_compute_busy\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
+        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"startup_policy\":\"{}\",\"gpu_owner\":\"{}\",\"llm_compute_busy\":{},\"scanout_res\":\"{}x{}\",\"display_count\":{},\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{},\"compositor_active\":{},\"measured_us_per_token\":{},\"chunks_planned\":{},\"chunks_clamped\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
         gpu_attached,
@@ -466,6 +617,17 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
         startup_policy,
         gpu_owner,
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
+        budget.scanout_width,
+        budget.scanout_height,
+        budget.display_count,
+        budget.ui_reserve_mib(),
+        budget.model_budget_mib(),
+        budget.kv_budget_mib(),
+        deadline_us,
+        comp_active,
+        us_per_tok,
+        chunks_planned,
+        chunks_clamped,
         layout.map_or(0, |l| l.gop_end >> 10),
         gop_va,
         gop_bytes >> 10,

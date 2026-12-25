@@ -1,7 +1,60 @@
 //! One service set per process. All entry points run after the return to
 //! supervisor mappings. A request never contains an address or a run ID.
-use crate::{hda, private_volume::PrivateFiles};
+use crate::{hda, private_volume::PrivateFiles, sync::SpinMutex};
+use alloc::vec::Vec;
+use cranos_runtime::lifecycle::allocate_id;
+use cranos_runtime::service_ipc::{
+    BrokerTelemetry, CameraFrame, GrantId, IpcCodecError, RevocationSummary, SERVICE_IPC_HEADER_LEN,
+    SERVICE_IPC_MAX_FRAME, ServiceBroker, ServiceCapability,
+};
 use cranos_runtime::{audio, files, service};
+
+static SERVICE_BROKER: SpinMutex<ServiceBroker> = SpinMutex::new(ServiceBroker::new());
+
+/// Allocates a unique non-zero process identity for capability-scoped service IPC.
+pub(crate) fn allocate_ipc_proc_id() -> u64 {
+    allocate_id()
+}
+
+/// Grants a validated, revocable capability on the kernel service broker.
+#[allow(dead_code)]
+pub(crate) fn grant_ipc_capability(proc_id: u64, cap: ServiceCapability) -> Result<GrantId, i64> {
+    SERVICE_BROKER.lock().grant(proc_id, cap)
+}
+
+/// Revokes a single grant and all derived streams, leases, frames, and storage handles.
+#[allow(dead_code)]
+pub(crate) fn revoke_ipc_grant(proc_id: u64, grant_id: GrantId) -> RevocationSummary {
+    SERVICE_BROKER.lock().revoke_grant(proc_id, grant_id)
+}
+
+/// Atomically revokes every active grant, stream lease, camera lease, and handle for `proc_id`.
+pub(crate) fn revoke_process_ipc(proc_id: u64) -> RevocationSummary {
+    SERVICE_BROKER.lock().revoke_process(proc_id)
+}
+
+/// Mediates one versioned Ring-3 `cranos-abi` service IPC request frame fail-closed.
+pub(crate) fn dispatch_ring3_ipc(proc_id: u64, req_frame: &[u8]) -> Result<Vec<u8>, IpcCodecError> {
+    SERVICE_BROKER.lock().dispatch_frame(proc_id, req_frame)
+}
+
+/// Queues a host camera frame for an authorized Ring-3 `CameraLease` consumer.
+#[allow(dead_code)]
+pub(crate) fn enqueue_ipc_camera_frame(device_id: u32, frame: CameraFrame) -> Result<(), i64> {
+    SERVICE_BROKER.lock().enqueue_camera_frame(device_id, frame)
+}
+
+/// Pushes S16LE capture audio into an authorized active `MicStream` lease.
+#[allow(dead_code)]
+pub(crate) fn push_ipc_mic_pcm(lease_id: u64, pcm: &[u8]) -> Result<(), i64> {
+    SERVICE_BROKER.lock().push_mic_pcm(lease_id, pcm)
+}
+
+/// Returns live kernel service broker counters and leak-tracking totals.
+#[allow(dead_code)]
+pub(crate) fn ipc_telemetry() -> BrokerTelemetry {
+    SERVICE_BROKER.lock().telemetry()
+}
 
 fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
     use hda::OutputError;
@@ -18,6 +71,13 @@ pub struct Services {
     pub(crate) files: service::Result<PrivateFiles>,
     pub(crate) selected: Option<files::Selection>,
     audio: Option<hda::Output>,
+    ipc_proc_id: u64,
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        let _ = revoke_process_ipc(self.ipc_proc_id);
+    }
 }
 
 impl Services {
@@ -35,8 +95,31 @@ impl Services {
             files: PrivateFiles::open(file, bytes, data_policy, backup),
             selected: None,
             audio,
+            ipc_proc_id: allocate_ipc_proc_id(),
         }
     }
+
+    #[allow(dead_code)]
+    pub fn ipc_proc_id(&self) -> u64 {
+        self.ipc_proc_id
+    }
+
+    /// Dispatches one versioned `cranos-abi` service IPC frame inside `buf[..len]` and writes
+    /// the serialized reply back into `buf`, returning `service::OK | reply_len` on success.
+    pub fn ipc_request(&mut self, len: usize, buf: &mut [u8]) -> u64 {
+        if !(SERVICE_IPC_HEADER_LEN..=SERVICE_IPC_MAX_FRAME).contains(&len) || len > buf.len() {
+            return service::INVALID;
+        }
+        let Ok(reply) = dispatch_ring3_ipc(self.ipc_proc_id, &buf[..len]) else {
+            return service::INVALID;
+        };
+        if reply.len() > buf.len() || reply.len() > service::LENGTH as usize {
+            return service::FULL;
+        }
+        buf[..reply.len()].copy_from_slice(&reply);
+        service::OK | (reply.len() as u64 & service::LENGTH)
+    }
+
     pub fn file_request(
         &self,
         op: u64,

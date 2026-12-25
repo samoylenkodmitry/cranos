@@ -29,6 +29,10 @@ use crate::nvgpu_exec;
 use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
+use cranos_runtime::backdrop_effect::{
+    BackdropClientId, BackdropEffectSpec, BackdropGrant, BackdropGrantTable, BackdropRejectReason,
+    DEFAULT_GLOBAL_SCRATCH_CAP_BYTES, MAX_CUMULATIVE_MARGIN_PX, ValidatedBackdropEffect,
+};
 use cranos_runtime::compositor::{
     CompositorBackendKind, CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS,
     WindowMapSpec, WindowProvider,
@@ -190,6 +194,11 @@ struct GpuCompositorState {
     upload_bytes: u64,
     alloc_failures: u64,
     fallback_frames: u64,
+    backdrop_grants: BackdropGrantTable,
+    protected_windows: Vec<HostWindowId>,
+    backdrop_denied_requests: u64,
+    protected_substitutions: u64,
+    backdrop_client_reclaims: u64,
 }
 
 impl GpuCompositorState {
@@ -218,6 +227,11 @@ impl GpuCompositorState {
             upload_bytes: 0,
             alloc_failures: 0,
             fallback_frames: 0,
+            backdrop_grants: BackdropGrantTable::new(),
+            protected_windows: Vec::new(),
+            backdrop_denied_requests: 0,
+            protected_substitutions: 0,
+            backdrop_client_reclaims: 0,
         }
     }
 
@@ -313,7 +327,11 @@ impl GpuCompositorState {
         self.width = width;
         self.height = height;
         self.swap_pitch_bytes = fp.pitch_bytes as u32;
-        self.scene = Some(CompositorScene::new(width, height));
+        let mut scene = CompositorScene::new(width, height);
+        for &grant in self.backdrop_grants.grants() {
+            scene.grant_backdrop(grant);
+        }
+        self.scene = Some(scene);
         self.needs_full_gop_sync = true;
         Ok(())
     }
@@ -453,6 +471,83 @@ pub fn set_preferred_backend(kind: CompositorBackendKind) {
 /// Arms a one-shot transactional allocation failure for live recovery verification.
 pub fn inject_next_alloc_failure() {
     INJECT_ALLOC_FAIL.store(true, Ordering::Release);
+}
+
+/// Grants a client application bounded scoped-backdrop sampling capability.
+#[allow(dead_code)]
+pub fn grant_backdrop_capability(grant: BackdropGrant) {
+    let mut st = STATE.lock();
+    st.backdrop_grants.grant(grant);
+    if let Some(ref mut scene) = st.scene {
+        scene.grant_backdrop(grant);
+    }
+}
+
+/// Revokes a client's backdrop capability and reclaims all of its scratch VRAM bytes.
+#[allow(dead_code)]
+pub fn revoke_backdrop_capability(client_id: BackdropClientId) -> u64 {
+    let mut st = STATE.lock();
+    let _ = st.backdrop_grants.revoke(client_id);
+    if let Some(ref mut scene) = st.scene {
+        let freed = scene.revoke_backdrop(client_id);
+        if freed > 0 {
+            st.backdrop_client_reclaims += 1;
+        }
+        freed
+    } else {
+        0
+    }
+}
+
+/// Handles client termination by unmapping its windows, revoking its grant, and reclaiming
+/// 100% of its scoped-backdrop scratch reservation.
+#[allow(dead_code)]
+pub fn reclaim_dead_backdrop_client(client_id: BackdropClientId) -> u64 {
+    let mut st = STATE.lock();
+    let _ = st.backdrop_grants.revoke(client_id);
+    if let Some(ref mut scene) = st.scene {
+        let freed = scene.on_client_died(client_id);
+        if freed > 0 {
+            st.backdrop_client_reclaims += 1;
+        }
+        freed
+    } else {
+        0
+    }
+}
+
+/// Marks or clears protected-content isolation on a window so backdrop samplers redact it.
+#[allow(dead_code)]
+pub fn set_window_protected(host_id: HostWindowId, protected: bool) {
+    let mut st = STATE.lock();
+    if protected {
+        if !st.protected_windows.contains(&host_id) {
+            st.protected_windows.push(host_id);
+        }
+    } else {
+        st.protected_windows.retain(|&id| id != host_id);
+    }
+    if let Some(ref mut scene) = st.scene {
+        let _ = scene.set_window_protected(host_id, protected);
+    }
+}
+
+/// Validates and attaches an effect-agnostic scoped backdrop descriptor to `host_id` fail-closed.
+#[allow(dead_code)]
+pub fn configure_window_backdrop(
+    host_id: HostWindowId,
+    spec: BackdropEffectSpec,
+) -> Result<ValidatedBackdropEffect, BackdropRejectReason> {
+    let mut st = STATE.lock();
+    let Some(ref mut scene) = st.scene else {
+        st.backdrop_denied_requests += 1;
+        return Err(BackdropRejectReason::UnknownWindow);
+    };
+    let res = scene.set_window_backdrop_effect(host_id, spec);
+    if res.is_err() {
+        st.backdrop_denied_requests += 1;
+    }
+    res
 }
 
 fn abort_to_cpu_fallback(
@@ -774,6 +869,9 @@ pub fn compose_and_present(
             }
         }
         scene.sync_z_order(&ordered_ids, focused_host_id);
+        for &pid in &st.protected_windows {
+            let _ = scene.set_window_protected(pid, true);
+        }
         if force_full || st.needs_full_gop_sync {
             scene.mark_background_dirty(PixelRect::new(0, 0, width, height));
         }
@@ -952,7 +1050,17 @@ pub fn compose_and_present(
         let td_x = (vis.x as i32 - ox) as u32;
         let td_y = (vis.y as i32 - oy) as u32;
         let tex_pitch_px = wt.pitch_bytes / 4;
-        if pl.backdrop_blur_radius > 0
+        if pl.has_backdrop_effect && pl.substitutes_protected {
+            // Never let the raw in-place GPU frost shader read live protected VRAM pixels;
+            // fail closed to the sanitized reference path that enforces protected substitution.
+            st.protected_substitutions += 1;
+            return abort_to_cpu_fallback(st, sub);
+        }
+        let clamped_radius = pl
+            .backdrop_margin_px
+            .max(u32::from(pl.backdrop_blur_radius))
+            .min(MAX_CUMULATIVE_MARGIN_PX) as u8;
+        if clamped_radius > 0
             && nvgpu_ui::frost_vram_rect(
                 target_va,
                 target_pitch_px,
@@ -968,7 +1076,7 @@ pub fn compose_and_present(
                 b_y0,
                 b_x1,
                 b_y1,
-                pl.backdrop_blur_radius,
+                clamped_radius,
                 pl.opacity,
             )
             .is_err()
@@ -1221,8 +1329,38 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
 /// (backend, sequence, timings, damaged pixel area, wgpu composite counts, VRAM pool, pins).
 pub fn status_json() -> String {
     let st = STATE.lock();
-    let (vseq, fence, front_slot, skipped, aborted, pins, win_count, retired_backings) =
-        st.scene.as_ref().map_or((0, 0, 0, 0, 0, [0, 0, 0], 0, 0), |sc| {
+    let (
+        vseq,
+        fence,
+        front_slot,
+        skipped,
+        aborted,
+        pins,
+        win_count,
+        retired_backings,
+        backdrop_scratch_bytes,
+        backdrop_scratch_cap_bytes,
+        scene_protected_subs,
+        scene_denied_reqs,
+        scene_client_reclaims,
+    ) = st.scene.as_ref().map_or(
+        (
+            0,
+            0,
+            0,
+            0,
+            0,
+            [0, 0, 0],
+            0,
+            0,
+            0,
+            DEFAULT_GLOBAL_SCRATCH_CAP_BYTES,
+            0,
+            0,
+            0,
+        ),
+        |sc| {
+            let bs = sc.backdrop_scratch_stats();
             (
                 sc.visible_seq(),
                 sc.gpu_completed_fence(),
@@ -1232,11 +1370,23 @@ pub fn status_json() -> String {
                 sc.slot_capture_pins(),
                 sc.windows().len(),
                 sc.retired_backings().len(),
+                bs.used_bytes,
+                bs.global_cap_bytes,
+                sc.protected_substitutions(),
+                sc.backdrop_denied_requests(),
+                bs.client_death_reclaims,
             )
-        });
+        },
+    );
+    let backdrop_grants = st.backdrop_grants.active_grant_count();
+    let backdrop_protected_substitutions = st
+        .protected_substitutions
+        .saturating_add(scene_protected_subs);
+    let backdrop_denied_requests = st.backdrop_denied_requests.max(scene_denied_reqs);
+    let backdrop_client_reclaims = st.backdrop_client_reclaims.max(scene_client_reclaims);
     let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = vram_arbiter::persistent_pool_stats();
     format!(
-        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"gpu_damaged_px\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"wgpu_gpu_composites\":{},\"wgpu_cpu_composites\":{},\"wgpu_layers_composited\":{},\"wgpu_damaged_px\":{},\"wgpu_zero_damage_skips\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
+        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"gpu_damaged_px\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"wgpu_gpu_composites\":{},\"wgpu_cpu_composites\":{},\"wgpu_layers_composited\":{},\"wgpu_damaged_px\":{},\"wgpu_zero_damage_skips\":{},\"backdrop_grants\":{},\"backdrop_scratch_bytes\":{},\"backdrop_scratch_cap_bytes\":{},\"backdrop_protected_substitutions\":{},\"backdrop_denied_requests\":{},\"backdrop_client_reclaims\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
         st.active_backend.as_str(),
         st.preferred_backend.as_str(),
         nvgpu_ui::is_ready(),
@@ -1267,6 +1417,12 @@ pub fn status_json() -> String {
         WGPU_LAYERS_COMPOSITED.load(Ordering::Relaxed),
         WGPU_DAMAGED_PX.load(Ordering::Relaxed),
         WGPU_ZERO_DAMAGE_SKIPS.load(Ordering::Relaxed),
+        backdrop_grants,
+        backdrop_scratch_bytes,
+        backdrop_scratch_cap_bytes,
+        backdrop_protected_substitutions,
+        backdrop_denied_requests,
+        backdrop_client_reclaims,
         st.ui_timing.frames,
         st.ui_timing.last_us,
         st.ui_timing.total_us,

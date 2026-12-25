@@ -63,6 +63,10 @@ static AP_CSTATE_SYNCED: AtomicU32 = AtomicU32::new(0);
 /// The core sleeps in CC6 or in `hlt`. Only an interrupt wakes it, so each sender of work looks here.
 static AP_IN_CC6: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
 static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+static ALL_AP_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+static ALL_AP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WARM_PARK_REQUEST: AtomicBool = AtomicBool::new(false);
+static WARM_PARKED_APS: AtomicU32 = AtomicU32::new(0);
 
 const MSR_AMD_CSTATE_BASE_ADDR: u32 = 0xC001_0073;
 const MSR_AMD_CSTATE_CFG: u32 = 0xC001_0296;
@@ -377,12 +381,16 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 unsafe { asm!("cli; hlt", options(nomem, nostack)) };
             }
         }
+        if WARM_PARK_REQUEST.load(Ordering::Acquire) {
+            park_for_warm_handoff();
+        }
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
             // A core without work does a piece of the spare work or checks memory. It leaves both with the next
             // epoch or for the sound.
             let is_free = || {
                 !SUSPEND_APS.load(Ordering::Acquire)
+                    && !WARM_PARK_REQUEST.load(Ordering::Acquire)
                     && DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
                     && !cares_for_sound(primary_slot)
             };
@@ -391,6 +399,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 continue;
             }
             crate::memory_check::run(primary_slot, || is_free() && !spare_work::waits());
+            if WARM_PARK_REQUEST.load(Ordering::Acquire) {
+                park_for_warm_handoff();
+            }
             if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
@@ -401,6 +412,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 // guarantees an IPI wakeup whenever this AP enters hardware CC6 or `hlt`.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
                 if !SUSPEND_APS.load(Ordering::SeqCst)
+                    && !WARM_PARK_REQUEST.load(Ordering::SeqCst)
                     && DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
                     && !spare_work::waits()
@@ -421,6 +433,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                     );
                 }
                 if !SUSPEND_APS.load(Ordering::Acquire)
+                    && !WARM_PARK_REQUEST.load(Ordering::Acquire)
                     && DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
                     && !spare_work::waits()
@@ -443,6 +456,9 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             continue;
         }
         last_epoch = cur;
+        if WARM_PARK_REQUEST.load(Ordering::Acquire) {
+            park_for_warm_handoff();
+        }
         if primary_slot < MAX_WORKERS && DEDICATED_SLOTS[primary_slot].gate.is_reserved() {
             let slot = &DEDICATED_SLOTS[primary_slot];
             let f_raw = slot.fn_ptr.swap(0, Ordering::AcqRel);
@@ -879,6 +895,11 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
         .filter(|&id| id != bsp_id && id < broadcast)
         .take(MAX_WORKERS - 1)
         .collect();
+
+    for (idx, &id) in ap_ids.iter().enumerate() {
+        ALL_AP_APIC_IDS[idx].store(id, Ordering::Release);
+    }
+    ALL_AP_COUNT.store(ap_ids.len(), Ordering::Release);
 
     let init_sent_ns = bringup::send_init(
         &ap_ids,
@@ -1418,4 +1439,79 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
 #[inline]
 pub fn cpu_relax() {
     unsafe { asm!("pause", options(nomem, nostack, preserves_flags)) };
+}
+
+/// AP-side warm-handoff park routine: masks local interrupts, clears `EFER.SVME` if set,
+/// signals readiness to BSP, and halts cleanly until BSP delivers an architectural `INIT` IPI.
+fn park_for_warm_handoff() -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    if let Some(lapic) = current_lapic() {
+        lapic.mask_non_timer_lvts();
+        lapic.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
+    }
+    crate::svm::quiesce_for_warm_handoff();
+    WARM_PARKED_APS.fetch_add(1, Ordering::AcqRel);
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
+/// Quiesces and parks every Application Processor before warm kernel handoff, then sends an
+/// architectural `INIT` IPI to every MADT APIC ID (including parked SMT siblings) so all APs
+/// sit in hardware Wait-for-SIPI state, completely decoupled from Boot 1 page tables and code.
+pub fn park_aps_for_warm_handoff() -> usize {
+    let phys = physical_cores().min(MAX_WORKERS);
+    let expected = phys.saturating_sub(1) as u32;
+    if expected > 0 {
+        WARM_PARK_REQUEST.store(true, Ordering::SeqCst);
+        DISPATCH.active_workers.store(0, Ordering::Relaxed);
+        DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
+
+        let deadline = cpu::now_nanos().saturating_add(100_000_000);
+        let mut next_nudge = 0u64;
+        while WARM_PARKED_APS.load(Ordering::Acquire) < expected {
+            let now = cpu::now_nanos();
+            if now >= next_nudge {
+                DISPATCH.background.fetch_add(1, Ordering::SeqCst);
+                for slot in 1..phys {
+                    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+                    if apic_id != u32::MAX {
+                        wake_ap(apic_id);
+                    }
+                }
+                next_nudge = now.saturating_add(2_000_000);
+            }
+            if now >= deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    let mut init_sent = 0usize;
+    if let Some(lapic) = current_lapic() {
+        let total_aps = ALL_AP_COUNT.load(Ordering::Acquire).min(MAX_WORKERS);
+        for idx in 0..total_aps {
+            let apic_id = ALL_AP_APIC_IDS[idx].load(Ordering::Acquire);
+            if apic_id != u32::MAX {
+                // Edge-triggered INIT assert puts each AP into Wait-for-SIPI state cleanly.
+                lapic.send_ipi(apic_id, 0x0000_4500);
+                init_sent += 1;
+            }
+        }
+        if init_sent > 0 {
+            cpu::busy_wait_us(1_000);
+        }
+    }
+    init_sent
+}
+
+/// Stops BSP's LAPIC periodic timer and masks all local LVT interrupt lines before switching CR3.
+pub fn stop_bsp_lapic_for_warm_handoff() {
+    LAPIC_TIMER_READY.store(false, Ordering::Release);
+    if let Some(lapic) = current_lapic() {
+        lapic.stop_timer(LAPIC_TIMER_VECTOR);
+        lapic.mask_non_timer_lvts();
+    }
+    lapic_eoi();
 }

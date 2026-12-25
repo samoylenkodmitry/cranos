@@ -36,6 +36,19 @@ pub fn forget() {
     *BOARD.lock() = None;
 }
 
+/// Moves the live board key into the outgoing warm-handoff `BootInfoV2` and wipes the
+/// current kernel's copy so at most one live copy exists across the transition.
+pub(crate) fn move_to_handoff(place: &mut BoardKey) {
+    *place = BoardKey::NONE;
+    if crate::lock_screen::has_password() {
+        return;
+    }
+    if let Some(mut main) = BOARD.lock().take() {
+        let mut raw = main.key.take_raw();
+        place.place(main.id, &mut raw);
+    }
+}
+
 pub fn new_save() -> Result<Save, &'static str> {
     if crate::lock_screen::has_password() {
         return Err("a password protects this computer");

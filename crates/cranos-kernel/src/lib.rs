@@ -137,6 +137,7 @@ mod zygote_bridge;
 mod sync;
 mod system_config;
 mod system_ui;
+mod crandesk_app;
 mod cranvr_ui;
 mod tls;
 mod tasks;
@@ -171,6 +172,7 @@ mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
 mod virtio_gpu;
+mod vtx;
 mod vfs_ro;
 mod wifi;
 mod vr_bench;
@@ -180,6 +182,7 @@ mod vr_menu;
 mod vr_runtime;
 mod vram_arbiter;
 mod vulkan_host;
+pub mod warm_handoff;
 mod web;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_custom;
@@ -542,6 +545,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         let polled_ns = cpu::now_nanos();
         net::poll();
         vr_host::poll();
+        crandesk_app::poll();
         let mut exit = false;
         while let Some(keyed) = input::pop_key(polled_ns) {
             match keyed.event {
@@ -2071,6 +2075,8 @@ fn kernel_main(
         }
     }
 
+    warm_handoff::snapshot_boot_info(boot_info_ptr, has_update);
+
     if has_update {
         // SAFETY: the loader gives this page to the kernel, and nobody reads it yet.
         store_key::take(unsafe { &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key });
@@ -2657,6 +2663,30 @@ fn kernel_main(
         // until full deferred discovery finishes so remote clients never see a partial catalog.
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
+            if s3_sleep::take_resume_repaint() {
+                idle.used(cpu::now_nanos());
+                if dark {
+                    dark = false;
+                    fb::set_dark(false);
+                }
+                if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                    key_tracker.forget_host_keys();
+                    delete_held = false;
+                }
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                } else {
+                    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+                }
+            } else if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                }
+            }
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
             if boot_autostart.is_done() {
                 prepare::poll(idle.rests_ns(polled_ns));
@@ -2664,6 +2694,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+        crandesk_app::poll();
             svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             let disp_epoch = gpu_bridge::display_inventory_epoch();
@@ -2801,6 +2832,11 @@ fn kernel_main(
                 net::PendingHttpAction::BootSlots { conn_idx, op } => {
                     if let Some(client) = net::HttpClient::new(conn_idx) {
                         boot_slots::start_http(client, op);
+                    }
+                }
+                net::PendingHttpAction::WarmReboot { conn_idx, req } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        warm_handoff::start_http(client, req);
                     }
                 }
                 net::PendingHttpAction::DevKernelOp { conn_idx, caller, body } => {
@@ -3449,7 +3485,8 @@ fn kernel_main(
                                 continue;
                             }
                             "repaint" => {
-                                repaint_full_cranpose(&mut ui, &mut hw_fb, false);
+                                let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                                repaint_full_cranpose(target, &mut hw_fb, false);
                                 let body = desktop::format_desktop_state_json(&shared.borrow());
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
@@ -6760,15 +6797,23 @@ fn kernel_main(
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
                 shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
             }
-            Some(Event::SleepButton) if !lock_screen::is_shown() => {
+            Some(Event::SleepButton) => {
                 if let Err(err) = s3_sleep::enter_s3() {
                     kprintln!("[buttons] S3 sleep refused: {}", err);
                 }
             }
-            Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
+            Some(Event::PowerButton | Event::Lid) | None => {}
         }
         if s3_sleep::take_resume_repaint() {
             idle.used(cpu::now_nanos());
+            if dark {
+                dark = false;
+                fb::set_dark(false);
+            }
+            if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+            }
             need_full_repaint = true;
             force_render = true;
         }
@@ -7054,6 +7099,13 @@ fn kernel_main(
             }
         }
         kept_cards::poll();
+        if warm_handoff::is_ready_to_execute() {
+            active_model_load.cancel(&shared, "Warm kernel handoff");
+            if session.take().is_some() {
+                mem::release_model_arena();
+            }
+            warm_handoff::execute_pending_if_ready();
+        }
         session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
@@ -7105,6 +7157,7 @@ fn kernel_main(
             && !active_model_load.wants_immediate_poll()
             && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
+            && !warm_handoff::has_pending()
             && !vr_host::is_busy()
             && !svm_uefi::is_on_desktop_core()
             && !saving

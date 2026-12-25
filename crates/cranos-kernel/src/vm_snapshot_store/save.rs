@@ -144,6 +144,10 @@ pub(super) fn remove_later(work: impl Future<Output = bool> + Send + 'static) {
 
 /// Does one short step. Returns false when nothing waits.
 pub fn step() -> bool {
+    // All other work waits for the store that the growth closed.
+    if super::grow::is_away() {
+        return super::grow::step();
+    }
     // A removal of an old copy comes before a new copy of the same program.
     let mut removals = core::mem::take(&mut *REMOVALS.lock());
     removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());

@@ -1194,6 +1194,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     save::abandon();
     reset_probe();
     vm_snapshot_store::wipe::set_rules(Rules::unknown());
+    svm_uefi::AGAIN.store(0, Ordering::Relaxed);
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = vec![0; START as usize + CAPACITY];
@@ -2334,6 +2335,38 @@ fn a_store_grows_only_while_no_program_starts() {
     disk().starting = false;
     rest(30);
     assert!(disk().svc_writes > writes);
+}
+
+/// A program closes, or its copy leaves, while the store is closed for a piece of the growth.
+#[test]
+fn a_piece_of_the_growth_ends_before_a_save_and_a_removal() {
+    for (saves, removes) in [(true, false), (false, true), (true, true)] {
+        let _lock = boot();
+        small_store(2 << 10);
+        save("early", 7).unwrap();
+        save("later", 8).unwrap();
+        disk().now += 61_000_000_000;
+        while disk().svc_writes < 10 {
+            step_prefetch();
+            pass();
+        }
+        assert_eq!(disk().claims, 0);
+        if saves {
+            start("mine", 9);
+        }
+        if removes {
+            vm_snapshot_store::delete_slot("later");
+        }
+        let mut passes = 0;
+        while pass() || disk().claims == 0 {
+            passes += 1;
+            assert!(passes < 20_000, "{saves} {removes}: the store does not open");
+        }
+        rest(1);
+        assert_eq!(load("mine"), saves.then_some(9), "{removes}");
+        assert_eq!(load("later"), (!removes).then_some(8), "{saves}");
+        assert_eq!(load("early"), Some(7));
+    }
 }
 
 #[test]

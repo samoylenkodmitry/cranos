@@ -95,6 +95,7 @@ mod llm_runtime_policy;
 mod llm_session;
 mod llm_worker;
 mod lock_screen;
+mod media_session_policy;
 mod mem;
 mod memory_check;
 mod model_loader;

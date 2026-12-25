@@ -139,6 +139,7 @@ pub mod lock;
     feature = "math-shims"
 ))]
 mod math;
+pub mod media_session_policy;
 pub mod memory_check;
 pub mod mp_table;
 pub mod net_driver_sdk;

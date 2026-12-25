@@ -35,19 +35,25 @@ impl Rest {
 struct Job<'a, F: Future> {
     work: Pin<&'a mut F>,
     rest: &'a Rest,
+    /// Nobody waits for the result any more.
+    stop: &'a AtomicBool,
     result: Option<F::Output>,
 }
 
 /// The core that runs the work. The memory of the work must stay until this core has left it.
-struct Running(ApHandle);
+struct Running<'a> {
+    core: ApHandle,
+    stop: &'a AtomicBool,
+}
 
-impl Drop for Running {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
-        while !smp::is_ap_done(self.0) {
+        self.stop.store(true, Ordering::Release);
+        while !smp::is_ap_done(self.core) {
             serve_calls();
             core::hint::spin_loop();
         }
-        smp::release_dedicated_ap_handle(self.0);
+        smp::release_dedicated_ap_handle(self.core);
         let _ = svm_smp::ensure_pool_workers_for_demand();
     }
 }
@@ -63,8 +69,9 @@ where
         crate::kprintln!("[own-core] no core is free, the desktop core runs the guest");
         return work.await;
     };
-    let mut job = Job { work, rest, result: None };
-    let running = Running(core);
+    let stop = AtomicBool::new(false);
+    let mut job = Job { work, rest, stop: &stop, result: None };
+    let running = Running { core, stop: &stop };
     // SAFETY: `job` lies in this pinned future. `Running` waits for the core before the future goes away, and
     // nobody else uses `job` before that.
     unsafe { smp::start_dedicated_aps(&[(core, enter::<F>, (&raw mut job).cast())]) };
@@ -88,7 +95,7 @@ extern "C" fn enter<F: Future>(job: *mut ()) {
     let job = unsafe { &mut *job.cast::<Job<'_, F>>() };
     cpu::reload_page_tables();
     let mut context = Context::from_waker(Waker::noop());
-    loop {
+    while !job.stop.load(Ordering::Acquire) {
         if let Poll::Ready(result) = job.work.as_mut().poll(&mut context) {
             job.result = Some(result);
             break;

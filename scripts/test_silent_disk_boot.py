@@ -107,7 +107,8 @@ def known(test, disk):
     test.use(FOLDER, continues=True)
 
 
-def from_start(test, disk):
+def from_start(test, disk=None):
+    """Without `disk` the silent disk is the one in front of the programs."""
     test.stores = False
     log = test.tmp / "serial.log"
     log.unlink(missing_ok=True)
@@ -116,10 +117,10 @@ def from_start(test, disk):
         # The firmware reads each disk before.
         while not log.exists() or "[cranos-boot]" not in log.read_text(errors="replace"):
             time.sleep(0.005)
-        test.silence(disk)
+        test.silence(disk or test.disk)
 
     threading.Thread(target=wait_for_loader, daemon=True).start()
-    test.boot(volumes=[disk.uri])
+    test.boot(volumes=[disk.uri if disk else test.tmp / "second.img"])
     print(f"  the network answers {time.monotonic() - test.since:.1f} s after the last answer of the disk", flush=True)
     test.service()
     test.check(UNKNOWN in test.text(), "no message")
@@ -145,8 +146,8 @@ def start(test, disk):
     test.pause("until the end")
 
 
-def order(test, disk):
-    from_start(test, disk)
+def order(test, _):
+    from_start(test)
     test.answer()
     test.wait("message", 20, lambda: "answered too late, so CranOS only reads the disks. Restart" in test.text())
     time.sleep(5)
@@ -178,6 +179,10 @@ def main():
             tmp = Path(directory)
             build(tmp, args)
             build_ext4_with_files(tmp / "second.img", {"cranos_root/other/file": tmp / "LINUX.CFG"})
+            if name == "order":
+                (tmp / "data.img").rename(tmp / "programs.img")
+                (tmp / "second.img").rename(tmp / "data.img")
+                (tmp / "programs.img").rename(tmp / "second.img")
             disk = FaultDisk(tmp / "second.img", tmp / "second")
             test = Silent(tmp, args.capture and args.capture / name, True, False)
             test.old_storage = args.old_storage
@@ -189,6 +194,7 @@ def main():
                 test.check(False, f"{fault}"[:1500])
             finally:
                 disk.open.set()
+                test.disk.open.set()
                 if test.qemu.poll() is None:
                     test.lose_power()
                 disk.close()

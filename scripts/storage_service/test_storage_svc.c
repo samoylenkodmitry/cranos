@@ -670,7 +670,7 @@ static long tell_pages(int fd, ...) {
     pages[0] = told.pages;
     return 0;
 }
-static struct { int calls, error; char from[32], to[32]; unsigned long flags; } late;
+static struct { int calls, error; char from[300], to[96]; unsigned long flags; } late;
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data) {
     if (from) {
         late.calls++;

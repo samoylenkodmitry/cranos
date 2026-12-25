@@ -330,7 +330,7 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
         state = guest.call("/vm/uefi/status")
         say(f"{seconds} s later the container has {state['memory_copied_mib']} MiB of its own in {state['memory_copies']} copies")
         close_program(guest)
-    # 30 s after the first picture Windows changed less than 400 MiB. With whole pieces of 2 MiB it was 3800 MiB.
+    # 30 s after the first picture Windows changed about 450 MiB. With whole pieces of 2 MiB the container had 3800 MiB.
     assert state["memory_copied_mib"] < 1500, "a container copies much more than it changes"
     assert stored(guest, "?hash=1")["hash"] == before, "a container changed the stored copy"
     say(f"first picture from the early copy {again:.2f} s, from the quiet copy {times[0]:.2f} s and {times[1]:.2f} s, first click {early:.0f} s")

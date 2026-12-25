@@ -2572,6 +2572,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let mut last_error = String::new();
     let mut last_exit_code = 0u64;
     let mut last_rip = 0xFFF0u64;
+    // The last places in the memory of devices that the guest used. A driver that waits forever shows its
+    // device here.
+    let (mut device_places, mut device_uses) = ([0u64; 8], 0usize);
     let mut slice_start_ns = start_ns;
     let mut cow_budget_configured = false;
     let mut memory_question = None;
@@ -3274,8 +3277,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 Next::StandsStill => {
                     shutdown_reason = String::from(windows_base::STANDS_STILL);
                     kprintln!(
-                        "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}",
-                        hlt_ctrl.is_halted()
+                        "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}, {device_uses} uses of devices, the last ones at {device_places:x?}, interrupt in work: {:x?}, interrupts that wait: {lapic_irr:x?}",
+                        hlt_ctrl.is_halted(),
+                        exec.lapic.highest_isr()
                     );
                     break;
                 }
@@ -4457,6 +4461,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     shutdown_reason = String::from("npf_exec_fault");
                     break;
                 } else {
+                    device_places[device_uses % device_places.len()] = gpa;
+                    device_uses += 1;
                     // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
                     let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
                     let cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };

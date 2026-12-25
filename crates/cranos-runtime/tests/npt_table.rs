@@ -751,7 +751,7 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     unsafe { std::alloc::dealloc(raw, layout) };
 }
 
-/// A program that fills its memory stops six times for a quarter of a piece. Pages that lie alone take little memory.
+/// A program that fills its memory stops ten times for three quarters of a piece. Pages that lie alone take little memory.
 #[test]
 fn a_copy_grows_only_behind_private_pages() {
     use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
@@ -776,7 +776,8 @@ fn a_copy_grows_only_behind_private_pages() {
             step => steps.push(step),
         }
     }
-    assert_eq!(steps, [0..4, 4..8, 8..16, 16..32, 32..64, 64..128].map(Step::Copy));
+    let wanted = [0..4, 4..8, 8..16, 16..32, 32..64, 64..128, 128..192, 192..256, 256..320, 320..384];
+    assert_eq!(steps, wanted.map(Step::Copy));
     // Pages with a place between them, the last page of a piece, and a private page in the way.
     assert_eq!([40, 81, 511].map(|page| write(1, page)), [40..44, 80..84, 508..512].map(Step::Copy));
     assert_eq!(write(1, 72), Step::Copy(72..76));

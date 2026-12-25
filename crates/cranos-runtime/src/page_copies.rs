@@ -38,8 +38,9 @@ impl PageCopies {
     /// The most pages of one copy. A program that fills its memory writes to one page after another, so each
     /// copy behind private pages has as many pages as they are.
     pub const LONGEST: usize = 64;
-    /// A piece with this many private pages becomes one private piece.
-    pub const MANY: usize = 128;
+    /// A piece with more private pages becomes one private piece. The pages that it had stay with the container
+    /// for later copies, so an early join costs memory: with 128 a container of Windows had twice as much.
+    pub const MANY: usize = 384;
 
     pub fn is_private(&self, piece: usize, page: usize) -> bool {
         self.private.get(&piece).is_some_and(|bits| bits[page / 64] >> (page % 64) & 1 != 0)

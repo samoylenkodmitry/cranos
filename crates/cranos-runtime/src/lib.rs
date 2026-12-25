@@ -126,6 +126,7 @@ pub mod pci_passthrough;
 pub mod pit;
 pub mod power_policy;
 pub mod packed_chunk;
+pub mod page_copies;
 pub mod prepare;
 pub mod process;
 pub mod program_note;

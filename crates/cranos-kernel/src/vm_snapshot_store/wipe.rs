@@ -12,7 +12,7 @@
 //! command. The drive ends a command that it has before the next one, so zeros never land on a copy.
 
 use super::save::{self, Output};
-use super::{LOADS, STORE, cancel_prefetch_for, close, write_index};
+use super::{LOADS, STORE, cancel_prefetch_for, changes_after_fault, close, write_index};
 use crate::sync::SpinMutex;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -36,7 +36,8 @@ const TRIES: u64 = 3;
 type Work = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 static RULES: SpinMutex<Rules> = SpinMutex::new(Rules::unknown());
-static WORK: SpinMutex<Option<Work>> = SpinMutex::new(None);
+/// The number of its store, and the work.
+static WORK: SpinMutex<Option<(u64, Work)>> = SpinMutex::new(None);
 /// The number of the store and the end of the zeros in it.
 static WIPED: SpinMutex<(u64, u64)> = SpinMutex::new((u64::MAX, 0));
 /// The store with this number needs no wipe after so many changes.
@@ -105,18 +106,26 @@ pub fn is_due() -> bool {
     due
 }
 
+fn begin() -> Option<(u64, Work)> {
+    let number = STORE.lock().as_ref()?.number;
+    let work: Work = if has_heads() {
+        Box::pin(clear_heads())
+    } else if FAILED.load(Ordering::Relaxed) < TRIES && is_due() {
+        Box::pin(wipe())
+    } else {
+        return None;
+    };
+    Some((number, work))
+}
+
 /// Does one short step. Returns false when it has nothing to do.
 pub(super) fn step() -> bool {
     let work = WORK.lock().take();
-    let mut work = match work {
-        Some(work) => work,
-        None if has_heads() => Box::pin(clear_heads()),
-        None if FAILED.load(Ordering::Relaxed) < TRIES && is_due() => Box::pin(wipe()),
-        None => return false,
-    };
+    let Some((number, mut work)) = work.or_else(begin) else { return false };
     match work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Pending => *WORK.lock() = Some(work),
+        Poll::Pending => *WORK.lock() = Some((number, work)),
         Poll::Ready(Ok(())) => FAILED.store(0, Ordering::Relaxed),
+        Poll::Ready(Err(_)) if changes_after_fault(number).is_none() => {}
         Poll::Ready(Err(error)) => {
             FAILED.fetch_add(1, Ordering::Relaxed);
             crate::kprintln!("[vm-snapshot-store] old memory of a program stays on the disk: {error}");

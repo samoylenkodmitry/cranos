@@ -93,6 +93,8 @@ static OPENED: AtomicBool = AtomicBool::new(false);
 static NO_FILE: AtomicBool = AtomicBool::new(false);
 /// The store starts the storage service at most once.
 static ASKED_SERVICE: AtomicBool = AtomicBool::new(false);
+/// The store closed during a work that is not at its end.
+static LOST: AtomicBool = AtomicBool::new(false);
 const NEVER: u64 = u64::MAX;
 const RETRY: u64 = 1_000_000_000;
 type Opening = Pin<Box<dyn Future<Output = Result<Option<StoreBacking>, &'static str>> + Send>>;
@@ -274,6 +276,22 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
         NEXT_PROBE.store(next, Ordering::Release);
     }
     guard.as_mut()
+}
+
+/// The number of changes of the store after a work on it failed. `None`: the store closed or opens again, for example
+/// after a reset of the disk or for a larger file. This is no fault of the disk, and the work begins again.
+fn changes_after_fault(number: u64) -> Option<u64> {
+    let mut guard = STORE.lock();
+    let store = ensure_store_open(&mut guard);
+    LOST.store(store.is_none(), Ordering::Release);
+    store.filter(|store| store.number == number).map(|store| store.changes)
+}
+
+/// Opens the store again for the work that lost it. A program that starts does this too.
+fn find_lost() {
+    if LOST.load(Ordering::Acquire) && ensure_store_open(&mut STORE.lock()).is_some() {
+        LOST.store(false, Ordering::Release);
+    }
 }
 
 /// Returns `None` without a usable store file. After an error a later try can open it.

@@ -3301,6 +3301,44 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
     }
 }
 
+/// The store can close for a moment and open again. This is no fault, so the work begins again.
+#[test]
+fn a_store_that_opens_again_does_not_end_the_work() {
+    use cranos_runtime::sealed::PREFIX;
+    let opens_again = |steps, by_a_start: bool, in_a_wipe: bool| {
+        // A wipe ends after fewer faults.
+        for _ in 0..4 {
+            while !vm_snapshot_store::prefetch_is_done() || in_a_wipe && vm_snapshot_store::close::open_copies().is_none() {
+                idle(1);
+                pass();
+            }
+            (0..steps).for_each(|_| _ = pass());
+            disk().resets += 1;
+            let mut opened = std::pin::pin!(vm_snapshot_store::opened());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            while by_a_start && opened.as_mut().poll(&mut context).is_pending() {
+                disk().now += 1_000_000;
+                nvme::background::poll();
+            }
+            pass();
+        }
+    };
+    for (steps, by_a_start) in (1..60).step_by(8).flat_map(|steps| [(steps, false), (steps, true)]) {
+        let _lock = boot();
+        first_password();
+        opens_again(steps, by_a_start, false);
+        opens_again(steps, by_a_start, true);
+        all_closed("a store that opened again");
+        assert_eq!((readable_early(), entries().len()), (0, 3), "{steps}");
+        check_early("a store that opened again");
+        // A wipe that lost its store does not stop the later work on the heads.
+        let place = START as usize + slot("later").offset as usize;
+        assert!(vm_snapshot_store::delete_slot("later"));
+        work("the head");
+        assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+    }
+}
+
 #[test]
 fn a_removal_of_the_password_ends_the_work() {
     for steps in (0..60).step_by(6) {

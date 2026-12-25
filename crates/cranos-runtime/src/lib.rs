@@ -80,6 +80,7 @@ pub mod vr_bus;
 pub mod vr_presentation;
 pub mod vr_spatial_workspace;
 pub mod vtx_ept;
+pub mod vtx_mmio;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;
 pub mod warm_handoff_quiesce;

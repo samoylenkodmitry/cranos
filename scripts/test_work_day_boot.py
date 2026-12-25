@@ -457,32 +457,16 @@ def installs(p):
 
 
 def restart_with_question(p, entry):
-    """The first question of a program is open. The person restarts, then closes the program by its red button."""
+    """The first question of a program is open. The restart keeps the program, so it waits for nobody."""
     steps, d, boots = p.steps, p.d, p.log.read_text(errors="replace").count(READY)
-    surface = p.start(entry)
+    p.start(entry)
     steps.picture("first question")
     d.press(tag="bar:system")
     d.press(tag="menu:restart")
     d.press(tag="restart:confirm")
     began = time.monotonic()
-
-    def started():
-        return p.log.read_text(errors="replace").count(READY) > boots
-
-    def ended_or_waits():
-        return started() or d.controls(tag="session-end:anyway")
-
-    wait_for("restart or a message about the program", ended_or_waits, 30)
-    if not started():
-        steps.note(f"after {time.monotonic() - began:.0f} s: {[text for text in p.labels() if entry['label'] in text]}")
-        steps.picture("the restart waits")
-        p.front(surface)
-        d.press(tag="window:close", owner="desktop:guest")
-        time.sleep(2)
-        if not started():
-            steps.picture("after the red button")
     try:
-        wait_for("restart after the red button", started, 40, 0.5)
+        wait_for("restart", lambda: p.log.read_text(errors="replace").count(READY) > boots, 40, 0.5)
     except AssertionError:
         waits = [text for text in p.labels() if entry["label"] in text]
         surfaces_left = len(p.sessions())
@@ -490,6 +474,7 @@ def restart_with_question(p, entry):
         for left in p.sessions():
             d.post("/desktop", dict(action="close", app="guest", surface_id=left))
         raise AssertionError(f"no restart, programs: {surfaces_left}, the screen says {waits}") from None
+    steps.number("restart with an open question", round(time.monotonic() - began, 1), "s")
     wait_for("desktop", lambda: d.get("/desktop"), 90, 0.5)
     d.client.post_json("/storage/service/start", {}, timeout=60)
     wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)

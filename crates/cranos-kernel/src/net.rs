@@ -4091,6 +4091,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/usb/net/status" {
             let body = format!("{}\n", crate::net::usb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/usb/policy/status" {
+            let body = crate::usb_device_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/usb/policy/selftest" {
+            match crate::usb_device_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/adb/status" {
             let body = format!("{}\n", crate::adb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

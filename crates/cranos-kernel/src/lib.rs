@@ -62,6 +62,7 @@ mod fields;
 mod file_claim;
 mod file_ops;
 mod files_ui;
+mod flight_recorder;
 mod forensics;
 mod gdt;
 mod gpu_bridge;

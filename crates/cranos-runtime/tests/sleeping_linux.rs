@@ -181,6 +181,8 @@ fn a_volume_of_a_silent_disk_opens_later_with_no_more_rights() {
         part.byte_start += if vol == "ntfs0" { 2 << 30 } else { 0 };
         assert!(table.register_partition(part));
     }
+    // The disk of `vol0` never answered before. Its next volume takes no name of another one.
+    assert_eq!((table.free_name(FsKind::Ext4), table.free_name(FsKind::Vfat)), ("vol2".into(), "vfat0".into()));
     table.note_silence(1);
     let (generation, slots) = table.claim_partitions_for_service(|_| true);
     // Nobody looked at the NTFS volume yet.

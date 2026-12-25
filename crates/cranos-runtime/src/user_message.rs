@@ -36,9 +36,10 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     } else if let Some(disk) = between(stripped, "The disk ", " gives no answer") {
         let disk = sanitize_short(disk, MAX_DISK_CHARS, "with its files");
         format!("{name} cannot start: the disk {disk} gives no answer. Try again later.")
-    } else if let Some(disk) = between(stripped, "The disk ", " gave no answer yet") {
-        let disk = sanitize_short(disk, MAX_DISK_CHARS, "");
-        format!("{name} cannot start: CranOS only reads the disks, because {disk} gives no answer.")
+    } else if stripped.contains(" gave no answer yet") {
+        let disk = between(stripped, "The disk ", " gave no answer yet").unwrap_or_default();
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");
+        format!("{name} cannot start: {disk} gives no answer. CranOS only reads now.")
     } else if stripped.starts_with(crate::sleeping_linux::ASLEEP) {
         format!("{name} cannot start: Linux is asleep on the disk. Start Linux and shut it down.")
     } else if lower.contains("restarts or shuts down") {

@@ -530,59 +530,30 @@ pub fn refresh_partitions() {
 
 /// Registers the new partitions in the [`StorageLeaseTable`] and keeps the rest of the looks there.
 fn take_looks(looks: Vec<DiskLook>) {
-    let mut next_idx = [0usize; 9];
-    let fs_slot = |fs: FsKind| -> usize {
-        match fs {
-            FsKind::Ext4 => 0,
-            FsKind::Ntfs => 1,
-            FsKind::Btrfs => 2,
-            FsKind::Xfs => 3,
-            FsKind::Exfat => 4,
-            FsKind::Vfat => 5,
-            FsKind::F2fs => 6,
-            FsKind::Iso9660 => 7,
-            FsKind::Unknown => 8,
-        }
-    };
-
-    let mut discovered = Vec::new();
+    let mut guard = LEASES.lock();
     for look in &looks {
         let disk_idx = look.disk;
         let Some(info) = crate::block::disk_info(disk_idx) else {
             continue;
         };
         let writable_backing = crate::block::is_writable(disk_idx);
-        for (p, probe) in &look.parts {
-            let fs = probe.kind();
-            if fs == FsKind::Unknown {
-                continue;
-            }
-            let vol_name = if p.is_esp {
-                String::from("esp0")
-            } else {
-                let s = fs_slot(fs);
-                let num = next_idx[s];
-                next_idx[s] += 1;
-                format!("{}{num}", fs.vol_prefix())
-            };
-            discovered.push(PartitionDesc {
+        for (p, probe) in look.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
+            let fs_kind = probe.kind();
+            // The table keeps the name of a known partition. A disk that answers late gets the next names.
+            let vol_name = if p.is_esp { String::from("esp0") } else { guard.free_name(fs_kind) };
+            let _ = guard.register_partition(PartitionDesc {
                 vol_name,
                 disk_idx,
                 part_num: p.part_num,
                 byte_start: p.byte_start,
                 byte_len: p.byte_len,
                 sector_size: info.sector_size,
-                fs_kind: fs,
+                fs_kind,
                 is_esp: p.is_esp,
                 writable_backing,
                 volume_id: probe.volume_id().to_vec(),
             });
         }
-    }
-
-    let mut guard = LEASES.lock();
-    for desc in discovered {
-        let _ = guard.register_partition(desc);
     }
     for look in looks {
         for (vol, state) in guard.looked_at(look.disk, look.memory, &look.windows) {
@@ -593,8 +564,8 @@ fn take_looks(looks: Vec<DiskLook>) {
 
 /// The name that a person knows, for example the model of a drive.
 fn disk_name(disk: usize) -> String {
-    let model = nvme::disk_info(disk).map(|info| info.model);
-    model.or_else(|| crate::block::disk_info(disk).map(|info| info.name)).unwrap_or_else(|| format!("{disk}"))
+    let model = nvme::disk_info(disk).map(|info| String::from(info.model.trim()));
+    model.filter(|model| !model.is_empty()).unwrap_or_else(|| format!("number {}", disk + 1))
 }
 
 /// Decides if the service may write, after the looks at the disks.
@@ -1031,12 +1002,12 @@ impl Service {
             return;
         }
         self.late_ns.store(now + LATE_NS, Ordering::Relaxed);
-        // An older STORAGE.CPO mounts nothing after its start.
-        if !self.opens_volumes.load(Ordering::Acquire) {
-            return;
-        }
-        let answers = self.disks.late().find(|&(_, disk)| !nvme::is_silent(disk));
-        if let Some((_, disk)) = answers {
+        let unknown = match LEASES.lock().linux {
+            Linux::Unknown(disk) => Some(disk),
+            _ => None,
+        };
+        let mut disks = unknown.into_iter().chain(self.disks.late().map(|(_, disk)| disk));
+        if let Some(disk) = disks.find(|&disk| !nvme::is_silent(disk)) {
             *late = Some(Box::pin(self.open_late(self.generation(), disk)));
         }
     }
@@ -1048,8 +1019,16 @@ impl Service {
         if self.generation() != generation {
             return;
         }
+        let was_open = !LEASES.lock().linux.may_sleep();
         take_looks(vec![look]);
         look_for_linux();
+        if !was_open && !LEASES.lock().linux.may_sleep() {
+            return self.start_again(generation).await;
+        }
+        // An older STORAGE.CPO mounts nothing after its start.
+        if !self.opens_volumes.load(Ordering::Acquire) {
+            return;
+        }
         let slots: Vec<usize> = self.disks.late().filter(|(_, of)| *of == disk).map(|(slot, _)| slot).collect();
         for slot in slots {
             let Some((vol, serial)) = LEASES.lock().open_late(generation, slot) else { continue };
@@ -1083,6 +1062,22 @@ impl Service {
         // The launcher can show the programs of this disk.
         crate::disk_look::start();
         crate::program_icons::retry();
+    }
+
+    /// No Linux sleeps on the disks, but the service got all volumes only for reading. It ends and starts
+    /// again with all rights. It has no changes to save.
+    async fn start_again(&self, generation: u64) {
+        crate::kprintln!("[storage] all disks answered. The service starts again and can write.");
+        if let Err(why) = self.eject_later().await {
+            crate::kprintln!("[storage] no new start: {why}");
+            return;
+        }
+        while self.generation() == generation {
+            cranos_runtime::checkpoint().await;
+        }
+        let now = crate::cpu::now_nanos();
+        self.back_until_ns.store(now.saturating_add(RESTART_NS), Ordering::Release);
+        self.restart_ns.store(now, Ordering::Release);
     }
 
     /// Opens the volumes of a new service after its answers to the open claims.

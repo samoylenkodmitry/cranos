@@ -103,7 +103,7 @@ mod read_later {
 }
 
 mod storage_bridge {
-    use super::{Poll, RpcTicket, StorageRpcBroker, VfsMessage, partition, rpc::RpcMailbox, world};
+    use super::{Poll, RpcTicket, StorageRpcBroker, VfsMessage, rpc::RpcMailbox, world};
     use crate::sync::SpinMutex;
     use cranos_runtime::storage_service::StorageLeaseTable;
     pub static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());

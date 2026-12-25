@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #define STORAGE_ROOT "parts"
+#define SERIALS "serials"
 #define main service_main
 #include <fcntl.h>
 #include <sys/types.h>
@@ -669,7 +670,16 @@ static long tell_pages(int fd, ...) {
     pages[0] = told.pages;
     return 0;
 }
+static struct { int calls, error; char from[32], to[32]; unsigned long flags; } late;
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data) {
+    if (from) {
+        late.calls++;
+        late.flags = flags;
+        snprintf(late.from, sizeof(late.from), "%s", from);
+        snprintf(late.to, sizeof(late.to), "%s", to);
+        errno = late.error;
+        return late.error ? -1 : 0;
+    }
     assert(!from && !fs && !data && strcmp(to, "parts/vol0") == 0);
     assert((flags & (MS_REMOUNT | MS_RDONLY)) == (MS_REMOUNT | MS_RDONLY));
     told.remounts++;
@@ -859,6 +869,48 @@ static void opens(int error) {
     __atomic_store_n(&disk.closed, 0, __ATOMIC_SEQ_CST);
 }
 
+static int opens_volume(const char *serial, uint32_t *rw) {
+    size_t len = strlen(serial);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_OPEN_VOLUME);
+    wr_u32(buf + 20, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, serial, len);
+    handle_rpc(buf);
+    *rw = rd_u32(buf + 24);
+    return (int16_t)rd_u16(buf + 6);
+}
+
+/* A disk gave no answer at the start of the service. It answers now. */
+static void test_late_volume(void) {
+    uint32_t rw = 9;
+    memset(g_parts, 0, sizeof(g_parts));
+    g_part_count = 0;
+    assert(mkdir("serials", 0755) == 0 && mkdir("serials/vda", 0755) == 0 && mkdir("serials/vdb", 0755) == 0);
+    put("serials/vda/serial", "p0:vol0:ext4:rw");
+    put("serials/vdb/serial", "p1:vol1:ext4:rw");
+
+    /* The disk still fails. The volume stays closed. */
+    late.error = EIO;
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == -EIO && rw == 0 && g_part_count == 0 && late.calls > 1);
+    late.error = 0;
+    late.calls = 0;
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == 0 && rw == 1 && g_part_count == 1 && late.calls == 1);
+    assert(strcmp(late.from, "/dev/vdb") == 0 && strcmp(late.to, "parts/vol1") == 0 && !(late.flags & MS_RDONLY));
+    assert(strcmp(g_parts[0].vol, "vol1") == 0);
+    /* The desktop did not get the answer. */
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == 0 && rw == 1 && g_part_count == 1 && late.calls == 1);
+
+    /* A Linux sleeps there. The disk of the guest still has the old text. */
+    assert(opens_volume("p0:vol0:ext4:ro", &rw) == 0 && rw == 0 && g_part_count == 2);
+    assert(strcmp(late.from, "/dev/vda") == 0 && (late.flags & MS_RDONLY));
+
+    const char *wrong[] = {"", "p", "p2:vol2:ext4:rw", "p0:vol2:ext4:rw", "p0:vol2",
+                           "p0:a-volume-with-a-name-that-is-longer-than-the-text-of-a-disk:ext4:rw"};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) assert(opens_volume(wrong[i], &rw) < 0 && rw == 0);
+    assert(g_part_count == 2);
+}
+
 /* A program ended. The disk gets its files while the other programs work on. */
 static void test_volume_sync(void) {
     const char *names[] = {"vol0", "vol1"};
@@ -998,6 +1050,7 @@ int main(void) {
     test_sums("ext4");
     test_sums("ntfs3");
     test_claims();
+    test_late_volume();
     test_volume_sync();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */

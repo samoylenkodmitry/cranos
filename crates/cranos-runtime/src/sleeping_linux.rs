@@ -6,11 +6,11 @@ use alloc::string::String;
 /// The person reads this text.
 pub const ASLEEP: &str = "Linux is asleep on this disk. Start it and shut it down, then CranOS can write here.";
 
-const NO_LOOK: &str = "A disk gave no answer yet, and a Linux can sleep there. CranOS only reads the disks.";
+const NO_LOOK: &str = "A disk gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.";
 
 /// The same for a disk that never answered. `disk` is its name.
 pub fn unknown(disk: &str) -> String {
-    format!("The disk {disk} gave no answer yet, and a Linux can sleep there. CranOS only reads the disks. When the disk answers, eject the disks and try again.")
+    format!("The disk {disk} gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.")
 }
 
 const PAGE: usize = 4096;

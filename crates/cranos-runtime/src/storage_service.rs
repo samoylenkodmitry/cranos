@@ -522,6 +522,13 @@ impl StorageLeaseTable {
         self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
     }
 
+    /// The first name that no volume of this file system has.
+    pub fn free_name(&self, kind: FsKind) -> String {
+        let name = |number: usize| format!("{}{number}", kind.vol_prefix());
+        let is_free = |name: &String| self.entries.iter().all(|entry| entry.desc.vol_name != *name);
+        (0..).map(name).find(is_free).unwrap_or_default()
+    }
+
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
     pub fn register_partition(&mut self, desc: PartitionDesc) -> bool {
         if desc.vol_name.is_empty()

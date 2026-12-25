@@ -3110,6 +3110,30 @@ fn work(at: &str) {
     }
 }
 
+/// A save ends the work at each step, and it begins again. A key that closes two different texts would open both.
+#[test]
+fn a_new_try_to_close_an_older_copy_takes_another_key() {
+    let _lock = boot();
+    first_password();
+    disk().heads.clear();
+    for steps in 1.. {
+        // A program closes and ends the work.
+        save("mine", 9).unwrap();
+        if !(0..steps).all(|_| pass()) {
+            break;
+        }
+        assert!(steps < 1000, "the work does not end");
+    }
+    all_closed("many tries");
+    let mut heads = std::mem::take(&mut disk().heads);
+    // The wipe writes zeros.
+    heads.retain(|head| *head != [0; 32]);
+    let different: std::collections::HashSet<_> = heads.iter().collect();
+    assert!(heads.len() > 2 * EARLY.len(), "no try reached the disk before the last one: {}", heads.len());
+    assert_eq!(different.len(), heads.len(), "two tries have the same bytes on the disk");
+    check_early("many tries");
+}
+
 #[test]
 fn an_older_copy_without_a_free_place_waits_for_one() {
     let _lock = boot();

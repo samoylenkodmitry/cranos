@@ -131,6 +131,7 @@ pub mod serial_fifo;
 pub mod service;
 pub mod service_log;
 pub mod session_end;
+pub mod shader_handles;
 pub mod silence;
 pub mod sleeping_linux;
 pub mod snapshot_store_init;

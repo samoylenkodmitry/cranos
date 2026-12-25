@@ -191,6 +191,48 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_device_probe (PCI config + BAR0 MMIO + IOAPIC/LAPIC/PIT IRQs).
+            dev_code, raw_dev = client.post_json("/vm/vtx_device_probe", {})
+            dev_resp = json.loads(raw_dev)
+            print(
+                f"POST /vm/vtx_device_probe -> HTTP {dev_code}: {json.dumps(dev_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert dev_code == 200, (dev_code, dev_resp)
+                assert dev_resp["supported"] is True, dev_resp
+                assert dev_resp["ok"] is True, dev_resp
+                assert dev_resp["pci_vendor_device"] == 0x00101B36, dev_resp
+                assert dev_resp["pci_bar0"] == 0xC2000000, dev_resp
+                assert dev_resp["bar0_xor_readback"] == (0x13572468 ^ 0x5A5AA5A5), dev_resp
+                assert dev_resp["pci_irq_count"] == 1, dev_resp
+                assert dev_resp["lapic_timer_irq_count"] == 1, dev_resp
+                assert dev_resp["pit_irq_count"] == 1, dev_resp
+                assert dev_resp["lapic_eois"] >= 3, dev_resp
+                assert dev_resp["device_snapshot_crc_ok"] is True, dev_resp
+                assert dev_resp["halted"] is True, dev_resp
+                assert dev_resp["arena_bytes_after"] == 0, dev_resp
+                print(
+                    f"PASS Intel VT-x multi-device bus probe: "
+                    f"pci=0x{dev_resp['pci_vendor_device']:08x} bar0=0x{dev_resp['pci_bar0']:08x} "
+                    f"irqs=(pci={dev_resp['pci_irq_count']},lapic={dev_resp['lapic_timer_irq_count']},"
+                    f"pit={dev_resp['pit_irq_count']}) eois={dev_resp['lapic_eois']} "
+                    f"snap={dev_resp['device_snapshot_bytes']}B vpid={dev_resp['vpid']}",
+                    flush=True,
+                )
+            else:
+                assert dev_code == 501, (dev_code, dev_resp)
+                assert dev_resp["supported"] is False, dev_resp
+                assert dev_resp["ok"] is False, dev_resp
+                assert isinstance(dev_resp["error"], str) and dev_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), dev_resp
+                print(
+                    f"PASS Intel VT-x device probe non-VMX graceful fallback (HTTP 501): "
+                    f"{dev_resp['error']}",
+                    flush=True,
+                )
+
             # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
             linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
             linux_resp = json.loads(raw_linux)

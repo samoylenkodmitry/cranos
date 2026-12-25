@@ -79,6 +79,7 @@ mod hwids;
 mod idt;
 mod i2c_hid;
 mod input;
+mod input_device_policy;
 mod guest_requests;
 mod guest_room;
 mod intents;

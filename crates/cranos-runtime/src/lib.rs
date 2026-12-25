@@ -109,6 +109,7 @@ pub mod home_volume;
 pub mod hotkeys;
 pub mod idle;
 pub mod image_lease;
+pub mod input_device_policy;
 pub mod installer;
 pub mod intent;
 pub mod interactive;

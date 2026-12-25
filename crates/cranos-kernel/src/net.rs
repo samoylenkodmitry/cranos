@@ -3017,6 +3017,17 @@ impl NetStack {
             c.waits_for_change = None;
             self.api_requests_served += 1;
             self.pump_tx(conn_idx);
+        } else if method == "GET" && path_base == "/input/policy/status" {
+            let body = crate::input_device_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/input/policy/selftest" {
+            let (ok, body) = crate::input_device_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "POST" && path_base == "/input" {
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {

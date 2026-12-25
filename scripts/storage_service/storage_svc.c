@@ -99,7 +99,7 @@
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
-/* OP_REPLACE: the answer can come before the disk has the new content. */
+/* OP_REPLACE: the answer can come before a flush of the disk. */
 #define REPLACE_LATER 2U
 
 #define MAX_PARTS 16
@@ -331,7 +331,11 @@ static void take_folder_owner(const struct place *p) {
 
 /* Gives the document `to` the complete content of the file `from`. The document has its old or its
  * new content at every moment, also after a power loss. It keeps its owner and its permissions.
- * `later`: ext4 writes the content of the new file before it changes the name, so nobody waits here.
+ * `later`: the answer does not wait for a flush of the disk. The service writes the content before it
+ * changes the name. ext4 then puts the size and the blocks of the file into its journal not later than
+ * the name, and a commit of the journal flushes the disk. ext4 alone does not promise this order. Its
+ * early write at a rename starts only when the name exists, and nobody waits for its end. Another file
+ * system gets an fsync. An exchange with the old content gets one too.
  * `*kept` tells if the old content now has the name of `from`. Returns 0 or an errno. */
 static int replace_document(const struct place *from, const struct place *to, int keep_old, int later, int *kept) {
     *kept = 0;
@@ -359,9 +363,10 @@ static int replace_document(const struct place *from, const struct place *to, in
         keep_old = 0;
     }
     struct statfs volume;
-    later = later && fstatfs(fd, &volume) == 0 && volume.f_type == EXT4_SUPER_MAGIC;
+    later = later && !keep_old && fstatfs(fd, &volume) == 0 && volume.f_type == EXT4_SUPER_MAGIC;
     /* A full disk can show only now. The new name must not come before the content. */
-    if (error == 0 && !later && fsync(fd) != 0) error = errno;
+    if (error == 0 && (later ? sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE_AND_WAIT) : fsync(fd)) != 0)
+        error = errno;
     close(fd);
     if (error != 0) return error;
     if (keep_old && renameat2(from->dir, from->name, to->dir, to->name, RENAME_EXCHANGE) == 0) {

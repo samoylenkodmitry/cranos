@@ -34,9 +34,11 @@ static int wait_for_disk(int fd);
 /* The test counts the waits for one file and tells the kind of the volume. */
 struct statfs;
 static int wait_for_file(int fd);
+static int write_content(int fd, off_t from, off_t bytes, unsigned flags);
 static int tell_volume(int fd, struct statfs *volume);
 #define fsync wait_for_file
 #define fstatfs tell_volume
+#define sync_file_range write_content
 /* The test gives the answers of the desktop. */
 static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define vmcall2 ask_desktop
@@ -48,6 +50,7 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #undef syncfs
 #undef fsync
 #undef fstatfs
+#undef sync_file_range
 #undef vmcall2
 #undef syscall
 #undef ioctl
@@ -150,11 +153,19 @@ static mode_t mode_of(const char *path) {
     return st.st_mode & 07777;
 }
 
-static int file_waits;
+static int file_waits, content_writes, content_error;
 static long volume_kind = EXT4_SUPER_MAGIC;
 static int wait_for_file(int fd) {
     file_waits++;
     return fsync(fd);
+}
+static int write_content(int fd, off_t from, off_t bytes, unsigned flags) {
+    /* The old file still has its name at this moment. */
+    assert(from == 0 && bytes == 0 && flags == SYNC_FILE_RANGE_WRITE_AND_WAIT);
+    assert(access("parts" HOME "/.new", F_OK) == 0);
+    content_writes++;
+    errno = content_error;
+    return content_error ? -1 : sync_file_range(fd, from, bytes, flags);
 }
 static int tell_volume(int fd, struct statfs *volume) {
     int status = fstatfs(fd, volume);
@@ -162,22 +173,34 @@ static int tell_volume(int fd, struct statfs *volume) {
     return status;
 }
 
-/* Only ext4 writes the content of a new file before its new name. */
+/* The content comes before the name in each case. Only a replace on ext4 needs no flush for that. */
 static void test_replace_later(void) {
-    const struct { uint32_t flags; long kind; int waits; } cases[] = {
-        {REPLACE_LATER, EXT4_SUPER_MAGIC, 0}, {REPLACE_LATER, MSDOS_SUPER_MAGIC, 2}, {0, EXT4_SUPER_MAGIC, 2}};
-    for (int i = 0; i < 3; i++) {
+    const struct { uint32_t flags; long kind; int writes, waits; } cases[] = {
+        {REPLACE_LATER, EXT4_SUPER_MAGIC, 1, 0},
+        {REPLACE_LATER, MSDOS_SUPER_MAGIC, 0, 2},
+        {REPLACE_LATER | REPLACE_KEEP_OLD, EXT4_SUPER_MAGIC, 0, 2},
+        {0, EXT4_SUPER_MAGIC, 0, 2}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         put("parts" HOME "/letter", "old");
         put("parts" HOME "/.new", "new text");
         assert(chmod("parts" HOME "/letter", 0600) == 0);
-        file_waits = 0;
+        file_waits = content_writes = 0;
         volume_kind = cases[i].kind;
-        assert(replaces(HOME "/.new", HOME "/letter", cases[i].flags) == 0 && file_waits == cases[i].waits);
+        assert(replaces(HOME "/.new", HOME "/letter", cases[i].flags) == 0);
+        assert(file_waits == cases[i].waits && content_writes == cases[i].writes);
         assert(holds("parts" HOME "/letter", "new text") && mode_of("parts" HOME "/letter") == 0600);
+        if (cases[i].flags & REPLACE_KEEP_OLD) assert(holds("parts" HOME "/.new", "old") && unlink("parts" HOME "/.new") == 0);
         assert(access("parts" HOME "/.new", F_OK) != 0);
     }
     volume_kind = EXT4_SUPER_MAGIC;
+    /* A failed write changes no name. A new name needs the content first too. */
+    put("parts" HOME "/.new", "lost");
+    content_error = EIO;
+    assert(replaces(HOME "/.new", HOME "/letter", REPLACE_LATER) == -EIO && holds("parts" HOME "/letter", "new text"));
+    content_error = content_writes = 0;
     assert(unlink("parts" HOME "/letter") == 0);
+    assert(replaces(HOME "/.new", HOME "/letter", REPLACE_LATER) == 0 && content_writes == 1);
+    assert(holds("parts" HOME "/letter", "lost") && unlink("parts" HOME "/letter") == 0);
     owned.calls = 0;
 }
 

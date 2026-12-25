@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 import random
-import shutil
 import socket
 import struct
 import threading
@@ -48,6 +47,8 @@ class FaultDisk:
         self.open.set()
         # The request that waits for this event.
         self.held = None
+        # The disk calls this after each flush and before its answer. Its image then has what a loss of power leaves.
+        self.after_flush = None
         self.width = width
         # The reads that the disk works on, and their greatest number.
         self.reads = 0
@@ -82,11 +83,6 @@ class FaultDisk:
             self.writable = not lost
             self.cache, self.newest = [], {}
         return lost
-
-    def after_power_cut(self, path):
-        """Write the content after a loss of power at this moment to a file. The disk goes on."""
-        with self.lock:
-            shutil.copyfile(self.image.name, path)
 
     def close(self):
         self.server.close()
@@ -182,6 +178,8 @@ class FaultDisk:
                     self.open.wait()
                     self.held = None
                 error, payload = self._serve(kind, offset, length, data)
+                if kind == FLUSH and not error and self.after_flush:
+                    self.after_flush()
                 with sending:
                     sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):

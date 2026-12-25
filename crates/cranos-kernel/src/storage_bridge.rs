@@ -2217,8 +2217,8 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
     }
 }
 
-/// Writes a whole text file. The path has its old or its new text at every moment, also after a loss of power. On ext4
-/// the answer can come before the disk has the text. A failure leaves the old text.
+/// Writes a whole text file. After a failure or a loss of power the path has its old or its new text. A new path has
+/// its whole text, or it does not exist. On ext4 a loss of power soon after the answer can bring the old state back.
 pub async fn write_text(path: String, text: String) -> Result<String, String> {
     let (vol, file, _) = parse_live_service_target(&path)
         .ok_or("path is not on a partition mounted by storage-service")?;

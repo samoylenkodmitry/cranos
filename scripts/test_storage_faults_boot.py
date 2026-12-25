@@ -6,8 +6,8 @@ that for every page of every frame. The second boot stops the guest while CranOS
 The third boot uses a disk with a write cache. The disk loses the cache after CranOS reports a clean
 stop. In the fourth boot the disk reports an error for each flush, and the stop must report it. In
 the fifth boot the disk writes so slowly that the stop gets no answer in time. The power goes away
-when the storage guest has ended. The case `text` cuts the power at several moments after a new text
-of a file, and it writes on a full volume.
+when the storage guest has ended. The case `text` looks at the disk after each flush, writes new texts and
+fills the volume.
 
 The host needs KVM with nested AMD SVM and a C compiler with a static libc. Pass the CranOS guest
 kernel. Its virtio_mmio driver is built in.
@@ -137,25 +137,48 @@ def lose_power(client, disk):
 
 def write_again(client, disk):
     """A file has its old or its new text after a loss of power and after a failed write."""
-    path, old, new = "/vol0/kept", "an old line\n" * 500, "a new line\n" * 3000
-    start(client)
-    assert vfs(client, "write", path, old)["ok"]
-    restart(client)
-    reply = vfs(client, "write", path, new)
-    assert reply["ok"] and reply["written"] == len(new), reply
-    began, found, copy = time.monotonic(), [], Path(disk.image.name).with_name("after.img")
-    for moment in (0, 0.5, 1, 1.5, 2, 3, 5, 8):
-        time.sleep(max(0, began + moment - time.monotonic()))
-        disk.after_power_cut(copy)
-        # Linux repeats the journal at its next start.
-        done = subprocess.run(["e2fsck", "-fy", f"{copy}?offset=1048576"], capture_output=True, text=True)
-        assert done.returncode in (0, 1), done.stdout
-        text = read_ext4(copy, "/kept")
-        found.append({old: "old", new: "new"}.get(text, f"{len(text)} bytes"))
-    copy.unlink()
-    print(f"  the text after a loss of power at 0 to 8 s: {', '.join(found)}", flush=True)
-    assert set(found) <= {"old", "new"} and found[-1] == "new", found
+    path, texts, states = "/vol0/kept", ["an old line\n" * 500], []
+    copy = Path(disk.image.name).with_name("after.img")
 
+    def look():
+        """Look at the files after a loss of power at this moment. Linux repeats the journal at its next start."""
+        shutil.copyfile(disk.image.name, copy)
+        done = subprocess.run(["e2fsck", "-fy", f"{copy}?offset=1048576"], capture_output=True, text=True)
+        names = debugfs(copy, "ls -p /", "-c")
+        found = {name: read_ext4(copy, f"/{name}") for name in ("kept", *(f"new-{n}" for n in range(1, len(texts))))
+                 if f"/{name}/" in names}
+        states.append((done.returncode, found))
+
+    start(client)
+    assert vfs(client, "write", path, texts[0])["ok"]
+    restart(client)
+    # A commit of the journal then often comes while the content is on its way.
+    disk.slow, disk.after_flush = {"write": 0.3}, look
+    for n in range(1, 11):
+        texts.append(f"line of text {n}\n" * 3000)
+        for name in (path, f"/vol0/new-{n}"):
+            reply = vfs(client, "write", name, texts[n])
+            assert reply["ok"] and reply["written"] == len(texts[n]), reply
+        time.sleep(n * 0.17 % 1)
+    deadline = time.monotonic() + 20
+    while not states or states[-1][1].get("kept") != texts[-1] or f"new-{n}" not in states[-1][1]:
+        assert time.monotonic() < deadline, f"the last text is not on the disk after 20 s, {len(states)} flushes"
+        time.sleep(0.2)
+    disk.slow, disk.after_flush = {}, None
+    copy.unlink()
+    wrong = [f"flush {at}: e2fsck {code}" for at, (code, _) in enumerate(states) if code not in (0, 1)]
+    for at, (_, found) in enumerate(states):
+        for name, text in found.items():
+            whole = text in texts if name == "kept" else text == texts[int(name[4:])]
+            if not whole:
+                wrong.append(f"flush {at}: {name} has {len(text)} bytes, {text.count(chr(0))} of them are zeros")
+        if "kept" not in found:
+            wrong.append(f"flush {at}: kept is gone")
+    seen = len({found.get("kept") for _, found in states})
+    print(f"  a loss of power after each of {len(states)} flushes shows {seen} texts, {len(wrong)} wrong", flush=True)
+    assert not wrong and seen > 3, (seen, wrong[:12])
+
+    old, new = texts[0], texts[-1]
     reply = vfs(client, "write", path, "x" * (1 << 20))
     print(f"  a text of 1 MiB: {reply}", flush=True)
     assert not reply["ok"] and vfs(client, "read", path)["text"] == new, reply

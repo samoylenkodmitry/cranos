@@ -138,6 +138,7 @@ pub mod read_blocks;
 pub mod read_later;
 pub mod registry;
 pub mod render;
+pub mod resource_quota;
 pub mod saved_apps;
 pub mod scheduler;
 pub mod sealed;

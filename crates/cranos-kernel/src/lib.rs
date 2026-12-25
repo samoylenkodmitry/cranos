@@ -117,6 +117,7 @@ mod persist;
 mod power;
 mod prepare;
 mod ps2;
+mod resource_quota;
 mod ring0;
 mod s3_sleep;
 mod svm;

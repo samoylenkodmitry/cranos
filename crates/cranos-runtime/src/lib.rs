@@ -158,6 +158,7 @@ pub mod notices;
 pub mod npt_plan;
 pub mod nvme_recovery;
 pub mod pci_passthrough;
+pub mod perf_profiler_policy;
 pub mod pit;
 pub mod power_policy;
 pub mod old_memory;

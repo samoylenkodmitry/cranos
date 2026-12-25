@@ -2527,6 +2527,17 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/diagnostics/profiler/status" {
+            let body = crate::perf_profiler_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/diagnostics/profiler/selftest" {
+            match crate::perf_profiler_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/capture.pcap" {
             let ms = query_param(path, "ms")
                 .and_then(|s| s.parse::<u64>().ok())

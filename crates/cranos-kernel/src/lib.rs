@@ -138,6 +138,7 @@ mod pal;
 mod pass_time;
 mod pci;
 mod pci_passthrough;
+mod perf_profiler_policy;
 mod persist;
 mod power;
 mod prepare;

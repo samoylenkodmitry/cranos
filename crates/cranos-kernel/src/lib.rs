@@ -184,6 +184,7 @@ mod interactive;
 mod app_window;
 mod applications;
 mod frame_pacer;
+mod notification_dnd_policy;
 mod native;
 mod private_volume;
 mod guest_volume;

@@ -154,6 +154,7 @@ pub mod net_driver_sdk;
 pub mod net_iface;
 pub mod net_route_policy;
 pub mod net_tasks;
+pub mod notification_dnd_policy;
 pub mod notices;
 pub mod npt_plan;
 pub mod nvme_recovery;

@@ -5196,6 +5196,12 @@ impl NetStack {
         } else if method == "POST" && path_base == "/desktop/workspace/selftest" {
             let body = crate::workspace_window_policy::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/desktop/dnd/policy" {
+            let body = crate::notification_dnd_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/dnd/selftest" {
+            let body = crate::notification_dnd_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

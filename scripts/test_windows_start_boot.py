@@ -224,7 +224,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     reply = guest.call("/vm/uefi/launch_app", {
         "exe": PROGRAM, "label": "Editor", "disk": f"disk:{disk}", "network": "agent"})
     assert reply.get("ok"), reply
-    stored, told = 0.0, 0.0
+    stored, told, steps = 0.0, 0.0, {}
     while True:
         state = guest.call("/vm/uefi/status")
         agent, now = state["win_agent"], time.monotonic() - guest.begin
@@ -232,6 +232,10 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
             stored = stored or now
         else:
             assert state["windows"] in ("nothing", "prepares"), state["windows"]
+        if state["started_from"] == "copy":
+            for step in ("connected", "launches_sent", "launches_succeeded", "mapped_windows", "frames_decoded"):
+                if agent[step]:
+                    steps.setdefault(step, now)
         if state["started_from"] == "copy" and agent["mapped_windows"] and agent["frames_decoded"]:
             break
         assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
@@ -249,6 +253,11 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
         f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
+    say("steps after the click: " + ", ".join(f"{step} {at:.2f} s" for step, at in steps.items()))
+    if state["elapsed_ms"]:
+        rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
+        say(f"the processor of Windows worked {100 - rests:.0f} % of {state['elapsed_ms'] / 1000:.1f} s, "
+            f"{state['nvme_read_us'] / 1e6:.2f} s of it for {state['nvme_reads']} reads of the disk")
     return state | {"picture_s": now}
 
 
@@ -257,12 +266,27 @@ def stored(guest: Guest) -> dict:
 
 
 def close_program(guest: Guest) -> None:
-    guest.call("/input", {"type": "key", "code": "F4", "alt": True})
-    end = time.monotonic() + 30
-    while guest.call("/vm/uefi/status")["win_agent"]["mapped_windows"]:
-        assert time.monotonic() < end, "the program did not close"
-        time.sleep(0.2)
-    wait_ended(guest, 120)
+    def focused() -> list[bool]:
+        return [window["focused"] for window in guest.call("/vm/window").get("v2_windows", [])]
+
+    # A key goes to the window with the focus. The desktop gives it the focus in the next picture.
+    end = time.monotonic() + 10
+    while not any(focused()):
+        assert time.monotonic() < end, "the window of the program has no focus"
+        time.sleep(0.02)
+    # Windows can lose a key that comes right after the first picture (point 124 of #415). A person
+    # presses it again.
+    for lost in range(4):
+        before = guest.call("/vm/uefi/status")["win_agent"]["events_sent"]
+        guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+        end = time.monotonic() + 8
+        while (agent := guest.call("/vm/uefi/status")["win_agent"])["mapped_windows"] and time.monotonic() < end:
+            time.sleep(0.2)
+        if not agent["mapped_windows"]:
+            wait_ended(guest, 120)
+            return
+        say(f"Alt+F4 number {lost + 1} was lost, Windows got {agent['events_sent'] - before} events, focus: {focused()}")
+    raise AssertionError("the program did not close")
 
 
 def prepares(state: dict) -> bool:
@@ -391,20 +415,26 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
             time.sleep(0.1)
         return picture / 1000, after["exits"] - before["exits"], after["nvme_reads"] - before["nvme_reads"]
 
+    guest.call("/desktop/pause")
     times, begin = [], time.monotonic()
     while not stored(guest)["quiet"]:
         assert time.monotonic() - begin < seconds, "Windows was not ready"
-        if len(times) < 8 and prepares(guest.call("/vm/uefi/status")):
+        state = guest.call("/vm/uefi/status")
+        if len(times) < 8 and prepares(state):
+            assert state["own_core"], "Windows takes the time of the desktop"
             times.append(open_linux())
             say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
         time.sleep(8)
     state = guest.call("/vm/uefi/status")
     say(f"Windows ready after {time.monotonic() - begin:.0f} s: windows={state['windows']} end={state['shutdown_reason']!r} copy={stored(guest)}")
     assert len(times) >= 4, "Windows was ready too early for this test"
+    say(f"the desktop with Windows: {guest.call('/desktop/pause')}")
     alone = [open_linux()[0] for _ in range(4)]
+    say(f"the desktop without Windows: {guest.call('/desktop/pause')}")
     during = sorted(one[0] for one in times)[len(times) // 2]
     say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
-    assert during < 1.5 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"
+    # Windows on the core of the desktop made this time twice as long.
+    assert during < 1.5 * sorted(alone)[2] + 0.03, "the preparation of Windows makes a program slow"
 
 
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
@@ -493,7 +523,7 @@ def run(args: argparse.Namespace) -> None:
                 build_ext4_with_files(data, files)
                 (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
-                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=8 if args.linux else 4, keep_variables=True,
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus or (8 if args.linux else 4), keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
                       extra_devices=[*dump_device(tmp / "heads.pcap"),
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
@@ -528,6 +558,7 @@ def main() -> None:
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
+    args.add_argument("--cpus", type=int, help="the cores of the emulator. Windows gets a core of its own from the fifth core on")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()

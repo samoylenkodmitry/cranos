@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -362,6 +363,21 @@ def after_power_off(guest: Guest, disk: int) -> None:
     say(f"first picture {first:.2f} s after the first click of this power-on, {second:.2f} s after the second click")
 
 
+def shows_its_edge(desktop: Desktop, host: int) -> None:
+    """Windows gives a window an invisible strip that is black in a picture. A light window shows none of it."""
+    bmp = desktop.screen("edge", settle=0)
+    view = desktop.control(window_id=host, tag="guest:view")
+    start, (width, height) = struct.unpack_from("<I", bmp, 10)[0], struct.unpack_from("<ii", bmp, 18)
+    line = (width * 3 + 3) & ~3
+    left, top, right, low = (round(view[a] + part) for a, part in (("x", 3), ("y", 3), ("x", view["w"] - 4), ("y", view["h"] - 4)))
+    middle = [left + (right - left) * n // 20 for n in range(3, 18)], [top + (low - top) * n // 20 for n in range(3, 18)]
+    for name, points in (("left", [(left, y) for y in middle[1]]), ("right", [(right, y) for y in middle[1]]),
+                         ("lower", [(x, low) for x in middle[0]])):
+        rows = [start + line * (height - 1 - y if height > 0 else y) + 3 * x for x, y in points]
+        black = sum(max(bmp[at:at + 3]) < 8 for at in rows)
+        assert black < len(rows) // 2, f"the {name} edge of the window is black"
+
+
 def with_programs(guest: Guest, disk: int, seconds: int) -> None:
     """A person opens a program three times. Windows starts only once and nobody sees its screen. The program
     has the look of the desktop at its start and after each change."""
@@ -377,6 +393,8 @@ def with_programs(guest: Guest, disk: int, seconds: int) -> None:
             began = time.monotonic()
             becomes(desktop, host, "the Windows program", other)
             say(f"the open Windows program is {other} {time.monotonic() - began:.1f} s after the desktop")
+            if other == "light":
+                shows_its_edge(desktop, host)
         guest.call("/input", {"type": "key", "code": "F4", "alt": True})
         end = time.monotonic() + 30
         while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:

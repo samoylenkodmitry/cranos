@@ -22,6 +22,7 @@ use cranos_win_agent::proto::{
     WIN_KIND_NORMAL, WindowContinuityProof, encode_changed_frame, fnv1a_64,
     map_motion_to_window_offset, should_refocus_before_key, translate_wheel_event,
 };
+use cranos_win_agent::seen::{Edges, cut, seen_part, whole_size};
 
 pub type BOOL = i32;
 pub type DWORD = u32;
@@ -51,6 +52,7 @@ const WS_DISABLED: DWORD = 0x0800_0000;
 const WS_THICKFRAME: DWORD = 0x0004_0000;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+const DWMWA_EXTENDED_FRAME_BOUNDS: DWORD = 9;
 const DWMWA_CLOAKED: DWORD = 14;
 const PW_RENDERFULLCONTENT: UINT = 2;
 const DIB_RGB_COLORS: UINT = 0;
@@ -414,6 +416,25 @@ unsafe extern "system" {
         pvAttribute: *mut c_void,
         cbAttribute: DWORD,
     ) -> LONG;
+}
+
+/// The edges of the whole window and of its seen part on the screen.
+fn window_edges(hwnd: HWND) -> Option<(Edges, Edges)> {
+    let edges = |rect: RECT| [rect.left, rect.top, rect.right, rect.bottom];
+    let (mut window, mut frame) = (RECT::default(), RECT::default());
+    if unsafe { GetWindowRect(hwnd, &mut window) } == 0 {
+        return None;
+    }
+    let known = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut frame).cast(),
+            size_of::<RECT>() as DWORD,
+        )
+    } == 0;
+    let window = edges(window);
+    Some((window, seen_part(window, known.then(|| edges(frame)))))
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -996,13 +1017,14 @@ pub fn capture_and_encode_window(
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return None;
         }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            return None;
-        }
-        let w = (rect.right - rect.left).clamp(0, 3840) as u32;
-        let h = (rect.bottom - rect.top).clamp(0, 2160) as u32;
-        if w < 16 || h < 16 {
+        let (window, mut seen) = window_edges(hwnd)?;
+        let w = window[2] - window[0];
+        let h = window[3] - window[1];
+        // The largest picture that the desktop takes.
+        seen[2] = seen[2].min(seen[0].saturating_add(3840));
+        seen[3] = seen[3].min(seen[1].saturating_add(2160));
+        let (seen_w, seen_h) = ((seen[2] - seen[0]) as u32, (seen[3] - seen[1]) as u32);
+        if seen_w < 16 || seen_h < 16 {
             return None;
         }
         let screen_dc = GetDC(null_mut());
@@ -1017,8 +1039,8 @@ pub fn capture_and_encode_window(
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as DWORD,
-                biWidth: w as LONG,
-                biHeight: -(h as LONG), // top-down
+                biWidth: w,
+                biHeight: -h, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -1044,8 +1066,8 @@ pub fn capture_and_encode_window(
         }
         let byte_len = (w as usize) * (h as usize) * 4;
         let result = if ok {
-            let slice = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
-            encode_changed_frame(w, h, slice, last_frame_sig)
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len);
+            encode_changed_frame(seen_w, seen_h, cut(pixels, window, seen), last_frame_sig)
         } else {
             None
         };
@@ -1125,15 +1147,13 @@ fn focus_hwnd(hwnd: HWND) {
 
 fn move_cursor_window_local(hwnd: HWND, x: u32, y: u32, sent_w: u32, sent_h: u32) {
     unsafe {
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect) == 0 {
+        let Some((_, seen)) = window_edges(hwnd) else {
             return;
-        }
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
+        };
+        let (win_w, win_h) = (seen[2] - seen[0], seen[3] - seen[1]);
         let (dx, dy) = map_motion_to_window_offset(x, y, sent_w, sent_h, win_w, win_h);
-        let sx = rect.left.saturating_add(dx);
-        let sy = rect.top.saturating_add(dy);
+        let sx = seen[0].saturating_add(dx);
+        let sy = seen[1].saturating_add(dy);
         let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1);
         let scr_h = GetSystemMetrics(SM_CYSCREEN).max(1);
         let abs_x = ((sx as i64 * 65535) / (scr_w as i64 - 1).max(1)).clamp(0, 65535) as i32;
@@ -1210,6 +1230,8 @@ pub fn dispatch_win_event(
         EV_RESIZE => unsafe {
             let w = (a as i32).clamp(120, 3840);
             let h = (b as i32).clamp(80, 2160);
+            let (w, h) = window_edges(hwnd)
+                .map_or((w, h), |(window, seen)| whole_size(window, seen, (w, h)));
             let _ = SetWindowPos(
                 hwnd,
                 null_mut(),

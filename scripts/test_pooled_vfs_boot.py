@@ -268,7 +268,7 @@ def build_data_disk(
 
 
 def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=(),
-               variables: Path | None = None, network: bool = False):
+               variables: Path | None = None, network: bool = False, volume_device: str = "nvme"):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
     shutil.copyfile(variables or template, vars_fd)
@@ -300,7 +300,7 @@ def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib:
     ]
     for i, volume in enumerate(volumes):
         cmd += ["-drive", f"id=volume{i},if=none,format=raw,file={volume}",
-                "-device", f"nvme,drive=volume{i},serial=PVFSVOL{i}"]
+                "-device", f"{volume_device},drive=volume{i},serial=PVFSVOL{i}"]
     proc = subprocess.Popen(cmd)
     client = CranosClient("127.0.0.1", port)
     deadline = time.monotonic() + 30.0

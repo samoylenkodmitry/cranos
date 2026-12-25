@@ -1083,9 +1083,8 @@ mod simd_x86 {
         ]
     }
 
-    /// AVX2 + AVX-VNNI Q6_K x Q8_K kernel.
+    /// AVX2 + FMA + F16C Q2_K x Q8_K kernel.
     #[target_feature(enable = "avx2,fma,f16c")]
-    #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q2_k(w: *const u8, x_q: &[BlockQ8K], use_vnni: bool) -> f32 {
         let mask2 = _mm256_set1_epi8(0x03);
         let ones = _mm256_set1_epi16(1);
@@ -1143,7 +1142,8 @@ mod simd_x86 {
         total
     }
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn q6_k_block_iacc(
         blk: *const u8,
         x_vecs: &[__m256i; 8],
@@ -1182,6 +1182,7 @@ mod simd_x86 {
         (d, iacc)
     }
 
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn matvec4_q6_k(
         w0: *const u8,
         w1: *const u8,
@@ -1231,6 +1232,7 @@ mod simd_x86 {
         [hsum_ps(acc0), hsum_ps(acc1), hsum_ps(acc2), hsum_ps(acc3)]
     }
 
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q5_k(w: *const u8, x_q: &[BlockQ8K]) -> f32 {
         let mask_low = _mm256_set1_epi8(0x0F);
         let bit1 = _mm256_set1_epi8(0x01);
@@ -1274,6 +1276,7 @@ mod simd_x86 {
         hsum_ps(acc) + min_tot
     }
 
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q6_k(w: *const u8, x_q: &[BlockQ8K], _use_vnni: bool) -> f32 {
         let mask_lo4 = _mm256_set1_epi8(0x0F);
         let mask_hi2 = _mm256_set1_epi8(0x03);

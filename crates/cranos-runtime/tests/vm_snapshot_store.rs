@@ -284,8 +284,8 @@ mod storage_bridge {
         OP_WRITE, STATUS_EEXIST, STATUS_ENOENT, STATUS_ENOSPC, STATUS_EROFS, STATUS_OK, VfsStatFs,
     };
 
-    pub fn linux_is_asleep() -> bool {
-        disk().svc_linux_asleep
+    pub fn closed_by_linux() -> Option<&'static str> {
+        disk().svc_linux_asleep.then_some(ASLEEP)
     }
 
     pub fn is_last_eject_active() -> bool {

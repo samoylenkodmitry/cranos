@@ -766,6 +766,52 @@ fn a_request_waits_for_a_short_recovery() {
     assert!((2_900..3_100).contains(&waited), "{waited} ms");
 }
 
+/// The desktop works for this time and looks at the disk in each frame. Returns when the disk was silent first.
+fn silent_after(ms: u64) -> Option<u64> {
+    let start = device().now;
+    let mut found = None;
+    while device().now < start + ms * MS {
+        background::poll();
+        if disk::is_silent(0) {
+            found.get_or_insert((device().now - start) / MS);
+        } else {
+            assert_eq!(found, None, "the disk gave no answer in this time");
+        }
+        device().now += MS;
+        device().tick();
+    }
+    found
+}
+
+#[test]
+fn a_disk_that_owes_an_answer_for_two_seconds_is_silent() {
+    let _machine = boot();
+    works_again();
+    assert_eq!(silent_after(10_000), None, "a disk without work");
+    // The silence starts with the command. It goes on after the limit of the command and during the abort.
+    device().hold = Some(2);
+    let mut read = Box::pin(async { background::transfer(&OpenDisk::new(0)?, 0, &mut [0; 4096], false).await });
+    assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let first = silent_after(29_000).unwrap();
+    assert!((1_990..2_010).contains(&first), "{first} ms");
+    assert_eq!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Err("NVMe command timeout")));
+    wait_until(Health::Ready, 5_000);
+    assert!(!disk::is_silent(0));
+    works_again();
+
+    // A slow answer ends the silence.
+    (device().hold, device().held_until) = (Some(2), device().now + 3_000 * MS);
+    assert_eq!(read_page(3), Ok(4));
+    assert!(!disk::is_silent(0));
+    // A removed disk is silent until it comes back.
+    device().unplug();
+    wait_until(Health::Removed, 3_000);
+    assert!(silent_after(3_000).is_some());
+    device().plug();
+    wait_until(Health::Ready, 5_000);
+    assert!(!disk::is_silent(0));
+}
+
 #[test]
 fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
     for (opcode, abort_works) in [(2, false), (2, true), (1, false), (0, false)] {
@@ -2338,4 +2384,19 @@ fn a_controller_with_one_queue_does_one_write_after_the_other() {
     pass(5);
     assert_eq!(flush(&mut stream), Ok(()));
     assert!(is_on_the_disk(0, 9));
+}
+
+#[test]
+fn only_a_namespace_that_cannot_be_read_counts_as_a_disk_that_did_not_start() {
+    let mut reply = [0; 4096];
+    let ok = Ok(0);
+    // Many drives name more namespaces than they have.
+    assert_eq!(controller::namespace(ok, &reply), Ok(None));
+    assert_eq!(controller::namespace(Err(queue::NO_NAMESPACE), &reply), Ok(None));
+    assert_eq!(controller::namespace(Err("NVMe command timeout"), &reply), Err("NVMe command timeout"));
+    reply[0] = 100;
+    reply[130] = 12;
+    assert_eq!(controller::namespace(ok, &reply), Ok(Some((4096, 100))));
+    reply[130] = 13;
+    assert!(controller::namespace(ok, &reply).is_err(), "nobody can look at sectors of 8 KiB");
 }

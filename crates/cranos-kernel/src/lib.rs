@@ -3596,17 +3596,12 @@ fn kernel_main(
                         reply.as_bytes(),
                     );
                 }
+                net::PendingHttpAction::ConfigStatus { conn_idx } => net_tasks.spawn_http(conn_idx, system_config::status_reply()),
                 net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
                     match system_config::apply_json_patch(&payload) {
-                        Ok(json_body) => {
+                        Ok(()) => {
                             shared.borrow_mut().notify();
-                            let body = format!("{json_body}\n");
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
                             let body = format!(
@@ -3628,16 +3623,10 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
                     match system_config::apply_container_json(&payload) {
-                        Ok(json_body) => {
+                        Ok(()) => {
                             disk_look::start();
                             shared.borrow_mut().notify();
-                            let body = format!("{json_body}\n");
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
                             let body = format!(

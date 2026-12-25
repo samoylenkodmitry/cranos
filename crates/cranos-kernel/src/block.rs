@@ -9,26 +9,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::storage_service::FsProbe;
+use cranos_runtime::disk_look;
+use cranos_runtime::sleeping_linux::Place;
 
 use crate::ahci;
 use crate::nvme;
+use crate::sync::SpinMutex;
 use crate::xhci;
-
-/// Standard UEFI GPT Partition Type GUID for EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
-const GPT_ESP_TYPE_GUID: [u8; 16] = [
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
-    0x3B,
-];
-
-/// Partition entry discovered from GPT or MBR on a physical block device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskPartition {
-    pub part_num: usize,
-    pub byte_start: u64,
-    pub byte_len: u64,
-    pub is_esp: bool,
-}
 
 #[derive(Clone, Debug)]
 pub struct BlockDiskInfo {
@@ -104,19 +91,6 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// Reads the places of a partition where file systems keep their names. A place that cannot be read
-/// stays empty.
-pub fn probe_partition(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsProbe {
-    let mut probe = FsProbe::EMPTY;
-    let FsProbe { off_0, off_1024, off_32768, off_65536 } = &mut probe;
-    for (at, bytes) in [(0, &mut off_0[..]), (1024, off_1024), (32768, off_32768), (65536, off_65536)] {
-        if byte_len < at + bytes.len() as u64 || read_bytes(disk_idx, byte_start + at, bytes).is_err() {
-            bytes.fill(0);
-        }
-    }
-    probe
-}
-
 pub fn read_bytes_phys(
     disk_idx: usize,
     byte_offset: u64,
@@ -135,77 +109,26 @@ pub fn read_bytes_phys(
     xhci::read_bytes_phys(rem - n_sata, byte_offset, dst_phys, len)
 }
 
-/// Returns detailed GPT or MBR partitions (including ESP flag) on `disk_idx`.
-pub fn disk_partitions_detailed(disk_idx: usize) -> Vec<DiskPartition> {
-    let Some(info) = disk_info(disk_idx) else {
-        return Vec::new();
-    };
-    let ss = info.sector_size.max(512) as u64;
-    let mut parts = Vec::new();
-    let mut gpt_hdr = vec![0u8; ss as usize];
-    if read_bytes(disk_idx, ss, &mut gpt_hdr).is_ok() && &gpt_hdr[0..8] == b"EFI PART" {
-        let entries_lba = u64::from_le_bytes(gpt_hdr[72..80].try_into().unwrap_or([0; 8]));
-        let num_entries =
-            (u32::from_le_bytes(gpt_hdr[80..84].try_into().unwrap_or([0; 4])) as usize).min(128);
-        let entry_size = (u32::from_le_bytes(gpt_hdr[84..88].try_into().unwrap_or([0; 4])) as usize)
-            .clamp(128, 512);
-        let mut table = vec![0u8; num_entries * entry_size];
-        if read_bytes(disk_idx, entries_lba.saturating_mul(ss), &mut table).is_ok() {
-            for p in 0..num_entries {
-                let off = p * entry_size;
-                if off + 56 > table.len() || table[off..off + 16].iter().all(|&b| b == 0) {
-                    continue;
-                }
-                let first_lba =
-                    u64::from_le_bytes(table[off + 32..off + 40].try_into().unwrap_or([0; 8]));
-                let last_lba =
-                    u64::from_le_bytes(table[off + 40..off + 48].try_into().unwrap_or([0; 8]));
-                if first_lba == 0 || last_lba <= first_lba {
-                    continue;
-                }
-                let is_esp = table[off..off + 16] == GPT_ESP_TYPE_GUID;
-                parts.push(DiskPartition {
-                    part_num: p + 1,
-                    byte_start: first_lba.saturating_mul(ss),
-                    byte_len: (last_lba - first_lba + 1).saturating_mul(ss),
-                    is_esp,
-                });
-            }
-        }
-        return parts;
-    }
-    let mut mbr = vec![0u8; ss as usize];
-    if read_bytes(disk_idx, 0, &mut mbr).is_ok() && mbr[510] == 0x55 && mbr[511] == 0xAA {
-        for p in 0..4 {
-            let off = 446 + p * 16;
-            let ptype = mbr[off + 4];
-            if ptype == 0 || ptype == 0xEE {
-                continue;
-            }
-            let first_lba =
-                u32::from_le_bytes(mbr[off + 8..off + 12].try_into().unwrap_or([0; 4])) as u64;
-            let sectors =
-                u32::from_le_bytes(mbr[off + 12..off + 16].try_into().unwrap_or([0; 4])) as u64;
-            if first_lba == 0 || sectors == 0 {
-                continue;
-            }
-            parts.push(DiskPartition {
-                part_num: p + 1,
-                byte_start: first_lba.saturating_mul(ss),
-                byte_len: sectors.saturating_mul(ss),
-                is_esp: ptype == 0xEF,
-            });
-        }
-    }
-    parts
-}
-
 /// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
 pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
-    disk_partitions_detailed(disk_idx)
-        .into_iter()
-        .map(|p| (p.part_num, p.byte_start, p.byte_len))
-        .collect()
+    let parts = disk_info(disk_idx).and_then(|info| {
+        let size = info.total_sectors.saturating_mul(info.sector_size as u64);
+        disk_look::partitions(info.sector_size, size, |at, bytes| read_bytes(disk_idx, at, bytes).is_ok())
+    });
+    parts.unwrap_or_default().into_iter().map(|part| (part.part_num, part.byte_start, part.byte_len)).collect()
+}
+
+/// The first disk that CranOS could not start.
+static NOT_STARTED: SpinMutex<Option<Place>> = SpinMutex::new(None);
+
+/// CranOS cannot read this disk before the next power-on, so nobody knows what is on it.
+pub(crate) fn did_not_start(place: Place, why: impl core::fmt::Display) {
+    crate::kprintln!("[storage] the disk {place} did not start: {why}");
+    NOT_STARTED.lock().get_or_insert(place);
+}
+
+pub fn not_started() -> Option<Place> {
+    *NOT_STARTED.lock()
 }
 
 pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {

@@ -3445,6 +3445,8 @@ fn settings_say_that_the_old_places_keep_their_memory() {
     assert!(says().0 == "Not finished" && says().1.contains("overwrite the old places"));
     power_cut(|_, _| true);
     store_key::restart();
+    // Each start of CranOS reads the rules again.
+    vm_snapshot_store::wipe::set_rules(cranos_runtime::kept_memory::Rules::unknown());
     disk().failing_write = usize::MAX;
     assert!(store_key::unlock(PASSWORD));
     work("the next start");

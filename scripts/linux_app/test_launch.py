@@ -2587,6 +2587,8 @@ class CranosInitParityTests(unittest.TestCase):
         loop = "while :; do sleep .02; done"
         bridge = ("until [[ -e $HOME/ready ]]; do sleep .01; done; "
                   f"trap 'echo display >>\"$HOME/order\"; exit 0' TERM; kill -s TERM $CRANOS_SESSION_PID; {loop}")
+        # The session waits for a command of the desktop. The signal ends this "IFS= read" of session.sh.
+        waits = bridge.replace("trap 'echo", "sleep 1.5; trap 'echo", 1)
         # The program is a child of its script, so the signal must reach the whole group.
         saves = f"trap 'sleep .5; echo saved >>\"$HOME/order\"; exit 0' TERM; touch $HOME/ready; {loop}"
         hangs = f"trap '' TERM; touch $HOME/ready; {loop}"
@@ -2610,8 +2612,10 @@ class CranosInitParityTests(unittest.TestCase):
         # The shell script finds the processes in /proc.
         runners = ("cranos_init",) if sys.platform == "darwin" else ("session.sh", "cranos_init")
         cases = [
-            (f"{name} ({runner})", expected, self._prepare_dual_keep_alive(runner, bridge, "20", {"client": program}))
+            (f"{name} ({runner})", expected, self._prepare_dual_keep_alive(
+                runner, waits if name == "program saves later" else bridge, "20", {"client": program}))
             for name, expected, program in (
+                ("program saves later", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program saves", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program hangs", ["display"], f"bash -c {shlex.quote(hangs)}; true"),
                 ("one long read", ["display"], f"trap {shlex.quote(long_request % '1 0' + '; exit 0')} TERM; touch $HOME/ready; {loop}"),
@@ -2694,7 +2698,9 @@ sys.exit(4)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
                 .replace("/sys/class/block", td)
             )
-            cmd = ["bash", "-c", script, "session", f"{td}/apps/{first_name}.sh"]
+            # A file as in the guest. "bash -c" handles a signal during "read" in another way.
+            (root / "session.sh").write_text(script, encoding="utf-8")
+            cmd = ["bash", f"{td}/session.sh", f"{td}/apps/{first_name}.sh"]
         else:
             cmd = [str(self._bin), "--session", td, first_name]
 

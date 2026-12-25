@@ -114,6 +114,9 @@ count_writes() {
 # The programs end first, so they can write their files and still have their display. A program that
 # writes no file for 5 seconds ends by force.
 cleanup() {
+    # The request to end can come during "IFS= read". Bash then runs this function without IFS, and no line
+    # falls into its words.
+    local IFS=$' \t\n'
     local signal client last written seen=
     trap '' TERM
     # open_again.sh starts a program for a later file and writes its group here.

@@ -11,7 +11,7 @@ use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
+    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible, is_v2_focus_eligible,
     purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
@@ -58,8 +58,12 @@ pub fn is_dedicated_guest_window(state: cranpose::WindowState) -> bool {
 /// Binds a Cranpose [`cranpose::WindowState`] directly to its authoritative v2 [`HostWindowId`].
 pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState) {
     let mut st = V2_HOST_WINDOWS.lock();
-    if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
-        hw.window_state = Some(state);
+    let st = &mut *st;
+    let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) else { return };
+    let is_new = hw.window_state.replace(state) != Some(state);
+    // Cranpose puts each new window in front. The window with the focus goes back above it.
+    if is_new && is_v2_focus_eligible(hw.kind) && st.pending_raise.is_none() {
+        st.pending_raise = st.focused.filter(|focused| *focused != host_id);
     }
 }
 
@@ -924,6 +928,7 @@ pub struct V2WindowSnapshot {
     pub local_win_id: u32,
     pub parent_host_id: Option<HostWindowId>,
     pub launch_id: u32,
+    pub is_behind: bool,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
     pub has_frame: bool,
@@ -1092,6 +1097,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     local_win_id: v.local_win_id,
                     parent_host_id: v.parent_host_id,
                     launch_id: v.launch_id,
+                    is_behind: v.is_behind,
                     kind: v.kind,
                     modal_scope: v.modal_scope,
                     has_frame: v.has_frame,
@@ -2616,7 +2622,9 @@ fn sync_v2_windows(
                 }
                 st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
-                newly_mapped.push(sn.host_id);
+                if !sn.is_behind {
+                    newly_mapped.push(sn.host_id);
+                }
                 changed = true;
             }
 
@@ -3408,6 +3416,14 @@ pub fn show_program(binding: Binding, launches: &[u32]) -> bool {
         show_in_guest(binding, launch);
     }
     true
+}
+
+/// The guest continues from its memory, and the person opened this launch in it.
+pub fn continue_with(binding: Binding, launch: u32) {
+    if let Some(w) = windows().find(binding) {
+        w.v2.comes_first(launch);
+    }
+    show_in_guest(binding, launch);
 }
 
 /// Asks a guest to bring one of its programs to the front of the picture that they share.

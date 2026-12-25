@@ -225,8 +225,9 @@ impl Member {
             (Stage::Keeping { .. } | Stage::Saving { .. }, _) if consent => {
                 (Stage::Stopped, Step::Stop(id))
             }
-            // CranOS cannot keep the memory after all. The program runs on.
-            (Stage::Keeping { .. }, Way::Snapshot { kept: false }) => {
+            // CranOS cannot keep the memory after all. The program runs on and gets a request, if it can
+            // take one. Without a window the guest ends now.
+            (Stage::Keeping { .. }, way) if way != (Way::Snapshot { kept: true }) && self.program.open => {
                 self.stage = Stage::New;
                 return None;
             }

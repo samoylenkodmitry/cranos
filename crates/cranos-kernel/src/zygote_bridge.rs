@@ -190,7 +190,7 @@ pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup, prepared: bool
     let shown = group.table.continue_from(saved, binding.surface, prepared);
     drop(groups);
     if let Some(launch) = shown {
-        crate::live_window::show_in_guest(binding, launch);
+        crate::live_window::continue_with(binding, launch);
     }
     CHANGED.store(true, Ordering::Relaxed);
     Some(before)

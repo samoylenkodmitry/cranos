@@ -15,7 +15,6 @@ use crate::ext4::{self, DiscoveredModel, ModelSource};
 use crate::kprintln;
 
 const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
-const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const CHECKPOINT_STRIDE: u64 = 1024;
 
 #[derive(Clone, Debug)]
@@ -525,15 +524,13 @@ impl ExfatFile {
         Ok(want)
     }
 
-    pub fn stream_to_phys(
+    pub fn collect_extents(
         &self,
-        dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(usize, Vec<cranos_runtime::model_load::DiskExtent>), &'static str> {
         let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
         let vol = vols.get(self.vol_idx).ok_or("exFAT volume not mounted")?;
-        let mut done = 0u64;
-        let mut next_cb = STREAM_CHUNK_BYTES as u64;
+        let mut extents = Vec::new();
+        let mut file_off = 0u64;
         if self.valid_size > 0 {
             vol.for_each_extent(
                 self.first_cluster,
@@ -541,30 +538,27 @@ impl ExfatFile {
                 None,
                 0,
                 self.valid_size,
-                |mut disk_off, mut len| {
-                    while len > 0 {
-                        let take = len.min(STREAM_CHUNK_BYTES as u64) as usize;
-                        block::read_bytes_phys(vol.disk_idx, disk_off, dst_phys + done, take)?;
-                        disk_off += take as u64;
-                        done += take as u64;
-                        len -= take as u64;
-                        if done >= next_cb || done == self.size {
-                            on_progress(done, self.size)?;
-                            next_cb = done + STREAM_CHUNK_BYTES as u64;
-                        }
-                    }
+                |disk_off, len| {
+                    extents.push(cranos_runtime::model_load::DiskExtent {
+                        file_off,
+                        disk_off,
+                        len,
+                        zero: false,
+                    });
+                    file_off += len;
                     Ok(())
                 },
             )?;
         }
         if self.valid_size < self.size {
-            let tail = (self.size - self.valid_size) as usize;
-            unsafe {
-                core::ptr::write_bytes((dst_phys + self.valid_size) as *mut u8, 0, tail);
-            }
-            on_progress(self.size, self.size)?;
+            extents.push(cranos_runtime::model_load::DiskExtent {
+                file_off: self.valid_size,
+                disk_off: 0,
+                len: self.size - self.valid_size,
+                zero: true,
+            });
         }
-        Ok(())
+        Ok((vol.disk_idx, extents))
     }
 }
 

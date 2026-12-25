@@ -520,13 +520,13 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     Ok(start)
 }
 
-/// Append dense KV storage to the session's reservation. Firmware-preloaded
-/// weights live outside this arena, so they start with zero bytes reserved.
+/// Reserves dense KV storage inside the model arena without zeroing it so callers can zero
+/// large KV buffers incrementally off Core 0.
 ///
 /// # Safety
-/// The BSP must serialize this reservation with model and VM creation. Drop
-/// the session and all references before releasing or reusing the model arena.
-pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+/// The BSP must serialize this reservation with model and VM creation. The caller must zero the
+/// returned slice before reading it and drop all references before releasing the model arena.
+pub unsafe fn reserve_dense_kv_unzeroed(elements: usize) -> Result<&'static mut [u16], &'static str> {
     let guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
     let offset = guests.as_ref().map_or(0, FramePool::model_offset);
@@ -540,10 +540,21 @@ pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
     drop(guests);
     let ptr = (base as usize + range.start) as *mut u16;
+    unsafe { Ok(core::slice::from_raw_parts_mut(ptr, elements)) }
+}
+
+/// Append dense KV storage to the session's reservation. Firmware-preloaded
+/// weights live outside this arena, so they start with zero bytes reserved.
+///
+/// # Safety
+/// The BSP must serialize this reservation with model and VM creation. Drop
+/// the session and all references before releasing or reusing the model arena.
+pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+    let slice = unsafe { reserve_dense_kv_unzeroed(elements)? };
     unsafe {
-        core::ptr::write_bytes(ptr, 0, elements);
-        Ok(core::slice::from_raw_parts_mut(ptr, elements))
+        core::ptr::write_bytes(slice.as_mut_ptr(), 0, elements);
     }
+    Ok(slice)
 }
 
 /// Releases the active model arena reservation after dropping `LlmSession`.

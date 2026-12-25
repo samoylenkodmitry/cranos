@@ -1253,8 +1253,7 @@ fn change<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     now(work)
 }
 
-/// Makes the missing folders of a path. The kernel makes them with a new file, see [`save_new`].
-#[cfg(test)]
+/// Makes the missing folders of a path. See also [`save_new`].
 pub fn ensure_dir(path: &str) -> Result<()> {
     let (vol, rel) = resolve_esp(path)?;
     change(async {

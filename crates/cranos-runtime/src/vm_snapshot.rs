@@ -1612,7 +1612,8 @@ pub struct SnapshotStoreIndex {
     pub seq: u64,
     pub slots: Vec<SnapshotStoreSlot>,
     /// The programs without copies, see [`crate::kept_memory::mark`]. No block of the store has old
-    /// memory of such a program after the end of the wipe. A new copy takes the mark away.
+    /// memory of such a program after the end of the wipe. A new copy takes the mark away. The marks of the
+    /// systems on the disk also stand here, see [`Self::make_room_for_system`].
     pub clean: Vec<u64>,
     /// A wipe began and did not end. It overwrites all free blocks.
     pub wiping: bool,
@@ -1729,10 +1730,16 @@ impl SnapshotStoreIndex {
                 }
                 !old
             });
-            let (at, prepared) =
-                next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
-            *self = next;
-            removed.extend(prepared);
+            // Each Linux program starts from this copy. So it can also take the place of another system.
+            let (index, (at, others)) = [false, true].into_iter().find_map(|systems| {
+                let mut index = next.clone();
+                let place = index.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+                    index.is_prepared(&slot.app_key) || (systems && slot.app_key.starts_with("base:"))
+                })?;
+                Some((index, place))
+            })?;
+            *self = index;
+            removed.extend(others);
             return Some((at, removed));
         }
         // CranOS can make its own copies again, so they leave before the memory of a person. The common Linux
@@ -1771,6 +1778,27 @@ impl SnapshotStoreIndex {
         let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
             index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
         })?;
+        *self = next;
+        Some(place)
+    }
+
+    /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
+    /// place of prepared programs. Without a place the index does not change.
+    pub fn make_room_for_system(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+    ) -> Option<(u64, Vec<String>)> {
+        let mut next = self.clone();
+        next.replace(key);
+        let place =
+            next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
+        // The disk has blocks of this system from now on, also without an entry for it.
+        let used = system_mark(key);
+        next.clean.retain(|mark| *mark != used);
+        next.clean.truncate(MAX_CLEAN_MARKS - 1);
+        next.clean.push(used);
         *self = next;
         Some(place)
     }
@@ -1883,6 +1911,7 @@ impl SnapshotStoreIndex {
     pub fn needs_wipe(&self, rules: &Rules) -> bool {
         self.wiping
             || rules.off().iter().any(|mark| !self.clean.contains(mark))
+            || rules.refused_systems().iter().any(|key| self.clean.contains(&system_mark(key)))
             || self.slots.iter().any(|slot| !rules.allows(&slot.app_key))
     }
 
@@ -1895,13 +1924,23 @@ impl SnapshotStoreIndex {
             self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
         let mut off = rules.off();
         off.truncate(MAX_CLEAN_MARKS);
-        if self.wiping && names.is_empty() && off.iter().all(|mark| self.clean.contains(mark)) {
+        let refused = |mark: &u64| rules.refused_systems().iter().any(|key| *mark == system_mark(key));
+        if self.wiping
+            && names.is_empty()
+            && off.iter().all(|mark| self.clean.contains(mark))
+            && !self.clean.iter().any(refused)
+        {
             return None;
         }
         names.iter().for_each(|name| {
             self.remove(name);
         });
+        // The wipe reaches the old blocks of an allowed system too, but its entry stays.
+        let systems = self.slots.iter().filter(|slot| slot.app_key.starts_with("base:")).map(|slot| system_mark(&slot.app_key));
+        let systems: Vec<u64> = systems.filter(|mark| self.clean.contains(mark)).collect();
+        off.truncate(MAX_CLEAN_MARKS - systems.len());
         self.clean = off;
+        self.clean.extend(systems);
         self.wiping = true;
         Some(names)
     }
@@ -1944,6 +1983,12 @@ pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> Me
         _ if copies.iter().flatten().any(|left| *left <= patience_ns) => MemoryNeed::Wait,
         _ => MemoryNeed::Take(0),
     }
+}
+
+/// The index has this mark while its blocks can hold the system `key`. It stands beside the marks of
+/// [`crate::kept_memory::mark`], which say the opposite about a program.
+fn system_mark(key: &str) -> u64 {
+    crate::kept_memory::mark(&alloc::format!("used {key}"))
 }
 
 const MAX_KEY: usize = 128;

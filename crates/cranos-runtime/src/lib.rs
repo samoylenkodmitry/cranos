@@ -144,6 +144,7 @@ pub mod model_load;
 pub mod llm_runtime_policy;
 pub mod llm_worker;
 pub mod lock;
+pub mod maintenance_sched_policy;
 #[cfg(all(
     any(
         target_os = "zkvm",

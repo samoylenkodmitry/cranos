@@ -1,7 +1,7 @@
-//! Encrypted memory of programs in the store.
+//! Encrypted memory of a started system in the store.
 //!
-//! A main key belongs to the computer or to the password of a person, see [`crate::store_key`]. Each save
-//! takes a random key of its own. The main key closes this key, and the header of the copy holds the result.
+//! The main key belongs to the computer, see [`cranos_boot_info::board_key`]. Each save takes a random key
+//! of its own. The main key closes this key, and the header of the copy holds the result.
 //!
 //! The blocks of the memory use AES-256 in counter mode. The list of the blocks has the SHA-256 of each
 //! encrypted block. AES-256-GCM closes the list. So a reader first opens the list, then compares the hash of

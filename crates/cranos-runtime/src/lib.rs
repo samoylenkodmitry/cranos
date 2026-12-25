@@ -202,6 +202,7 @@ pub mod touchpad;
 pub mod unix_clock;
 pub mod unsaved_files;
 pub mod usb_adb;
+pub mod usb_device_policy;
 pub mod usb_generic;
 pub mod usb_hub;
 pub mod usb_ipv6;

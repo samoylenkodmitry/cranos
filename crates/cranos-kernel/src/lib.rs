@@ -188,6 +188,7 @@ mod dev_loop;
 mod disk_look;
 mod tools_look;
 mod unsaved_files;
+mod usb_device_policy;
 mod usb_serial;
 mod triage_look;
 mod driver_host;

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The storage service starts before the first click of a person (#415 point 104).
 
-click    A program with a folder home opens at the first click. The service is ready without a click. The
-         test prints the time to the desktop, to the service and from the click to the first picture. With
-         `--no-check` it only prints them, so an older EFI gives the numbers to compare.
+click    The disk has the prepared Linux from the boot before, as on each later day. A program with a folder
+         home opens at the first click. The service is ready without a click. The test prints the time to the
+         desktop, to the service and from the click to the first picture. With `--no-check` it only prints
+         them, so an older EFI gives the numbers to compare.
 atonce   The same with a click as soon as the desktop has the program.
+first    The first boot after an installation. CranOS makes the store and the prepared Linux itself.
 without  No program writes to a folder, so the disks stay closed.
 nodisk   The computer has no disk for the service. The desktop works, and CranOS tries one time only.
 fault    A second disk gives an error for each read from the start of the service. The program on the first
@@ -37,7 +39,9 @@ exec /usr/bin/xcalc -geometry 540x580+10+60
 FOLDER, INSIDE = "guest notes+home=dir:/vol0/homes/notes Notes\n", "guest notes Notes\n"
 FIRST_FRAME = re.compile(r"\[DESKTOP_FRAME\] boot_ms=(\d+)")
 READY = re.compile(r"\[storage-service\] ready (\d+) ms after its start, (\d+) ms after the power-on")
-LINUX = "[linux-base] ready in RAM"
+PREPARED, STORED = "[linux-base] ready in RAM", "[linux-base] ready from storage"
+SAVED = "[vm-snapshot-store] persisted 'base:@linux'"
+STORE_MIB = 1024
 LAUNCH, FAILED = "[storage-service] launching gen=", "[storage-service] failed: "
 
 
@@ -82,7 +86,7 @@ def break_disk(disk, case, log):
 
 
 def click(boot, check):
-    boot.until("the prepared Linux", lambda: LINUX in boot.text())
+    boot.until("the prepared Linux", lambda: STORED in boot.text())
     if check:
         boot.until("a service without a click", lambda: boot.state() == "ready")
     # An older EFI gets the same time, so only the service makes a difference.
@@ -103,6 +107,13 @@ def numbers(boot, check):
 def at_once(boot, check):
     """The click comes before the service is ready."""
     numbers(boot, False)
+    assert STORED in boot.text(), "this boot has no stored Linux"
+
+
+def first(boot, check):
+    boot.until("the prepared Linux", lambda: PREPARED in boot.text())
+    time.sleep(2)
+    numbers(boot, check)
 
 
 def without(boot, _):
@@ -124,11 +135,31 @@ def beside_a_fault(boot, _):
     boot.until("the service", lambda: boot.state() == "ready")
 
 
+def save_linux(boot, log):
+    """The boot before. It ends like each day, so the journal of the disk is empty."""
+    boot.until("the saved Linux", lambda: SAVED in boot.text(), 90)
+    turns_off(boot.client, log, lambda: boot.desktop.post("/poweroff", {}))
+
+
+def run_boot(tmp, data, more, disk, copy, work):
+    """Start CranOS, do the work and end the emulator. Keep the log."""
+    proc, port, log = start_qemu(tmp, tmp / "esp.img", data, cpus=8, volumes=more)
+    try:
+        work(Boot(port, log, copy.parent), log)
+    finally:
+        if disk:
+            disk.open.set()
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(30)
+        shutil.copyfile(log, copy)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for key in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    cases = {"click": (FOLDER, click), "atonce": (FOLDER, at_once), "without": (INSIDE, without), "nodisk": (FOLDER, nodisk),
+    cases = {"click": (FOLDER, click), "atonce": (FOLDER, at_once), "first": (FOLDER, first), "without": (INSIDE, without), "nodisk": (FOLDER, nodisk),
              "fault": (FOLDER, beside_a_fault), "silent": (FOLDER, beside_a_fault), "restart": (FOLDER, None)}
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--runs", type=int, default=1)
@@ -139,6 +170,9 @@ def main():
         tmp = Path(folder)
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
+        with (tmp / "snapshots.img").open("wb") as store:  # Zero blocks would be holes.
+            for _ in range(STORE_MIB):
+                store.write(b"\1" * (1 << 20))
         build_guest(tmp / "guest.img", {"notes": NOTES}, ("cat",))
         for case in args.case or cases:
             row, exercise = cases[case]
@@ -146,6 +180,8 @@ def main():
                 files = {"cranos_root/cranos/guest.img": tmp / "guest.img",
                          "cranos_root/cranos/vmlinuz-cranos-app": args.app_kernel,
                          "cranos_root/cranos/vmlinuz-cranos-storage": args.storage_kernel}
+                if case in ("click", "atonce"):
+                    files["cranos_root/cranos/snapshots.img"] = tmp / "snapshots.img"
                 data = tmp / "data.img"
                 build_ext4_with_files(data, files)
                 (tmp / "LINUX.CFG").write_text(row)
@@ -162,21 +198,16 @@ def main():
                     data.unlink()
                     with data.open("xb") as file:
                         file.truncate(64 << 20)
-                proc, port, log = start_qemu(tmp, tmp / "esp.img", data, cpus=8, volumes=more)
-                try:
-                    boot = Boot(port, log, args.capture)
+                if case in ("click", "atonce"):
+                    run_boot(tmp, data, (), None, args.capture / f"{case}-{run}-before.log", save_linux)
+
+                def work(boot, log):
                     if case == "restart":
                         boot.until("the start of the service", lambda: LAUNCH in boot.text())
                         turns_off(boot.client, log, lambda: boot.desktop.post("/reboot", {}))
                     else:
                         exercise(boot, not args.no_check)
-                finally:
-                    if disk:
-                        disk.open.set()
-                    if proc.poll() is None:
-                        proc.terminate()
-                    proc.wait(30)
-                    shutil.copyfile(log, args.capture / f"{case}-{run}.log")
+                run_boot(tmp, data, more, disk, args.capture / f"{case}-{run}.log", work)
                 if case == "restart":
                     state = subprocess.run(["dumpe2fs", "-h", f"{data}?offset=1048576"], capture_output=True, text=True).stdout
                     assert "needs_recovery" not in state and re.search(r"state:\s+clean\b", state), state

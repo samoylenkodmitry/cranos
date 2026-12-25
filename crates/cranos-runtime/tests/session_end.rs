@@ -405,6 +405,7 @@ fn a_remote_request_stops_and_names_the_program() {
     let mut desk = Desk::new(&[(1, "Editor", ASKS), (2, "Browser", ASKS)]);
     desk.begin(Goal::Restart { entry: Some(3) }, Origin::Remote);
     desk.ends(2);
+    desk.pass();
     assert_eq!(desk.wait(UNATTENDED_NS / S - 1, 0), []);
     assert_eq!(desk.wait(1, 0), [Step::GoOn(1)]);
     assert!(!desk.end.is_active());
@@ -412,6 +413,60 @@ fn a_remote_request_stops_and_names_the_program() {
     // A new request forgets the old result.
     desk.begin(RESTART, Origin::Remote);
     assert_eq!(desk.end.outcome(), &Outcome::None);
+}
+
+#[test]
+fn a_closed_window_and_a_person_give_a_remote_request_more_time() {
+    const LIMIT: u64 = UNATTENDED_NS / S;
+    let mut desk = Desk::new(&[(1, "Editor", ASKS), (2, "Browser", ASKS), (3, "Player", ASKS)]);
+    desk.begin(RESTART, Origin::Remote);
+    assert_eq!(desk.end.gives_up_ns(desk.now), Some(UNATTENDED_NS));
+    // A program that ends. Its window alone counts too.
+    desk.wait(LIMIT - 5, 0);
+    desk.ends(3);
+    desk.wait(LIMIT - 5, 0);
+    desk.program(2).open = false;
+    desk.wait(LIMIT - 5, 0);
+    assert!(desk.end.is_active());
+    // The mouse or the keyboard. An older input changes nothing.
+    desk.end.used(desk.now);
+    desk.end.used(desk.now - 60 * S);
+    assert_eq!(desk.end.gives_up_ns(desk.now), Some(UNATTENDED_NS));
+    desk.wait(LIMIT - 1, 0);
+    assert!(desk.end.is_active());
+    assert_eq!(desk.end.take_message(), None);
+    desk.wait(1, 0);
+    assert!(!desk.end.is_active());
+    assert_eq!(desk.end.gives_up_ns(desk.now), None);
+}
+
+#[test]
+fn the_person_reads_once_why_a_remote_request_did_nothing() {
+    let read = |goal, names: &[&str]| {
+        let programs: Vec<_> = names.iter().enumerate().map(|(id, name)| (id as u64 + 1, *name, ASKS)).collect();
+        let mut desk = Desk::new(&programs);
+        desk.begin(goal, Origin::Remote);
+        desk.wait(UNATTENDED_NS / S, 0);
+        let message = desk.end.take_message().expect("a message");
+        assert_eq!(desk.end.take_message(), None);
+        message
+    };
+    assert_eq!(read(RESTART, &["Editor"]), "The computer did not restart. Editor still runs.");
+    assert_eq!(read(Goal::PowerOff, &["Editor", "Browser"]), "The computer did not shut down. Editor and Browser still run.");
+    assert_eq!(read(RESTART, &["A", "B", "C", "D"]), "The computer did not restart. A and 3 more programs still run.");
+
+    let mut desk = Desk::new(&[]);
+    desk.disks = Disks::Failed("The disk Data is full.".into());
+    desk.begin(RESTART, Origin::Remote);
+    desk.wait(UNATTENDED_NS / S, 0);
+    assert_eq!(desk.end.take_message().as_deref(), Some("The computer did not restart. The disk Data is full."));
+
+    // The person at the computer knows why.
+    let mut desk = Desk::new(&[(1, "Editor", ASKS)]);
+    desk.begin(RESTART, Origin::Person);
+    assert_eq!(desk.end.gives_up_ns(desk.now), None);
+    desk.end.cancel();
+    assert_eq!(desk.end.take_message(), None);
 }
 
 #[test]

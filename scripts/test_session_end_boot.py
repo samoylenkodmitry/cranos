@@ -56,6 +56,10 @@ def exercise(client, log_path, capture):
     print("PASS the program without work ended and the restart waits for the other one:", state["lines"], flush=True)
     panel(KEEPS)
     d.screen("remote")
+    left = lambda: d.get("/reboot")["gives_up_in_s"]
+    wait("the time goes on", lambda: left() <= 72)
+    d.post("/input", dict(type="mouse", x=400, y=400))
+    wait("a person gets the whole time again", lambda: left() >= 74, 2)
     status, text = client.post_json("/reboot", {"cancel": True})
     state = json.loads(text)
     assert status == 200 and not state["active"] and state["outcome"] == "cancelled", state

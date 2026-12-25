@@ -153,7 +153,7 @@ TOOLS = [
     },
     {
         "name": "cranos_reboot",
-        "description": "Cleanly reboot the target machine (optionally setting UEFI BootNext to a 4-digit hex entry id like '0003'). Open programs save and end first. A program that stays open stops the restart after 75 seconds. The answer names it.",
+        "description": "Cleanly reboot the target machine (optionally setting UEFI BootNext to a 4-digit hex entry id like '0003'). Open programs save and end first. CranOS gives up after 75 seconds in which nothing closed and no person used the computer. The answer names the open programs.",
         "inputSchema": {
             "type": "object",
             "properties": {

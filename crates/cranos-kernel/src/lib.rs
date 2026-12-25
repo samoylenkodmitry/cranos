@@ -7108,7 +7108,7 @@ fn kernel_main(
             warm_handoff::execute_pending_if_ready();
         }
         session_end::poll_quits();
-        if let Some(goal) = session_end::poll() {
+        if let Some(goal) = session_end::poll(idle.rests_ns(cpu::now_nanos())) {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
             kprintln!("[cranos] Clean teardown and {how}...");
             interactive::checkpoint();

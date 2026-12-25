@@ -416,8 +416,9 @@ fn end_silent(surface: u64) {
     }
 }
 
-/// Works on the end of the session. Returns the goal when nothing holds the computer any more.
-pub fn poll() -> Option<Goal> {
+/// Works on the end of the session. Returns the goal when nothing holds the computer any more. `rests_ns`: the time
+/// since the last input of a person.
+pub fn poll(rests_ns: u64) -> Option<Goal> {
     if !is_active() {
         return None;
     }
@@ -440,7 +441,11 @@ pub fn poll() -> Option<Goal> {
     } else {
         Disks::InUse
     };
-    let steps = STATE.lock().update(now_nanos(), programs, disks);
+    let now = now_nanos();
+    let mut state = STATE.lock();
+    state.used(now.saturating_sub(rests_ns));
+    let steps = state.update(now, programs, disks);
+    drop(state);
     run(steps);
     leave();
     let answered = now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + ANSWER_NS;
@@ -455,7 +460,10 @@ fn leave() {
     SAVES_DISKS.store(false, Ordering::Release);
     crate::kept_cards::forget_woken();
     storage_bridge::forget_last_eject();
-    let state = STATE.lock();
+    let mut state = STATE.lock();
+    if let Some(message) = state.take_message() {
+        zygote_bridge::set_notice(message);
+    }
     if !matches!(state.outcome(), Outcome::None) {
         crate::card_test::forget();
     }
@@ -633,6 +641,7 @@ pub fn status_json() -> String {
             "outcome": outcome,
             "waiting_for": names,
             "lines": lines,
+            "gives_up_in_s": state.gives_up_ns(now_nanos()).map(|left| left.div_ceil(1_000_000_000)),
         })
     )
 }

@@ -179,8 +179,9 @@ class CranosClient:
     def end_session(self, path: str, payload: dict, seconds: float = 90) -> dict:
         """Restart the computer with /reboot or turn it off with /poweroff.
 
-        CranOS asks the open programs to end first. Without an end in 75 seconds it keeps running.
-        The result has `done` and the names in `waiting_for`.
+        CranOS asks the open programs to end first. It gives up after 75 seconds in which nothing closed and no
+        person used the computer. The result has `done` and the names in `waiting_for`. `active` says that CranOS
+        still waits after `seconds`.
         """
         _, body = self.post_json(path, payload)
         state = json.loads(body)
@@ -447,8 +448,10 @@ def main() -> None:
         payload = {"force": True} if args.force else {}
         if args.cmd == "reboot" and args.entry:
             payload["entry"] = args.entry
-        state = c.end_session("/" + args.cmd, payload)
+        state = c.end_session("/" + args.cmd, payload, seconds=600)
         print(json.dumps(state))
+        if state.get("active") and not state["done"]:
+            sys.exit("CranOS still waits for these programs, because a person uses it: " + ", ".join(state["waiting_for"]))
         if not state["done"]:
             sys.exit("CranOS still runs. Close these programs or use --force: " + ", ".join(state.get("waiting_for", [])))
 

@@ -47,7 +47,8 @@ static Window window_of(Display *d, int mapped, int asks) {
 }
 
 // The desktop asks if the programs still answer. `covered` does not know the message, so it counts as
-// answering. `cover` answers the first question late and ends without an answer to the second one.
+// answering. `cover` answers two questions late, with the event masks of the standard and then with those of
+// Qt. It ends without an answer to the third one.
 static int ping_step(void) {
     static unsigned polls, questions;
     const uint64_t ask = 9ULL << 48 | 2ULL << 24;
@@ -63,9 +64,10 @@ static int ping_step(void) {
         assert(XCheckTypedEvent(client, ClientMessage, &ev) && ev.xclient.window == cover);
         assert((Atom)ev.xclient.data.l[0] == ping && (Window)ev.xclient.data.l[2] == cover);
         assert(!XCheckTypedEvent(client, ClientMessage, &ev));
-        if (questions == 1) {
+        if (questions < 3) {
             ev.xclient.window = DefaultRootWindow(client);
-            XSendEvent(client, ev.xclient.window, False, SubstructureNotifyMask | SubstructureRedirectMask, &ev);
+            long mask = questions == 1 ? SubstructureNotifyMask : StructureNotifyMask;
+            XSendEvent(client, ev.xclient.window, False, mask | SubstructureRedirectMask, &ev);
         } else {
             XDestroyWindow(client, cover);
         }
@@ -76,7 +78,7 @@ static int ping_step(void) {
         assert(polls < 200);
         return 0;
     }
-    if (questions == 2) {
+    if (questions == 3) {
         puts("PASS the bridge knows when all programs answer");
         return -1;
     }

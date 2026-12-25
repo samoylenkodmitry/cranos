@@ -98,6 +98,7 @@ pub mod vr_stream_policy;
 pub mod vtx_devices;
 pub mod vtx_ept;
 pub mod vtx_mmio;
+pub mod vtx_smp;
 pub mod vtx_virtio;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;

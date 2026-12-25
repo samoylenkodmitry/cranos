@@ -148,6 +148,14 @@ fn pci_config_bar0_mmio_pio_and_legacy_ports_route_cleanly() {
     }
     assert_eq!(bus.serial_bytes(), b"BUS_OK");
     assert_eq!(bus.pio_in(0x03FD, 1), 0x60);
+    // 16550A FIFO + THRI interrupt semantics on COM1 (IIR = 0xC2 -> ack clears to 0xC1).
+    bus.pio_out(0x03FA, 1, 0xC7); // FCR enable FIFO
+    assert_eq!(bus.pio_in(0x03FA, 1), 0xC1);
+    bus.pio_out(0x03FC, 1, 0x0B); // MCR: DTR | RTS | OUT2
+    bus.pio_out(0x03F9, 1, 0x02); // IER: THRI
+    assert_eq!(bus.pio_in(0x03FA, 1), 0xC2);
+    assert_eq!(bus.pio_in(0x03FA, 1), 0xC1);
+    bus.pio_out(0x03F9, 1, 0x00);
     assert!(!bus.reset_requested());
     bus.pio_out(0x0064, 1, 0xFE);
     assert!(bus.reset_requested());

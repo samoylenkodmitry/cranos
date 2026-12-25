@@ -282,8 +282,51 @@ def run_test(
                     flush=True,
                 )
 
-            # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
-            linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
+            # Verify POST /vm/vtx_smp_probe (2-vCPU shared-EPT INIT/SIPI + bidirectional IPI).
+            smp_code, raw_smp = client.post_json("/vm/vtx_smp_probe", {})
+            smp_resp = json.loads(raw_smp)
+            print(
+                f"POST /vm/vtx_smp_probe -> HTTP {smp_code}: {json.dumps(smp_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert smp_code == 200, (smp_code, smp_resp)
+                assert smp_resp["supported"] is True, smp_resp
+                assert smp_resp["ok"] is True, smp_resp
+                assert smp_resp["bsp_mailbox"] == 0xC4A00001, smp_resp
+                assert smp_resp["ap_echo"] == 0xC4A00001, smp_resp
+                assert smp_resp["ap_reply"] == 0xC4A0BEEF, smp_resp
+                assert smp_resp["bsp_ipi_count"] == 1, smp_resp
+                assert smp_resp["ap_sipi_vector"] == 0x08, smp_resp
+                assert smp_resp["ap_startup_gpa"] == 0x8000, smp_resp
+                assert smp_resp["bsp_eois"] >= 1, smp_resp
+                assert smp_resp["smp_snapshot_crc_ok"] is True, smp_resp
+                assert smp_resp["bsp_halted"] is True, smp_resp
+                assert smp_resp["ap_halted"] is True, smp_resp
+                assert smp_resp["arena_bytes_after"] == 0, smp_resp
+                print(
+                    f"PASS Intel VT-x 2-vCPU shared-EPT SMP INIT/SIPI + IPI: "
+                    f"vpids=({smp_resp['bsp_vpid']},{smp_resp['ap_vpid']}) "
+                    f"exits=({smp_resp['bsp_exits']},{smp_resp['ap_exits']}) "
+                    f"ap_reply=0x{smp_resp['ap_reply']:08x} ipis={smp_resp['bsp_ipi_count']} "
+                    f"snap={smp_resp['smp_snapshot_bytes']}B",
+                    flush=True,
+                )
+            else:
+                assert smp_code == 501, (smp_code, smp_resp)
+                assert smp_resp["supported"] is False, smp_resp
+                assert smp_resp["ok"] is False, smp_resp
+                assert isinstance(smp_resp["error"], str) and smp_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), smp_resp
+                print(
+                    f"PASS Intel VT-x SMP probe non-VMX graceful fallback (HTTP 501): "
+                    f"{smp_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_boot_linux boots through virtio-blk discovery & Ring-3 /init.
+            linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=200000", {})
             linux_resp = json.loads(raw_linux)
             print(
                 f"POST /vm/vtx_boot_linux -> HTTP {linux_code}: {json.dumps(linux_resp)}",
@@ -296,13 +339,17 @@ def run_test(
                     assert linux_resp["ok"] is True, linux_resp
                     assert linux_resp["arena_bytes_after"] == 0, linux_resp
                     assert "Linux version" in linux_resp["serial"], linux_resp["serial"][:300]
+                    assert linux_resp.get("virtio_blk_detected") is True, linux_resp["serial"][-1500:]
+                    assert linux_resp.get("userspace_reached") is True, linux_resp["serial"][-1500:]
+                    assert linux_resp.get("halted") is True, linux_resp
                     if virt["vtx"]["vpid"]:
                         assert linux_resp["vpid"] >= 1, linux_resp
                     if linux_resp["ept_ad_enabled"]:
                         assert linux_resp["dirty_bytes"] > 0, linux_resp
                     print(
-                        f"PASS Intel VT-x Linux direct boot: exits={linux_resp['exits']} "
-                        f"intr_exits={linux_resp['intr_exits']} vpid={linux_resp['vpid']} "
+                        f"PASS Intel VT-x Linux userspace + virtio-blk boot: "
+                        f"exits={linux_resp['exits']} intr_exits={linux_resp['intr_exits']} "
+                        f"vpid={linux_resp['vpid']} virtio_reqs={linux_resp.get('virtio_requests_ok')} "
                         f"dirty_bytes={linux_resp['dirty_bytes']} "
                         f"serial_len={linux_resp['serial_len']}",
                         flush=True,

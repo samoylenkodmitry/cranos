@@ -1090,8 +1090,12 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
         if (fd < 0) break;
         ssize_t n = pwrite(fd, pay + len, pay_len - len, (off_t)arg0);
         if (n < 0) break;
+        /* A guest with its own cache sends the time of a file after its writes. It can leave that request out
+         * when the file already has this time. */
+        struct stat st;
+        uint32_t mtime = fstat(fd, &st) == 0 ? (uint32_t)st.st_mtime : 0;
         close(fd);
-        write_reply_hdr(buf, op, 0, (uint64_t)n, 0, 0, 0, 0);
+        write_reply_hdr(buf, op, 0, (uint64_t)n, 0, 0, mtime, 0);
         return;
     }
     case OP_CREATE: {

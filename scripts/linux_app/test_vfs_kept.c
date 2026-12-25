@@ -412,6 +412,18 @@ static void linux_hears_of_changes_by_others(void) {
     release(node);
     assert(g_calls == calls);
 
+    /* The disk gave the file this second at its last write. The next time and a cut file need a request. */
+    assert(write_node(node, "ONE") == 0);
+    uint64_t second = time_of("/home/note");
+    calls = g_calls;
+    assert(set_file(node, FATTR_MTIME, 0, second) == 0 && g_calls == calls);
+    open_node(node);
+    release(node);
+    assert(g_calls == calls && look(g_home, "note") == node);
+    assert(set_file(node, FATTR_MTIME, 0, second - 9) == 0 && time_of("/home/note") == second - 9);
+    assert(write_node(node, "one") == 0 && set_file(node, FATTR_SIZE | FATTR_MTIME, 3, second - 8) == 0);
+    assert(time_of("/home/note") == second - 8 && look(g_home, "note") == node);
+
     /* Nobody else changed the file. */
     assert(look(g_home, "note") == node && set_file(node, FATTR_SIZE | FATTR_MTIME, 2, 1000000001) == 0);
     assert(look(g_home, "note") == node && set_file(node, FATTR_MTIME, 0, 1000000002) == 0);

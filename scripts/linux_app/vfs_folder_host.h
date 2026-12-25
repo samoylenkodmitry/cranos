@@ -153,7 +153,8 @@ static uint64_t host_call(unsigned char *page, size_t len) {
                                       (S_ISLNK(st.st_mode) ? VFS_FLAG_IS_SYMLINK : 0) |
                                       (g_one_writer && strcmp(path, "/home") == 0 ? VFS_FLAG_ONE_WRITER : 0));
     put_le32(page + 20, (uint32_t)out);
-    put_le32(page + 24, (uint32_t)st.st_mode);
+    int wrote = op == VFS_OP_WRITE && rc >= 0 && lstat(on_disk(path), &st) == 0;
+    put_le32(page + 24, wrote ? (uint32_t)st.st_mtime : (uint32_t)st.st_mode);
     put_le32(page + 28, op == VFS_OP_STAT ? (uint32_t)st.st_mtime : g_now);
     if (op == VFS_OP_CREATE && rc >= 0) {
         put_le32(page + 20, 4);

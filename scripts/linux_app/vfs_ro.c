@@ -475,6 +475,8 @@ static uint64_t get_le64(const unsigned char *p) {
 static uint32_t g_rpc_unsaved;
 /* The time of the last change of a content or a name, from the answer of the desktop. */
 static uint32_t g_rpc_changed;
+/* The time that the file has after the last write, in seconds. 0 comes from an older service. */
+static uint32_t g_rpc_mtime;
 
 static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
                       uint32_t aux0, const char *path,
@@ -578,6 +580,7 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
     }
     if (op == VFS_OP_WRITE || op == VFS_OP_TRUNCATE || op == VFS_OP_FALLOCATE || op == VFS_OP_RENAME) {
         g_rpc_changed = get_le32(g_rpc_page + 28);
+        g_rpc_mtime = op == VFS_OP_WRITE ? get_le32(g_rpc_page + 24) : 0;
     } else if (op == VFS_OP_CREATE && payload_len == 4u) {
         /* The header has the time of the file here. */
         g_rpc_changed = get_le32(g_rpc_page + VFS_HEADER_BYTES);
@@ -633,8 +636,9 @@ typedef struct {
     uint64_t seen_size;
     uint64_t seen_mtime;
     uint32_t seen_mtime_ns;
-    /* A write came after the last time from Linux. */
+    /* A write came after the last time from Linux. The disk gave the file this time then, or 0. */
     int wrote;
+    uint32_t wrote_at;
     /* Somebody else changed the file. The next search for its name gets a new number. Linux only gives this
      * one back. */
     int old;
@@ -889,6 +893,20 @@ static void node_seen(VfsInode *node) {
     node->wrote = 0;
 }
 
+/* Gives the file the time that Linux has for it. The mount with the cache counts whole seconds. The disk mostly
+ * gave the file the same second at the last write, so most new files need no request. */
+static int node_send_time(const VfsState *st, VfsInode *node, uint64_t mtime, uint32_t mtime_ns) {
+    int has_it = st->cached && node->wrote && node->wrote_at != 0 && node->wrote_at == mtime;
+    int err = has_it ? 0 : vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, mtime, mtime_ns, 0, node->path, NULL, 0, NULL,
+                                      NULL, NULL, NULL, NULL, 0, NULL);
+    if (err == 0) {
+        node->seen_mtime = mtime;
+        node->seen_mtime_ns = mtime_ns;
+        node->wrote = 0;
+    }
+    return err;
+}
+
 /* Looks at the facts that the disk has for a name. Linux sends all changes of a file before its last close.
  * When the disk has another size or time after that, somebody else changed the file. Linux would keep its
  * own size, so the name gets a new number. */
@@ -1138,9 +1156,8 @@ static void inode_release(VfsState *st, uint64_t ino) {
     }
     if (st->cached && node->wrote && !node->kept) {
         /* The last write overtook the time of the file on its way here. */
+        (void)node_send_time(st, node, node->seen_mtime, node->seen_mtime_ns);
         node->wrote = 0;
-        (void)vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, node->seen_mtime, node->seen_mtime_ns, 0, node->path, NULL, 0,
-                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
     }
     if (node->told) {
         node_saved(node);
@@ -1955,6 +1972,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         node->seen_size = node->size > node->seen_size ? node->size : node->seen_size;
         node->wrote = 1;
+        node->wrote_at = g_rpc_mtime;
         struct fuse_write_out out;
         memset(&out, 0, sizeof(out));
         out.size = (uint32_t)written;
@@ -2195,6 +2213,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             }
             node->size = node->seen_size = sa.size;
             node->dirty = node->wrote = 1;
+            node->wrote_at = 0;
         }
         if ((sa.valid & FATTR_MODE) != 0) {
             int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CHMOD, 0, sa.mode & 07777u, 0, node->path,
@@ -2205,15 +2224,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             }
         }
         if ((sa.valid & FATTR_MTIME) != 0) {
-            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, sa.mtime, sa.mtimensec, 0, node->path,
-                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            int err = node_send_time(st, node, sa.mtime, sa.mtimensec);
             if (err < 0) {
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
                 return;
             }
-            node->seen_mtime = sa.mtime;
-            node->seen_mtime_ns = sa.mtimensec;
-            node->wrote = 0;
         }
         uint64_t size = node->size;
         uint32_t flags = 0, mode = node->mode, mtime = node->mtime;
@@ -2352,6 +2367,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             uint64_t end = fa.offset + fa.length;
             node->seen_size = (fa.mode & VFS_KEEP_SIZE) == 0 && end > node->seen_size ? end : node->seen_size;
             node->wrote = 1;
+            node->wrote_at = 0;
         }
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;

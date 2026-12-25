@@ -160,6 +160,7 @@ pub mod usb_hub;
 pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod usb_storage;
+pub mod usb_uvc;
 pub mod user_message;
 pub mod vcpu_sched;
 pub mod vlapic;

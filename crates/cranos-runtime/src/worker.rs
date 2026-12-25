@@ -102,6 +102,7 @@ pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
 pub const EEXIST: i64 = -17;
+pub const ENODEV: i64 = -19;
 pub const ENOTDIR: i64 = -20;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;

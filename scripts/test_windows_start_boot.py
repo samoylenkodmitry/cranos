@@ -26,7 +26,13 @@ import time
 import traceback
 from urllib.request import Request, urlopen
 
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
+from test_base_template_boot import build_multi_image_disk, wait_visible_app
+from test_linux_base_boot import COLORS, checkpoint, make_program
+from test_pooled_vfs_boot import build_initrd, build_storage_initrd
+from test_rust_app import Desktop
 from test_task_boot import probe
 from test_uefi_network_boot import NET_CFG, dump_device, packets_of_guest
 from test_uefi_vm_boot import build_ext4_with_files
@@ -311,6 +317,44 @@ def with_programs(guest: Guest, disk: int, seconds: int) -> None:
         assert state["windows"] == "ready", state["windows"]
 
 
+def beside_linux(guest: Guest, port: int, seconds: int) -> None:
+    """A person opens a Linux program again and again. Nobody waits for Windows, so its preparation stands still
+    until the program has a window. The program is a temporary one, so each start is new."""
+    desktop = Desktop(CranosClient("127.0.0.1", port), None)
+    end = time.monotonic() + 120
+    while checkpoint(desktop) is None or guest.call("/vm/uefi/status")["windows"] != "prepares":
+        assert time.monotonic() < end, "CranOS did not prepare Linux and Windows"
+        time.sleep(1)
+
+    def open_linux() -> tuple[float, int, int]:
+        """The time to the first picture, and the halts and the requests of Windows in this time."""
+        before, begin = guest.call("/vm/uefi/status"), time.monotonic()
+        surface = start_entry(desktop, 0)
+        picture = wait_visible_app(desktop, surface, COLORS[0], "program", t0=begin, max_rtt_ms=5000, timeout_s=90)[1]
+        after = guest.call("/vm/uefi/status")
+        desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+        end = time.monotonic() + 30
+        while surface in surfaces(desktop.get("/vm/window")):
+            assert time.monotonic() < end, "the program did not close"
+            time.sleep(0.1)
+        return picture / 1000, after["exits"] - before["exits"], after["nvme_reads"] - before["nvme_reads"]
+
+    times, begin = [], time.monotonic()
+    while guest.call("/vm/uefi/status")["windows"] == "prepares":
+        assert time.monotonic() - begin < seconds, "Windows was not ready"
+        if len(times) < 8:
+            times.append(open_linux())
+            say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
+        time.sleep(8)
+    state = guest.call("/vm/uefi/status")
+    say(f"Windows ready after {time.monotonic() - begin:.0f} s: windows={state['windows']} end={state['shutdown_reason']!r} copy={stored(guest)}")
+    assert state["windows"] == "ready" and stored(guest)["quiet"], state["windows"]
+    alone = [open_linux()[0] for _ in range(4)]
+    during = sorted(one[0] for one in times)[len(times) // 2]
+    say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
+    assert during < 1.5 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"
+
+
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
     def found(state: dict) -> bool:
         if state["nvme_reads"] < 2000:
@@ -332,7 +376,9 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
     others = len(packets_of_guest(heads))
     try:
-        if args.programs:
+        if args.linux:
+            beside_linux(guest, port, args.seconds)
+        elif args.programs:
             (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
         elif args.container:
             in_container(guest, disk, args.seconds, args.quiet)
@@ -356,6 +402,22 @@ def panic(log: Path) -> list[str]:
     return lines[at:at + 4]
 
 
+def build_linux(tmp: Path, args: argparse.Namespace) -> None:
+    """A computer with one small Linux program and the place for the stored Linux."""
+    build_initrd(tmp / "CRANOSBL.CPO")
+    build_storage_initrd(tmp / "STORAGE.CPO")
+    (tmp / "LINUX.CFG").write_text("first first+vcpus=6 Calculator\n")
+    build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG,
+                extra_esp_files=[(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+    store = tmp / "snapshots.img"
+    with store.open("wb") as out:
+        for _ in range(1024):
+            out.write(b"\1" * (1 << 20))
+    firmware = tmp / "OVMF.fd"
+    firmware.write_bytes(args.ovmf.read_bytes())
+    build_multi_image_disk([make_program(tmp, "first"), store, firmware], tmp / "data.img", tmp / "root", args.linux, args.linux)
+
+
 def run(args: argparse.Namespace) -> None:
     # A stopped test removes its folder too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -363,10 +425,13 @@ def run(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="cranos-windows-", dir=RAM) as folder:
         tmp = Path(folder)
         esp, data = tmp / "esp.img", tmp / "data.img"
-        build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
-        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf})
+        if args.linux:
+            build_linux(tmp, args)
+        else:
+            build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
+            build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf})
         try:
-            probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4,
+            probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=8 if args.linux else 4,
                   exercise=lambda port: exercise(port, args, tmp / "heads.pcap"),
                   extra_devices=[*dump_device(tmp / "heads.pcap"),
                                  "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
@@ -393,6 +458,7 @@ def main() -> None:
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
+    args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")

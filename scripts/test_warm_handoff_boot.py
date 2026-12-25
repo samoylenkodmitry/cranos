@@ -92,8 +92,10 @@ def run(
         assert warm_sha != recovery_sha
 
         slot_b.write_bytes(warm_kernel)
+        # Stage CRANOS_B.ELF with tries=0/1 so UEFI boots Slot A on Boot 1,
+        # then arm Slot B via POST /boot/arm_b before testing Slot A -> Slot B warm handoff.
         slot_b_meta.write_text(
-            f"tries=1/1\npromoted=0\nsize={len(warm_kernel)}\nsha256={warm_sha}\n"
+            f"tries=0/1\npromoted=0\nsize={len(warm_kernel)}\nsha256={warm_sha}\n"
         )
         build_image(
             str(efi),
@@ -123,6 +125,10 @@ def run(
                 f"ram_mib={st1['usable_ram_mib']} cores={st1['online_cores']}",
                 flush=True,
             )
+
+            # 1b. Arm staged Slot B trial after Boot 1 starts on Slot A.
+            arm = post_json(client, "/boot/arm_b", {"tries": 1}, expected=200)
+            assert arm.get("ok") is True, arm
 
             # 2. Fail-closed SHA-256 mismatch rejection.
             bad = post_json(

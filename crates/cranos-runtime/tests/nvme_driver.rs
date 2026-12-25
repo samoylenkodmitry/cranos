@@ -766,6 +766,52 @@ fn a_request_waits_for_a_short_recovery() {
     assert!((2_900..3_100).contains(&waited), "{waited} ms");
 }
 
+/// The desktop works for this time and looks at the disk in each frame. Returns when the disk was silent first.
+fn silent_after(ms: u64) -> Option<u64> {
+    let start = device().now;
+    let mut found = None;
+    while device().now < start + ms * MS {
+        background::poll();
+        if disk::is_silent(0) {
+            found.get_or_insert((device().now - start) / MS);
+        } else {
+            assert_eq!(found, None, "the disk gave no answer in this time");
+        }
+        device().now += MS;
+        device().tick();
+    }
+    found
+}
+
+#[test]
+fn a_disk_that_owes_an_answer_for_two_seconds_is_silent() {
+    let _machine = boot();
+    works_again();
+    assert_eq!(silent_after(10_000), None, "a disk without work");
+    // The silence starts with the command. It goes on after the limit of the command and during the abort.
+    device().hold = Some(2);
+    let mut read = Box::pin(async { background::transfer(&OpenDisk::new(0)?, 0, &mut [0; 4096], false).await });
+    assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let first = silent_after(29_000).unwrap();
+    assert!((1_990..2_010).contains(&first), "{first} ms");
+    assert_eq!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Err("NVMe command timeout")));
+    wait_until(Health::Ready, 5_000);
+    assert!(!disk::is_silent(0));
+    works_again();
+
+    // A slow answer ends the silence.
+    (device().hold, device().held_until) = (Some(2), device().now + 3_000 * MS);
+    assert_eq!(read_page(3), Ok(4));
+    assert!(!disk::is_silent(0));
+    // A removed disk is silent until it comes back.
+    device().unplug();
+    wait_until(Health::Removed, 3_000);
+    assert!(silent_after(3_000).is_some());
+    device().plug();
+    wait_until(Health::Ready, 5_000);
+    assert!(!disk::is_silent(0));
+}
+
 #[test]
 fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
     for (opcode, abort_works) in [(2, false), (2, true), (1, false), (0, false)] {

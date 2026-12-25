@@ -15,6 +15,7 @@ const BAR: u8 = 0x10;
 const MEMORY_SPACE: u32 = 0x0002;
 const BUS_MASTER: u32 = 0x0004;
 const SECOND: u64 = 1_000_000_000;
+const SILENCE: u64 = 2 * SECOND;
 
 pub(super) struct NvmeController {
     pub(super) pci_loc: (u8, u8, u8),
@@ -39,6 +40,9 @@ pub(super) struct NvmeController {
     next_check: u64,
     /// The time of the last command in the first queue.
     used: u64,
+    /// The first queue waits for an answer since this time. A lost command counts until the controller works
+    /// again.
+    waits_since: Option<u64>,
 }
 
 /// Values of the firmware. A device that comes back has lost them.
@@ -139,6 +143,7 @@ impl NvmeController {
             setup: SetupProgress::default(),
             next_check: 0,
             used: 0,
+            waits_since: None,
         }
     }
 
@@ -241,6 +246,18 @@ impl NvmeController {
     pub(super) fn command_started(&mut self, now: u64) {
         self.next_check = now + SECOND / 100;
         self.used = now;
+        self.waits_since.get_or_insert(now);
+    }
+
+    /// The first queue got an answer.
+    pub(super) fn answered(&mut self) {
+        self.recovery.answered();
+        self.waits_since = None;
+    }
+
+    /// The disk gives no answer for a longer time than a slow one needs.
+    pub(super) fn is_silent(&self) -> bool {
+        self.waits_since.is_some_and(|since| cpu::now_nanos() >= since + SILENCE)
     }
 
     /// The first queue got a command in this time, or it still works on one.
@@ -297,6 +314,11 @@ impl NvmeController {
             None
         };
         self.recovery = recovery;
+        if !self.recovery.is_ready() {
+            self.waits_since.get_or_insert(now);
+        } else if event.is_some() {
+            self.waits_since = None;
+        }
         if let Some(event) = event {
             log(self.pci_loc, event);
         }

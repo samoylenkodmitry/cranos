@@ -5112,6 +5112,14 @@ impl NetStack {
         } else if method == "GET" && path_base == "/storage/sticks" {
             let body = format!("{}\n", crate::sticks::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/storage/volumes/health" {
+            let body = crate::volume_health_status::health_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/volumes/selftest" {
+            match crate::volume_health_status::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+            }
         } else if method == "POST" && path_base == "/storage/sticks" {
             let body = match crate::sticks::api(body_part) {
                 Ok(()) => serde_json::json!({ "ok": true }),

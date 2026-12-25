@@ -167,6 +167,7 @@ mod svm_uefi;
 mod win_agent_host;
 mod workspace_window_policy;
 mod sandbox;
+mod screen_share_portal;
 mod search_index;
 mod secret_vault_policy;
 mod serial;

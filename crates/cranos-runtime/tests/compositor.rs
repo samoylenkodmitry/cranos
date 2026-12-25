@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use cranos_runtime::compositor::{
-    CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS, WindowMapSpec, WindowProvider,
-    rebuild_damaged_rect, solid_rgba,
+    CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS, SurfaceContentDirty,
+    SurfaceDamageTracker, SurfaceLayerInput, WindowMapSpec, WindowProvider,
+    apply_surface_plan_rgba, rebuild_damaged_rect, solid_rgba,
 };
 use cranos_runtime::focus_contract::{
     AppCapabilities, HostWindowId, KeyDownDecision, KeyDownInput, KeyRecipient,
@@ -1291,4 +1292,479 @@ fn a_shadow_layer_changes_its_strength_without_an_upload() {
         (shadow, 142),
         (window, 255)
     ]);
+}
+
+struct SurfaceRingHarness {
+    w: u32,
+    h: u32,
+    primary: Vec<u8>,
+    slots: [Vec<u8>; SWAPCHAIN_SLOTS],
+    front_slot: usize,
+    flips: u64,
+    tracker: SurfaceDamageTracker,
+    surfaces: HashMap<u64, TestSurface>,
+    last_layers: Vec<SurfaceLayerInput>,
+}
+
+impl SurfaceRingHarness {
+    fn new(w: u32, h: u32) -> Self {
+        let mut primary = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                primary[off] = ((x * 3 + y) % 256) as u8;
+                primary[off + 1] = ((x + y * 5) % 256) as u8;
+                primary[off + 2] = ((x * 7 + y * 2) % 256) as u8;
+                primary[off + 3] = 255;
+            }
+        }
+        Self {
+            w,
+            h,
+            primary,
+            slots: [
+                solid_rgba(w, h, [0, 0, 0, 255]),
+                solid_rgba(w, h, [0, 0, 0, 255]),
+                solid_rgba(w, h, [0, 0, 0, 255]),
+            ],
+            front_slot: 0,
+            flips: 0,
+            tracker: SurfaceDamageTracker::new(w, h),
+            surfaces: HashMap::new(),
+            last_layers: Vec::new(),
+        }
+    }
+
+    fn back_slot(&self) -> usize {
+        ((self.flips + 1) % SWAPCHAIN_SLOTS as u64) as usize
+    }
+
+    fn set_surface_pattern(&mut self, id: u64, w: u32, h: u32, base: [u8; 4], premul: bool) {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                let a = base[3];
+                let r = base[0].wrapping_add(((x * 5 + y) % 37) as u8);
+                let g = base[1].wrapping_add(((x + y * 3) % 37) as u8);
+                let b = base[2].wrapping_add(((x * 2 + y * 7) % 37) as u8);
+                if premul {
+                    pixels[off] = ((u32::from(r) * u32::from(a) + 127) / 255) as u8;
+                    pixels[off + 1] = ((u32::from(g) * u32::from(a) + 127) / 255) as u8;
+                    pixels[off + 2] = ((u32::from(b) * u32::from(a) + 127) / 255) as u8;
+                    pixels[off + 3] = a;
+                } else {
+                    pixels[off] = r;
+                    pixels[off + 1] = g;
+                    pixels[off + 2] = b;
+                    pixels[off + 3] = 255;
+                }
+            }
+        }
+        self.surfaces.insert(id, TestSurface { width: w, height: h, pixels });
+    }
+
+    fn paint_surface_subrect(&mut self, id: u64, rect: PixelRect, color: [u8; 4]) {
+        let surf = self.surfaces.get_mut(&id).expect("missing surface");
+        for y in rect.y..rect.bottom().min(surf.height) {
+            for x in rect.x..rect.right().min(surf.width) {
+                let off = ((y as usize) * (surf.width as usize) + (x as usize)) * 4;
+                surf.pixels[off..off + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn paint_primary_subrect(&mut self, rect: PixelRect, color: [u8; 4]) {
+        for y in rect.y..rect.bottom().min(self.h) {
+            for x in rect.x..rect.right().min(self.w) {
+                let off = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
+                self.primary[off..off + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    /// Independent full-frame CPU reference redraw over `primary` + `last_layers`.
+    fn independent_full_cpu_reference(&self) -> Vec<u8> {
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let mut out = self.primary.clone();
+        for layer in &self.last_layers {
+            let Some(src) = self.surfaces.get(&layer.id) else {
+                continue;
+            };
+            for y in 0..h {
+                let sy = y as i32 - layer.dst_y;
+                if sy < 0 || sy >= layer.height as i32 || sy >= src.height as i32 {
+                    continue;
+                }
+                for x in 0..w {
+                    let sx = x as i32 - layer.dst_x;
+                    if sx < 0 || sx >= layer.width as i32 || sx >= src.width as i32 {
+                        continue;
+                    }
+                    let so = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+                    let doff = (y * w + x) * 4;
+                    if !layer.transparent {
+                        out[doff..doff + 4].copy_from_slice(&src.pixels[so..so + 4]);
+                    } else {
+                        let sa = u32::from(src.pixels[so + 3]);
+                        if sa == 255 {
+                            out[doff..doff + 4].copy_from_slice(&src.pixels[so..so + 4]);
+                        } else if sa > 0 {
+                            let inv = 255 - sa;
+                            for c in 0..4 {
+                                let sc = u32::from(src.pixels[so + c]);
+                                let dc = u32::from(out[doff + c]);
+                                out[doff + c] = (sc + (dc * inv + 127) / 255).min(255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn composite_and_flip(
+        &mut self,
+        layers: &[SurfaceLayerInput],
+        expand_transparent: bool,
+        flip_ok: bool,
+    ) -> Option<cranos_runtime::compositor::SurfaceCompositePlan> {
+        let _ = self.tracker.sync_surfaces(layers);
+        self.last_layers = layers.to_vec();
+        let slot = self.back_slot();
+        let plan = self.tracker.plan_slot(slot, expand_transparent)?;
+        let surfaces = &self.surfaces;
+        apply_surface_plan_rgba(
+            &mut self.slots[slot],
+            self.w,
+            self.h,
+            &self.primary,
+            &plan,
+            |id| surfaces.get(&id).map(|s| (s.pixels.as_slice(), s.width, s.height)),
+        );
+        self.tracker.commit_slot_rendered(slot, plan.damage_epoch);
+        if flip_ok {
+            self.front_slot = slot;
+            self.flips += 1;
+            self.tracker.commit_slot_presented(slot);
+        }
+        Some(plan)
+    }
+
+    fn front_pixels(&self) -> &[u8] {
+        &self.slots[self.front_slot]
+    }
+}
+
+#[test]
+fn surface_damage_tracker_propagates_move_resize_local_rect_and_z_order_damage() {
+    let mut tracker = SurfaceDamageTracker::new(200, 150);
+
+    // Warm all 3 slots without re-dirtying earlier slots:
+    // - Frame 0 (full) cleans slot 0;
+    // - Frames 1..2 use a 1x1 damage inside (10, 20) so slots 1 and 2 are also warmed,
+    //   then a final render on slot 0 cleans slot 0 to `None` while slots 1 & 2 hold at most 1x1.
+    let initial = [
+        SurfaceLayerInput {
+            id: 1,
+            dst_x: 10,
+            dst_y: 20,
+            width: 40,
+            height: 30,
+            transparent: false,
+            content_dirty: SurfaceContentDirty::Full,
+        },
+        SurfaceLayerInput {
+            id: 2,
+            dst_x: 120,
+            dst_y: 80,
+            width: 50,
+            height: 40,
+            transparent: false,
+            content_dirty: SurfaceContentDirty::Full,
+        },
+    ];
+    let _ = tracker.sync_surfaces(&initial);
+    let p0 = tracker.plan_slot(0, true).expect("initial slot 0");
+    assert_eq!(p0.damage, PixelRect::new(0, 0, 200, 150));
+    tracker.commit_slot_rendered(0, p0.damage_epoch);
+    tracker.commit_slot_presented(0);
+    assert_eq!(tracker.plan_slot(0, true), None);
+
+    // 1. Move window 1 from (10,20,40,30) -> (30,25,40,30): damage MUST be old ∪ new = (10,20,60,35).
+    let moved = [
+        SurfaceLayerInput {
+            id: 1,
+            dst_x: 30,
+            dst_y: 25,
+            width: 40,
+            height: 30,
+            transparent: false,
+            content_dirty: SurfaceContentDirty::Clean,
+        },
+        SurfaceLayerInput {
+            id: 2,
+            dst_x: 120,
+            dst_y: 80,
+            width: 50,
+            height: 40,
+            transparent: false,
+            content_dirty: SurfaceContentDirty::Clean,
+        },
+    ];
+    let delta = tracker.sync_surfaces(&moved).expect("move produces damage");
+    assert_eq!(delta, PixelRect::new(10, 20, 60, 35));
+    let plan = tracker.plan_slot(0, true).expect("moved frame plan");
+    assert_eq!(plan.damage, PixelRect::new(10, 20, 60, 35));
+    assert!(plan.needs_primary);
+    // Window 2 does NOT intersect (10,20,60,35) so it must be omitted completely!
+    assert_eq!(plan.layers.len(), 1);
+    assert_eq!(plan.layers[0].id, 1);
+    tracker.commit_slot_rendered(0, plan.damage_epoch);
+    tracker.commit_slot_presented(0);
+
+    // Warm slot 1 with its initial full frame so slot 1 becomes clean (`None`).
+    tracker.mark_primary_dirty(Some(PixelRect::new(120, 80, 1, 1)));
+    let warm1 = tracker.plan_slot(1, true).expect("warm slot 1");
+    assert_eq!(warm1.damage, PixelRect::new(0, 0, 200, 150));
+    tracker.commit_slot_rendered(1, warm1.damage_epoch);
+    tracker.commit_slot_presented(1);
+
+    // 2. Resize window 2 shrink (120,80,50,40) -> (120,80,30,20): damage MUST be old ∪ new = (120,80,50,40).
+    let resized = [
+        moved[0],
+        SurfaceLayerInput {
+            id: 2,
+            dst_x: 120,
+            dst_y: 80,
+            width: 30,
+            height: 20,
+            transparent: false,
+            content_dirty: SurfaceContentDirty::Clean,
+        },
+    ];
+    let delta_shrink = tracker.sync_surfaces(&resized).expect("shrink produces damage");
+    assert_eq!(delta_shrink, PixelRect::new(120, 80, 50, 40));
+
+    // Slot 1 was clean before the shrink, so slot 1 sees strictly the shrink damage (120,80,50,40).
+    let plan_s1 = tracker.plan_slot(1, true).expect("slot 1 shrink damage");
+    assert_eq!(plan_s1.damage, PixelRect::new(120, 80, 50, 40));
+    tracker.commit_slot_rendered(1, plan_s1.damage_epoch);
+    tracker.commit_slot_presented(1);
+
+    // Now move window 1 AND shrink window 2 across two frames without touching slot 0:
+    // slot 0 accumulates the union of BOTH changes!
+    let moved_again = [
+        SurfaceLayerInput {
+            dst_x: 10,
+            dst_y: 20,
+            ..resized[0]
+        },
+        resized[1],
+    ];
+    let delta_m2 = tracker.sync_surfaces(&moved_again).expect("second move");
+    assert_eq!(delta_m2, PixelRect::new(10, 20, 60, 35));
+    let plan_s0_union = tracker.plan_slot(0, true).expect("slot 0 union of shrink + move");
+    assert_eq!(plan_s0_union.damage, PixelRect::new(10, 20, 160, 100));
+    tracker.commit_slot_rendered(0, plan_s0_union.damage_epoch);
+    tracker.commit_slot_presented(0);
+
+    // 3. Non-overlapping z-order swap (window 1 at (10,20) vs window 2 at (120,80)) -> ZERO damage!
+    let swapped_disjoint = [moved_again[1], moved_again[0]];
+    assert_eq!(tracker.sync_surfaces(&swapped_disjoint), None);
+    assert_eq!(tracker.plan_slot(0, true), None);
+
+    // 4. Local dirty rect inside window 1 (local (5,4,10,8) -> screen (15,24,10,8)) is completely
+    // occluded by opaque window 1 -> needs_primary == false and ONLY window 1 is blitted!
+    let local_dirty = [
+        moved_again[1],
+        SurfaceLayerInput {
+            content_dirty: SurfaceContentDirty::Rect(PixelRect::new(5, 4, 10, 8)),
+            ..moved_again[0]
+        },
+    ];
+    let delta_local = tracker.sync_surfaces(&local_dirty).expect("local dirty rect");
+    assert_eq!(delta_local, PixelRect::new(15, 24, 10, 8));
+    let plan_local = tracker.plan_slot(0, true).expect("local rect plan");
+    assert_eq!(plan_local.damage, PixelRect::new(15, 24, 10, 8));
+    assert!(!plan_local.needs_primary, "opaque window fully covers its own interior damage");
+    assert_eq!(plan_local.layers.len(), 1);
+    assert_eq!(plan_local.layers[0].id, 1);
+    assert_eq!(plan_local.layers[0].clip, PixelRect::new(15, 24, 10, 8));
+    assert_eq!(plan_local.layers[0].src_x, 5);
+    assert_eq!(plan_local.layers[0].src_y, 4);
+}
+
+#[test]
+fn surface_damage_tracker_partial_compositing_matches_cpu_reference_across_ring_slots() {
+    for expand_transparent in [false, true] {
+        let mut h = SurfaceRingHarness::new(160, 120);
+        // Surface 1: opaque editor window.
+        h.set_surface_pattern(1, 56, 44, [40, 110, 190, 255], false);
+        // Surface 2: translucent glass overlay overlapping surface 1.
+        h.set_surface_pattern(2, 48, 36, [220, 90, 60, 140], true);
+        // Surface 3: opaque window partially offscreen at bottom-right.
+        h.set_surface_pattern(3, 50, 40, [60, 180, 90, 255], false);
+
+        let mut layers = vec![
+            SurfaceLayerInput {
+                id: 1,
+                dst_x: 12,
+                dst_y: 14,
+                width: 56,
+                height: 44,
+                transparent: false,
+                content_dirty: SurfaceContentDirty::Full,
+            },
+            SurfaceLayerInput {
+                id: 2,
+                dst_x: 44,
+                dst_y: 26,
+                width: 48,
+                height: 36,
+                transparent: true,
+                content_dirty: SurfaceContentDirty::Full,
+            },
+            SurfaceLayerInput {
+                id: 3,
+                dst_x: 130,
+                dst_y: 96,
+                width: 50,
+                height: 40,
+                transparent: false,
+                content_dirty: SurfaceContentDirty::Full,
+            },
+        ];
+
+        // Warm all 3 ring slots (frame 0 full, frames 1..2 tiny 1x1 interior pixel inside
+        // window 3's upcoming sub-rect so slots 1, 2, and 0 all hold a complete base image).
+        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        for l in &mut layers {
+            l.content_dirty = SurfaceContentDirty::Clean;
+        }
+        for _ in 1..SWAPCHAIN_SLOTS {
+            layers[2].content_dirty = SurfaceContentDirty::Rect(PixelRect::new(6, 4, 1, 1));
+            assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
+            assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+            layers[2].content_dirty = SurfaceContentDirty::Clean;
+        }
+
+        // Idle frame MUST skip cleanly with zero damage.
+        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_none());
+
+        // Step A: Partial interior update inside opaque window 3 (strictly outside window 2).
+        let sub = PixelRect::new(6, 4, 14, 12);
+        h.paint_surface_subrect(3, sub, [250, 230, 30, 255]);
+        layers[2].content_dirty = SurfaceContentDirty::Rect(sub);
+        let plan_a = h
+            .composite_and_flip(&layers, expand_transparent, true)
+            .expect("partial update must composite");
+        assert_eq!(plan_a.damage, PixelRect::new(136, 100, 14, 12));
+        assert!(!plan_a.needs_primary);
+        assert_eq!(plan_a.layers.len(), 1);
+        assert_eq!(plan_a.layers[0].id, 3);
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        layers[2].content_dirty = SurfaceContentDirty::Clean;
+
+        // Step B: Move translucent window 2 across 4 frames (including negative off-screen origin).
+        for (nx, ny) in [(52, 32), (24, 18), (-12, -8), (38, 22)] {
+            layers[1].dst_x = nx;
+            layers[1].dst_y = ny;
+            let plan = h
+                .composite_and_flip(&layers, expand_transparent, true)
+                .expect("translucent move must composite");
+            assert!(plan.damaged_pixels() > 0);
+            assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        }
+
+        // Step C: Update a small primary background region partially underneath translucent window 2.
+        let bg_rect = PixelRect::new(30, 20, 20, 16);
+        h.paint_primary_subrect(bg_rect, [15, 240, 200, 255]);
+        h.tracker.mark_primary_dirty(Some(bg_rect));
+        let plan_c = h
+            .composite_and_flip(&layers, expand_transparent, true)
+            .expect("primary dirty under translucent must composite");
+        if expand_transparent {
+            // Must expand to cover all of translucent window 2 so no double-blending occurs.
+            assert!(plan_c.damage.contains_rect(PixelRect::new(38, 22, 48, 36)));
+        }
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+
+        // Step D: Swap overlapping z-order (put opaque window 1 ABOVE translucent window 2).
+        layers.swap(0, 1);
+        let plan_d = h
+            .composite_and_flip(&layers, expand_transparent, true)
+            .expect("overlapping z-order swap must composite");
+        assert!(plan_d.damaged_pixels() > 0);
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+
+        // Step E: Resize window 1 larger & move partially offscreen, then close window 2 completely.
+        h.set_surface_pattern(1, 72, 54, [90, 60, 210, 255], false);
+        layers[1].dst_x = -16;
+        layers[1].dst_y = 20;
+        layers[1].width = 72;
+        layers[1].height = 54;
+        layers[1].content_dirty = SurfaceContentDirty::Full;
+        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+        layers[1].content_dirty = SurfaceContentDirty::Clean;
+
+        // Remove translucent window 2.
+        layers.remove(0);
+        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_some());
+        assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+
+        // Subsequent idle frame skips with zero damage!
+        assert!(h.composite_and_flip(&layers, expand_transparent, true).is_none());
+    }
+}
+
+#[test]
+fn surface_damage_tracker_zero_damage_skip_and_busy_flip_retry_preservation() {
+    let mut h = SurfaceRingHarness::new(120, 80);
+    h.set_surface_pattern(10, 40, 30, [180, 50, 90, 255], false);
+    let mut layers = vec![SurfaceLayerInput {
+        id: 10,
+        dst_x: 16,
+        dst_y: 12,
+        width: 40,
+        height: 30,
+        transparent: false,
+        content_dirty: SurfaceContentDirty::Full,
+    }];
+
+    // Initial render succeeds, flip is deferred (`skipped_busy`: flip_ok = false).
+    let slot_before = h.back_slot();
+    let plan0 = h
+        .composite_and_flip(&layers, true, false)
+        .expect("initial frame must plan");
+    assert_eq!(plan0.back_slot, slot_before);
+    assert!(h.tracker.has_unpresented_damage());
+
+    // Calling render again on the SAME unflipped slot with zero new damage skips re-compositing!
+    layers[0].content_dirty = SurfaceContentDirty::Clean;
+    assert_eq!(
+        h.composite_and_flip(&layers, true, false),
+        None,
+        "already-rendered back slot with zero new damage must not re-composite"
+    );
+    assert!(h.tracker.has_unpresented_damage());
+
+    // Busy flip retry now succeeds -> front advances and subsequent idle frames skip cleanly!
+    h.front_slot = slot_before;
+    h.flips += 1;
+    h.tracker.commit_slot_presented(slot_before);
+    assert!(!h.tracker.has_unpresented_damage());
+    assert_eq!(h.front_pixels(), h.independent_full_cpu_reference().as_slice());
+
+    for _ in 0..5 {
+        assert_eq!(
+            h.composite_and_flip(&layers, true, true),
+            None,
+            "idle ticks after present must skip compositing"
+        );
+    }
 }

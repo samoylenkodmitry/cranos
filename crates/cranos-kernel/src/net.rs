@@ -3923,7 +3923,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/vsync" {
             let body = crate::nvgpu_ui::vsync_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
-        } else if method == "GET" && path_base == "/gpu/compositor" {
+        } else if method == "GET"
+            && (path_base == "/gpu/compositor" || path_base == "/gpu/compositor/status")
+        {
             let body = crate::gpu_compositor::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/compositor" {

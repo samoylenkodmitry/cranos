@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::block_volume::PhysicalExtent;
-use cranos_runtime::sleeping_linux::ASLEEP;
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
 use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
@@ -59,11 +58,7 @@ impl FileClaim {
         bytes: u64,
     ) -> Result<Self, &'static str> {
         let find = || LEASES.lock().file_map_by_vol(vol_name);
-        let found = find().or_else(|| {
-            storage_bridge::refresh_partitions();
-            find()
-        });
-        let (partition, map) = found.ok_or("the partition of the file is unknown")?;
+        let (partition, map) = find().ok_or("the partition of the file is unknown")?;
         let name = format!("/{}{rel_path}", partition.vol_name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
@@ -72,7 +67,7 @@ impl FileClaim {
             FileMap::Service(generation) => generation,
             FileMap::Later => return Err(LATER),
             FileMap::ReadOnly => {
-                return Err(if LEASES.lock().linux_is_asleep { ASLEEP } else { READ_ONLY });
+                return Err(LEASES.lock().closed.why().unwrap_or(READ_ONLY));
             }
             FileMap::Host => return Err(NEEDS_SERVICE),
         };
@@ -90,11 +85,7 @@ impl FileClaim {
     pub async fn take(path: &str, bytes: u64) -> Result<Self, &'static str> {
         let (disk, start, real) = read_later(|| ext4::locate(path)).await?;
         let find = || LEASES.lock().file_map(disk, start);
-        let found = find().or_else(|| {
-            storage_bridge::refresh_partitions();
-            find()
-        });
-        let (partition, map) = found.ok_or("the partition of the file is unknown")?;
+        let (partition, map) = find().ok_or("the partition of the file is unknown")?;
         let name = format!("/{}{real}", partition.vol_name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
@@ -104,11 +95,10 @@ impl FileClaim {
             FileMap::Later => return Err(LATER),
             FileMap::Host | FileMap::ReadOnly => {
                 if !read_later(|| ext4::is_settled(disk, start)).await? {
-                    let asleep = LEASES.lock().linux_is_asleep;
+                    let closed = LEASES.lock().closed;
                     return Err(match map {
                         FileMap::Host => NEEDS_SERVICE,
-                        _ if asleep => ASLEEP,
-                        _ => READ_ONLY,
+                        _ => closed.why().unwrap_or(READ_ONLY),
                     });
                 }
                 let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)).await?.2;
@@ -233,7 +223,10 @@ impl Opening {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs.");
         }
         let mut opening = Self { generation, volumes, claims: Vec::new() };
-        let files = LEASES.lock().files_of_service(generation);
+        let mut files = LEASES.lock().files_of_service(generation);
+        // The service changes nothing on a volume for reading, so a claim there has no use.
+        let needs_claim = |path: &str| opening.volumes.iter().any(|(vol, rw)| *rw && path.split('/').nth(1) == Some(vol));
+        files.retain(|(path, ..)| needs_claim(path));
         // Each request waits for the ones before it.
         let mut deadline = now_ns;
         for (path, bytes, parts) in files {

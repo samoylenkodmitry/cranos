@@ -174,12 +174,19 @@ class Test:
     def start(self, label, *, works=True, continues=None):
         """Start a program with its saved home. Return its surface."""
         at, began = len(self.text()), time.monotonic()
-        try:
-            surface = start_entry(self.d, LABELS.index(label), saved=True)
-        except AssertionError:
-            # A start that fails at once has no session.
-            surface = None
+        known = surfaces(self.d.get("/vm/window"))
         failure = lambda: re.search(rf"'{label}' failed: (.*)", self.text()[at:])
+
+        def session():
+            # A start that fails at once has no session.
+            while not failure() and time.monotonic() < began + 10:
+                info = self.d.get("/vm/window")
+                if info["active"] and info["surface_id"] not in known:
+                    return info["surface_id"]
+                time.sleep(0.05)
+            return None
+
+        surface = start_entry(self.d, LABELS.index(label), saved=True, wait=session)
         shown = lambda: any(s["surface_id"] == surface and s["frames"]
                             for s in self.d.get("/vm/window").get("sessions", []))
         self.wait(f"start of {label}", 60, lambda: failure() or shown())

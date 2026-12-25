@@ -169,9 +169,9 @@ impl Storage for Live {
 /// Facts for the rules about one partition.
 fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
     // One lock for both facts. A second `lock()` in the same expression would wait for the first one.
-    let (linux_sleeps, windows) = {
+    let (closed, windows) = {
         let leases = bridge::LEASES.lock();
-        (leases.linux_is_asleep, leases.closed_by_windows(&part.vol))
+        (leases.closed.why(), leases.closed_by_windows(&part.vol))
     };
     Partition {
         fs: rules::kind_of(&part.fs),
@@ -182,7 +182,7 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
         service_runs: ready,
         service_can_run: ready || crate::svm::is_supported(),
         service_keeps_inside: bridge::requests_stay_inside(&part.vol),
-        linux_sleeps,
+        closed,
         windows,
     }
 }

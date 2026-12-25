@@ -25,9 +25,10 @@ use controller::NvmeController;
 use cranos_runtime::nvme_recovery::{
     BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
 };
+use cranos_runtime::sleeping_linux::Place;
 pub use background::WAIT as RECOVERY_WAIT;
 pub use bulk::{Answer, Stream, Ticket};
-pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
+pub use disk::{OpenDisk, is_recovering, is_silent, read_bytes, read_bytes_phys};
 pub use job::{Job, Work, poll_for};
 use queue::{NvmeCmd, NvmeQueue};
 
@@ -198,11 +199,12 @@ fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
     Some(deadline)
 }
 
-fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
+/// Returns the controller with its namespaces. It can have none.
+fn finish_nvme_setup(mut ctrl: NvmeController) -> Result<NvmeController, &'static str> {
     let (bus, dev, func) = ctrl.pci_loc;
     // 4. Identify Controller
     let identify = ctrl.setup_command(controller::IDENTIFY);
-    ctrl.admin_q.submit_and_wait(identify, 3_000).ok()?;
+    ctrl.admin_q.submit_and_wait(identify, 3_000)?;
     (ctrl.serial, ctrl.model) = controller::identity(ctrl.admin_reply());
     let id_bytes = ctrl.admin_reply();
     let firmware = String::from(core::str::from_utf8(&id_bytes[64..72]).unwrap_or("").trim());
@@ -218,8 +220,10 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
     // still supports every sector size on machines with fragmented memory.
     (ctrl.max_xfer_bytes, ctrl.bounce_phys) = match mem::alloc_dma_zeroed(max_xfer_bytes, 4096) {
         Some(buffer) => (max_xfer_bytes, buffer),
-        None if max_xfer_bytes > 128 * 1024 => (128 * 1024, mem::alloc_dma_zeroed(128 * 1024, 4096)?),
-        None => return None,
+        None if max_xfer_bytes > 128 * 1024 => {
+            (128 * 1024, mem::alloc_dma_zeroed(128 * 1024, 4096).ok_or(NO_MEMORY)?)
+        }
+        None => return Err(NO_MEMORY),
     };
 
     // 5. Set the number of queues, then create the completion queue and the submission queue
@@ -228,7 +232,7 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
     ctrl.check_second_queue(controller::QUEUE_COUNT, count);
     for step in [controller::COMPLETION_QUEUE, controller::SUBMISSION_QUEUE] {
         let create = ctrl.setup_command(step);
-        ctrl.admin_q.submit_and_wait(create, 3_000).ok()?;
+        ctrl.admin_q.submit_and_wait(create, 3_000)?;
     }
     for step in [controller::BULK_COMPLETIONS, controller::BULK_SUBMISSIONS] {
         if ctrl.bulk.works {
@@ -241,14 +245,17 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
     // 6. Identify active Namespaces (1..=nn)
     let id_buf = ctrl.admin_buf_phys;
     for nsid in 1..=nn {
-        ctrl.admin_q.prepare().ok()?;
+        ctrl.admin_q.prepare()?;
         unsafe { core::ptr::write_bytes(id_buf as *mut u8, 0, 4096) };
         let identify = ctrl.identify_namespace(nsid);
-        if ctrl.admin_q.submit_and_wait(identify, 2_000).is_err() {
-            continue;
-        }
-        let Some((sector_size, nsze)) = controller::geometry(ctrl.admin_reply()) else {
-            continue;
+        let answer = ctrl.admin_q.submit_and_wait(identify, 2_000);
+        let (sector_size, nsze) = match controller::namespace(answer, ctrl.admin_reply()) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(why) => {
+                did_not_start(ctrl.pci_loc, why);
+                continue;
+            }
         };
         let size_gib = (nsze as u128 * sector_size as u128) / (1024 * 1024 * 1024);
         kprintln!(
@@ -265,7 +272,13 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
         ctrl.namespaces.push((nsid, sector_size, nsze));
     }
 
-    (!ctrl.namespaces.is_empty()).then_some(ctrl)
+    Ok(ctrl)
+}
+
+const NO_MEMORY: &str = "CranOS has no memory for it";
+
+fn did_not_start(pci: (u8, u8, u8), why: impl core::fmt::Display) {
+    crate::block::did_not_start(Place { pci, sata_port: None }, why);
 }
 
 /// Initializes every PCIe NVMe SSD controller in the boot inventory, overlapping
@@ -274,10 +287,11 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Option<NvmeController> {
 pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
     let mut pending = Vec::new();
     for dev in all_pci {
-        if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02
-            && let Some(item) = prepare_nvme_disable(dev, pml4_phys)
-        {
-            pending.push(item);
+        if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
+            match prepare_nvme_disable(dev, pml4_phys) {
+                Some(item) => pending.push(item),
+                None => did_not_start((dev.bus, dev.dev, dev.func), "its registers do not answer"),
+            }
         }
     }
 
@@ -294,33 +308,31 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
     let mut ctrls = Vec::new();
     let mut disks = Vec::new();
     for (p, state) in pending {
-        let (bus, dev, func) = p.pci_loc;
-        match state {
-            BootPollState::Ready => {
-                if let Some(ctrl) = p.ctrl.and_then(finish_nvme_setup) {
-                    for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
-                        disks.push(NvmeNamespace {
-                            ctrl_idx: ctrls.len(),
-                            nsid,
-                            sector_size,
-                            total_sectors,
-                        });
-                    }
-                    ctrls.push(ctrl);
-                }
-            }
-            BootPollState::DisableTimeout => {
-                kprintln!("[nvme] {:02x}:{:02x}.{} disable timeout", bus, dev, func);
-            }
-            BootPollState::ReadyTimeout => {
-                kprintln!("[nvme] {:02x}:{:02x}.{} ready timeout", bus, dev, func);
-            }
+        let started = match state {
+            BootPollState::Ready => p.ctrl.ok_or(NO_MEMORY).and_then(finish_nvme_setup),
+            BootPollState::EnableAllocFailed => Err(NO_MEMORY),
+            BootPollState::DisableTimeout => Err("disable timeout"),
+            BootPollState::ReadyTimeout => Err("ready timeout"),
             BootPollState::Fatal(csts) => {
-                kprintln!("[nvme] {:02x}:{:02x}.{} fatal status CSTS={:#x}", bus, dev, func, csts);
+                kprintln!("[nvme] fatal status CSTS={csts:#x}");
+                Err("fatal status")
             }
-            BootPollState::EnableAllocFailed
-            | BootPollState::Disabling { .. }
-            | BootPollState::Enabling { .. } => {}
+            BootPollState::Disabling { .. } | BootPollState::Enabling { .. } => Err("its start did not end"),
+        };
+        match started {
+            Ok(ctrl) if ctrl.namespaces.is_empty() => {}
+            Ok(ctrl) => {
+                for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
+                    disks.push(NvmeNamespace {
+                        ctrl_idx: ctrls.len(),
+                        nsid,
+                        sector_size,
+                        total_sectors,
+                    });
+                }
+                ctrls.push(ctrl);
+            }
+            Err(why) => did_not_start(p.pci_loc, why),
         }
     }
 

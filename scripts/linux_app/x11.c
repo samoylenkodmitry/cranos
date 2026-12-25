@@ -955,7 +955,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     c.gc = XCreateGC(d, c.copy, GCSubwindowMode | GCGraphicsExposures, &all);
     XSetWindowBackground(d, root, BACKGROUND);
     XClearWindow(d, root);
-    XSelectInput(d, root, SubstructureNotifyMask);
+    // A program sends its answer to _NET_WM_PING to the root window. Qt does this with StructureNotifyMask.
+    // The standard names SubstructureNotifyMask.
+    XSelectInput(d, root, SubstructureNotifyMask | StructureNotifyMask);
 #ifndef CRANOS_X11_TEST
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);

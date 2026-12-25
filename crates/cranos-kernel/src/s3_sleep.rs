@@ -382,11 +382,13 @@ pub fn status_json() -> String {
     } else {
         m.last_result.as_str()
     };
+    let locked = crate::lock_screen::is_locked();
     format!(
-        "{{\"supported\":{},\"ready\":{},\"reason\":{},\"pm1a_cnt\":{},\"pm1b_cnt\":{},\"pm1a_sts\":{},\"pm1b_sts\":{},\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{},\"facs_addr\":{},\"facs_valid\":{},\"facs_version\":{},\"trampoline_phys\":{},\"pml4_phys\":\"{:#x}\",\"active_blockers\":{},\"sleep_count\":{},\"last_woke_via_trampoline\":{},\"last_resume_ms\":{},\"last_quiesce_ms\":{},\"last_result\":\"{}\"}}\n",
+        "{{\"supported\":{},\"ready\":{},\"reason\":{},\"locked\":{},\"pm1a_cnt\":{},\"pm1b_cnt\":{},\"pm1a_sts\":{},\"pm1b_sts\":{},\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{},\"facs_addr\":{},\"facs_valid\":{},\"facs_version\":{},\"trampoline_phys\":{},\"pml4_phys\":\"{:#x}\",\"active_blockers\":{},\"sleep_count\":{},\"last_woke_via_trampoline\":{},\"last_resume_ms\":{},\"last_quiesce_ms\":{},\"last_result\":\"{}\"}}\n",
         p.supported,
         p.ready,
         reason,
+        locked,
         opt_hex16(p.ports.map(|pp| pp.control_a)),
         opt_hex16(p.ports.and_then(|pp| pp.control_b)),
         opt_hex16(p.ports.and_then(|pp| pp.status_a)),
@@ -439,6 +441,14 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     let trampoline_bytes = build_s3_trampoline(trampoline_phys)
         .ok_or_else(|| String::from("invalid S3 waking trampoline physical address"))?;
 
+    // Lock the desktop once pre-flight accepts sleep (no-op when no password is set).
+    // Clear an uncovered desktop shadow buffer before quiescing devices so neither sleep VRAM
+    // nor the initial resume flush can flash unlocked pixels; staying locked on a later abort
+    // is safe.
+    if crate::lock_screen::lock() && !crate::lock_screen::covers_desktop() {
+        fb::clear_shadow_for_lock();
+    }
+
     // 2. Flush pending FAT32 boot-disk writes while NVMe is still fully operational.
     if !fat32::finish(10_000_000_000) {
         let mut m = METRICS.lock();
@@ -490,6 +500,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     );
 
     // 6. Quiesce I/O DMA controllers in reverse dependency order.
+    crate::input::keys_lost();
     wifi::shutdown_for_reboot();
     net::suspend_for_s3();
     hda::suspend_for_s3();
@@ -620,7 +631,7 @@ fn resume_hardware(
 
     let nvme_resumed = nvme::resume_after_s3();
     let _ = ahci::resume_after_s3(pml4_phys);
-    ps2::init();
+    ps2::resume_after_s3();
     i2c_hid::resume_after_s3(pml4_phys);
     xhci::resume_after_s3(pml4_phys);
     let _ = hda::resume_after_s3();

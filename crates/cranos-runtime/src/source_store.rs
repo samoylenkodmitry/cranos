@@ -62,6 +62,14 @@ impl File {
         &self.path
     }
 
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     pub fn executable(&self) -> bool {
         self.executable
     }

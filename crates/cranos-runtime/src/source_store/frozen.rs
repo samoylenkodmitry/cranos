@@ -26,6 +26,11 @@ const SCOPED_MACRO_WORKERS: usize = 24;
 const MAX_MACRO_WORKER_BYTES: usize = 16 << 20;
 const MAX_MACRO_WORKERS_TOTAL: usize = 32 << 20;
 const SCOPED_MACRO_WORKERS_TOTAL: usize = 64 << 20;
+/// Maximum combined byte size of inline proc-macro workers live in a single hosted compilation stage.
+pub const LIVE_MACRO_WORKERS_LIMIT: usize = MAX_MACRO_WORKERS_TOTAL;
+const MAX_UNIT_INPUT_FILES: usize = 960;
+const MAX_UNIT_GENERATED: usize = 32;
+const SCOPED_UNIT_GENERATED: usize = 64;
 const MAX_UNIT_ARGS: usize = 32;
 const SCOPED_UNIT_ARGS: usize = 96;
 const MAX_UNIT_SETTINGS: usize = 32;
@@ -36,6 +41,159 @@ pub const MAX_MACRO_REQUEST_BYTES: usize = 512 * 1024;
 pub const MAX_MACRO_REPLY_BYTES: usize = 4000 * 1024;
 const PLAN: &str = "plan";
 const LOCK: &str = "cranos/Cargo.lock";
+
+/// Verified closure metrics for a frozen build graph across all units and macro stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureReport {
+    pub units: usize,
+    pub total_source_files: usize,
+    pub total_source_bytes: usize,
+    pub max_unit_files: usize,
+    pub max_unit_source_bytes: usize,
+    pub generated_files: usize,
+    pub generated_bytes: usize,
+    pub distinct_macro_workers: usize,
+    pub total_macro_worker_bytes: usize,
+    pub peak_live_macro_workers: usize,
+    pub peak_live_macro_bytes: usize,
+    pub live_macro_budget_bytes: usize,
+}
+
+/// Summary of intermediate archive, live macro-worker, and link-prune accounting across stages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageBudgetSummary {
+    pub stages_completed: usize,
+    pub sealed_archives: usize,
+    pub live_archive_bytes: usize,
+    pub peak_archive_bytes: usize,
+    pub reclaimed_archive_bytes: usize,
+    pub live_macro_bytes: usize,
+    pub peak_live_macro_bytes: usize,
+    pub reclaimed_macro_bytes: usize,
+    pub link_output_bytes: usize,
+}
+
+/// Enforces per-stage live proc-macro worker budgets, stage-boundary reclamation,
+/// intermediate archive budgets, and final link output caps across a native build.
+#[derive(Clone, Copy, Debug)]
+pub struct StageBudgetTracker {
+    scoped: bool,
+    max_live_macro_bytes: usize,
+    max_archive_bytes: usize,
+    max_link_output_bytes: usize,
+    summary: StageBudgetSummary,
+}
+
+impl StageBudgetTracker {
+    pub const fn new(
+        scoped: bool,
+        max_live_macro_bytes: usize,
+        max_archive_bytes: usize,
+        max_link_output_bytes: usize,
+    ) -> Self {
+        Self {
+            scoped,
+            max_live_macro_bytes,
+            max_archive_bytes,
+            max_link_output_bytes,
+            summary: StageBudgetSummary {
+                stages_completed: 0,
+                sealed_archives: 0,
+                live_archive_bytes: 0,
+                peak_archive_bytes: 0,
+                reclaimed_archive_bytes: 0,
+                live_macro_bytes: 0,
+                peak_live_macro_bytes: 0,
+                reclaimed_macro_bytes: 0,
+                link_output_bytes: 0,
+            },
+        }
+    }
+
+    /// Checks live macro-worker and archive budgets immediately before launching a unit compiler.
+    pub fn begin_stage(&mut self, ws: &Workspace) -> Result<()> {
+        let usage = ws.usage();
+        if usage.macro_worker_bytes > self.max_live_macro_bytes {
+            return Err("live macro workers exceed budget");
+        }
+        if usage.archive_bytes > self.max_archive_bytes {
+            return Err("intermediate archives exceed budget");
+        }
+        self.summary.live_macro_bytes = usage.macro_worker_bytes;
+        self.summary.peak_live_macro_bytes = self
+            .summary
+            .peak_live_macro_bytes
+            .max(usage.macro_worker_bytes);
+        self.summary.live_archive_bytes = usage.archive_bytes;
+        self.summary.peak_archive_bytes = self.summary.peak_archive_bytes.max(usage.archive_bytes);
+        Ok(())
+    }
+
+    /// Verifies post-seal macro-worker reclamation (in scoped builds) and archive budget compliance.
+    pub fn finish_stage(&mut self, ws_after_seal: &Workspace) -> Result<()> {
+        let usage = ws_after_seal.usage();
+        if self.scoped && usage.macro_worker_bytes != 0 {
+            return Err("macro workers were not reclaimed at stage boundary");
+        }
+        if usage.macro_worker_bytes > self.max_live_macro_bytes {
+            return Err("live macro workers exceed budget");
+        }
+        if usage.archive_bytes > self.max_archive_bytes {
+            return Err("intermediate archives exceed budget");
+        }
+        let reclaimed_macro = self
+            .summary
+            .live_macro_bytes
+            .saturating_sub(usage.macro_worker_bytes);
+        self.summary.reclaimed_macro_bytes = self
+            .summary
+            .reclaimed_macro_bytes
+            .saturating_add(reclaimed_macro);
+        self.summary.live_macro_bytes = usage.macro_worker_bytes;
+        self.summary.stages_completed += 1;
+        self.summary.sealed_archives = usage.archive_files;
+        self.summary.live_archive_bytes = usage.archive_bytes;
+        self.summary.peak_archive_bytes = self.summary.peak_archive_bytes.max(usage.archive_bytes);
+        Ok(())
+    }
+
+    /// Records bytes reclaimed by [`Workspace::prune_for_link`] before launching the static linker.
+    pub fn record_link_prune(&mut self, ws_after_prune: &Workspace) {
+        let usage = ws_after_prune.usage();
+        let reclaimed_archives = self
+            .summary
+            .live_archive_bytes
+            .saturating_sub(usage.archive_bytes);
+        let reclaimed_macros = self
+            .summary
+            .live_macro_bytes
+            .saturating_sub(usage.macro_worker_bytes);
+        self.summary.reclaimed_archive_bytes = self
+            .summary
+            .reclaimed_archive_bytes
+            .saturating_add(reclaimed_archives);
+        self.summary.reclaimed_macro_bytes = self
+            .summary
+            .reclaimed_macro_bytes
+            .saturating_add(reclaimed_macros);
+        self.summary.live_archive_bytes = usage.archive_bytes;
+        self.summary.sealed_archives = usage.archive_files;
+        self.summary.live_macro_bytes = usage.macro_worker_bytes;
+    }
+
+    /// Enforces the final linked ELF output size budget.
+    pub fn check_link_output(&mut self, elf_bytes: usize) -> Result<()> {
+        if elf_bytes == 0 || elf_bytes > self.max_link_output_bytes {
+            return Err("linked ELF output exceeds budget");
+        }
+        self.summary.link_output_bytes = elf_bytes;
+        Ok(())
+    }
+
+    pub const fn summary(&self) -> StageBudgetSummary {
+        self.summary
+    }
+}
 
 pub struct LoadedFrozen {
     pub workspace: Workspace,
@@ -262,8 +420,214 @@ impl Volume {
         })
     }
 
+    /// Returns the combined verified byte size of all inline macro workers live during unit `i`.
+    pub fn unit_live_macro_bytes(&self, plan: &Plan, i: usize) -> Result<usize> {
+        if i >= plan.units.len() {
+            return Err("unknown frozen unit");
+        }
+        let mut total = 0usize;
+        for worker in plan.unit_inline_workers(i) {
+            let file = self
+                .index
+                .find(worker)
+                .filter(|f| f.executable())
+                .ok_or("missing frozen macro worker")?;
+            total = total
+                .checked_add(file.size)
+                .ok_or("frozen unit macro workers exceed budget")?;
+        }
+        Ok(total)
+    }
+
+    fn collect_unit_generated_paths<'a>(&'a self, unit: &'a Unit, scoped: bool) -> Result<Vec<&'a str>> {
+        let mut required = BTreeSet::new();
+        if let Some(out_dir) = &unit.out_dir {
+            let prefix = format!("{}/", out_dir.trim_start_matches('/'));
+            let mut found = 0usize;
+            for file in self.index.files() {
+                if file.path.starts_with(&prefix) {
+                    if file.executable() {
+                        return Err("executable file in generated OUT_DIR");
+                    }
+                    required.insert(file.path.as_str());
+                    found += 1;
+                }
+            }
+            if found == 0 {
+                return Err("missing generated OUT_DIR input");
+            }
+        }
+        if let Some(isle_dir) = unit.isle_dir() {
+            let prefix = format!("{}/", isle_dir.trim_start_matches('/'));
+            let mut found = 0usize;
+            for file in self.index.files() {
+                if file.path.starts_with(&prefix) {
+                    if file.executable() {
+                        return Err("executable file in generated ISLE_DIR");
+                    }
+                    required.insert(file.path.as_str());
+                    found += 1;
+                }
+            }
+            if scoped && found == 0 {
+                return Err("missing generated ISLE_DIR input");
+            }
+        }
+        for (path, expected_id) in &unit.generated {
+            let file = self
+                .index
+                .find(path)
+                .ok_or("missing verified generated input")?;
+            if file.executable() || file.id != *expected_id {
+                return Err("generated input integrity mismatch");
+            }
+            required.insert(file.path.as_str());
+        }
+        Ok(required.into_iter().collect())
+    }
+
+    async fn parse_unit_input_list<'a>(
+        &'a self,
+        store: &mut impl Objects,
+        plan: &'a Plan,
+        i: usize,
+        max_files: usize,
+    ) -> Result<(Vec<&'a str>, usize, Vec<&'a str>)> {
+        let unit = plan.units.get(i).ok_or("unknown frozen unit")?;
+        let data = self
+            .index
+            .find(&format!("inputs/{i}"))
+            .ok_or("missing frozen input list")?
+            .load(store, INPUT_LIST)
+            .await?;
+        let list = core::str::from_utf8(&data)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or("invalid frozen input list")?;
+        let mut remaining = MAX_BYTES;
+        let mut source_bytes = 0usize;
+        let mut paths = Vec::new();
+        for (n, raw_path) in list.split('\n').enumerate() {
+            if n > 0 && n % super::BATCH_FILES == 0 {
+                crate::checkpoint().await;
+            }
+            if !source_path(raw_path)
+                || paths.last().is_some_and(|&prev| prev >= raw_path)
+                || paths.len() >= max_files
+            {
+                return Err("invalid frozen unit input");
+            }
+            let file = self.index.find(raw_path).ok_or("unknown frozen unit input")?;
+            remaining = remaining
+                .checked_sub(file.size)
+                .ok_or("frozen unit sources too large")?;
+            source_bytes += file.size;
+            paths.push(file.path.as_str());
+        }
+        if paths.binary_search(&unit.path.as_str()).is_err() {
+            return Err("missing frozen unit entry");
+        }
+        let generated = self.collect_unit_generated_paths(unit, true)?;
+        for gen_path in &generated {
+            if paths.binary_search(gen_path).is_err() {
+                return Err("missing verified generated input in unit selection");
+            }
+        }
+        Ok((paths, source_bytes, generated))
+    }
+
+    /// Pre-flight verifies the complete build closure across all compilation units:
+    /// every unit's pinned `inputs/N` list (for `v5`), generated-input presence and on-disk
+    /// SHA-256 payloads (`OUT_DIR`, `ISLE_DIR`, and `generated:` entries), and per-stage live
+    /// proc-macro worker memory limits before launching any compiler process.
+    pub async fn verify_closure(
+        &self,
+        disk: &mut (impl Source + Send),
+        plan: &Plan,
+    ) -> Result<ClosureReport> {
+        let mut store = Payloads {
+            disk,
+            offsets: &self.offsets,
+        };
+        let live_macro_budget_bytes = plan.live_macro_worker_limit();
+        let mut total_source_files = 0usize;
+        let mut total_source_bytes = 0usize;
+        let mut distinct_macro_workers = 0usize;
+        let mut total_macro_worker_bytes = 0usize;
+        for file in self.index.files() {
+            if source_path(&file.path) {
+                total_source_files += 1;
+                total_source_bytes += file.size;
+            } else if file.path.starts_with("macros/") {
+                distinct_macro_workers += 1;
+                total_macro_worker_bytes += file.size;
+            }
+        }
+
+        let mut max_unit_files = 0usize;
+        let mut max_unit_source_bytes = 0usize;
+        let mut peak_live_macro_workers = 0usize;
+        let mut peak_live_macro_bytes = 0usize;
+        let mut verified_generated = BTreeSet::new();
+        let mut generated_bytes = 0usize;
+
+        for (i, unit) in plan.units.iter().enumerate() {
+            if i > 0 && i % super::BATCH_FILES == 0 {
+                crate::checkpoint().await;
+            }
+            let live_workers = plan.unit_inline_workers(i);
+            let live_macro_bytes = self.unit_live_macro_bytes(plan, i)?;
+            if live_macro_bytes > live_macro_budget_bytes {
+                return Err("frozen unit macro workers exceed budget");
+            }
+            peak_live_macro_workers = peak_live_macro_workers.max(live_workers.len());
+            peak_live_macro_bytes = peak_live_macro_bytes.max(live_macro_bytes);
+
+            let unit_generated = if self.is_scoped() {
+                let (paths, source_bytes, generated) = self
+                    .parse_unit_input_list(&mut store, plan, i, MAX_UNIT_INPUT_FILES)
+                    .await?;
+                max_unit_files = max_unit_files.max(paths.len());
+                max_unit_source_bytes = max_unit_source_bytes.max(source_bytes);
+                generated
+            } else {
+                max_unit_files = total_source_files;
+                max_unit_source_bytes = total_source_bytes;
+                self.collect_unit_generated_paths(unit, false)?
+            };
+
+            // Verify actual on-disk payload SHA-256 of every distinct generated input up front.
+            for gen_path in unit_generated {
+                if verified_generated.insert(gen_path) {
+                    let file = self
+                        .index
+                        .find(gen_path)
+                        .ok_or("missing verified generated input")?;
+                    let _ = file.load(&mut store, file.size).await?;
+                    generated_bytes += file.size;
+                }
+            }
+        }
+
+        Ok(ClosureReport {
+            units: plan.units.len(),
+            total_source_files,
+            total_source_bytes,
+            max_unit_files,
+            max_unit_source_bytes,
+            generated_files: verified_generated.len(),
+            generated_bytes,
+            distinct_macro_workers,
+            total_macro_worker_bytes,
+            peak_live_macro_workers,
+            peak_live_macro_bytes,
+            live_macro_budget_bytes,
+        })
+    }
+
     /// Grant exactly one pinned file list and the macro workers needed to
-    /// read this unit's dependencies. Sealing the output revokes both.
+    /// read this unit's dependencies, enforcing generated-input coverage and
+    /// per-stage live macro-worker memory budgets. Sealing the output revokes both.
     pub async fn grant_unit(
         &self,
         disk: &mut (impl Source + Send),
@@ -271,42 +635,18 @@ impl Volume {
         i: usize,
         mut workspace: Workspace,
     ) -> Result<Workspace> {
-        let unit = plan.units.get(i).ok_or("unknown frozen unit")?;
+        let live_macro_bytes = self.unit_live_macro_bytes(plan, i)?;
+        if live_macro_bytes > plan.live_macro_worker_limit() {
+            return Err("frozen unit macro workers exceed budget");
+        }
         let mut store = Payloads {
             disk,
             offsets: &self.offsets,
         };
-        let data = self
-            .index
-            .find(&format!("inputs/{i}"))
-            .ok_or("missing frozen input list")?
-            .load(&mut store, INPUT_LIST)
+        let max_files = workspace.remaining_files().min(MAX_UNIT_INPUT_FILES);
+        let (mut paths, _, _) = self
+            .parse_unit_input_list(&mut store, plan, i, max_files)
             .await?;
-        let list = core::str::from_utf8(&data)
-            .ok()
-            .and_then(|s| s.strip_suffix('\n'))
-            .ok_or("invalid frozen input list")?;
-        let mut remaining = MAX_BYTES;
-        let mut paths = Vec::new();
-        for (n, path) in list.split('\n').enumerate() {
-            if n > 0 && n % super::BATCH_FILES == 0 {
-                crate::checkpoint().await;
-            }
-            if !source_path(path)
-                || paths.last().is_some_and(|&prev| prev >= path)
-                || paths.len() >= workspace.remaining_files()
-            {
-                return Err("invalid frozen unit input");
-            }
-            let file = self.index.find(path).ok_or("unknown frozen unit input")?;
-            remaining = remaining
-                .checked_sub(file.size)
-                .ok_or("frozen unit sources too large")?;
-            paths.push(path);
-        }
-        if paths.binary_search(&unit.path.as_str()).is_err() {
-            return Err("missing frozen unit entry");
-        }
         paths.extend(plan.unit_inline_workers(i));
         workspace
             .scope_inputs(&paths)
@@ -385,6 +725,12 @@ enum DepKind {
     NoPrelude,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcMacroVis {
+    Public,
+    Private,
+}
+
 struct Unit {
     name: String,
     edition: String,
@@ -395,7 +741,18 @@ struct Unit {
     deps: Vec<(DepKind, String, usize)>,
     settings: Settings,
     macros: Vec<MacroExpansion>,
-    proc_macros: Vec<(String, String)>,
+    proc_macros: Vec<(ProcMacroVis, String, String)>,
+    generated: Vec<(String, Id)>,
+}
+
+impl Unit {
+    fn isle_dir(&self) -> Option<&str> {
+        self.settings
+            .env
+            .iter()
+            .find(|(k, _)| k == "ISLE_DIR")
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 fn resolve_manifest_dir(path: &str, index: Option<&Index>) -> String {
@@ -416,17 +773,22 @@ fn resolve_manifest_dir(path: &str, index: Option<&Index>) -> String {
     }
 }
 
-fn resolve_out_dir(manifest_dir: &str, index: &Index) -> Option<String> {
+fn resolve_out_dir(manifest_dir: &str, index: &Index) -> Result<Option<String>> {
     let rel = manifest_dir.trim_start_matches('/');
     if rel.is_empty() {
-        return None;
+        return Ok(None);
     }
     let prefix = format!("{rel}/out/");
-    index
-        .files()
-        .iter()
-        .any(|f| !f.executable() && f.path.starts_with(&prefix))
-        .then(|| format!("/{rel}/out"))
+    let mut found = false;
+    for file in index.files() {
+        if file.path.starts_with(&prefix) {
+            if file.executable() {
+                return Err("executable file in generated OUT_DIR");
+            }
+            found = true;
+        }
+    }
+    Ok(found.then(|| format!("/{rel}/out")))
 }
 
 /// Only compiler inputs from the pinned plan can reach the invocation.
@@ -626,6 +988,11 @@ impl Plan {
         } else {
             MAX_UNIT_SETTINGS
         };
+        let max_unit_generated = if scoped {
+            SCOPED_UNIT_GENERATED
+        } else {
+            MAX_UNIT_GENERATED
+        };
         if digest(toolchain)? != compiler {
             return Err("frozen toolchain mismatch");
         }
@@ -708,6 +1075,36 @@ impl Plan {
                 continue;
             }
             if matches!(*version, "v4" | "v5")
+                && let Some(rest) = row.strip_prefix("generated:")
+            {
+                let unit = units
+                    .last_mut()
+                    .ok_or("generated input before first unit")?;
+                if unit.generated.len() >= max_unit_generated {
+                    return Err("too many frozen generated inputs");
+                }
+                let fields: Vec<_> = rest.split(' ').collect();
+                let [gen_path, expected_hex] = fields.as_slice() else {
+                    return Err("invalid frozen generated input");
+                };
+                if !source_path(gen_path)
+                    || !is_valid_rel_path(gen_path)
+                    || expected_hex.bytes().any(|b| b.is_ascii_uppercase())
+                    || unit.generated.iter().any(|(p, _)| p == gen_path)
+                {
+                    return Err("invalid or duplicate frozen generated input");
+                }
+                let expected_id = digest(expected_hex)?;
+                let file = index
+                    .find(gen_path)
+                    .ok_or("missing verified generated input")?;
+                if file.executable() || file.id != expected_id {
+                    return Err("generated input integrity mismatch");
+                }
+                unit.generated.push(((*gen_path).into(), expected_id));
+                continue;
+            }
+            if matches!(*version, "v4" | "v5")
                 && let Some(rest) = row.strip_prefix("proc-macro:")
             {
                 let unit = units
@@ -720,13 +1117,18 @@ impl Plan {
                     return Err("too many frozen proc-macro dependencies");
                 }
                 let fields: Vec<_> = rest.split(' ').collect();
-                let [alias, worker] = fields.as_slice() else {
+                let [spec, worker] = fields.as_slice() else {
                     return Err("invalid frozen proc-macro dependency");
                 };
+                let (vis, alias) = if let Some(rest) = spec.strip_prefix("priv:") {
+                    (ProcMacroVis::Private, rest)
+                } else {
+                    (ProcMacroVis::Public, *spec)
+                };
                 if !ident(alias)
-                    || *alias == "cranos_hosted"
+                    || alias == "cranos_hosted"
                     || unit.deps.iter().any(|(_, a, _)| a == alias)
-                    || unit.proc_macros.iter().any(|(a, _)| a == alias)
+                    || unit.proc_macros.iter().any(|(_, a, _)| a == alias)
                 {
                     return Err("invalid or duplicate frozen proc-macro alias");
                 }
@@ -736,7 +1138,8 @@ impl Plan {
                     return Err("invalid frozen macro worker");
                 }
                 referenced_workers.insert(String::from(*worker));
-                unit.proc_macros.push(((*alias).into(), (*worker).into()));
+                unit.proc_macros
+                    .push((vis, alias.into(), (*worker).into()));
                 continue;
             }
             let mut parts = row.split(' ');
@@ -792,7 +1195,7 @@ impl Plan {
                 }
             }
             let manifest_dir = resolve_manifest_dir(path, Some(index));
-            let out_dir = resolve_out_dir(&manifest_dir, index);
+            let out_dir = resolve_out_dir(&manifest_dir, index)?;
             units.push(Unit {
                 name: name.into(),
                 edition: edition.into(),
@@ -804,7 +1207,20 @@ impl Plan {
                 settings: Settings::default(),
                 macros: Vec::new(),
                 proc_macros: Vec::new(),
+                generated: Vec::new(),
             });
+        }
+        for unit in &units {
+            if let Some(isle_dir) = unit.isle_dir() {
+                let prefix = format!("{}/", isle_dir.trim_start_matches('/'));
+                if index
+                    .files()
+                    .iter()
+                    .any(|f| f.path.starts_with(&prefix) && f.executable())
+                {
+                    return Err("executable file in generated ISLE_DIR");
+                }
+            }
         }
         // Every macro worker in the volume must be reachable from the plan.
         for file in index.files() {
@@ -885,6 +1301,21 @@ impl Plan {
         self.target_spec
     }
 
+    /// Returns the per-stage live combined proc-macro worker byte ceiling for this plan.
+    /// Standard hosted builds enforce the strict 32 MiB combined worker limit at every stage;
+    /// self-hosted compiler-host bootstrap plans permit up to 64 MiB.
+    pub const fn live_macro_worker_limit(&self) -> usize {
+        match self.target_spec {
+            TargetSpec::Hosted => LIVE_MACRO_WORKERS_LIMIT,
+            TargetSpec::CompilerHost => SCOPED_MACRO_WORKERS_TOTAL,
+        }
+    }
+
+    /// Returns the total number of compilation units in dependency order.
+    pub fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+
     /// Returns `(core_rlib, compiler_builtins_rlib)` workspace paths when the plan
     /// compiles its own `core` and `compiler_builtins` from source instead of mounting
     /// prebuilt target libraries from `CRANBLD1`.
@@ -928,7 +1359,7 @@ impl Plan {
                 u.macros
                     .iter()
                     .map(|m| m.worker.as_str())
-                    .chain(u.proc_macros.iter().map(|(_, w)| w.as_str()))
+                    .chain(u.proc_macros.iter().map(|(_, _, w)| w.as_str()))
             })
             .collect()
     }
@@ -936,11 +1367,18 @@ impl Plan {
     pub fn inline_macro_workers(&self) -> BTreeSet<&str> {
         self.units
             .iter()
-            .flat_map(|u| u.proc_macros.iter().map(|(_, w)| w.as_str()))
+            .flat_map(|u| u.proc_macros.iter().map(|(_, _, w)| w.as_str()))
             .collect()
     }
 
-    fn unit_inline_workers(&self, i: usize) -> BTreeSet<&str> {
+    /// Returns the exact set of inline macro workers live when compiling unit `i`:
+    /// all proc-macros declared directly on unit `i` plus any public (re-exported)
+    /// proc-macros declared on its transitive dependencies. Private (`priv:`) proc-macros
+    /// on earlier dependencies are reclaimed at their stage boundary and excluded here.
+    pub fn unit_inline_workers(&self, i: usize) -> BTreeSet<&str> {
+        let Some(_) = self.units.get(i) else {
+            return BTreeSet::new();
+        };
         let mut stack = vec![i];
         let mut workers = BTreeSet::new();
         let mut seen = vec![false; self.units.len()];
@@ -950,7 +1388,11 @@ impl Plan {
             }
             seen[idx] = true;
             let unit = &self.units[idx];
-            workers.extend(unit.proc_macros.iter().map(|(_, w)| w.as_str()));
+            for (vis, _, worker) in &unit.proc_macros {
+                if idx == i || *vis == ProcMacroVis::Public {
+                    workers.insert(worker.as_str());
+                }
+            }
             for &(_, _, dep) in &unit.deps {
                 stack.push(dep);
             }
@@ -974,6 +1416,7 @@ impl Plan {
                 settings: Settings::default(),
                 macros: Vec::new(),
                 proc_macros: Vec::new(),
+                generated: Vec::new(),
             }],
         }
     }
@@ -1050,7 +1493,7 @@ impl Plan {
             };
             args.push(format!("--extern={prefix}{alias}=/{}", self.archive(*dep)));
         }
-        for (alias, worker) in &unit.proc_macros {
+        for (_, alias, worker) in &unit.proc_macros {
             args.push(format!("--extern={alias}=/{worker}"));
         }
         for feature in &unit.features {

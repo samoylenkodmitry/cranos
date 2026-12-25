@@ -1,7 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
-use cranos_runtime::source_store::frozen::{LoadedFrozen, Plan, Volume};
+use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::Workspace;
 use serde_json::json;
@@ -60,6 +60,10 @@ pub struct FrozenInputs {
 }
 
 impl FrozenInputs {
+    pub async fn verify_closure(&mut self, plan: &Plan) -> Result<ClosureReport> {
+        self.volume.verify_closure(&mut self.disk, plan).await
+    }
+
     pub async fn grant(&mut self, plan: &Plan, i: usize, ws: Workspace) -> Result<Workspace> {
         self.volume.grant_unit(&mut self.disk, plan, i, ws).await
     }

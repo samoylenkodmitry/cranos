@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
+use crate::disk_look::{DiskPartition, Look};
+use crate::sleeping_linux::{Closed, OnDisk, Place};
 use crate::unsaved_files::{Time, Unsaved};
 use crate::windows_disk::WindowsDisk;
 
@@ -95,13 +97,14 @@ impl FsKind {
 /// The first bytes of a partition at the places where file systems keep their names.
 pub struct FsProbe {
     pub off_0: [u8; 512],
-    pub off_1024: [u8; 128],
+    /// The whole superblock of an ext4 volume.
+    pub off_1024: [u8; 1024],
     pub off_32768: [u8; 16],
     pub off_65536: [u8; 128],
 }
 
 impl FsProbe {
-    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 128], off_32768: [0; 16], off_65536: [0; 128] };
+    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 1024], off_32768: [0; 16], off_65536: [0; 128] };
 
     pub fn kind(&self) -> FsKind {
         detect_fs_from_probe(&self.off_0, &self.off_1024, &self.off_32768, &self.off_65536)
@@ -126,7 +129,7 @@ impl FsProbe {
 
 /// Identifies the filesystem on a partition from its standard superblock windows:
 /// - `off_0`: bytes `[0..512]` (boot sector / XFS superblock / NTFS / exFAT / FAT BPB)
-/// - `off_1024`: bytes `[1024..1152]` (ext2/3/4 magic at `+56`, F2FS magic at `+0`)
+/// - `off_1024`: bytes `[1024..2048]` (ext2/3/4 magic at `+56`, F2FS magic at `+0`)
 /// - `off_32768`: bytes `[32768..32776]` (ISO-9660 PVD `"\x01CD001"`)
 /// - `off_65536`: bytes `[65536..65616]` (Btrfs magic `"_BHRfS_M"` at `+64`)
 pub fn detect_fs_from_probe(
@@ -406,6 +409,14 @@ pub fn parts_from_bytes(partition: &PartitionDesc, bytes: u64, reply: &[u8]) -> 
     (done == bytes && done != 0).then_some(extents)
 }
 
+/// An ext4 volume with the name `vol<number>`.
+pub struct Ext4Part {
+    pub number: usize,
+    pub disk: usize,
+    pub part: DiskPartition,
+    pub superblock: [u8; 1024],
+}
+
 /// Single-owner partition lease table preventing dual-mount corruption between CranOS,
 /// legacy `CRANVOL1` volumes, and the isolated multi-FS `storage-service` VM.
 #[derive(Default)]
@@ -417,8 +428,12 @@ pub struct StorageLeaseTable {
     last_generation: u64,
     /// The starts of the service that refuse requests for claimed files.
     protectors: Vec<u64>,
-    /// No partition may change now. See [`crate::sleeping_linux`].
-    pub linux_is_asleep: bool,
+    /// Closes all partitions of the computer for changes.
+    pub closed: Closed,
+    /// The last look at each disk for a sleeping Linux.
+    memory: Vec<Option<OnDisk>>,
+    /// See [`Closed::Renamed`].
+    renamed: Option<usize>,
     /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
     pub windows: Vec<(String, WindowsDisk)>,
 }
@@ -432,7 +447,9 @@ impl StorageLeaseTable {
             last_file: 0,
             last_generation: 0,
             protectors: Vec::new(),
-            linux_is_asleep: false,
+            closed: Closed::No,
+            renamed: None,
+            memory: Vec::new(),
             windows: Vec::new(),
         }
     }
@@ -441,6 +458,153 @@ impl StorageLeaseTable {
     pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
         let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
         self.windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, name == vol))
+    }
+
+    /// Keeps what a look at a disk found: the memory of a sleeping Linux and the state of each NTFS volume by
+    /// its first byte. Returns the volumes that Windows did not close.
+    pub fn looked_at(
+        &mut self,
+        disk: usize,
+        memory: Option<OnDisk>,
+        windows: &[(u64, WindowsDisk)],
+    ) -> Vec<(String, WindowsDisk)> {
+        if self.memory.len() <= disk {
+            self.memory.resize(disk + 1, None);
+        }
+        // A look without an answer keeps the look before.
+        self.memory[disk] = memory.or(self.memory[disk]);
+        let mut open = Vec::new();
+        for &(start, state) in windows {
+            let Some(entry) = self.entries.iter().find(|e| e.desc.disk_idx == disk && e.desc.byte_start == start)
+            else {
+                continue;
+            };
+            let vol = &entry.desc.vol_name;
+            let known = self.windows.iter().position(|(name, _)| name == vol);
+            if known.map(|at| self.windows[at].1) != Some(state) && state != WindowsDisk::Closed {
+                open.push((vol.clone(), state));
+            }
+            match known {
+                Some(at) => self.windows[at].1 = state,
+                None => self.windows.push((vol.clone(), state)),
+            }
+        }
+        open
+    }
+
+    /// Decides if a Linux can sleep on one of the first `disks` disks, or on one that did not start. Returns true
+    /// when this is new.
+    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize, not_started: Option<Place>) -> bool {
+        self.memory.resize(self.memory.len().max(disks), None);
+        let closed = match (Closed::new(variable, &self.memory[..disks], not_started), self.renamed) {
+            (Closed::No, Some(disk)) => Closed::Renamed(disk),
+            (closed, _) => closed,
+        };
+        core::mem::replace(&mut self.closed, closed) != closed
+    }
+
+    /// The first one of these disks without a whole look since the power-on.
+    pub fn unknown_disk(&self, disks: usize) -> Option<usize> {
+        (0..disks).find(|&disk| self.memory.get(disk).is_none_or(Option::is_none))
+    }
+
+    /// Gives the new volumes of a disk their names after a look. Returns the ext4 volumes with the numbers in their
+    /// names, so the reader of the kernel and the service mean the same volume.
+    pub fn name_volumes(&mut self, disk: usize, found: &Look, sector_size: usize, is_writable: bool) -> Vec<Ext4Part> {
+        let named = found.parts.iter().filter(|(part, _)| !part.is_esp);
+        let kinds: Vec<_> = named.map(|(part, probe)| (part.part_num, probe.kind())).collect();
+        if self.answers_too_late(disk, &kinds) {
+            return Vec::new();
+        }
+        let mut ext4 = Vec::new();
+        for (part, probe) in found.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
+            let fs_kind = probe.kind();
+            // The table keeps the name of a known partition. A disk that answers late gets the next names.
+            let vol_name = if part.is_esp { String::from("esp0") } else { self.free_name(fs_kind) };
+            let number = vol_name.strip_prefix(FsKind::Ext4.vol_prefix()).and_then(|number| number.parse().ok());
+            let is_new = self.register_partition(PartitionDesc {
+                vol_name,
+                disk_idx: disk,
+                part_num: part.part_num,
+                byte_start: part.byte_start,
+                byte_len: part.byte_len,
+                sector_size,
+                fs_kind,
+                is_esp: part.is_esp,
+                writable_backing: is_writable,
+                volume_id: probe.volume_id().to_vec(),
+            });
+            if let (true, Some(number)) = (is_new, number) {
+                ext4.push(Ext4Part { number, disk, part: *part, superblock: probe.off_1024 });
+            }
+        }
+        ext4
+    }
+
+    /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
+    /// unknown.
+    pub fn note_silence(&mut self, disk: usize) {
+        for entry in self.entries.iter().filter(|e| e.desc.disk_idx == disk && e.desc.fs_kind == FsKind::Ntfs) {
+            let vol = &entry.desc.vol_name;
+            if !self.windows.iter().any(|(name, _)| name == vol) {
+                self.windows.push((vol.clone(), WindowsDisk::Unknown));
+            }
+        }
+    }
+
+    /// The disk of this place of the service answers again. Returns the name of the volume and the new serial
+    /// text for the service. The volume never gets more rights than at the start.
+    pub fn open_late(&mut self, generation: u64, slot: usize) -> Option<(String, String)> {
+        let at = self.entries.iter().position(|e| e.service_slot == Some(slot))?;
+        let may_write = !self.closed.is_closed() && self.closed_by_windows(&self.entries[at].desc.vol_name).is_none();
+        let claimed = self.files.iter().any(|file| self.entries[at].desc.holds(file));
+        let entry = &mut self.entries[at];
+        let PartitionOwner::StorageService { generation: owner, rw, mounted: false } = &mut entry.owner else {
+            return None;
+        };
+        if *owner != generation {
+            return None;
+        }
+        *rw &= may_write;
+        Some((entry.desc.vol_name.clone(), entry.desc.virtio_serial(slot, *rw, claimed)))
+    }
+
+    /// The place of each volume that this start of the service mounted.
+    pub fn mounted_slots(&self, generation: u64) -> Vec<usize> {
+        let mounted = |entry: &&PartitionEntry| {
+            matches!(entry.owner, PartitionOwner::StorageService { generation: owner, mounted: true, .. } if owner == generation)
+        };
+        self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
+    }
+
+    /// A new look at a disk found these partitions: their numbers and their file systems. Returns true when no look
+    /// before could read one of them and a volume behind it already got its name. The new volumes of this disk then
+    /// stay unknown.
+    pub fn answers_too_late(&mut self, disk: usize, parts: &[(usize, FsKind)]) -> bool {
+        // A partition that comes after a whole look is a new one, so it takes the next name.
+        let was_read = self.memory.get(disk).is_some_and(Option::is_some);
+        let took_name = |desc: &PartitionDesc, part: usize, kind: FsKind| {
+            (desc.disk_idx, desc.part_num) > (disk, part)
+                && desc.fs_kind == kind
+                && desc.vol_name.starts_with(kind.vol_prefix())
+        };
+        let is_late = !was_read
+            && parts.iter().any(|&(part, kind)| {
+                let is_known = |desc: &PartitionDesc| (desc.disk_idx, desc.part_num) == (disk, part);
+                self.entries.iter().all(|entry| !is_known(&entry.desc))
+                    && self.entries.iter().any(|entry| took_name(&entry.desc, part, kind))
+            });
+        if is_late {
+            self.renamed = Some(disk);
+        }
+        is_late
+    }
+
+    /// The first name that no volume of this file system has.
+    pub fn free_name(&self, kind: FsKind) -> String {
+        let name = |number: usize| format!("{}{number}", kind.vol_prefix());
+        let is_free = |name: &String| self.entries.iter().all(|entry| entry.desc.vol_name != *name);
+        (0..).map(name).find(is_free).unwrap_or_default()
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -693,7 +857,7 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep && !by_windows;
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.closed.is_closed() && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

@@ -18,6 +18,16 @@ pub enum CpuWorkerPlan {
     SharedWithDesktop { prefill_batch: usize },
 }
 
+/// Fair-share AP budget for an off-BSP CPU LLM worker team alongside the shared vCPU pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuPoolBudget {
+    /// Off-BSP AP worker count for the CPU LLM team (`0` means Core 0 `SharedWithDesktop`).
+    pub workers: usize,
+    /// Total free APs that `reclaim_pool_aps_for_dedicated` must ensure before allocation
+    /// (`0` when `free_aps` already satisfies the budget or `workers == 0`).
+    pub reclaim_needed: usize,
+}
+
 /// Chooses how many free dedicated APs a CPU LLM step may use without taking Linux pool cores.
 ///
 /// When `reserve_audio_ap` is true and at least two APs are free, one AP is left unallocated
@@ -37,6 +47,61 @@ pub fn choose_cpu_worker_budget(
     };
     let workers = desired.max(1).min(usable).max(1);
     CpuWorkerPlan::DedicatedAps { workers }
+}
+
+/// Chooses a fair-share off-BSP AP count for a CPU LLM turn when pooled containers may hold APs.
+///
+/// - When pooled containers are active (`pool_workers > 0`), always leaves at least
+///   `(cap / 3).clamp(1, 4).min(pool_workers)` physical APs in `vcpu_pool` so containers keep
+///   smooth preemptive scheduling while the LLM runs off Core 0 instead of dropping to 1 core.
+/// - When `reserve_audio_ap` is true and at least 2 LLM-eligible APs remain, leaves 1 AP free
+///   for audio (`SOUND_SLOT`).
+/// - When no pooled containers exist and at least 6 APs are free, leaves 1 spare AP so newly
+///   launched programs or `gpu-service` start immediately without waiting on a streaming turn.
+pub fn choose_cpu_worker_budget_with_pool(
+    desired: usize,
+    free_aps: usize,
+    pool_capacity_aps: usize,
+    reserve_audio_ap: bool,
+) -> CpuPoolBudget {
+    let cap = pool_capacity_aps.max(free_aps);
+    if cap == 0 {
+        return CpuPoolBudget {
+            workers: 0,
+            reclaim_needed: 0,
+        };
+    }
+    let pool_workers = cap.saturating_sub(free_aps);
+    if pool_workers == 0 {
+        let audio_keep = usize::from(reserve_audio_ap && free_aps >= 2);
+        let headroom = usize::from(!reserve_audio_ap && free_aps >= 6);
+        let usable = free_aps.saturating_sub(audio_keep + headroom).max(1);
+        return CpuPoolBudget {
+            workers: desired.max(1).min(usable),
+            reclaim_needed: 0,
+        };
+    }
+    let pool_keep = (cap / 3).clamp(1, 4).min(pool_workers);
+    let llm_cap = cap.saturating_sub(pool_keep);
+    if llm_cap == 0 {
+        return CpuPoolBudget {
+            workers: 0,
+            reclaim_needed: 0,
+        };
+    }
+    let audio_keep = usize::from(reserve_audio_ap && llm_cap >= 2);
+    let usable = llm_cap.saturating_sub(audio_keep).max(1);
+    let workers = desired.max(1).min(usable);
+    let total_free_needed = workers + audio_keep;
+    let reclaim_needed = if free_aps >= total_free_needed {
+        0
+    } else {
+        total_free_needed
+    };
+    CpuPoolBudget {
+        workers,
+        reclaim_needed,
+    }
 }
 
 type WorkFn = fn(worker_id: usize, total_workers: usize, ctx: *const ());
@@ -154,6 +219,84 @@ impl TeamBarrier {
 }
 
 impl Default for TeamBarrier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lock-free single-producer/single-leader job handoff mailbox paired with [`TeamBarrier`].
+///
+/// Allows a turn-scoped off-BSP worker team to execute consecutive prefill/decode steps without
+/// tearing down and re-waking AP cores on every token.
+///
+/// Ownership invariant:
+/// - When `job_seq == done_seq` (idle), Core 0 exclusively owns the external job payload slot.
+/// - After Core 0 calls [`Self::submit_job`], `job_seq != done_seq` and the leader AP exclusively
+///   owns the job payload slot until it calls [`Self::complete_job`].
+/// - [`Self::request_shutdown`] may be called in either state (idempotently): it cancels any
+///   in-flight layers via `barrier`, sets `shutdown`, and wakes the leader so the team exits.
+#[repr(align(64))]
+pub struct TeamMailbox {
+    pub barrier: TeamBarrier,
+    job_seq: AtomicU64,
+    done_seq: AtomicU64,
+    shutdown: AtomicBool,
+}
+
+impl TeamMailbox {
+    pub const fn new() -> Self {
+        Self {
+            barrier: TeamBarrier::new(),
+            job_seq: AtomicU64::new(0),
+            done_seq: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    /// Publishes one prepared job slot to the leader AP and returns its sequence token.
+    pub fn submit_job(&self) -> u64 {
+        self.job_seq.fetch_add(1, Ordering::Release) + 1
+    }
+
+    /// Returns `true` once the leader AP has completed `seq` and released payload ownership.
+    #[inline]
+    pub fn is_job_done(&self, seq: u64) -> bool {
+        self.done_seq.load(Ordering::Acquire) >= seq
+    }
+
+    /// Leader AP wait loop: returns `Some(seq)` when a new job is ready, or `None` on shutdown.
+    pub fn leader_wait(&self, last_seq: &mut u64) -> Option<u64> {
+        let seq = loop {
+            let cur = self.job_seq.load(Ordering::Acquire);
+            if cur != *last_seq {
+                break cur;
+            }
+            core::hint::spin_loop();
+        };
+        *last_seq = seq;
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(seq)
+    }
+
+    /// Marks `seq` complete on the leader AP and hands payload ownership back to Core 0.
+    #[inline]
+    pub fn complete_job(&self, seq: u64) {
+        self.done_seq.store(seq, Ordering::Release);
+    }
+
+    /// Requests cancellation of any in-flight layers and instructs the leader and helpers to exit.
+    /// Idempotent across repeated calls.
+    pub fn request_shutdown(&self) {
+        self.barrier.request_cancel();
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.job_seq.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl Default for TeamMailbox {
     fn default() -> Self {
         Self::new()
     }

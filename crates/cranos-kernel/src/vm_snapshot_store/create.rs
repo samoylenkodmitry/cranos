@@ -15,7 +15,6 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use cranos_runtime::sleeping_linux::ASLEEP;
 use cranos_runtime::snapshot_store_init::{
     CreateActivity, CreatePacer, CreateStep, GuestSample, LINUX_O_TRUNC, RENAME_NOREPLACE,
     STORE_DIR, STORE_PATH, STORE_REL_PATH, STORE_TMP_PATH, STORE_VOL, StoreInitError,
@@ -223,9 +222,9 @@ pub(super) async fn open_via_service() -> Result<Option<(u64, FileClaim)>, &'sta
             Ok(None)
         }
         FileMap::ReadOnly => {
-            if crate::storage_bridge::linux_is_asleep() {
-                note_unavailable(String::from(ASLEEP), false);
-                return Err(ASLEEP);
+            if let Some(why) = crate::storage_bridge::closed_by_linux() {
+                note_unavailable(String::from(why), false);
+                return Err(why);
             }
             Ok(None)
         }

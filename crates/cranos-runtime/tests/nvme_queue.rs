@@ -152,3 +152,17 @@ fn the_drive_can_publish_an_answer_between_two_cpu_loads() {
         assert_eq!(second.cid, 7);
     }
 }
+
+#[test]
+fn a_controller_tells_that_it_has_no_such_namespace() {
+    let result = |status: u32| queue::read_completion(true, |index| [0, 0, 0, status << 17 | 1 << 16][index]).unwrap().result;
+    assert_eq!(result(0), Ok(0));
+    // The controller can add that the command makes no sense again.
+    for status in [0x0B, 0x400B] {
+        assert_eq!(result(status), Err(queue::NO_NAMESPACE));
+    }
+    // The same number of another group is another fault.
+    for status in [0x02, 0x10B, 0x281] {
+        assert_eq!(result(status), Err("NVMe command failed"));
+    }
+}

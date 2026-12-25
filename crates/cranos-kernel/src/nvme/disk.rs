@@ -45,6 +45,12 @@ pub fn is_recovering(index: usize) -> bool {
     locate(index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
 }
 
+/// The disk owes an answer for two seconds, or its controller does not work. A look at all disks goes on
+/// without this one.
+pub fn is_silent(index: usize) -> bool {
+    locate(index, 0, 0).is_ok_and(|(controller, ..)| controller.is_silent())
+}
+
 /// A disk in use by a filesystem, a guest or a store that keeps state between its requests.
 ///
 /// A controller reset can drop the write cache of the drive. A disk that left the slot can come

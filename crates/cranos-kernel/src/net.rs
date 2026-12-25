@@ -3737,6 +3737,12 @@ impl NetStack {
             let id = crate::tools::extract_json_u64(body_part, "id").unwrap_or(0);
             let body = crate::worker::cancel_json(id);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/toolchain/differential/status" {
+            let body = crate::compiler_differential::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/toolchain/differential/selftest" {
+            let body = crate::compiler_differential::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers" {
             let body = crate::driver_host::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -37,17 +37,15 @@ def build_ext4_with_files(out_img: Path, files: dict[str, Path]) -> None:
             check=True,
         )
         # Wrap `part.ext4` in a GPT image using sgdisk / parted or pure python GPT.
-        part_bytes = part_img.read_bytes()
-        # Use pure python GPT builder (1 MiB header, part_bytes, 1 MiB trailer)
+        # Use pure python GPT builder (1 MiB header, partition, 1 MiB trailer)
         import struct, uuid, zlib
 
         sector = 512
         start_lba = 2048
-        part_sectors = len(part_bytes) // sector
+        part_sectors = part_img.stat().st_size // sector
         end_lba = start_lba + part_sectors - 1
         total_sectors = end_lba + 2048
-        disk = bytearray(total_sectors * sector)
-        disk[start_lba * sector : (end_lba + 1) * sector] = part_bytes
+        disk = bytearray(start_lba * sector)
 
         # Protective MBR
         mbr_part = struct.pack("<B3sB3sII", 0x00, b"\x00\x02\x00", 0xEE, b"\xff\xff\xff", 1, min(0xFFFFFFFF, total_sectors - 1))
@@ -85,11 +83,13 @@ def build_ext4_with_files(out_img: Path, files: dict[str, Path]) -> None:
 
         disk[sector : sector + 92] = make_header(1, total_sectors - 1, 2)
         disk[2 * sector : 2 * sector + len(entries)] = entries
-        disk[(total_sectors - 33) * sector : (total_sectors - 33) * sector + len(entries)] = entries
-        disk[(total_sectors - 1) * sector : (total_sectors - 1) * sector + 92] = make_header(
-            total_sectors - 1, 1, total_sectors - 33
-        )
-        out_img.write_bytes(disk)
+        # A disk with a store for the memory of programs has some GiB.
+        with open(out_img, "wb") as out, open(part_img, "rb") as part:
+            out.write(disk)
+            shutil.copyfileobj(part, out, 4 << 20)
+            out.seek((total_sectors - 33) * sector)
+            out.write(entries)
+            out.write(make_header(total_sectors - 1, 1, total_sectors - 33).ljust(sector, b"\0"))
 
 
 def http_json(port: int, path: str, body: dict | None = None, timeout: float = 10.0) -> dict:

@@ -9,6 +9,7 @@ use crate::app_model::{
 use crate::audio::{AudioConfig, MicSource, OutputSink};
 use crate::desktop_look::{Accent, Appearance, DesktopLook};
 use crate::dock::DockItems;
+use crate::gpu_startup_policy::GpuModePreference;
 use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
@@ -356,6 +357,9 @@ pub struct SystemConfig {
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
     pub idle: IdleConfig,
+    /// Explicit GPU startup ownership override (`Auto` follows live capabilities; `NativeOnly`
+    /// forces bare-metal native GSP without starting `gpu-service`).
+    pub gpu_mode: GpuModePreference,
     pub containers: Vec<ContainerPref>,
     /// Containers whose messages get no banner.
     pub muted: Vec<String>,
@@ -680,6 +684,11 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("idle."));
     }
 
+    pub fn set_gpu_mode(&mut self, mode: GpuModePreference) {
+        self.gpu_mode = mode;
+        self.unknown.retain(|line| !line.trim_start().starts_with("gpu.mode="));
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -834,6 +843,9 @@ impl SystemConfig {
         }
         if !self.idle.lock {
             body.push_str("idle.lock=off\n");
+        }
+        if self.gpu_mode != GpuModePreference::Auto {
+            body.push_str(&format!("gpu.mode={}\n", self.gpu_mode.as_str()));
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -1030,6 +1042,10 @@ impl SystemConfig {
                 "idle.lock" => match value {
                     "on" | "off" => cfg.idle.lock = value == "on",
                     _ => cfg.unknown.push(String::from(raw_line)),
+                },
+                "gpu.mode" => match GpuModePreference::parse(value) {
+                    Some(mode) => cfg.gpu_mode = mode,
+                    None => cfg.unknown.push(String::from(raw_line)),
                 },
                 "audio.volume_pct" => {
                     cfg.audio.volume_pct =

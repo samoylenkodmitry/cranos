@@ -70,6 +70,7 @@ class PromptProbeTests(unittest.TestCase):
                            card_open=self.gpu, active_spans=42, pending_unmaps=0)
             elif path == "/health":
                 row = dict(loading=False, model=self.active, gpu_llm=self.gpu,
+                           cpu_c=80 + self.count, cpu_mhz=3500 - self.count * 10,
                            inference=dict(backend="hybrid" if self.gpu else "cpu"),
                            milestones=dict(model_ready_ms=len(self.loads)))
             else:
@@ -143,6 +144,32 @@ class PromptProbeTests(unittest.TestCase):
         passed, rows = self.probe(client)
         self.assertFalse(passed)
         self.assertEqual([r["longest_us"] for r in rows[3:6]], [724_978, 8000, 8000])
+
+    def test_worker_sample_belongs_only_to_its_prompt(self):
+        client = self.Machine()
+        legacy = b"[nvgpu-qwen4] cpu miss worker pool: requested=16 actual=1 b_tok=1 miss_cnt=7\n"
+        client.logs += legacy  # Pre-existing log from a previous model.
+
+        def sample(machine, ids):
+            if machine.count == 4:
+                machine.logs += legacy
+            if machine.count == 7:
+                machine.logs += (b"[nvgpu-qwen4] cpu miss worker pool: requested=16 actual=12 "
+                                 b"phys=16 reserved_mask=0x0e unreserved=13 cpu_c=90 "
+                                 b"cpu_mhz=3200 b_tok=2 miss_cnt=12 private=12345\n")
+
+        client.fault = sample
+        passed, rows = self.probe(client)
+        self.assertTrue(passed)
+        for i, row in enumerate(rows):
+            for point, n in (("before", i), ("after", i + 1)):
+                self.assertEqual(row[point]["cpu_c"], 80 + n)
+                self.assertEqual(row[point]["cpu_mhz"], 3500 - n * 10)
+            if i not in (3, 6):
+                self.assertIsNone(row["worker_pool"])
+        self.assertEqual(rows[3]["worker_pool"], dict(requested=16, actual=1, b_tok=1, miss_cnt=7))
+        self.assertEqual(rows[6]["worker_pool"], dict(requested=16, actual=12, phys=16, reserved_mask=14,
+                                                     unreserved=13, cpu_c=90, cpu_mhz=3200, b_tok=2, miss_cnt=12))
 
     def test_first_token_and_later_draft_mismatches(self):
         for index in (0, 1):

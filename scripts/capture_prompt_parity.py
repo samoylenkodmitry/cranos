@@ -4,6 +4,8 @@
 Use an idle physical test desktop with no active model. Supply a model index
 from /models and temporary V2 surface IDs from /vm/window. The probe starts
 new conversations. Only --trace keeps reply text, token IDs and driver logs.
+The before and after readings bracket each request. The kernel reports its
+worker pool once per model on the first expert cache miss.
 """
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -58,6 +60,20 @@ def driver_lines(log):
             if line.startswith(("[nvgpu-qwen4]", "[nvgpu-dflash2]", "[q4-cache]"))]
 
 
+def worker_pool(lines):
+    # Older kernels report only the requested and actual counts plus the miss size.
+    fields = {"requested", "actual", "phys", "unreserved", "reserved_mask",
+              "cpu_c", "cpu_mhz", "b_tok", "miss_cnt"}
+    for line in lines:
+        if line.startswith("[nvgpu-qwen4] cpu miss worker pool:"):
+            pairs = re.findall(r"\b(\w+)=(0x[0-9a-fA-F]+|[0-9]+)(?=\s|$)", line)
+            sample = {name: int(value, 16 if value.startswith("0x") else 10)
+                      for name, value in pairs if name in fields}
+            if "requested" in sample and "actual" in sample:
+                return sample
+    return None
+
+
 def diagnostics(previous, current, count, gpu):
     new = new_logs(previous, current)
     matches = DONE.findall(new)
@@ -68,7 +84,7 @@ def diagnostics(previous, current, count, gpu):
         raise ValueError("kernel and chat response disagree on execution")
     lines = driver_lines(new)
     lines.append(new[new.index("[llm] Done:"):].splitlines()[0])
-    return dict(ctx=int(ctx), ttft_ms=int(ttft), engine=engine,
+    return dict(ctx=int(ctx), ttft_ms=int(ttft), engine=engine, worker_pool=worker_pool(lines),
                 accepted=int(accepted), drafted=int(drafted)), lines
 
 
@@ -127,6 +143,7 @@ def snapshot(client, surfaces, identity, gpu):
     telemetry = service.get("gpu_telemetry") or {}
     counters.update({k: telemetry.get(k) for k in ("vram_used_mib", "age_ms")})
     return windows, dict(backend=info["backend"], gpu_c=health.get("gpu_c"),
+                         cpu_c=health.get("cpu_c"), cpu_mhz=health.get("cpu_mhz"),
                          gpu_cooling=info.get("gpu_cooling"), **counters)
 
 

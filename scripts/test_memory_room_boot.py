@@ -2,8 +2,8 @@
 """Open Linux programs on a computer with 4 GiB until the memory is not enough for one more.
 
 The refused program starts nothing and ends nothing. A panel names the missing memory and shows the
-open programs. Then each open program takes 200 MiB more, and all of them still work. After one of them
-ends, the refused program starts. It needs the same tools as test_guest_windows_boot.py."""
+open programs. Then each open program takes 200 MiB more, and all of them still work. The person quits
+programs in the list until the refused one starts. It needs the same tools as test_guest_windows_boot.py."""
 import re
 import time
 
@@ -31,6 +31,11 @@ class Memory(Person):
     def free_mib(self):
         return self.get("/vm/snapshots")["free_bytes"] >> 20
 
+    def shows_programs(self):
+        """Click "Show Open Programs". The panel goes away."""
+        self.click(self.center(next(c for c in self.controls(clickable=True) if c["tag"].startswith("ended:open:"))))
+        self.wait("no panel", lambda: not self.refusal())
+
     def open_one(self):
         """Start the program. Return its session, or None for a refusal."""
         def drawn():
@@ -54,12 +59,12 @@ def exercise(client, log_path, capture):
     text = d.refusal()
     d.screen("refused")
     print(f"program {len(running) + 1}: {text}", flush=True)
-    assert re.match(r"It needs [\d.]+ [MG]B more memory\. Close a program", text), text
+    assert re.match(r"It needs [\d.]+ [MG]B more memory\. Quit a program", text), text
     assert len(running) >= 2 and d.sessions() == set(running), (running, d.sessions())
     assert time.monotonic() - began < REST, "the first program grew before the refusal"
     print(f"PASS the desktop refuses program {len(running) + 1} and ends nothing", flush=True)
 
-    d.click(d.center(next(c for c in d.controls(clickable=True) if c["tag"].startswith("ended:open:"))))
+    d.shows_programs()
     for session in running:
         d.wait("the open programs", lambda: d.controls(tag=f"guest:resume:{session}"))
     assert not d.refusal(), d.refusal()
@@ -74,11 +79,20 @@ def exercise(client, log_path, capture):
     assert d.sessions() == set(running), (running, d.sessions(), log[-1500:])
     print(f"PASS {len(running)} programs grow at the same time and none ends", flush=True)
 
-    d.post("/desktop", dict(action="close", app="guest", surface_id=running[0]))
-    d.wait("the end of one program", lambda: running[0] not in d.sessions())
-    assert (session := d.open_one()) is not None, d.refusal()
-    assert d.sessions() == {*running[1:], session}, d.sessions()
-    print("PASS the refused program starts after the end of another one", flush=True)
+    # A small program gives less memory back than a new one can need, so one Quit is not always enough.
+    ended = 0
+    while (session := d.open_one()) is None:
+        print(f"after {ended} ended programs: {d.refusal()}", flush=True)
+        assert ended < 3 and len(running) > 1, "the memory of the ended programs does not come back"
+        assert d.sessions() == set(running), (running, d.sessions())
+        d.shows_programs()
+        gone = running.pop(0)
+        d.click(d.center(d.control(tag=f"guest:quit:{gone}", clickable=True)))
+        d.wait("the end of one program", lambda: gone not in d.sessions())
+        ended += 1
+    assert ended, "the refusal went away without the end of a program"
+    assert d.sessions() == {*running, session}, d.sessions()
+    print(f"PASS the refused program starts after the end of {ended} others", flush=True)
 
 
 if __name__ == "__main__":

@@ -171,6 +171,7 @@ mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
 mod virtio_gpu;
+mod vtx;
 mod vfs_ro;
 mod wifi;
 mod vr_bench;

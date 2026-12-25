@@ -86,6 +86,7 @@ pub mod iommu_domain;
 pub mod kernel_guest;
 pub mod kept_memory;
 pub mod keyboard;
+pub mod last_save;
 pub mod lifecycle;
 pub mod linux_app;
 pub mod linux_base;

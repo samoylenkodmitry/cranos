@@ -223,6 +223,7 @@ pub mod toolchain;
 #[forbid(unsafe_code)]
 pub mod toolchain_bootstrap;
 pub mod touchpad;
+pub mod trash_retention_policy;
 pub mod unix_clock;
 pub mod unsaved_files;
 pub mod usb_adb;

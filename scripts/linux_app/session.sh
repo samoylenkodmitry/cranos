@@ -78,7 +78,7 @@ any_program_runs() {
         case ${names[${fields[0]}]} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *)
-                [[ ${names[${fields[1]}]:-} == dbus-* ]] || return 0
+                [[ ${names[${fields[1]}]:-} == dbus-daemon ]] || return 0
                 ! bus_process_works "${fields[0]}" "${fields[2]}" "${fields[3]}" || return 0
                 ;;
         esac

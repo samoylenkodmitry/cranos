@@ -1345,7 +1345,7 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
         char parent_number[16];
         snprintf(parent_number, sizeof(parent_number), "%d", process.parent);
         if (found && read_process(cfg->proc_dir, parent_number, &parent) >= 0 &&
-            strncmp(parent.name, "dbus-", 5) == 0) {
+            strcmp(parent.name, "dbus-daemon") == 0) {
             found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
     }

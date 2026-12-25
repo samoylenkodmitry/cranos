@@ -147,6 +147,50 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_snapshot_probe (MMIO decode + IRQ-window injection + CoW fork).
+            snap_code, raw_snap = client.post_json("/vm/vtx_snapshot_probe", {})
+            snap_resp = json.loads(raw_snap)
+            print(
+                f"POST /vm/vtx_snapshot_probe -> HTTP {snap_code}: {json.dumps(snap_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert snap_code == 200, (snap_code, snap_resp)
+                assert snap_resp["supported"] is True, snap_resp
+                assert snap_resp["ok"] is True, snap_resp
+                assert snap_resp["mmio_writes"] == 1, snap_resp
+                assert snap_resp["mmio_reads"] == 1, snap_resp
+                assert snap_resp["mmio_readback"] == (0x12345678 ^ 0xA5A55A5A), snap_resp
+                assert snap_resp["irq_window_exits"] >= 1, snap_resp
+                assert snap_resp["irqs_injected"] == 1, snap_resp
+                assert snap_resp["guest_irq_count"] == 1, snap_resp
+                assert snap_resp["snapshot_crc_ok"] is True, snap_resp
+                assert snap_resp["cow_faults"] >= 1, snap_resp
+                assert snap_resp["base_marker_preserved"] is True, snap_resp
+                assert snap_resp["fork_marker_mutated"] is True, snap_resp
+                assert snap_resp["halted"] is True, snap_resp
+                assert snap_resp["arena_bytes_after"] == 0, snap_resp
+                print(
+                    f"PASS Intel VT-x MMIO + IRQ-window + CoW snapshot fork: "
+                    f"mmio=(w={snap_resp['mmio_writes']},r={snap_resp['mmio_reads']}) "
+                    f"irq_win={snap_resp['irq_window_exits']} guest_irqs={snap_resp['guest_irq_count']} "
+                    f"snap={snap_resp['snapshot_bytes']}B cow_faults={snap_resp['cow_faults']} "
+                    f"vpids=({snap_resp['base_vpid']},{snap_resp['fork_vpid']})",
+                    flush=True,
+                )
+            else:
+                assert snap_code == 501, (snap_code, snap_resp)
+                assert snap_resp["supported"] is False, snap_resp
+                assert snap_resp["ok"] is False, snap_resp
+                assert isinstance(snap_resp["error"], str) and snap_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), snap_resp
+                print(
+                    f"PASS Intel VT-x snapshot probe non-VMX graceful fallback (HTTP 501): "
+                    f"{snap_resp['error']}",
+                    flush=True,
+                )
+
             # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
             linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
             linux_resp = json.loads(raw_linux)

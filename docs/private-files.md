@@ -118,7 +118,7 @@ The [driver test](../crates/cranos-runtime/tests/nvme_driver.rs) has a drive tha
 
 ### Saved memory with a password
 
-A computer without a password saves the memory of closed programs without encryption. The prepared Windows has the [key of the firmware](windows.md). A password for the [lock screen](architecture.md) changes this for each new copy:
+A computer without a password saves the memory of closed programs without encryption. The prepared Windows has the [key of the firmware](windows.md). A password for the [lock screen](architecture.md) changes this for each copy:
 
 - A copy gets a [random key of its own](../crates/cranos-runtime/src/sealed.rs) at each save, also after a cancelled save. AES-256 encrypts each block of 2 MiB. The head of the copy has the SHA-256 of each encrypted block. AES-GCM protects the head.
 - A main key encrypts the key of the copy. [Two random main keys](../crates/cranos-runtime/src/store_keys.rs) exist, one for the programs and one for Windows. The head names its main key by a random number that says nothing about the key.
@@ -133,7 +133,17 @@ A computer without a password saves the memory of closed programs without encryp
 2. `LOCK.BAK` gets the old state, `LOCK.KEY` gets the new password, and `LOCK.BAK` gets it too.
 3. `STORE.BAK` and `STORE.KEY` lose the entry for the old password. After a power cut the next unlock does this.
 
-The first password and a removal have the same steps. The first password also makes the main keys and asks the loader for another key of the firmware. After a removal the main key of the programs lies in the file without encryption, so the kept programs go on. The next password makes a new main key for new copies.
+The first password and a removal have the same steps. The first password also makes the main keys and asks the loader for another key of the firmware. After a removal the main key of the programs lies in the file without encryption, so the kept programs go on. The next password makes a new main key.
+
+**Copies from before the password.** After the first password some copies of programs still lie open. After a removal and a new password some copies have a main key that lay open. [CranOS closes both](../crates/cranos-kernel/src/vm_snapshot_store/close.rs) while no program starts and no other copy is on its way:
+
+1. It reads one copy, encrypts it with a new key and the present main key, and writes it to a free place. Then comes a flush.
+2. The index names the new place, and a flush follows. A power cut before this step leaves the old copy. The copy keeps its age and its program.
+3. After the last copy zeros go to all free blocks of the store.
+
+A copy without a free place stays open. CranOS tries it again after each change of the store. A prepared program gives its place away, because CranOS can prepare it again. A damaged copy stays too, and its next close replaces it. Settings > Lock Screen shows the number of these copies, and `/vm/snapshots` has it as `open_copies`.
+
+A copy also loses its head when it leaves the store. The head has the key, so nobody opens the rest of the old copy, also with the password. A power cut in the same moment can leave the head on the disk.
 
 **A start before the unlock.** Programs that start with CranOS wait for the password. Another start of a program with saved memory ends with a message, and the memory stays. After the password CranOS still calculates the key for the main keys. A free processor does this at the same time as the check of the password. A start waits for it, at most 15 seconds.
 
@@ -146,8 +156,8 @@ The first password and a removal have the same steps. The first password also ma
 Limits:
 
 - The homes, the images, the files and the names and sizes of the programs have no encryption.
-- CranOS does not overwrite the open copies from the time before the first password. The same is true for copies with a main key that lay open after a removal. A person with the disk can read them. The next save of a program is safe, but its old blocks stay until another copy takes their place.
-- An SSD can keep old blocks after each overwrite. No system can address them, but a laboratory can perhaps read them.
+- The first password does not close the older copies at once. A person who takes the disk before the end of this work can read the rest of them.
+- An SSD can keep old blocks after each overwrite. No system can address them, but a laboratory can perhaps read them. So the old memory is not certainly gone.
 - An older CranOS does not know encrypted copies of programs. After a return to an older version the program starts new, and its next close replaces the copy. Its files in the home stay.
 - An update and the installer leave the folder `EFI/cranos` as it is. A new image for a stick replaces the whole partition with all its keys.
 - The keys are in the RAM from the unlock to the power-off, also while the desktop is locked and while the computer sleeps.

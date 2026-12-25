@@ -398,6 +398,9 @@ fn lock_page(shared: &Shared) {
                 button(&sh2, "lock:set", "Set Password…", ButtonKind::Primary, UiAction::Password(Task::Set));
             }
         });
+        if let Some((state, detail)) = crate::vm_snapshot_store::close::progress() {
+            rows.row("Memory from before the password", detail, move || Badge(state.into(), palette().label_secondary));
+        }
         if locks {
             let sh2 = Rc::clone(&sh);
             let keys = crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::LockScreen);
@@ -430,9 +433,10 @@ fn lock_page(shared: &Shared) {
         "With a password CranOS encrypts the memory of the programs that you close and the prepared Windows. Your \
          files and the names of your programs are not encrypted. A person can start another system on this computer \
          and read them. A program with access to the raw disk can remove the password while the desktop is open.",
-        "Memory that CranOS saved before you set the password is not encrypted. If you remove the password, a person \
-         with the disk can open the saved memory. This memory stays open also after you set a new password. CranOS \
-         does not overwrite it yet.",
+        "After you set a password, CranOS also encrypts the memory that it saved before. Then it overwrites the old \
+         places. It does this while no program starts, and it can take some minutes. A drive can keep old data in \
+         places that CranOS cannot reach. If you remove the password, a person with the disk can open the saved \
+         memory.",
         "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
          partition. CranOS then cannot open the memory that it saved with the password. These programs start new, \
          and their files stay.",

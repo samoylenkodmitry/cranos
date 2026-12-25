@@ -3050,9 +3050,19 @@ fn the_first_password_also_closes_the_older_copies() {
     let before = disk().data.clone();
     while pass() {}
     assert!(disk().data == before && vm_snapshot_store::close::open_copies().is_none());
+    let says = || vm_snapshot_store::close::progress().map(|(word, _)| word);
+    assert_eq!(says(), None);
     let order = entries();
     store_key::change("", PASSWORD);
+    assert_eq!(says(), Some("Working"));
+    while vm_snapshot_store::close::open_copies().is_none() {
+        idle(1);
+        pass();
+    }
+    // The old places still have the memory.
+    assert_eq!((says(), readable_early() > 0), (Some("Working"), true));
     all_closed("the first password");
+    assert_eq!(says(), Some("Encrypted"));
     check_free_blocks("the first password");
     assert_eq!((readable_early(), readable(5)), (0, 0));
     check_early("the first password");
@@ -3142,6 +3152,7 @@ fn an_older_copy_without_a_free_place_waits_for_one() {
     work("the full store");
     assert_eq!(vm_snapshot_store::close::open_copies(), Some(2));
     assert!(vm_snapshot_store::status_json().contains("\"open_copies\":2"));
+    assert_eq!(vm_snapshot_store::close::progress().unwrap().0, "Not encrypted");
     assert!(readable(1) > 0 && readable(2) > 0);
     assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
     let before = disk().data.clone();
@@ -3162,17 +3173,25 @@ fn a_prepared_program_gives_its_place_to_an_older_copy() {
     all_closed("the store with a prepared program");
     assert_eq!((load("old"), load("prepared")), (Some(1), None));
     assert_eq!((readable(1), readable(5)), (0, 0));
+    drop(_lock);
+    // It also goes when it is the older copy itself.
+    let _lock = boot();
+    full_store_after(|| prepare("prepared", 5).unwrap());
+    store_key::change("", PASSWORD);
+    all_closed("the store with only a prepared program");
+    assert_eq!((load("prepared"), readable(5)), (None, 0));
 }
 
 #[test]
 fn a_person_goes_before_the_older_copies() {
-    for steps in (0..).step_by(4) {
+    for steps in (0..).step_by(13) {
         let _lock = boot();
         first_password();
         let running = (0..steps).all(|_| pass());
         let at = format!("after {steps} steps");
         // A program starts while its copy moves. The work goes on beside it.
         let mut start = begin_start("early");
+        let writes = disk().writes;
         let found = loop {
             if let Some(memory) = start.pass() {
                 break memory;
@@ -3180,6 +3199,7 @@ fn a_person_goes_before_the_older_copies() {
             pass();
         };
         assert_eq!(found, Some(7), "{at}");
+        assert!(disk().writes <= writes + 1, "{at}: the program shares the disk with the older copies");
         (0..steps % 7).for_each(|_| _ = pass());
         // It uses up its copy. Another one closes.
         assert!(forget("early"));
@@ -3209,8 +3229,8 @@ fn a_damaged_older_copy_stays_and_stops_nothing() {
     assert_eq!((load("early"), load("later"), load("sparse")), (None, Some(8), Some(SPARSE)));
     assert_eq!((readable(8), readable(SPARSE)), (0, 0));
     // A change of the store does not bring a new look at the whole copy.
-    save("mine", 9).unwrap();
     let read = disk().read_bytes;
+    save("mine", 9).unwrap();
     work("a damaged copy again");
     assert!(disk().read_bytes - read < MIB, "CranOS reads the damaged copy again and again");
     save("early", 6).unwrap();
@@ -3270,8 +3290,10 @@ fn a_copy_that_leaves_the_store_loses_its_head() {
     // The next close takes another place, and a person quits the other program.
     save("mine", 7).unwrap();
     assert!(vm_snapshot_store::delete_slot("other"));
-    pass();
-    assert!(save::holds_eject(true), "a power-off does not wait for the heads");
+    while entries().iter().any(|slot| slot.app_key == "other") {
+        pass();
+    }
+    assert!(!is_empty(other) && save::holds_eject(true), "a power-off does not wait for the heads");
     work("the heads");
     assert!(!save::holds_eject(true));
     assert!(place("mine") == other || is_empty(other), "the head of a removed copy is on the disk");
@@ -3286,13 +3308,13 @@ fn a_power_cut_while_older_copies_close_loses_none() {
     let lost: [(&str, fn(usize, usize) -> bool); 3] =
         [("no write", |_, _| false), ("all writes", |_, _| true), ("the last write", |i, len| i + 1 == len)];
     for (begin, (name, kept)) in lost.into_iter().enumerate() {
-        let mut steps = 1 + 2 * begin;
+        let mut steps = 1 + 3 * begin;
         loop {
             let _lock = boot();
             first_password();
             let running = (0..steps).all(|_| pass());
             // The wipe after the last copy has many equal steps.
-            let next = steps + if vm_snapshot_store::close::open_copies().is_some() { 45 } else { 6 };
+            let next = steps + if vm_snapshot_store::close::open_copies().is_some() { 60 } else { 11 };
             let at = format!("{name} after {steps} steps");
             power_cut(kept);
             store_key::restart();

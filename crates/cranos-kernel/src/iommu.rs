@@ -362,6 +362,12 @@ pub fn close_gpu_read_window() -> bool {
     closed
 }
 
+/// Tears down any active GPU IOMMU isolation domain before warm kernel handoff, restoring
+/// passthrough DMA and firmware IOMMU register state.
+pub fn shutdown_for_warm_handoff() {
+    let _ = GpuIsolationHandle::teardown_active(TeardownReset::FlrSupportedFuncs);
+}
+
 struct BareMetalVtd {
     cfg: VtdDriverUnitConfig,
     tables: &'static VtdTables,

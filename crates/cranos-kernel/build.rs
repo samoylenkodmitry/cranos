@@ -14,8 +14,64 @@ fn main() {
     }
     println!("cargo:rustc-env=CRANOS_GUEST_KERNEL_ID={id}");
     embed("CRANOS_WINDOWS_AGENT", "No agent for Windows. No Windows program can open in a container.");
+    println!("cargo:rustc-env=CRANOS_PINNED_COMPILER_ID={}", pinned_compiler_id());
     println!("cargo:rerun-if-env-changed=CRANOS_BUILD_TIME");
     println!("cargo:rustc-env=CRANOS_BUILD_TIME={}", build_time());
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Resolves an optional pinned Mesa NAK compiler identity (`0` when unpinned at build time).
+/// Sources in priority order: `CRANOS_NAK_COMPILER_ID`, `CRANOS_NAK_COMPILE`, `CRANOS_SHADER_PACK`.
+fn pinned_compiler_id() -> u64 {
+    println!("cargo:rerun-if-env-changed=CRANOS_NAK_COMPILER_ID");
+    println!("cargo:rerun-if-env-changed=CRANOS_NAK_COMPILE");
+    println!("cargo:rerun-if-env-changed=CRANOS_SHADER_PACK");
+    if let Ok(raw) = std::env::var("CRANOS_NAK_COMPILER_ID") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                trimmed.parse::<u64>()
+            };
+            return parsed.unwrap_or_else(|e| panic!("invalid CRANOS_NAK_COMPILER_ID '{trimmed}': {e}"));
+        }
+    }
+    if let Ok(bin_path) = std::env::var("CRANOS_NAK_COMPILE") {
+        let trimmed = bin_path.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            println!("cargo:rerun-if-changed={trimmed}");
+            let bytes = std::fs::read(trimmed).unwrap_or_else(|e| panic!("{trimmed}: {e}"));
+            if !bytes.is_empty() {
+                return fnv1a64(&bytes).max(1);
+            }
+        }
+    }
+    if let Ok(pack_path) = std::env::var("CRANOS_SHADER_PACK") {
+        let trimmed = pack_path.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            println!("cargo:rerun-if-changed={trimmed}");
+            let bytes = std::fs::read(trimmed).unwrap_or_else(|e| panic!("{trimmed}: {e}"));
+            if bytes.len() >= 24
+                && bytes[0..4] == 0x504E_5243u32.to_le_bytes()
+                && bytes[4..8] == 2u32.to_le_bytes()
+            {
+                let cid = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                if cid != 0 {
+                    return cid;
+                }
+            }
+        }
+    }
+    0
 }
 
 /// Gives the kernel the path of the file in the variable `name`, or of an empty file.

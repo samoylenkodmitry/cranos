@@ -70,6 +70,7 @@ pub const SYS_CHDIR: u64 = 25;
 pub const SYS_ENVIRON: u64 = 26;
 pub const SYS_RANDOM: u64 = 27;
 pub const SYS_READDIR: u64 = 28;
+pub const SYS_SERVICE_IPC: u64 = 29;
 
 /// Open flags (`SYS_OPEN` `rdx`).
 pub const O_RDONLY: u64 = 0;
@@ -102,6 +103,7 @@ pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
 pub const EEXIST: i64 = -17;
+pub const ENODEV: i64 = -19;
 pub const ENOTDIR: i64 = -20;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;

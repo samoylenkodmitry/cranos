@@ -267,6 +267,10 @@ impl App {
 
     fn hide(&mut self) -> Result<(), String> {
         self.checkpoint()?;
+        #[cfg(feature = "wgpu-custom")]
+        if let Some(surface) = self.life.status().surface {
+            crate::wgpu_custom::revoke_surface_shaders(surface);
+        }
         self.window = None;
         self.life.detach();
         dirty();

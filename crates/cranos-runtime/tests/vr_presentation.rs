@@ -1,6 +1,7 @@
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::{
-    FrameTimingStats, GameHorizon, GamePredictor, HEAD_MAX_HORIZON_S, MotionPose,
+    BITRATE_PRESETS_MBPS, DEFAULT_IDR_COOLDOWN_NS, EyeFrameQueue, FrameTimingStats, GameHorizon,
+    GamePredictor, HEAD_MAX_HORIZON_S, IdrGate, MotionPose, REFRESH_PRESETS, SCALE_PRESETS,
     StreamPreferences,
 };
 
@@ -25,12 +26,38 @@ fn stream_preferences_scale_stays_even_and_applies_settings() {
     assert_eq!(prefs.apply_setting("stream.scale", "60"), Ok(true));
     assert_eq!(prefs.target_eye_width(quest3), 1008);
 
-    assert_eq!(prefs.apply_setting("stream.fps", "90"), Ok(true));
-    assert_eq!(prefs.refresh_hz, 90);
+    assert_eq!(prefs.apply_setting("stream.scale", "50"), Ok(true));
+    assert_eq!(prefs.target_eye_width(quest3), 840);
+
+    assert_eq!(prefs.apply_setting("stream.scale", "40"), Ok(true));
+    assert_eq!(prefs.target_eye_width(quest3), 672);
+
+    assert_eq!(prefs.apply_setting("stream.scale", "125"), Ok(true));
+    assert_eq!(prefs.target_eye_width(quest3), 2048);
+
+    for &pct in &SCALE_PRESETS {
+        assert!(prefs.apply_setting("stream.scale", &pct.to_string()).is_ok());
+    }
+    assert!(prefs.apply_setting("stream.scale", "75").is_err());
+
+    assert_eq!(StreamPreferences::snap_scale_pct(40), 40);
+    assert_eq!(StreamPreferences::snap_scale_pct(50), 50);
+    assert_eq!(StreamPreferences::snap_scale_pct(100), 100);
+    assert_eq!(StreamPreferences::snap_scale_pct(125), 125);
+
+    for &hz in &REFRESH_PRESETS {
+        assert!(prefs.apply_setting("stream.fps", &hz.to_string()).is_ok());
+        assert_eq!(prefs.refresh_hz, hz);
+    }
+    assert!(prefs.apply_setting("stream.fps", "60").is_err());
     assert!(prefs.apply_setting("stream.fps", "144").is_err());
 
-    assert_eq!(prefs.apply_setting("stream.mbps", "100"), Ok(true));
-    assert_eq!(prefs.effective_bitrate_bps(false), 100_000_000);
+    for &mbps in &BITRATE_PRESETS_MBPS {
+        assert!(prefs.apply_setting("stream.mbps", &mbps.to_string()).is_ok());
+        assert_eq!(prefs.effective_bitrate_bps(false), u64::from(mbps) * 1_000_000);
+    }
+    assert_eq!(StreamPreferences::snap_bitrate_mbps(210), 200);
+    assert_eq!(StreamPreferences::snap_bitrate_mbps(350), 300);
     assert_eq!(prefs.apply_setting("stream.mbps", "auto"), Ok(true));
     assert_eq!(prefs.effective_bitrate_bps(false), 80_000_000);
 
@@ -206,4 +233,75 @@ fn rolling_timing_and_horizon_windows_evict_stale_spikes_on_wrap() {
     assert!(h.median_seconds().is_none());
     h.on_frame_shown(12, t0 + 16 * MS + 20 * MS);
     assert!((h.median_seconds().unwrap() - 0.020).abs() < 1e-4);
+}
+
+
+#[test]
+fn eye_frame_queue_and_idr_gate_eliminate_burst_idr_storms() {
+    let mut gate = IdrGate::new(DEFAULT_IDR_COOLDOWN_NS);
+    let mut queue: EyeFrameQueue<u32> = EyeFrameQueue::new(4);
+    let t0 = 1_000_000_000u64;
+
+    // Initial connect triggers one mandatory IDR.
+    gate.request_mandatory(t0);
+    assert!(gate.take_bus_request());
+    assert!(!gate.take_bus_request());
+    assert!(!queue.push(true, 10, t0, &mut gate));
+    gate.on_frame_sent(t0 + MS, 10, true);
+    let sent: Vec<u32> = queue.drain().collect();
+    assert_eq!(sent, [10]);
+
+    // Beat Saber frame burst (12 rapid P-frames in 24 ms): overflows occur, but the cooldown
+    // prevents flooding NVENC with IDR requests after keyframe 10 just left.
+    for i in 1..=12u32 {
+        let now = t0 + (i as u64 + 1) * 2 * MS;
+        assert!(!queue.push(false, 10 + i, now, &mut gate));
+        assert!(!gate.request_recovery(now, Some(10)));
+    }
+    assert_eq!(queue.overflows(), 8);
+    assert_eq!(gate.idr_requests_issued(), 1);
+    assert!(gate.idr_requests_suppressed() >= 8);
+    assert!(!gate.take_bus_request());
+    let drained: Vec<u32> = queue.drain().collect();
+    assert_eq!(drained, [19, 20, 21, 22]);
+
+    // Stale client recovery for frame <= 10 (already replaced by keyframe 10) is suppressed even past cooldown.
+    let later = t0 + DEFAULT_IDR_COOLDOWN_NS + 20 * MS;
+    assert!(!gate.request_recovery(later, Some(10)));
+    assert!(!gate.request_recovery(later, Some(9)));
+    // Missing newer frame past cooldown triggers one bounded recovery IDR, then gates follow-ups.
+    assert!(gate.request_recovery(later, Some(20)));
+    assert!(!gate.request_recovery(later + 100 * MS, Some(21)));
+    assert!(gate.take_bus_request());
+
+    // Incoming keyframe in a full queue clears stale P-frames without triggering another IDR.
+    let burst_t = later + 200 * MS;
+    for p in 30..34u32 {
+        assert!(!queue.push(false, p, burst_t, &mut gate));
+    }
+    assert!(!queue.push(true, 34, burst_t + MS, &mut gate));
+    assert_eq!(queue.coalesced_with_keyframe(), 1);
+    let after_key: Vec<u32> = queue.drain().collect();
+    assert_eq!(after_key, [34]);
+
+    // A later keyframe already sitting in the queue also coalesces overflow with zero extra IDR.
+    let t_coal = later + 2 * DEFAULT_IDR_COOLDOWN_NS;
+    assert!(!queue.push(false, 40, t_coal, &mut gate));
+    assert!(!queue.push(false, 41, t_coal, &mut gate));
+    assert!(!queue.push(true, 42, t_coal, &mut gate));
+    assert!(!queue.push(false, 43, t_coal, &mut gate));
+    assert!(!queue.push(false, 44, t_coal, &mut gate));
+    assert_eq!(queue.coalesced_with_keyframe(), 2);
+    let kept: Vec<u32> = queue.drain().collect();
+    assert_eq!(kept, [42, 43, 44]);
+
+    // Wrapping u32 sequence comparison handles boundary cleanly.
+    gate.on_frame_sent(t_coal + MS, u32::MAX - 1, true);
+    assert!(!gate.request_recovery(t_coal + 2 * DEFAULT_IDR_COOLDOWN_NS, Some(u32::MAX - 2)));
+    assert!(gate.request_recovery(t_coal + 2 * DEFAULT_IDR_COOLDOWN_NS, Some(1)));
+    assert!(gate.take_bus_request());
+
+    // Focus regain or game attach bypasses recovery cooldown immediately.
+    gate.request_mandatory(t_coal + 2 * DEFAULT_IDR_COOLDOWN_NS + MS);
+    assert!(gate.take_bus_request());
 }

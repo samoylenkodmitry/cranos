@@ -19,32 +19,42 @@ use crate::nvgpu::{
 };
 use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
-use cranos_runtime::vram_layout::{DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest};
+use cranos_runtime::vram_layout::{
+    DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest, responsive_ui_vram_budget,
+};
 
-const MIN_UI_POOL_BYTES: u64 = 64 << 20;
-
-/// Computes one non-overlapping physical VRAM layout from live UEFI GOP geometry BEFORE GPU
-/// page tables or the GDDR6 compute/LLM arena are placed.
+/// Computes one non-overlapping physical VRAM layout from live UEFI GOP geometry and
+/// [`responsive_ui_vram_budget`] BEFORE GPU page tables or the GDDR6 compute/LLM arena are placed.
 fn compute_live_vram_layout() -> Result<VramLayout, String> {
-    let (fb_off, pitch_bytes, scanout_rows) = match (fb::live_fb_info(), nvgpu::gpu_bar1_phys()) {
-        (Some(info), Some(bar1_base)) if info.stride > 0 && info.height > 0 => {
-            let off = info
-                .bar1_ptr
-                .checked_sub(bar1_base)
-                .filter(|&o| (o & 0xFFF) == 0)
-                .unwrap_or(0);
-            (off, (info.stride as u64) * 4, info.height as u64)
-        }
-        _ => (0, 1920 * 4, 1080),
-    };
+    let (fb_off, pitch_bytes, scanout_rows, scanout_w, scanout_h) =
+        match (fb::live_fb_info(), nvgpu::gpu_bar1_phys()) {
+            (Some(info), Some(bar1_base)) if info.stride > 0 && info.height > 0 => {
+                let off = info
+                    .bar1_ptr
+                    .checked_sub(bar1_base)
+                    .filter(|&o| (o & 0xFFF) == 0)
+                    .unwrap_or(0);
+                let w = if info.width > 0 { info.width } else { info.stride };
+                (off, (info.stride as u64) * 4, info.height as u64, w, info.height)
+            }
+            _ => (0, 1920 * 4, 1080, 1920, 1080),
+        };
+    let (_, _, display_count) = crate::vram_arbiter::live_scanout_geometry();
+    let budget = responsive_ui_vram_budget(
+        DEFAULT_VRAM_TOTAL_BYTES,
+        scanout_w,
+        scanout_h,
+        display_count,
+        crate::gpu_bridge::active_venus_client_count(),
+    );
     VramLayout::compute(VramLayoutRequest {
         fb_off,
         pitch_bytes,
         scanout_rows,
         total_vram_bytes: DEFAULT_VRAM_TOTAL_BYTES,
         pt_bytes: DEFAULT_PT_VRAM_BYTES,
-        min_ui_pool_bytes: MIN_UI_POOL_BYTES,
-        swap_slots: 3,
+        min_ui_pool_bytes: budget.ui_pool_min_bytes(),
+        swap_slots: budget.buffers_per_display,
         swap_include_block_linear: true,
     })
     .map_err(|e| format!("VramLayout::compute failed ({e:?}) for off={fb_off:#x} pitch={pitch_bytes} rows={scanout_rows}"))

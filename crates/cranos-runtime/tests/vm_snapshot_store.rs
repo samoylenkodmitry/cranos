@@ -3428,6 +3428,29 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
     }
 }
 
+/// The older copies are closed, but the disk takes no zeros.
+#[test]
+fn settings_say_that_the_old_places_keep_their_memory() {
+    let _lock = boot();
+    first_password();
+    let says = || vm_snapshot_store::close::progress().unwrap();
+    while vm_snapshot_store::close::open_copies() != Some(0) {
+        idle(1);
+        pass();
+    }
+    assert!(says().0 == "Working" && says().1.contains("overwrites"));
+    let writes = disk().writes;
+    disk().failing_write = writes;
+    work("the disk takes no zeros");
+    assert!(says().0 == "Not finished" && says().1.contains("overwrite the old places"));
+    power_cut(|_, _| true);
+    store_key::restart();
+    disk().failing_write = usize::MAX;
+    assert!(store_key::unlock(PASSWORD));
+    work("the next start");
+    assert_eq!((says().0, readable_early()), ("Encrypted", 0));
+}
+
 /// The store can close for a moment and open again. This is no fault, so the work begins again.
 #[test]
 fn a_store_that_opens_again_does_not_end_the_work() {

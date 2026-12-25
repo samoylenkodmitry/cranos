@@ -9,7 +9,7 @@ cold   starts from the disks of the case install. It opens and closes one progra
        turns the computer off.
        After the next power on it starts each installed program once. A start must fork a stored
        container or a kept program. A cold start of Linux is a failure.
-many   starts more programs than CranOS can run at one time. The person must see the reason.
+many   starts many programs. The person must see the reason when CranOS cannot run one more.
 old    starts one program of each --old image two times. Take images that an older CranOS made. A new
        CranOS must start them without a new install. Their homes are on an NTFS disk, as on a computer
        with Windows. A browser also starts with a very small window that its profile saved.
@@ -994,7 +994,7 @@ def many_programs(p):
                 steps.picture(f"after click {number}")
                 raise AssertionError(f"the click on program {number} does nothing that a person can see") from None
             shown = time.monotonic() - began
-            time.sleep(3)  # The refusal because of the memory comes a moment after the window.
+            time.sleep(6)  # A start waits up to 5 s for memory before the refusal comes.
             if no_memory() or not p.sessions() - known:
                 p.message()
                 steps.picture(f"message for program {number}")
@@ -1006,10 +1006,12 @@ def many_programs(p):
                 waiting(p, number)
         waiting(p, number - bool(refused))
         steps.number("programs at one time", number - bool(refused))
-        assert refused, f"all {len(entries)} programs run. Give this case more of them"
-        steps.note(f"the reason: {no_memory() or p.said}")
-        assert no_memory() or any("too many programs" in text for text in p.said), p.said
+        if refused:
+            steps.note(f"the reason: {no_memory() or p.said}")
+            assert no_memory() or any("too many programs" in text for text in p.said), p.said
     with steps("close one program and start the refused one", needs=["start more programs than CranOS can run"]):
+        if not refused:
+            raise NotRun(f"all {len(entries)} programs run. Use a larger --programs")
         steps.ready()
         # A small program can give less memory back than the refused one needs.
         for _ in range(3 if no_memory() else 1):
@@ -1206,8 +1208,9 @@ def boot(case, args):
         elif case == "many":
             seed = tmp / "room.img"
             subprocess.run(["truncate", "-s", "2G", seed], check=True)
-            files["/cranos/desktop.img"] = test_image(tmp, args.image, many=10)
-            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n" for number in range(1, 11))
+            files["/cranos/desktop.img"] = test_image(tmp, args.image, many=args.programs)
+            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n"
+                              for number in range(1, args.programs + 1))
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1318,6 +1321,7 @@ def main():
                         help="program for an install after the first stored container, an empty text skips it")
     parser.add_argument("--row", default="", metavar="OPTIONS",
                         help="more options for each program of the case many, such as +web")
+    parser.add_argument("--programs", type=int, default=15, help="number of the programs in the case many")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")

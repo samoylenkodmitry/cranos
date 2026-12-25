@@ -679,6 +679,11 @@ pub fn release_all_sparse_guest_frames(vm_id: SparseVmId) -> usize {
         .map_or(0, |pool| pool.release_all_sparse(vm_id))
 }
 
+/// The memory that comes back with the end of this snapshot. See [`FramePool::kept_alone_bytes`].
+pub fn kept_alone_bytes(chunks: &[(usize, u64)]) -> u64 {
+    guest_ram().as_mut().map_or(0, |pool| pool.kept_alone_bytes(chunks.iter().map(|&(_, hpa)| hpa)) as u64)
+}
+
 /// The memory that a guest has of its own. See [`GuestFrames`].
 pub fn guest_frames(vm_id: SparseVmId) -> GuestFrames {
     guest_ram().as_ref().map_or_else(GuestFrames::default, |pool| pool.guest_frames(vm_id))

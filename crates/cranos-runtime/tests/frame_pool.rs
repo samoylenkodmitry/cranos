@@ -85,7 +85,9 @@ fn the_count_of_the_free_frames_is_right_after_any_calls() {
                 }
             }
             9 if !kept.is_empty() => {
-                pool.release_kept(kept.swap_remove(random(kept.len())).into_iter());
+                let frames = kept.swap_remove(random(kept.len())).into_iter();
+                let alone = pool.kept_alone_bytes(frames.clone());
+                assert_eq!(pool.release_kept(frames) * FRAME_2M, alone);
             }
             10 => {
                 pool.release_all_sparse(vm);
@@ -99,6 +101,20 @@ fn the_count_of_the_free_frames_is_right_after_any_calls() {
         full += (pool.free_frames(model) == 0) as usize;
     }
     assert!(full > 0 && pool.quarantined_bytes() > 0);
+}
+
+#[test]
+fn the_shared_frames_of_two_snapshots_do_not_come_back_with_one_of_them() {
+    let mut pool = FramePool::new(0x1_0000_0000, 8 * FRAME_2M);
+    let vm = SparseVmId(1);
+    let system: Vec<_> = (0..3).map(|_| pool.alloc_sparse_frame(vm, 0).unwrap()).collect();
+    assert!(pool.keep_frames(vm, system.iter().copied()));
+    // The copy of a program has the frames of the common system and one of its own.
+    let program: Vec<_> = system.iter().copied().chain(pool.alloc_sparse_frame(vm, 0)).collect();
+    assert!(pool.keep_frames(vm, program.iter().copied()));
+    assert_eq!(pool.kept_alone_bytes(program.iter().copied()), FRAME_2M);
+    assert_eq!(pool.release_kept(program.into_iter()), 1);
+    assert_eq!(pool.kept_alone_bytes(system.iter().copied()), 3 * FRAME_2M);
 }
 
 #[test]

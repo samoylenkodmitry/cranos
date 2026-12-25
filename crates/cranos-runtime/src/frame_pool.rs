@@ -418,6 +418,11 @@ impl FramePool {
         known
     }
 
+    /// The bytes that [`Self::release_kept`] frees for these frames now. The frames of another snapshot stay.
+    pub fn kept_alone_bytes(&mut self, hpas: impl Iterator<Item = u64>) -> usize {
+        hpas.filter(|hpa| matches!(self.frame_at(*hpa), Some(FrameState::Kept(1)))).count() * FRAME_2M
+    }
+
     /// Takes one user from each frame of a snapshot. Returns the number of the frames that are free now.
     pub fn release_kept(&mut self, hpas: impl Iterator<Item = u64>) -> usize {
         let mut freed = 0;

@@ -31,7 +31,7 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let exit_code = parse_exit_status(&lower);
 
     let msg = if stripped.starts_with(MEMORY_NEED) {
-        format!("{name} cannot start: {stripped}. Close another program.")
+        format!("{name} cannot start: {stripped}. Quit another program.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if lower.contains("windows was not shut down") {

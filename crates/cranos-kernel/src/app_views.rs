@@ -662,6 +662,8 @@ fn model_rows(state: &Rc<ModelsState>, shared: &Shared) {
 pub struct Session {
     /// Position of its container in the catalog.
     pub index: usize,
+    /// All programs in it. "Quit" ends each of them.
+    pub name: String,
     pub surface: u64,
     /// Its home stays on the disk.
     pub saved: bool,
@@ -763,7 +765,7 @@ fn sessions(state: &Rc<ContainersState>, shared: &Shared) {
             if row > 0 {
                 Separator(0.0);
             }
-            let name = st.names.get(session.index).map_or("Linux", String::as_str);
+            let name = session.name.as_str();
             let kind = if session.saved { "Saved" } else { "Temporary" };
             let (sh, session) = (Rc::clone(&sh), session.clone());
             let icon = crate::program_icons::icon(Some(session.index), name);

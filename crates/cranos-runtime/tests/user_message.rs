@@ -431,9 +431,9 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 #[test]
 fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
     let text = app_launch_failure("Windows 11", &memory_is_missing(4120 << 20));
-    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB more memory. Close another program.");
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB more memory. Quit another program.");
     let linux = app_launch_failure("Notes", &memory_is_missing(62 << 20));
-    assert_eq!(linux, "Notes cannot start: it needs 62 MB more memory. Close another program.");
+    assert_eq!(linux, "Notes cannot start: it needs 62 MB more memory. Quit another program.");
     let near = app_launch_failure(&"x".repeat(90), &memory_is_missing(1));
     assert_clean_toast(&near);
     assert!(near.contains("it needs 1 MB more memory"), "{near:?}");

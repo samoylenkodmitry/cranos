@@ -4918,7 +4918,16 @@ pub fn GuestView(
     let entries = catalog();
     let sessions = running
         .iter()
-        .map(|&(index, surface, saved)| Session { index, surface, saved, from })
+        .map(|&(index, surface, saved)| {
+            let programs = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+            let programs = programs.map_or_else(Vec::new, |id| crate::zygote_bridge::programs_of(&entries, id));
+            let names: Vec<_> = programs.into_iter().map(|(_, name, _)| name).collect();
+            let name = match names.is_empty() {
+                true => entries.get(index).map_or_else(|| "Linux".into(), |entry| entry.label.clone()),
+                false => names.join(", "),
+            };
+            Session { index, name, surface, saved, from }
+        })
         .collect();
     let free = running.len() < crate::tools::APP_SLOTS;
     let containers = entries

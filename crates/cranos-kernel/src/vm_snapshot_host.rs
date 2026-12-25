@@ -488,11 +488,11 @@ pub fn is_prepared(slot: &str) -> bool {
 /// A guest can get this memory at once, because the disk has the same copies. The copies of the slots
 /// `own` belong to the guest and stay.
 pub fn spare_bytes(own: &[&str]) -> u64 {
-    let list = SNAPSHOTS.lock();
     let spare = |snap: &&Arc<LiveVmSnapshot>| {
         Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key()) && save::is_saved(snap.store_key())
     };
-    list.iter().filter(spare).map(|snap| snap.chunk_frames.len() as u64 * PAGE_2M).sum()
+    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(spare).cloned().collect();
+    copies.iter().map(|snap| mem::kept_alone_bytes(&snap.chunk_frames)).sum()
 }
 
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
@@ -674,15 +674,16 @@ pub struct ClosedProgram {
 }
 
 pub fn closed_in_ram() -> Vec<ClosedProgram> {
-    let list = SNAPSHOTS.lock();
-    list.iter()
-        .filter(|snap| !snap.prepared.load(Ordering::Acquire))
-        .filter(|snap| !save::is_saved(snap.store_key()) && save::time_left_ns(snap.store_key()).is_none())
-        .filter_map(|snap| {
-            let (key, bytes) = (snap.store_key(), snap.chunk_frames.len() as u64 * PAGE_2M);
-            Some(ClosedProgram { label: program_label(key)?, key: key.into(), bytes })
-        })
-        .collect()
+    let waits = |snap: &&Arc<LiveVmSnapshot>| {
+        let key = snap.store_key();
+        !snap.prepared.load(Ordering::Acquire) && !save::is_saved(key) && save::time_left_ns(key).is_none()
+    };
+    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(waits).cloned().collect();
+    let program = |snap: &Arc<LiveVmSnapshot>| {
+        let (key, bytes) = (snap.store_key(), mem::kept_alone_bytes(&snap.chunk_frames));
+        Some(ClosedProgram { label: program_label(key)?, key: key.into(), bytes })
+    };
+    copies.iter().filter_map(program).collect()
 }
 
 /// Names the closed programs that a restart starts new, because their copy has no place on a disk. A

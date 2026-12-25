@@ -41,7 +41,9 @@ def sample(client):
     if window.get("v2_windows"):
         # A V2 window has its own commit counter. Its host ID alone does
         # not identify a container. Avoid attributing a sibling's commits.
-        visible = [w for w in window["v2_windows"] if w["focused"] and w["has_frame"] and not w["minimized"]]
+        # has_frame clears when the desktop takes the pending frame.
+        visible = [w for w in window["v2_windows"] if w["focused"] and not w["minimized"]
+                   and w["picture_w"] > 0 and w["picture_h"] > 0 and w["commit_seq"] > 0]
         if len(visible) != 1 or len(window["sessions"]) != 1:
             raise ValueError("focus one V2 window in a single test session")
         identity += (visible[0]["host_id"], visible[0]["launch_id"])
@@ -57,7 +59,7 @@ def sample(client):
 
 
 def stream(client, limit):
-    request = dict(messages=[dict(role="user", content="Count from 1 to 500 in order, one number per line.")],
+    request = dict(messages=[dict(role="user", content="Write a long story about a lighthouse keeper, at least 900 words.")],
                    clear=True, enable_thinking=False, greedy=True, max_tokens=limit,
                    stream=True, stream_options=dict(include_usage=True))
     headers = {"Content-Type": "application/json"}

@@ -75,11 +75,14 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
                 sample_chat(Server())
 
-        window.update(sessions=[{}], v2_windows=[dict(focused=True, has_frame=True, minimized=False,
+        window.update(sessions=[{}], v2_windows=[dict(focused=True, has_frame=False, minimized=False,
+                                                      picture_w=1260, picture_h=700,
                                                       host_id=10, launch_id=1, commit_seq=18)])
         service["fence_clients"] = [dict(generation=4, retired=9), dict(generation=3, retired=12)]
         point = sample_chat(Server())
         self.assertEqual((point["retired"], point["commits"]), (12, 18))
+        with patch.dict(window["v2_windows"][0], picture_w=0), self.assertRaises(ValueError):
+            sample_chat(Server())
         window["sessions"].append({})
         with self.assertRaises(ValueError):
             sample_chat(Server())

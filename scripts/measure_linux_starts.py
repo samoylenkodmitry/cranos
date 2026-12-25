@@ -111,8 +111,8 @@ def main():
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
-        build_guest(tmp / "guest.img", {"calc": PROGRAM}, ())
-        (tmp / "LINUX.CFG").write_text("guest calc+home=dir:/vol0/homes/calc Calculator\n")
+        build_guest(tmp / "guest.img", {"measured": PROGRAM}, ())
+        (tmp / "LINUX.CFG").write_text("guest measured+home=dir:/vol0/homes/measured Calculator\n")
         for number in range(args.rounds):
             for efi in args.efi[::-1] if number % 2 else args.efi:
                 build_ext4_with_files(tmp / "data.img", {

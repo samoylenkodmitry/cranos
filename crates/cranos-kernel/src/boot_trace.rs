@@ -2,7 +2,6 @@
 //! before calibration. Serial output comes after initialization and first dispatch; `/boot/trace`
 //! keeps the full milestone breakdown accessible over HTTP across the session.
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -12,11 +11,22 @@ use cranos_boot_info::slots::LoaderTiming;
 use cranos_boot_info::timing::{Handoff, elapsed_us, stamp};
 use cranos_runtime::boot_profile::{ColdBootTrace, RawBootTrace};
 
+const MAX_PHASE_MARKS: usize = 48;
+
+struct PhaseLog {
+    entries: [(&'static str, u64); MAX_PHASE_MARKS],
+    len: usize,
+}
+
 static HAS_EFI_HANDOFF: AtomicBool = AtomicBool::new(false);
 static BASE_TSC: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ENTRY_TSC: AtomicU64 = AtomicU64::new(0);
 static UEFI_TIMING: SpinMutex<Option<LoaderTiming>> = SpinMutex::new(None);
-static PHASE_SNAPSHOT: SpinMutex<Vec<(&'static str, u64)>> = SpinMutex::new(Vec::new());
+// Pre-heap boot marks (`trace.mark("cpu")`) run before `mem::init()`, so keep this in BSS.
+static PHASE_SNAPSHOT: SpinMutex<PhaseLog> = SpinMutex::new(PhaseLog {
+    entries: [("", 0); MAX_PHASE_MARKS],
+    len: 0,
+});
 
 static NIC_LINK_TSC: AtomicU64 = AtomicU64::new(0);
 static IPV4_READY_TSC: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +110,10 @@ pub(crate) fn maybe_record_first_app_pixel(surface: u64) {
 pub fn trace_json() -> String {
     let base_tsc = BASE_TSC.load(Ordering::Acquire);
     let kernel_entry_tsc = KERNEL_ENTRY_TSC.load(Ordering::Acquire).max(base_tsc);
-    let phases = PHASE_SNAPSHOT.lock().clone();
+    let phases = {
+        let log = PHASE_SNAPSHOT.lock();
+        log.entries[..log.len].to_vec()
+    };
     let uefi_timing = *UEFI_TIMING.lock();
     let snapshot_label = SNAPSHOT_LABEL.lock().clone();
     let raw = RawBootTrace {
@@ -143,7 +156,7 @@ impl Trace {
         HAS_EFI_HANDOFF.store(handoff.is_some(), Ordering::Release);
         BASE_TSC.store(base, Ordering::Release);
         KERNEL_ENTRY_TSC.store(entry, Ordering::Release);
-        PHASE_SNAPSHOT.lock().clear();
+        PHASE_SNAPSHOT.lock().len = 0;
         Self {
             handoff,
             entry,
@@ -169,7 +182,12 @@ impl Trace {
             *slot = (name, ts);
             self.len += 1;
         }
-        PHASE_SNAPSHOT.lock().push((name, ts));
+        let mut log = PHASE_SNAPSHOT.lock();
+        let idx = log.len;
+        if let Some(slot) = log.entries.get_mut(idx) {
+            *slot = (name, ts);
+            log.len = idx + 1;
+        }
     }
 
     // Called immediately before draining input in the regular desktop loop.

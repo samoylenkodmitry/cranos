@@ -2540,6 +2540,36 @@ impl NetStack {
                 Err(error) => ("422 Unprocessable Entity", serde_json::json!({"error":error}).to_string()),
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "GET" && path_base == "/build/bootstrap/status" {
+            let body = crate::toolchain_bootstrap::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if matches!(
+            (method, path_base),
+            (
+                "POST",
+                "/build/bootstrap/verify"
+                    | "/build/bootstrap/promote"
+                    | "/build/bootstrap/rollback"
+            )
+        ) {
+            let result = match path_base {
+                "/build/bootstrap/verify" => crate::toolchain_bootstrap::verify_json(body_part),
+                "/build/bootstrap/promote" => crate::toolchain_bootstrap::promote_json(body_part),
+                _ => crate::toolchain_bootstrap::rollback_json(body_part),
+            };
+            match result {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err((code, body)) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        dev_http_status(code),
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "GET" && path_base == "/models" {
             let models = crate::ext4::discover_models();
             let mut body = format!(
@@ -3721,6 +3751,17 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/dev/acceptance/status" {
+            let body = crate::dev_acceptance::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/dev/acceptance/run" {
+            match crate::dev_acceptance::run_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/dev/status" {
             let body = crate::dev_loop::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3779,6 +3820,9 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/vtx_probe" {
+            let (status, body) = crate::vtx::run_vtx_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/window_probe" {
             match crate::svm::run_window_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

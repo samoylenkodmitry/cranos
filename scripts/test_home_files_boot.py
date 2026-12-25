@@ -309,7 +309,8 @@ def crash(d):
     print(f"  {lines[1:]}", flush=True)
     read = {line for line in lines[1:] if line in ("new text", "old text", "nothing") or line.startswith("cat:")}
     check("new text" in read and not read & {"old text", "nothing"}, f"the program reads {sorted(read)} after it saved a new text")
-    for want in ("kept-in-gap=yes", "kept-saved=yes", "draft-write=no", "draft-saved=no", "swap-write=no", "swap-saved=no",
+    # Linux can take a write after a lost change into its memory. The save must tell the program.
+    for want in ("kept-in-gap=yes", "kept-saved=yes", "draft-saved=no", "swap-saved=no",
                  "draft-again=yes", "draft-again-saved=yes", "off=yes", "kept-last=yes", "kept-last-saved=yes",
                  "kept: new text,more,end"):
         check(want in lines, f"no line {want!r}")

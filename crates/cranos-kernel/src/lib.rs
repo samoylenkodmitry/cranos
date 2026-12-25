@@ -131,6 +131,7 @@ mod smp_selftest;
 mod spare_work;
 mod sticks;
 mod storage_bridge;
+mod storage_driver_sdk;
 mod store_key;
 mod vm_snapshot_host;
 mod vm_snapshot_store;

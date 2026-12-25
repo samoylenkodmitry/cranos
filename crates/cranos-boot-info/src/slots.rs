@@ -26,6 +26,56 @@ pub struct BootInfoV2 {
     pub hibernate_location: HibernateLocation,
     pub firmware_random: FirmwareRandom,
     pub board_key: BoardKey,
+    pub loader_timing: LoaderTiming,
+}
+
+/// Sub-stage raw TSC milestones recorded inside the UEFI bootloader.
+///
+/// An older loader without this field leaves unrelated bytes here, rejected by the mark.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoaderTiming {
+    mark: u64,
+    pub entry: u64,
+    pub gop: u64,
+    pub esp: u64,
+    pub kernel: u64,
+    pub paging: u64,
+    pub exit: u64,
+}
+
+impl LoaderTiming {
+    const MARK: u64 = u64::from_le_bytes(*b"CRANLDT1");
+    pub const NONE: Self = Self {
+        mark: 0,
+        entry: 0,
+        gop: 0,
+        esp: 0,
+        kernel: 0,
+        paging: 0,
+        exit: 0,
+    };
+
+    pub const fn new(entry: u64, gop: u64, esp: u64, kernel: u64, paging: u64, exit: u64) -> Self {
+        Self {
+            mark: Self::MARK,
+            entry,
+            gop,
+            esp,
+            kernel,
+            paging,
+            exit,
+        }
+    }
+
+    pub fn get(&self) -> Option<Self> {
+        let monotonic = self.entry <= self.gop
+            && self.gop <= self.esp
+            && self.esp <= self.kernel
+            && self.kernel <= self.paging
+            && self.paging <= self.exit;
+        (self.mark == Self::MARK && monotonic).then_some(*self)
+    }
 }
 
 /// Random bytes of the firmware.

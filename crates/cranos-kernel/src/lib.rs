@@ -2088,6 +2088,7 @@ fn kernel_main(
     let extended = has_update.then(|| unsafe {
         &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2)
     });
+    trace.set_loader_timing(extended.and_then(|b| b.loader_timing.get()));
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
     pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));
@@ -2538,6 +2539,7 @@ fn kernel_main(
         trace.mark("gpu");
         start_gpu = false;
     }
+    let mut post_frame_ui_dirty = false;
     use cranos_runtime::boot_profile::BootModelPlan;
     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
     let boot_error = match selection {
@@ -2562,6 +2564,7 @@ fn kernel_main(
                         show_chat(&mut s);
                     }
                     session = Some(sess);
+                    post_frame_ui_dirty = true;
                     None
                 }
                 Err(err) => Some(format!("Preloaded GGUF failed: {}", err)),
@@ -2590,9 +2593,14 @@ fn kernel_main(
         s.load_error = Some(err);
         s.desktop.open_or_focus(desktop::AppId::Models);
         s.notify();
+        post_frame_ui_dirty = true;
     }
-    if defer_zims {
-        repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    if post_frame_ui_dirty {
+        repaint_full_cranpose(
+            cover.as_mut().map_or(&mut ui, lock_screen::Cover::host),
+            &mut hw_fb,
+            cursor_moved,
+        );
     }
     let mut certify_trial = update.is_some_and(|u| u.trial_boot == 1)
         && model_ok
@@ -2794,6 +2802,9 @@ fn kernel_main(
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if !boot_trace::snapshot_store_recorded() && vm_snapshot_store::is_open() {
+                boot_trace::record_snapshot_store_ready();
+            }
             if program_icons::step() {
                 shared.borrow_mut().notify();
             }

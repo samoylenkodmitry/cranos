@@ -3388,6 +3388,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 ) {
                     FbBlitOutcome::Presented => {
                         frames_presented = frames_presented.saturating_add(1);
+                        crate::boot_trace::maybe_record_first_app_pixel(sess.0.surface);
                     }
                     FbBlitOutcome::Unchanged => {
                         fb_blits_skipped = fb_blits_skipped.saturating_add(1);

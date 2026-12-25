@@ -17,7 +17,7 @@ use cranos_boot_info::bad_memory::{self, BadPages};
 use cranos_boot_info::board_key::{BoardKey, RETIRE_FILE, Retired};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat, UefiBootEntry, slots::{FirmwareRandom, HibernateLocation},
+    PixelFormat, UefiBootEntry, slots::{FirmwareRandom, HibernateLocation, LoaderTiming},
 };
 
 use uefi::{
@@ -888,6 +888,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             }
         }
     };
+    let gop_tsc = cranos_boot_info::timing::stamp();
 
     let acpi_rsdp = find_acpi_rsdp(st);
     let smbios_addr = find_smbios_table(st);
@@ -898,6 +899,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let mut held = HeldPages { ranges: [bad_memory::Range { first: 0, pages: 0 }; 2 * bad_memory::MAX_RANGES], count: 0 };
     let modules = unsafe { bad_memory::modules(smbios_addr) };
     let (esp_cfg, model) = load_esp_config_and_model(bs, st, modules, &mut held);
+    let esp_tsc = cranos_boot_info::timing::stamp();
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
@@ -917,6 +919,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
         (kernel, RECOVERY, BootUpdate::verified(0, hash))
     });
+    let kernel_tsc = cranos_boot_info::timing::stamp();
     let trial_watchdog_secs = if update.trial_boot != 0 {
         let secs = if esp_cfg.trial_watchdog_secs > 0 {
             esp_cfg.trial_watchdog_secs
@@ -1033,6 +1036,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             }
         }
     };
+    let paging_tsc = cranos_boot_info::timing::stamp();
 
     // Arm the hardware watchdog right before ExitBootServices so any hang during exit,
     // page-table switch, or early candidate kernel boot triggers an automatic hardware reset.
@@ -1168,6 +1172,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             hibernate_location,
             firmware_random,
             board_key: BoardKey::NONE,
+            loader_timing: LoaderTiming::new(
+                loader,
+                gop_tsc,
+                esp_tsc,
+                kernel_tsc,
+                paging_tsc,
+                exit,
+            ),
         });
         board_key.move_to(&mut (*boot_info).board_key);
     }

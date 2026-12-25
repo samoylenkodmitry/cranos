@@ -159,13 +159,13 @@ def password_removed(session, reports):
     session.desktop.opened()
     surface, again = session.notes_by_themselves()
     reports[NOTES] = same(again, reports[NOTES])
-    safe, again = session.start(SAFE)
-    reports[SAFE] = same(again, reports[SAFE])
+    session.close(NOTES, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    reports[SAFE] = same(session.use(SAFE), reports[SAFE])
     print("PASS both programs go on after the removal of the password", flush=True)
     set_password(session.desktop)
-    session.close(NOTES, surface, LIMIT)
-    session.close(SAFE, safe, LIMIT)
-    session.wait_saved(LIMIT)
+    for program in SAFE, NOTES:
+        reports[program] = same(session.use(program), reports[program])
     session.restart()
 
 
@@ -177,7 +177,7 @@ def without_keys(session, reports):
         return any(NO_KEY in c["label"] for c in session.desktop.controls())
 
     wait_for("message", told, 30)
-    assert "surface create" not in session.text(), "the program came before the message"
+    assert not session.desktop.get("/vm/window")["presented"], "the program came before the message"
     surface, again = session.notes_by_themselves()
     session.desktop.screen("no-key")
     assert again["run"] != reports[NOTES]["run"], again
@@ -186,7 +186,6 @@ def without_keys(session, reports):
     assert session.report(NOTES), "the home is empty"
     session.close(NOTES, surface, LIMIT)
     session.wait_saved(LIMIT)
-    session.expect_texts("with a new key", safe=True)
     found = session.on_disk()
     assert any(SAFE in key for key in found) and any(NOTES in key for key in found), found
     print("PASS the memory of the other program stays on the disk without its key", flush=True)

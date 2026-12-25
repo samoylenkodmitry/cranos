@@ -59,6 +59,11 @@ impl Key {
         random(&mut key.0).map(|()| key)
     }
 
+    /// Only for a key that lies on the disk without a password.
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Closes another key. `about` must be the same when it opens again. A nonce never comes twice.
     pub fn wrap(&self, key: &Self, nonce: &[u8; 12], about: &[&[u8]]) -> [u8; 48] {
         let mut out = [0; 48];
@@ -83,8 +88,17 @@ impl Key {
 
 /// The key above the keys of all copies of one kind.
 pub struct MainKey {
+    /// A random number. It says nothing about the key, so everybody may read it.
     pub id: [u8; 16],
     pub key: Key,
+}
+
+impl MainKey {
+    pub fn random(random: Random) -> Result<Self, &'static str> {
+        let mut id = [0; 16];
+        random(&mut id)?;
+        Key::random(random).map(|key| Self { id, key })
+    }
 }
 
 /// The key of the blocks and of the list of one copy.
@@ -194,6 +208,13 @@ pub fn places(about: usize, blocks: impl ExactSizeIterator<Item = u32>) -> (usiz
 pub fn head_len(start: &[u8]) -> Option<usize> {
     let len = start.strip_prefix(MAGIC)?.first_chunk()?;
     Some(u32::from_le_bytes(*len) as usize).filter(|len| (PREFIX..=MAX_HEAD).contains(len) && len.is_multiple_of(ALIGN))
+}
+
+/// Reads the number of the main key from the start of a copy. `None`: this is no encrypted copy.
+pub fn key_id(start: &[u8]) -> Option<[u8; 16]> {
+    head_len(start)?;
+    let header = WinStoreKeyHeader::read_from(&mut BinReader::new(start.get(LENGTHS..)?)).ok()?;
+    header.is_encrypted().then_some(header.key_id)
 }
 
 impl Save {

@@ -136,6 +136,7 @@ pub mod stick;
 pub mod sticks;
 pub mod storage_rpc;
 pub mod storage_service;
+pub mod store_keys;
 pub mod surface;
 pub mod svm_msrpm;
 pub mod svm_xstate;

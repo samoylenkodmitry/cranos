@@ -615,6 +615,8 @@ typedef struct {
     uint32_t opens;
     /* The file has no name any more. Its last release deletes it. */
     int kept;
+    /* The next node with the same bucket. A free slot has the next free slot in `ino_next`. */
+    uint32_t ino_next, path_next;
     /* A mark for a deleted name of the image. */
     int removed;
     char path[VFS_MAX_PATH + 1];
@@ -624,6 +626,10 @@ typedef struct {
     VfsInode *nodes;
     size_t cap;
     uint64_t next_ino;
+    /* The nodes in use by their number and by their path. A program can use a home with thousands of
+     * files, and each request looks for its node. Both tables have `cap` buckets, a power of two. */
+    uint32_t *by_ino, *by_path;
+    uint32_t free_slot;
     int rw_enabled;
     int destroyed;
     /* An overlay of this guest has its changes here. */
@@ -632,6 +638,96 @@ typedef struct {
     uint64_t kept_tag;
     uint32_t kept_count;
 } VfsState;
+
+#define NO_NODE UINT32_MAX
+
+static uint32_t *ino_bucket(const VfsState *st, uint64_t ino) {
+    return &st->by_ino[ino & (st->cap - 1u)];
+}
+
+static uint32_t *path_bucket(const VfsState *st, const char *path) {
+    uint32_t hash = 2166136261u;
+    for (const char *p = path; *p; ++p) {
+        hash = (hash ^ (unsigned char)*p) * 16777619u;
+    }
+    return &st->by_path[(hash ^ (hash >> 16)) & (uint32_t)(st->cap - 1u)];
+}
+
+static void put_in_path_table(VfsState *st, VfsInode *node) {
+    uint32_t *bucket = path_bucket(st, node->path);
+    node->path_next = *bucket;
+    *bucket = (uint32_t)(node - st->nodes);
+}
+
+static void take_from_path_table(VfsState *st, const VfsInode *node) {
+    uint32_t slot = (uint32_t)(node - st->nodes);
+    uint32_t *at = path_bucket(st, node->path);
+    while (*at != slot) {
+        at = &st->nodes[*at].path_next;
+    }
+    *at = node->path_next;
+}
+
+static void inode_index(VfsState *st, VfsInode *node) {
+    uint32_t *bucket = ino_bucket(st, node->ino);
+    node->used = 1;
+    node->ino_next = *bucket;
+    *bucket = (uint32_t)(node - st->nodes);
+    put_in_path_table(st, node);
+}
+
+/* The node is not in use any more. */
+static void inode_free(VfsState *st, VfsInode *node) {
+    uint32_t slot = (uint32_t)(node - st->nodes);
+    uint32_t *at = ino_bucket(st, node->ino);
+    while (*at != slot) {
+        at = &st->nodes[*at].ino_next;
+    }
+    *at = node->ino_next;
+    take_from_path_table(st, node);
+    node->used = 0;
+    node->nlookup = 0;
+    node->ino_next = st->free_slot;
+    st->free_slot = slot;
+}
+
+static void inode_set_path(VfsState *st, VfsInode *node, const char *path) {
+    size_t len = strnlen(path, VFS_MAX_PATH);
+    take_from_path_table(st, node);
+    memcpy(node->path, path, len);
+    node->path[len] = '\0';
+    put_in_path_table(st, node);
+}
+
+/* Makes room for `cap` nodes. The nodes move, so no caller may keep a pointer to a node. */
+static int vfs_state_grow(VfsState *st, size_t cap) {
+    uint32_t *by_ino = malloc(cap * sizeof(uint32_t)), *by_path = malloc(cap * sizeof(uint32_t));
+    VfsInode *nodes = by_ino && by_path ? realloc(st->nodes, cap * sizeof(VfsInode)) : NULL;
+    if (!nodes) {
+        free(by_ino);
+        free(by_path);
+        return -ENOMEM;
+    }
+    memset(nodes + st->cap, 0, (cap - st->cap) * sizeof(VfsInode));
+    memset(by_ino, 0xff, cap * sizeof(uint32_t));
+    memset(by_path, 0xff, cap * sizeof(uint32_t));
+    free(st->by_ino);
+    free(st->by_path);
+    st->nodes = nodes;
+    st->by_ino = by_ino;
+    st->by_path = by_path;
+    st->cap = cap;
+    st->free_slot = NO_NODE;
+    for (size_t slot = cap; slot-- > 0;) {
+        if (nodes[slot].used) {
+            inode_index(st, &nodes[slot]);
+        } else {
+            nodes[slot].ino_next = st->free_slot;
+            st->free_slot = (uint32_t)slot;
+        }
+    }
+    return 0;
+}
 
 /* Linux has each change on the disk after 90 s. `unsaved_files.rs` has the same number. */
 #define VFS_WRITTEN_AFTER 900u
@@ -680,19 +776,17 @@ static int node_rpc(VfsInode *node, uint32_t magic, uint16_t op, uint64_t arg0, 
 
 static int vfs_state_init(VfsState *st) {
     memset(st, 0, sizeof(*st));
-    st->cap = 256;
-    st->nodes = calloc(st->cap, sizeof(VfsInode));
-    if (!st->nodes) {
+    if (vfs_state_grow(st, 256) != 0) {
         return -ENOMEM;
     }
-    st->nodes[0].ino = FUSE_ROOT_ID;
-    st->nodes[0].parent = FUSE_ROOT_ID;
-    st->nodes[0].nlookup = 1;
-    st->nodes[0].size = 0;
-    st->nodes[0].is_dir = 1;
-    st->nodes[0].used = 1;
-    st->nodes[0].path[0] = '/';
-    st->nodes[0].path[1] = '\0';
+    VfsInode *root = &st->nodes[0];
+    st->free_slot = root->ino_next;
+    root->ino = FUSE_ROOT_ID;
+    root->parent = FUSE_ROOT_ID;
+    root->nlookup = 1;
+    root->is_dir = 1;
+    root->path[0] = '/';
+    inode_index(st, root);
     st->next_ino = FUSE_ROOT_ID + 1;
     st->kept_tag = ((uint64_t)time(NULL) << 24) ^ (uint64_t)getpid();
     int random = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -706,14 +800,26 @@ static int vfs_state_init(VfsState *st) {
 
 static void vfs_state_free(VfsState *st) {
     free(st->nodes);
+    free(st->by_ino);
+    free(st->by_path);
     st->nodes = NULL;
+    st->by_ino = st->by_path = NULL;
     st->cap = 0;
 }
 
 static VfsInode *inode_find_by_id(VfsState *st, uint64_t ino) {
-    for (size_t i = 0; i < st->cap; ++i) {
-        if (st->nodes[i].used && st->nodes[i].ino == ino) {
-            return &st->nodes[i];
+    for (uint32_t slot = *ino_bucket(st, ino); slot != NO_NODE; slot = st->nodes[slot].ino_next) {
+        if (st->nodes[slot].ino == ino) {
+            return &st->nodes[slot];
+        }
+    }
+    return NULL;
+}
+
+static VfsInode *inode_find_by_path(VfsState *st, const char *path) {
+    for (uint32_t slot = *path_bucket(st, path); slot != NO_NODE; slot = st->nodes[slot].path_next) {
+        if (strcmp(st->nodes[slot].path, path) == 0) {
+            return &st->nodes[slot];
         }
     }
     return NULL;
@@ -721,63 +827,42 @@ static VfsInode *inode_find_by_id(VfsState *st, uint64_t ino) {
 
 static VfsInode *inode_intern(VfsState *st, uint64_t parent, const char *path,
                               int is_dir, uint64_t size) {
-    size_t free_idx = st->cap;
-    for (size_t i = 0; i < st->cap; ++i) {
-        if (st->nodes[i].used) {
-            if (strcmp(st->nodes[i].path, path) == 0) {
-                st->nodes[i].is_dir = is_dir;
-                st->nodes[i].size = size;
-                st->nodes[i].parent = parent;
-                st->nodes[i].nlookup += 1;
-                return &st->nodes[i];
-            }
-        } else if (free_idx == st->cap) {
-            free_idx = i;
-        }
+    VfsInode *node = inode_find_by_path(st, path);
+    if (node) {
+        node->is_dir = is_dir;
+        node->size = size;
+        node->parent = parent;
+        node->nlookup += 1;
+        return node;
     }
-    if (free_idx == st->cap) {
-        if (st->cap >= VFS_MAX_INODES) {
-            return NULL;
-        }
-        size_t new_cap = st->cap * 2;
-        if (new_cap > VFS_MAX_INODES) {
-            new_cap = VFS_MAX_INODES;
-        }
-        VfsInode *grown = realloc(st->nodes, new_cap * sizeof(VfsInode));
-        if (!grown) {
-            return NULL;
-        }
-        memset(grown + st->cap, 0, (new_cap - st->cap) * sizeof(VfsInode));
-        free_idx = st->cap;
-        st->nodes = grown;
-        st->cap = new_cap;
+    if (st->free_slot == NO_NODE &&
+        (st->cap >= VFS_MAX_INODES || vfs_state_grow(st, st->cap * 2u) != 0)) {
+        return NULL;
     }
-    VfsInode *node = &st->nodes[free_idx];
+    node = &st->nodes[st->free_slot];
+    st->free_slot = node->ino_next;
     memset(node, 0, sizeof(*node));
     node->ino = st->next_ino++;
     node->parent = parent;
     node->nlookup = 1;
     node->size = size;
     node->is_dir = is_dir;
-    node->dirty = 0;
-    node->used = 1;
     snprintf(node->path, sizeof(node->path), "%s", path);
+    inode_index(st, node);
     return node;
 }
 
 static void inode_forget(VfsState *st, uint64_t ino, uint64_t nlookup) {
-    if (ino == FUSE_ROOT_ID) {
-        return;
-    }
-    VfsInode *node = inode_find_by_id(st, ino);
+    VfsInode *node = ino == FUSE_ROOT_ID ? NULL : inode_find_by_id(st, ino);
     if (!node) {
         return;
     }
-    if (nlookup >= node->nlookup) {
-        node->used = node->opens > 0;
+    if (nlookup < node->nlookup) {
+        node->nlookup -= nlookup;
+    } else if (node->opens > 0) {
         node->nlookup = 0;
     } else {
-        node->nlookup -= nlookup;
+        inode_free(st, node);
     }
 }
 
@@ -825,20 +910,10 @@ static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
     }
 }
 
-static VfsInode *inode_find_by_path(VfsState *st, const char *path) {
-    for (size_t i = 1; i < st->cap; ++i) {
-        if (st->nodes[i].used && strcmp(st->nodes[i].path, path) == 0) {
-            return &st->nodes[i];
-        }
-    }
-    return NULL;
-}
-
 static void inode_remove_path(VfsState *st, const char *path) {
     VfsInode *node = inode_find_by_path(st, path);
     if (node) {
-        node->used = 0;
-        node->nlookup = 0;
+        inode_free(st, node);
     }
 }
 
@@ -854,10 +929,10 @@ static void inode_move_path(VfsState *st, const char *old_path, const char *new_
         char moved[2 * VFS_MAX_PATH + 2];
         int n = snprintf(moved, sizeof(moved), "%s%s", new_path, node->path + old_len);
         if (n < 0 || (size_t)n > VFS_MAX_PATH) {
-            node->used = 0;
+            inode_free(st, node);
             continue;
         }
-        memcpy(node->path, moved, (size_t)n + 1u);
+        inode_set_path(st, node, moved);
         node_changed(node);
     }
 }
@@ -982,26 +1057,28 @@ static int host_keep_file(VfsState *st, const char *path, char *kept) {
     return err;
 }
 
-static void inode_keep(VfsInode *node, const char *kept) {
+static void inode_keep(VfsState *st, VfsInode *node, const char *kept) {
     node->kept = 1;
-    snprintf(node->path, sizeof(node->path), "%s", kept);
+    inode_set_path(st, node, kept);
     node_changed(node);
 }
 
 /* Deletes a kept file after its last use, and the folder with the last file in it. */
 static void inode_drop_kept(VfsState *st, VfsInode *node) {
+    char folder[VFS_MAX_PATH + 1];
+    memcpy(folder, node->path, sizeof(folder));
+    *strrchr(folder, '/') = '\0';
     (void)host_path_op(VFS_OP_UNLINK, 0, node->path);
-    node->used = 0;
     node->kept = 0;
-    *strrchr(node->path, '/') = '\0';
-    size_t len = strlen(node->path);
+    inode_free(st, node);
+    size_t len = strlen(folder);
     for (size_t i = 1; i < st->cap; ++i) {
         const VfsInode *other = &st->nodes[i];
-        if (other->used && other->kept && strncmp(other->path, node->path, len) == 0) {
+        if (other->used && other->kept && strncmp(other->path, folder, len) == 0) {
             return;
         }
     }
-    (void)host_path_op(VFS_OP_RMDIR, 0, node->path);
+    (void)host_path_op(VFS_OP_RMDIR, 0, folder);
 }
 
 static void inode_release(VfsState *st, uint64_t ino) {
@@ -1015,7 +1092,7 @@ static void inode_release(VfsState *st, uint64_t ino) {
     if (node->kept) {
         inode_drop_kept(st, node);
     } else if (node->nlookup == 0) {
-        node->used = 0;
+        inode_free(st, node);
     }
 }
 
@@ -1024,7 +1101,7 @@ static int unlink_file(VfsState *st, const char *path) {
     VfsInode *node = inode_find_by_path(st, path);
     char kept[VFS_MAX_PATH + 1];
     if (node && node->opens > 0 && host_keep_file(st, path, kept) == 0) {
-        inode_keep(node, kept);
+        inode_keep(st, node, kept);
         return 0;
     }
     /* A full disk can refuse a new folder. The person must still be able to delete the file. */
@@ -1044,7 +1121,7 @@ static int rename_over_open(VfsState *st, const char *old_path, const char *new_
     int err = host_rename(old_path, new_path, RENAME_EXCHANGE);
     if (err == 0) {
         if (host_keep_file(st, old_path, kept) == 0) {
-            inode_keep(target, kept);
+            inode_keep(st, target, kept);
         } else {
             (void)host_path_op(VFS_OP_UNLINK, 0, old_path);
         }
@@ -1056,7 +1133,7 @@ static int rename_over_open(VfsState *st, const char *old_path, const char *new_
     }
     err = host_rename(old_path, new_path, 0);
     if (err == 0) {
-        inode_keep(target, kept);
+        inode_keep(st, target, kept);
     } else {
         (void)host_rename(kept, new_path, 0);
         *strrchr(kept, '/') = '\0';
@@ -1258,6 +1335,15 @@ static int flush_document(VfsInode *node, int last) {
         return 0;
     }
     return flush_node(node);
+}
+
+/* Only the close of a document has work here. Without this question a close costs the program no wait. */
+#ifndef FOPEN_NOFLUSH
+#define FOPEN_NOFLUSH (1u << 5)
+#endif
+
+static uint32_t open_flags(const VfsInode *node) {
+    return strncmp(node->path, "/grants/", 8) == 0 ? 0 : FOPEN_NOFLUSH;
 }
 
 static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
@@ -1619,6 +1705,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
         out.fh = node->ino;
+        out.open_flags = open_flags(node);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
@@ -1842,6 +1929,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.ent.attr_valid = 1;
         fill_attr_ex(&out.ent.attr, child);
         out.op.fh = child->ino;
+        out.op.open_flags = open_flags(child);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
         return;
     }

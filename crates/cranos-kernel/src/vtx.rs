@@ -18,39 +18,65 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 use core::mem::offset_of;
-use core::sync::atomic::{Ordering, fence};
+use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use cranos_runtime::guest_kernel;
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
 use cranos_runtime::vtx_ept::{
-    CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, EPT_ADDR_MASK_2M, EPT_ADDR_MASK_4K,
-    EptMemoryType, EptPageSize, EptPermissions, EptPlan, EptRangeRequest, EptSpan,
-    EptViolationInfo, GuestMode, IoAccessSize, IoDirection, IoExitInfo, MSR_IA32_EFER,
-    MSR_IA32_FEATURE_CONTROL, MSR_IA32_GS_BASE, MSR_IA32_PAT, MSR_IA32_SYSENTER_CS,
-    MSR_IA32_SYSENTER_EIP, MSR_IA32_SYSENTER_ESP, MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0,
-    MSR_IA32_VMX_CR0_FIXED1, MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1,
-    MSR_IA32_VMX_ENTRY_CTLS, MSR_IA32_VMX_EPT_VPID_CAP, MSR_IA32_VMX_EXIT_CTLS,
-    MSR_IA32_VMX_PINBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS2,
-    MSR_IA32_VMX_TRUE_ENTRY_CTLS, MSR_IA32_VMX_TRUE_EXIT_CTLS, MSR_IA32_VMX_TRUE_PINBASED_CTLS,
-    MSR_IA32_VMX_TRUE_PROCBASED_CTLS, MsrAccessKind, MsrExitInfo, PROC_ACTIVATE_SECONDARY_CONTROLS,
-    PROC2_ENABLE_EPT, PROC2_ENABLE_VPID, VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO,
-    VTX_PROBE_GDT_GPA, VTX_PROBE_PML4_GPA, VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT,
-    VTX_PROBE_STACK_TOP_GPA, VTX_PROBE_TSS_GPA, VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR,
-    VmcallArgs, VmcsField, VmcsGuestState, VmcsHostState, VmcsPlanParams, VmcsRunConfig,
-    VmxCapabilities, VmxControlMask, VmxExitReason, VmxMsrSnapshot, VtxSupportError,
+    CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, EPT_ACCESSED_BIT, EPT_ADDR_MASK_2M,
+    EPT_ADDR_MASK_4K, EPT_DIRTY_BIT, EPT_PRESENT_MASK, EPT_PS_2M_BIT, EPTP_ENABLE_AD_BITS,
+    EptDirtySummary, EptMemoryType, EptPageSize, EptPermissions, EptPlan, EptRangeRequest, EptSpan,
+    EptViolationInfo, IoAccessSize, IoDirection, IoExitInfo, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR,
+    MSR_IA32_EFER, MSR_IA32_FEATURE_CONTROL, MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE,
+    MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR, MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_STAR,
+    MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_EIP, MSR_IA32_SYSENTER_ESP, MSR_IA32_TSC,
+    MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1, MSR_IA32_VMX_CR4_FIXED0,
+    MSR_IA32_VMX_CR4_FIXED1, MSR_IA32_VMX_ENTRY_CTLS, MSR_IA32_VMX_EPT_VPID_CAP,
+    MSR_IA32_VMX_EXIT_CTLS, MSR_IA32_VMX_PINBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS,
+    MSR_IA32_VMX_PROCBASED_CTLS2, MSR_IA32_VMX_TRUE_ENTRY_CTLS, MSR_IA32_VMX_TRUE_EXIT_CTLS,
+    MSR_IA32_VMX_TRUE_PINBASED_CTLS, MSR_IA32_VMX_TRUE_PROCBASED_CTLS, MsrAccessKind, MsrExitInfo,
+    PROC_ACTIVATE_SECONDARY_CONTROLS, PROC2_ENABLE_EPT, PROC2_ENABLE_VPID, VTX_LINUX_MAX_RAM_BYTES,
+    VTX_LINUX_MIN_RAM_BYTES, VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO, VTX_PROBE_GDT_GPA,
+    VTX_PROBE_PML4_GPA, VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT, VTX_PROBE_STACK_TOP_GPA,
+    VTX_PROBE_TSS_GPA, VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR, VmcallArgs, VmcsField,
+    VmcsGuestState, VmcsHostState, VmcsPlanParams, VmcsRunConfig, VmxCapabilities, VmxControlMask,
+    VmxExitReason, VmxMsrSnapshot, VpidAllocator, VtxLinuxBootPlan, VtxSupportError,
     adjust_vmx_fixed_cr, advance_guest_rip, build_eptp, encode_ept_table_entry,
-    populate_vtx_probe_guest_ram,
+    ept_entry_is_accessed, ept_entry_is_dirty, ept_entry_make_read_only,
+    populate_vtx_probe_guest_ram, split_ept_2m_leaf_into_4k,
 };
 
 use crate::sync::SpinMutex;
-use crate::{core_tls, idt, ring0, svm};
+use crate::{core_tls, idt, mem, ring0, svm};
 
 const MAX_EPT_TABLE_PAGES: usize = 4096;
-const EPT_PS_2M: u64 = 1 << 7;
-const EPT_PRESENT_MASK: u64 = 0x7;
 const VTX_PROBE_MAX_EXITS: u32 = 64;
 const VTX_PROBE_MAX_IO_BYTES: usize = 256;
+const VTX_LINUX_MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
+const VTX_LINUX_MAX_INITRD_BYTES: usize = 64 * 1024 * 1024;
+const VTX_LINUX_MAX_SERIAL_BYTES: usize = 64 * 1024;
+const DEFAULT_VTX_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1";
+const EMBEDDED_LINUX_KERNEL: &[u8] = include_bytes!(env!("CRANOS_GUEST_KERNEL_FILE"));
 
 static VTX_PROBE_LOCK: SpinMutex<()> = SpinMutex::new(());
+static VPID_ALLOCATOR: SpinMutex<Option<VpidAllocator>> = SpinMutex::new(None);
+
+fn allocate_vpid() -> Option<u16> {
+    let mut guard = VPID_ALLOCATOR.lock();
+    let alloc = guard.get_or_insert_with(VpidAllocator::new);
+    alloc.allocate().ok()
+}
+
+fn release_vpid_after_invvpid(vpid: u16) {
+    if vpid == 0 {
+        return;
+    }
+    let mut guard = VPID_ALLOCATOR.lock();
+    if let Some(alloc) = guard.as_mut() {
+        let _ = alloc.release_after_invvpid(vpid);
+    }
+}
 
 /// Full runtime probe result for Intel VT-x / EPT on the active CPU.
 #[derive(Clone, Debug)]
@@ -542,6 +568,9 @@ pub struct EptTable {
     eptp: u64,
     allow_2m: bool,
     allow_execute_only: bool,
+    ad_supported: bool,
+    invept_single_context: bool,
+    invept_all_context: bool,
 }
 
 #[allow(dead_code)]
@@ -563,6 +592,9 @@ impl EptTable {
             eptp,
             allow_2m: caps.ept_2m_pages,
             allow_execute_only: caps.ept_execute_only,
+            ad_supported: caps.ept_ad_flags,
+            invept_single_context: caps.invept_single_context,
+            invept_all_context: caps.invept_all_context,
         })
     }
 
@@ -584,6 +616,185 @@ impl EptTable {
     /// Ready-to-program 64-bit `EPTP` value for `VmcsField::EptPointer`.
     pub fn eptp(&self) -> u64 {
         self.eptp
+    }
+
+    /// Returns `true` when hardware EPT Accessed/Dirty tracking is enabled in `EPTP[6]`.
+    pub fn ad_enabled(&self) -> bool {
+        (self.eptp & EPTP_ENABLE_AD_BITS) != 0
+    }
+
+    /// Enables hardware EPT Accessed/Dirty tracking (`EPTP[6]`) when supported by this CPU.
+    /// Returns `Ok(true)` if enabled, or `Ok(false)` when hardware lacks EPT A/D support.
+    pub fn enable_ad_bits(&mut self) -> Result<bool, String> {
+        if !self.ad_supported {
+            return Ok(false);
+        }
+        self.eptp |= EPTP_ENABLE_AD_BITS;
+        Ok(true)
+    }
+
+    /// Splits a present 2 MiB EPT leaf at 2 MiB-aligned `gpa` into 512 equivalent 4 KiB leaves,
+    /// preserving permissions, memory type, ignore-PAT, and Accessed/Dirty bits.
+    /// Returns `Ok(true)` if a 2 MiB leaf was split, or `Ok(false)` if already 4 KiB / unmapped.
+    pub fn split_2m_page(&mut self, gpa: u64) -> Result<bool, String> {
+        if !gpa.is_multiple_of(PAGE_2M) {
+            return Err(format!("EPT 2 MiB split GPA {gpa:#x} is not 2 MiB aligned"));
+        }
+        let Some((pd_pa, pd_idx)) = self.find_pd_slot(gpa) else {
+            return Ok(false);
+        };
+        let pde = self.read_entry(pd_pa, pd_idx);
+        if (pde & EPT_PRESENT_MASK) == 0 || (pde & EPT_PS_2M_BIT) == 0 {
+            return Ok(false);
+        }
+        self.split_2m_leaf(pd_pa, pd_idx, pde)?;
+        fence(Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Walks all active EPT leaves, atomically clears Accessed/Dirty flags, collects dirty GPAs,
+    /// and optionally issues single-context `INVEPT` when dirty pages were cleared.
+    pub fn harvest_dirty_pages(&mut self, flush_invept: bool) -> Result<EptDirtySummary, String> {
+        let mut summary = EptDirtySummary::default();
+        let mut pdpts = Vec::new();
+        for pml4_idx in 0..512usize {
+            let pml4e = self.pml4.0[pml4_idx];
+            if (pml4e & EPT_PRESENT_MASK) != 0 {
+                pdpts.push(((pml4_idx as u64) << 39, pml4e & EPT_ADDR_MASK_4K));
+            }
+        }
+
+        let mut pds = Vec::new();
+        for (pml4_base, pdpt_pa) in pdpts {
+            if let Some(pdpt) = self.pages.get(&pdpt_pa) {
+                for pdpt_idx in 0..512usize {
+                    let pdpte = pdpt.0[pdpt_idx];
+                    if (pdpte & EPT_PRESENT_MASK) != 0 {
+                        pds.push((
+                            pml4_base | ((pdpt_idx as u64) << 30),
+                            pdpte & EPT_ADDR_MASK_4K,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let clear_mask = !(EPT_ACCESSED_BIT | EPT_DIRTY_BIT);
+        let mut pts = Vec::new();
+        for (pd_base, pd_pa) in pds {
+            if let Some(pd) = self.pages.get_mut(&pd_pa) {
+                for pd_idx in 0..512usize {
+                    let raw = pd.0[pd_idx];
+                    if (raw & EPT_PRESENT_MASK) == 0 {
+                        continue;
+                    }
+                    let entry_gpa = pd_base | ((pd_idx as u64) << 21);
+                    if (raw & EPT_PS_2M_BIT) != 0 {
+                        let prev = unsafe {
+                            AtomicU64::from_ptr(&mut pd.0[pd_idx] as *mut u64)
+                                .fetch_and(clear_mask, Ordering::AcqRel)
+                        };
+                        if ept_entry_is_accessed(prev) {
+                            summary.accessed_2m_count += 1;
+                        }
+                        if ept_entry_is_dirty(prev) {
+                            summary.dirty_2m_gpas.push(entry_gpa);
+                        }
+                    } else {
+                        pts.push((entry_gpa, raw & EPT_ADDR_MASK_4K));
+                    }
+                }
+            }
+        }
+
+        for (pt_base, pt_pa) in pts {
+            if let Some(pt) = self.pages.get_mut(&pt_pa) {
+                for pt_idx in 0..512usize {
+                    let raw = pt.0[pt_idx];
+                    if (raw & EPT_PRESENT_MASK) == 0 {
+                        continue;
+                    }
+                    let prev = unsafe {
+                        AtomicU64::from_ptr(&mut pt.0[pt_idx] as *mut u64)
+                            .fetch_and(clear_mask, Ordering::AcqRel)
+                    };
+                    if ept_entry_is_accessed(prev) {
+                        summary.accessed_4k_count += 1;
+                    }
+                    if ept_entry_is_dirty(prev) {
+                        summary
+                            .dirty_4k_gpas
+                            .push(pt_base | ((pt_idx as u64) << 12));
+                    }
+                }
+            }
+        }
+
+        fence(Ordering::SeqCst);
+        if flush_invept && !summary.is_empty() {
+            if self.invept_single_context {
+                unsafe { invept(InveptKind::SingleContext, self.eptp) }
+                    .map_err(|err| format!("INVEPT(single) after dirty harvest failed: {err:?}"))?;
+            } else if self.invept_all_context {
+                unsafe { invept(InveptKind::AllContext, 0) }
+                    .map_err(|err| format!("INVEPT(all) after dirty harvest failed: {err:?}"))?;
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Marks every present EPT leaf overlapping `gpa_range` read-only (`W = 0`) for Copy-on-Write
+    /// snapshot protection, splitting any partially-covered 2 MiB leaves into 4 KiB leaves first.
+    /// Returns the number of modified leaf entries.
+    pub fn set_read_only_for_cow(&mut self, gpa_range: Range<u64>) -> Result<usize, String> {
+        if gpa_range.start >= gpa_range.end
+            || !gpa_range.start.is_multiple_of(PAGE_4K)
+            || !gpa_range.end.is_multiple_of(PAGE_4K)
+        {
+            return Err(format!(
+                "invalid CoW EPT range [{:#x}..{:#x})",
+                gpa_range.start, gpa_range.end
+            ));
+        }
+        let mut modified = 0usize;
+        let mut gpa = gpa_range.start;
+        while gpa < gpa_range.end {
+            let next_2m = (gpa & !(PAGE_2M - 1)).saturating_add(PAGE_2M);
+            let Some((pd_pa, pd_idx)) = self.find_pd_slot(gpa) else {
+                gpa = next_2m;
+                continue;
+            };
+            let pde = self.read_entry(pd_pa, pd_idx);
+            if (pde & EPT_PRESENT_MASK) == 0 {
+                gpa = next_2m;
+                continue;
+            }
+            if (pde & EPT_PS_2M_BIT) != 0 {
+                if gpa.is_multiple_of(PAGE_2M) && gpa + PAGE_2M <= gpa_range.end {
+                    if let Some(ro) = ept_entry_make_read_only(pde)
+                        && ro != pde
+                    {
+                        self.write_entry(pd_pa, pd_idx, ro);
+                        modified += 1;
+                    }
+                    gpa += PAGE_2M;
+                    continue;
+                }
+                self.split_2m_leaf(pd_pa, pd_idx, pde)?;
+            }
+            let pt_pa = self.read_entry(pd_pa, pd_idx) & EPT_ADDR_MASK_4K;
+            let pt_idx = ((gpa >> 12) & 0x1FF) as usize;
+            let pte = self.read_entry(pt_pa, pt_idx);
+            if let Some(ro) = ept_entry_make_read_only(pte)
+                && ro != pte
+            {
+                self.write_entry(pt_pa, pt_idx, ro);
+                modified += 1;
+            }
+            gpa += PAGE_4K;
+        }
+        fence(Ordering::SeqCst);
+        Ok(modified)
     }
 
     /// Total number of owned 4 KiB EPT paging-structure pages (including PML4).
@@ -631,7 +842,7 @@ impl EptTable {
         if (pde & EPT_PRESENT_MASK) == 0 {
             return Ok(false);
         }
-        let pt_pa = if (pde & EPT_PS_2M) != 0 {
+        let pt_pa = if (pde & EPT_PS_2M_BIT) != 0 {
             self.split_2m_leaf(pd_pa, pd_idx, pde)?
         } else {
             pde & EPT_ADDR_MASK_4K
@@ -653,7 +864,7 @@ impl EptTable {
         if (pde & EPT_PRESENT_MASK) == 0 {
             return None;
         }
-        if (pde & EPT_PS_2M) != 0 {
+        if (pde & EPT_PS_2M_BIT) != 0 {
             return Some((pde, EptPageSize::Page2M));
         }
         let pt_pa = pde & EPT_ADDR_MASK_4K;
@@ -744,15 +955,11 @@ impl EptTable {
     }
 
     fn split_2m_leaf(&mut self, pd_pa: u64, pd_idx: usize, leaf_2m: u64) -> Result<u64, String> {
-        let base_hpa = leaf_2m & EPT_ADDR_MASK_2M;
-        // Preserve R/W/X (2:0), memory type (5:3), ignore-PAT (6), and A/D (9:8); clear PS (7).
-        let low_attrs = leaf_2m & (EPT_PRESENT_MASK | (0x7 << 3) | (1 << 6) | (0x3 << 8));
+        let split_entries = split_ept_2m_leaf_into_4k(leaf_2m)
+            .map_err(|err| format!("invalid 2 MiB EPT leaf {leaf_2m:#x}: {err:?}"))?;
         let pt_pa = self.alloc_child_table()?;
         if let Some(pt_page) = self.pages.get_mut(&pt_pa) {
-            for i in 0..512usize {
-                let hpa = base_hpa + (i as u64) * PAGE_4K;
-                pt_page.0[i] = (hpa & EPT_ADDR_MASK_4K) | low_attrs;
-            }
+            pt_page.0.copy_from_slice(&split_entries);
         }
         let pd_entry = encode_ept_table_entry(pt_pa)
             .map_err(|err| format!("invalid split EPT PT PA {pt_pa:#x}: {err:?}"))?;
@@ -766,7 +973,7 @@ impl EptTable {
         }
         let (pd_pa, pd_idx) = self.ensure_pd_slot(gpa)?;
         let prev = self.read_entry(pd_pa, pd_idx);
-        if (prev & EPT_PRESENT_MASK) != 0 && (prev & EPT_PS_2M) == 0 {
+        if (prev & EPT_PRESENT_MASK) != 0 && (prev & EPT_PS_2M_BIT) == 0 {
             let old_pt_pa = prev & EPT_ADDR_MASK_4K;
             self.write_entry(pd_pa, pd_idx, entry);
             self.pages.remove(&old_pt_pa);
@@ -788,7 +995,7 @@ impl EptTable {
                 .map_err(|err| format!("invalid EPT PT PA {pa:#x}: {err:?}"))?;
             self.write_entry(pd_pa, pd_idx, pd_entry);
             pa
-        } else if (pde & EPT_PS_2M) != 0 {
+        } else if (pde & EPT_PS_2M_BIT) != 0 {
             self.split_2m_leaf(pd_pa, pd_idx, pde)?
         } else {
             pde & EPT_ADDR_MASK_4K
@@ -980,11 +1187,12 @@ impl IrqDisableGuard {
         }
     }
 
-    fn pulse_if_previously_enabled(&self) {
-        if self.was_enabled {
-            unsafe {
-                asm!("sti", "nop", "cli", options(nomem, nostack));
-            }
+    fn service_pending_interrupt(&self) {
+        // Unconditionally open a two-NOP host interrupt window so any pending LAPIC vector
+        // (e.g. 250 Hz timer vector 0x40 latched while Core 0 ran with IF = 0) is serviced
+        // through CranOS's IDT and EOI'd instead of immediately re-triggering ExternalInterrupt.
+        unsafe {
+            asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
         }
     }
 }
@@ -1037,6 +1245,51 @@ impl Drop for GuestRam2M {
     fn drop(&mut self) {
         unsafe { dealloc(self.ptr, self.layout) };
     }
+}
+
+struct VmArenaGuard {
+    base_hpa: u64,
+    size_bytes: usize,
+    lease: cranos_runtime::frame_pool::ContiguousLease,
+}
+
+impl VmArenaGuard {
+    fn acquire(size_bytes: usize) -> Result<Self, String> {
+        let (base_hpa, lease) =
+            mem::acquire_vm_arena(size_bytes).map_err(|err| format!("VM arena alloc: {err}"))?;
+        Ok(Self {
+            base_hpa,
+            size_bytes,
+            lease,
+        })
+    }
+
+    fn phys_addr(&self) -> u64 {
+        self.base_hpa
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.base_hpa as *mut u8, self.size_bytes) }
+    }
+}
+
+impl Drop for VmArenaGuard {
+    fn drop(&mut self) {
+        let _ = mem::release_vm_arena(self.lease);
+    }
+}
+
+enum GuestRamBacking {
+    #[expect(
+        dead_code,
+        reason = "RAII guard retaining 2 MiB probe RAM until VtxVcpu drops"
+    )]
+    Owned2M(GuestRam2M),
+    #[expect(
+        dead_code,
+        reason = "RAII guard releasing VM arena lease when VtxVcpu drops"
+    )]
+    Arena(VmArenaGuard),
 }
 
 #[inline]
@@ -1174,6 +1427,7 @@ pub struct VtxProbeReport {
     pub supported: bool,
     pub ok: bool,
     pub exits: u32,
+    pub intr_exits: u32,
     pub cpuid_exits: u32,
     pub io_out: String,
     pub vmcall_arg: Option<u64>,
@@ -1182,14 +1436,17 @@ pub struct VtxProbeReport {
     pub error: Option<String>,
 }
 
-/// Owned Ring-0 Intel VT-x vCPU backed by dedicated `VMXON`, `VMCS`, 4-level `EptTable`, and
-/// 2 MiB guest RAM with guaranteed RAII teardown (`vmclear` -> `vmxoff` -> restore `CR4.VMXE`).
+/// Owned Ring-0 Intel VT-x vCPU backed by dedicated `VMXON`, `VMCS`, 4-level `EptTable`,
+/// distinct non-zero `VPID`, and guest RAM with guaranteed RAII teardown (`invvpid` -> `vmclear`
+/// -> `vmxoff` -> restore `GDTR`/`IDTR`/`CR4.VMXE`/`CR0`).
 pub struct VtxVcpu {
+    caps: VmxCapabilities,
     vmxon_region: VmxRegion,
     vmcs_region: VmxRegion,
     ept: EptTable,
-    _guest_ram: GuestRam2M,
+    _guest_ram: GuestRamBacking,
     regs: VtxGuestRegs,
+    vpid: u16,
     launched: bool,
     vmx_active: bool,
     vmcs_loaded: bool,
@@ -1200,12 +1457,33 @@ pub struct VtxVcpu {
     saved_idtr: DescriptorTableReg,
 }
 
+/// Summary produced by executing a 64-bit Linux `bzImage` guest inside [`VtxVcpu`].
+#[derive(Clone, Debug)]
+pub struct VtxLinuxBootReport {
+    pub supported: bool,
+    pub ok: bool,
+    pub path: String,
+    pub vpid: u16,
+    pub ept_ad_enabled: bool,
+    pub dirty_4k_pages: usize,
+    pub dirty_2m_pages: usize,
+    pub dirty_bytes: u64,
+    pub exits: u32,
+    pub intr_exits: u32,
+    pub cpuid_exits: u32,
+    pub io_exits: u32,
+    pub msr_exits: u32,
+    pub halted: bool,
+    pub serial: String,
+    pub vm_error: Option<u32>,
+    pub error: Option<String>,
+    pub arena_bytes_after: usize,
+}
+
 impl VtxVcpu {
     /// Allocates and initializes a Ring-0 Intel VT-x vCPU preloaded with the verified 64-bit
     /// guest probe image (`CPUID`, `"VTX_OK"` to COM1 `0x3F8`, `VMCALL(1, 42)`, `HLT`).
     pub fn new_probe(caps: VmxCapabilities) -> Result<Self, String> {
-        let vmxon_region = VmxRegion::new(caps.vmcs_revision_id)?;
-        let vmcs_region = VmxRegion::new(caps.vmcs_revision_id)?;
         let mut guest_ram = GuestRam2M::new()?;
         populate_vtx_probe_guest_ram(guest_ram.as_mut_slice())
             .map_err(|err| format!("failed to populate VT-x guest probe RAM: {err:?}"))?;
@@ -1224,15 +1502,6 @@ impl VtxVcpu {
         )
         .map_err(|err| format!("failed to build VT-x EPT plan: {err:?}"))?;
         let ept = EptTable::from_plan(&caps, &plan)?;
-
-        let saved_cr0 = read_cr0();
-        let saved_cr4 = read_cr4();
-        let saved_gdtr = read_gdtr();
-        let saved_idtr = read_idtr();
-
-        let vmx_cr0 = adjust_vmx_fixed_cr(saved_cr0, caps.cr0_fixed0, caps.cr0_fixed1);
-        let vmx_cr4 = adjust_vmx_fixed_cr(saved_cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
-        let host = capture_host_state(vmx_cr0, vmx_cr4, &saved_gdtr, &saved_idtr)?;
         let guest = VmcsGuestState::identity_long_mode_64(
             &caps,
             VTX_PROBE_PML4_GPA,
@@ -1243,12 +1512,80 @@ impl VtxVcpu {
         )
         .map_err(|err| format!("invalid VT-x guest state: {err:?}"))?;
 
-        let run_cfg = VmcsRunConfig::build(
+        Self::new_configured(
+            caps,
+            ept,
+            GuestRamBacking::Owned2M(guest_ram),
+            guest,
+            VtxGuestRegs::default(),
+        )
+    }
+
+    fn new_linux(
+        caps: VmxCapabilities,
+        mut ept: EptTable,
+        arena: VmArenaGuard,
+        plan: &VtxLinuxBootPlan,
+    ) -> Result<Self, String> {
+        let _ = ept.enable_ad_bits()?;
+        let guest = VmcsGuestState::identity_long_mode_64(
+            &caps,
+            plan.pml4_gpa,
+            plan.gdt_gpa,
+            plan.tss_gpa,
+            plan.entry_gpa,
+            plan.initial_rsp,
+        )
+        .map_err(|err| format!("invalid VT-x Linux guest state: {err:?}"))?;
+        let initial_regs = VtxGuestRegs {
+            rsi: plan.boot_params_gpa,
+            ..VtxGuestRegs::default()
+        };
+        Self::new_configured(
+            caps,
+            ept,
+            GuestRamBacking::Arena(arena),
+            guest,
+            initial_regs,
+        )
+    }
+
+    fn new_configured(
+        caps: VmxCapabilities,
+        ept: EptTable,
+        guest_ram: GuestRamBacking,
+        guest: VmcsGuestState,
+        initial_regs: VtxGuestRegs,
+    ) -> Result<Self, String> {
+        let vmxon_region = VmxRegion::new(caps.vmcs_revision_id)?;
+        let vmcs_region = VmxRegion::new(caps.vmcs_revision_id)?;
+        let assigned_vpid = if caps.can_use_vpid() {
+            allocate_vpid().unwrap_or(0)
+        } else {
+            0
+        };
+
+        let saved_cr0 = read_cr0();
+        let saved_cr4 = read_cr4();
+        let saved_gdtr = read_gdtr();
+        let saved_idtr = read_idtr();
+
+        let vmx_cr0 = adjust_vmx_fixed_cr(saved_cr0, caps.cr0_fixed0, caps.cr0_fixed1);
+        let vmx_cr4 = adjust_vmx_fixed_cr(saved_cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
+        let host = match capture_host_state(vmx_cr0, vmx_cr4, &saved_gdtr, &saved_idtr) {
+            Ok(h) => h,
+            Err(err) => {
+                release_vpid_after_invvpid(assigned_vpid);
+                return Err(err);
+            }
+        };
+
+        let run_cfg = match VmcsRunConfig::build(
             &caps,
             VmcsPlanParams {
-                guest_mode: GuestMode::LongMode64,
+                guest_mode: guest.mode,
                 ept_pointer: ept.eptp(),
-                requested_vpid: if caps.can_use_vpid() { 1 } else { 0 },
+                requested_vpid: assigned_vpid,
                 use_io_bitmaps: false,
                 use_msr_bitmaps: false,
                 host_cr0: host.cr0,
@@ -1258,18 +1595,29 @@ impl VtxVcpu {
             },
             host,
             guest,
-        )
-        .map_err(|err| format!("VMCS pre-entry validation failed: {err:?}"))?;
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                release_vpid_after_invvpid(assigned_vpid);
+                return Err(format!("VMCS pre-entry validation failed: {err:?}"));
+            }
+        };
         let writes = run_cfg.field_writes();
+        let effective_vpid = run_cfg.controls.vpid;
+        if effective_vpid == 0 && assigned_vpid != 0 {
+            release_vpid_after_invvpid(assigned_vpid);
+        }
 
         // Construct `vcpu` before touching CR4.VMXE or entering VMX so `Drop` unwinds any partial
-        // hardware initialization cleanly on error.
+        // hardware initialization and releases `vpid` cleanly on error.
         let mut vcpu = Self {
+            caps,
             vmxon_region,
             vmcs_region,
             ept,
             _guest_ram: guest_ram,
-            regs: VtxGuestRegs::default(),
+            regs: initial_regs,
+            vpid: effective_vpid,
             launched: false,
             vmx_active: false,
             vmcs_loaded: false,
@@ -1309,9 +1657,9 @@ impl VtxVcpu {
                 .map_err(|err| format!("INVEPT(all) failed: {err:?}"))?;
         }
 
-        if run_cfg.controls.vpid != 0 {
+        if vcpu.vpid != 0 {
             if caps.invvpid_single_context {
-                unsafe { invvpid(InvvpidKind::SingleContext, run_cfg.controls.vpid, 0) }
+                unsafe { invvpid(InvvpidKind::SingleContext, vcpu.vpid, 0) }
                     .map_err(|err| format!("INVVPID(single) failed: {err:?}"))?;
             } else if caps.invvpid_all_context {
                 unsafe { invvpid(InvvpidKind::AllContext, 0, 0) }
@@ -1322,10 +1670,30 @@ impl VtxVcpu {
         Ok(vcpu)
     }
 
+    /// Assigned non-zero `VPID` for this vCPU (`0` when VPID is unavailable).
+    #[allow(dead_code)]
+    pub fn vpid(&self) -> u16 {
+        self.vpid
+    }
+
+    /// Mutable access to this vCPU's owned 4-level [`EptTable`].
+    #[allow(dead_code)]
+    pub fn ept_mut(&mut self) -> &mut EptTable {
+        &mut self.ept
+    }
+
+    /// Harvests dirty EPT pages for this vCPU and flushes EPT translations when requested.
+    pub fn harvest_dirty_pages(&mut self, flush_invept: bool) -> Result<EptDirtySummary, String> {
+        self.ept
+            .harvest_dirty_pages(flush_invept && self.vmx_active)
+    }
+
     /// Executes the loaded guest until `HLT`, error, or `max_exits`, collecting exit telemetry.
     pub fn run_probe_loop(&mut self, max_exits: u32) -> VtxProbeReport {
         let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(1024);
         let mut exits = 0u32;
+        let mut intr_exits = 0u32;
         let mut cpuid_exits = 0u32;
         let mut io_bytes: Vec<u8> = Vec::with_capacity(32);
         let mut vmcall_nr: Option<u64> = None;
@@ -1333,6 +1701,7 @@ impl VtxVcpu {
         let mut halted = false;
         let mut vm_error: Option<u32> = None;
         let mut error: Option<String> = None;
+        let mut last_exit_reason: Option<u16> = None;
 
         while exits < max_exits {
             let status = unsafe {
@@ -1355,7 +1724,6 @@ impl VtxVcpu {
                 break;
             }
             self.launched = true;
-            exits += 1;
 
             let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
                 Ok(v) => v as u32,
@@ -1368,6 +1736,7 @@ impl VtxVcpu {
             let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
             let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
             let decoded = VmxExitReason::decode_raw(raw_reason);
+            last_exit_reason = Some(decoded.basic_code);
 
             if decoded.vm_entry_failure {
                 error = Some(format!(
@@ -1377,7 +1746,19 @@ impl VtxVcpu {
                 break;
             }
 
-            let mut advance_rip = true;
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if intr_exits >= max_intr_exits {
+                    error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({intr_exits}) at rip={guest_rip:#x}"
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            exits += 1;
             match decoded.reason {
                 VmxExitReason::Cpuid => {
                     cpuid_exits += 1;
@@ -1480,9 +1861,302 @@ impl VtxVcpu {
                     }
                     break;
                 }
-                VmxExitReason::ExternalInterrupt => {
-                    advance_rip = false;
-                    irq_guard.pulse_if_previously_enabled();
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    error = Some(format!(
+                        "EPT violation at GPA {gpa:#x} (r={} w={} x={} not_present={} wp={})",
+                        info.read,
+                        info.write,
+                        info.execute,
+                        info.is_not_present(),
+                        info.is_write_protect()
+                    ));
+                    break;
+                }
+                VmxExitReason::EptMisconfiguration => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    error = Some(format!("EPT misconfiguration at GPA {gpa:#x}"));
+                    break;
+                }
+                other => {
+                    error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
+            }
+        }
+
+        if error.is_none() && !halted {
+            error = Some(format!(
+                "VT-x probe exceeded max_exits ({max_exits}) without HLT (intr_exits={intr_exits}, last_exit={last_exit_reason:?})"
+            ));
+        }
+
+        let io_out = String::from_utf8_lossy(&io_bytes).into_owned();
+        let ok = error.is_none()
+            && halted
+            && cpuid_exits >= 1
+            && io_out == VTX_PROBE_EXPECTED_IO
+            && vmcall_nr == Some(VTX_PROBE_VMCALL_NR)
+            && vmcall_arg == Some(VTX_PROBE_VMCALL_ARG);
+        if error.is_none() && !ok {
+            error = Some(format!(
+                "VT-x probe assertion mismatch: halted={halted} cpuid_exits={cpuid_exits} io_out={io_out:?} vmcall=({vmcall_nr:?}, {vmcall_arg:?})"
+            ));
+        }
+
+        VtxProbeReport {
+            supported: true,
+            ok,
+            exits,
+            intr_exits,
+            cpuid_exits,
+            io_out,
+            vmcall_arg,
+            halted,
+            vm_error,
+            error,
+        }
+    }
+
+    fn run_linux_loop(&mut self, path: &str, max_exits: u32) -> VtxLinuxBootReport {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(4096);
+        let mut exits = 0u32;
+        let mut intr_exits = 0u32;
+        let mut cpuid_exits = 0u32;
+        let mut io_exits = 0u32;
+        let mut msr_exits = 0u32;
+        let mut serial_bytes: Vec<u8> = Vec::with_capacity(4096);
+        let mut halted = false;
+        let mut vm_error: Option<u32> = None;
+        let mut error: Option<String> = None;
+        let mut last_exit_reason: Option<u16> = None;
+        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut port61_toggle = 0u8;
+
+        while exits < max_exits {
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            if status != 0 {
+                if status == 2 {
+                    vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!("VMLAUNCH/VMRESUME failed (VMfailValid, err={vm_error:?})"),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+            last_exit_reason = Some(decoded.basic_code);
+
+            if decoded.vm_entry_failure {
+                error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if intr_exits >= max_intr_exits {
+                    error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({intr_exits}) at rip={guest_rip:#x}"
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            exits += 1;
+            match decoded.reason {
+                VmxExitReason::Cpuid => {
+                    cpuid_exits += 1;
+                    let leaf = self.regs.rax as u32;
+                    let subleaf = self.regs.rcx as u32;
+                    let (eax, ebx, mut ecx, edx) = ring0::cpuid_read(leaf, subleaf);
+                    if leaf == 1 {
+                        // Hide VMX and advertise hypervisor presence cleanly.
+                        ecx &= !(1 << 5);
+                        ecx |= 1 << 31;
+                    }
+                    self.regs.rax = eax as u64;
+                    self.regs.rbx = ebx as u64;
+                    self.regs.rcx = ecx as u64;
+                    self.regs.rdx = edx as u64;
+                }
+                VmxExitReason::IoInstruction => {
+                    io_exits += 1;
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        error = Some(format!("invalid IO_INSTRUCTION qualification {qual:#x}"));
+                        break;
+                    };
+                    match io.direction {
+                        IoDirection::Out => {
+                            if io.port == VTX_PROBE_SERIAL_PORT
+                                && io.size == IoAccessSize::Byte1
+                                && !io.is_string
+                                && serial_bytes.len() < VTX_LINUX_MAX_SERIAL_BYTES
+                            {
+                                serial_bytes.push((self.regs.rax & 0xFF) as u8);
+                            } else if (io.port == 0x0064 && (self.regs.rax & 0xFF) == 0xFE)
+                                || (io.port == 0x0CF9 && (self.regs.rax & 0x06) != 0)
+                            {
+                                halted = true;
+                                break;
+                            }
+                        }
+                        IoDirection::In => {
+                            let val: u64 = match io.port {
+                                // COM1 Line Status Register: THR empty + transmitter empty.
+                                0x03FD => 0x60,
+                                // COM1 Modem Status Register: DSR + CTS ready.
+                                0x03FE => 0x30,
+                                // Legacy port 0x61: alternate refresh + PIT2 gate bits using TSC.
+                                0x0061 => {
+                                    port61_toggle ^= 0x30;
+                                    port61_toggle as u64
+                                }
+                                // Legacy PIT counters: advance with live TSC so calibration finishes.
+                                0x0040..=0x0042 => {
+                                    (unsafe { core::arch::x86_64::_rdtsc() } >> 4) & 0xFF
+                                }
+                                // PS/2 controller status: idle.
+                                0x0064 => 0x00,
+                                // PCI config data: no PCI bus present.
+                                0x0CFC..=0x0CFF => 0xFFFF_FFFF,
+                                _ => 0xFF,
+                            };
+                            match io.size {
+                                IoAccessSize::Byte1 => {
+                                    self.regs.rax = (self.regs.rax & !0xFF) | (val & 0xFF);
+                                }
+                                IoAccessSize::Word2 => {
+                                    self.regs.rax = (self.regs.rax & !0xFFFF) | (val & 0xFFFF);
+                                }
+                                IoAccessSize::Dword4 => {
+                                    self.regs.rax = val & 0xFFFF_FFFF;
+                                }
+                            }
+                        }
+                    }
+                }
+                VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                    msr_exits += 1;
+                    let Some(msr_info) = MsrExitInfo::decode(
+                        decoded.reason,
+                        self.regs.rcx,
+                        self.regs.rax,
+                        self.regs.rdx,
+                    ) else {
+                        error = Some(format!("failed to decode MSR exit {decoded:?}"));
+                        break;
+                    };
+                    match msr_info.kind {
+                        MsrAccessKind::Rdmsr => {
+                            let val = match msr_info.msr {
+                                MSR_IA32_EFER => {
+                                    unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0)
+                                }
+                                MSR_IA32_PAT => {
+                                    unsafe { vmread(VmcsField::GuestIa32Pat) }.unwrap_or(0)
+                                }
+                                MSR_IA32_FS_BASE => {
+                                    unsafe { vmread(VmcsField::GuestFsBase) }.unwrap_or(0)
+                                }
+                                MSR_IA32_GS_BASE => {
+                                    unsafe { vmread(VmcsField::GuestGsBase) }.unwrap_or(0)
+                                }
+                                MSR_IA32_APIC_BASE => *shadow_msrs
+                                    .get(&MSR_IA32_APIC_BASE)
+                                    .unwrap_or(&0x0000_0000_FEE0_0900),
+                                MSR_IA32_MISC_ENABLE => *shadow_msrs
+                                    .get(&MSR_IA32_MISC_ENABLE)
+                                    .unwrap_or(&0x0000_0000_0000_0001),
+                                MSR_IA32_TSC => unsafe { core::arch::x86_64::_rdtsc() },
+                                other => shadow_msrs.get(&other).copied().unwrap_or(0),
+                            };
+                            let (lo, hi) = MsrExitInfo::split_msr_value(val);
+                            self.regs.rax = lo;
+                            self.regs.rdx = hi;
+                        }
+                        MsrAccessKind::Wrmsr => {
+                            let val = msr_info.write_value.unwrap_or(0);
+                            match msr_info.msr {
+                                MSR_IA32_EFER => {
+                                    let _ = unsafe { vmwrite(VmcsField::GuestIa32Efer, val) };
+                                }
+                                MSR_IA32_PAT => {
+                                    let _ = unsafe { vmwrite(VmcsField::GuestIa32Pat, val) };
+                                }
+                                MSR_IA32_FS_BASE => {
+                                    let _ = unsafe { vmwrite(VmcsField::GuestFsBase, val) };
+                                }
+                                MSR_IA32_GS_BASE => {
+                                    let _ = unsafe { vmwrite(VmcsField::GuestGsBase, val) };
+                                }
+                                MSR_IA32_STAR
+                                | MSR_IA32_LSTAR
+                                | MSR_IA32_CSTAR
+                                | MSR_IA32_FMASK
+                                | MSR_IA32_KERNEL_GS_BASE
+                                | MSR_IA32_APIC_BASE
+                                | MSR_IA32_MISC_ENABLE => {
+                                    shadow_msrs.insert(msr_info.msr, val);
+                                }
+                                other => {
+                                    shadow_msrs.insert(other, val);
+                                }
+                            }
+                        }
+                    }
+                }
+                VmxExitReason::Vmcall => {
+                    self.regs.rax = 0;
+                }
+                VmxExitReason::Pause | VmxExitReason::Mwait | VmxExitReason::Monitor => {}
+                VmxExitReason::Hlt => {
+                    halted = true;
+                    if let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
+                        let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                    }
+                    break;
                 }
                 VmxExitReason::EptViolation => {
                     let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
@@ -1511,55 +2185,62 @@ impl VtxVcpu {
                 }
             }
 
-            if advance_rip {
-                let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
-                    error = Some(format!(
-                        "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
-                    ));
-                    break;
-                };
-                if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
-                    error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
-                    break;
-                }
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
             }
         }
 
-        if error.is_none() && !halted {
+        let dirty = self.harvest_dirty_pages(true).unwrap_or_default();
+        let serial = String::from_utf8_lossy(&serial_bytes).into_owned();
+        if error.is_none() && serial.is_empty() && !halted {
             error = Some(format!(
-                "VT-x probe exceeded max_exits ({max_exits}) without HLT"
+                "VT-x Linux guest produced no serial output in {exits} exits (intr_exits={intr_exits}, last_exit={last_exit_reason:?})"
             ));
         }
-
-        let io_out = String::from_utf8_lossy(&io_bytes).into_owned();
-        let ok = error.is_none()
-            && halted
-            && cpuid_exits >= 1
-            && io_out == VTX_PROBE_EXPECTED_IO
-            && vmcall_nr == Some(VTX_PROBE_VMCALL_NR)
-            && vmcall_arg == Some(VTX_PROBE_VMCALL_ARG);
-        if error.is_none() && !ok {
-            error = Some(format!(
-                "VT-x probe assertion mismatch: halted={halted} cpuid_exits={cpuid_exits} io_out={io_out:?} vmcall=({vmcall_nr:?}, {vmcall_arg:?})"
-            ));
-        }
-
-        VtxProbeReport {
+        let ok = error.is_none() && (!serial.is_empty() || halted);
+        VtxLinuxBootReport {
             supported: true,
             ok,
+            path: String::from(path),
+            vpid: self.vpid,
+            ept_ad_enabled: self.ept.ad_enabled(),
+            dirty_4k_pages: dirty.dirty_4k_gpas.len(),
+            dirty_2m_pages: dirty.dirty_2m_gpas.len(),
+            dirty_bytes: dirty.dirty_bytes(),
             exits,
+            intr_exits,
             cpuid_exits,
-            io_out,
-            vmcall_arg,
+            io_exits,
+            msr_exits,
             halted,
+            serial,
             vm_error,
             error,
+            arena_bytes_after: 0,
         }
     }
 }
 
 impl Drop for VtxVcpu {
     fn drop(&mut self) {
+        if self.vmx_active && self.vpid != 0 {
+            if self.caps.invvpid_single_context {
+                let _ = unsafe { invvpid(InvvpidKind::SingleContext, self.vpid, 0) };
+            } else if self.caps.invvpid_all_context {
+                let _ = unsafe { invvpid(InvvpidKind::AllContext, 0, 0) };
+            }
+        }
+        if self.vpid != 0 {
+            release_vpid_after_invvpid(self.vpid);
+            self.vpid = 0;
+        }
         if self.vmcs_loaded {
             let _ = unsafe { vmclear(self.vmcs_region.phys_addr()) };
             self.vmcs_loaded = false;
@@ -1595,6 +2276,7 @@ pub fn run_vtx_probe() -> (&'static str, String) {
             supported: false,
             ok: false,
             exits: 0,
+            intr_exits: 0,
             cpuid_exits: 0,
             io_out: String::new(),
             vmcall_arg: None,
@@ -1610,6 +2292,7 @@ pub fn run_vtx_probe() -> (&'static str, String) {
             supported: false,
             ok: false,
             exits: 0,
+            intr_exits: 0,
             cpuid_exits: 0,
             io_out: String::new(),
             vmcall_arg: None,
@@ -1628,6 +2311,7 @@ pub fn run_vtx_probe() -> (&'static str, String) {
             supported: true,
             ok: false,
             exits: 0,
+            intr_exits: 0,
             cpuid_exits: 0,
             io_out: String::new(),
             vmcall_arg: None,
@@ -1649,12 +2333,240 @@ fn format_probe_report_json(report: &VtxProbeReport) -> String {
         "supported": report.supported,
         "ok": report.ok,
         "exits": report.exits,
+        "intr_exits": report.intr_exits,
         "cpuid_exits": report.cpuid_exits,
         "io_out": report.io_out,
         "vmcall_arg": report.vmcall_arg,
         "halted": report.halted,
         "vm_error": report.vm_error,
         "error": report.error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+fn read_vtx_boot_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(esp_rel) = path
+        .strip_prefix("esp:")
+        .or_else(|| path.strip_prefix("esp0:"))
+    {
+        crate::fat32::read_file(esp_rel, max_bytes).map_err(|e| format!("fat32 read {path}: {e}"))
+    } else if path.contains(':') {
+        crate::ext4::read_file_all(path, max_bytes)
+    } else {
+        crate::fat32::read_file(path, max_bytes).map_err(|e| format!("fat32 read {path}: {e}"))
+    }
+}
+
+/// Boots a 64-bit Linux `bzImage` guest directly under Intel VT-x + EPT (`POST /vm/vtx_boot_linux`).
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without allocating guest
+/// RAM or executing any VMX instruction.
+pub fn boot_linux_bzimage_vtx(
+    path: &str,
+    initrd_path: Option<&str>,
+    mem_mib: usize,
+    max_exits: u32,
+    cmdline: Option<&str>,
+) -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let report = VtxLinuxBootReport {
+            supported: false,
+            ok: false,
+            path: String::from(path),
+            vpid: 0,
+            ept_ad_enabled: false,
+            dirty_4k_pages: 0,
+            dirty_2m_pages: 0,
+            dirty_bytes: 0,
+            exits: 0,
+            intr_exits: 0,
+            cpuid_exits: 0,
+            io_exits: 0,
+            msr_exits: 0,
+            halted: false,
+            serial: String::new(),
+            vm_error: None,
+            error: Some(format!("Intel VT-x unavailable: {reason}")),
+            arena_bytes_after: mem::vm_arena_used_bytes(),
+        };
+        return ("501 Not Implemented", format_linux_report_json(&report));
+    }
+    let Some(caps) = probe_info.caps else {
+        let report = VtxLinuxBootReport {
+            supported: false,
+            ok: false,
+            path: String::from(path),
+            vpid: 0,
+            ept_ad_enabled: false,
+            dirty_4k_pages: 0,
+            dirty_2m_pages: 0,
+            dirty_bytes: 0,
+            exits: 0,
+            intr_exits: 0,
+            cpuid_exits: 0,
+            io_exits: 0,
+            msr_exits: 0,
+            halted: false,
+            serial: String::new(),
+            vm_error: None,
+            error: Some(String::from(
+                "Intel VT-x unavailable: capability snapshot missing",
+            )),
+            arena_bytes_after: mem::vm_arena_used_bytes(),
+        };
+        return ("501 Not Implemented", format_linux_report_json(&report));
+    };
+
+    let err_reply = |http: &'static str, msg: String| {
+        let report = VtxLinuxBootReport {
+            supported: true,
+            ok: false,
+            path: String::from(path),
+            vpid: 0,
+            ept_ad_enabled: false,
+            dirty_4k_pages: 0,
+            dirty_2m_pages: 0,
+            dirty_bytes: 0,
+            exits: 0,
+            intr_exits: 0,
+            cpuid_exits: 0,
+            io_exits: 0,
+            msr_exits: 0,
+            halted: false,
+            serial: String::new(),
+            vm_error: None,
+            error: Some(msg),
+            arena_bytes_after: mem::vm_arena_used_bytes(),
+        };
+        (http, format_linux_report_json(&report))
+    };
+
+    let owned_bzimage: Vec<u8>;
+    let bzimage: &[u8] = if path == guest_kernel::OWN {
+        if EMBEDDED_LINUX_KERNEL.is_empty() {
+            return err_reply(
+                "422 Unprocessable Entity",
+                String::from(guest_kernel::MISSING),
+            );
+        }
+        EMBEDDED_LINUX_KERNEL
+    } else {
+        owned_bzimage = match read_vtx_boot_file(path, VTX_LINUX_MAX_BZIMAGE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) => return err_reply("422 Unprocessable Entity", err),
+        };
+        &owned_bzimage
+    };
+
+    let initrd = match initrd_path {
+        Some(p) if !p.is_empty() => match read_vtx_boot_file(p, VTX_LINUX_MAX_INITRD_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) => return err_reply("422 Unprocessable Entity", err),
+        },
+        _ => Vec::new(),
+    };
+
+    let cmdline_text =
+        match guest_kernel::command_line(path, cmdline.unwrap_or(DEFAULT_VTX_LINUX_CMDLINE)) {
+            Ok(line) => line,
+            Err(err) => return err_reply("422 Unprocessable Entity", err),
+        };
+
+    let requested_bytes = mem_mib
+        .saturating_mul(1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let plan = match VtxLinuxBootPlan::plan(bzimage, initrd.len(), &cmdline_text, requested_bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_reply(
+                "422 Unprocessable Entity",
+                format!("invalid Linux bzImage boot plan: {err:?}"),
+            );
+        }
+    };
+
+    let mut arena = match VmArenaGuard::acquire(plan.ram_bytes) {
+        Ok(a) => a,
+        Err(err) => return err_reply("503 Service Unavailable", err),
+    };
+    if let Err(err) =
+        plan.write_into_guest_ram(arena.as_mut_slice(), bzimage, &initrd, &cmdline_text)
+    {
+        return err_reply(
+            "422 Unprocessable Entity",
+            format!("failed to populate VT-x Linux guest RAM: {err:?}"),
+        );
+    }
+
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: arena.phys_addr(),
+            size: plan.ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_reply(
+                "500 Internal Server Error",
+                format!("failed to build VT-x Linux EPT plan: {err:?}"),
+            );
+        }
+    };
+    let ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => return err_reply("500 Internal Server Error", err),
+    };
+
+    let clamped_exits = max_exits.clamp(64, 4_000_000);
+    let mut report = match VtxVcpu::new_linux(caps, ept, arena, &plan) {
+        Ok(mut vcpu) => vcpu.run_linux_loop(path, clamped_exits),
+        Err(err) => return err_reply("500 Internal Server Error", err),
+    };
+    // `vcpu` (and its `VmArenaGuard`) has already dropped before this line.
+    report.arena_bytes_after = mem::vm_arena_used_bytes();
+    let status = if report.ok {
+        "200 OK"
+    } else {
+        "500 Internal Server Error"
+    };
+    (status, format_linux_report_json(&report))
+}
+
+fn format_linux_report_json(report: &VtxLinuxBootReport) -> String {
+    let mut out = serde_json::json!({
+        "supported": report.supported,
+        "ok": report.ok,
+        "path": report.path,
+        "vpid": report.vpid,
+        "ept_ad_enabled": report.ept_ad_enabled,
+        "dirty_4k_pages": report.dirty_4k_pages,
+        "dirty_2m_pages": report.dirty_2m_pages,
+        "dirty_bytes": report.dirty_bytes,
+        "exits": report.exits,
+        "intr_exits": report.intr_exits,
+        "cpuid_exits": report.cpuid_exits,
+        "io_exits": report.io_exits,
+        "msr_exits": report.msr_exits,
+        "halted": report.halted,
+        "serial_len": report.serial.len(),
+        "serial": report.serial,
+        "vm_error": report.vm_error,
+        "error": report.error,
+        "arena_bytes_after": report.arena_bytes_after,
     })
     .to_string();
     out.push('\n');

@@ -283,6 +283,9 @@ def boot(args, tmp, cases, cut):
     try:
         d = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(d)
+        # A program cannot start before the service has mounted every partition.
+        wait("mount of the disks", 30, lambda: all(
+            part["owner"] != "storage_mounting" for part in d.get("/storage/service")["partitions"]))
         vfs(d, "mkdir", HOMES)
         for name in ROWS:
             must(vfs(d, "mkdir", f"{HOMES}/{name}"))

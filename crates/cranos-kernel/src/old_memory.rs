@@ -39,13 +39,13 @@ pub fn start_waits(program: &Entry, name: &str, why: &str) {
     }
 }
 
-/// The programs whose copy has no key here. `None`: CranOS does not know them yet.
+/// The programs whose copy has no key here. `None`: CranOS does not know them yet, or it cannot read their names.
 pub fn programs() -> Option<Vec<Kept>> {
     let copies = vm_snapshot_store::without_key()?;
     if copies.is_empty() {
         return Some(Vec::new());
     }
-    let catalog = live_window::catalog();
+    let catalog = live_window::saved_catalog()?;
     let kept = copies.into_iter().map(|(name, has_password)| Kept {
         label: vm_snapshot_host::program_label(&name),
         has_files: catalog.iter().any(|one| session_end::memory_name(one) == name && one.has_persistent_home()),
@@ -106,7 +106,8 @@ fn start(shared: &Shared, program: &str) {
 /// Does what the person wants.
 pub fn answer(shared: &Shared, question: Question, answer: Answer) {
     shared.borrow_mut().desktop.close_popovers();
-    let act = STATE.lock().answer(question, answer);
+    let copies = vm_snapshot_store::without_key().unwrap_or_default();
+    let act = STATE.lock().answer(question, answer, |name| copies.iter().any(|copy| copy.0 == name));
     match act {
         Act::ShowPassword => lock_screen::open(cranos_runtime::lock::Task::Old),
         Act::Ask(question) => show(shared, question),

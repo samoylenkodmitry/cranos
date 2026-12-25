@@ -59,7 +59,7 @@ fn a_program_starts_after_the_right_password_and_stays_closed_after_no_password(
         let mut desktop = OldMemory::new();
         desktop.start_waits(start("notes"));
         let question = asked(desktop.next(vec![kept("notes")]));
-        assert_eq!(desktop.answer(question, Answer::TypePassword), Act::ShowPassword);
+        assert_eq!(desktop.answer(question, Answer::TypePassword, |_| true), Act::ShowPassword);
         assert!(desktop.is_due());
         let left = if is_right { vec![] } else { vec![kept("notes")] };
         assert_eq!(desktop.next(left.clone()), is_right.then(|| Next::Start("container/notes".into())));
@@ -72,13 +72,18 @@ fn nothing_goes_away_without_a_second_question() {
     let mut desktop = OldMemory::new();
     desktop.start_waits(start("safe"));
     let question = asked(desktop.next(vec![kept("notes"), kept("safe")]));
-    let Act::Ask(second) = desktop.answer(question.clone(), Answer::Delete) else { panic!("no second question") };
+    let Act::Ask(second) = desktop.answer(question.clone(), Answer::Delete, |_| true) else { panic!("no second question") };
     assert!(second.is_second && second.title().starts_with("Delete the saved memory of NOTES and SAFE?"));
     // The person closes the second question.
     assert_eq!(desktop.next(question.programs.clone()), None);
     assert_eq!(
-        desktop.answer(second, Answer::Sure),
+        desktop.answer(second.clone(), Answer::Sure, |_| true),
         Act::Delete { names: vec!["notes".into(), "safe".into()], start: Some("container/safe".into()) }
+    );
+    // A key came while the question was open, so this memory stays.
+    assert_eq!(
+        desktop.answer(second, Answer::Sure, |name| name != "safe"),
+        Act::Delete { names: vec!["notes".into()], start: Some("container/safe".into()) }
     );
 }
 

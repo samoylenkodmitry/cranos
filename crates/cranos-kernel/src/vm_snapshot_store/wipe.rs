@@ -106,6 +106,11 @@ pub fn is_due() -> bool {
     due
 }
 
+/// The disk refused the zeros too often, so no wipe runs any more.
+pub(super) fn has_failed() -> bool {
+    FAILED.load(Ordering::Relaxed) >= TRIES && is_due()
+}
+
 fn begin() -> Option<(u64, Work)> {
     let number = STORE.lock().as_ref()?.number;
     let work: Work = if has_heads() {

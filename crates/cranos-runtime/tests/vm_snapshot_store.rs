@@ -3414,6 +3414,9 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
         let now = disk().writes;
         disk().failing_write = now;
         work("a write fails");
+        // Settings must not say that CranOS works on it.
+        let says = vm_snapshot_store::close::progress().map(|(word, _)| word);
+        assert_eq!(says, Some("Not finished"), "{steps}");
         power_cut(|_, _| true);
         store_key::restart();
         disk().failing_write = usize::MAX;
@@ -3821,6 +3824,38 @@ fn one_failed_read_does_not_hide_a_copy_without_a_key() {
             break;
         }
     }
+}
+
+/// The start of a program can still look at the copies when their key comes.
+#[test]
+fn the_question_names_no_copy_whose_key_came_during_the_look() {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for turns in 0..1000 {
+        let _lock = boot();
+        old_password("");
+        start_computer();
+        idle(30);
+        let mut look = std::pin::pin!(vm_snapshot_store::look_now());
+        let mut is_done = false;
+        for _ in 0..=turns {
+            nvme::background::poll();
+            is_done = is_done || look.as_mut().poll(&mut context).is_ready();
+            disk().now += 20_000;
+        }
+        assert!(store_key::type_old(PASSWORD));
+        while !is_done && look.as_mut().poll(&mut context).is_pending() {
+            nvme::background::poll();
+            disk().now += 20_000;
+        }
+        while pass() {}
+        assert_eq!(without_key(), [], "{turns}");
+        assert_eq!((load("mine"), load("other")), (Some(9), Some(8)));
+        if is_done {
+            assert!(turns > 1, "the look needs no disk");
+            return;
+        }
+    }
+    panic!("the look has no end");
 }
 
 /// With a password the copies also get its main key, so nobody needs the key from before any more.

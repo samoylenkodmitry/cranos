@@ -121,7 +121,8 @@ impl OldMemory {
         self.seen = true;
     }
 
-    pub fn answer(&mut self, question: Question, answer: Answer) -> Act {
+    /// `is_kept`: the copy with this name has no key now. A key can come while the question is open.
+    pub fn answer(&mut self, question: Question, answer: Answer, is_kept: impl Fn(&str) -> bool) -> Act {
         self.seen = true;
         match answer {
             Answer::TypePassword => {
@@ -130,7 +131,7 @@ impl OldMemory {
             }
             Answer::Delete => Act::Ask(Question { is_second: true, ..question }),
             Answer::Sure => Act::Delete {
-                names: question.programs.into_iter().map(|one| one.name).collect(),
+                names: question.programs.into_iter().map(|one| one.name).filter(|name| is_kept(name)).collect(),
                 start: question.start.map(|start| start.program),
             },
         }

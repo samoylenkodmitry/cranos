@@ -103,10 +103,23 @@ pub fn open_copies() -> Option<usize> {
 
 /// The state of this work for Settings, one word and a sentence. `None`: the computer has no password or no store.
 pub fn progress() -> Option<(&'static str, String)> {
-    store_key::program_key()?;
+    let key = store_key::program_key()?;
     store_now()?;
     Some(match open_copies() {
+        // The next change of the store starts it again.
+        None if due(key).is_none() => (
+            "Not finished",
+            "CranOS cannot encrypt the memory that it saved before the password, because the disk gave an error. It \
+             tries again when the next program closes, and after the next start of the computer."
+                .into(),
+        ),
         None => ("Working", "CranOS encrypts the memory that it saved before the password.".into()),
+        Some(0) if wipe::has_failed() => (
+            "Not finished",
+            "The memory of all closed programs is encrypted. CranOS cannot overwrite the old places of this memory, \
+             because the disk gave an error. It tries again after the next start of the computer."
+                .into(),
+        ),
         Some(0) if wipe::is_due() => ("Working", "CranOS overwrites the old places of this memory.".into()),
         Some(0) => ("Encrypted", "The memory of all closed programs is encrypted.".into()),
         Some(open) => (

@@ -13,7 +13,7 @@ clients=()
 # The display process asks this process to end the session.
 export CRANOS_SESSION_PID=$$
 trap 'exit 0' TERM
-rm -f /tmp/cranos-programs /tmp/cranos-no-window /tmp/cranos-window-owners
+rm -f /tmp/cranos-programs /tmp/cranos-no-window
 own_group=
 read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
 
@@ -23,7 +23,7 @@ read_uptime() {
     uptime=0
     if read -r uptime _ </proc/uptime; then uptime=$((10#${uptime/./})); fi
 } 2>/dev/null
-# launch.sh has started its services before this moment. Every program starts later.
+# launch.sh has started its services before this moment. The first program starts later.
 read_uptime
 session_began=$uptime
 
@@ -31,12 +31,12 @@ session_began=$uptime
 # program can leave its process group. The display processes have the group of this script. These
 # processes are services, they stay after the program:
 # - A service of launch.sh is older than this session.
-# - The message bus is the parent of each process that it starts. Such a process can also be a program that
-#   shows its window later. So it is a service only after 10 seconds without a window of its own.
+# - The message bus is the parent of each process that it starts. The caller asks only while no window is
+#   there. But a program can ask the bus to start the process with the window and end at once. So a young
+#   process gets 10 seconds for its window.
 # - The names belong to services that a program can start itself.
 any_program_runs() {
-    local stat line fields pid name uptime owners=" " names=() found=()
-    while read -r pid; do owners+="$pid "; done 2>/dev/null </tmp/cranos-window-owners || true
+    local stat line fields pid name uptime names=() found=()
     read_uptime
     for stat in /proc/[0-9]*/stat; do
         read -r line <"$stat" || continue
@@ -44,13 +44,12 @@ any_program_runs() {
         pid=${line%% *} name=${line#*(}
         names[pid]=${name%)*}
         [[ -O $stat && ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
-        (( ${fields[19]:-session_began + 1} > session_began )) || continue
+        (( ${fields[19]:-session_began} >= session_began )) || continue
         found+=("$pid ${fields[1]} ${fields[19]:-0}")
     done 2>/dev/null
     for line in ${found[@]+"${found[@]}"}; do
         fields=($line)
-        [[ ${names[${fields[1]}]:-} != dbus-* || $owners == *" ${fields[0]} "* ]] ||
-            (( fields[2] + 1000 > uptime )) || continue
+        [[ ${names[${fields[1]}]:-} != dbus-* ]] || (( fields[2] + 1000 > uptime )) || continue
         case ${names[${fields[0]}]} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *) return 0 ;;

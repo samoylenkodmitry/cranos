@@ -672,6 +672,8 @@ struct Window {
     answered: bool,
     /// See [`SURFACE_META_BARE`].
     bare: bool,
+    /// The time of the last [`SURFACE_META_WOKE`].
+    woke_ns: Option<u64>,
     /// The display program ends at its next poll.
     ending: bool,
     /// The X11 bridge of the session knows the event `CLOSE`.
@@ -3038,6 +3040,9 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
         w.answered |= (flags & SURFACE_META_ANSWERED) != 0;
         w.bare = (flags & SURFACE_META_BARE) != 0;
+        if (flags & SURFACE_META_WOKE) != 0 {
+            w.woke_ns = Some(cpu::now_nanos());
+        }
         // A guest after a copy has told this before.
         let is_new = !w.pings && (flags & SURFACE_META_PINGS) != 0;
         w.pings |= is_new;
@@ -3125,10 +3130,13 @@ impl Window {
         }
     }
 
-    /// The programs have closed all their windows. A person sees nothing of them, also after a start from
-    /// kept memory.
-    fn shows_nothing(&self) -> bool {
-        self.pictures_drawn() > 0 && !self.is_open() && !self.bare
+    fn sight(&self) -> silence::Sight {
+        silence::Sight {
+            counted: self.asks != Asks::Nothing,
+            open: self.is_open() || self.bare || self.v2.windows().iter().any(|window| window.is_open()),
+            drew: self.pictures_drawn() > 0,
+            back_ns: self.woke_ns.map(|woke| cpu::now_nanos().saturating_sub(woke)),
+        }
     }
 
     /// The windows that take a request. A popup closes with its window.
@@ -3862,6 +3870,7 @@ impl Lease {
             pings: false,
             answered: false,
             bare: false,
+            woke_ns: None,
             ending: false,
             bridge_closes: false,
             ignores_end: false,
@@ -4151,11 +4160,10 @@ pub fn close(surface: u64) -> bool {
 
 fn close_now(surface: u64) -> bool {
     end_guest(surface, |id| {
-        // The prepared memory of a shared container has no window. Its next program starts there.
-        let shows_nothing = !crate::zygote_bridge::is_zygote_host(id)
-            && windows().find(id).is_some_and(|w| w.shows_nothing());
-        let empty = shows_nothing.then_some("it has no window");
-        let mut why = empty.or_else(|| crate::home_mark::why_not(surface));
+        // The next program of a shared container starts in its memory, also without a window.
+        let is_empty = !crate::zygote_bridge::is_zygote_host(id)
+            && windows().find(id).is_some_and(|w| w.sight().is_empty());
+        let mut why = is_empty.then_some("it has no window").or_else(|| crate::home_mark::why_not(surface));
         let save = why.is_none() && crate::home_mark::save(surface, true);
         if !save {
             let why = why.get_or_insert("the order did not reach it");

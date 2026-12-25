@@ -20,7 +20,6 @@
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "session_end.h"
-#include "x11_process.h"
 #include "x11_randr.h"
 
 /* Image.base() writes etc/cran-x11-randr-v1 only when this marker is present in the binary. */
@@ -29,9 +28,12 @@ __attribute__((used)) static const char X11_RANDR_MARKER[] = "cran-x11-randr-v1"
 // The empty part of the display. It does not count as the first frame of an application.
 #define BACKGROUND 0x1e1e20u
 
+static int is_visible(const XWindowAttributes *attr) {
+    return attr->map_state == IsViewable && attr->class == InputOutput && attr->width >= 64 && attr->height >= 64;
+}
+
 static int is_app_window(const XWindowAttributes *attr) {
-    return attr->map_state == IsViewable && !attr->override_redirect &&
-           attr->width >= 64 && attr->height >= 64;
+    return is_visible(attr) && !attr->override_redirect;
 }
 
 /* Sleep before the next question to the host. An event of the display ends a longer sleep. A display that
@@ -314,16 +316,6 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
 
 // `front` is the launch of the program in front, or 0. `more`: flags for one report. The caller sends a
 // report with it also without a change.
-static void tell_window(Display *d, Window w) {
-    static Window known[32];
-    static unsigned count;
-    for (unsigned i = 0; i < 32; ++i)
-        if (known[i] == w)
-            return;
-    known[count++ % 32] = w;
-    tell_owner((long)x11_window_process(d, w));
-}
-
 static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front,
                                   uint64_t *more) {
     static int last_bare;
@@ -337,11 +329,9 @@ static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsig
         XWindowAttributes attr;
         if (!XGetWindowAttributes(d, children[i], &attr))
             continue;
-        if (is_app_window(&attr)) {
+        if (is_app_window(&attr))
             ++active_wins;
-            tell_window(d, children[i]);
-        }
-        bare |= attr.map_state == IsViewable && attr.class == InputOutput;
+        bare |= is_visible(&attr);
     }
     if (children)
         XFree(children);

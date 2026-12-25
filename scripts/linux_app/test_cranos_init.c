@@ -183,7 +183,6 @@ struct session_paths {
     char wlpid[320];
     char apid[320];
     char programs[320];
-    char owners[320];
     char mode[320];
     char xvfb[320];
     char x11[320];
@@ -211,7 +210,6 @@ static void fill_session_cfg(
     snprintf(p->wlpid, sizeof(p->wlpid), "%s/cranos-wl.pid", td);
     snprintf(p->apid, sizeof(p->apid), "%s/cranos-app.pid", td);
     snprintf(p->programs, sizeof(p->programs), "%s/cranos-programs", td);
-    snprintf(p->owners, sizeof(p->owners), "%s/cranos-window-owners", td);
     snprintf(p->mode, sizeof(p->mode), "%s/cranos-init.mode", td);
     snprintf(p->xvfb, sizeof(p->xvfb), "%s/Xvfb", td);
     snprintf(p->x11, sizeof(p->x11), "%s/x11", td);
@@ -245,7 +243,6 @@ static void fill_session_cfg(
     cfg->wl_pid_path = p->wlpid;
     cfg->app_pid_path = p->apid;
     cfg->programs_path = p->programs;
-    cfg->owners_path = p->owners;
     cfg->mode_marker_path = p->mode;
     cfg->xvfb_bin = p->xvfb;
     cfg->x11_bin = p->x11;

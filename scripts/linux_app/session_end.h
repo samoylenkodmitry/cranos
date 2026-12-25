@@ -4,7 +4,6 @@
 
 #include <fcntl.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -38,22 +37,6 @@ static inline void tell_windows(int windows) {
     int file = open("/tmp/cranos-no-window", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (file >= 0)
         close(file);
-}
-
-// Tells the session script the process of a window. A process from the message bus counts as a service until it
-// has a window. After that it stays a program, because it can still work without a window.
-static inline void tell_owner(long process) {
-    static long told[32];
-    static unsigned count;
-    for (unsigned i = 0; i < 32; ++i)
-        if (told[i] == process)
-            return;
-    told[count++ % 32] = process;
-    int file = open("/tmp/cranos-window-owners", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (file < 0)
-        return;
-    (void)dprintf(file, "%ld\n", process);
-    close(file);
 }
 
 #endif

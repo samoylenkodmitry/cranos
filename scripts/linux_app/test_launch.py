@@ -2751,18 +2751,16 @@ sys.exit(4)
         # it about the windows.
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
-        later, bus = 500009, ("dbus-daemon", 1, 500000)
+        later, bus = 500008, ("dbus-daemon", 1, 500000)
         later_empty = f"echo 5100.00 1.00 >/tmp/proc/uptime; {empty}"
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
             ("crash", crashed, (("editor", 1, later),), f"{empty} exit 134"),
             ("clean end", [0, ["bye"]], (("dbus-daemon", 1, later), ("cranos_notify", 1, later)), empty),
-            ("a service of launch.sh", [0, ["bye"]], (("sound", 1, 500008),), empty),
-            ("a service of the message bus", [0, ["bye"]], (bus, ("settings", 700, 505000)), later_empty),
-            ("the bus starts a program that has no window yet", stays, (bus, ("terminal", 700, 509500)), later_empty),
-            ("a program of the bus works on without its window", stays, (bus, ("files", 700, 505000)),
-             f"echo 701 >/tmp/cranos-window-owners; {later_empty}"),
-            ("the program outlives its start script", stays, (("sound", 1, 1), ("editor", 1, 500009)), empty),
+            ("a service of launch.sh", [0, ["bye"]], (("sound", 1, 500007),), empty),
+            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", 700, 505000)), later_empty),
+            ("a process of the bus before its first window", stays, (bus, ("terminal", 700, 509500)), later_empty),
+            ("the program outlives its start script", stays, (("sound", 1, 1), ("editor", 1, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),

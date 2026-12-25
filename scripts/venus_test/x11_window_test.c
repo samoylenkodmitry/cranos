@@ -240,13 +240,6 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
                 return 0;
             }
             puts("PASS a window without a frame is known to the host");
-            FILE *owners = fopen("/tmp/cranos-window-owners", "r");
-            int owner = 0, found = 0;
-            while (owners && fscanf(owners, "%d", &owner) == 1)
-                found |= owner == getpid();
-            assert(found);
-            fclose(owners);
-            puts("PASS the session knows the process of a window");
             return 9ULL << 48 | 1ULL << 24;
         }
         ++switches;
@@ -256,7 +249,6 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 }
 
 int main(void) {
-    (void)unlink("/tmp/cranos-window-owners");
     client = XOpenDisplay(NULL);
     assert(client);
     stable = window(0);

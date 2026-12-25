@@ -1,5 +1,5 @@
 use cranos_runtime::session_end::PASS_NS;
-use cranos_runtime::silence::{ANSWER_NS, Next, Questions, Seen, Why, view};
+use cranos_runtime::silence::{ANSWER_NS, Next, Questions, RETURN_NS, Seen, Sight, Why, view};
 
 /// The time of the desktop in short passes.
 struct Desk {
@@ -99,6 +99,24 @@ fn a_guest_without_a_window_and_a_guest_that_ended_keep_no_question() {
     desk.wait(Seen::Silent);
     assert_eq!(desk.pass(Seen::Gone), []);
     assert_eq!(desk.silent(), []);
+}
+
+#[test]
+fn a_guest_that_has_closed_its_windows_keeps_no_memory() {
+    let closed = Sight { counted: true, open: false, drew: true, back_ns: None };
+    assert!(closed.is_empty());
+    assert!(!Sight { open: true, ..closed }.is_empty());
+    // An older display program does not know the number of its windows.
+    assert!(!Sight { counted: false, ..closed }.is_empty());
+    assert!(!Sight { drew: false, ..closed }.is_empty(), "the first window can still come");
+}
+
+#[test]
+fn an_empty_guest_from_its_memory_does_not_come_back_again() {
+    let back = |back_ns| Sight { counted: true, open: false, drew: false, back_ns: Some(back_ns) };
+    assert!(back(RETURN_NS).is_empty());
+    assert!(!back(RETURN_NS - 1).is_empty(), "its windows can still come back");
+    assert!(!Sight { drew: true, ..back(0) }.is_empty(), "the picture of the screen comes before the windows");
 }
 
 #[test]

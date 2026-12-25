@@ -131,6 +131,30 @@ impl<I: Copy + PartialEq> Questions<I> {
     }
 }
 
+/// A guest shows its windows again in this time after a start from its kept memory.
+pub const RETURN_NS: u64 = 3_000_000_000;
+
+/// The windows of a guest at its close.
+#[derive(Clone, Copy, Debug)]
+pub struct Sight {
+    /// The display program tells the exact number of its windows. An older one does not.
+    pub counted: bool,
+    /// A window is there. A window without a frame counts too, for example a splash screen.
+    pub open: bool,
+    /// The person has seen a picture of the program.
+    pub drew: bool,
+    /// The time since the guest came back from its memory.
+    pub back_ns: Option<u64>,
+}
+
+impl Sight {
+    /// The program has closed its windows. Its memory must not stay, because the next start would show
+    /// nothing. A program that still opens its first window does not count.
+    pub fn is_empty(&self) -> bool {
+        self.counted && !self.open && self.back_ns.map_or(self.drew, |back| back >= RETURN_NS)
+    }
+}
+
 /// The panel about a program that does not answer.
 pub fn view(name: String, why: Why) -> View {
     let (line, anyway) = match why {

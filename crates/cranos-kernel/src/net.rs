@@ -3656,6 +3656,22 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/drivers/gpu/status" {
+            let body = crate::gpu_driver_sdk::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && (path_base == "/drivers/gpu/probe" || path_base == "/drivers/gpu/reset") {
+            let result = if path_base == "/drivers/gpu/probe" {
+                crate::gpu_driver_sdk::probe_json()
+            } else {
+                crate::gpu_driver_sdk::reset_json()
+            };
+            match result {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/drivers/serial/status" {
             let body = crate::usb_serial::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

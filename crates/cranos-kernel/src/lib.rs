@@ -151,6 +151,7 @@ mod perf_profiler_policy;
 mod persist;
 mod power;
 mod prepare;
+mod print_spool_policy;
 mod ps2;
 mod remote_access_policy;
 mod resource_quota;

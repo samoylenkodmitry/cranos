@@ -177,6 +177,7 @@ pub mod package_update_policy;
 pub mod packed_chunk;
 pub mod page_copies;
 pub mod prepare;
+pub mod print_spool_policy;
 pub mod process;
 pub mod program_note;
 pub mod program_types;

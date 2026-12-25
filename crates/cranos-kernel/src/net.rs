@@ -3597,6 +3597,12 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/drivers/serial/status" {
+            let body = crate::usb_serial::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/serial/selftest" {
+            let body = crate::usb_serial::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers/status" {
             let id = query_param(path, "id")
                 .and_then(|s| s.parse::<u64>().ok())

@@ -1,5 +1,9 @@
 extern crate alloc;
 
+#[path = "cancel_inference/failed_upload.rs"]
+mod upload_cleanup;
+use upload_cleanup::{mem, nvgpu_exec};
+
 #[path = "../../cranos-kernel/src/llm_session/compute.rs"]
 mod compute;
 use compute::Compute;

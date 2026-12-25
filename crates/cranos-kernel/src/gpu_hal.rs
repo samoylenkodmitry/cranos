@@ -1,102 +1,22 @@
 //! Compact bare-metal GPU hardware abstraction layer (HAL) isolating Turing (`sm_75`)
-//! channel/memory operations and encoding unified GSP-RM `570.144` class metadata for
-//! Ampere (`sm_86`) and Ada Lovelace (`sm_89`) compute bring-up.
-//!
-//! Per `alesha-pro/llm.asm` `PORTING_SM89.md`, `sm_89` shares `sm_86` SASS encoding,
-//! GPFIFO (`0xC56F`), DMA copy (`0xC7B5`), and `QMD v03_00` layout, differing only in
-//! compute engine class (`0xC7C0` vs `0xC9C0`) and QMD DW51 `SASS_VERSION` (`0x86` vs `0x89`).
+//! channel/memory operations while delegating GSP-RM `570.144` class metadata,
+//! `QMD v03_00` (`sm_86`/`sm_89`), compute/DMA pushbuffers, and GPFIFO codecs to pure-safe
+//! [`cranos_runtime::gpu_hal_arch`].
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use cranos_runtime::gpu_hal_arch::{GpuArch, GpuClassIds};
+use cranos_runtime::gpu_hal_arch::{
+    ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdV03_00, QmdV03_00Spec,
+    VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans, self_check as hal_self_check,
+};
+
 use crate::nvgpu;
 use crate::nvgpu_exec;
 use crate::nvgpu_kernels::NvKernelBlob;
 use crate::ring0;
-
-const NVIDIA_VENDOR_ID: u16 = 0x10DE;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GpuArch {
-    TuringSm75,
-    AmpereSm86,
-    AdaSm89,
-    Other,
-}
-
-impl GpuArch {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::TuringSm75 => "sm_75",
-            Self::AmpereSm86 => "sm_86",
-            Self::AdaSm89 => "sm_89",
-            Self::Other => "unknown",
-        }
-    }
-
-    pub const fn sm_number(self) -> Option<u32> {
-        match self {
-            Self::TuringSm75 => Some(75),
-            Self::AmpereSm86 => Some(86),
-            Self::AdaSm89 => Some(89),
-            Self::Other => None,
-        }
-    }
-
-    pub const fn from_pci_device(device_id: u16) -> Self {
-        match device_id {
-            0x1E00..=0x21FF => Self::TuringSm75,
-            0x2200..=0x25FF => Self::AmpereSm86,
-            0x2600..=0x28FF => Self::AdaSm89,
-            _ => Self::Other,
-        }
-    }
-
-    pub const fn classes(self) -> Option<GpuClassIds> {
-        match self {
-            Self::TuringSm75 => Some(GpuClassIds {
-                gpfifo: 0xC46F,
-                dma_copy: 0xC5B5,
-                compute: 0xC5C0,
-                graphics_3d: 0xC597,
-                qmd_major: 2,
-                qmd_minor: 3,
-                sass_version: 0x75,
-            }),
-            Self::AmpereSm86 => Some(GpuClassIds {
-                gpfifo: 0xC56F,
-                dma_copy: 0xC7B5,
-                compute: 0xC7C0,
-                graphics_3d: 0xC797,
-                qmd_major: 3,
-                qmd_minor: 0,
-                sass_version: 0x86,
-            }),
-            Self::AdaSm89 => Some(GpuClassIds {
-                gpfifo: 0xC56F,
-                dma_copy: 0xC7B5,
-                compute: 0xC9C0,
-                graphics_3d: 0xC997,
-                qmd_major: 3,
-                qmd_minor: 0,
-                sass_version: 0x89,
-            }),
-            Self::Other => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GpuClassIds {
-    pub gpfifo: u32,
-    pub dma_copy: u32,
-    pub compute: u32,
-    pub graphics_3d: u32,
-    pub qmd_major: u8,
-    pub qmd_minor: u8,
-    pub sass_version: u8,
-}
 
 #[derive(Clone, Debug)]
 pub struct GpuDeviceProbe {
@@ -150,35 +70,38 @@ pub trait GpuHal {
     fn telemetry(&self) -> GpuTelemetry;
 }
 
-/// Encodes baseline `QMD v03_00` header words for Ampere (`0x86`) and Ada (`0x89`) compute queues.
+/// Encodes validated `QMD v03_00` descriptor bytes for Ampere (`0x86`) and Ada (`0x89`) compute queues.
 #[allow(dead_code)]
 pub fn fill_qmd_v03_00_header(
     arch: GpuArch,
     desc: &GpuLaunchDesc<'_>,
     qmd_bytes: &mut [u8; 256],
 ) -> Result<(), String> {
-    let classes = arch
-        .classes()
-        .filter(|c| c.qmd_major == 3)
-        .ok_or_else(|| String::from("architecture does not use QMD v03_00"))?;
-    let mut w = [0u32; 64];
-    // DW12: CTA raster grid X, DW13: grid Y (low 16) | grid Z (high 16).
-    w[12] = desc.grid[0].max(1);
-    w[13] = (desc.grid[1].max(1) & 0xFFFF) | ((desc.grid[2].max(1) & 0xFFFF) << 16);
-    // DW14: CTA thread dimensions X/Y, DW15: thread Z.
-    w[14] = (desc.block[0].max(1) & 0xFFFF) | ((desc.block[1].max(1) & 0xFFFF) << 16);
-    w[15] = desc.block[2].max(1) & 0xFFFF;
-    // DW28..29: 64-bit program address; DW30: shared memory bytes.
-    w[28] = desc.prog_va as u32;
-    w[29] = (desc.prog_va >> 32) as u32;
-    w[30] = desc.kernel.shmem;
-    // DW51: SASS_VERSION (`0x86` Ampere, `0x89` Ada) + QMD major/minor metadata.
-    w[51] = (classes.sass_version as u32)
-        | ((classes.qmd_major as u32) << 24)
-        | ((classes.qmd_minor as u32) << 16);
-    for (i, word) in w.iter().enumerate() {
-        qmd_bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    let mut constant_buffers = [None; 8];
+    if desc.cbuf0_va != 0 {
+        constant_buffers[0] = Some(ConstantBufferDesc {
+            gpu_va: desc.cbuf0_va,
+            size_bytes: desc.kernel.cbuf0_size.max(0x180),
+            invalidate: true,
+        });
     }
+    let spec = QmdV03_00Spec {
+        arch,
+        binary_sm: arch.sm_number(),
+        prog_va: desc.prog_va,
+        code_size_bytes: desc.kernel.code.len() as u32,
+        grid: desc.grid,
+        block: desc.block,
+        shared_mem_bytes: desc.kernel.shmem,
+        register_count: desc.kernel.nregs,
+        local_mem_high_bytes: 0,
+        barrier_count: 1,
+        constant_buffers,
+        release0: None,
+        dependent_qmd: None,
+    };
+    let encoded = QmdV03_00::encode(&spec).map_err(|err| format!("{err}"))?;
+    qmd_bytes.copy_from_slice(&encoded.bytes);
     Ok(())
 }
 
@@ -209,7 +132,7 @@ fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16)) {
 pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
     let mut out = Vec::new();
     scan_pci(|bus, dev, func, vendor, device| {
-        if vendor == 0x1AF4 && device == 0x1050 {
+        if vendor == VIRTIO_VENDOR_ID && device == VIRTIO_GPU_DEVICE_ID {
             out.push((bus, dev, func, device));
         }
     });
@@ -359,15 +282,54 @@ pub fn status_json() -> String {
         ));
     }
     devs_json.push(']');
+
+    let mut matrix_json = String::from("[");
+    for (i, plan) in all_arch_dispatch_plans().iter().enumerate() {
+        if i > 0 {
+            matrix_json.push(',');
+        }
+        let c = plan.classes;
+        matrix_json.push_str(&format!(
+            "{{\"arch\":\"{}\",\"sm\":{},\"gpfifo\":\"{:#06x}\",\"dma\":\"{:#06x}\",\"compute\":\"{:#06x}\",\"gfx3d\":\"{:#06x}\",\"qmd\":\"v{:02}_{:02}\",\"sass\":\"{:#04x}\",\"pcas_sig\":\"{:#06x}\",\"max_shmem\":{},\"live_silicon\":{}}}",
+            plan.arch.name(),
+            plan.arch.sm_number().unwrap_or(0),
+            c.gpfifo,
+            c.dma_copy,
+            c.compute,
+            c.graphics_3d,
+            c.qmd_major,
+            c.qmd_minor,
+            c.sass_version,
+            plan.pcas_signaling_method,
+            plan.limits.max_shared_mem_bytes,
+            plan.live_silicon_enabled,
+        ));
+    }
+    matrix_json.push(']');
+
+    let check_json = match hal_self_check() {
+        Ok(r) => format!(
+            "{{\"ok\":true,\"sm86_sass\":\"{:#04x}\",\"sm89_sass\":\"{:#04x}\",\"compute_dwords\":{},\"dma_dwords\":{}}}",
+            r.sm86_sass_version,
+            r.sm89_sass_version,
+            r.compute_pushbuf_dwords,
+            r.dma_pushbuf_dwords
+        ),
+        Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", e),
+    };
+
     let vgpus = pci_probe_virtio_gpu();
     format!(
-        "{{\"gsp_rm\":\"570.144\",\"ready\":{},\"vram_used_mib\":{},\"vram_free_mib\":{},\"temp_c\":{},\"copy_idle\":{},\"supported_arches\":[\"sm_75\",\"sm_86\",\"sm_89\"],\"virtio_gpu_count\":{},\"devices\":{}}}\n",
+        "{{\"gsp_rm\":\"{}\",\"ready\":{},\"vram_used_mib\":{},\"vram_free_mib\":{},\"temp_c\":{},\"copy_idle\":{},\"supported_arches\":[\"sm_75\",\"sm_86\",\"sm_89\"],\"virtio_gpu_count\":{},\"arch_matrix\":{},\"hal_self_check\":{},\"devices\":{}}}\n",
+        GSP_RM_VERSION,
         telem.ready,
         telem.vram_used_mib,
         telem.vram_free_mib,
         telem.temp_c,
         telem.copy_idle,
         vgpus.len(),
+        matrix_json,
+        check_json,
         devs_json
     )
 }

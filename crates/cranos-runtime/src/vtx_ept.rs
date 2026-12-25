@@ -62,11 +62,33 @@ pub const FEATURE_CONTROL_LOCK: u64 = 1 << 0;
 pub const FEATURE_CONTROL_VMXON_INSIDE_SMX: u64 = 1 << 1;
 pub const FEATURE_CONTROL_VMXON_OUTSIDE_SMX: u64 = 1 << 2;
 
-// `CR0` / `CR4` architectural bits relevant to VMX fixed-bit enforcement.
+// `CR0` / `CR4` / `EFER` / `PAT` / `MSR` architectural constants relevant to VMX operation.
 pub const CR0_PE: u64 = 1 << 0;
+pub const CR0_MP: u64 = 1 << 1;
+pub const CR0_ET: u64 = 1 << 4;
 pub const CR0_NE: u64 = 1 << 5;
+pub const CR0_WP: u64 = 1 << 16;
 pub const CR0_PG: u64 = 1 << 31;
+pub const CR4_PAE: u64 = 1 << 5;
+pub const CR4_OSFXSR: u64 = 1 << 9;
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
 pub const CR4_VMXE: u64 = 1 << 13;
+pub const EFER_LME: u64 = 1 << 8;
+pub const EFER_LMA: u64 = 1 << 10;
+pub const EFER_NXE: u64 = 1 << 11;
+pub const DEFAULT_GUEST_PAT: u64 = 0x0007_0406_0007_0406;
+pub const VMCS_LINK_POINTER_NONE: u64 = u64::MAX;
+pub const GUEST_CS_ACCESS_RIGHTS_64: u32 = 0xA09B;
+pub const GUEST_DATA_ACCESS_RIGHTS_64: u32 = 0xC093;
+pub const GUEST_TR_ACCESS_RIGHTS_64_BUSY: u32 = 0x008B;
+pub const GUEST_SEG_UNUSABLE: u32 = 1 << 16;
+pub const MSR_IA32_SYSENTER_CS: u32 = 0x0174;
+pub const MSR_IA32_SYSENTER_ESP: u32 = 0x0175;
+pub const MSR_IA32_SYSENTER_EIP: u32 = 0x0176;
+pub const MSR_IA32_PAT: u32 = 0x0277;
+pub const MSR_IA32_EFER: u32 = 0xC000_0080;
+pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
 
 // Pin-based VM-execution control bits (SDM Table 25-5).
 pub const PIN_EXTERNAL_INT_EXITING: u32 = 1 << 0;
@@ -221,7 +243,9 @@ impl VtxSupportError {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotSupported => "Intel VMX not advertised by CPUID",
-            Self::DisabledByFirmware => "Intel VMX locked disabled by firmware (IA32_FEATURE_CONTROL)",
+            Self::DisabledByFirmware => {
+                "Intel VMX locked disabled by firmware (IA32_FEATURE_CONTROL)"
+            }
             Self::FeatureControlUnlockedDisabled => {
                 "IA32_FEATURE_CONTROL unlocked with VMX outside SMX disabled"
             }
@@ -233,9 +257,13 @@ impl VtxSupportError {
             Self::MissingEpt4LevelWalk => "4-level Intel EPT page walk unavailable",
             Self::MissingEptWriteBack => "Write-Back (WB) Intel EPT memory type unavailable",
             Self::MissingInvept => "INVEPT instruction unavailable",
-            Self::ControlConstraintViolation { .. } => "VMX control MSR rejected mandatory control bits",
+            Self::ControlConstraintViolation { .. } => {
+                "VMX control MSR rejected mandatory control bits"
+            }
             Self::InvalidControlRegister => "CR0/CR4 violates VMX fixed-bit constraints",
-            Self::InvalidEptPointer => "EPTP value is misaligned or has invalid walk/memory-type bits",
+            Self::InvalidEptPointer => {
+                "EPTP value is misaligned or has invalid walk/memory-type bits"
+            }
         }
     }
 }
@@ -400,14 +428,16 @@ impl VmxCapabilities {
         let procbased2 = if has_secondary {
             VmxControlMask::from_msr(msrs.procbased_ctls2)
         } else {
-            VmxControlMask { allowed_0: 0, allowed_1: 0 }
+            VmxControlMask {
+                allowed_0: 0,
+                allowed_1: 0,
+            }
         };
         let exit = VmxControlMask::from_msr(msrs.exit_ctls);
         let entry = VmxControlMask::from_msr(msrs.entry_ctls);
 
         let ept_supported = has_secondary && procbased2.allows_one(PROC2_ENABLE_EPT);
-        let unrestricted_guest =
-            ept_supported && procbased2.allows_one(PROC2_UNRESTRICTED_GUEST);
+        let unrestricted_guest = ept_supported && procbased2.allows_one(PROC2_UNRESTRICTED_GUEST);
         let vpid_supported = has_secondary && procbased2.allows_one(PROC2_ENABLE_VPID);
         let cap = if ept_supported || vpid_supported {
             msrs.ept_vpid_cap
@@ -417,7 +447,8 @@ impl VmxCapabilities {
 
         Self {
             feature_control_locked: (msrs.feature_control & FEATURE_CONTROL_LOCK) != 0,
-            vmx_enabled_outside_smx: (msrs.feature_control & FEATURE_CONTROL_VMXON_OUTSIDE_SMX) != 0,
+            vmx_enabled_outside_smx: (msrs.feature_control & FEATURE_CONTROL_VMXON_OUTSIDE_SMX)
+                != 0,
             vmcs_revision_id,
             vmcs_region_bytes,
             phys_addr_32bit_only,
@@ -450,7 +481,11 @@ impl VmxCapabilities {
             cr4_fixed1: msrs.cr4_fixed1,
             raw_pinbased: msrs.pinbased_ctls,
             raw_procbased: msrs.procbased_ctls,
-            raw_procbased2: if has_secondary { msrs.procbased_ctls2 } else { 0 },
+            raw_procbased2: if has_secondary {
+                msrs.procbased_ctls2
+            } else {
+                0
+            },
             raw_exit: msrs.exit_ctls,
             raw_entry: msrs.entry_ctls,
         }
@@ -471,7 +506,9 @@ impl VmxCapabilities {
             return Err(VtxSupportError::InvalidVmcsBasic);
         }
         if self.vmcs_memory_type != EptMemoryType::WriteBack as u8 {
-            return Err(VtxSupportError::UnsupportedVmcsMemoryType(self.vmcs_memory_type));
+            return Err(VtxSupportError::UnsupportedVmcsMemoryType(
+                self.vmcs_memory_type,
+            ));
         }
         if !self.procbased.allows_one(PROC_ACTIVATE_SECONDARY_CONTROLS) {
             return Err(VtxSupportError::MissingSecondaryControls);
@@ -555,11 +592,31 @@ pub struct EptPermissions {
 }
 
 impl EptPermissions {
-    pub const RWX: Self = Self { read: true, write: true, execute: true };
-    pub const RW: Self = Self { read: true, write: true, execute: false };
-    pub const RX: Self = Self { read: true, write: false, execute: true };
-    pub const RO: Self = Self { read: true, write: false, execute: false };
-    pub const XO: Self = Self { read: false, write: false, execute: true };
+    pub const RWX: Self = Self {
+        read: true,
+        write: true,
+        execute: true,
+    };
+    pub const RW: Self = Self {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    pub const RX: Self = Self {
+        read: true,
+        write: false,
+        execute: true,
+    };
+    pub const RO: Self = Self {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    pub const XO: Self = Self {
+        read: false,
+        write: false,
+        execute: true,
+    };
 
     /// Validates EPT permission combinations (SDM Table 29-6: `W=1, R=0` is always a
     /// misconfiguration; `X=1, R=0` requires `EPT_CAP_EXECUTE_ONLY`).
@@ -673,9 +730,8 @@ impl EptSpan {
         if (hpa & !addr_mask) != 0 {
             return None;
         }
-        let mut entry = (hpa & addr_mask)
-            | self.permissions.bits()
-            | ((self.memory_type as u64) << 3);
+        let mut entry =
+            (hpa & addr_mask) | self.permissions.bits() | ((self.memory_type as u64) << 3);
         if self.ignore_pat {
             entry |= 1 << 6;
         }
@@ -794,8 +850,7 @@ impl EptPlan {
                 if !allow_2m {
                     return Err(EptError::HugePage2MUnsupported);
                 }
-                if !span.guest_gpa.is_multiple_of(PAGE_2M)
-                    || !span.host_hpa.is_multiple_of(PAGE_2M)
+                if !span.guest_gpa.is_multiple_of(PAGE_2M) || !span.host_hpa.is_multiple_of(PAGE_2M)
                 {
                     return Err(EptError::MisalignedAddress);
                 }
@@ -836,9 +891,7 @@ pub fn build_ept_entries(spans: &[EptSpan]) -> Result<Vec<EncodedEptLeaf>, EptEr
             return Err(EptError::MisalignedAddress);
         }
         for idx in 0..span.page_count {
-            let entry = span
-                .leaf_entry(idx)
-                .ok_or(EptError::MisalignedAddress)?;
+            let entry = span.leaf_entry(idx).ok_or(EptError::MisalignedAddress)?;
             out.push(EncodedEptLeaf {
                 guest_gpa: span.guest_gpa + idx * span.page_size.bytes(),
                 page_size: span.page_size,
@@ -985,8 +1038,14 @@ pub enum VmcsField {
     PinBasedVmExecControls = 0x4000,
     ProcBasedVmExecControls = 0x4002,
     ExceptionBitmap = 0x4004,
+    PageFaultErrorCodeMask = 0x4006,
+    PageFaultErrorCodeMatch = 0x4008,
+    Cr3TargetCount = 0x400A,
     VmExitControls = 0x400C,
+    VmExitMsrStoreCount = 0x400E,
+    VmExitMsrLoadCount = 0x4010,
     VmEntryControls = 0x4012,
+    VmEntryMsrLoadCount = 0x4014,
     VmEntryIntrInfo = 0x4016,
     VmEntryExceptionErrorCode = 0x4018,
     VmEntryInstructionLen = 0x401A,
@@ -1255,15 +1314,7 @@ impl VmcsGuestLayout {
         if let Err(err) = caps.validate_for_cranos() {
             return Err(err);
         }
-        let eptp = params.ept_pointer;
-        let eptp_mt = eptp & 0x7;
-        let eptp_walk = (eptp >> 3) & 0x7;
-        let eptp_reserved = eptp & (0xF80 | !0x000F_FFFF_FFFF_FFFF);
-        if (eptp & EPT_ADDR_MASK_4K) == 0
-            || eptp_walk != 3
-            || (eptp_mt != 0 && eptp_mt != 6)
-            || eptp_reserved != 0
-        {
+        if !is_valid_eptp(params.ept_pointer) {
             return Err(VtxSupportError::InvalidEptPointer);
         }
 
@@ -1323,8 +1374,9 @@ impl VmcsGuestLayout {
             0
         };
 
+        // Keep `EXIT_ACK_INTERRUPT_ON_EXIT` clear so host IDT + LAPIC EOI handle pending IRQs
+        // naturally when the exit loop briefly pulses interrupts on `ExternalInterrupt`.
         let exit_desired = EXIT_HOST_ADDRESS_SPACE_SIZE
-            | EXIT_ACK_INTERRUPT_ON_EXIT
             | EXIT_SAVE_IA32_PAT
             | EXIT_LOAD_IA32_PAT
             | EXIT_SAVE_IA32_EFER
@@ -1334,7 +1386,7 @@ impl VmcsGuestLayout {
             caps.raw_exit,
             exit_desired,
             EXIT_HOST_ADDRESS_SPACE_SIZE,
-            0,
+            EXIT_ACK_INTERRUPT_ON_EXIT,
         ) {
             Ok(v) => v,
             Err(err) => return Err(err),
@@ -1370,8 +1422,11 @@ impl VmcsGuestLayout {
             Ok(v) => v,
             Err(err) => return Err(err),
         };
-        let guest_cr4 =
-            adjust_vmx_fixed_cr(params.guest_cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
+        let guest_cr4 = adjust_vmx_fixed_cr(
+            params.guest_cr4 | CR4_VMXE,
+            caps.cr4_fixed0,
+            caps.cr4_fixed1,
+        );
 
         Ok(Self {
             pin_based,
@@ -1404,4 +1459,869 @@ pub fn format_caps_summary(caps: &VmxCapabilities) -> String {
         caps.can_use_vpid(),
         caps.invept_supported
     )
+}
+
+// ============================================================================
+// VMCS Pre-Entry Validators, Host/Guest State Planners & Exit Decoders
+// ============================================================================
+
+/// Returns `true` when `addr` is a canonical 48-bit x86-64 linear address.
+pub const fn is_canonical_addr(addr: u64) -> bool {
+    let upper = (addr as i64) >> 47;
+    upper == 0 || upper == -1
+}
+
+/// Returns `true` when `eptp` encodes a valid 4-level `EPTP` (`UC=0` or `WB=6`, non-zero
+/// 4 KiB-aligned 52-bit root PA, walk length = 4, and zero reserved bits).
+pub const fn is_valid_eptp(eptp: u64) -> bool {
+    let mt = eptp & 0x7;
+    let walk = (eptp >> 3) & 0x7;
+    let reserved = eptp & (0xF80 | !0x000F_FFFF_FFFF_FFFF);
+    (eptp & EPT_ADDR_MASK_4K) != 0 && walk == 3 && (mt == 0 || mt == 6) && reserved == 0
+}
+
+/// Returns `true` when every byte of an `IA32_PAT` value holds an architectural PAT type
+/// (`0=UC`, `1=WC`, `4=WT`, `5=WP`, `6=WB`, `7=UC-`).
+pub const fn is_valid_pat(pat: u64) -> bool {
+    let mut i = 0;
+    while i < 8 {
+        let entry = ((pat >> (i * 8)) & 0xFF) as u8;
+        if !matches!(entry, 0 | 1 | 4 | 5 | 6 | 7) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Advances a canonical guest `RIP` by an architectural VM-exit instruction length (`1..=15`).
+pub const fn advance_guest_rip(rip: u64, instruction_len: u32) -> Option<u64> {
+    if instruction_len == 0 || instruction_len > 15 {
+        return None;
+    }
+    if !is_canonical_addr(rip) {
+        return None;
+    }
+    let next = match rip.checked_add(instruction_len as u64) {
+        Some(v) => v,
+        None => return None,
+    };
+    if !is_canonical_addr(next) {
+        return None;
+    }
+    Some(next)
+}
+
+/// Operand width decoded from an Intel VMX `IO_INSTRUCTION` exit qualification.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoAccessSize {
+    Byte1 = 1,
+    Word2 = 2,
+    Dword4 = 4,
+}
+
+/// Transfer direction decoded from an Intel VMX `IO_INSTRUCTION` exit qualification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoDirection {
+    Out,
+    In,
+}
+
+/// Decoded `IO_INSTRUCTION` exit qualification (`VMCS[ExitQualification]`, SDM Table 28-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoExitInfo {
+    pub size: IoAccessSize,
+    pub direction: IoDirection,
+    pub is_string: bool,
+    pub is_rep: bool,
+    pub immediate_operand: bool,
+    pub port: u16,
+}
+
+impl IoExitInfo {
+    /// Decodes the 64-bit exit qualification for `VmxExitReason::IoInstruction`.
+    /// Returns `None` if bits `2:0` contain a reserved access-size encoding.
+    pub const fn from_qualification(qual: u64) -> Option<Self> {
+        let size = match qual & 0x7 {
+            0 => IoAccessSize::Byte1,
+            1 => IoAccessSize::Word2,
+            3 => IoAccessSize::Dword4,
+            _ => return None,
+        };
+        let direction = if (qual & (1 << 3)) != 0 {
+            IoDirection::In
+        } else {
+            IoDirection::Out
+        };
+        Some(Self {
+            size,
+            direction,
+            is_string: (qual & (1 << 4)) != 0,
+            is_rep: (qual & (1 << 5)) != 0,
+            immediate_operand: (qual & (1 << 6)) != 0,
+            port: ((qual >> 16) & 0xFFFF) as u16,
+        })
+    }
+}
+
+/// Direction of an intercepted guest MSR instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsrAccessKind {
+    Rdmsr,
+    Wrmsr,
+}
+
+/// Decoded guest `RDMSR` / `WRMSR` VM-exit register view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsrExitInfo {
+    pub kind: MsrAccessKind,
+    pub msr: u32,
+    pub write_value: Option<u64>,
+}
+
+impl MsrExitInfo {
+    /// Decodes `Rdmsr` / `Wrmsr` guest registers (`ecx` = MSR index, `edx:eax` = write value).
+    pub const fn decode(reason: VmxExitReason, rcx: u64, rax: u64, rdx: u64) -> Option<Self> {
+        let msr = rcx as u32;
+        match reason {
+            VmxExitReason::Rdmsr => Some(Self {
+                kind: MsrAccessKind::Rdmsr,
+                msr,
+                write_value: None,
+            }),
+            VmxExitReason::Wrmsr => Some(Self {
+                kind: MsrAccessKind::Wrmsr,
+                msr,
+                write_value: Some(((rdx & 0xFFFF_FFFF) << 32) | (rax & 0xFFFF_FFFF)),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Splits a 64-bit MSR value into `(rax_low32, rdx_high32)` for completing guest `RDMSR`.
+    pub const fn split_msr_value(val: u64) -> (u64, u64) {
+        (val & 0xFFFF_FFFF, val >> 32)
+    }
+}
+
+/// Decoded guest `VMCALL` hypercall ABI arguments (`rax`, `rdi`, `rsi`, `rdx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcallArgs {
+    pub nr: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+}
+
+impl VmcallArgs {
+    /// Extracts hypercall number and 3 register arguments from guest GPRs.
+    pub const fn from_regs(rax: u64, rdi: u64, rsi: u64, rdx: u64) -> Self {
+        Self {
+            nr: rax,
+            arg0: rdi,
+            arg1: rsi,
+            arg2: rdx,
+        }
+    }
+}
+
+/// Pre-entry VMCS host/guest validation failure reason (Intel SDM Vol. 3C Ch. 27).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmcsValidationError {
+    NonCanonicalAddress(&'static str),
+    InvalidHostSelector(&'static str),
+    InvalidGuestSelector(&'static str),
+    InvalidCr3(&'static str),
+    InvalidHostControlRegister(&'static str),
+    InvalidGuestControlRegister(&'static str),
+    InvalidHostEfer,
+    InvalidGuestEfer,
+    InvalidPat(&'static str),
+    InvalidVmcsLinkPointer,
+    InvalidGuestRflags,
+    InvalidGuestDr7,
+    InvalidGuestCsAccessRights,
+    InvalidGuestTrAccessRights,
+    InvalidEptPointer,
+    UnsupportedCapability(VtxSupportError),
+}
+
+/// Host Ring-0 CPU state programmed into the VMCS host-state area (SDM Section 27.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcsHostState {
+    pub es_selector: u16,
+    pub cs_selector: u16,
+    pub ss_selector: u16,
+    pub ds_selector: u16,
+    pub fs_selector: u16,
+    pub gs_selector: u16,
+    pub tr_selector: u16,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub tr_base: u64,
+    pub gdtr_base: u64,
+    pub idtr_base: u64,
+    pub sysenter_cs: u32,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub ia32_pat: u64,
+    pub ia32_efer: u64,
+    pub rsp: u64,
+    pub rip: u64,
+}
+
+impl VmcsHostState {
+    /// Validates every architectural VMCS host-state check (SDM Vol. 3C Section 27.2.2–27.2.4).
+    pub const fn validate(&self, caps: &VmxCapabilities) -> Result<(), VmcsValidationError> {
+        // Every host segment selector must have RPL = 0 and TI = 0 (low 3 bits == 0);
+        // CS and TR must additionally be non-zero.
+        if self.cs_selector == 0 || (self.cs_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("cs"));
+        }
+        if self.tr_selector == 0 || (self.tr_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("tr"));
+        }
+        if (self.ss_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("ss"));
+        }
+        if (self.ds_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("ds"));
+        }
+        if (self.es_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("es"));
+        }
+        if (self.fs_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("fs"));
+        }
+        if (self.gs_selector & 0x7) != 0 {
+            return Err(VmcsValidationError::InvalidHostSelector("gs"));
+        }
+
+        if !validate_vmx_fixed_cr(self.cr0, caps.cr0_fixed0, caps.cr0_fixed1)
+            || (self.cr0 & (CR0_PE | CR0_PG)) != (CR0_PE | CR0_PG)
+        {
+            return Err(VmcsValidationError::InvalidHostControlRegister("cr0"));
+        }
+        if !validate_vmx_fixed_cr(self.cr4, caps.cr4_fixed0, caps.cr4_fixed1)
+            || (self.cr4 & (CR4_PAE | CR4_VMXE)) != (CR4_PAE | CR4_VMXE)
+        {
+            return Err(VmcsValidationError::InvalidHostControlRegister("cr4"));
+        }
+        if self.cr3 == 0 || (self.cr3 & (PAGE_4K - 1)) != 0 || self.cr3 >= MAX_PHYS_ADDR {
+            return Err(VmcsValidationError::InvalidCr3("host_cr3"));
+        }
+        if (self.ia32_efer & (EFER_LME | EFER_LMA)) != (EFER_LME | EFER_LMA) {
+            return Err(VmcsValidationError::InvalidHostEfer);
+        }
+        if !is_valid_pat(self.ia32_pat) {
+            return Err(VmcsValidationError::InvalidPat("host_pat"));
+        }
+
+        if !is_canonical_addr(self.fs_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_fs_base"));
+        }
+        if !is_canonical_addr(self.gs_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_gs_base"));
+        }
+        if !is_canonical_addr(self.tr_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_tr_base"));
+        }
+        if !is_canonical_addr(self.gdtr_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_gdtr_base"));
+        }
+        if !is_canonical_addr(self.idtr_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_idtr_base"));
+        }
+        if !is_canonical_addr(self.sysenter_esp) {
+            return Err(VmcsValidationError::NonCanonicalAddress(
+                "host_sysenter_esp",
+            ));
+        }
+        if !is_canonical_addr(self.sysenter_eip) {
+            return Err(VmcsValidationError::NonCanonicalAddress(
+                "host_sysenter_eip",
+            ));
+        }
+        if self.rsp == 0 || !is_canonical_addr(self.rsp) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_rsp"));
+        }
+        if self.rip == 0 || !is_canonical_addr(self.rip) {
+            return Err(VmcsValidationError::NonCanonicalAddress("host_rip"));
+        }
+        Ok(())
+    }
+}
+
+/// Guest segment descriptor fields programmed into the VMCS guest-state area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcsGuestSegment {
+    pub selector: u16,
+    pub base: u64,
+    pub limit: u32,
+    pub access_rights: u32,
+}
+
+impl VmcsGuestSegment {
+    /// Flat 64-bit Ring-0 code segment (`L=1, D=0, G=1, P=1, S=1, Type=0xB`).
+    pub const fn code64(selector: u16) -> Self {
+        Self {
+            selector,
+            base: 0,
+            limit: 0xFFFF_FFFF,
+            access_rights: GUEST_CS_ACCESS_RIGHTS_64,
+        }
+    }
+
+    /// Flat 64-bit Ring-0 data/stack segment (`G=1, D/B=1, P=1, S=1, Type=0x3`).
+    pub const fn data64(selector: u16) -> Self {
+        Self {
+            selector,
+            base: 0,
+            limit: 0xFFFF_FFFF,
+            access_rights: GUEST_DATA_ACCESS_RIGHTS_64,
+        }
+    }
+
+    /// 64-bit Busy TSS descriptor (`P=1, S=0, G=0, Type=0xB`, required for IA-32e guests).
+    pub const fn busy_tss64(selector: u16, base: u64, limit: u32) -> Self {
+        Self {
+            selector,
+            base,
+            limit,
+            access_rights: GUEST_TR_ACCESS_RIGHTS_64_BUSY,
+        }
+    }
+
+    /// Unusable segment descriptor (e.g. `LDTR` when no LDT is installed).
+    pub const fn unusable() -> Self {
+        Self {
+            selector: 0,
+            base: 0,
+            limit: 0,
+            access_rights: GUEST_SEG_UNUSABLE,
+        }
+    }
+}
+
+/// Guest CPU state programmed into the VMCS guest-state area (SDM Section 27.3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcsGuestState {
+    pub mode: GuestMode,
+    pub es: VmcsGuestSegment,
+    pub cs: VmcsGuestSegment,
+    pub ss: VmcsGuestSegment,
+    pub ds: VmcsGuestSegment,
+    pub fs: VmcsGuestSegment,
+    pub gs: VmcsGuestSegment,
+    pub ldtr: VmcsGuestSegment,
+    pub tr: VmcsGuestSegment,
+    pub gdtr_base: u64,
+    pub gdtr_limit: u32,
+    pub idtr_base: u64,
+    pub idtr_limit: u32,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub dr7: u64,
+    pub rsp: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub ia32_debugctl: u64,
+    pub ia32_pat: u64,
+    pub ia32_efer: u64,
+    pub sysenter_cs: u32,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub activity_state: u32,
+    pub interruptibility_state: u32,
+    pub pending_debug_exceptions: u64,
+    pub vmcs_link_pointer: u64,
+}
+
+impl VmcsGuestState {
+    /// Builds a validated 64-bit IA-32e Ring-0 guest state for an identity-paged guest.
+    pub const fn identity_long_mode_64(
+        caps: &VmxCapabilities,
+        cr3_gpa: u64,
+        gdt_gpa: u64,
+        tss_gpa: u64,
+        rip: u64,
+        rsp: u64,
+    ) -> Result<Self, VmcsValidationError> {
+        let cr0 = match adjust_guest_cr0(
+            CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG,
+            caps.cr0_fixed0,
+            caps.cr0_fixed1,
+            false,
+        ) {
+            Ok(v) => v,
+            Err(_) => return Err(VmcsValidationError::InvalidGuestControlRegister("cr0")),
+        };
+        let cr4 = adjust_vmx_fixed_cr(
+            CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_VMXE,
+            caps.cr4_fixed0,
+            caps.cr4_fixed1,
+        );
+        let state = Self {
+            mode: GuestMode::LongMode64,
+            es: VmcsGuestSegment::data64(0x10),
+            cs: VmcsGuestSegment::code64(0x08),
+            ss: VmcsGuestSegment::data64(0x10),
+            ds: VmcsGuestSegment::data64(0x10),
+            fs: VmcsGuestSegment::data64(0x10),
+            gs: VmcsGuestSegment::data64(0x10),
+            ldtr: VmcsGuestSegment::unusable(),
+            tr: VmcsGuestSegment::busy_tss64(0x18, tss_gpa, 0x67),
+            gdtr_base: gdt_gpa,
+            gdtr_limit: 0x27,
+            idtr_base: 0,
+            idtr_limit: 0,
+            cr0,
+            cr3: cr3_gpa,
+            cr4,
+            dr7: 0x400,
+            rsp,
+            rip,
+            rflags: 0x2,
+            ia32_debugctl: 0,
+            ia32_pat: DEFAULT_GUEST_PAT,
+            ia32_efer: EFER_LME | EFER_LMA,
+            sysenter_cs: 0,
+            sysenter_esp: 0,
+            sysenter_eip: 0,
+            activity_state: 0,
+            interruptibility_state: 0,
+            pending_debug_exceptions: 0,
+            vmcs_link_pointer: VMCS_LINK_POINTER_NONE,
+        };
+        match state.validate(caps) {
+            Ok(()) => Ok(state),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates VMCS guest-state invariants (SDM Vol. 3C Section 27.3.1).
+    pub const fn validate(&self, caps: &VmxCapabilities) -> Result<(), VmcsValidationError> {
+        let relax_pe_pg = matches!(self.mode, GuestMode::UnrestrictedBoot);
+        let eff_cr0_fixed0 = if relax_pe_pg {
+            caps.cr0_fixed0 & !(CR0_PE | CR0_PG)
+        } else {
+            caps.cr0_fixed0
+        };
+        if !validate_vmx_fixed_cr(self.cr0, eff_cr0_fixed0, caps.cr0_fixed1) {
+            return Err(VmcsValidationError::InvalidGuestControlRegister("cr0"));
+        }
+        if (self.cr0 & CR0_PG) != 0 && (self.cr0 & CR0_PE) == 0 {
+            return Err(VmcsValidationError::InvalidGuestControlRegister("cr0"));
+        }
+        if !validate_vmx_fixed_cr(self.cr4, caps.cr4_fixed0, caps.cr4_fixed1) {
+            return Err(VmcsValidationError::InvalidGuestControlRegister("cr4"));
+        }
+        if (self.cr3 & (PAGE_4K - 1)) != 0 || self.cr3 >= MAX_PHYS_ADDR {
+            return Err(VmcsValidationError::InvalidCr3("guest_cr3"));
+        }
+        if matches!(self.mode, GuestMode::LongMode64) {
+            if (self.cr0 & (CR0_PE | CR0_PG)) != (CR0_PE | CR0_PG) {
+                return Err(VmcsValidationError::InvalidGuestControlRegister("cr0"));
+            }
+            if (self.cr4 & CR4_PAE) == 0 {
+                return Err(VmcsValidationError::InvalidGuestControlRegister("cr4"));
+            }
+            if (self.ia32_efer & (EFER_LME | EFER_LMA)) != (EFER_LME | EFER_LMA) {
+                return Err(VmcsValidationError::InvalidGuestEfer);
+            }
+            // CS in IA-32e mode must be usable, present, L=1 (bit 13), D=0 (bit 14).
+            let cs_ar = self.cs.access_rights;
+            if (cs_ar & GUEST_SEG_UNUSABLE) != 0
+                || (cs_ar & (1 << 7)) == 0
+                || (cs_ar & (1 << 13)) == 0
+                || (cs_ar & (1 << 14)) != 0
+            {
+                return Err(VmcsValidationError::InvalidGuestCsAccessRights);
+            }
+            // TR must be usable, present, S=0, Type=0xB (64-bit Busy TSS).
+            let tr_ar = self.tr.access_rights;
+            if (tr_ar & GUEST_SEG_UNUSABLE) != 0
+                || (tr_ar & (1 << 7)) == 0
+                || (tr_ar & (1 << 4)) != 0
+                || (tr_ar & 0xF) != 0xB
+            {
+                return Err(VmcsValidationError::InvalidGuestTrAccessRights);
+            }
+        } else if (self.tr.access_rights & GUEST_SEG_UNUSABLE) != 0 {
+            return Err(VmcsValidationError::InvalidGuestTrAccessRights);
+        }
+
+        // TR selector TI bit (bit 2) must always be 0; LDTR TI bit must be 0 when usable.
+        if (self.tr.selector & (1 << 2)) != 0 {
+            return Err(VmcsValidationError::InvalidGuestSelector("tr"));
+        }
+        if (self.ldtr.access_rights & GUEST_SEG_UNUSABLE) == 0
+            && (self.ldtr.selector & (1 << 2)) != 0
+        {
+            return Err(VmcsValidationError::InvalidGuestSelector("ldtr"));
+        }
+
+        if !is_valid_pat(self.ia32_pat) {
+            return Err(VmcsValidationError::InvalidPat("guest_pat"));
+        }
+        if self.vmcs_link_pointer != VMCS_LINK_POINTER_NONE {
+            return Err(VmcsValidationError::InvalidVmcsLinkPointer);
+        }
+        if (self.rflags & 0x2) == 0 || (self.rflags >> 22) != 0 {
+            return Err(VmcsValidationError::InvalidGuestRflags);
+        }
+        if (self.dr7 >> 32) != 0 {
+            return Err(VmcsValidationError::InvalidGuestDr7);
+        }
+
+        if !is_canonical_addr(self.rip) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_rip"));
+        }
+        if !is_canonical_addr(self.rsp) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_rsp"));
+        }
+        if !is_canonical_addr(self.gdtr_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_gdtr_base"));
+        }
+        if !is_canonical_addr(self.idtr_base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_idtr_base"));
+        }
+        if !is_canonical_addr(self.tr.base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_tr_base"));
+        }
+        if !is_canonical_addr(self.fs.base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_fs_base"));
+        }
+        if !is_canonical_addr(self.gs.base) {
+            return Err(VmcsValidationError::NonCanonicalAddress("guest_gs_base"));
+        }
+        if !is_canonical_addr(self.sysenter_esp) {
+            return Err(VmcsValidationError::NonCanonicalAddress(
+                "guest_sysenter_esp",
+            ));
+        }
+        if !is_canonical_addr(self.sysenter_eip) {
+            return Err(VmcsValidationError::NonCanonicalAddress(
+                "guest_sysenter_eip",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Complete validated VMCS configuration ready to be programmed via `VMWRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcsRunConfig {
+    pub controls: VmcsGuestLayout,
+    pub host: VmcsHostState,
+    pub guest: VmcsGuestState,
+}
+
+impl VmcsRunConfig {
+    /// Validates controls, host state, guest state, and `EPTP` together fail-closed.
+    pub const fn build(
+        caps: &VmxCapabilities,
+        plan_params: VmcsPlanParams,
+        host: VmcsHostState,
+        guest: VmcsGuestState,
+    ) -> Result<Self, VmcsValidationError> {
+        if !is_valid_eptp(plan_params.ept_pointer) {
+            return Err(VmcsValidationError::InvalidEptPointer);
+        }
+        let controls = match VmcsGuestLayout::plan(caps, plan_params) {
+            Ok(c) => c,
+            Err(err) => return Err(VmcsValidationError::UnsupportedCapability(err)),
+        };
+        if let Err(err) = host.validate(caps) {
+            return Err(err);
+        }
+        if let Err(err) = guest.validate(caps) {
+            return Err(err);
+        }
+        Ok(Self {
+            controls,
+            host,
+            guest,
+        })
+    }
+
+    /// Emits the complete deterministic sequence of `(VmcsField, value)` writes required to
+    /// initialize a cleared VMCS prior to `VMLAUNCH`.
+    pub fn field_writes(&self) -> Vec<(VmcsField, u64)> {
+        let mut writes = Vec::with_capacity(80);
+        // Execution, exit, and entry controls
+        writes.push((
+            VmcsField::PinBasedVmExecControls,
+            self.controls.pin_based as u64,
+        ));
+        writes.push((
+            VmcsField::ProcBasedVmExecControls,
+            self.controls.proc_based as u64,
+        ));
+        writes.push((
+            VmcsField::SecondaryProcBasedVmExecControls,
+            self.controls.proc_based2 as u64,
+        ));
+        writes.push((VmcsField::VmExitControls, self.controls.vm_exit as u64));
+        writes.push((VmcsField::VmEntryControls, self.controls.vm_entry as u64));
+        writes.push((VmcsField::ExceptionBitmap, 0));
+        writes.push((VmcsField::PageFaultErrorCodeMask, 0));
+        writes.push((VmcsField::PageFaultErrorCodeMatch, 0));
+        writes.push((VmcsField::Cr3TargetCount, 0));
+        writes.push((VmcsField::VmExitMsrStoreCount, 0));
+        writes.push((VmcsField::VmExitMsrLoadCount, 0));
+        writes.push((VmcsField::VmEntryMsrLoadCount, 0));
+        writes.push((VmcsField::VmEntryIntrInfo, 0));
+        writes.push((VmcsField::EptPointer, self.controls.ept_pointer));
+        if self.controls.vpid != 0 {
+            writes.push((VmcsField::VirtualProcessorId, self.controls.vpid as u64));
+        }
+        writes.push((VmcsField::Cr0GuestHostMask, 0));
+        writes.push((VmcsField::Cr4GuestHostMask, CR4_VMXE));
+        writes.push((VmcsField::Cr0ReadShadow, self.guest.cr0));
+        writes.push((VmcsField::Cr4ReadShadow, self.guest.cr4 & !CR4_VMXE));
+
+        // Host-state area
+        writes.push((VmcsField::HostEsSelector, self.host.es_selector as u64));
+        writes.push((VmcsField::HostCsSelector, self.host.cs_selector as u64));
+        writes.push((VmcsField::HostSsSelector, self.host.ss_selector as u64));
+        writes.push((VmcsField::HostDsSelector, self.host.ds_selector as u64));
+        writes.push((VmcsField::HostFsSelector, self.host.fs_selector as u64));
+        writes.push((VmcsField::HostGsSelector, self.host.gs_selector as u64));
+        writes.push((VmcsField::HostTrSelector, self.host.tr_selector as u64));
+        writes.push((VmcsField::HostCr0, self.host.cr0));
+        writes.push((VmcsField::HostCr3, self.host.cr3));
+        writes.push((VmcsField::HostCr4, self.host.cr4));
+        writes.push((VmcsField::HostFsBase, self.host.fs_base));
+        writes.push((VmcsField::HostGsBase, self.host.gs_base));
+        writes.push((VmcsField::HostTrBase, self.host.tr_base));
+        writes.push((VmcsField::HostGdtrBase, self.host.gdtr_base));
+        writes.push((VmcsField::HostIdtrBase, self.host.idtr_base));
+        writes.push((VmcsField::HostIa32SysenterCs, self.host.sysenter_cs as u64));
+        writes.push((VmcsField::HostIa32SysenterEsp, self.host.sysenter_esp));
+        writes.push((VmcsField::HostIa32SysenterEip, self.host.sysenter_eip));
+        if (self.controls.vm_exit & EXIT_LOAD_IA32_PAT) != 0 {
+            writes.push((VmcsField::HostIa32Pat, self.host.ia32_pat));
+        }
+        if (self.controls.vm_exit & EXIT_LOAD_IA32_EFER) != 0 {
+            writes.push((VmcsField::HostIa32Efer, self.host.ia32_efer));
+        }
+        writes.push((VmcsField::HostRsp, self.host.rsp));
+        writes.push((VmcsField::HostRip, self.host.rip));
+
+        // Guest-state area
+        let push_seg = |out: &mut Vec<(VmcsField, u64)>,
+                        seg: VmcsGuestSegment,
+                        sel: VmcsField,
+                        base: VmcsField,
+                        lim: VmcsField,
+                        ar: VmcsField| {
+            out.push((sel, seg.selector as u64));
+            out.push((base, seg.base));
+            out.push((lim, seg.limit as u64));
+            out.push((ar, seg.access_rights as u64));
+        };
+        push_seg(
+            &mut writes,
+            self.guest.es,
+            VmcsField::GuestEsSelector,
+            VmcsField::GuestEsBase,
+            VmcsField::GuestEsLimit,
+            VmcsField::GuestEsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.cs,
+            VmcsField::GuestCsSelector,
+            VmcsField::GuestCsBase,
+            VmcsField::GuestCsLimit,
+            VmcsField::GuestCsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.ss,
+            VmcsField::GuestSsSelector,
+            VmcsField::GuestSsBase,
+            VmcsField::GuestSsLimit,
+            VmcsField::GuestSsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.ds,
+            VmcsField::GuestDsSelector,
+            VmcsField::GuestDsBase,
+            VmcsField::GuestDsLimit,
+            VmcsField::GuestDsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.fs,
+            VmcsField::GuestFsSelector,
+            VmcsField::GuestFsBase,
+            VmcsField::GuestFsLimit,
+            VmcsField::GuestFsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.gs,
+            VmcsField::GuestGsSelector,
+            VmcsField::GuestGsBase,
+            VmcsField::GuestGsLimit,
+            VmcsField::GuestGsAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.ldtr,
+            VmcsField::GuestLdtrSelector,
+            VmcsField::GuestLdtrBase,
+            VmcsField::GuestLdtrLimit,
+            VmcsField::GuestLdtrAccessRights,
+        );
+        push_seg(
+            &mut writes,
+            self.guest.tr,
+            VmcsField::GuestTrSelector,
+            VmcsField::GuestTrBase,
+            VmcsField::GuestTrLimit,
+            VmcsField::GuestTrAccessRights,
+        );
+        writes.push((VmcsField::GuestGdtrBase, self.guest.gdtr_base));
+        writes.push((VmcsField::GuestGdtrLimit, self.guest.gdtr_limit as u64));
+        writes.push((VmcsField::GuestIdtrBase, self.guest.idtr_base));
+        writes.push((VmcsField::GuestIdtrLimit, self.guest.idtr_limit as u64));
+        writes.push((VmcsField::GuestCr0, self.guest.cr0));
+        writes.push((VmcsField::GuestCr3, self.guest.cr3));
+        writes.push((VmcsField::GuestCr4, self.guest.cr4));
+        writes.push((VmcsField::GuestDr7, self.guest.dr7));
+        writes.push((VmcsField::GuestRsp, self.guest.rsp));
+        writes.push((VmcsField::GuestRip, self.guest.rip));
+        writes.push((VmcsField::GuestRflags, self.guest.rflags));
+        writes.push((VmcsField::GuestIa32Debugctl, self.guest.ia32_debugctl));
+        if (self.controls.vm_entry & ENTRY_LOAD_IA32_PAT) != 0
+            || (self.controls.vm_exit & EXIT_SAVE_IA32_PAT) != 0
+        {
+            writes.push((VmcsField::GuestIa32Pat, self.guest.ia32_pat));
+        }
+        if (self.controls.vm_entry & ENTRY_LOAD_IA32_EFER) != 0
+            || (self.controls.vm_exit & EXIT_SAVE_IA32_EFER) != 0
+        {
+            writes.push((VmcsField::GuestIa32Efer, self.guest.ia32_efer));
+        }
+        writes.push((VmcsField::GuestSysenterCs, self.guest.sysenter_cs as u64));
+        writes.push((VmcsField::GuestSysenterEsp, self.guest.sysenter_esp));
+        writes.push((VmcsField::GuestSysenterEip, self.guest.sysenter_eip));
+        writes.push((
+            VmcsField::GuestActivityState,
+            self.guest.activity_state as u64,
+        ));
+        writes.push((
+            VmcsField::GuestInterruptibilityState,
+            self.guest.interruptibility_state as u64,
+        ));
+        writes.push((
+            VmcsField::GuestPendingDebugExceptions,
+            self.guest.pending_debug_exceptions,
+        ));
+        writes.push((VmcsField::VmcsLinkPointer, self.guest.vmcs_link_pointer));
+        writes
+    }
+}
+
+// ============================================================================
+// 64-Bit Intel VT-x Guest Micro-Program Layout (`POST /vm/vtx_probe`)
+// ============================================================================
+
+/// Size of the isolated guest RAM image used by `POST /vm/vtx_probe` (2 MiB).
+pub const VTX_PROBE_RAM_BYTES: usize = PAGE_2M as usize;
+/// Guest PML4 physical address inside probe RAM.
+pub const VTX_PROBE_PML4_GPA: u64 = 0x0000_1000;
+/// Guest PDPT physical address inside probe RAM.
+pub const VTX_PROBE_PDPT_GPA: u64 = 0x0000_2000;
+/// Guest PD physical address inside probe RAM.
+pub const VTX_PROBE_PD_GPA: u64 = 0x0000_3000;
+/// Guest GDT physical address inside probe RAM.
+pub const VTX_PROBE_GDT_GPA: u64 = 0x0000_4000;
+/// Guest 64-bit TSS physical address inside probe RAM.
+pub const VTX_PROBE_TSS_GPA: u64 = 0x0000_5000;
+/// Entry point GPA for the 64-bit guest micro-program.
+pub const VTX_PROBE_CODE_GPA: u64 = 0x0001_0000;
+/// Initial stack top GPA for the 64-bit guest micro-program.
+pub const VTX_PROBE_STACK_TOP_GPA: u64 = 0x0002_0000;
+/// Expected COM1 I/O port used by the guest micro-program.
+pub const VTX_PROBE_SERIAL_PORT: u16 = 0x03F8;
+/// Expected `VMCALL` hypercall number (`rax`) emitted by the guest micro-program.
+pub const VTX_PROBE_VMCALL_NR: u64 = 1;
+/// Expected `VMCALL` result argument (`rdi`) emitted by the guest micro-program.
+pub const VTX_PROBE_VMCALL_ARG: u64 = 42;
+/// Expected ASCII output emitted by the guest micro-program to `VTX_PROBE_SERIAL_PORT`.
+pub const VTX_PROBE_EXPECTED_IO: &str = "VTX_OK";
+
+/// Verified 64-bit x86-64 guest micro-program executed under Intel VT-x + EPT:
+/// - `xor eax, eax; cpuid`
+/// - `mov dx, 0x03F8` + write `"VTX_OK"` via `out dx, al`
+/// - `mov eax, 1; mov edi, 42; vmcall`
+/// - `hlt; jmp short $-3`
+pub const VTX_PROBE_GUEST_CODE: &[u8] = &[
+    0x31, 0xC0, // xor eax, eax
+    0x0F, 0xA2, // cpuid
+    0x66, 0xBA, 0xF8, 0x03, // mov dx, 0x03F8
+    0xB0, b'V', 0xEE, // mov al, 'V'; out dx, al
+    0xB0, b'T', 0xEE, // mov al, 'T'; out dx, al
+    0xB0, b'X', 0xEE, // mov al, 'X'; out dx, al
+    0xB0, b'_', 0xEE, // mov al, '_'; out dx, al
+    0xB0, b'O', 0xEE, // mov al, 'O'; out dx, al
+    0xB0, b'K', 0xEE, // mov al, 'K'; out dx, al
+    0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0xBF, 0x2A, 0x00, 0x00, 0x00, // mov edi, 42
+    0x0F, 0x01, 0xC1, // vmcall
+    0xF4, // hlt
+    0xEB, 0xFD, // jmp short -3 (back to hlt)
+];
+
+/// Populates a 2 MiB guest RAM buffer with 4-level identity page tables (`0..2 MiB`),
+/// 64-bit GDT + Busy TSS, and [`VTX_PROBE_GUEST_CODE`].
+pub fn populate_vtx_probe_guest_ram(buf: &mut [u8]) -> Result<(), EptError> {
+    if buf.len() < VTX_PROBE_RAM_BYTES {
+        return Err(EptError::ZeroLength);
+    }
+    buf[..VTX_PROBE_RAM_BYTES].fill(0);
+
+    let write_u64 = |mem: &mut [u8], off: u64, val: u64| {
+        let idx = off as usize;
+        mem[idx..idx + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    // 4-level guest page tables identity-mapping [0, 2 MiB) via one 2 MiB leaf PDE.
+    // Flags: Present (bit 0) | Writable (bit 1) = 0x3; 2 MiB leaf adds PS (bit 7) = 0x83.
+    write_u64(buf, VTX_PROBE_PML4_GPA, VTX_PROBE_PDPT_GPA | 0x3);
+    write_u64(buf, VTX_PROBE_PDPT_GPA, VTX_PROBE_PD_GPA | 0x3);
+    write_u64(buf, VTX_PROBE_PD_GPA, 0x83);
+
+    // 64-bit guest GDT: Null (0x00), Code64 (0x08), Data64 (0x10), 64-bit Busy TSS (0x18..0x20).
+    let tss_limit = 0x67u64;
+    let tss_low = (tss_limit & 0xFFFF)
+        | ((VTX_PROBE_TSS_GPA & 0x00FF_FFFF) << 16)
+        | (0x8Bu64 << 40) // Present, DPL=0, 64-bit Busy TSS
+        | (((tss_limit >> 16) & 0xF) << 48)
+        | (((VTX_PROBE_TSS_GPA >> 24) & 0xFF) << 56);
+    let tss_high = VTX_PROBE_TSS_GPA >> 32;
+    write_u64(buf, VTX_PROBE_GDT_GPA, 0);
+    write_u64(buf, VTX_PROBE_GDT_GPA + 8, 0x00AF_9B00_0000_FFFF);
+    write_u64(buf, VTX_PROBE_GDT_GPA + 16, 0x00CF_9300_0000_FFFF);
+    write_u64(buf, VTX_PROBE_GDT_GPA + 24, tss_low);
+    write_u64(buf, VTX_PROBE_GDT_GPA + 32, tss_high);
+
+    // 64-bit guest TSS: set I/O map base offset at byte 102..104 to 0x68 (no bitmap).
+    let tss_off = VTX_PROBE_TSS_GPA as usize;
+    buf[tss_off + 102..tss_off + 104].copy_from_slice(&0x0068u16.to_le_bytes());
+
+    // Copy verified 64-bit guest micro-program into code page.
+    let code_off = VTX_PROBE_CODE_GPA as usize;
+    buf[code_off..code_off + VTX_PROBE_GUEST_CODE.len()].copy_from_slice(VTX_PROBE_GUEST_CODE);
+    Ok(())
 }

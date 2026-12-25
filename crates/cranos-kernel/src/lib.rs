@@ -84,6 +84,7 @@ mod memory_check;
 mod model_loader;
 mod model_stream;
 mod net;
+mod net_driver_sdk;
 mod net_tasks;
 mod npt;
 mod ntfs;

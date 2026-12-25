@@ -9,6 +9,7 @@ mod app_installer;
 mod app_registry;
 mod audio;
 mod battery;
+mod battery_power_policy;
 mod blk_channel;
 mod block;
 mod boot_budget;

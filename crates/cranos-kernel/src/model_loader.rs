@@ -813,19 +813,7 @@ impl ActiveModelLoad {
                         }
                     };
                     kprintln!("[llm] shared graphics card attach complete: ready={ready}");
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.gpu_ready = ready;
-                        s.gpu_status =
-                            crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
-                        if !ready {
-                            s.desktop.show_toast(
-                                cranos_runtime::user_message::gpu_busy_notice(),
-                                cpu::now_nanos(),
-                            );
-                        }
-                        s.notify();
-                    }
+                    update_shared_card_status(shared, ready);
                     self.enter_disk_stream(idx, model, task, shared, session);
                     redraw = true;
                 } else {
@@ -1314,17 +1302,7 @@ impl ActiveModelLoad {
                             return;
                         }
                         let ready = crate::nvgpu_exec::is_shared_compute_ready();
-                        let mut s = shared.borrow_mut();
-                        s.gpu_ready = ready;
-                        s.gpu_status =
-                            crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
-                        if !ready {
-                            s.desktop.show_toast(
-                                cranos_runtime::user_message::gpu_busy_notice(),
-                                cpu::now_nanos(),
-                            );
-                        }
-                        s.notify();
+                        update_shared_card_status(shared, ready);
                         self.enter_disk_stream(idx, model, task, shared, session);
                         return;
                     }
@@ -1655,6 +1633,21 @@ impl ActiveModelLoad {
             client.answer_status("500 Internal Server Error", &body);
         }
     }
+}
+
+// Disk streaming borrows the same UI for both progress and error reporting.
+// Finish the card update here before either attach path starts the stream.
+fn update_shared_card_status(shared: &RefCell<UiShared>, ready: bool) {
+    let mut s = shared.borrow_mut();
+    s.gpu_ready = ready;
+    s.gpu_status = crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
+    if !ready {
+        s.desktop.show_toast(
+            cranos_runtime::user_message::gpu_busy_notice(),
+            cpu::now_nanos(),
+        );
+    }
+    s.notify();
 }
 
 fn resolve_model_selector(

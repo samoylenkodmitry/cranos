@@ -25,8 +25,8 @@ use cranos_llm::{
     Qwen4Mixer, Qwen4MoeScratch,
 };
 use cranos_runtime::vram_layout::{
-    CacheLimit, ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
-    shared_cache_limit_mib,
+    CacheLimit, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase, GpuStateResetState,
+    ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB, shared_cache_limit_mib,
 };
 
 use crate::cpu;
@@ -1403,6 +1403,8 @@ struct NvGpuQwen4 {
     moe_host: Vec<f32>,
     // In-flight resumable forward batch yielding Core 0 between layer windows.
     active_batch: Option<Qwen4BatchJob>,
+    // In-flight chunked GPU state reset yielding Core 0 between 4 MiB VRAM zeroing slices.
+    pending_reset: Option<GpuStateResetState>,
     // One-shot diagnostic flag recording requested vs actual SMP worker count on first CPU miss.
     logged_cpu_workers: bool,
 }
@@ -1451,7 +1453,9 @@ pub fn reconcile_shared_vram_budget() {
     let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
         return;
     };
-    if g.active_batch.as_ref().is_some_and(|job| !job.progress.can_reconcile_vram()) {
+    if g.active_batch.as_ref().is_some_and(|job| !job.progress.can_reconcile_vram())
+        || g.pending_reset.is_some()
+    {
         return;
     }
     if vc == g.last_venus_clients {
@@ -1722,7 +1726,43 @@ pub(crate) fn clear_active_for_reupload() {
     }
 }
 
-pub fn reset_state() {
+fn step_reset_state_inner(
+    m: &mut NvGpuQwen4,
+    st: &mut ComputeState,
+    reset: &mut GpuStateResetState,
+    tick_t0: u64,
+    budget_ns: u64,
+) -> Result<bool, String> {
+    if matches!(reset.phase(), GpuStateResetPhase::FlushPending) {
+        m.cache.flush_pending(st);
+        reset.finish_flush();
+        if reset.should_yield_after_chunk(cpu::now_nanos().saturating_sub(tick_t0), budget_ns) {
+            return Ok(false);
+        }
+    }
+    let primary_va = m.state_slab_va;
+    let drafter_va = m.dflash.as_ref().map_or(0, |df| df.kv_slab_range().0);
+    while let Some(slice) = reset.next_zero_slice() {
+        let base_va = if slice.is_drafter {
+            drafter_va
+        } else {
+            primary_va
+        };
+        if base_va != 0 {
+            st.zero_vram_range(base_va + slice.offset as u64, slice.len)?;
+        }
+        reset.advance_zero(slice.len);
+        if reset.should_yield_after_chunk(cpu::now_nanos().saturating_sub(tick_t0), budget_ns) {
+            return Ok(false);
+        }
+    }
+    Ok(reset.is_done())
+}
+
+/// Arms an asynchronous, frame-budgeted GPU state reset in O(1) without stalling Core 0.
+/// Repeated calls coalesce into a single reset; the VRAM zeroing drains incrementally via
+/// [`step_reset_state`] (and is enforced before any [`step_forward_batch`] executes).
+pub fn request_reset_state() {
     if let Some(m) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() } {
         m.active_batch = None;
         m.token_history.clear();
@@ -1731,21 +1771,59 @@ pub fn reset_state() {
         if let Some(mtp) = m.mtp.as_mut() {
             mtp.reset();
         }
-        let va = m.state_slab_va;
-        let len = m.state_slab_bytes;
-        let _ = nvgpu_exec::with_compute(|st| {
-            m.cache.flush_pending(st);
-            st.zero_vram_range(va, len)?;
-            if let Some(df) = m.dflash.as_mut() {
-                df.reset_state(st)?;
-            }
-            Ok(())
-        });
+        let drafter_bytes = if let Some(df) = m.dflash.as_mut() {
+            df.reset_host_cursors();
+            df.kv_slab_range().1
+        } else {
+            0
+        };
+        m.pending_reset = Some(GpuStateResetState::new(
+            m.state_slab_bytes,
+            drafter_bytes,
+            GPU_STATE_RESET_CHUNK_BYTES,
+        ));
     }
 }
 
-/// Aborts any in-flight resumable GPU forward batch. Returns `true` if a committing batch had
-/// already mutated GPU recurrent/KV state and the GPU state slab was reset to keep KV consistent.
+/// Returns `true` while a chunked GPU state reset is waiting to finish zeroing VRAM slabs.
+pub fn has_pending_reset() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(ACTIVE_Q4))
+            .as_ref()
+            .is_some_and(|m| m.pending_reset.is_some())
+    }
+}
+
+/// Advances any pending GPU state reset for up to `budget_ns` nanoseconds, releasing
+/// `nvgpu_exec::with_compute` cleanly on yield. Returns `Ok(true)` once reset is complete.
+pub fn step_reset_state(budget_ns: u64) -> Result<bool, String> {
+    let Some(m) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
+        return Ok(true);
+    };
+    let Some(mut reset) = m.pending_reset.take() else {
+        return Ok(true);
+    };
+    let tick_t0 = cpu::now_nanos();
+    let res = nvgpu_exec::with_compute(|st| {
+        step_reset_state_inner(m, st, &mut reset, tick_t0, budget_ns)
+    });
+    match res {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            m.pending_reset = Some(reset);
+            Ok(false)
+        }
+        Err(e) => {
+            if !nvgpu_exec::is_shared_compute_lost() {
+                m.pending_reset = Some(reset);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Aborts any in-flight resumable GPU forward batch without blocking Core 0. Returns `true` if a
+/// committing batch had already mutated GPU recurrent/KV state and a chunked state reset was armed.
 pub fn abort_active_batch() -> bool {
     let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
         return false;
@@ -1755,7 +1833,7 @@ pub fn abort_active_batch() -> bool {
     };
     let outcome = job.progress.abort();
     if outcome.requires_gpu_state_reset {
-        reset_state();
+        request_reset_state();
         true
     } else {
         g.token_history.truncate(job.pos0);
@@ -3899,6 +3977,7 @@ impl Qwen4UploadJob {
             cur_host: vec![0.0; MAX_BATCH * dim],
             moe_host: vec![0.0; MAX_BATCH * dim],
             active_batch: None,
+            pending_reset: None,
             logged_cpu_workers: false,
         };
         eng.select_graph(st, 1, true, HeadMode::All, false)?;
@@ -4396,6 +4475,21 @@ pub fn step_forward_batch(
     let bt_u = b_tok as u32;
 
     let step_res = nvgpu_exec::with_compute(|st| {
+        if let Some(mut reset) = g.pending_reset.take() {
+            match step_reset_state_inner(g, st, &mut reset, tick_t0, budget_ns) {
+                Ok(true) => {}
+                Ok(false) => {
+                    g.pending_reset = Some(reset);
+                    return Ok(ForwardStep::Pending);
+                }
+                Err(e) => {
+                    if !nvgpu_exec::is_shared_compute_lost() {
+                        g.pending_reset = Some(reset);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         if matches!(job.progress.phase(), ResumableBatchPhase::PrepareGraph) {
             let t_patch = cpu::now_nanos();
             if st.is_shared_card() {
@@ -4791,6 +4885,8 @@ pub fn step_forward_batch(
                     if !g.logged_cpu_workers {
                         g.logged_cpu_workers = true;
                         let req = runner.worker_count();
+                        let snap = crate::smp::parallel_worker_snapshot();
+                        let pwr = crate::power::snapshot();
                         let actual = AtomicUsize::new(0);
                         runner.run_parallel(&|wid, total| {
                             if wid == 0 {
@@ -4798,9 +4894,14 @@ pub fn step_forward_batch(
                             }
                         });
                         kprintln!(
-                            "[nvgpu-qwen4] cpu miss worker pool: requested={} actual={} b_tok={} miss_cnt={}",
+                            "[nvgpu-qwen4] cpu miss worker pool: requested={} unreserved={} actual={} phys={} reserved_mask={:#x} cpu_c={} cpu_mhz={} b_tok={} miss_cnt={}",
                             req,
+                            snap.unreserved_cores,
                             actual.load(Ordering::Relaxed),
+                            snap.phys_cores,
+                            snap.reserved_mask,
+                            pwr.temp_c.unwrap_or(0),
+                            pwr.pstate_mhz,
                             b_tok,
                             miss_cnt,
                         );
@@ -5004,7 +5105,7 @@ pub fn step_forward_batch(
         }
         Err(err) => {
             if job.progress.abort().requires_gpu_state_reset && !nvgpu_exec::is_shared_compute_lost() {
-                reset_state();
+                request_reset_state();
             } else {
                 g.token_history.truncate(job.pos0);
                 if !job.commit {

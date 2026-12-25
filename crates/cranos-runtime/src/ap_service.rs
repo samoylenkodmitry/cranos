@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Production atomic synchronization state machines shared by the dedicated AP
 //! GPU-service micro-VM (`smp.rs`, `svm_mmio.rs`) and its host integration tests.
 //!
@@ -290,5 +292,98 @@ impl DedicatedApGate {
 impl Default for DedicatedApGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Sentinel rank indicating a physical CPU slot does not participate in the current
+/// `smp::parallel_run` dispatch (reserved for a dedicated VM or above `max_workers`).
+pub const UNASSIGNED_WORKER_RANK: u8 = u8::MAX;
+
+/// Maximum number of physical CPU slots tracked by a `u64` reservation bitmask.
+pub const MAX_SPARSE_SLOTS: usize = 64;
+
+const PACKED_EPOCH_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+/// Deterministic dense worker-rank assignment across non-contiguous free physical cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseDispatchPlan {
+    /// Total participating workers (`1..=max_workers`), always including BSP (`slot 0 -> wid 0`).
+    pub worker_count: usize,
+    /// Bitmask of participating AP slots (`bit s` set for `s in 1..64` iff slot `s` runs work).
+    pub ap_slot_mask: u64,
+    /// Per-slot dense worker ID (`0..worker_count`), or [`UNASSIGNED_WORKER_RANK`] if excluded.
+    pub slot_ranks: [u8; MAX_SPARSE_SLOTS],
+}
+
+/// Plans dense worker ranks `0..worker_count` across BSP (`slot 0`) and every unreserved physical
+/// AP core (`1..phys_cores`), skipping arbitrary sparse holes in `reserved_ap_mask`.
+///
+/// Must be called fresh from live `DedicatedApGate::is_reserved()` state on every `parallel_run`
+/// dispatch so dynamic VM reservations and releases take effect immediately.
+pub fn plan_sparse_parallel_workers(
+    phys_cores: usize,
+    max_workers: usize,
+    reserved_ap_mask: u64,
+) -> SparseDispatchPlan {
+    let phys = phys_cores.clamp(1, MAX_SPARSE_SLOTS);
+    let limit = max_workers.clamp(1, phys);
+    let mut slot_ranks = [UNASSIGNED_WORKER_RANK; MAX_SPARSE_SLOTS];
+    slot_ranks[0] = 0;
+    let mut worker_count = 1usize;
+    let mut ap_slot_mask = 0u64;
+
+    for (slot, rank_dst) in slot_ranks.iter_mut().enumerate().take(phys).skip(1) {
+        if worker_count >= limit {
+            break;
+        }
+        let bit = 1u64 << slot;
+        if (reserved_ap_mask & bit) == 0 {
+            *rank_dst = worker_count as u8;
+            ap_slot_mask |= bit;
+            worker_count += 1;
+        }
+    }
+
+    SparseDispatchPlan {
+        worker_count,
+        ap_slot_mask,
+        slot_ranks,
+    }
+}
+
+/// Packs `(epoch, rank)` into one `u64` word (`(epoch << 8) | rank`) for atomic per-slot
+/// publication before `DISPATCH.epoch` advances.
+#[inline]
+pub const fn pack_slot_assignment(epoch: u64, rank: u8) -> u64 {
+    ((epoch & PACKED_EPOCH_MASK) << 8) | (rank as u64)
+}
+
+/// Unpacks `(epoch, rank)` from a word created by [`pack_slot_assignment`].
+#[inline]
+pub const fn unpack_slot_assignment(packed: u64) -> (u64, u8) {
+    (packed >> 8, (packed & 0xFF) as u8)
+}
+
+/// Resolves an AP's worker rank for `seen_epoch` from its atomically loaded packed slot word.
+///
+/// Returns `Some(rank)` **only** when the packed epoch matches `seen_epoch` exactly, `rank` is
+/// not [`UNASSIGNED_WORKER_RANK`], and `1 <= rank < active_workers`. This prevents a delayed idle
+/// AP that observed epoch `N` from executing epoch `N + 1`'s newly published rank twice or
+/// running on non-work epoch bumps (such as `start_dedicated_aps` or `suspend_aps`).
+#[inline]
+pub const fn resolve_slot_assignment(
+    seen_epoch: u64,
+    packed: u64,
+    active_workers: usize,
+) -> Option<usize> {
+    let (assigned_epoch, rank) = unpack_slot_assignment(packed);
+    if assigned_epoch != (seen_epoch & PACKED_EPOCH_MASK) || rank == UNASSIGNED_WORKER_RANK {
+        return None;
+    }
+    let r = rank as usize;
+    if r > 0 && r < active_workers {
+        Some(r)
+    } else {
+        None
     }
 }

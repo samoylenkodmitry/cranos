@@ -612,17 +612,23 @@ impl Screen {
 
     fn old_ends(&mut self, end: Older, now_ns: u64) {
         self.old_runs = false;
-        if end != Older::Wrong {
-            self.old = (0, 0);
-        }
         match end {
-            Older::Opened => self.turn(None, ""),
+            Older::Opened => {
+                self.old = (0, 0);
+                self.turn(None, "");
+            }
             Older::Wrong => {
                 self.old.1 = now_ns.saturating_add(wait_ns(self.old.0));
                 self.message = "This password opens no saved memory.";
             }
-            Older::NotWritten => self.message = "The boot disk took no change of the keys. Try again, or cancel.",
+            // The password was right.
+            Older::NotWritten => {
+                self.old.0 -= 1;
+                self.message = "The boot disk took no change of the keys. Try again, or cancel.";
+            }
+            // Nobody checked the password.
             Older::Locked => {
+                self.old.0 -= 1;
                 self.message = "CranOS needs the present password first. Cancel, lock the screen and unlock it.";
             }
         }

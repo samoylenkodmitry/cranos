@@ -92,8 +92,8 @@ fn the_text_names_the_programs_and_what_can_help() {
     let gone = |name| Kept { has_password: false, ..kept(name) };
     let unknown = || Kept { label: None, ..kept("x") };
     assert_eq!(names([kept("a")].iter()), "A");
-    assert_eq!(names([kept("a"), unknown(), kept("b")].iter()), "A, B and a program that is not installed");
-    assert_eq!(names([unknown(), unknown()].iter()), "2 programs that are not installed");
+    assert_eq!(names([kept("a"), unknown(), kept("b")].iter()), "A, B and a program that CranOS does not know");
+    assert_eq!(names([unknown(), unknown()].iter()), "2 programs that CranOS does not know");
     let many: Vec<Kept> = ["a", "b", "c", "d", "e"].map(kept).into();
     assert_eq!(names(many.iter()), "A, B, C, D and 1 more program");
 

@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 pub struct Kept {
     /// The name of the copy.
     pub name: String,
-    /// The name for a person. `None`: the program is not installed any more.
+    /// The name for a person. `None`: the program is not installed any more, or CranOS cannot read the list.
     pub label: Option<String>,
     /// A password from before opens the copy.
     pub has_password: bool,
@@ -151,8 +151,8 @@ pub fn names<'a>(programs: impl Iterator<Item = &'a Kept>) -> String {
     }
     match unknown.len() {
         0 => {}
-        1 => parts.push("a program that is not installed".into()),
-        count => parts.push(format!("{count} programs that are not installed")),
+        1 => parts.push("a program that CranOS does not know".into()),
+        count => parts.push(format!("{count} programs that CranOS does not know")),
     }
     let last = parts.pop().unwrap_or_default();
     if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) }

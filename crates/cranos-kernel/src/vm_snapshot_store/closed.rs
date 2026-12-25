@@ -31,16 +31,17 @@ fn open_store<T>(number: u64, act: impl FnOnce(&mut StoreBacking) -> T) -> Optio
     ensure_store_open(&mut guard).filter(|store| store.number == number).map(act)
 }
 
-/// The number of the main key of a copy. `None`: the copy lies open, or the disk does not give its start.
-async fn key_id(number: u64, slot: &SnapshotStoreSlot) -> Option<Id> {
+/// The number of the main key of a copy. `Ok(None)`: the copy lies open. An error says that the disk does not give its
+/// start.
+async fn key_id(number: u64, slot: &SnapshotStoreSlot) -> Result<Option<Id>, ()> {
     // After a fault one more read shows if the disk has it. The start of a program does the same.
     for _ in 0..2 {
-        let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX))?.ok()?;
+        let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX)).and_then(Result::ok).ok_or(())?;
         if let Ok(head) = run(job).await.1 {
-            return sealed::key_id(&head);
+            return Ok(sealed::key_id(&head));
         }
     }
-    None
+    Err(())
 }
 
 /// Finds the copies without a key before the first change of the store. The copies of a person stay, see
@@ -56,10 +57,12 @@ pub(super) async fn look(number: u64) {
         (!store.looked).then(|| slots.cloned().collect::<Vec<_>>())
     };
     let Some(slots) = open_store(number, programs).flatten() else { return };
-    let mut copies = Vec::new();
+    let (mut copies, mut has_unread) = (Vec::new(), false);
     for slot in slots {
-        if let Some(id) = key_id(number, &slot).await {
-            copies.push((slot, id));
+        match key_id(number, &slot).await {
+            Ok(Some(id)) => copies.push((slot, id)),
+            Ok(None) => {}
+            Err(()) => has_unread = true,
         }
     }
     // A key can come during the reads. Nothing waits from here on.
@@ -69,6 +72,7 @@ pub(super) async fn look(number: u64) {
         if core::mem::replace(&mut store.looked, true) {
             return false;
         }
+        store.has_unread = has_unread;
         let mut removed = false;
         for (slot, id, found) in without {
             let key = slot.app_key.clone();
@@ -132,8 +136,15 @@ pub fn without_key() -> Option<Vec<(String, bool)>> {
     Some(copies_without_key()?.into_iter().map(|(name, id)| (name, store_key::is_behind_old(&id))).collect())
 }
 
+/// The numbers of the keys that a copy still needs. `None`: CranOS does not know them, or the disk did not give the
+/// start of each copy.
+pub fn needed_keys() -> Option<Vec<Id>> {
+    let is_known = STORE.lock().as_ref().is_some_and(|store| !store.has_unread);
+    Some(copies_without_key().filter(|_| is_known)?.into_iter().map(|copy| copy.1).collect())
+}
+
 /// The names of these copies and the numbers of their keys.
-pub fn copies_without_key() -> Option<Vec<(String, Id)>> {
+fn copies_without_key() -> Option<Vec<(String, Id)>> {
     let store = STORE.lock();
     let store = store.as_ref().filter(|store| store.looked)?;
     let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
@@ -154,7 +165,7 @@ pub async fn key_comes(app_key: &str) -> Result<(), String> {
         store.and_then(|store| Some((store.number, store.index.slots.iter().find(|slot| slot.app_key == app_key)?.clone())))
     };
     let Some((number, slot)) = copy else { return Ok(()) };
-    let Some(id) = key_id(number, &slot).await else { return Ok(()) };
+    let Ok(Some(id)) = key_id(number, &slot).await else { return Ok(()) };
     let limit = now_nanos() + KEY_WAIT_NS;
     let mut tried = false;
     loop {

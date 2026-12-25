@@ -254,12 +254,12 @@ fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
 pub fn step() -> bool {
     let mut writes = WRITES.lock();
     if writes.is_none() {
-        let copies = FORGET.load(Ordering::Acquire).then(crate::vm_snapshot_store::copies_without_key).flatten();
+        let needed = FORGET.load(Ordering::Acquire).then(crate::vm_snapshot_store::needed_keys).flatten();
         let mut keys = KEYS.lock();
         let forget = |keys: &mut Keys| {
-            let copies = copies.filter(|_| keys.is_ready())?;
+            let needed = needed.filter(|_| keys.is_ready())?;
             FORGET.store(false, Ordering::Release);
-            keys.forget_old(|id| copies.iter().any(|copy| copy.1 == *id))
+            keys.forget_old(|id| needed.contains(id))
         };
         let new = keys.step(&pal::fill_random).or_else(|| forget(&mut keys));
         *writes = new.map(|new| Box::pin(bring(new)) as Writes);

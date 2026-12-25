@@ -1009,9 +1009,9 @@ mod store_key {
 
     /// The person deleted the copies behind an older password. Returns false when no door is left for one.
     pub fn forget_old() -> bool {
-        let copies = super::vm_snapshot_store::copies_without_key().unwrap();
+        let Some(needed) = super::vm_snapshot_store::needed_keys() else { return false };
         let mut computer = computer();
-        let writes = computer.keys.forget_old(|id| copies.iter().any(|copy| copy.1 == *id));
+        let writes = computer.keys.forget_old(|id| needed.contains(id));
         let is_there = writes.is_some();
         writes.into_iter().for_each(|writes| computer.bring(writes));
         is_there
@@ -3951,6 +3951,26 @@ fn a_deletion_takes_the_copies_and_the_door_away() {
             assert_eq!((load("mine"), load("new")), (Some(6), Some(7)));
         }
     }
+}
+
+/// The disk does not give the start of one copy. This copy can still need the password from before.
+#[test]
+fn a_deletion_leaves_the_door_for_a_copy_that_nobody_can_read_now() {
+    let _lock = boot();
+    old_password("");
+    start_computer();
+    disk().broken = vec![START + slot("mine").offset];
+    idle(30);
+    while pass() {}
+    assert_eq!(without_key(), [("other".to_string(), true)]);
+    assert!(delete_slot("other"));
+    while pass() {}
+    assert!(!store_key::forget_old());
+    disk().broken.clear();
+    start_again("");
+    assert_eq!(without_key(), [("mine".to_string(), true)]);
+    assert!(store_key::type_old(PASSWORD));
+    assert_eq!(load("mine"), Some(9));
 }
 
 /// The person starts one program new. The other one waits for its password.

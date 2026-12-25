@@ -891,6 +891,25 @@ fn a_wrong_password_from_before_changes_nothing_and_waits_like_the_lock() {
     }
 }
 
+/// Without the keys of the present password nobody checks a guess. It neither counts nor makes the next guesses free.
+#[test]
+fn a_guess_without_a_check_does_not_change_the_count() {
+    let (files, _, _) = two_old_doors(NEW);
+    let mut computer = Computer::start_and_unlock(&files, NEW);
+    let mut closed = Computer::start(&computer.files()).hands.keys;
+    for _ in 0..lock::FREE_ATTEMPTS {
+        std::mem::swap(&mut computer.hands.keys, &mut closed);
+        for _ in 0..3 {
+            assert!(!computer.type_old("a"));
+            assert!(computer.screen.view(0).message.contains("present password first"));
+        }
+        std::mem::swap(&mut computer.hands.keys, &mut closed);
+        assert!(!computer.type_old("a"));
+    }
+    assert!(!computer.type_old(OLD));
+    assert!(computer.screen.view(0).message.contains("Try again in 30 seconds"));
+}
+
 #[test]
 fn a_power_cut_keeps_the_door_of_a_password_from_before() {
     for present in ["", NEW] {

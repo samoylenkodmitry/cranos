@@ -52,7 +52,7 @@ pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
-pub use closed::{copies_without_key, key_comes, look_again, look_now, without_key};
+pub use closed::{key_comes, look_again, look_now, needed_keys, without_key};
 use load::{Fault, Load};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
@@ -75,6 +75,8 @@ struct StoreBacking {
     saved: u64,
     /// CranOS knows the copies without a key, see [`closed::look`].
     looked: bool,
+    /// The disk did not give the start of a copy to [`closed::look`].
+    has_unread: bool,
     /// A person can still have a password from before for these copies. The number belongs to the main key.
     without_key: Vec<(SnapshotStoreSlot, Id)>,
     /// The places of the copies in the index on the disk.
@@ -334,6 +336,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         changes: 0,
         saved: 0,
         looked: false,
+        has_unread: false,
         without_key: Vec::new(),
         named: Vec::new(),
         left: Vec::new(),

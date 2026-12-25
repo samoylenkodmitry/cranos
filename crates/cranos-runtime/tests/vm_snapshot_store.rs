@@ -2995,7 +2995,7 @@ fn slot(key: &str) -> SnapshotStoreSlot {
     entries().into_iter().find(|slot| slot.app_key == key).unwrap()
 }
 
-/// CranOS does all its work without a person. No free block has old memory after it.
+/// CranOS does all its work without a person.
 fn all_closed(at: &str) {
     for turn in 0.. {
         idle(1);
@@ -3004,6 +3004,10 @@ fn all_closed(at: &str) {
         }
         assert!(turn < 1000, "{at}: the work does not end");
     }
+}
+
+/// No free block has memory after the work, also no encrypted one.
+fn check_free_blocks(at: &str) {
     disk().flush();
     check_free_blocks_are_zero(at);
 }
@@ -3013,6 +3017,15 @@ const EARLY: [(&str, u8, usize); 3] = [("early", 7, 3), ("sparse", SPARSE, 1), (
 
 fn save_early() {
     EARLY.iter().for_each(|&(key, fill, chunks)| save_large(key, fill, chunks).unwrap());
+}
+
+/// The computer has older copies and gets a password. The work on them begins with the next pass.
+fn first_password() {
+    save_early();
+    while !vm_snapshot_store::prefetch_is_done() {
+        idle(1);
+    }
+    store_key::change("", PASSWORD);
 }
 
 fn check_early(at: &str) {
@@ -3040,6 +3053,7 @@ fn the_first_password_also_closes_the_older_copies() {
     let order = entries();
     store_key::change("", PASSWORD);
     all_closed("the first password");
+    check_free_blocks("the first password");
     assert_eq!((readable_early(), readable(5)), (0, 0));
     check_early("the first password");
     let ages = |slots: &[SnapshotStoreSlot]| -> Vec<_> { slots.iter().map(|s| (s.app_key.clone(), s.generation)).collect() };
@@ -3074,6 +3088,7 @@ fn a_new_password_also_closes_the_copies_with_a_key_that_lay_open() {
     assert!(old.is_some() && key("open").is_none());
     store_key::change("", "tomorrow");
     all_closed("the new password");
+    check_free_blocks("the new password");
     let new = key("early");
     assert!(new.is_some() && new != old, "the copy still has the key that lay open");
     assert!(EARLY.iter().all(|&(name, ..)| key(name) == new) && key("open") == new);
@@ -3129,8 +3144,7 @@ fn a_prepared_program_gives_its_place_to_an_older_copy() {
 fn a_person_goes_before_the_older_copies() {
     for steps in (0..).step_by(4) {
         let _lock = boot();
-        save_early();
-        store_key::change("", PASSWORD);
+        first_password();
         let running = (0..steps).all(|_| pass());
         let at = format!("after {steps} steps");
         // A program starts while its copy moves. The work goes on beside it.
@@ -3150,6 +3164,7 @@ fn a_person_goes_before_the_older_copies() {
         assert_eq!((load("early"), load("later"), load("sparse")), (None, Some(6), Some(SPARSE)), "{at}");
         assert_eq!((readable_early(), readable(6)), (0, 0), "{at}");
         if !running {
+            assert!(steps > 40, "the work ends before its middle");
             break;
         }
         assert!(steps < 1000, "the work does not end");
@@ -3183,8 +3198,7 @@ fn a_damaged_older_copy_stays_and_stops_nothing() {
 fn a_disk_that_takes_no_write_keeps_the_older_copies() {
     for steps in (0..60).step_by(6) {
         let _lock = boot();
-        save_early();
-        store_key::change("", PASSWORD);
+        first_password();
         (0..steps).for_each(|_| _ = pass());
         let now = disk().writes;
         disk().failing_write = now;
@@ -3204,8 +3218,7 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
 fn a_removal_of_the_password_ends_the_work() {
     for steps in (0..60).step_by(6) {
         let _lock = boot();
-        save_early();
-        store_key::change("", PASSWORD);
+        first_password();
         (0..steps).for_each(|_| _ = pass());
         store_key::change(PASSWORD, "");
         work("the removal");
@@ -3248,12 +3261,14 @@ fn a_copy_that_leaves_the_store_loses_its_head() {
 fn a_power_cut_while_older_copies_close_loses_none() {
     let lost: [(&str, fn(usize, usize) -> bool); 3] =
         [("no write", |_, _| false), ("all writes", |_, _| true), ("the last write", |i, len| i + 1 == len)];
-    for (name, kept) in lost {
-        for steps in (1..).step_by(3) {
+    for (begin, (name, kept)) in lost.into_iter().enumerate() {
+        let mut steps = 1 + 2 * begin;
+        loop {
             let _lock = boot();
-            save_early();
-            store_key::change("", PASSWORD);
+            first_password();
             let running = (0..steps).all(|_| pass());
+            // The wipe after the last copy has many equal steps.
+            let next = steps + if vm_snapshot_store::close::open_copies().is_some() { 45 } else { 6 };
             let at = format!("{name} after {steps} steps");
             power_cut(kept);
             store_key::restart();
@@ -3261,11 +3276,14 @@ fn a_power_cut_while_older_copies_close_loses_none() {
             check_early(&at);
             all_closed(&at);
             assert_eq!(readable_early(), 0, "{at}");
+            check_free_blocks(&at);
             check_early(&at);
             if !running {
+                assert!(steps > 40, "the work ends before its middle");
                 break;
             }
             assert!(steps < 1000, "the work does not end");
+            steps = next;
         }
     }
 }

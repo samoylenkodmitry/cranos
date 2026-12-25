@@ -725,9 +725,10 @@ impl SnapshotManifest {
 }
 
 /// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
-/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
-pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
-    if configured_mib == 0 { 0 } else { today_mib }
+/// guest follows the size of CranOS and the memory map of the computer, so each start can change it.
+/// A clone of the common system has the automatic size, also when the person chose a size.
+pub fn kept_size(configured_mib: usize, today_mib: usize, is_common: bool) -> usize {
+    if configured_mib == 0 || is_common { 0 } else { today_mib }
 }
 
 fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {

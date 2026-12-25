@@ -1261,8 +1261,41 @@ static unsigned long long read_uptime(const char *proc_dir) {
 /* launch.sh has started its services before this moment. The first program starts later. */
 static unsigned long long session_began;
 
-/* A process from the message bus gets this time for its first window, in ticks. */
-#define BUS_WINDOW_TICKS 1000ULL
+#define BUS_WINDOW_TICKS 3000ULL /* A process of the message bus gets this time for its first window. */
+#define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a write. */
+
+/* See bus_process_works() in session.sh. */
+static int bus_process_works(const char *proc_dir, const char *number, const struct guest_process *p,
+                             unsigned long long now) {
+    static struct {
+        int process;
+        unsigned long long bytes, changed;
+    } known[32];
+    static unsigned next;
+    char path[640], line[80];
+    unsigned long long bytes = 0, value;
+    int told = 0, process = atoi(number);
+    snprintf(path, sizeof(path), "%s/%s/io", proc_dir, number);
+    FILE *file = fopen(path, "re");
+    while (file && fgets(line, sizeof(line), file)) {
+        if (sscanf(line, "wchar: %llu", &value) == 1 || sscanf(line, "write_bytes: %llu", &value) == 1) {
+            bytes += value;
+            told = 1;
+        }
+    }
+    if (file) fclose(file);
+    if (!told) return 1; /* Linux tells nothing about this process. */
+    unsigned at = 0;
+    while (at < 32 && known[at].process != process) at++;
+    int is_new = at == 32;
+    if (is_new) at = next++ % 32;
+    if (is_new || known[at].bytes != bytes || p->state == 'D') {
+        known[at].process = process;
+        known[at].bytes = bytes;
+        known[at].changed = now;
+    }
+    return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;
+}
 
 /* See any_program_runs() in session.sh. */
 static int any_program_runs(const struct cranos_init_cfg *cfg) {
@@ -1287,7 +1320,7 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
         snprintf(parent_number, sizeof(parent_number), "%d", process.parent);
         if (found && read_process(cfg->proc_dir, parent_number, &parent) >= 0 &&
             strncmp(parent.name, "dbus-", 5) == 0) {
-            found = process.start + BUS_WINDOW_TICKS > now;
+            found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
     }
     closedir(proc);

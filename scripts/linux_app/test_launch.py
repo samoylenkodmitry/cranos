@@ -2658,6 +2658,7 @@ sys.exit(4)
             (root / f"proc/{number}").mkdir(parents=True)
             (root / f"proc/{number}/stat").write_text(
                 f"{number} ({name}) S {parent} {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
+            (root / f"proc/{number}/io").write_text("rchar: 9\nwchar: 100\nwrite_bytes: 0\n", encoding="utf-8")
         (root / "proc").mkdir(exist_ok=True)
         (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
 
@@ -2682,6 +2683,7 @@ sys.exit(4)
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
                 .replace("/proc/uptime", f"{td}/proc/uptime")
+                .replace("/proc/$1/io", f"{td}/proc/$1/io")
                 # The first list of processes is the one of any_program_runs().
                 .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
@@ -2752,14 +2754,24 @@ sys.exit(4)
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
         later, bus = 500008, ("dbus-daemon", 1, 500000)
-        later_empty = f"echo 5100.00 1.00 >/tmp/proc/uptime; {empty}"
+        # A second of the guest takes a tenth of a second. One process writes for a minute.
+        clock = """
+put() { echo "$2" >"$HOME/new" && mv "$HOME/new" "$HOME/proc/$1"; }
+for ((n = 1; n < 250; n++)); do
+    put uptime "$((5000 + n)).00 1.00"
+    [[ ! -d $HOME/proc/702 ]] || ((n > 60)) || put 702/io "wchar: $((n / 5))"
+    [[ ! -d $HOME/proc/702 ]] || ((n != 60)) || echo "last write" >>"$HOME/output"
+    sleep .1
+done"""
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
             ("crash", crashed, (("editor", 1, later),), f"{empty} exit 134"),
             ("clean end", [0, ["bye"]], (("dbus-daemon", 1, later), ("cranos_notify", 1, later)), empty),
             ("a service of launch.sh", [0, ["bye"]], (("sound", 1, 500007),), empty),
-            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", 700, 505000)), later_empty),
-            ("a process of the bus before its first window", stays, (bus, ("terminal", 700, 509500)), later_empty),
+            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", 700, 500050)), empty),
+            ("a process of the bus before its first window", stays, (bus, ("terminal", 700, 500050)), empty),
+            ("a process of the bus that writes without a window", [0, ["bye", "last write"]],
+             (bus, ("settings", 700, 500050), ("files", 700, 500050)), empty),
             ("the program outlives its start script", stays, (("sound", 1, 1), ("editor", 1, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),
@@ -2770,7 +2782,8 @@ sys.exit(4)
                     f"{label} ({runner})",
                     expected,
                     self._prepare_dual_keep_alive(
-                        runner, "exec sleep 25", "2.5" if expected is stays else "20", {"client": client},
+                        runner, clock if bus in others else "exec sleep 25", "2.5" if expected is stays else "20",
+                        {"client": client},
                         others=others,
                     ),
                 ))

@@ -27,13 +27,32 @@ read_uptime() {
 read_uptime
 session_began=$uptime
 
+# The bytes written by a process of the message bus and the time of the last change.
+bus_bytes=() bus_changed=()
+
+# True while the process $1 of the message bus, started at $2, does the work of a program. A program can ask
+# the bus to start the process with the window and end at once, so a young process gets 30 seconds for its
+# window. A process that still writes, for example a copy of files, ends after 10 seconds without a write.
+# $3 is its state: D waits for a disk.
+bus_process_works() {
+    local key value bytes=
+    while read -r key value; do
+        case $key in wchar:|write_bytes:) bytes=$((bytes + value)) ;; esac
+    done 2>/dev/null </proc/$1/io
+    # Linux tells nothing about this process.
+    [[ -n $bytes ]] || return 0
+    if [[ ${bus_bytes[$1]:-} != "$bytes" || $3 == D ]]; then
+        bus_bytes[$1]=$bytes bus_changed[$1]=$uptime
+    fi
+    (( $2 + 3000 > uptime || bus_changed[$1] + 1000 > uptime ))
+}
+
 # True while a process does the work of a program. A start script can end before its program, and a
 # program can leave its process group. The display processes have the group of this script. These
 # processes are services, they stay after the program:
 # - A service of launch.sh is older than this session.
 # - The message bus is the parent of each process that it starts. The caller asks only while no window is
-#   there. But a program can ask the bus to start the process with the window and end at once. So a young
-#   process gets 10 seconds for its window.
+#   there, so such a process is a service when it does no work.
 # - The names belong to services that a program can start itself.
 any_program_runs() {
     local stat line fields pid name uptime names=() found=()
@@ -45,14 +64,16 @@ any_program_runs() {
         names[pid]=${name%)*}
         [[ -O $stat && ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
         (( ${fields[19]:-session_began} >= session_began )) || continue
-        found+=("$pid ${fields[1]} ${fields[19]:-0}")
+        found+=("$pid ${fields[1]} ${fields[19]:-0} ${fields[0]}")
     done 2>/dev/null
     for line in ${found[@]+"${found[@]}"}; do
         fields=($line)
-        [[ ${names[${fields[1]}]:-} != dbus-* ]] || (( fields[2] + 1000 > uptime )) || continue
         case ${names[${fields[0]}]} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
-            *) return 0 ;;
+            *)
+                [[ ${names[${fields[1]}]:-} == dbus-* ]] || return 0
+                ! bus_process_works "${fields[0]}" "${fields[2]}" "${fields[3]}" || return 0
+                ;;
         esac
     done
     return 1

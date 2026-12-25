@@ -3170,6 +3170,29 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
             );
+        } else if method == "POST" && path_base == "/gpu/compile_wgsl" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                match crate::wgpu_custom::compile_wgsl_http_request(path, body_part) {
+                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Err(err) => {
+                        let body = err.to_http_422_json();
+                        self.send_api_http_response(
+                            conn_idx,
+                            err.http_status(),
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/bench_keys" {
             #[cfg(feature = "wgpu-custom")]
             {

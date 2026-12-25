@@ -68,25 +68,29 @@ fn is_due(key: Id) -> bool {
     })
 }
 
-/// The mark in the index after the end of this work. It changes with the main key and with the copies that stay
-/// open, because their blocks become free later.
-pub(super) fn mark() -> Option<u64> {
+/// Asks for the copies that stay open. `None`: CranOS does not know them, or the computer has no password.
+fn ask<T>(question: impl FnOnce(&Id, &[SnapshotStoreSlot]) -> T) -> Option<T> {
     let key = store_key::program_key()?;
     let (number, _) = store_now()?;
     let looked = LOOKED.lock();
     let looked = looked.as_ref().filter(|looked| (looked.number, looked.key) == (number, key))?;
-    let open = looked.open.as_ref()?.iter().map(|slot| (slot.offset, slot.generation)).collect::<Vec<_>>();
-    Some(kept_memory::mark(&format!("closed with {key:02x?} but not {open:?}")))
+    Some(question(&key, looked.open.as_ref()?))
+}
+
+/// The mark in the index after the end of this work. It changes with the main key and with the copies that stay
+/// open, because their blocks become free later.
+pub(super) fn mark() -> Option<u64> {
+    ask(|key, open| {
+        let open: Vec<_> = open.iter().map(|slot| (slot.offset, slot.generation)).collect();
+        kept_memory::mark(&format!("closed with {key:02x?} but not {open:?}"))
+    })
 }
 
 /// The number of copies that a person with the disk can read, although the computer has a password. `None`: CranOS
 /// does not know it yet.
 pub fn open_copies() -> Option<usize> {
-    let key = store_key::program_key()?;
-    if is_due(key) {
-        return None;
-    }
-    LOOKED.lock().as_ref().and_then(|looked| Some(looked.open.as_ref()?.len()))
+    let is_known = !is_due(store_key::program_key()?);
+    ask(|_, open| open.len()).filter(|_| is_known)
 }
 
 /// Does one short step. Returns false when it has nothing to do. The wipe must not run between two steps, because

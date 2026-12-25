@@ -31,6 +31,12 @@ static int note_mount(const char *from, const char *to, const char *fs, unsigned
 /* The test decides when a disk has its data. */
 static int wait_for_disk(int fd);
 #define syncfs wait_for_disk
+/* The test counts the waits for one file and tells the kind of the volume. */
+struct statfs;
+static int wait_for_file(int fd);
+static int tell_volume(int fd, struct statfs *volume);
+#define fsync wait_for_file
+#define fstatfs tell_volume
 /* The test gives the answers of the desktop. */
 static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define vmcall2 ask_desktop
@@ -40,6 +46,8 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #include "storage_svc.c"
 #undef mount
 #undef syncfs
+#undef fsync
+#undef fstatfs
 #undef vmcall2
 #undef syscall
 #undef ioctl
@@ -140,6 +148,37 @@ static mode_t mode_of(const char *path) {
     struct stat st;
     assert(stat(path, &st) == 0);
     return st.st_mode & 07777;
+}
+
+static int file_waits;
+static long volume_kind = EXT4_SUPER_MAGIC;
+static int wait_for_file(int fd) {
+    file_waits++;
+    return fsync(fd);
+}
+static int tell_volume(int fd, struct statfs *volume) {
+    int status = fstatfs(fd, volume);
+    volume->f_type = volume_kind;
+    return status;
+}
+
+/* Only ext4 writes the content of a new file before its new name. */
+static void test_replace_later(void) {
+    const struct { uint32_t flags; long kind; int waits; } cases[] = {
+        {REPLACE_LATER, EXT4_SUPER_MAGIC, 0}, {REPLACE_LATER, MSDOS_SUPER_MAGIC, 2}, {0, EXT4_SUPER_MAGIC, 2}};
+    for (int i = 0; i < 3; i++) {
+        put("parts" HOME "/letter", "old");
+        put("parts" HOME "/.new", "new text");
+        assert(chmod("parts" HOME "/letter", 0600) == 0);
+        file_waits = 0;
+        volume_kind = cases[i].kind;
+        assert(replaces(HOME "/.new", HOME "/letter", cases[i].flags) == 0 && file_waits == cases[i].waits);
+        assert(holds("parts" HOME "/letter", "new text") && mode_of("parts" HOME "/letter") == 0600);
+        assert(access("parts" HOME "/.new", F_OK) != 0);
+    }
+    volume_kind = EXT4_SUPER_MAGIC;
+    assert(unlink("parts" HOME "/letter") == 0);
+    owned.calls = 0;
 }
 
 /* A complete new file becomes the document. The document keeps its owner and its mode. */
@@ -1025,6 +1064,7 @@ int main(void) {
     put("parts/vol0/private/key", "secret");
 
     test_replace();
+    test_replace_later();
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);

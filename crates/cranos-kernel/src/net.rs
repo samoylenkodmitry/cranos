@@ -1195,6 +1195,11 @@ pub enum PendingHttpAction {
     StopStorageService {
         conn_idx: usize,
     },
+    WriteText {
+        conn_idx: usize,
+        path: String,
+        text: String,
+    },
     ZimList {
         conn_idx: usize,
         rescan: bool,
@@ -5030,8 +5035,17 @@ impl NetStack {
                     let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
                     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
                     let dst = v.get("dst").and_then(|x| x.as_str());
-                    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                    match crate::storage_bridge::host_vfs_op(action, path, dst, text.as_bytes()) {
+                    if action == "write" {
+                        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                        self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                        self.pending_http_actions.push(PendingHttpAction::WriteText {
+                            conn_idx,
+                            path: String::from(path),
+                            text: String::from(text),
+                        });
+                        return;
+                    }
+                    match crate::storage_bridge::host_vfs_op(action, path, dst) {
                         Ok(json) => format!("{json}\n"),
                         Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                     }

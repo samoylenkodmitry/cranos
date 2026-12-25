@@ -3270,6 +3270,9 @@ fn kernel_main(
                     }
                     shared.borrow_mut().notify();
                 }
+                net::PendingHttpAction::WriteText { conn_idx, path, text } => {
+                    net_tasks.spawn_http(conn_idx, storage_bridge::write_text(path, text));
+                }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
                     tools_look::http_zim_list(conn_idx, rescan);
                 }

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 import random
+import shutil
 import socket
 import struct
 import threading
@@ -81,6 +82,11 @@ class FaultDisk:
             self.writable = not lost
             self.cache, self.newest = [], {}
         return lost
+
+    def after_power_cut(self, path):
+        """Write the content after a loss of power at this moment to a file. The disk goes on."""
+        with self.lock:
+            shutil.copyfile(self.image.name, path)
 
     def close(self):
         self.server.close()

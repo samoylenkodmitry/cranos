@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cranos_runtime::document::{Document, HIDDEN, Plan, Step, grant_number, grant_place, hidden_start};
+use cranos_runtime::document::{Document, HIDDEN, Plan, Step, beside, grant_number, grant_place, hidden_start};
 use cranos_runtime::unsaved_files::Unsaved;
 use cranos_runtime::vfs_bridge::{
     STATUS_EACCES, STATUS_EEXIST, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT, STATUS_ENOSPC, Vfs2Request,
@@ -438,4 +438,17 @@ fn a_file_has_the_same_address_after_each_start() {
     assert!((1..1 << 53).contains(&number));
     assert_eq!(grant_place(&format!("/grants/{number}/letter.odt")), Some((number, "letter.odt")));
     assert!(cranos_runtime::linux_app::is_safe_grant_open_path(&format!("/grants/{number}/letter.odt")));
+}
+
+#[test]
+fn a_new_text_of_the_desktop_starts_beside_the_file() {
+    let (folder, draft) = beside("/vol0/homes/a b/note.txt", 7).unwrap();
+    assert_eq!(&draft[..folder], "/vol0/homes/a b");
+    // A later session of a document finds this file after a loss of power.
+    assert!(draft[folder + 1..].starts_with(&hidden_start("note.txt")));
+    assert_ne!(beside("/vol0/homes/a b/note.txt", 8).unwrap().1, draft);
+    assert_eq!(beside("/vol0/note.txt", 7).unwrap().0, "/vol0".len());
+    for path in ["/vol0", "/vol0/", "/vol0/homes/", "/vol0/homes/..", "/vol0/.", "note.txt", ""] {
+        assert_eq!(beside(path, 7), None, "{path}");
+    }
 }

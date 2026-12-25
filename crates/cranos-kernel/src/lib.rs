@@ -154,6 +154,7 @@ mod serial;
 mod shader_pack_store;
 mod smp;
 mod smp_selftest;
+mod snapshot_retention_policy;
 mod spare_work;
 mod sticks;
 mod storage_bridge;

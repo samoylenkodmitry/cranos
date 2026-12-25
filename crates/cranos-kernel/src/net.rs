@@ -3070,6 +3070,12 @@ impl NetStack {
                 "500 Internal Server Error"
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "GET" && path_base == "/input/controllers/policy" {
+            let body = crate::controller_input_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/input/controllers/selftest" {
+            let body = crate::controller_input_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/input" {
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {

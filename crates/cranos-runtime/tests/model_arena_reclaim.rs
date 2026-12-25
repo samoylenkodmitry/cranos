@@ -1,6 +1,7 @@
 use cranos_runtime::model_arena_reclaim::{
-    CARD_VA_BASE, CARD_VA_LIMIT, CARD_WINDOW_VA_BASE, ModelArenaReclaimCoordinator,
-    ModelArenaReclaimState, SharedVaKind, SharedVaPartitionTracker, UnloadTimingBreakdown,
+    AsyncReclaimTiming, CARD_VA_BASE, CARD_VA_LIMIT, CARD_WINDOW_VA_BASE, CardLeavePoll,
+    ModelArenaReclaimCoordinator, ModelArenaReclaimState, SharedVaKind, SharedVaPartitionTracker,
+    UnloadTimingBreakdown,
 };
 
 #[test]
@@ -30,14 +31,66 @@ fn async_weights_window_teardown_pins_arena_until_reply_and_blocks_premature_reu
         "guest VMs must never receive weights arena pages before GPU unmap completes"
     );
 
+    // Pending poll must keep the arena pinned without prematurely releasing or marking confirmed.
+    assert_eq!(
+        coord.finish_gpu_teardown(CardLeavePoll::Pending, true),
+        ModelArenaReclaimState::DrainingGpu {
+            weights_window_open: true,
+        }
+    );
+    assert!(coord.is_arena_pinned());
+    assert!(!coord.service_confirmed());
+    assert!(!coord.timed_out());
+
     // Once GPU service confirms CardClose/CardGive AND IOMMU confirms ReadWindow removal,
-    // arena pages become reusable immediately.
-    let done = coord.finish_gpu_teardown(true);
+    // arena pages become reusable immediately and service_confirmed is true.
+    let done = coord.finish_gpu_teardown(CardLeavePoll::Confirmed, true);
     assert_eq!(done, ModelArenaReclaimState::Idle);
     assert!(!coord.is_arena_pinned());
+    assert!(coord.service_confirmed());
+    assert!(!coord.timed_out());
     assert_eq!(coord.pinned_bytes(), 0);
     assert!(coord.can_acquire_model_arena());
     assert!(coord.can_release_pages_to_guests());
+}
+
+#[test]
+fn card_leave_deadline_expiry_distinguished_from_confirmed_service_cleanup() {
+    // Deadline expires before CardClose confirmation, but hardware IOMMU closed the ReadWindow.
+    // Weights are hardware-protected, yet service_confirmed MUST be false and timed_out true.
+    let mut coord = ModelArenaReclaimCoordinator::new();
+    coord.begin_release(35usize << 30, true, true, false);
+    assert_eq!(
+        coord.finish_gpu_teardown(CardLeavePoll::TimedOut, true),
+        ModelArenaReclaimState::Idle
+    );
+    assert!(!coord.service_confirmed());
+    assert!(coord.timed_out());
+    assert!(!coord.is_arena_pinned());
+
+    let timing = AsyncReclaimTiming {
+        gpu_unmap_us: 10_000_000,
+        arena_release_us: 30,
+        total_us: 10_000_030,
+        service_confirmed: coord.service_confirmed(),
+        timed_out: coord.timed_out(),
+        quarantined: false,
+    };
+    assert!(!timing.service_confirmed);
+    assert!(timing.timed_out);
+    assert!(!timing.quarantined);
+
+    // Deadline expires AND IOMMU close fails: permanently quarantined AND timed_out=true.
+    let mut stuck = ModelArenaReclaimCoordinator::new();
+    stuck.begin_release(35usize << 30, true, true, false);
+    assert_eq!(
+        stuck.finish_gpu_teardown(CardLeavePoll::TimedOut, false),
+        ModelArenaReclaimState::Quarantined
+    );
+    assert!(!stuck.service_confirmed());
+    assert!(stuck.timed_out());
+    assert!(stuck.is_arena_pinned());
+    assert!(!stuck.can_release_pages_to_guests());
 }
 
 #[test]
@@ -46,9 +99,11 @@ fn failed_iommu_close_quarantines_arena_permanently_for_both_sync_and_async_unlo
     let mut async_coord = ModelArenaReclaimCoordinator::new();
     async_coord.begin_release(25usize << 30, true, true, false);
     assert_eq!(
-        async_coord.finish_gpu_teardown(false),
+        async_coord.finish_gpu_teardown(CardLeavePoll::Confirmed, false),
         ModelArenaReclaimState::Quarantined
     );
+    assert!(async_coord.service_confirmed());
+    assert!(!async_coord.timed_out());
     assert!(async_coord.is_arena_pinned());
     assert!(!async_coord.can_acquire_model_arena());
     assert!(!async_coord.can_release_pages_to_guests());

@@ -3523,7 +3523,9 @@ fn old_password(present: &str) {
 fn start_again(present: &str) {
     start_computer();
     if !present.is_empty() {
-        // The question waits for the keys of the present password.
+        // The question waits for the keys of the present password, also with an open store.
+        idle(5);
+        assert!(status_json().contains(r#""mounted":true"#));
         assert_eq!(vm_snapshot_store::without_key(), None);
         assert!(store_key::unlock(present));
     }
@@ -3581,6 +3583,22 @@ fn copies_from_before_get_the_key_of_the_present_password() {
     assert!(store_key::type_old(PASSWORD));
     all_closed("after the password from before");
     assert_eq!((key("mine"), key("other"), key("new")), (new, new, new));
+    // The next close of the program replaces its copy again.
+    save("mine", 5).unwrap();
+    assert_eq!(load("mine"), Some(5));
+}
+
+/// A click can come before CranOS looked at the copies.
+#[test]
+fn a_prepared_program_without_its_key_starts_at_once() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    prepare("ready", 4).unwrap();
+    store_key::remove_lock();
+    start_computer();
+    assert_eq!(key_comes("ready"), Ok(()));
+    assert!(vm_snapshot_store::is_prepared("ready"), "CranOS looked at the copies before the click");
+    assert_eq!(load("ready"), None);
 }
 
 #[test]

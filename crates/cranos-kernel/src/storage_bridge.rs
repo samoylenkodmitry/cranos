@@ -25,6 +25,7 @@ use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::disk_look::{self, Look};
+use cranos_runtime::document;
 use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
@@ -38,8 +39,8 @@ use cranos_runtime::user_message;
 use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
     OP_OPEN_VOLUME, OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
-    OP_TRUNCATE, OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
-    unpack_readdir_page,
+    OP_REPLACE, OP_UNLINK, OP_WRITE, REPLACE_LATER, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
+    parse_host_path, unpack_readdir_page,
 };
 use cranos_runtime::windows_disk::WindowsDisk;
 
@@ -2117,14 +2118,9 @@ pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize)
     Ok(data)
 }
 
-/// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `write`,
-/// `mkdir`, `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
-pub fn host_vfs_op(
-    action: &str,
-    path: &str,
-    path2: Option<&str>,
-    data: &[u8],
-) -> Result<String, String> {
+/// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `mkdir`,
+/// `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
+pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<String, String> {
     let Some((vol, svc_path, rw)) = parse_live_service_target(path) else {
         return Err(String::from(
             "path is not on a partition mounted by storage-service",
@@ -2183,31 +2179,6 @@ pub fn host_vfs_op(
             }
             Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"created\":\"{svc_path}\"}}"))
         }
-        "write" => {
-            let create = execute_vfs2_rpc(&vol, true, OP_CREATE, 0o644, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("create failed ({st})"))?;
-            if create.status != STATUS_OK && create.status != STATUS_EEXIST {
-                return Err(format!("create status {}", create.status));
-            }
-            let trunc = execute_vfs2_rpc(&vol, true, OP_TRUNCATE, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("truncate failed ({st})"))?;
-            if trunc.status != STATUS_OK {
-                return Err(format!("truncate status {}", trunc.status));
-            }
-            let pbytes = svc_path.as_bytes();
-            let take = data
-                .len()
-                .min(MAX_VFS_BULK_PAYLOAD_BYTES.saturating_sub(pbytes.len()));
-            let mut pay = Vec::with_capacity(pbytes.len() + take);
-            pay.extend_from_slice(pbytes);
-            pay.extend_from_slice(&data[..take]);
-            let rep = execute_vfs2_rpc(&vol, true, OP_WRITE, 0, 0, pbytes.len() as u32, 0, pay)
-                .map_err(|st| format!("write failed ({st})"))?;
-            if rep.status != STATUS_OK {
-                return Err(format!("write status {}", rep.status));
-            }
-            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"written\":{}}}", rep.arg0))
-        }
         "rename" => {
             let dst = path2.ok_or_else(|| String::from("rename requires 'dst'"))?;
             let Some((vol2, svc_dst, _)) = parse_live_service_target(dst) else {
@@ -2244,6 +2215,35 @@ pub fn host_vfs_op(
         }
         other => Err(format!("unknown storage VFS action: {other}")),
     }
+}
+
+/// Writes a whole text file. After a failure or a loss of power the path has its old or its new text. A new path has
+/// its whole text, or it does not exist. On ext4 a loss of power soon after the answer can bring the old state back.
+pub async fn write_text(path: String, text: String) -> Result<String, String> {
+    let (vol, file, _) = parse_live_service_target(&path)
+        .ok_or("path is not on a partition mounted by storage-service")?;
+    let (base, draft) = document::beside(&file, crate::cpu::now_nanos()).ok_or("the path has no file name")?;
+    let most = MAX_VFS_BULK_PAYLOAD_BYTES.saturating_sub(draft.len());
+    if text.len() > most {
+        return Err(format!("the text has {} bytes, and one request takes at most {most}", text.len()));
+    }
+    let (base, len) = (base as u32, draft.len() as u32);
+    let ask = async |op, arg1, aux0, aux1, payload: String| {
+        checked(op, execute_vfs2_rpc_async(&vol, true, op, 0, arg1, aux0, aux1, payload.into_bytes()).await)
+    };
+    ask(OP_CREATE, 0o644, document::O_EXCL, base, draft.clone()).await?;
+    let saved = async {
+        let written = ask(OP_WRITE, 0, len, base, format!("{draft}{text}")).await?.arg0;
+        if written != text.len() as u64 {
+            return Err(format!("the volume took only {written} of {} bytes", text.len()));
+        }
+        ask(OP_REPLACE, REPLACE_LATER, len, base | base << 16, format!("{draft}{file}")).await
+    };
+    if let Err(why) = saved.await {
+        let _ = ask(OP_UNLINK, 0, 0, base, draft.clone()).await;
+        return Err(why);
+    }
+    Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"written\":{}}}\n", text.len()))
 }
 
 /// A folder that a guest filled. A name in it can be a link, so no request here follows one.

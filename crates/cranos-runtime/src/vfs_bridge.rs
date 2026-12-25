@@ -62,6 +62,9 @@ pub const OP_CLAIM_FILE: u16 = 19;
 pub const OP_REPLACE: u16 = 20;
 /// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
 pub const REPLACE_KEEP_OLD: u32 = 1;
+/// `OP_REPLACE`: the answer can come before a flush of the disk. After a loss of power the document has its old or its
+/// new content.
+pub const REPLACE_LATER: u32 = 2;
 /// Only the desktop sends this request. All changes of the volume from before the first request with the
 /// number in `arg0` come to the disk. The answer is [`STATUS_EAGAIN`] until the disk has them.
 pub const OP_SYNC_VOLUME: u16 = 21;

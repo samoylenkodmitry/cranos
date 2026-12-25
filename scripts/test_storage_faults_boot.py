@@ -6,7 +6,8 @@ that for every page of every frame. The second boot stops the guest while CranOS
 The third boot uses a disk with a write cache. The disk loses the cache after CranOS reports a clean
 stop. In the fourth boot the disk reports an error for each flush, and the stop must report it. In
 the fifth boot the disk writes so slowly that the stop gets no answer in time. The power goes away
-when the storage guest has ended.
+when the storage guest has ended. The case `text` looks at the disk after each flush, writes new texts and
+fills the volume.
 
 The host needs KVM with nested AMD SVM and a C compiler with a static libc. Pass the CranOS guest
 kernel. Its virtio_mmio driver is built in.
@@ -67,9 +68,9 @@ def next_start(client, ended):
     return start(client)
 
 
-def debugfs(image, command, *flags):
-    # The first partition starts at 1 MiB.
-    done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset=1048576"],
+def debugfs(image, command, *flags, start=1 << 20):
+    """The first partition starts at 1 MiB."""
+    done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset={start}"],
                           check=True, capture_output=True, text=True)
     return done.stdout
 
@@ -132,6 +133,69 @@ def lose_power(client, disk):
     print(f"  the stop sent {disk.count['flush'] - before} flushes, the disk lost {lost} sectors", flush=True)
     assert reply["ok"], reply
     return text
+
+
+def write_again(client, disk):
+    """A file has its old or its new text after a loss of power and after a failed write."""
+    path, texts, states = "/vol0/kept", ["an old line\n" * 500], []
+    copy = Path(disk.image.name).with_name("after.img")
+
+    def look():
+        """Look at the files after a loss of power at this moment. Linux repeats the journal at its next start."""
+        # e2fsck repeats no journal of a partition inside an image.
+        subprocess.run(["dd", f"if={disk.image.name}", f"of={copy}", "bs=1M", "skip=1", "conv=sparse"], check=True,
+                       capture_output=True)
+        done = subprocess.run(["e2fsck", "-fy", copy], capture_output=True, text=True)
+        names = debugfs(copy, "ls -p /", start=0)
+        found = {name: debugfs(copy, f"cat /{name}", start=0)
+                 for name in ("kept", *(f"new-{n}" for n in range(1, len(texts)))) if f"/{name}/" in names}
+        states.append((done.returncode, done.stdout, found))
+
+    start(client)
+    assert vfs(client, "write", path, texts[0])["ok"]
+    restart(client)
+    # A commit of the journal then often comes while the content is on its way.
+    disk.slow, disk.after_flush = {"write": 0.3}, look
+    for n in range(1, 11):
+        texts.append(f"line of text {n}\n" * 3000)
+        for name in (path, f"/vol0/new-{n}"):
+            reply = vfs(client, "write", name, texts[n])
+            assert reply["ok"] and reply["written"] == len(texts[n]), reply
+        time.sleep(n * 0.17 % 1)
+    # Linux commits its journal once in a second.
+    time.sleep(5)
+    disk.slow, disk.after_flush = {}, None
+    copy.unlink()
+    wrong = []
+    for at, (code, said, found) in enumerate(states):
+        if code not in (0, 1):
+            wrong.append(f"flush {at}: e2fsck {code}: {said}")
+        for name, text in found.items():
+            whole = text in texts if name == "kept" else text == texts[int(name[4:])]
+            if not whole:
+                wrong.append(f"flush {at}: {name} has {len(text)} bytes, {text.count(chr(0))} of them are zeros")
+        if "kept" not in found:
+            wrong.append(f"flush {at}: kept is gone")
+    seen = len({found.get("kept") for _, _, found in states})
+    print(f"  a loss of power after each of {len(states)} flushes shows {seen} texts, {len(wrong)} faults", flush=True)
+    assert not wrong and seen > 3, (seen, wrong[:12])
+    last = states[-1][2]
+    assert last["kept"] == texts[-1] and f"new-{n}" in last, "the last text is not on the disk after 5 s"
+
+    old, new = texts[0], texts[-1]
+    for size in (1_000_000, 4_000):
+        number = 0
+        while (reply := vfs(client, "write", f"/vol0/fill-{size}-{number}", "x" * size))["ok"]:
+            assert reply["written"] == size, reply
+            number += 1
+        print(f"  {number} files of {size} bytes, then: {reply['error']}", flush=True)
+    reply = vfs(client, "write", path, old * 2)
+    assert not reply["ok"] and vfs(client, "read", path)["text"] == new, reply
+    names = [e["name"] for e in vfs(client, "readdir", "/vol0")["entries"]]
+    assert not [name for name in names if name.startswith(".cran")], names
+    assert vfs(client, "unlink", "/vol0/fill-1000000-0")["ok"] and vfs(client, "write", path, old)["ok"]
+    assert json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])["ok"]
+    return old
 
 
 def fail_flushes(client, disk):
@@ -387,7 +451,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--case", choices=("pages", "stop", "power", "flush", "slow", "eject_ui"), help="run one case")
+    parser.add_argument("--case", choices=("pages", "stop", "power", "text", "flush", "slow", "eject_ui"), help="run one case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
 
@@ -432,6 +496,8 @@ def main():
         print("PASS a stopped storage guest fails its request at once and starts again")
     if boot("power", lose_power, faults=True):
         print("PASS a file survives a power cut after a clean stop of the storage guest and has the owner of its folder")
+    if boot("text", write_again, faults=True):
+        print("PASS a file has its old or its new text after a loss of power and on a full volume")
     if boot("flush", fail_flushes, faults=True):
         print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
     if boot("slow", stop_a_slow_disk, faults=True):

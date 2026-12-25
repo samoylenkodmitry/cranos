@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <linux/openat2.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -24,6 +25,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -97,6 +99,8 @@
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
+/* OP_REPLACE: the answer can come before a flush of the disk. */
+#define REPLACE_LATER 2U
 
 #define MAX_PARTS 16
 
@@ -327,8 +331,13 @@ static void take_folder_owner(const struct place *p) {
 
 /* Gives the document `to` the complete content of the file `from`. The document has its old or its
  * new content at every moment, also after a power loss. It keeps its owner and its permissions.
+ * `later`: the answer does not wait for a flush of the disk. The service writes the content before it
+ * changes the name. ext4 then puts the size and the blocks of the file into its journal not later than
+ * the name, and a commit of the journal flushes the disk. ext4 alone does not promise this order. Its
+ * early write at a rename starts only when the name exists, and nobody waits for its end. Another file
+ * system gets an fsync. An exchange with the old content gets one too.
  * `*kept` tells if the old content now has the name of `from`. Returns 0 or an errno. */
-static int replace_document(const struct place *from, const struct place *to, int keep_old, int *kept) {
+static int replace_document(const struct place *from, const struct place *to, int keep_old, int later, int *kept) {
     *kept = 0;
     int fd = open_place(from, O_RDONLY, 0);
     if (fd < 0) return errno;
@@ -353,8 +362,11 @@ static int replace_document(const struct place *from, const struct place *to, in
     } else {
         keep_old = 0;
     }
+    struct statfs volume;
+    later = later && !keep_old && fstatfs(fd, &volume) == 0 && volume.f_type == EXT4_SUPER_MAGIC;
     /* A full disk can show only now. The new name must not come before the content. */
-    if (error == 0 && fsync(fd) != 0) error = errno;
+    if (error == 0 && (later ? sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE_AND_WAIT) : fsync(fd)) != 0)
+        error = errno;
     close(fd);
     if (error != 0) return error;
     if (keep_old && renameat2(from->dir, from->name, to->dir, to->name, RENAME_EXCHANGE) == 0) {
@@ -362,7 +374,7 @@ static int replace_document(const struct place *from, const struct place *to, in
     } else if (renameat2(from->dir, from->name, to->dir, to->name, 0) != 0) {
         return errno;
     }
-    int folder = openat(to->dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int folder = later ? -1 : openat(to->dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (folder >= 0) {
         if (fsync(folder) != 0 && errno != EINVAL) error = errno;
         close(folder);
@@ -1261,7 +1273,8 @@ static int handle_rpc(uint8_t *buf) {
                 if (status == 0 && op == OP_REPLACE) {
                     int kept = 0;
                     int error = from.guest && to.guest
-                        ? replace_document(&from, &to, (arg1 & REPLACE_KEEP_OLD) != 0, &kept) : EINVAL;
+                        ? replace_document(&from, &to, (arg1 & REPLACE_KEEP_OLD) != 0, (arg1 & REPLACE_LATER) != 0,
+                                           &kept) : EINVAL;
                     if (error != 0) status = errno_to_status(error);
                     answer = (uint64_t)kept;
                 } else if (status == 0 && renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) {

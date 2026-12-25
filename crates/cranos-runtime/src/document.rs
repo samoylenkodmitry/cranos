@@ -21,7 +21,8 @@ pub const HIDDEN: &str = ".cran-save-";
 /// The files that a program can have next to the document at one time.
 const MAX_FILES: usize = 16;
 const MAX_WASTE: usize = 32;
-const O_EXCL: u32 = 0o200;
+/// The request to make a new file fails when the name exists.
+pub const O_EXCL: u32 = 0o200;
 const RENAME_NOREPLACE: u32 = 1;
 
 /// The state of the document name in the guest.
@@ -390,6 +391,16 @@ impl Document {
         self.next += 1;
         Ok(name)
     }
+}
+
+/// The place of a new file beside `file`, with a hidden name. The number is the length of the folder.
+/// `session` is a number that no other session used for this file.
+pub fn beside(file: &str, session: u64) -> Option<(usize, String)> {
+    let (folder, name) = file.rsplit_once('/')?;
+    if folder.is_empty() || matches!(name, "" | "." | "..") {
+        return None;
+    }
+    Some((folder.len(), format!("{folder}/{}{session:016x}", hidden_start(name))))
 }
 
 /// The start of the hidden names for one document, in all sessions. A later session uses it to find

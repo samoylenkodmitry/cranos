@@ -12,7 +12,7 @@ use cranos_runtime::vm_snapshot::{
 };
 use cranos_runtime::kept_memory::Rules;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vm_snapshot_host::LiveVmSnapshot;
 
 macro_rules! kprintln {
@@ -1165,24 +1165,32 @@ fn a_power_cut_at_any_step_leaves_no_half_copy() {
         ("the last write", |i, len| i + 1 == len),
         ("all but the last", |i, len| i + 1 < len),
     ];
-    let mut complete = 0;
-    for (name, kept) in lost {
-        for steps in 1.. {
-            let _lock = boot();
-            full_store();
-            start("new", 3);
-            let running = (0..steps).all(|_| pass());
-            power_cut(kept);
-            check_entries(&format!("{name} after {steps} steps"));
-            complete += usize::from(load("new").is_some());
-            if !running {
-                assert_eq!((load("new"), load("old")), (Some(3), None));
-                break;
+    for has_space in [false, true] {
+        let mut complete = 0;
+        for (name, kept) in lost {
+            for steps in 1.. {
+                let _lock = boot();
+                match has_space {
+                    true => ["old", "other"].iter().zip(1..).for_each(|(key, fill)| save(key, fill).unwrap()),
+                    false => full_store(),
+                }
+                start("new", 3);
+                let running = (0..steps).all(|_| pass());
+                power_cut(kept);
+                check_entries(&format!("{name} after {steps} steps, space: {has_space}"));
+                complete += usize::from(load("new").is_some());
+                if has_space {
+                    assert_eq!(load("old"), Some(1), "the save took a place for nothing");
+                }
+                if !running {
+                    assert_eq!((load("new"), load("old")), (Some(3), has_space.then_some(1)));
+                    break;
+                }
+                assert!(steps < 100, "the job does not end");
             }
-            assert!(steps < 100, "the job does not end");
         }
+        assert!(complete > 4);
     }
-    assert!(complete > 4);
 }
 
 #[test]
@@ -2390,6 +2398,8 @@ fn first_launch_never_waits_for_an_empty_store_to_be_created() {
 }
 
 const SYSTEM: &str = "base:@other";
+/// How often the store asked for the chunk from many places.
+static COLLECTED: AtomicUsize = AtomicUsize::new(0);
 
 /// A started system: a chunk that LZ4 cannot pack, a chunk with much empty memory, and a chunk from many
 /// places in the RAM.
@@ -2420,6 +2430,7 @@ impl vm_snapshot_store::pack::Memory for System {
         all.last().map(|(.., chunk)| *chunk)
     }
     fn collect(&self, number: usize) -> Vec<u8> {
+        COLLECTED.fetch_add(1, Ordering::Relaxed);
         self.wanted(number)
     }
 }
@@ -2511,33 +2522,67 @@ fn a_copy_for_another_state_reads_no_memory() {
     assert_eq!(disk().read_bytes, 0);
 }
 
+/// The program "mine" and the system 1. A full store has no free place behind them.
+fn mine_and_system(has_space: bool) {
+    let copies = || {
+        save("mine", 9).unwrap();
+        assert!(save_system(1));
+    };
+    match has_space {
+        true => copies(),
+        false => full_store_after(copies),
+    }
+}
+
+/// With a free place the disk has a whole system at any time. A new system in the place of the old one can
+/// leave none.
 #[test]
-fn a_power_cut_leaves_a_whole_system_or_none() {
-    let mut results = std::collections::BTreeSet::new();
-    let mut passes = 0;
-    loop {
-        for order in 0..3 {
-            let _lock = boot();
-            save("mine", 9).unwrap();
-            assert!(save_system(1));
-            start_system(2);
-            let ended = (0..passes).any(|_| !pass());
-            power_cut(|i, count| match order {
-                0 => true,
-                1 => i + 1 == count,
-                _ => i % 2 == 0,
-            });
-            let loaded = load_system();
-            assert!(matches!(loaded, Ok(1 | 2) | Err(Missing::NoCopy)), "{passes} {order}: {loaded:?}");
-            assert_eq!(load("mine"), Some(9), "{passes} {order}");
-            results.insert(loaded.ok());
-            if ended && order == 2 {
-                assert_eq!(loaded, Ok(2));
-                assert_eq!(results.into_iter().collect::<Vec<_>>(), [None, Some(1), Some(2)]);
-                return;
+fn a_power_cut_leaves_the_old_system_or_the_new_one() {
+    for (has_space, wanted) in [(true, vec![Some(1), Some(2)]), (false, vec![None, Some(1), Some(2)])] {
+        let mut results = std::collections::BTreeSet::new();
+        for passes in 0.. {
+            let mut ended = false;
+            for order in 0..4 {
+                let _lock = boot();
+                mine_and_system(has_space);
+                start_system(2);
+                ended = (0..passes).any(|_| !pass());
+                power_cut(|i, count| match order {
+                    0 => true,
+                    1 => i + 1 == count,
+                    2 => i % 2 == 0,
+                    _ => false,
+                });
+                let loaded = load_system();
+                assert!(matches!(loaded, Ok(1 | 2) | Err(Missing::NoCopy)), "{passes} {order}: {loaded:?}");
+                assert!(!ended || loaded == Ok(2), "{passes} {order}: {loaded:?}");
+                assert_eq!(load("mine"), Some(9), "{passes} {order}");
+                results.insert(loaded.ok());
+            }
+            if ended {
+                break;
             }
         }
-        passes += 1;
+        assert_eq!(results.into_iter().collect::<Vec<_>>(), wanted, "space: {has_space}");
+    }
+}
+
+#[test]
+fn a_save_with_free_space_packs_the_memory_once() {
+    for (has_space, wanted) in [(true, 1), (false, 2)] {
+        let _lock = boot();
+        mine_and_system(has_space);
+        let before = COLLECTED.load(Ordering::Relaxed);
+        start_system(2);
+        let mut done = vec![0];
+        while pass() {
+            done.extend(save::busy().first().map(|copy| copy.done_mib));
+        }
+        assert_eq!(COLLECTED.load(Ordering::Relaxed) - before, wanted, "space: {has_space}");
+        assert!(done.is_sorted() && done.contains(&6), "{done:?}");
+        assert_eq!(load_system(), Ok(2));
+        assert_eq!(load("mine"), Some(9));
+        assert_eq!(entries().iter().filter(|slot| slot.app_key == SYSTEM).count(), 1);
     }
 }
 

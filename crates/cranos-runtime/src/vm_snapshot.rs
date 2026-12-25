@@ -1649,6 +1649,11 @@ impl SnapshotPrefetch {
     }
 }
 
+/// An older CranOS kept one started Linux for each image.
+fn is_image_base(slot: &SnapshotStoreSlot) -> bool {
+    slot.app_key.starts_with("base:") && !slot.app_key.starts_with("base:@")
+}
+
 impl SnapshotStoreIndex {
     /// First byte offset after the A/B index headers (2 MiB aligned for clean NVMe alignment).
     pub const DATA_BASE_OFFSET: u64 = 2 * 1024 * 1024;
@@ -1724,7 +1729,7 @@ impl SnapshotStoreIndex {
         if key == crate::linux_base::KEY {
             let mut removed = Vec::new();
             next.slots.retain(|s| {
-                let old = s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@");
+                let old = is_image_base(s);
                 if old {
                     removed.push(s.app_key.clone());
                 }
@@ -1794,11 +1799,35 @@ impl SnapshotStoreIndex {
         next.replace(key);
         let place =
             next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
-        // The disk has blocks of this system from now on, also without an entry for it.
+        next.note_system(key);
+        *self = next;
+        Some(place)
+    }
+
+    /// The disk has blocks of this system from now on, also without an entry for it.
+    fn note_system(&mut self, key: &str) {
         let used = system_mark(key);
-        next.clean.retain(|mark| *mark != used);
-        next.clean.truncate(MAX_CLEAN_MARKS - 1);
-        next.clean.push(used);
+        self.clean.retain(|mark| *mark != used);
+        self.clean.truncate(MAX_CLEAN_MARKS - 1);
+        self.clean.push(used);
+    }
+
+    /// Finds free space for a new copy of `key` with at most `most_bytes`. No other entry leaves for it. The
+    /// caller must not write there before this index is on the disk. Without free space the index does not
+    /// change.
+    ///
+    /// The older copy of a started system stays until [`Self::add_copy`], so a power cut before that leaves it.
+    /// The older copy of a program does not fit its home any more, so it leaves now.
+    pub fn free_place(&mut self, capacity_bytes: u64, most_bytes: u64, key: &str, system: bool) -> Option<u64> {
+        let mut next = self.clone();
+        match system {
+            true => next.note_system(key),
+            false => next.replace(key),
+        }
+        // `make_room` retires the old copies.
+        let has_old = key == crate::linux_base::KEY && next.slots.iter().any(is_image_base);
+        let place = next.find_free_region(capacity_bytes, most_bytes, None);
+        let place = place.filter(|_| next.has_entry() && !has_old)?;
         *self = next;
         Some(place)
     }
@@ -1889,9 +1918,11 @@ impl SnapshotStoreIndex {
         self.add_copy(slot, 0, false);
     }
 
-    /// `version`: see [`SnapshotImage::version`]. `prepared`: nobody used the program yet.
+    /// `version`: see [`SnapshotImage::version`]. `prepared`: nobody used the program yet. The older copy of the
+    /// same program leaves in the same step.
     pub fn add_copy(&mut self, mut slot: SnapshotStoreSlot, version: u64, prepared: bool) {
         slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        self.slots.retain(|s| s.app_key != slot.app_key);
         if version != 0 || self.note(&slot.app_key).is_some() {
             program_note::change(&mut self.notes, &slot.app_key, |note| {
                 (note.version, note.prepared, note.refused) = (version, prepared, 0);

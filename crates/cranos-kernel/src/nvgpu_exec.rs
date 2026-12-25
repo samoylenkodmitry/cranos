@@ -2156,6 +2156,13 @@ impl ComputeState {
         }
     }
 
+    pub fn debug_va_summary(&self) -> String {
+        match &self.backend {
+            ComputeBackend::Native(_) => String::from("native"),
+            ComputeBackend::Shared(s) => s.debug_va_summary(),
+        }
+    }
+
     pub fn set_perf_boost(&mut self, active: bool) {
         let ComputeBackend::Native(n) = &mut self.backend else {
             return;

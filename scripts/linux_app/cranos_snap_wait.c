@@ -875,13 +875,13 @@ static int run_live_session(int argc, char **argv, int cmd_idx) {
     (void)close(197);
 
     for (;;) {
+        /* The session and the helper of an open target end here. One call takes both. With a call for each,
+         * the session can end between the calls, and nobody sees its end. */
         int status = 0;
-        pid_t w = waitpid(child, &status, WNOHANG);
-        if (w == child) {
-            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        pid_t w;
+        while ((w = waitpid(-1, &status, WNOHANG)) > 0) {
+            if (w == child) return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         }
-        /* Reap any exited open-target helper children. */
-        while (waitpid(-1, NULL, WNOHANG) > 0) {}
 
         uint64_t cmd = vmcall2(HC_SNAPSHOT_POLL, 0, 0);
         if (cmd == 1ULL || cmd == 2ULL) {

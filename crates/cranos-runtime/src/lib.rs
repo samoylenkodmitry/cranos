@@ -68,6 +68,7 @@ pub mod vram_layout;
 pub mod volume_path;
 pub mod vr_bus;
 pub mod vr_presentation;
+pub mod vr_spatial_workspace;
 pub mod vtx_ept;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;

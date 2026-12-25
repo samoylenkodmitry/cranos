@@ -143,6 +143,7 @@ mod system_tray;
 mod system_ui;
 mod crandesk_app;
 mod cranvr_ui;
+mod vr_spatial_workspace;
 mod tls;
 mod tasks;
 mod interactive;

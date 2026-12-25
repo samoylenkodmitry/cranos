@@ -5409,6 +5409,15 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vr/desktop/revoke" {
             crate::desktop_bridge::revoke_host_desktop();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true}\n");
+        } else if method == "GET" && path_base == "/vr/workspace" {
+            let body = crate::vr_spatial_workspace::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/workspace/lift" {
+            let (status, body) = crate::vr_spatial_workspace::lift_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/workspace/dock" {
+            let (status, body) = crate::vr_spatial_workspace::dock_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/v1/models" {
             let m = if self.active_model_name.is_empty() {
                 "none"

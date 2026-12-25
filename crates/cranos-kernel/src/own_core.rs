@@ -2,20 +2,26 @@
 //!
 //! The desktop core polls [`run`]. It gives the work to a free core and waits for the end of the work. The
 //! work calls [`on_desktop`] for a part of CranOS that only the desktop core may use, such as a drive.
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use crate::read_later::read_later;
 use crate::smp::{self, ApHandle};
 use crate::sync::SpinMutex;
-use crate::{core_tls, cpu, svm_smp};
+use crate::{core_tls, cpu, nvme, svm_smp};
 
 /// The other programs keep at least so many cores.
 const FOR_PROGRAMS: usize = 3;
 /// A key or a packet for the guest wakes no core, so the guest looks for them after this time.
 const LONGEST_REST_NS: u64 = 1_000_000;
+/// The desktop core gives this time to a read of the guest. Most reads end in it.
+const READ_NS: u64 = 1_000_000;
+/// The desktop goes on for this time before its next look at a slow read.
+const BETWEEN_LOOKS_NS: u64 = 100_000;
 
 /// The time at which the work goes on when nothing happens before.
 pub struct Rest(AtomicU64);
@@ -143,6 +149,22 @@ pub fn on_desktop<T: Send>(work: impl FnOnce() -> T + Send) -> T {
         core::hint::spin_loop();
     }
     result.expect("the desktop core did the work")
+}
+
+/// Runs a reader of a disk like [`on_desktop`]. The desktop goes on while a slow disk works. The reader can run
+/// many times.
+pub fn read_on_desktop<T: Send>(mut reader: impl FnMut() -> T + Send) -> T {
+    // The guest has no core of its own, so nobody else can wait for the disk.
+    if core_tls::is_bsp() {
+        return reader();
+    }
+    let mut read: Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(read_later(reader));
+    loop {
+        if let Poll::Ready(result) = on_desktop(|| nvme::poll_for(&mut read, READ_NS)) {
+            return result;
+        }
+        sleep(BETWEEN_LOOKS_NS);
+    }
 }
 
 /// The desktop core does the work that other cores wait for.

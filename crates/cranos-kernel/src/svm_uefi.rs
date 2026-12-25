@@ -915,8 +915,10 @@ impl DiskSource {
     fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
         match self {
             // Only the desktop core uses the drives.
-            Self::File { file, .. } => own_core::on_desktop(|| read_ext4_range(file, at, to)),
-            Self::Raw { disk_idx, .. } => own_core::on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok()),
+            Self::File { file, .. } => own_core::read_on_desktop(|| read_ext4_range(file, at, to)),
+            Self::Raw { disk_idx, .. } => {
+                own_core::read_on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok())
+            }
             Self::Memory { bytes, .. } => {
                 let bytes = bytes.get(at as usize..).unwrap_or_default();
                 let len = bytes.len().min(to.len());

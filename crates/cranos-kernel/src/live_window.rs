@@ -13,7 +13,7 @@ use cranos_runtime::focus_contract::{
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible, is_v2_focus_eligible,
     purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
-    resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
+    is_last_window, put_windows_away, resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
@@ -21,11 +21,13 @@ use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
+use cranos_runtime::session_end::View;
+use cranos_runtime::silence::{self, Next, Questions, Seen, Why};
 use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, SHOW, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
-    POINTER_LEAVE,
+    CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PING,
+    PLACE, POINTER_LEAVE,
     Placeholder, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
     STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2, is_placeholder, opening_size, place_event,
 };
@@ -231,28 +233,6 @@ pub fn running_binding_for_app_and_profile(
                     .is_none_or(|pid| pid == profile_id)
         })
         .map(|w| w.channel.id)
-}
-
-/// A person starts a program again while its last run still ends after a Quit. The kept memory goes with
-/// this run, so the new run starts after it. Returns false when the program is not in this state, and for
-/// a temporary session beside the saved home of the program.
-pub fn open_after_quit(app: usize, temporary: bool, profile_id: Option<&str>) -> bool {
-    let has_home = catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home);
-    if temporary && has_home {
-        return false;
-    }
-    let want_saved = !temporary && has_home;
-    let last = windows()
-        .items
-        .iter()
-        .rev()
-        .find(|w| {
-            w.app == Some(app)
-                && w.saved == want_saved
-                && profile_id.is_none_or(|pid| w.profile_id.as_deref().is_none_or(|p| p == pid))
-        })
-        .map(|w| (w.channel.id, w.is_open()));
-    matches!(last, Some((id, false)) if crate::session_end::start_after_quit(id.surface, app))
 }
 
 /// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run in
@@ -686,6 +666,10 @@ struct Window {
     asks: Asks,
     /// See [`SURFACE_META_RESTORES`].
     restores: bool,
+    /// See [`SURFACE_META_PINGS`].
+    pings: bool,
+    /// See [`SURFACE_META_ANSWERED`].
+    answered: bool,
     /// The display program ends at its next poll.
     ending: bool,
     /// The X11 bridge of the session knows the event `CLOSE`.
@@ -832,6 +816,8 @@ const USUAL_SIZE: (u32, u32) = (960, 680);
 
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
+    /// Windows of closed guests. They come back when the program has to ask a question.
+    away: Vec<V2HostWindow>,
     focused: Option<HostWindowId>,
     saved_recovery_focus: Option<HostWindowId>,
     pending_raise: Option<HostWindowId>,
@@ -841,6 +827,7 @@ struct V2HostWindowsState {
 
 static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWindowsState {
     windows: Vec::new(),
+    away: Vec::new(),
     focused: None,
     saved_recovery_focus: None,
     pending_raise: None,
@@ -911,6 +898,12 @@ pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
 pub const SURFACE_META_ASKS: u64 = 1 << 3;
 /// The display server shows each window once after the start from saved memory.
 pub const SURFACE_META_RESTORES: u64 = 1 << 4;
+/// The display program can ask its programs if they still answer. See [`cranos_runtime::silence`].
+pub const SURFACE_META_PINGS: u64 = 1 << 5;
+/// Each program has answered the last question.
+pub const SURFACE_META_ANSWERED: u64 = 1 << 6;
+/// The guest came back from its saved memory, or it goes on after a copy.
+pub const SURFACE_META_WOKE: u64 = 1 << 7;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -1080,12 +1073,13 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
 }
 
 /// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
-/// active guest sessions (for multi-window compositing and CranVR lifted windows).
+/// active guest sessions (for multi-window compositing and CranVR lifted windows). The windows of a
+/// closed guest are not among them.
 pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
     let now = cpu::now_nanos();
     let mut slot = windows();
     let mut out = Vec::new();
-    for w in &mut slot.items {
+    for w in slot.items.iter_mut().filter(|w| !w.leaves) {
         let binding = w.channel.id;
         let ids: Vec<HostWindowId> = w.v2.windows().iter().map(|v| v.host_id).collect();
         for hid in ids {
@@ -1927,6 +1921,31 @@ pub fn set_v2_window_fullscreen(
     true
 }
 
+/// A person closes this window. The last ordinary window of a program closes the program, and CranOS
+/// keeps its memory. All other windows get a request to close.
+pub fn close_v2_window(host_id: HostWindowId) {
+    match closes_program(host_id) {
+        Some(id) => close_and_show_next(id.surface, close),
+        None => request_v2_window_close(host_id),
+    }
+}
+
+/// The guest that closes together with this window. CranOS can keep its memory now.
+pub fn closes_program(host_id: HostWindowId) -> Option<Binding> {
+    let id = {
+        let st = V2_HOST_WINDOWS.lock();
+        let own = st.windows.iter().find(|w| w.host_id == host_id)?.binding;
+        is_last_window(&v2_window_entries_locked(&st), host_id).then_some(own)?
+    };
+    crate::home_mark::can_keep(id.surface).then_some(id)
+}
+
+/// CranOS can keep the memory of the program with this window now.
+pub fn can_keep_program(host_id: HostWindowId) -> bool {
+    let id = V2_HOST_WINDOWS.lock().windows.iter().find(|w| w.host_id == host_id).map(|w| w.binding);
+    id.is_some_and(|id| crate::home_mark::can_keep(id.surface))
+}
+
 /// Sends a graceful `POLL_V2(CLOSE_REQUEST)` targeting only `host_id` (never sibling windows).
 pub fn request_v2_window_close(host_id: HostWindowId) {
     let _ = push_v2_event_by_host_id(host_id, CLOSE_REQUEST, 0, 0, 0);
@@ -2458,6 +2477,7 @@ fn sync_v2_windows(
 ) -> bool {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let snaps = v2_windows_snapshot();
+    let closed: Vec<Binding> = windows().items.iter().filter(|w| w.leaves).map(|w| w.channel.id).collect();
     // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
     let snap_labels: Vec<String> = snaps
         .iter()
@@ -2493,13 +2513,18 @@ fn sync_v2_windows(
         let prev_owner_chain = capture_focused_owner_chain(&prev_entries, focused_before);
 
         let old_len = st.windows.len();
-        st.windows
-            .retain(|hw| snaps.iter().any(|sn| sn.host_id == hw.host_id));
-        if st.windows.len() != old_len {
+        let V2HostWindowsState { windows, away, .. } = &mut *st;
+        let is_shown = |hw: &V2HostWindow| snaps.iter().any(|sn| sn.host_id == hw.host_id);
+        let back = put_windows_away(windows, away, is_shown, |hw| closed.contains(&hw.binding));
+        if st.windows.len() != old_len || back != 0 {
             changed = true;
         }
 
         let mut newly_mapped: Vec<HostWindowId> = Vec::new();
+        for hw in st.windows.iter_mut().rev().take(back).rev() {
+            hw.window_state = None;
+            newly_mapped.push(hw.host_id);
+        }
         for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
@@ -2860,7 +2885,7 @@ fn V2GuestWindowFrame(
                 }
             })
             .on_close_requested(move || {
-                request_v2_window_close(hid);
+                close_v2_window(hid);
             });
         if is_overlay {
             // A menu can have clear corners.
@@ -2900,7 +2925,7 @@ fn V2GuestWindowFrame(
             maximized,
             actions: LightActions {
                 close: Some(Action::new(move || {
-                    request_v2_window_close(hid);
+                    close_v2_window(hid);
                     shared.borrow_mut().notify();
                 })),
                 minimize,
@@ -3007,6 +3032,14 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
             w.bridge_closes = true;
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
+        w.answered |= (flags & SURFACE_META_ANSWERED) != 0;
+        // A guest after a copy has told this before.
+        let is_new = !w.pings && (flags & SURFACE_META_PINGS) != 0;
+        w.pings |= is_new;
+        drop(slot);
+        if is_new && (flags & SURFACE_META_WOKE) != 0 {
+            QUESTIONS.lock().ask(id, Why::Start);
+        }
     }
 }
 
@@ -3807,6 +3840,8 @@ impl Lease {
             adds_windows: false,
             asks: Asks::Nothing,
             restores: false,
+            pings: false,
+            answered: false,
             ending: false,
             bridge_closes: false,
             ignores_end: false,
@@ -3929,12 +3964,96 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, CloseWait)>> =
-    crate::sync::SpinMutex::new(Vec::new());
+struct PendingClose {
+    id: Binding,
+    wait: CloseWait,
+    /// The person has started the program again. This is its catalog entry.
+    again: Option<usize>,
+}
+
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<PendingClose>> = crate::sync::SpinMutex::new(Vec::new());
+
+/// The programs that have to show that they still answer.
+static QUESTIONS: SpinMutex<Questions<Binding>> = SpinMutex::new(Questions::new());
+
+/// The panels about programs that do not answer, with the surfaces of their guests.
+pub fn silent_programs() -> Vec<(u64, View)> {
+    let silent: Vec<(Binding, Why)> = QUESTIONS.lock().silent().collect();
+    silent.into_iter().map(|(id, why)| (id.surface, silence::view(guest_label(id), why))).collect()
+}
+
+/// The person has decided about a program that does not answer. Returns the reason of the question and
+/// the entry of the program in the catalog.
+pub fn decide_silent(surface: u64) -> Option<(Why, Option<usize>)> {
+    let (id, app) = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| (w.channel.id, w.app))?;
+    QUESTIONS.lock().decide(id).map(|why| (why, app))
+}
+
+/// Sends the open questions. Closes the programs that have answered.
+fn poll_questions(now_ns: u64) {
+    let look = |id| match windows().find(id) {
+        None => Seen::Gone,
+        Some(w) if w.answered => Seen::Answered,
+        Some(w) if w.is_open() => Seen::Silent,
+        Some(_) => Seen::NoWindow,
+    };
+    let steps = QUESTIONS.lock().update(now_ns, look);
+    for (id, step) in steps {
+        match step {
+            Next::Ask => ping(id),
+            Next::Close => close_and_show_next(id.surface, close_now),
+        }
+    }
+}
+
+/// The display program of this guest asks its programs if they still answer.
+fn ping(id: Binding) {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return };
+    w.answered = false;
+    let window = w.asked_windows().next();
+    if let Asks::AllAtOnce { .. } = w.asks {
+        w.channel.push(id, CLOSE, 2, 0, cpu::now_nanos());
+    } else if let Some(window) = window {
+        w.v2.push_event(window, PING, 0, 0, SCALE_1X_MILLI, 0);
+    }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
 
 /// Returns true after a person closed the window of this guest.
 pub fn is_closing(id: Binding) -> bool {
-    PENDING_CLOSES.lock().iter().any(|(closed, _)| *closed == id) || windows().find(id).is_some_and(|w| w.leaves)
+    QUESTIONS.lock().closes(id)
+        || PENDING_CLOSES.lock().iter().any(|close| close.id == id) || windows().find(id).is_some_and(|w| w.leaves)
+}
+
+/// A person starts a program that still saves its memory after a close. It starts again after its end
+/// and continues. After a Quit it starts new, because its kept memory goes first. Returns false when the
+/// program is not in this state, and for a temporary session beside the saved home of the program.
+pub fn open_after_close(app: usize, temporary: bool, profile_id: Option<&str>) -> bool {
+    let has_home = catalog().get(app).is_some_and(linux_app::Entry::has_persistent_home);
+    if temporary && has_home {
+        return false;
+    }
+    let want_saved = !temporary && has_home;
+    let last = windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| {
+            w.app == Some(app)
+                && w.saved == want_saved
+                && profile_id.is_none_or(|pid| w.profile_id.as_deref().is_none_or(|p| p == pid))
+        })
+        .map(|w| (w.channel.id, w.leaves, w.is_open()));
+    let Some((id, leaves, open)) = last else { return false };
+    if !leaves {
+        return !open && crate::session_end::start_after_quit(id.surface, app);
+    }
+    let mut closes = PENDING_CLOSES.lock();
+    let Some(close) = closes.iter_mut().find(|close| close.id == id) else { return false };
+    close.again = Some(app);
+    true
 }
 
 /// Returns true when a program of this guest, or this launch in it, had a window. The common picture
@@ -3949,10 +4068,14 @@ pub fn has_shown(id: Binding, launch: Option<u32>) -> bool {
 /// Works on the windows that a person closed. See [`cranos_runtime::close_wait`]. Returns the surfaces
 /// of programs without a copy. Such a program needs its window again, because it can show a question.
 pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
+    poll_questions(now_ns);
     let cannot_save = crate::home_mark::poll(now_ns);
-    let mut steps = Vec::new();
-    PENDING_CLOSES.lock().retain_mut(|(id, wait)| {
-        let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else { return false };
+    let (mut steps, mut starts) = (Vec::new(), Vec::new());
+    PENDING_CLOSES.lock().retain_mut(|PendingClose { id, wait, again }| {
+        let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else {
+            starts.extend(*again);
+            return false;
+        };
         if cannot_save.contains(&id.surface) {
             wait.cannot_save(now_ns);
         }
@@ -3976,12 +4099,37 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
             Step::Wait => {}
         }
     }
+    for app in starts {
+        let temporary = catalog().get(app).is_some_and(crate::system_config::default_temporary);
+        let answer = crate::tools::start_guest(Some(app), temporary);
+        if let Some(why) = answer.strip_prefix("error:") {
+            crate::zygote_bridge::set_notice(why.trim().into());
+        }
+    }
     stay
 }
 
 /// Closes a guest. CranOS keeps a copy of its memory, so the program comes back where it was. A program
-/// without a copy quits. Returns true when the window can go away now.
+/// without a copy quits. Returns true when the window can go away now. A program has to show first that it
+/// still answers, see [`cranos_runtime::silence`].
 pub fn close(surface: u64) -> bool {
+    let asks = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id.surface == surface && w.pings && w.is_app_window() && w.has_shown())
+        .map(|w| w.channel.id);
+    match asks {
+        Some(id) if crate::home_mark::can_keep(surface) => {
+            if !is_closing(id) {
+                QUESTIONS.lock().ask(id, Why::Close);
+            }
+            false
+        }
+        _ => close_now(surface),
+    }
+}
+
+fn close_now(surface: u64) -> bool {
     end_guest(surface, |id| {
         let mut why = crate::home_mark::why_not(surface);
         let save = why.is_none() && crate::home_mark::save(surface, true);
@@ -3992,8 +4140,8 @@ pub fn close(surface: u64) -> bool {
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();
-            if closes.iter().all(|(old, _)| *old != id) {
-                closes.push((id, wait));
+            if closes.iter().all(|old| old.id != id) {
+                closes.push(PendingClose { id, wait, again: None });
             }
         }
         save

@@ -183,6 +183,68 @@ impl ExtentCursor {
     }
 }
 
+/// Delay after the first interactive desktop frame before auto-starting the native GSP driver
+/// so idle hardware drops into cool P8 without slowing power-on or racing boot-autostart apps.
+pub const GSP_AUTOSTART_DELAY_NS: u64 = 3_000_000_000;
+
+/// Inputs evaluated by [`evaluate_gsp_autostart`] to decide whether delayed native GSP auto-start
+/// should wait, begin, or permanently skip on this boot (`#415` point 128).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspAutoStartInputs {
+    pub elapsed_since_interactive_ns: u64,
+    pub startup_done: bool,
+    pub has_supported_gpu: bool,
+    pub is_hypervisor: bool,
+    pub gsp_ready_or_initializing: bool,
+    pub user_unloaded: bool,
+    pub iommu_assigned_or_quarantined: bool,
+    pub gpu_service_or_direct_active: bool,
+    pub vr_active: bool,
+    pub model_loading: bool,
+    pub boot_autostart_gpu_pending: bool,
+    pub crash_mark_present: bool,
+}
+
+/// Decision returned by [`evaluate_gsp_autostart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspAutoStartDecision {
+    Wait,
+    Start,
+    Skip(&'static str),
+}
+
+/// Pure policy deciding whether to auto-start the native GSP driver at rest (`#415` point 128).
+pub const fn evaluate_gsp_autostart(inputs: &GspAutoStartInputs) -> GspAutoStartDecision {
+    if inputs.is_hypervisor || !inputs.has_supported_gpu {
+        return GspAutoStartDecision::Skip("no_supported_gpu");
+    }
+    if inputs.crash_mark_present {
+        return GspAutoStartDecision::Skip("previous_crash_mark");
+    }
+    if inputs.user_unloaded {
+        return GspAutoStartDecision::Skip("user_unloaded");
+    }
+    if inputs.gsp_ready_or_initializing {
+        return GspAutoStartDecision::Skip("already_active");
+    }
+    if inputs.iommu_assigned_or_quarantined
+        || inputs.gpu_service_or_direct_active
+        || inputs.vr_active
+    {
+        return GspAutoStartDecision::Skip("gpu_in_use");
+    }
+    if inputs.model_loading {
+        return GspAutoStartDecision::Skip("model_loading");
+    }
+    if !inputs.startup_done
+        || inputs.boot_autostart_gpu_pending
+        || inputs.elapsed_since_interactive_ns < GSP_AUTOSTART_DELAY_NS
+    {
+        return GspAutoStartDecision::Wait;
+    }
+    GspAutoStartDecision::Start
+}
+
 /// Priority class controlling GPU upload pacing and window-draw yielding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadPriority {

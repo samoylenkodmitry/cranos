@@ -7,13 +7,14 @@
 //! All CPU accesses to GPU-service shared memory go through [`SharedMemory::enter`] so service
 //! death or worker loss never touches freed pages.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
-use cranos_runtime::card_link::{CardError, CardMemory, MemoryKind, OpenCard, error_at};
+use cranos_runtime::card_link::{CardAnswer, CardError, CardMemory, MemoryKind, OpenCard, error_at};
 use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
@@ -250,6 +251,7 @@ pub struct SharedCardState {
     vram_bytes_used: u64,
     sys_allocs: Vec<CardMemory>,
     weights_window: Option<(u32, ReadWindow, u64)>,
+    pending_window: Option<(ReadWindow, u64)>,
     last_copy_sem: u32,
     last_compute_sem: u32,
     planned_compute_sem: u32,
@@ -257,143 +259,563 @@ pub struct SharedCardState {
     lost: bool,
 }
 
+/// Non-blocking state machine that opens a hardware shared-card compute worker over
+/// [`crate::gpu_bridge`] (`CardOpen` + `CardTake` x 3 + `0xC5C0`/`0xC5B5` semaphore init +
+/// kernel upload) without stalling Core 0 on VM-exit RPCs or GPU waits.
+pub struct SharedCardOpenJob {
+    phase: OpenCardPhase,
+}
+
+enum OpenCardPhase {
+    Done(Option<Result<SharedCardState, String>>),
+    WaitOpen {
+        bar0: u64,
+        deadline_ns: u64,
+    },
+    WaitLocal {
+        bar0: u64,
+        open: OpenCard,
+        compute_q: CardQueue,
+        copy_q: CardQueue,
+        deadline_ns: u64,
+    },
+    WaitCode {
+        bar0: u64,
+        open: OpenCard,
+        compute_q: CardQueue,
+        copy_q: CardQueue,
+        local_mem: CardMemory,
+        deadline_ns: u64,
+    },
+    WaitStage {
+        bar0: u64,
+        open: OpenCard,
+        compute_q: CardQueue,
+        copy_q: CardQueue,
+        local_mem: CardMemory,
+        code_mem: CardMemory,
+        deadline_ns: u64,
+    },
+    WaitInitSems {
+        st: Box<SharedCardState>,
+        c_target: u32,
+        d_target: u32,
+        deadline_ns: u64,
+    },
+    UploadKernels {
+        st: Box<SharedCardState>,
+        code_zeroed: bool,
+        kernel_idx: usize,
+    },
+    LeavingOnError {
+        err: Option<String>,
+        deadline_ns: u64,
+    },
+}
+
+const SHARED_KERNEL_SLOTS: usize = 17;
+
+impl SharedCardOpenJob {
+    /// Starts non-blocking shared compute worker bring-up.
+    pub fn start() -> Self {
+        if !gpu_bridge::is_card_service_ready() {
+            return Self {
+                phase: OpenCardPhase::Done(Some(Err(String::from(
+                    "GPU service not ready for shared compute",
+                )))),
+            };
+        }
+        let Some(bar0) = pci_gpu_bar0() else {
+            SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
+            return Self {
+                phase: OpenCardPhase::Done(Some(Err(String::from(
+                    "no Turing BAR0 present for shared compute",
+                )))),
+            };
+        };
+        if let Err(err) = gpu_bridge::card_open_start() {
+            if err == CardError::Unsupported {
+                SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
+            }
+            return Self {
+                phase: OpenCardPhase::Done(Some(Err(format!("card_open failed: {err:?}")))),
+            };
+        }
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_OPEN_TIMEOUT_MS * 1_000_000);
+        Self {
+            phase: OpenCardPhase::WaitOpen { bar0, deadline_ns },
+        }
+    }
+
+    /// True while tearing down an aborted/rejected open (should always keep polling even when
+    /// Venus windows are busy so the service reference is released promptly).
+    pub fn is_leaving(&self) -> bool {
+        matches!(self.phase, OpenCardPhase::LeavingOnError { .. })
+    }
+
+    /// True when the job can make immediate local progress without waiting on the service VM.
+    pub fn wants_immediate_poll(&self) -> bool {
+        matches!(self.phase, OpenCardPhase::UploadKernels { .. })
+    }
+
+    fn begin_leave_error(&mut self, err: String) {
+        self.phase = OpenCardPhase::Done(None);
+        gpu_bridge::card_leave_start();
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_LEAVE_TIMEOUT_MS * 1_000_000);
+        self.phase = OpenCardPhase::LeavingOnError {
+            err: Some(err),
+            deadline_ns,
+        };
+    }
+
+    /// Advances shared-card opening by one bounded pass (`<= budget_ns`).
+    /// Returns `None` while still in progress, or `Some(Ok(state))` / `Some(Err(msg))` when done.
+    pub fn poll(&mut self, budget_ns: u64) -> Option<Result<SharedCardState, String>> {
+        let phase = core::mem::replace(&mut self.phase, OpenCardPhase::Done(None));
+        match phase {
+            OpenCardPhase::Done(res) => res,
+            OpenCardPhase::LeavingOnError { mut err, deadline_ns } => {
+                if gpu_bridge::card_leave_poll(deadline_ns) {
+                    Some(Err(err.take().unwrap_or_else(|| {
+                        String::from("shared card open cancelled")
+                    })))
+                } else {
+                    self.phase = OpenCardPhase::LeavingOnError { err, deadline_ns };
+                    None
+                }
+            }
+            OpenCardPhase::WaitOpen { bar0, deadline_ns } => {
+                let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                    self.phase = OpenCardPhase::WaitOpen { bar0, deadline_ns };
+                    return None;
+                };
+                let open = match ans {
+                    Ok(CardAnswer::Open(card)) => card,
+                    Ok(_) => {
+                        self.begin_leave_error(String::from("card_open unexpected reply"));
+                        return None;
+                    }
+                    Err(CardError::Unsupported) => {
+                        SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
+                        self.begin_leave_error(String::from(
+                            "GPU service does not support compute worker",
+                        ));
+                        return None;
+                    }
+                    Err(err) => {
+                        self.begin_leave_error(format!("card_open failed: {err:?}"));
+                        return None;
+                    }
+                };
+                if open.software {
+                    drop(open);
+                    SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
+                    self.begin_leave_error(String::from(
+                        "GPU service compute worker is software-only",
+                    ));
+                    return None;
+                }
+                if !is_token(open.tokens[0]) || !is_token(open.tokens[1]) {
+                    drop(open);
+                    self.begin_leave_error(String::from(
+                        "compute worker returned invalid doorbell tokens",
+                    ));
+                    return None;
+                }
+                let Some(compute_q) = CardQueue::new(open.memory.clone(), 0, open.address) else {
+                    drop(open);
+                    self.begin_leave_error(String::from("invalid compute CardQueue bounds"));
+                    return None;
+                };
+                let Some(copy_q) = CardQueue::new(
+                    open.memory.clone(),
+                    QUEUE_BYTES,
+                    open.address + QUEUE_BYTES as u64,
+                ) else {
+                    drop(compute_q);
+                    drop(open);
+                    self.begin_leave_error(String::from("invalid copy CardQueue bounds"));
+                    return None;
+                };
+                if let Err(err) = gpu_bridge::card_take_start(MemoryKind::Card, LMEM_BYTES) {
+                    drop(compute_q);
+                    drop(copy_q);
+                    drop(open);
+                    self.begin_leave_error(format!("card_take local memory failed: {err:?}"));
+                    return None;
+                }
+                let deadline_ns = cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000);
+                self.phase = OpenCardPhase::WaitLocal {
+                    bar0,
+                    open,
+                    compute_q,
+                    copy_q,
+                    deadline_ns,
+                };
+                None
+            }
+            OpenCardPhase::WaitLocal {
+                bar0,
+                open,
+                compute_q,
+                copy_q,
+                deadline_ns,
+            } => {
+                let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                    self.phase = OpenCardPhase::WaitLocal {
+                        bar0,
+                        open,
+                        compute_q,
+                        copy_q,
+                        deadline_ns,
+                    };
+                    return None;
+                };
+                let local_mem = match ans {
+                    Ok(CardAnswer::Taken(m)) => m,
+                    Ok(_) => {
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(String::from("card_take local unexpected reply"));
+                        return None;
+                    }
+                    Err(err) => {
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(format!("card_take local memory failed: {err:?}"));
+                        return None;
+                    }
+                };
+                if let Err(err) = gpu_bridge::card_take_start(MemoryKind::Card, CODE_BYTES) {
+                    drop(local_mem);
+                    drop(compute_q);
+                    drop(copy_q);
+                    drop(open);
+                    self.begin_leave_error(format!("card_take code memory failed: {err:?}"));
+                    return None;
+                }
+                let deadline_ns = cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000);
+                self.phase = OpenCardPhase::WaitCode {
+                    bar0,
+                    open,
+                    compute_q,
+                    copy_q,
+                    local_mem,
+                    deadline_ns,
+                };
+                None
+            }
+            OpenCardPhase::WaitCode {
+                bar0,
+                open,
+                compute_q,
+                copy_q,
+                local_mem,
+                deadline_ns,
+            } => {
+                let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                    self.phase = OpenCardPhase::WaitCode {
+                        bar0,
+                        open,
+                        compute_q,
+                        copy_q,
+                        local_mem,
+                        deadline_ns,
+                    };
+                    return None;
+                };
+                let code_mem = match ans {
+                    Ok(CardAnswer::Taken(m)) => m,
+                    Ok(_) => {
+                        drop(local_mem);
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(String::from("card_take code unexpected reply"));
+                        return None;
+                    }
+                    Err(err) => {
+                        drop(local_mem);
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(format!("card_take code memory failed: {err:?}"));
+                        return None;
+                    }
+                };
+                if let Err(err) = gpu_bridge::card_take_start(MemoryKind::Shared, STAGE_TOTAL_BYTES)
+                {
+                    drop(code_mem);
+                    drop(local_mem);
+                    drop(compute_q);
+                    drop(copy_q);
+                    drop(open);
+                    self.begin_leave_error(format!("card_take staging memory failed: {err:?}"));
+                    return None;
+                }
+                let deadline_ns = cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000);
+                self.phase = OpenCardPhase::WaitStage {
+                    bar0,
+                    open,
+                    compute_q,
+                    copy_q,
+                    local_mem,
+                    code_mem,
+                    deadline_ns,
+                };
+                None
+            }
+            OpenCardPhase::WaitStage {
+                bar0,
+                open,
+                compute_q,
+                copy_q,
+                local_mem,
+                code_mem,
+                deadline_ns,
+            } => {
+                let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                    self.phase = OpenCardPhase::WaitStage {
+                        bar0,
+                        open,
+                        compute_q,
+                        copy_q,
+                        local_mem,
+                        code_mem,
+                        deadline_ns,
+                    };
+                    return None;
+                };
+                let stage_mem = match ans {
+                    Ok(CardAnswer::Taken(m)) => m,
+                    Ok(_) => {
+                        drop(code_mem);
+                        drop(local_mem);
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(String::from("card_take stage unexpected reply"));
+                        return None;
+                    }
+                    Err(err) => {
+                        drop(code_mem);
+                        drop(local_mem);
+                        drop(compute_q);
+                        drop(copy_q);
+                        drop(open);
+                        self.begin_leave_error(format!(
+                            "card_take staging memory failed: {err:?}"
+                        ));
+                        return None;
+                    }
+                };
+                let Some(stage_shared) = stage_mem.shared.clone() else {
+                    drop(stage_mem);
+                    drop(code_mem);
+                    drop(local_mem);
+                    drop(compute_q);
+                    drop(copy_q);
+                    drop(open);
+                    self.begin_leave_error(String::from(
+                        "staging allocation missing shared memory",
+                    ));
+                    return None;
+                };
+                let stage_buf = GpuSysBuf::from_shared(
+                    stage_mem.address,
+                    stage_shared.clone(),
+                    0,
+                    STAGE_USABLE_BYTES,
+                );
+                let scratch_qmd = GpuSysBuf::from_shared(
+                    stage_mem.address + SCRATCH_QMD_OFF as u64,
+                    stage_shared,
+                    SCRATCH_QMD_OFF,
+                    0x1000,
+                );
+                let dummy_kernels = LoadedKernels {
+                    vec_add: 0, bw_read: 0, repack_q8_0: 0, embed_q8_0_f32: 0,
+                    rms_norm_quant_q8_0: 0, quant_f32_to_q8_0: 0, swiglu_quant_q8_0: 0,
+                    matvec_q8_0_dp4a: 0, rope_kv_store_f16: 0, gqa_attn_f16_hd128: 0,
+                    argmax_f32: 0, ui_aurora_1080p: 0, ui_composite_rect: 0,
+                    ui_frost_box_h: 0, ui_frost_box_v_masked: 0, ui_glass_blur_h: 0,
+                    ui_glass_blur_v_tint: 0,
+                };
+                let mut st = Box::new(SharedCardState {
+                    open,
+                    bar0,
+                    compute_q,
+                    copy_q,
+                    local_mem,
+                    code_mem,
+                    code_cur: 0,
+                    code_base_mark: 0,
+                    stage_mem,
+                    stage_buf,
+                    scratch_qmd,
+                    vram_allocs: Vec::new(),
+                    vram_bytes_used: LMEM_BYTES + CODE_BYTES,
+                    sys_allocs: Vec::new(),
+                    weights_window: None,
+                    pending_window: None,
+                    last_copy_sem: 0,
+                    last_compute_sem: 0,
+                    planned_compute_sem: 0,
+                    kernels: dummy_kernels,
+                    lost: false,
+                });
+                match st.submit_channel_inits() {
+                    Ok((c_target, d_target)) => {
+                        let deadline_ns = cpu::now_nanos().saturating_add(3_000_000_000);
+                        self.phase = OpenCardPhase::WaitInitSems {
+                            st,
+                            c_target,
+                            d_target,
+                            deadline_ns,
+                        };
+                        None
+                    }
+                    Err(err) => {
+                        drop(st);
+                        self.begin_leave_error(err);
+                        None
+                    }
+                }
+            }
+            OpenCardPhase::WaitInitSems {
+                mut st,
+                c_target,
+                d_target,
+                deadline_ns,
+            } => {
+                if gpu_bridge::card_is_lost() {
+                    drop(st);
+                    self.begin_leave_error(String::from("shared_channel_init: compute worker lost"));
+                    return None;
+                }
+                let c_done = match st.compute_q.has_ended(c_target) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(st);
+                        self.begin_leave_error(format!("shared_compute_init: queue error {err:?}"));
+                        return None;
+                    }
+                };
+                let d_done = match st.copy_q.has_ended(d_target) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(st);
+                        self.begin_leave_error(format!("shared_copy_init: queue error {err:?}"));
+                        return None;
+                    }
+                };
+                if c_done && d_done {
+                    self.phase = OpenCardPhase::UploadKernels {
+                        st,
+                        code_zeroed: false,
+                        kernel_idx: 0,
+                    };
+                    return None;
+                }
+                if cpu::now_nanos() >= deadline_ns {
+                    let (info, code) = st.read_error_words(if !c_done { 0 } else { 1 });
+                    drop(st);
+                    self.begin_leave_error(format!(
+                        "shared_channel_init timeout (c_done={c_done} d_done={d_done} err={info}/{code:#x})"
+                    ));
+                    return None;
+                }
+                self.phase = OpenCardPhase::WaitInitSems {
+                    st,
+                    c_target,
+                    d_target,
+                    deadline_ns,
+                };
+                None
+            }
+            OpenCardPhase::UploadKernels {
+                mut st,
+                mut code_zeroed,
+                mut kernel_idx,
+            } => {
+                let deadline = cpu::now_nanos().saturating_add(budget_ns.max(1_000_000));
+                if !code_zeroed {
+                    let code_va = st.code_mem.address;
+                    let code_sz = st.code_mem.bytes as usize;
+                    if let Err(err) = st.zero_vram_range(code_va, code_sz) {
+                        drop(st);
+                        self.begin_leave_error(err);
+                        return None;
+                    }
+                    code_zeroed = true;
+                }
+                while kernel_idx < SHARED_KERNEL_SLOTS {
+                    if let Err(err) = st.upload_base_kernel_slot(kernel_idx) {
+                        drop(st);
+                        self.begin_leave_error(err);
+                        return None;
+                    }
+                    kernel_idx += 1;
+                    if kernel_idx < SHARED_KERNEL_SLOTS && cpu::now_nanos() >= deadline {
+                        self.phase = OpenCardPhase::UploadKernels {
+                            st,
+                            code_zeroed,
+                            kernel_idx,
+                        };
+                        return None;
+                    }
+                }
+                st.code_base_mark = st.code_cur;
+                SHARED_CARD_UNSUPPORTED.store(false, Ordering::Release);
+                kprintln!(
+                    "[nvgpu-card] shared Turing compute ready (tokens={:#x}/{:#x}, va={:#x}, stage={}KiB)",
+                    st.open.tokens[0],
+                    st.open.tokens[1],
+                    st.open.address,
+                    STAGE_USABLE_BYTES >> 10
+                );
+                Some(Ok(*st))
+            }
+        }
+    }
+}
+
+impl Drop for SharedCardOpenJob {
+    fn drop(&mut self) {
+        let needs_leave = !matches!(self.phase, OpenCardPhase::Done(_));
+        // Drop all OpenCard/CardQueue/CardMemory SharedMemory references BEFORE closing CardLink.
+        self.phase = OpenCardPhase::Done(None);
+        if needs_leave {
+            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
+        }
+    }
+}
+
 impl SharedCardState {
     /// Opens a hardware compute-worker session through the active GPU service, initializes
     /// `0xC5C0` compute + `0xC5B5` copy channels, and uploads all precompiled `sm_75` kernels.
     pub fn open_hardware() -> Result<Self, String> {
-        if !gpu_bridge::is_card_service_ready() {
-            return Err(String::from("GPU service not ready for shared compute"));
-        }
-        let bar0 = pci_gpu_bar0().ok_or_else(|| {
-            SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
-            String::from("no Turing BAR0 present for shared compute")
-        })?;
-        let open = match gpu_bridge::card_open(CARD_OPEN_TIMEOUT_MS) {
-            Ok(card) => card,
-            Err(CardError::Unsupported) => {
-                SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
-                return Err(String::from("GPU service does not support compute worker"));
+        let mut job = SharedCardOpenJob::start();
+        let mut last_pump = cpu::now_nanos();
+        loop {
+            if let Some(res) = job.poll(50_000_000) {
+                return res;
             }
-            Err(err) => return Err(format!("card_open failed: {err:?}")),
-        };
-        if open.software {
-            drop(open);
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-            SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
-            return Err(String::from("GPU service compute worker is software-only"));
-        }
-        if !is_token(open.tokens[0]) || !is_token(open.tokens[1]) {
-            drop(open);
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-            return Err(String::from("compute worker returned invalid doorbell tokens"));
-        }
-
-        let Some(compute_q) = CardQueue::new(open.memory.clone(), 0, open.address) else {
-            drop(open);
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-            return Err(String::from("invalid compute CardQueue bounds"));
-        };
-        let Some(copy_q) =
-            CardQueue::new(open.memory.clone(), QUEUE_BYTES, open.address + QUEUE_BYTES as u64)
-        else {
-            drop(open);
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-            return Err(String::from("invalid copy CardQueue bounds"));
-        };
-
-        let local_mem = match gpu_bridge::card_take(MemoryKind::Card, LMEM_BYTES, CARD_RPC_TIMEOUT_MS) {
-            Ok(m) => m,
-            Err(err) => {
-                drop(compute_q);
-                drop(copy_q);
-                drop(open);
-                gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-                return Err(format!("card_take local memory failed: {err:?}"));
+            let now = cpu::now_nanos();
+            if now.saturating_sub(last_pump) >= 4_000_000 {
+                crate::fb::pump_live_without_net();
+                crate::input::poll_serial();
+                last_pump = now;
             }
-        };
-        let code_mem = match gpu_bridge::card_take(MemoryKind::Card, CODE_BYTES, CARD_RPC_TIMEOUT_MS) {
-            Ok(m) => m,
-            Err(err) => {
-                drop(compute_q);
-                drop(copy_q);
-                drop(open);
-                gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-                return Err(format!("card_take code memory failed: {err:?}"));
-            }
-        };
-        let stage_mem = match gpu_bridge::card_take(MemoryKind::Shared, STAGE_TOTAL_BYTES, CARD_RPC_TIMEOUT_MS) {
-            Ok(m) => m,
-            Err(err) => {
-                drop(compute_q);
-                drop(copy_q);
-                drop(open);
-                gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-                return Err(format!("card_take staging memory failed: {err:?}"));
-            }
-        };
-        let Some(stage_shared) = stage_mem.shared.clone() else {
-            drop(compute_q);
-            drop(copy_q);
-            drop(open);
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-            return Err(String::from("staging allocation missing shared memory"));
-        };
-
-        let stage_buf = GpuSysBuf::from_shared(stage_mem.address, stage_shared.clone(), 0, STAGE_USABLE_BYTES);
-        let scratch_qmd = GpuSysBuf::from_shared(
-            stage_mem.address + SCRATCH_QMD_OFF as u64,
-            stage_shared,
-            SCRATCH_QMD_OFF,
-            0x1000,
-        );
-
-        let dummy_kernels = LoadedKernels {
-            vec_add: 0, bw_read: 0, repack_q8_0: 0, embed_q8_0_f32: 0, rms_norm_quant_q8_0: 0,
-            quant_f32_to_q8_0: 0, swiglu_quant_q8_0: 0, matvec_q8_0_dp4a: 0,
-            rope_kv_store_f16: 0, gqa_attn_f16_hd128: 0, argmax_f32: 0,
-            ui_aurora_1080p: 0, ui_composite_rect: 0, ui_frost_box_h: 0,
-            ui_frost_box_v_masked: 0, ui_glass_blur_h: 0, ui_glass_blur_v_tint: 0,
-        };
-        let mut st = Self {
-            open,
-            bar0,
-            compute_q,
-            copy_q,
-            local_mem,
-            code_mem,
-            code_cur: 0,
-            code_base_mark: 0,
-            stage_mem,
-            stage_buf,
-            scratch_qmd,
-            vram_allocs: Vec::new(),
-            vram_bytes_used: LMEM_BYTES + CODE_BYTES,
-            sys_allocs: Vec::new(),
-            weights_window: None,
-            last_copy_sem: 0,
-            last_compute_sem: 0,
-            planned_compute_sem: 0,
-            kernels: dummy_kernels,
-            lost: false,
-        };
-
-        if let Err(err) = st.init_channels_and_kernels() {
-            st.teardown();
-            return Err(err);
+            crate::tools::tick_gpu_service_once();
+            core::hint::spin_loop();
         }
-        SHARED_CARD_UNSUPPORTED.store(false, Ordering::Release);
-        kprintln!(
-            "[nvgpu-card] shared Turing compute ready (tokens={:#x}/{:#x}, va={:#x}, stage={}KiB)",
-            st.open.tokens[0],
-            st.open.tokens[1],
-            st.open.address,
-            STAGE_USABLE_BYTES >> 10
-        );
-        Ok(st)
     }
 
-    fn init_channels_and_kernels(&mut self) -> Result<(), String> {
-        // Initialize Turing 0xC5C0 compute subchannel 1 and verify host semaphore release.
+    fn submit_channel_inits(&mut self) -> Result<(u32, u32), String> {
+        // Initialize Turing 0xC5C0 compute subchannel 1 and queue host semaphore release.
         let c_sem = self.compute_q.ended_address();
         let c_target = self.compute_q.next_number();
         let lmem_va = self.local_mem.address;
@@ -409,9 +831,8 @@ impl SharedCardState {
         self.submit_compute_words(&init_comp)?;
         self.last_compute_sem = c_target;
         self.planned_compute_sem = c_target;
-        self.wait_compute_sem(c_target, 3_000, "shared_compute_init")?;
 
-        // Initialize Turing 0xC5B5 copy subchannel 4 and verify semaphore release.
+        // Initialize Turing 0xC5B5 copy subchannel 4 and queue semaphore release.
         let d_sem = self.copy_q.ended_address();
         let d_target = self.copy_q.next_number();
         let init_copy = [
@@ -421,33 +842,30 @@ impl SharedCardState {
         ];
         self.submit_copy_words(&init_copy)?;
         self.last_copy_sem = d_target;
-        self.wait_copy_sem(d_target, 3_000, "shared_copy_init")?;
+        Ok((c_target, d_target))
+    }
 
-        // Zero the full code region once so every kernel automatically has 16 KiB trailing guard zeros.
-        let code_va = self.code_mem.address;
-        let code_sz = self.code_mem.bytes as usize;
-        self.zero_vram_range(code_va, code_sz)?;
-
-        self.kernels = LoadedKernels {
-            vec_add: self.upload_kernel_blob(&nvgpu_kernels::K_VEC_ADD)?,
-            bw_read: self.upload_kernel_blob(&nvgpu_kernels::K_BW_READ)?,
-            repack_q8_0: self.upload_kernel_blob(&nvgpu_kernels::K_REPACK_Q8_0)?,
-            embed_q8_0_f32: self.upload_kernel_blob(&nvgpu_kernels::K_EMBED_Q8_0_F32)?,
-            rms_norm_quant_q8_0: self.upload_kernel_blob(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0)?,
-            quant_f32_to_q8_0: self.upload_kernel_blob(&nvgpu_kernels::K_QUANT_F32_TO_Q8_0)?,
-            swiglu_quant_q8_0: self.upload_kernel_blob(&nvgpu_kernels::K_SWIGLU_QUANT_Q8_0)?,
-            matvec_q8_0_dp4a: self.upload_kernel_blob(&nvgpu_kernels::K_MATVEC_Q8_0_DP4A)?,
-            rope_kv_store_f16: self.upload_kernel_blob(&nvgpu_kernels::K_ROPE_KV_STORE_F16)?,
-            gqa_attn_f16_hd128: self.upload_kernel_blob(&nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
-            argmax_f32: self.upload_kernel_blob(&nvgpu_kernels::K_ARGMAX_F32)?,
-            ui_aurora_1080p: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
-            ui_composite_rect: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_COMPOSITE_RECT)?,
-            ui_frost_box_h: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_FROST_BOX_H)?,
-            ui_frost_box_v_masked: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_FROST_BOX_V_MASKED)?,
-            ui_glass_blur_h: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_H)?,
-            ui_glass_blur_v_tint: self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_V_TINT)?,
-        };
-        self.code_base_mark = self.code_cur;
+    fn upload_base_kernel_slot(&mut self, idx: usize) -> Result<(), String> {
+        match idx {
+            0 => self.kernels.vec_add = self.upload_kernel_blob(&nvgpu_kernels::K_VEC_ADD)?,
+            1 => self.kernels.bw_read = self.upload_kernel_blob(&nvgpu_kernels::K_BW_READ)?,
+            2 => self.kernels.repack_q8_0 = self.upload_kernel_blob(&nvgpu_kernels::K_REPACK_Q8_0)?,
+            3 => self.kernels.embed_q8_0_f32 = self.upload_kernel_blob(&nvgpu_kernels::K_EMBED_Q8_0_F32)?,
+            4 => self.kernels.rms_norm_quant_q8_0 = self.upload_kernel_blob(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0)?,
+            5 => self.kernels.quant_f32_to_q8_0 = self.upload_kernel_blob(&nvgpu_kernels::K_QUANT_F32_TO_Q8_0)?,
+            6 => self.kernels.swiglu_quant_q8_0 = self.upload_kernel_blob(&nvgpu_kernels::K_SWIGLU_QUANT_Q8_0)?,
+            7 => self.kernels.matvec_q8_0_dp4a = self.upload_kernel_blob(&nvgpu_kernels::K_MATVEC_Q8_0_DP4A)?,
+            8 => self.kernels.rope_kv_store_f16 = self.upload_kernel_blob(&nvgpu_kernels::K_ROPE_KV_STORE_F16)?,
+            9 => self.kernels.gqa_attn_f16_hd128 = self.upload_kernel_blob(&nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
+            10 => self.kernels.argmax_f32 = self.upload_kernel_blob(&nvgpu_kernels::K_ARGMAX_F32)?,
+            11 => self.kernels.ui_aurora_1080p = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
+            12 => self.kernels.ui_composite_rect = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_COMPOSITE_RECT)?,
+            13 => self.kernels.ui_frost_box_h = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_FROST_BOX_H)?,
+            14 => self.kernels.ui_frost_box_v_masked = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_FROST_BOX_V_MASKED)?,
+            15 => self.kernels.ui_glass_blur_h = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_H)?,
+            16 => self.kernels.ui_glass_blur_v_tint = self.upload_kernel_blob(&crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_V_TINT)?,
+            _ => {}
+        }
         Ok(())
     }
 
@@ -596,17 +1014,27 @@ impl SharedCardState {
     }
 
     pub fn model_arena_empty(&self) -> bool {
-        self.vram_allocs.is_empty() && self.sys_allocs.is_empty() && self.weights_window.is_none()
+        self.vram_allocs.is_empty()
+            && self.sys_allocs.is_empty()
+            && self.weights_window.is_none()
+            && self.pending_window.is_none()
     }
 
-    /// Maps the 2 MiB-aligned weights-only [`ReadWindow`] through AMD-Vi (`IR=1, IW=0`) and
-    /// NVIDIA RM (`dma_buf` `DMA_TO_DEVICE`) into a single contiguous read-only GPU VA range.
-    pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
+    /// Starts non-blocking IOMMU + `CardTake(Window)` mapping for the read-only model weights
+    /// range. Returns `Ok(Some(va))` if already mapped, or `Ok(None)` when an async RPC was
+    /// started (poll via [`poll_model_arena_ro`]).
+    pub fn start_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<Option<u64>, String> {
         if let Some((_, win, va)) = self.weights_window
             && win.hpa() == phys
             && win.bytes() == cap
         {
-            return Ok(va);
+            return Ok(Some(va));
+        }
+        if let Some((win, _)) = self.pending_window {
+            if win.hpa() == phys && win.bytes() == cap {
+                return Ok(None);
+            }
+            return Err(String::from("another shared weights window map is in flight"));
         }
         self.close_weights_window()?;
         let expected = crate::mem::model_weights_window()
@@ -619,8 +1047,38 @@ impl SharedCardState {
             ));
         }
         crate::iommu::open_gpu_read_window(expected)?;
-        let mem = match gpu_bridge::card_take(MemoryKind::Window, expected.bytes(), CARD_WINDOW_TIMEOUT_MS) {
-            Ok(mem) => mem,
+        if let Err(err) = gpu_bridge::card_take_start(MemoryKind::Window, expected.bytes()) {
+            if !crate::iommu::close_gpu_read_window() {
+                crate::mem::quarantine_model_weights(expected);
+            }
+            if err == CardError::Lost {
+                self.lost = true;
+            }
+            return Err(format!("shared weights window map start failed: {err:?}"));
+        }
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_WINDOW_TIMEOUT_MS * 1_000_000);
+        self.pending_window = Some((expected, deadline_ns));
+        Ok(None)
+    }
+
+    /// Polls an in-flight [`start_model_arena_ro`] without blocking Core 0.
+    pub fn poll_model_arena_ro(&mut self) -> Option<Result<u64, String>> {
+        let (expected, deadline_ns) = self.pending_window?;
+        let ans = gpu_bridge::card_poll_answer(deadline_ns)?;
+        self.pending_window = None;
+        match ans {
+            Ok(CardAnswer::Taken(mem)) => {
+                let va = mem.address;
+                self.weights_window = Some((mem.id, expected, va));
+                Some(Ok(va))
+            }
+            Ok(_) => {
+                if !crate::iommu::close_gpu_read_window() {
+                    crate::mem::quarantine_model_weights(expected);
+                }
+                self.lost = true;
+                Some(Err(String::from("shared weights window unexpected reply")))
+            }
             Err(err) => {
                 if !crate::iommu::close_gpu_read_window() {
                     crate::mem::quarantine_model_weights(expected);
@@ -628,12 +1086,31 @@ impl SharedCardState {
                 if err == CardError::Lost {
                     self.lost = true;
                 }
-                return Err(format!("shared weights window map failed: {err:?}"));
+                Some(Err(format!("shared weights window map failed: {err:?}")))
             }
-        };
-        let va = mem.address;
-        self.weights_window = Some((mem.id, expected, va));
-        Ok(va)
+        }
+    }
+
+    /// Maps the 2 MiB-aligned weights-only [`ReadWindow`] through AMD-Vi (`IR=1, IW=0`) and
+    /// NVIDIA RM (`dma_buf` `DMA_TO_DEVICE`) into a single contiguous read-only GPU VA range.
+    pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
+        if let Some(va) = self.start_model_arena_ro(phys, cap)? {
+            return Ok(va);
+        }
+        let mut last_pump = cpu::now_nanos();
+        loop {
+            if let Some(res) = self.poll_model_arena_ro() {
+                return res;
+            }
+            let now = cpu::now_nanos();
+            if now.saturating_sub(last_pump) >= 4_000_000 {
+                crate::fb::pump_live_without_net();
+                crate::input::poll_serial();
+                last_pump = now;
+            }
+            crate::tools::tick_gpu_service_once();
+            core::hint::spin_loop();
+        }
     }
 
     pub fn ensure_weights_window_closed(&mut self) -> Result<(), String> {
@@ -641,6 +1118,22 @@ impl SharedCardState {
     }
 
     fn close_weights_window(&mut self) -> Result<(), String> {
+        if self.pending_window.is_some() {
+            let mut last_pump = cpu::now_nanos();
+            loop {
+                if self.poll_model_arena_ro().is_some() {
+                    break;
+                }
+                let now = cpu::now_nanos();
+                if now.saturating_sub(last_pump) >= 4_000_000 {
+                    crate::fb::pump_live_without_net();
+                    crate::input::poll_serial();
+                    last_pump = now;
+                }
+                crate::tools::tick_gpu_service_once();
+                core::hint::spin_loop();
+            }
+        }
         let Some((id, window, _)) = self.weights_window else {
             return Ok(());
         };
@@ -1011,7 +1504,8 @@ impl SharedCardState {
     /// worker, quarantining the weights pages if the IOMMU fails to confirm removal.
     pub fn teardown(mut self) {
         let _ = self.drain_idle(500);
-        let active_window = self.weights_window.take();
+        let active_window = self.weights_window.take().map(|(_, w, _)| w);
+        let pending_window = self.pending_window.take().map(|(w, _)| w);
         self.vram_allocs.clear();
         self.sys_allocs.clear();
         drop(self.stage_buf);
@@ -1023,7 +1517,7 @@ impl SharedCardState {
         drop(self.copy_q);
         drop(self.open);
         gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-        if let Some((_, window, _)) = active_window
+        if let Some(window) = active_window.or(pending_window)
             && !crate::iommu::close_gpu_read_window()
         {
             crate::mem::quarantine_model_weights(window);

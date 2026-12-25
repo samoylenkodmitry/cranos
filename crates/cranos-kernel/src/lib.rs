@@ -58,6 +58,7 @@ mod guest_clock;
 mod vr_games;
 mod gpu_hal;
 mod gpu_status;
+mod gsp_autostart;
 mod hda;
 mod home_mark;
 mod kept_cards;
@@ -1388,6 +1389,10 @@ impl BootAutostart {
         self.prepare_linux && self.pending.is_empty()
     }
 
+    fn has_pending_gpu_app(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     fn poll(
         &mut self,
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
@@ -2419,7 +2424,8 @@ fn kernel_main(
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
     }
-    let desktop_ms = cpu::now_nanos() / 1_000_000;
+    let desktop_ready_ns = cpu::now_nanos();
+    let desktop_ms = desktop_ready_ns / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
     // Only configured boot models initialize bare-metal RTX GSP firmware during
@@ -2528,6 +2534,7 @@ fn kernel_main(
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut active_model_load = model_loader::ActiveModelLoad::new();
+    let mut gsp_autostart = gsp_autostart::GspAutoStart::new(desktop_ready_ns);
     // The panel of a restart on the screen.
     let (mut end_panels, mut ended_panels) = (Vec::new(), Vec::new());
     let mut last_ram_rev = cranscript::ram_files_rev();
@@ -2991,6 +2998,7 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {
+                    gsp_autostart.cancel_pending("user_unloaded");
                     active_model_load.cancel(&shared, "Model load cancelled");
                     if let Some(mut sess) = session.take() {
                         sess.stop();
@@ -5141,6 +5149,7 @@ fn kernel_main(
                     );
                 }
                 UiAction::UnloadModel => {
+                    gsp_autostart.cancel_pending("user_unloaded");
                     active_model_load.cancel(&shared, "Model load cancelled");
                     if let Some(mut sess) = session.take() {
                         sess.stop();
@@ -5666,7 +5675,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary, None)) {
+                    if entry.is_some_and(|app| live_window::open_after_close(app, temporary, None)) {
                         continue;
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
@@ -5695,7 +5704,7 @@ fn kernel_main(
                     let temporary = catalog
                         .get(idx)
                         .is_some_and(system_config::default_temporary);
-                    if live_window::open_after_quit(idx, temporary, None) {
+                    if live_window::open_after_close(idx, temporary, None) {
                         continue;
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
@@ -5744,6 +5753,7 @@ fn kernel_main(
                 }
                 UiAction::EndKeptCard(program) => kept_cards::close(&program),
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
+                UiAction::CloseV2Window(window) => live_window::close_v2_window(window),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
@@ -6370,9 +6380,18 @@ fn kernel_main(
             }
         }
 
-        // 3. Cooperative bare-metal model loading and LLM inference step across physical P-cores
+        // 3. Cooperative bare-metal model loading, delayed idle GSP auto-start, and LLM inference
         let mut force_render = input_triggered_render;
         if active_model_load.poll(&shared, &mut session) {
+            force_render = true;
+        }
+        if gsp_autostart.poll(
+            deferred.is_none(),
+            gpu_user_unloaded,
+            active_model_load.is_active(),
+            boot_autostart.has_pending_gpu_app(),
+            &shared,
+        ) {
             force_render = true;
         }
         if let Some(sess) = session.as_mut() {
@@ -6401,9 +6420,15 @@ fn kernel_main(
             && sess.is_busy()
         {
             sess.set_active_api_conn(active_api.as_ref().map(|a| a.conn_idx));
+            if sess.inference().gpu_attached() && nvgpu_exec::is_compute_ready() {
+                nvgpu_exec::set_compute_boost(true);
+            }
             vram_arbiter::set_llm_compute_busy(true);
             let mut step = sess.step();
             vram_arbiter::set_llm_compute_busy(false);
+            if step.finished || !sess.is_busy() {
+                nvgpu_exec::set_compute_boost(false);
+            }
             if let Some(ref mut api) = active_api {
                 for tc in sess.drain_emitted_tool_calls() {
                     if api.stream {
@@ -6542,6 +6567,7 @@ fn kernel_main(
                 }
             }
         } else {
+            nvgpu_exec::set_compute_boost(false);
             // Caret blink + clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
@@ -6969,6 +6995,7 @@ fn kernel_main(
         } else if !guest_busy
             && !checks_password
             && !active_model_load.wants_immediate_poll()
+            && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()

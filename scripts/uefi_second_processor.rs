@@ -15,7 +15,7 @@
 //! more when private pages lie before it, so a step goes from the last page to the first one. CranOS copies
 //! the whole piece when 384 pages are private. That is in the middle of part 4.
 use core::arch::asm;
-use core::arch::x86_64::{__cpuid, _rdtsc};
+use core::arch::x86_64::__cpuid;
 use core::hint::spin_loop;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -77,6 +77,7 @@ static HYPERV: AtomicBool = AtomicBool::new(false);
 static OLD_PAGES: AtomicU64 = AtomicU64::new(0);
 static WRONG_WORDS: AtomicU64 = AtomicU64::new(0);
 static WRONG_REGISTERS: AtomicU64 = AtomicU64::new(0);
+/// The most ticks by which the clock of a reader was behind the clock of the writer.
 static CLOCK_BACK: AtomicU64 = AtomicU64::new(0);
 static mut GATES: [[u128; 256]; 2] = [[0; 256]; 2];
 
@@ -89,11 +90,18 @@ struct GateTable {
 #[repr(C)]
 struct Frame([u64; 5]);
 
+/// The time of now. Without the fence the processor can take it before the reads that come first.
+fn clock() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("lfence", "rdtsc", out("eax") low, out("edx") high, options(nostack, preserves_flags)) };
+    u64::from(high) << 32 | u64::from(low)
+}
+
 /// Waits without a sleep. The first processor names what did not come.
 fn until(me: usize, what: &str, done: impl Fn() -> bool) {
-    let begin = unsafe { _rdtsc() };
+    let begin = clock();
     while !done() {
-        if unsafe { _rdtsc() }.wrapping_sub(begin) > LONGEST_WAIT {
+        if clock().wrapping_sub(begin) > LONGEST_WAIT {
             if me == FIRST {
                 check(what, 1);
             }
@@ -165,7 +173,7 @@ extern "x86-interrupt" fn came_to_second(_: Frame) {
 /// Sleeps until an interrupt of the other processor comes. A processor that works never sleeps.
 fn wait_interrupt(me: usize) {
     let wanted = TAKEN[me].fetch_add(1, SeqCst) + 1;
-    let begin = unsafe { _rdtsc() };
+    let begin = clock();
     loop {
         unsafe { asm!("cli", options(nostack)) };
         if SEEN[me].load(SeqCst) >= wanted {
@@ -178,7 +186,7 @@ fn wait_interrupt(me: usize) {
             unsafe { asm!("sti", "hlt", options(nostack)) };
         }
         // The timer of the firmware wakes the first processor. Nothing else wakes the second one.
-        if me == FIRST && unsafe { _rdtsc() }.wrapping_sub(begin) > LONGEST_WAIT {
+        if me == FIRST && clock().wrapping_sub(begin) > LONGEST_WAIT {
             check("interrupt of the second processor", 1);
         }
     }
@@ -260,7 +268,7 @@ fn step(me: usize, n: u64) -> u64 {
 
     // The interrupt that opened this step has arrived. Two of them at the same time count as one.
     meet(me, "begin of a step");
-    let begin = unsafe { _rdtsc() };
+    let begin = clock();
     const TRIPS: u64 = 32;
     for i in 0..TRIPS {
         if me == FIRST {
@@ -271,7 +279,7 @@ fn step(me: usize, n: u64) -> u64 {
             unsafe { send(other, i % 2 == 0) };
         }
     }
-    let trip = unsafe { _rdtsc() }.wrapping_sub(begin) / TRIPS;
+    let trip = clock().wrapping_sub(begin) / TRIPS;
 
     for group in MESSAGES.rev() {
         let (page, writer, now) = (group * 4, group % 2, n << 8 | group as u64);
@@ -279,7 +287,7 @@ fn step(me: usize, n: u64) -> u64 {
         meet(me, "meeting before a message");
         if me == writer {
             write(piece, page, me, mark(me, n));
-            SENT_AT.store(unsafe { _rdtsc() }, SeqCst);
+            SENT_AT.store(clock(), SeqCst);
             FLAG[me].store(now, SeqCst);
             until(me, "answer in memory", || FLAG[other].load(SeqCst) == now);
         } else {
@@ -289,7 +297,8 @@ fn step(me: usize, n: u64) -> u64 {
                 FLAG[other].load(SeqCst) == now
             });
             OLD_PAGES.fetch_add(u64::from(read(piece, page, writer) == old), SeqCst);
-            CLOCK_BACK.fetch_add(u64::from(unsafe { _rdtsc() } < SENT_AT.load(SeqCst)), SeqCst);
+            let now_here = clock();
+            CLOCK_BACK.fetch_max(SENT_AT.load(SeqCst).saturating_sub(now_here), SeqCst);
             write(piece, page, me, mark(me, n));
             FLAG[me].store(now, SeqCst);
         }

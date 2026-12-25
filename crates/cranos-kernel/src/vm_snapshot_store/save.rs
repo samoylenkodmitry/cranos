@@ -160,7 +160,7 @@ pub fn step() -> bool {
             wipe::stop();
             return creating;
         }
-        return close::step() || wipe::step() | creating;
+        return super::closed::step() || close::step() || wipe::step() | creating;
     };
     // The copy can take a block that gets zeros or an older copy now.
     close::stop();

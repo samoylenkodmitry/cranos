@@ -18,6 +18,7 @@ use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
 use cranos_runtime::program_note::{self, ProgramNote};
+use cranos_runtime::store_keys::Id;
 use cranos_runtime::vm_snapshot::{
     SNAPSHOT_STORE_INDEX_BYTES, SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex,
     SnapshotStoreSlot, cache_name, encode_store_index, newest_store_index,
@@ -49,7 +50,7 @@ pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
-pub use closed::{key_comes, look_now};
+pub use closed::{key_comes, look_again, look_now, without_key};
 use load::{Fault, Load};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
@@ -72,6 +73,8 @@ struct StoreBacking {
     saved: u64,
     /// CranOS knows the copies without a key, see [`closed::look`].
     looked: bool,
+    /// A person can still have a password from before for these copies. The number belongs to the main key.
+    without_key: Vec<(SnapshotStoreSlot, Id)>,
     /// The places of the copies in the index on the disk.
     named: Vec<u64>,
     /// These copies left the index on the disk. Their heads can still be there, see [`wipe`].
@@ -311,6 +314,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         changes: 0,
         saved: 0,
         looked: false,
+        without_key: Vec::new(),
         named: Vec::new(),
         left: Vec::new(),
         prefetch: SnapshotPrefetch::default(),

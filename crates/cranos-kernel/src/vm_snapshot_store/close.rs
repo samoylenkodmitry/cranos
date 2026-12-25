@@ -55,6 +55,12 @@ pub(super) fn stop() {
     drop(WORK.lock().take());
 }
 
+/// Copies that had no key can have one now.
+pub(super) fn look_again() {
+    stop();
+    *LOOKED.lock() = None;
+}
+
 /// The number of the open store and the number of its changes.
 fn store_now() -> Option<(u64, u64)> {
     STORE.lock().as_ref().map(|store| (store.number, store.changes))

@@ -118,6 +118,7 @@ pub mod nvme_recovery;
 pub mod pci_passthrough;
 pub mod pit;
 pub mod power_policy;
+pub mod old_memory;
 pub mod packed_chunk;
 pub mod prepare;
 pub mod process;

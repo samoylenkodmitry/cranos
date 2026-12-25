@@ -1,0 +1,220 @@
+//! The question about saved memory that this computer cannot open.
+//!
+//! Each closed copy names its main key, see [`crate::sealed::key_id`]. The person can have removed `LOCK.KEY` with
+//! another system, or `STORE.KEY` is gone. Then this computer does not have the key, but the copy can still hold
+//! the text of a person. So CranOS deletes nothing by itself. It asks for the password from before, see
+//! [`crate::store_keys::Keys::typed_old`], or for the word to delete the copies.
+//!
+//! The desktop asks one time after the start of the computer, for all programs together. A program without its key
+//! does not start. Its start brings the question again, for this program alone. No answer means "Later". Nothing
+//! is deleted without a second question.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A program whose copy has no key here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The name of the copy.
+    pub name: String,
+    /// The name for a person. `None`: the program is not installed any more.
+    pub label: Option<String>,
+    /// A password from before opens the copy.
+    pub has_password: bool,
+    /// The program has a home that stays.
+    pub has_files: bool,
+}
+
+/// A start that waits for the answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// The name of the copy.
+    pub name: String,
+    /// The program in the catalog.
+    pub program: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    TypePassword,
+    /// Opens the second question.
+    Delete,
+    /// The answer to the second question.
+    Sure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub programs: Vec<Kept>,
+    pub start: Option<Start>,
+    /// The second question, before the copies go away.
+    pub is_second: bool,
+}
+
+/// What the desktop does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    Ask(Question),
+    /// The key is here now. The program of [`Start::program`] can start.
+    Start(String),
+}
+
+/// What an answer does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Opens the page for the password.
+    ShowPassword,
+    Ask(Question),
+    /// Deletes these copies and then starts a program.
+    Delete { names: Vec<String>, start: Option<String> },
+}
+
+/// The state since the start of the computer.
+#[derive(Default)]
+pub struct OldMemory {
+    seen: bool,
+    start: Option<Start>,
+    /// The page for the password is open.
+    typing: bool,
+}
+
+impl OldMemory {
+    pub const fn new() -> Self {
+        Self { seen: false, start: None, typing: false }
+    }
+
+    /// A program did not start, because its copy has no key here.
+    pub fn start_waits(&mut self, start: Start) {
+        self.start = Some(start);
+    }
+
+    /// [`Self::next`] can have something to do.
+    pub fn is_due(&self) -> bool {
+        !self.seen || self.start.is_some() || self.typing
+    }
+
+    /// The desktop calls this while no other question and no page for a password is open. `kept`: all copies
+    /// without a key.
+    pub fn next(&mut self, kept: Vec<Kept>) -> Option<Next> {
+        let is_kept = |start: &Start| kept.iter().any(|one| one.name == start.name);
+        let start = self.start.take();
+        if core::mem::take(&mut self.typing) {
+            // The person did not type the right password. The program stays closed.
+            return start.filter(|start| !is_kept(start)).map(|start| Next::Start(start.program));
+        }
+        if let Some(start) = start {
+            if !is_kept(&start) {
+                return Some(Next::Start(start.program));
+            }
+            let mut programs = kept;
+            if self.seen {
+                programs.retain(|one| one.name == start.name);
+            }
+            return Some(Next::Ask(Question { programs, start: Some(start), is_second: false }));
+        }
+        (!self.seen && !kept.is_empty()).then_some(Next::Ask(Question { programs: kept, start: None, is_second: false }))
+    }
+
+    /// The person saw the question. It comes again only with the start of such a program.
+    pub fn was_seen(&mut self) {
+        self.seen = true;
+    }
+
+    pub fn answer(&mut self, question: Question, answer: Answer) -> Act {
+        self.seen = true;
+        match answer {
+            Answer::TypePassword => {
+                (self.start, self.typing) = (question.start, true);
+                Act::ShowPassword
+            }
+            Answer::Delete => Act::Ask(Question { is_second: true, ..question }),
+            Answer::Sure => Act::Delete {
+                names: question.programs.into_iter().map(|one| one.name).collect(),
+                start: question.start.map(|start| start.program),
+            },
+        }
+    }
+}
+
+const MOST_NAMES: usize = 4;
+
+/// The names in one line, for example "Notes, Files and 2 more programs".
+pub fn names<'a>(programs: impl Iterator<Item = &'a Kept>) -> String {
+    let (known, unknown): (Vec<_>, Vec<_>) = programs.partition(|one| one.label.is_some());
+    let mut parts: Vec<String> = known.iter().filter_map(|one| one.label.clone()).collect();
+    let more = parts.len().saturating_sub(MOST_NAMES);
+    if more > 0 {
+        parts.truncate(MOST_NAMES);
+        parts.push(if more == 1 { "1 more program".into() } else { format!("{more} more programs") });
+    }
+    match unknown.len() {
+        0 => {}
+        1 => parts.push("a program that is not installed".into()),
+        count => parts.push(format!("{count} programs that are not installed")),
+    }
+    let last = parts.pop().unwrap_or_default();
+    if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) }
+}
+
+impl Question {
+    /// The question from Settings, about all programs.
+    pub fn about_all(programs: Vec<Kept>) -> Self {
+        Self { programs, start: None, is_second: false }
+    }
+
+    /// A password from before can open at least one copy.
+    pub fn has_password(&self) -> bool {
+        self.programs.iter().any(|one| one.has_password)
+    }
+
+    /// The question belongs to the start of one program.
+    fn is_start(&self) -> bool {
+        self.start.is_some() && self.programs.len() == 1
+    }
+
+    pub fn title(&self) -> String {
+        let names = names(self.programs.iter());
+        if self.is_second {
+            format!("Delete the saved memory of {names}?")
+        } else {
+            format!("CranOS cannot open the saved memory of {names}")
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let one = self.programs.len() == 1;
+        if self.is_second {
+            let start = if one { "The program starts new." } else { "The programs start new." };
+            let files = match self.programs.iter().filter(|one| one.has_files).count() {
+                0 => "",
+                count if count == self.programs.len() && one => " Its files stay.",
+                count if count == self.programs.len() => " Their files stay.",
+                _ => " The files in the homes stay.",
+            };
+            return format!("Nobody can bring this memory back. {start}{files}");
+        }
+        let lost = || self.programs.iter().filter(|one| !one.has_password);
+        if !self.has_password() {
+            return String::from("The file EFI/cranos/STORE.KEY with its key is gone. No password opens this memory.");
+        }
+        match lost().count() {
+            0 => String::from("It needs the password that this computer had before."),
+            _ => format!(
+                "It needs the password that this computer had before. The key for {} is gone, and no password opens \
+                 this memory.",
+                names(lost())
+            ),
+        }
+    }
+
+    /// The button that leads to the second question, or that is its answer.
+    pub fn delete_button(&self) -> &'static str {
+        match (self.is_start(), self.is_second) {
+            (true, false) => "Start New…",
+            (true, true) => "Start New",
+            (false, false) => "Delete Memory…",
+            (false, true) => "Delete Memory",
+        }
+    }
+}

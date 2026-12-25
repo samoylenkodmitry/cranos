@@ -768,9 +768,10 @@ impl Keys {
         Some(self.bring(new, fresh, is_wide, false))
     }
 
-    /// `count`: so many files from [`Self::step`] are on the disk. The other ones failed.
-    pub fn written(&mut self, count: usize) {
-        let Some(Coming { table, fresh, is_old, writes, first }) = self.coming.take() else { return };
+    /// `count`: so many files from [`Self::step`] are on the disk. The other ones failed. Returns true when a copy
+    /// without a key can have one now.
+    pub fn written(&mut self, count: usize) -> bool {
+        let Some(Coming { table, fresh, is_old, writes, first }) = self.coming.take() else { return false };
         let is_done = count == writes;
         if is_done {
             self.table = Some(table);
@@ -786,6 +787,7 @@ impl Keys {
         if is_old {
             self.old_end = Some(if is_done { Older::Opened } else { Older::NotWritten });
         }
+        is_old && is_done
     }
 
     fn write_table(&mut self, table: Table, out: &mut impl Outside) -> Result<(), String> {

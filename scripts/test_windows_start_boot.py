@@ -397,8 +397,8 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
     say(f"the desktop without Windows: {guest.call('/desktop/pause')}")
     during = sorted(one[0] for one in times)[len(times) // 2]
     say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
-    # Windows works most at its own start. Without a rule the first program then needed 1.5 s and not 0.2 s.
-    assert max(times)[0] < 3 * sorted(alone)[2] + 0.3, "the preparation of Windows makes a program slow"
+    # Windows on the core of the desktop made this time twice as long.
+    assert during < 1.5 * sorted(alone)[2] + 0.03, "the preparation of Windows makes a program slow"
 
 
 def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
@@ -487,7 +487,7 @@ def run(args: argparse.Namespace) -> None:
                 build_ext4_with_files(data, files)
                 (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
-                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=8 if args.linux else 4, keep_variables=True,
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus or (8 if args.linux else 4), keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
                       extra_devices=[*dump_device(tmp / "heads.pcap"),
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
@@ -522,6 +522,7 @@ def main() -> None:
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
+    args.add_argument("--cpus", type=int, help="the cores of the emulator. Windows gets a core of its own from the fifth core on")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()

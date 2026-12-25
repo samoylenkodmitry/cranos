@@ -139,7 +139,7 @@ The first password and a removal have the same steps. The first password also ma
 
 **No free processor.** The desktop core then does both calculations one after the other. It takes at most 4 ms of a pass for the check and 2 ms of a pass for the second key. The desktop opens after the check.
 
-**A copy without its key** can belong to a lost `STORE.KEY`, a damaged file or a removed `LOCK.KEY`. CranOS leaves such a copy on the disk, and no other program takes its place. A start of its program begins new. The person reads this before the window opens. The program then changes its home, so this start uses up the old copy. When CranOS only cannot read the file in this run, the program does not start, and the person can try again.
+**A copy without its key** can belong to a lost `STORE.KEY`, a damaged file or a removed `LOCK.KEY`. CranOS leaves such a copy on the disk, and no other program takes its place. A start of its program begins new. The person reads this before the window opens. The program then changes its home, so this start uses up the old copy. A program without a home changes nothing, so its old copy stays. Its new memory then stays only in the RAM, and the question before a restart names the program. When CranOS only cannot read the file in this run, the program does not start, and the person can try again.
 
 Limits:
 

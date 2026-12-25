@@ -776,10 +776,13 @@ pub(crate) struct NvGpuDFlash2 {
 }
 
 impl NvGpuDFlash2 {
-    pub(crate) fn reset_state(&mut self, st: &mut ComputeState) -> Result<(), String> {
+    pub(crate) fn kv_slab_range(&self) -> (u64, usize) {
+        (self.kv_slab_va, self.kv_slab_bytes)
+    }
+
+    pub(crate) fn reset_host_cursors(&mut self) {
         self.kv_len = 0;
         self.kv_next_pos = 0;
-        st.zero_vram_range(self.kv_slab_va, self.kv_slab_bytes)
     }
 
     pub(crate) fn reset_prof(&mut self) {

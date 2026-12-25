@@ -1,6 +1,7 @@
 use cranos_runtime::vram_layout::{
-    ACTIVE_COMPOSITOR_DEADLINE_US, CacheLimit, DEFAULT_PT_VRAM_BYTES, IDLE_COMPOSITOR_DEADLINE_US,
-    PartClass, ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
+    ACTIVE_COMPOSITOR_DEADLINE_US, CacheLimit, DEFAULT_PT_VRAM_BYTES, GPU_STATE_RESET_CHUNK_BYTES,
+    GpuStateResetPhase, GpuStateResetState, IDLE_COMPOSITOR_DEADLINE_US, PartClass,
+    ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
     SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
     VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
     align_up_checked, divide_parts, plan_prefill_chunk_tokens, resolve_slab_slot_va,
@@ -582,4 +583,72 @@ fn resumable_batch_state_bounds_cold_layer_ticks_and_protects_partial_commit_abo
     let o_spec = abort_spec.abort();
     assert!(!o_spec.requires_gpu_state_reset);
     assert_eq!(o_spec.completed_layers, 12);
+}
+
+#[test]
+fn chunked_gpu_state_reset_bounds_core0_ticks_across_primary_and_drafter_slabs() {
+    // Model 64 MiB primary recurrent state + 10 MiB DFlash2 KV ring zeroed in 4 MiB chunks
+    // (~2 ms/chunk) under an 8 ms Core 0 frame budget.
+    let primary = 64usize << 20;
+    let drafter = 10usize << 20;
+    let mut reset = GpuStateResetState::new(primary, drafter, GPU_STATE_RESET_CHUNK_BYTES);
+    assert_eq!(reset.phase(), GpuStateResetPhase::FlushPending);
+    assert!(!reset.is_done());
+    assert!(reset.next_zero_slice().is_none());
+
+    reset.finish_flush();
+    assert_eq!(
+        reset.phase(),
+        GpuStateResetPhase::ZeroPrimary {
+            off: 0,
+            total: primary,
+        }
+    );
+
+    let mut primary_zeroed = 0usize;
+    let mut drafter_zeroed = 0usize;
+    let mut ticks = 0u32;
+    let mut max_tick_ns = 0u64;
+    while !reset.is_done() {
+        ticks += 1;
+        let mut tick_ns = 0u64;
+        while let Some(slice) = reset.next_zero_slice() {
+            assert!(slice.len > 0 && slice.len <= GPU_STATE_RESET_CHUNK_BYTES);
+            if slice.is_drafter {
+                assert_eq!(slice.offset, drafter_zeroed);
+                drafter_zeroed += slice.len;
+            } else {
+                assert_eq!(slice.offset, primary_zeroed);
+                primary_zeroed += slice.len;
+            }
+            reset.advance_zero(slice.len);
+            tick_ns += 2_000_000; // 2 ms per 4 MiB staging DMA
+            if reset.should_yield_after_chunk(tick_ns, 8_000_000) {
+                break;
+            }
+        }
+        max_tick_ns = max_tick_ns.max(tick_ns);
+    }
+
+    assert_eq!(primary_zeroed, primary);
+    assert_eq!(drafter_zeroed, drafter);
+    assert!(ticks >= 5, "74 MiB reset at 2 ms/4 MiB must span >= 5 ticks, got {ticks}");
+    assert!(max_tick_ns <= 8_000_000, "no reset tick may exceed 8 ms, got {max_tick_ns}");
+    assert!(reset.yields() >= 4);
+
+    // Model without drafter (`drafter_bytes == 0`) skips ZeroDrafter directly to Done.
+    let mut no_df = GpuStateResetState::new(6usize << 20, 0, GPU_STATE_RESET_CHUNK_BYTES);
+    no_df.finish_flush();
+    let s1 = no_df.next_zero_slice().unwrap();
+    assert!(!s1.is_drafter && s1.offset == 0 && s1.len == 4 << 20);
+    no_df.advance_zero(s1.len);
+    let s2 = no_df.next_zero_slice().unwrap();
+    assert!(!s2.is_drafter && s2.offset == 4 << 20 && s2.len == 2 << 20);
+    no_df.advance_zero(s2.len);
+    assert!(no_df.is_done());
+
+    // Empty slabs finish immediately after flush.
+    let mut empty = GpuStateResetState::new(0, 0, 0);
+    empty.finish_flush();
+    assert!(empty.is_done());
 }

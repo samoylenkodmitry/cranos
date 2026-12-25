@@ -4,6 +4,7 @@ mod trampoline;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi;
@@ -271,6 +272,9 @@ struct WorkDispatch {
     ctx_ptr: AtomicPtr<()>,
     /// A write here wakes the cores that watch `epoch`, because both share a cache line.
     background: AtomicUsize,
+    // Per-slot packed `(epoch << 8) | worker_rank` assignments written with `Release` before
+    // `epoch` advances so sparse non-contiguous free cores participate with zero epoch-skew races.
+    slot_assignments: [AtomicU64; MAX_WORKERS],
 }
 
 #[repr(align(64))]
@@ -284,7 +288,18 @@ static DISPATCH: WorkDispatch = WorkDispatch {
     fn_ptr: AtomicUsize::new(0),
     ctx_ptr: AtomicPtr::new(core::ptr::null_mut()),
     background: AtomicUsize::new(0),
+    slot_assignments: [const { AtomicU64::new(0) }; MAX_WORKERS],
 };
+
+thread_local! {
+    static PHYSICAL_SLOT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Returns the physical core slot (`0` on BSP, `1..phys` on pooled APs) of the calling processor.
+#[inline]
+pub fn current_physical_slot() -> usize {
+    PHYSICAL_SLOT.with(Cell::get)
+}
 
 static DONE: DoneCounter = DoneCounter {
     count: AtomicU32::new(0),
@@ -347,6 +362,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     sync_amd_cstate_msrs_on_ap();
 
     let primary_slot = worker_id as usize;
+    PHYSICAL_SLOT.with(|c| c.set(primary_slot));
     let primary = !is_smt_secondary_thread();
     let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
     let until_interrupt = sleeps_until_interrupt();
@@ -490,19 +506,26 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             continue;
         }
         let total = DISPATCH.active_workers.load(Ordering::Relaxed);
-        if primary_slot < total {
+        let packed = if primary_slot < MAX_WORKERS {
+            DISPATCH.slot_assignments[primary_slot].load(Ordering::Acquire)
+        } else {
+            0
+        };
+        if let Some(rank) =
+            cranos_runtime::ap_service::resolve_slot_assignment(cur, packed, total)
+        {
             idle_spins = 0;
             let f_raw = DISPATCH.fn_ptr.load(Ordering::Relaxed);
             if f_raw != 0 {
                 let f: WorkFn = unsafe { core::mem::transmute(f_raw) };
                 let ctx = DISPATCH.ctx_ptr.load(Ordering::Relaxed) as *const ();
-                f(primary_slot, total, ctx);
+                f(rank, total, ctx);
             }
             DONE.count.fetch_add(1, Ordering::Release);
             // Many short jobs in a row leave no time for a sleep, so the timer does not come.
             between_pieces(primary_slot);
         } else {
-            // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
+            // Unused core for this dispatch (or non-work epoch):
             // return straight to its sleep so it burns ~0 W instead of spinning.
             idle_spins = AP_IDLE_SPINS;
         }
@@ -529,9 +552,9 @@ fn cares_for_sound(slot: usize) -> bool {
 }
 
 /// Each worker of a long job calls this between two pieces of its share. The desktop core waits for the
-/// job and no core is idle, so this worker looks after the sound.
-pub fn between_pieces(worker: usize) {
-    if cares_for_sound(worker) {
+/// job and no core is idle, so the physical sound core looks after the sound.
+pub fn between_pieces(_worker: usize) {
+    if cares_for_sound(current_physical_slot()) {
         crate::hda::stream::spare_core_looks(false);
     }
 }
@@ -1392,16 +1415,50 @@ pub fn wake_dedicated_ap() {
     }
 }
 
-/// Runs `f(worker_id, num_workers)` across `num_workers` bare-metal cores
-/// simultaneously using our lock-free atomic spin barrier.
-/// Worker 0 runs on the calling core (BSP); workers 1..num_workers run on contiguous pooled APs.
+/// Snapshot of live physical-core availability for a `parallel_run` dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct ParallelWorkerSnapshot {
+    pub phys_cores: usize,
+    pub unreserved_cores: usize,
+    pub reserved_mask: u64,
+}
+
+/// Reads the live reserved-slot bitmask from [`DEDICATED_SLOTS`] for diagnostics.
+pub fn parallel_worker_snapshot() -> ParallelWorkerSnapshot {
+    let phys = physical_cores().min(MAX_WORKERS);
+    let mut reserved_mask = 0u64;
+    for slot in 1..phys {
+        if DEDICATED_SLOTS[slot].gate.is_reserved() {
+            reserved_mask |= 1u64 << slot;
+        }
+    }
+    let all = cranos_runtime::ap_service::plan_sparse_parallel_workers(phys, phys, reserved_mask);
+    ParallelWorkerSnapshot {
+        phys_cores: phys,
+        unreserved_cores: all.worker_count,
+        reserved_mask,
+    }
+}
+
+/// Runs `f(worker_id, num_workers)` across up to `max_workers` unreserved bare-metal cores
+/// simultaneously using a lock-free packed `(epoch, rank)` dispatch barrier.
+/// Worker 0 runs on the calling core (BSP); workers `1..num_workers` run densely across every
+/// unreserved physical AP core (even when lower slots are reserved by VMs).
 pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
     let phys = physical_cores().min(MAX_WORKERS);
-    let first_reserved = (1..phys)
-        .find(|&s| DEDICATED_SLOTS[s].gate.is_reserved())
-        .unwrap_or(phys);
-    let workers = max_workers.min(first_reserved).max(1);
-    if workers == 1 {
+    let mut reserved_mask = 0u64;
+    for slot in 1..phys {
+        if DEDICATED_SLOTS[slot].gate.is_reserved() {
+            reserved_mask |= 1u64 << slot;
+        }
+    }
+    let plan = cranos_runtime::ap_service::plan_sparse_parallel_workers(
+        phys,
+        max_workers,
+        reserved_mask,
+    );
+    let workers = plan.worker_count;
+    if workers <= 1 {
         f(0, 1);
         return;
     }
@@ -1411,6 +1468,7 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
         func(worker_id, total);
     }
 
+    let next_epoch = DISPATCH.epoch.load(Ordering::Relaxed).wrapping_add(1);
     DONE.count.store(0, Ordering::Relaxed);
     DISPATCH.active_workers.store(workers, Ordering::Relaxed);
     DISPATCH
@@ -1419,10 +1477,23 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
     DISPATCH
         .ctx_ptr
         .store(f as *const F as *mut (), Ordering::Relaxed);
+    let mut publish = plan.ap_slot_mask;
+    while publish != 0 {
+        let slot = publish.trailing_zeros() as usize;
+        publish &= publish - 1;
+        let packed = cranos_runtime::ap_service::pack_slot_assignment(
+            next_epoch,
+            plan.slot_ranks[slot],
+        );
+        DISPATCH.slot_assignments[slot].store(packed, Ordering::Release);
+    }
 
     // SeqCst epoch increment wakes spinning/MWAIT APs immediately; IPI wakes any CC6-parked APs.
     DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
-    for slot in 1..workers {
+    let mut wake = plan.ap_slot_mask;
+    while wake != 0 {
+        let slot = wake.trailing_zeros() as usize;
+        wake &= wake - 1;
         wake_sleeping_ap(slot);
     }
 

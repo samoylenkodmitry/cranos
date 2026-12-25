@@ -125,9 +125,10 @@ pub fn status_line() -> String {
     }
 }
 
-pub fn reset_state() {
+/// Arms an asynchronous, frame-budgeted GPU state reset without blocking Core 0.
+pub fn request_reset_state() {
     if crate::nvgpu_qwen4::is_active() {
-        crate::nvgpu_qwen4::reset_state();
+        crate::nvgpu_qwen4::request_reset_state();
     }
 }
 

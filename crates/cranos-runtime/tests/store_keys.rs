@@ -903,18 +903,25 @@ fn the_door_of_deleted_programs_goes_away() {
             if !present.is_empty() {
                 computer.enter(present);
             }
-            let writes = computer.hands.keys.forget_old().unwrap();
+            let writes = computer.hands.keys.forget_old(|_| false).unwrap();
             computer.hands.bring(writes);
         };
         cut_everywhere(&files, act, |files, at| {
             // After a cut the doors are there or not. The other programs go on.
             let mut computer = Computer::start_and_unlock(files, present);
             assert!(own.iter().all(|copy| computer.opens(copy)), "{present} {at}");
-            assert!([Some(3), None].contains(&computer.hands.keys.forget_old().map(|writes| writes.len())), "{at}");
+            assert!([Some(3), None].contains(&computer.hands.keys.forget_old(|_| false).map(|writes| writes.len())), "{at}");
         });
+        // One program starts new. The password of the other one stays.
+        let mut computer = Computer::start_and_unlock(&files, present);
+        let writes = computer.hands.keys.forget_old(|key| *key == id(&second)).unwrap();
+        computer.hands.bring(writes);
+        assert!(!computer.hands.keys.is_behind_old(&id(&first)) && computer.hands.keys.is_behind_old(&id(&second)));
+        assert!(computer.hands.keys.forget_old(|key| *key == id(&second)).is_none(), "nothing changes");
+        assert!(computer.type_old("second") && computer.opens(&second) && !computer.opens(&first));
         let mut computer = Computer::start_and_unlock(&files, present);
         act(&mut computer);
-        assert!(computer.hands.keys.forget_old().is_none());
+        assert!(computer.hands.keys.forget_old(|_| false).is_none());
         for (password, copy) in [(OLD, &first), ("second", &second)] {
             assert!(!computer.type_old(password) && !computer.opens(copy));
             assert!(!computer.hands.keys.is_behind_old(&id(copy)));

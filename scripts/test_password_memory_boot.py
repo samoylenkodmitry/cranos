@@ -20,7 +20,8 @@ presses the keys for the password, because the lock screen takes no key from the
 7. Somebody removed the password with another system. CranOS asks for the password from before. A wrong one
    changes nothing. With the right one the notes start by themselves, and both programs go on. The person sets
    another password.
-8. The same again, but the person deletes the memory. No text is on the disk, and both programs start new.
+8. The same again. The person lets the notes start new. The password from before still opens the safe.
+9. The same again, but the person deletes the memory of both programs, and they start new.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
@@ -84,12 +85,12 @@ class Session(KeepSession):
         print(f"  {len(before)} copies closed after {closed:.1f} s, zeros after {time.monotonic() - began:.1f} s, "
               f"longest pause {self.longest_ms():.1f} ms", flush=True)
 
-    def notes_by_themselves(self, seconds=30):
-        """The notes start by themselves after the password."""
+    def by_itself(self, program, seconds=30):
+        """The program starts by itself after an answer or the password."""
         def first():
             return next(iter(surfaces(self.desktop.get("/vm/window"))), None)
 
-        return self.start(NOTES, begin=lambda: wait_for("window of the notes", first, seconds))
+        return self.start(program, begin=lambda: wait_for(f"window of {program}", first, seconds))
 
     def loads(self):
         return re.findall(r"(?:prefetched|loaded) '[^']+' \(\d+ MiB, [^)]*\) in \d+ ms", self.text())
@@ -142,7 +143,7 @@ def starts_locked(session, reports):
     assert session.on_disk() == before
     print("PASS no program starts before the password, and its memory stays on the disk", flush=True)
     session.unlock(PASSWORD)
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     reports[NOTES] = same(again, reports[NOTES])
     print("PASS the program goes on by itself after the password", flush=True)
     session.close(NOTES, surface, LIMIT)
@@ -162,7 +163,7 @@ def new_password(session, reports):
     session.desktop.type(PASSWORD + "\n")
     session.desktop.says("lock:message", "Wrong password.")
     session.unlock(NEW_PASSWORD)
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     reports[NOTES] = same(again, reports[NOTES])
     session.close(NOTES, surface, LIMIT)
     session.wait_saved(LIMIT)
@@ -181,7 +182,7 @@ def new_password(session, reports):
 def password_removed(session, reports):
     session.service()
     session.desktop.opened()
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     reports[NOTES] = same(again, reports[NOTES])
     session.close(NOTES, surface, LIMIT)
     session.wait_saved(LIMIT)
@@ -257,7 +258,7 @@ def starts_new(session, reports):
     session.desktop.press(tag="old-memory:delete")
     question(session, "Notes", second=True)
     session.desktop.press(tag="old-memory:sure")
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     assert again["run"] != reports[NOTES]["run"], again
     reports[NOTES] = again
     print("PASS a program starts new only after two answers", flush=True)
@@ -279,7 +280,7 @@ def with_keys(session, reports):
     session.desktop.press(tag="old-memory:delete")
     question(session, "Notes", second=True)
     session.desktop.press(tag="old-memory:sure")
-    surface, reports[NOTES] = session.notes_by_themselves()
+    surface, reports[NOTES] = session.by_itself(NOTES)
     session.close(NOTES, surface, LIMIT)
     session.wait_saved(LIMIT)
     reports[SAFE] = same(session.use(SAFE), reports[SAFE])
@@ -302,7 +303,7 @@ def password_from_before(session, reports):
     assert session.on_disk() == before
     session.desktop.type(PASSWORD + "\n")
     session.desktop.opened()
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     reports[NOTES] = same(again, reports[NOTES])
     print("PASS the program goes on by itself after the password from before", flush=True)
     session.close(NOTES, surface, LIMIT)
@@ -315,6 +316,36 @@ def password_from_before(session, reports):
     session.restart()
 
 
+def one_starts_new(session, reports):
+    session.service()
+    session.desktop.opened()
+    question(session, "Notes", "Safe")
+    session.desktop.press(tag="old-memory:later")
+    begin_program(session, NOTES)
+    question(session, "Notes")
+    session.desktop.press(tag="old-memory:delete")
+    question(session, "Notes", second=True)
+    session.desktop.press(tag="old-memory:sure")
+    surface, again = session.by_itself(NOTES)
+    assert again["run"] != reports[NOTES]["run"], again
+    reports[NOTES] = again
+    session.close(NOTES, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    begin_program(session, SAFE)
+    question(session, "Safe")
+    session.desktop.press(tag="old-memory:password")
+    session.desktop.type(PASSWORD + "\n")
+    session.desktop.opened()
+    surface, again = session.by_itself(SAFE)
+    reports[SAFE] = same(again, reports[SAFE])
+    print("PASS one program starts new, and the password from before still opens the other one", flush=True)
+    session.close(SAFE, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    set_password(session.desktop)
+    session.wait_closed()
+    session.restart()
+
+
 def deletes_memory(session, reports):
     session.service()
     session.desktop.opened()
@@ -323,7 +354,7 @@ def deletes_memory(session, reports):
     text = question(session, "Notes", "Safe", second=True)
     assert "Nobody can bring this memory back" in text and "Their files stay" in text, text
     session.desktop.press(tag="old-memory:sure")
-    surface, again = session.notes_by_themselves()
+    surface, again = session.by_itself(NOTES)
     assert again["run"] != reports[NOTES]["run"], again
     # The files of the program are there: this run found the report of the last one.
     assert session.report(NOTES), "the home is empty"
@@ -338,7 +369,7 @@ def deletes_memory(session, reports):
 def after_the_deletion(session, reports):
     session.service()
     session.desktop.opened()
-    session.notes_by_themselves()
+    session.by_itself(NOTES)
     assert not session.desktop.controls(tag="old-memory:title")
     print("PASS the question does not come again", flush=True)
 
@@ -413,6 +444,8 @@ def main():
         boot_partition.rename(image, {"LOCK.KEY": "XOCK.KEY"})
         boot("password-from-before", password_from_before)
         boot_partition.rename(image, {"LOCK.KEY": "YOCK.KEY"})
+        boot("one-starts-new", one_starts_new)
+        boot_partition.rename(image, {"LOCK.KEY": "ZOCK.KEY"})
         boot("deletes-memory", deletes_memory)
         boot("after-the-deletion", after_the_deletion)
     print("PASS PASSWORD MEMORY")

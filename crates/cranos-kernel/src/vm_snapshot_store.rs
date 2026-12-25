@@ -50,7 +50,7 @@ pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
-pub use closed::{key_comes, look_again, look_now, without_key};
+pub use closed::{copies_without_key, key_comes, look_again, look_now, without_key};
 use load::{Fault, Load};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";

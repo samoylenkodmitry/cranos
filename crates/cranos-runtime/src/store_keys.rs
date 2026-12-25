@@ -722,13 +722,17 @@ impl Keys {
         Some(self.bring(table, found, true, true))
     }
 
-    /// Nobody needs the keys behind a password from before any more. Returns the files like [`Self::step`]. Their
-    /// programs left the disk before.
-    pub fn forget_old(&mut self) -> Option<Vec<Write>> {
-        if !self.is_ready() || self.old_doors().next().is_none() {
+    /// The person deleted some copies. A password from before stays while a copy still needs one of its keys. Returns
+    /// the files like [`Self::step`].
+    pub fn forget_old(&mut self, is_needed: impl Fn(&Id) -> bool) -> Option<Vec<Write>> {
+        if !self.is_ready() {
             return None;
         }
-        let table = self.table.as_ref()?.tidy(self.lock(), |_| true);
+        let old = self.table.as_ref()?;
+        let table = old.tidy(self.lock(), |id| self.knows(id) || !is_needed(id));
+        if table.is_same(old) {
+            return None;
+        }
         Some(self.bring(table, Vec::new(), true, false))
     }
 

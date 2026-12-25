@@ -122,13 +122,15 @@ pub fn look_again() {
 /// The names of the copies whose key this computer does not have. The second value says that a password from before
 /// opens the copy. `None`: CranOS does not know the copies yet.
 pub fn without_key() -> Option<Vec<(String, bool)>> {
-    let copies = {
-        let store = STORE.lock();
-        let store = store.as_ref().filter(|store| store.looked)?;
-        let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
-        copies.map(|(slot, id)| (slot.app_key.clone(), *id)).collect::<Vec<_>>()
-    };
-    Some(copies.into_iter().map(|(key, id)| (key, store_key::is_behind_old(&id))).collect())
+    Some(copies_without_key()?.into_iter().map(|(name, id)| (name, store_key::is_behind_old(&id))).collect())
+}
+
+/// The names of these copies and the numbers of their keys.
+pub fn copies_without_key() -> Option<Vec<(String, Id)>> {
+    let store = STORE.lock();
+    let store = store.as_ref().filter(|store| store.looked)?;
+    let copies = store.without_key.iter().filter(|(slot, _)| store.index.slots.contains(slot));
+    Some(copies.map(|(slot, id)| (slot.app_key.clone(), *id)).collect())
 }
 
 /// Waits for the key of the saved memory of a program that starts now. An error says that the key needs the

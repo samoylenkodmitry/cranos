@@ -983,8 +983,9 @@ mod store_key {
 
     /// The person deleted the copies behind an older password. Returns false when no door is left for one.
     pub fn forget_old() -> bool {
+        let copies = super::vm_snapshot_store::copies_without_key().unwrap();
         let mut computer = computer();
-        let writes = computer.keys.forget_old();
+        let writes = computer.keys.forget_old(|id| copies.iter().any(|copy| copy.1 == *id));
         let is_there = writes.is_some();
         writes.into_iter().for_each(|writes| computer.bring(writes));
         is_there
@@ -3683,6 +3684,7 @@ fn one_program_starts_new_and_the_other_one_stays() {
     let _lock = boot();
     old_password("tomorrow");
     assert!(delete_slot("mine"));
+    assert!(!store_key::forget_old(), "the other program needs the password from before");
     assert_eq!((key_comes("mine"), without_key()), (Ok(()), vec![("other".to_string(), true)]));
     save("mine", 6).unwrap();
     while pass() {}

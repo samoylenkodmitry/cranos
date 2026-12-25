@@ -205,8 +205,8 @@ pub fn old_end() -> Option<Older> {
     KEYS.lock().old_end()
 }
 
-/// The person deleted the copies behind a password from before, so the next [`step`] removes their keys. A power cut
-/// before that leaves a door without a copy.
+/// The person deleted copies behind a password from before, so the next [`step`] removes the keys that no copy needs
+/// any more. A power cut before that leaves a door without a copy.
 pub fn forget_old() {
     FORGET.store(true, Ordering::Release);
 }
@@ -254,10 +254,12 @@ fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
 pub fn step() -> bool {
     let mut writes = WRITES.lock();
     if writes.is_none() {
+        let copies = FORGET.load(Ordering::Acquire).then(crate::vm_snapshot_store::copies_without_key).flatten();
         let mut keys = KEYS.lock();
         let forget = |keys: &mut Keys| {
-            let is_due = keys.is_ready() && FORGET.swap(false, Ordering::AcqRel);
-            is_due.then(|| keys.forget_old()).flatten()
+            let copies = copies.filter(|_| keys.is_ready())?;
+            FORGET.store(false, Ordering::Release);
+            keys.forget_old(|id| copies.iter().any(|copy| copy.1 == *id))
         };
         let new = keys.step(&pal::fill_random).or_else(|| forget(&mut keys));
         *writes = new.map(|new| Box::pin(bring(new)) as Writes);

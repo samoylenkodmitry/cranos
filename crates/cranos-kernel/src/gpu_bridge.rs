@@ -2721,6 +2721,19 @@ pub fn pump_vr_bus(now_ns: u64) {
     }
 }
 
+static LAST_VENUS_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanosecond timestamp of the most recent Venus guest frame or Vulkan command submission.
+/// Background LLM GPU re-upload yields while programs actively draw ("windows go first").
+pub fn last_venus_present_ns() -> u64 {
+    LAST_VENUS_ACTIVITY_NS.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn record_venus_activity() {
+    LAST_VENUS_ACTIVITY_NS.store(crate::cpu::now_nanos(), Ordering::Relaxed);
+}
+
 /// Copy an already fenced transfer buffer into private host memory. No
 /// guest pointer escapes this VM exit. The bridge lock pins the service
 /// arena and excludes revocation through the last read.
@@ -2747,7 +2760,11 @@ pub fn copy_frame(
         unsafe { core::ptr::copy_nonoverlapping(range.start as *const u8, part.as_mut_ptr(), len) };
         remaining = rest;
     }
-    remaining.is_empty()
+    let ok = remaining.is_empty();
+    if ok {
+        record_venus_activity();
+    }
+    ok
 }
 
 /// Submits one VirtIO-GPU `controlq` request from an isolated Venus app guest.
@@ -2773,6 +2790,7 @@ pub fn submit_guest_cmd(
                 };
                 if grew {
                     svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                    record_venus_activity();
                     crate::power::note_guest_activity(true);
                     wake = true;
                 }
@@ -3432,38 +3450,47 @@ pub fn card_is_lost() -> bool {
     }
 }
 
+/// Polls once for a pending compute-worker `CardLink` answer without blocking Core 0.
+/// Returns `None` while the worker has not yet replied and `deadline_ns` has not passed.
+pub fn card_poll_answer(deadline_ns: u64) -> Option<Result<CardAnswer, CardError>> {
+    let step = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                if let Some(ans) = svc.card_link.answer() {
+                    Some(ans)
+                } else if !svc.service_vm_alive {
+                    Some(Err(CardError::Lost))
+                } else {
+                    let _ = svc.card_link.has_message();
+                    None
+                }
+            }
+            ServiceState::Idle => Some(Err(CardError::Lost)),
+        }
+    };
+    if step.is_some() {
+        return step;
+    }
+    if crate::cpu::now_nanos() >= deadline_ns {
+        let mut guard = lock_state();
+        if let ServiceState::Active(svc) = &mut *guard {
+            svc.card_link.timed_out();
+        }
+        return Some(Err(CardError::Lost));
+    }
+    None
+}
+
 fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
     let now0 = crate::cpu::now_nanos();
     let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
     let mut last_pump = now0;
     loop {
-        let step = {
-            let mut guard = lock_state();
-            match &mut *guard {
-                ServiceState::Active(svc) => {
-                    if let Some(ans) = svc.card_link.answer() {
-                        Some(ans)
-                    } else if !svc.service_vm_alive {
-                        Some(Err(CardError::Lost))
-                    } else {
-                        let _ = svc.card_link.has_message();
-                        None
-                    }
-                }
-                ServiceState::Idle => Some(Err(CardError::Lost)),
-            }
-        };
-        if let Some(ans) = step {
+        if let Some(ans) = card_poll_answer(deadline) {
             return ans;
         }
         let now = crate::cpu::now_nanos();
-        if now >= deadline {
-            let mut guard = lock_state();
-            if let ServiceState::Active(svc) = &mut *guard {
-                svc.card_link.timed_out();
-            }
-            return Err(CardError::Lost);
-        }
         if now.saturating_sub(last_pump) >= 4_000_000 {
             crate::fb::pump_live_without_net();
             crate::input::poll_serial();
@@ -3474,9 +3501,10 @@ fn wait_card_answer(timeout_ms: u64) -> Result<CardAnswer, CardError> {
     }
 }
 
-/// Opens a compute-worker card session on the active GPU-service micro-VM, holding a service
-/// reference until [`card_leave`] completes so closing the last Venus app cannot stop the VM.
-pub fn card_open(timeout_ms: u64) -> Result<OpenCard, CardError> {
+/// Starts an asynchronous `CardOpen` RPC on the active GPU-service micro-VM without blocking
+/// Core 0. Poll completion with [`card_poll_answer`]; on failure or early abort call
+/// [`card_leave_start`] / [`card_leave_poll`] (or [`card_leave`]) to release the service ref.
+pub fn card_open_start() -> Result<(), CardError> {
     {
         let mut guard = lock_state();
         let ServiceState::Active(svc) = &mut *guard else {
@@ -3499,6 +3527,13 @@ pub fn card_open(timeout_ms: u64) -> Result<OpenCard, CardError> {
         svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
     }
     notify_service_tx_ready();
+    Ok(())
+}
+
+/// Opens a compute-worker card session on the active GPU-service micro-VM, holding a service
+/// reference until [`card_leave`] completes so closing the last Venus app cannot stop the VM.
+pub fn card_open(timeout_ms: u64) -> Result<OpenCard, CardError> {
+    card_open_start()?;
     match wait_card_answer(timeout_ms) {
         Ok(CardAnswer::Open(card)) => Ok(card),
         Ok(_) => {
@@ -3512,12 +3547,8 @@ pub fn card_open(timeout_ms: u64) -> Result<OpenCard, CardError> {
     }
 }
 
-/// Requests a card VRAM or shared-RAM allocation from the active compute worker.
-pub fn card_take(
-    kind: CardMemoryKind,
-    bytes: u64,
-    timeout_ms: u64,
-) -> Result<CardMemory, CardError> {
+/// Starts an asynchronous `CardTake` RPC without blocking Core 0; poll via [`card_poll_answer`].
+pub fn card_take_start(kind: CardMemoryKind, bytes: u64) -> Result<(), CardError> {
     {
         let mut guard = lock_state();
         let ServiceState::Active(svc) = &mut *guard else {
@@ -3530,6 +3561,16 @@ pub fn card_take(
         svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
     }
     notify_service_tx_ready();
+    Ok(())
+}
+
+/// Requests a card VRAM or shared-RAM allocation from the active compute worker.
+pub fn card_take(
+    kind: CardMemoryKind,
+    bytes: u64,
+    timeout_ms: u64,
+) -> Result<CardMemory, CardError> {
+    card_take_start(kind, bytes)?;
     match wait_card_answer(timeout_ms) {
         Ok(CardAnswer::Taken(mem)) => Ok(mem),
         Ok(_) => Err(CardError::Lost),
@@ -3558,9 +3599,8 @@ pub fn card_give(id: u32, timeout_ms: u64) -> Result<(), CardError> {
     }
 }
 
-/// Closes the active compute-worker session, waiting for all shared memory uses to end and
-/// `CardClose` to complete before releasing the GPU-service reference.
-pub fn card_leave(timeout_ms: u64) {
+/// Begins non-blocking `CardClose` teardown; poll completion with [`card_leave_poll`].
+pub fn card_leave_start() {
     let mut wake = false;
     {
         let mut guard = lock_state();
@@ -3575,43 +3615,35 @@ pub fn card_leave(timeout_ms: u64) {
     if wake {
         notify_service_tx_ready();
     }
-    let now0 = crate::cpu::now_nanos();
-    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
-    let mut last_pump = now0;
-    loop {
-        let mut wake_now = false;
-        let done = {
-            let mut guard = lock_state();
-            match &mut *guard {
-                ServiceState::Active(svc) => {
-                    let had = svc.card_link.pending_message();
-                    if svc.card_link.is_closed() || !svc.service_vm_alive {
-                        true
-                    } else {
-                        if !had && svc.card_link.has_message() {
-                            svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                            wake_now = true;
-                        }
-                        false
+}
+
+/// Advances non-blocking `CardClose` teardown; returns `true` once closed (or past `deadline_ns`)
+/// and releases the GPU-service reference held by the compute link.
+pub fn card_leave_poll(deadline_ns: u64) -> bool {
+    let mut wake_now = false;
+    let done = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                let had = svc.card_link.pending_message();
+                if svc.card_link.is_closed() || !svc.service_vm_alive {
+                    true
+                } else {
+                    if !had && svc.card_link.has_message() {
+                        svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                        wake_now = true;
                     }
+                    false
                 }
-                ServiceState::Idle => true,
             }
-        };
-        if wake_now {
-            notify_service_tx_ready();
+            ServiceState::Idle => true,
         }
-        let now = crate::cpu::now_nanos();
-        if done || now >= deadline {
-            break;
-        }
-        if now.saturating_sub(last_pump) >= 4_000_000 {
-            crate::fb::pump_live_without_net();
-            crate::input::poll_serial();
-            last_pump = now;
-        }
-        crate::tools::tick_gpu_service_once();
-        core::hint::spin_loop();
+    };
+    if wake_now {
+        notify_service_tx_ready();
+    }
+    if !done && crate::cpu::now_nanos() < deadline_ns {
+        return false;
     }
     let release_ref = {
         let mut guard = lock_state();
@@ -3626,5 +3658,28 @@ pub fn card_leave(timeout_ms: u64) {
     };
     if release_ref {
         release_client_ref();
+    }
+    true
+}
+
+/// Closes the active compute-worker session, waiting for all shared memory uses to end and
+/// `CardClose` to complete before releasing the GPU-service reference.
+pub fn card_leave(timeout_ms: u64) {
+    card_leave_start();
+    let now0 = crate::cpu::now_nanos();
+    let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
+    let mut last_pump = now0;
+    loop {
+        if card_leave_poll(deadline) {
+            break;
+        }
+        let now = crate::cpu::now_nanos();
+        if now.saturating_sub(last_pump) >= 4_000_000 {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            last_pump = now;
+        }
+        crate::tools::tick_gpu_service_once();
+        core::hint::spin_loop();
     }
 }

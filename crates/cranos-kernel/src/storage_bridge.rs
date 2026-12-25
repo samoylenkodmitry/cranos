@@ -87,6 +87,8 @@ const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 pub struct Service {
     /// The number of the present start, or 0 without one. No two starts have the same number.
     generation: AtomicU64,
+    /// The time of the present start.
+    began_ns: AtomicU64,
     ready: AtomicBool,
     guests_stay_in_folder: AtomicBool,
     new_entries_take_owner: AtomicBool,
@@ -383,6 +385,7 @@ impl Service {
     const fn new(index: usize) -> Self {
         Self {
             generation: AtomicU64::new(0),
+            began_ns: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             guests_stay_in_folder: AtomicBool::new(false),
             new_entries_take_owner: AtomicBool::new(false),
@@ -656,6 +659,7 @@ impl Service {
         self.slow.store(false, Ordering::Release);
         self.disks.open(generation, slots, silent);
         self.rpc.start(generation);
+        self.began_ns.store(crate::cpu::now_nanos(), Ordering::Relaxed);
         self.generation.store(generation, Ordering::Release);
         UI_CHANGED.store(true, Ordering::Release);
     }
@@ -1119,6 +1123,12 @@ impl Service {
                 self.disks.opened(slot);
             }
             self.ready.store(true, Ordering::Release);
+            let (began, now) = (self.began_ns.load(Ordering::Relaxed), crate::cpu::now_nanos());
+            crate::kprintln!(
+                "[storage-service] ready {} ms after its start, {} ms after the power-on",
+                now.saturating_sub(began) / 1_000_000,
+                now / 1_000_000
+            );
             UI_CHANGED.store(true, Ordering::Release);
             crate::smp::wake_bsp();
         }
@@ -1811,6 +1821,25 @@ pub fn partitions() -> Vec<LivePartitionStatus> {
             }
         })
         .collect()
+}
+
+/// Starts the service one time after a power-on, before the first click. A computer without a program for
+/// it keeps its disks closed. The store of the closed programs opens first, because the service would have
+/// to give it the place of its file.
+pub fn start_early() {
+    static WAITS: AtomicBool = AtomicBool::new(true);
+    if !WAITS.load(Ordering::Relaxed)
+        || !crate::live_window::catalog().iter().any(cranos_runtime::linux_app::Entry::writes_to_folders)
+        || !crate::vm_snapshot_store::has_answered()
+    {
+        return;
+    }
+    WAITS.store(false, Ordering::Relaxed);
+    if main_service().generation() == 0
+        && let Err(why) = crate::tools::start_storage_service_vm()
+    {
+        crate::kprintln!("[storage-service] no early start: {why}");
+    }
 }
 
 /// Ensures `storage-service` is booted and ready to serve `VFS2` RPCs, starting it on demand.

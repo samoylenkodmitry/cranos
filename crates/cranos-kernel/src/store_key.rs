@@ -56,6 +56,21 @@ pub fn take(place: &mut BoardKey) {
     KEYS.lock().set_board(key);
 }
 
+/// The key of the firmware is there, and a computer without a password uses it.
+pub fn has_board_key() -> bool {
+    KEYS.lock().has_board()
+}
+
+/// The next kernel starts without the firmware. All keys leave the memory of this one, see [`Keys::leave`]. No other
+/// processor runs any more. One of them can have stopped with this lock while it worked on a typed password. The next
+/// kernel then gets no key, and a computer with a password needs none here.
+pub(crate) fn move_to_handoff(place: &mut BoardKey) {
+    *place = BoardKey::NONE;
+    let Some(mut main) = KEYS.try_lock().and_then(|mut keys| keys.leave()) else { return };
+    let mut secret = main.key.take_raw();
+    place.place(main.id, &mut secret);
+}
+
 fn path(name: Name) -> String {
     format!("{FOLDER}/{}", name.text())
 }

@@ -67,6 +67,13 @@ impl BoardKey {
             wipe(&mut key);
         }
     }
+
+    /// Places a live key into `self` for warm kernel handoff and wipes `secret`.
+    pub fn place(&mut self, id: Id, secret: &mut Secret) {
+        *self = Self::NONE;
+        (self.id, self.key, self.mark) = (id, *secret, Self::MARK);
+        wipe(secret);
+    }
 }
 
 /// The answer of the firmware.

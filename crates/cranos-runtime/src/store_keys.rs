@@ -399,6 +399,10 @@ impl Keys {
         self.board.take()
     }
 
+    pub fn has_board(&self) -> bool {
+        self.board.is_some()
+    }
+
     /// Another kernel takes over without a start of the firmware. All keys leave the memory of this one. Only the
     /// key of the firmware goes to the next kernel. A computer with a password has none. The next kernel reads
     /// `STORE.KEY` itself, so a person with a password types it again.

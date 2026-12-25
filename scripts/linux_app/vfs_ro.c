@@ -639,6 +639,8 @@ typedef struct {
     /* A write came after the last time from Linux. The disk gave the file this time then, or 0. */
     int wrote;
     uint32_t wrote_at;
+    /* The bridge knew the size and the time of the file on the disk at this moment. */
+    int64_t checked_us;
     /* Somebody else changed the file. The next search for its name gets a new number. Linux only gives this
      * one back. */
     int old;
@@ -763,6 +765,11 @@ static int vfs_state_grow(VfsState *st, size_t cap) {
 /* Linux has each change on the disk after 90 s. `unsaved_files.rs` has the same number. */
 #define VFS_WRITTEN_AFTER 900u
 
+/* An open mostly follows the search for its name at once. After a longer time the bridge looks at the disk again. */
+#ifndef VFS_FRESH_US
+#define VFS_FRESH_US 20000
+#endif
+
 /* Notes the last change for this file. */
 static void node_changed(VfsInode *node) {
     uint32_t at = g_rpc_changed;
@@ -885,8 +892,15 @@ static VfsInode *inode_intern(VfsState *st, uint64_t parent, const char *path,
     return node;
 }
 
+static int64_t clock_us(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
 /* Linux has these facts of a file from now on. */
 static void node_seen(VfsInode *node) {
+    node->checked_us = clock_us();
     node->seen_size = node->size;
     node->seen_mtime = node->mtime;
     node->seen_mtime_ns = 0;
@@ -1767,6 +1781,22 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                         resp_len_out);
             return;
         }
+        /* Linux keeps a name for a second. When somebody else changed the file meanwhile, an open would read the
+         * new text with the old size and fill the rest with zeros. This error makes Linux look for the name again. */
+        if (st->cached && node->opens == 0 && clock_us() - node->checked_us > VFS_FRESH_US) {
+            uint64_t size = 0;
+            uint32_t flags = 0, mode = 0, mtime = 0;
+            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0, &size, &flags, &mode, &mtime,
+                                 NULL, 0, NULL);
+            if (err == 0) {
+                node->checked_us = clock_us();
+                inode_renew(st, node->path, (flags & (VFS_FLAG_IS_DIR | VFS_FLAG_IS_SYMLINK)) == 0, size, mtime);
+            }
+            if (err == -ENOENT || node->old) {
+                write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);
+                return;
+            }
+        }
         struct fuse_open_in op;
         memcpy(&op, body, sizeof(op));
         int acc = (int)(op.flags & O_ACCMODE);
@@ -2576,12 +2606,6 @@ static int write_ready_file(const char *ready_path) {
 #endif
 /* The tree with documents and folders, then the home with the write cache. */
 #define VFS_CHANNELS 2
-
-static int64_t clock_us(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
-}
 
 /* The program needs the only processor itself. */
 static int64_t stay_awake_us(void) {

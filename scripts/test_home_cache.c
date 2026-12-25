@@ -78,6 +78,9 @@ static void change(void) {
         if (file >= 0)
             close(file);
         now[len < 0 ? 0 : len] = '\0';
+        // Linux can fill a file with zeros up to its old size.
+        if (len > 0 && strlen(now) != (size_t)len)
+            fail("mixed letter");
         if (len > 0 && strcmp(seen, now)) {
             strcpy(seen, now);
             if ((file = open("echo", O_WRONLY | O_CREAT | O_TRUNC, 0600)) < 0 || write(file, now, len) != len || close(file))

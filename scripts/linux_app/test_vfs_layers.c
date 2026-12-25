@@ -371,12 +371,18 @@ static void test_write_cache(int own_times) {
         assert(stat(in(g_files, "home/movie"), &seen) == 0 && seen.st_size == 3);
     }
 
-    /* Another program of the desktop makes the file longer and shorter. */
-    static const char *const TEXTS[] = {"a much longer text", "short"};
-    for (int i = 0; i < 2; ++i) {
+    /* Another program of the desktop makes the file longer and shorter. Linux still has the old size then. An
+     * open must not show a part of the new text or zeros after it. */
+    static const char *const TEXTS[] = {"a much longer text", "short", "a much longer text", "short"};
+    for (int i = 0; i < 4; ++i) {
+        SAME(in(g_files, "home/movie"), i == 0 ? "pic" : TEXTS[i - 1]);
         write_file(on_disk("/home/movie"), TEXTS[i]);
-        usleep(1100000);
+        usleep(i < 2 ? VFS_FRESH_US + 5000 : 1100000);
+        fd = open(in(g_files, "home/movie"), O_RDONLY);
+        char text[64] = "";
+        assert(fd >= 0 && read(fd, text, sizeof(text)) == (ssize_t)strlen(TEXTS[i]) && close(fd) == 0);
         SAME(in(g_files, "home/movie"), TEXTS[i]);
+        assert(strcmp(text, TEXTS[i]) == 0);
     }
     fd = open(in(g_files, "home/movie"), O_WRONLY | O_APPEND);
     put_text(fd, " end");

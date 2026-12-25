@@ -437,6 +437,30 @@ static void linux_hears_of_changes_by_others(void) {
     uint64_t next = look(g_home, "note");
     assert(next != 0 && next != node && attr_of(next).size == 13 && look(g_home, "note") == next);
 
+    /* Linux opens a file by its number for a second. An open some time after the search asks the disk. */
+    struct fuse_open_in wish = {.flags = O_RDONLY};
+    usleep(VFS_FRESH_US + 5000);
+    calls = g_calls;
+    open_node(next);
+    release(next);
+    assert(g_calls == calls + 1);
+    usleep(VFS_FRESH_US + 5000);
+    put("/home/note", "short");
+    assert(ask(FUSE_OPEN, next, &wish, sizeof(wish), NULL, 0) == -ESTALE);
+    uint64_t before = next;
+    next = look(g_home, "note");
+    assert(next != before && attr_of(next).size == 5);
+    open_node(next);
+    assert(strcmp(read_node(next), "short") == 0);
+    release(next);
+    forget(before, 100);
+    put("/home/note", "a longer text");
+    next = look(g_home, "note");
+    usleep(VFS_FRESH_US + 5000);
+    assert(unlink(on_disk("/home/note")) == 0 && ask(FUSE_OPEN, next, &wish, sizeof(wish), NULL, 0) == -ESTALE);
+    put("/home/note", "a longer text");
+    next = look(g_home, "note");
+
     /* A late request for the old number changes nothing. Linux gives the number back. */
     assert(set_file(node, FATTR_MTIME, 0, 5) == -ESTALE && write_node(node, "lost") == -ESTALE);
     assert(strcmp(read_node(node), "no file") == 0 && time_of("/home/note") != 5);

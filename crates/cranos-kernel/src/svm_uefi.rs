@@ -56,7 +56,7 @@ use cranos_runtime::win_lifecycle::{
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
-use cranos_runtime::windows_container::{Next, Preparation};
+use cranos_runtime::windows_container::{GiveWay, Next, Preparation};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -2447,6 +2447,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
     let mut preparation = Preparation::new(start_ns);
+    let mut give_way = GiveWay::default();
     let mut quiet = true;
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
@@ -3116,6 +3117,20 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 last_error = diag;
                 break;
             }
+        // A program of the person starts on the same processor, so the preparation stands still.
+        if cfg.role == Role::Preparation
+            && slice_exits == 0
+            && !crate::win_agent_host::is_waited_for()
+            && give_way.waits(cpu::now_nanos(), live_window::is_starting())
+        {
+            let stood_ns = cpu::now_nanos();
+            hlt_ctrl.on_yield();
+            cranos_runtime::checkpoint().await;
+            slice_start_ns = cpu::now_nanos();
+            slice_exits = 0;
+            preparation.stood_still(slice_start_ns.saturating_sub(stood_ns));
+            continue;
+        }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
             && exec.acpi_pm.press_power_button()
             && let Some(deliv) = exec.ioapic.pulse_irq(9)

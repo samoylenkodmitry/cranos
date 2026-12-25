@@ -5,12 +5,46 @@ use crate::{cpu, input};
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
+const CMD_READ_CTR: u8 = 0x20;
+const CMD_WRITE_CTR: u8 = 0x60;
+const CTR_KBDDIS: u8 = 0x10;
+const CTR_XLATE: u8 = 0x40;
+const CTRL_WAIT_SPINS: usize = 4096;
 
 static mut PRESENT: bool = false;
 /// The held modifier keys, as in the first byte of a USB keyboard report.
 static mut MODIFIERS: u8 = 0;
 static mut EXTENDED: bool = false;
 static mut LIGHT: Ps2Light = Ps2Light::new();
+
+unsafe fn wait_ibf_clear() -> bool {
+    for _ in 0..CTRL_WAIT_SPINS {
+        if (unsafe { inb(STATUS_PORT) } & 0x02) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+unsafe fn wait_obf_full() -> bool {
+    for _ in 0..CTRL_WAIT_SPINS {
+        if (unsafe { inb(STATUS_PORT) } & 0x01) != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+unsafe fn drain_output() {
+    for _ in 0..32 {
+        if (unsafe { inb(STATUS_PORT) } & 0x01) == 0 {
+            break;
+        }
+        let _ = unsafe { inb(DATA_PORT) };
+    }
+}
 
 pub fn init() {
     let status = unsafe { inb(STATUS_PORT) };
@@ -25,12 +59,43 @@ pub fn init() {
     // lock up if AUX commands 0xA8/0xD4 are written).
     unsafe {
         PRESENT = true;
-        for _ in 0..32 {
-            if (inb(STATUS_PORT) & 0x01) == 0 {
-                break;
-            }
-            let _ = inb(DATA_PORT);
+        drain_output();
+    }
+}
+
+// Restores PS/2 keyboard state after ACPI S3 resume: clears held modifiers/prefix/repeat
+// and re-enables Set-2-to-Set-1 scancode translation if firmware reset the i8042 command byte
+// (without touching AUX/MUX commands).
+pub fn resume_after_s3() {
+    init();
+    unsafe {
+        MODIFIERS = 0;
+        EXTENDED = false;
+        LIGHT = Ps2Light::new();
+    }
+    input::push_modifiers(0);
+    input::keys_lost();
+
+    unsafe {
+        if !PRESENT {
+            return;
         }
+        if !wait_ibf_clear() {
+            return;
+        }
+        outb(STATUS_PORT, CMD_READ_CTR);
+        if !wait_obf_full() {
+            return;
+        }
+        let cmd = inb(DATA_PORT);
+        let desired = (cmd | CTR_XLATE) & !CTR_KBDDIS;
+        if desired != cmd && wait_ibf_clear() {
+            outb(STATUS_PORT, CMD_WRITE_CTR);
+            if wait_ibf_clear() {
+                outb(DATA_PORT, desired);
+            }
+        }
+        drain_output();
     }
 }
 

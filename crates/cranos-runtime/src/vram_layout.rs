@@ -44,6 +44,18 @@ pub const SHARED_LLM_ONE_CLIENT_RESERVE_MIB: u64 = 2560;
 pub const SHARED_LLM_MULTI_CLIENT_RESERVE_MIB: u64 = 3072;
 /// Safety headroom kept free inside the shared LLM budget below the expert cache ceiling.
 pub const SHARED_CACHE_HEADROOM_MIB: u64 = 256;
+/// Maximum simultaneous displays accounted for in [`responsive_ui_vram_budget`].
+pub const MAX_UI_BUDGET_DISPLAYS: u32 = 8;
+/// Base non-page-table driver/channel/QMD runtime overhead in bytes (32 MiB).
+pub const DRIVER_RUNTIME_OVERHEAD_BYTES: u64 = 32 << 20;
+/// Default interactive GPU inference chunk deadline when the compositor has active UI frames
+/// (`8,000 us` = 8 ms, leaving >8 ms headroom inside a 16.6 ms / 60 Hz frame).
+pub const ACTIVE_COMPOSITOR_DEADLINE_US: u64 = 8_000;
+/// Default batch deadline when the desktop compositor is idle (`32,000 us` = 32 ms).
+pub const IDLE_COMPOSITOR_DEADLINE_US: u64 = 32_000;
+/// Conservative cold-start per-token estimate used before the first measured GPU chunk arrives
+/// (`4,000 us` = 4 ms/token -> 2 tokens inside an 8 ms active-compositor deadline).
+pub const DEFAULT_COLD_TOKEN_US: u64 = 4_000;
 
 /// Explicit expert-cache VRAM limit (`MaxMib(0)` evicts all slots rather than meaning unlimited).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +158,357 @@ pub const fn align_up_checked(value: u64, align: u64) -> Option<u64> {
         None => return None,
     };
     Some(bumped & !mask)
+}
+
+#[inline]
+const fn align_up_saturating(value: u64, align: u64) -> u64 {
+    match align_up_checked(value, align) {
+        Some(v) => v,
+        None => !(align - 1),
+    }
+}
+
+#[inline]
+const fn align_down_pow2(value: u64, align: u64) -> u64 {
+    value & !(align - 1)
+}
+
+#[inline]
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Resolution-, display-count-, and GPU-tier-scaled VRAM budget partition replacing the legacy
+/// fixed `8.09 MiB` spare GOP slice.
+///
+/// Guarantees:
+/// - `ui_reserve_bytes == scanout_bytes + scratch_bytes + window_pool_bytes`
+/// - `ui_reserve_bytes + runtime_overhead_bytes + model_budget_bytes == total_vram_bytes`
+/// - `kv_budget_bytes <= model_budget_bytes` (never underflows or overcommits UI VRAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiVramBudget {
+    pub total_vram_bytes: u64,
+    pub scanout_width: u32,
+    pub scanout_height: u32,
+    pub display_count: u32,
+    pub active_venus_clients: usize,
+    pub buffers_per_display: u32,
+    /// Double- or triple-buffered 32-bit scanout surfaces across all active displays.
+    pub scanout_bytes: u64,
+    /// Compositor frosted-backdrop blur and per-frame staging scratch.
+    pub scratch_bytes: u64,
+    /// Persistent window texture, glyph atlas, and compositor import headroom.
+    pub window_pool_bytes: u64,
+    /// Total UI VRAM reserve (`scanout_bytes + scratch_bytes + window_pool_bytes`).
+    pub ui_reserve_bytes: u64,
+    /// GPU MMU page tables, driver/channel runtime overhead, and active Venus client reserve.
+    pub runtime_overhead_bytes: u64,
+    /// Remaining VRAM available for LLM model weights, activations, and KV/expert caches.
+    pub model_budget_bytes: u64,
+    /// Default KV-cache VRAM ceiling derived strictly from `model_budget_bytes`.
+    pub kv_budget_bytes: u64,
+}
+
+impl UiVramBudget {
+    /// Total UI reserve in MiB.
+    #[inline]
+    pub const fn ui_reserve_mib(&self) -> u64 {
+        self.ui_reserve_bytes >> 20
+    }
+
+    /// Remaining model/KV VRAM budget in MiB.
+    #[inline]
+    pub const fn model_budget_mib(&self) -> u64 {
+        self.model_budget_bytes >> 20
+    }
+
+    /// Default KV-cache VRAM budget in MiB.
+    #[inline]
+    pub const fn kv_budget_mib(&self) -> u64 {
+        self.kv_budget_bytes >> 20
+    }
+
+    /// Exact remaining KV-cache VRAM budget in bytes after accounting for fixed `model_weights_bytes`
+    /// and `activation_bytes`, without ever encroaching on `ui_reserve_bytes`.
+    #[inline]
+    pub const fn remaining_kv_budget_bytes(
+        &self,
+        model_weights_bytes: u64,
+        activation_bytes: u64,
+    ) -> u64 {
+        self.model_budget_bytes
+            .saturating_sub(model_weights_bytes.saturating_add(activation_bytes))
+    }
+
+    /// Persistent UI surface pool floor derived from this budget (excluding the primary live GOP
+    /// scanout frame and transient `gop_scratch` region that [`VramLayout::compute`] reserves
+    /// separately).
+    #[inline]
+    pub const fn ui_pool_min_bytes(&self) -> u64 {
+        let one_frame = match TextureFootprint::compute(self.scanout_width, self.scanout_height, 4, false) {
+            Some(fp) => align_up_saturating(fp.pitch_size, VRAM_REGION_ALIGN),
+            None => VRAM_REGION_ALIGN,
+        };
+        let rest = self
+            .ui_reserve_bytes
+            .saturating_sub(one_frame.saturating_add(self.scratch_bytes));
+        let floor = min_u64(16 << 20, self.ui_reserve_bytes);
+        max_u64(rest, floor)
+    }
+}
+
+/// Computes a deterministic resolution- and display-scaled UI VRAM reservation alongside explicit
+/// remaining model and KV-cache VRAM budgets.
+///
+/// - Scales cleanly with scanout resolution (`1080p`, `1440p`, `4K`) and display count
+///   (double-buffered on `<= 2 GiB` GPUs, triple-buffered on `> 2 GiB` GPUs) plus compositor
+///   frosted-backdrop scratch and window texture headroom (`64 MiB` at 1080p / `160 MiB` at 4K
+///   single-display / `288 MiB` at 4K dual-display on 8 GiB cards).
+/// - Proportionally bounds the UI reserve on smaller `2–4 GiB` GPUs (`<= 12.5%` of VRAM, while
+///   preserving live display scanout) so small GPUs still fit LLM models cleanly.
+/// - Derives `model_budget_bytes = total_vram_bytes - ui_reserve_bytes - runtime_overhead_bytes`
+///   and `kv_budget_bytes <= model_budget_bytes` without ever underflowing or overcommitting UI VRAM.
+pub const fn responsive_ui_vram_budget(
+    total_vram_bytes: u64,
+    scanout_width: u32,
+    scanout_height: u32,
+    display_count: u32,
+    active_venus_clients: usize,
+) -> UiVramBudget {
+    let total = if total_vram_bytes == 0 {
+        SHARED_LLM_FALLBACK_TOTAL_MIB << 20
+    } else {
+        total_vram_bytes
+    };
+    let width = if scanout_width == 0 { 1920 } else { scanout_width };
+    let height = if scanout_height == 0 { 1080 } else { scanout_height };
+    let displays = if display_count == 0 {
+        1
+    } else if display_count > MAX_UI_BUDGET_DISPLAYS {
+        MAX_UI_BUDGET_DISPLAYS
+    } else {
+        display_count
+    };
+
+    let one_frame = match TextureFootprint::compute(width, height, 4, false) {
+        Some(fp) => fp.pitch_size,
+        None => (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(4),
+    };
+    let buffers_per_display: u32 = if total <= (2u64 << 30) { 2 } else { 3 };
+    let displays_u64 = displays as u64;
+
+    let raw_scanout = align_up_saturating(
+        one_frame
+            .saturating_mul(buffers_per_display as u64)
+            .saturating_mul(displays_u64),
+        VRAM_REGION_ALIGN,
+    );
+    let raw_scratch = align_up_saturating(max_u64(one_frame, 8 << 20), VRAM_REGION_ALIGN);
+
+    let vc_capped = if active_venus_clients > 8 {
+        8u64
+    } else {
+        active_venus_clients as u64
+    };
+    let (base_win, venus_win) = if total >= (6u64 << 30) {
+        (
+            max_u64(32 << 20, one_frame.saturating_mul(displays_u64)),
+            vc_capped.saturating_mul(16 << 20),
+        )
+    } else if total >= (3u64 << 30) {
+        (max_u64(16 << 20, one_frame), vc_capped.saturating_mul(8 << 20))
+    } else {
+        (16 << 20, vc_capped.saturating_mul(4 << 20))
+    };
+    let raw_window_pool = align_up_saturating(base_win.saturating_add(venus_win), VRAM_REGION_ALIGN);
+
+    // Proportional UI cap (12.5% of total VRAM) protects model capacity on small 2-4 GiB GPUs
+    // while never starving live per-display scanout.
+    let prop_cap = align_down_pow2(total / 8, VRAM_REGION_ALIGN);
+    let one_frame_all_displays = align_up_saturating(
+        one_frame.saturating_mul(displays_u64),
+        VRAM_REGION_ALIGN,
+    );
+    let half_total = align_down_pow2(total / 2, VRAM_REGION_ALIGN);
+    let min_scanout = min_u64(one_frame_all_displays, half_total);
+    let ui_cap = max_u64(prop_cap, min_scanout);
+
+    let mut scanout_bytes = raw_scanout;
+    let mut scratch_bytes = raw_scratch;
+    let mut window_pool_bytes = raw_window_pool;
+
+    if scanout_bytes
+        .saturating_add(scratch_bytes)
+        .saturating_add(window_pool_bytes)
+        > ui_cap
+    {
+        // First keep scanout within ui_cap (never below min_scanout).
+        if scanout_bytes > ui_cap {
+            scanout_bytes = ui_cap;
+        }
+        let rem_after_scanout = ui_cap.saturating_sub(scanout_bytes);
+        // Reserve scratch next (at least 8 MiB when room exists).
+        let min_scratch = min_u64(8 << 20, rem_after_scanout);
+        if scratch_bytes > rem_after_scanout {
+            scratch_bytes = align_down_pow2(rem_after_scanout, VRAM_REGION_ALIGN);
+            if scratch_bytes == 0 {
+                scratch_bytes = min_scratch;
+            }
+        }
+        let rem_after_scratch = ui_cap.saturating_sub(scanout_bytes.saturating_add(scratch_bytes));
+        if window_pool_bytes > rem_after_scratch {
+            window_pool_bytes = align_down_pow2(rem_after_scratch, VRAM_REGION_ALIGN);
+        }
+    }
+
+    let ui_reserve_bytes = min_u64(
+        scanout_bytes
+            .saturating_add(scratch_bytes)
+            .saturating_add(window_pool_bytes),
+        total,
+    );
+    let rem_after_ui = total.saturating_sub(ui_reserve_bytes);
+
+    let base_overhead = DEFAULT_PT_VRAM_BYTES.saturating_add(DRIVER_RUNTIME_OVERHEAD_BYTES);
+    let venus_overhead = if active_venus_clients == 0 {
+        0
+    } else if total >= (6u64 << 30) {
+        if active_venus_clients == 1 {
+            1024 << 20
+        } else {
+            1536 << 20
+        }
+    } else if total >= (3u64 << 30) {
+        if active_venus_clients == 1 {
+            512 << 20
+        } else {
+            768 << 20
+        }
+    } else if active_venus_clients == 1 {
+        256 << 20
+    } else {
+        384 << 20
+    };
+    let runtime_overhead_bytes = min_u64(base_overhead.saturating_add(venus_overhead), rem_after_ui);
+    let model_budget_bytes = total.saturating_sub(ui_reserve_bytes.saturating_add(runtime_overhead_bytes));
+    let kv_aligned = align_down_pow2(model_budget_bytes / 4, VRAM_REGION_ALIGN);
+    let kv_budget_bytes = if kv_aligned == 0 {
+        model_budget_bytes / 4
+    } else {
+        kv_aligned
+    };
+
+    UiVramBudget {
+        total_vram_bytes: total,
+        scanout_width: width,
+        scanout_height: height,
+        display_count: displays,
+        active_venus_clients,
+        buffers_per_display,
+        scanout_bytes,
+        scratch_bytes,
+        window_pool_bytes,
+        ui_reserve_bytes,
+        runtime_overhead_bytes,
+        model_budget_bytes,
+        kv_budget_bytes,
+    }
+}
+
+/// Result of planning one bounded GPU inference/prefill chunk against a desktop frame deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InferenceChunkBudget {
+    /// Tokens permitted in this GPU dispatch chunk (`>= 1` whenever `max_batch_tokens >= 1`).
+    pub chunk_tokens: usize,
+    /// Effective deadline in microseconds governing this chunk (`0` when `max_batch_tokens == 0`).
+    pub effective_deadline_us: u64,
+    /// Estimated wall duration of this chunk in microseconds.
+    pub estimated_chunk_us: u64,
+    /// `true` when `chunk_tokens` was clamped below `max_batch_tokens` to protect active UI frames.
+    pub clamped_for_compositor: bool,
+    /// `true` when Core 0 should cooperatively service input, thermal sampling, and cancellation
+    /// right after this chunk completes.
+    pub yield_after_chunk: bool,
+}
+
+/// Plans bounded prefill/inference chunk size so desktop input-to-present stays under 16 ms
+/// when the compositor has active UI frames while allowing full-batch prefill when idle.
+///
+/// - When `max_batch_tokens == 0`, returns `chunk_tokens = 0`.
+/// - When `compositor_active == false`, returns the full `max_batch_tokens` batch so idle
+///   prefill runs at full throughput, still setting `yield_after_chunk = true` for cooperative
+///   Core 0 input/thermal/cancellation servicing between batches.
+/// - When `compositor_active == true`, clamps `chunk_tokens` to fit inside `frame_deadline_us`
+///   (defaulting to [`ACTIVE_COMPOSITOR_DEADLINE_US`] = 8,000 us if `0`), guaranteeing at least
+///   1 token of forward progress per chunk.
+pub fn plan_prefill_chunk_tokens(
+    frame_deadline_us: u64,
+    measured_ms_per_token: f32,
+    max_batch_tokens: usize,
+    compositor_active: bool,
+) -> InferenceChunkBudget {
+    if max_batch_tokens == 0 {
+        return InferenceChunkBudget {
+            chunk_tokens: 0,
+            effective_deadline_us: 0,
+            estimated_chunk_us: 0,
+            clamped_for_compositor: false,
+            yield_after_chunk: false,
+        };
+    }
+
+    let token_us: u64 = if measured_ms_per_token.is_finite() && measured_ms_per_token > 0.0 {
+        let raw = (measured_ms_per_token as f64) * 1000.0;
+        if raw >= (u64::MAX as f64) {
+            u64::MAX
+        } else {
+            let floored = raw as u64;
+            let rounded_up = if raw > (floored as f64) {
+                floored.saturating_add(1)
+            } else {
+                floored
+            };
+            rounded_up.max(1)
+        }
+    } else {
+        DEFAULT_COLD_TOKEN_US
+    };
+
+    if !compositor_active {
+        let effective_deadline_us = if frame_deadline_us == 0 {
+            IDLE_COMPOSITOR_DEADLINE_US
+        } else {
+            frame_deadline_us
+        };
+        return InferenceChunkBudget {
+            chunk_tokens: max_batch_tokens,
+            effective_deadline_us,
+            estimated_chunk_us: (max_batch_tokens as u64).saturating_mul(token_us),
+            clamped_for_compositor: false,
+            yield_after_chunk: true,
+        };
+    }
+
+    let effective_deadline_us = if frame_deadline_us == 0 {
+        ACTIVE_COMPOSITOR_DEADLINE_US
+    } else {
+        frame_deadline_us
+    };
+    let fit = (effective_deadline_us / token_us).clamp(1, max_batch_tokens as u64) as usize;
+    InferenceChunkBudget {
+        chunk_tokens: fit,
+        effective_deadline_us,
+        estimated_chunk_us: (fit as u64).saturating_mul(token_us),
+        clamped_for_compositor: fit < max_batch_tokens,
+        yield_after_chunk: true,
+    }
 }
 
 /// Exact byte budget of one 2D GPU texture including Turing pitch alignment and optional

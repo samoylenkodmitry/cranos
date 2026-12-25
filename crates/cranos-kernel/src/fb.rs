@@ -1107,6 +1107,21 @@ pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_FB_PTR.store(fb as *mut Framebuffer, Ordering::Release);
 }
 
+/// Clears the host shadow framebuffer and GOP BAR1 display to black when ACPI S3 locks an
+/// uncovered desktop before suspending, so neither sleep VRAM nor the initial post-resume shadow
+/// flush can reveal unlocked desktop pixels.
+pub fn clear_shadow_for_lock() {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.shadow.fill(0);
+    fb.cursor_drawn = false;
+    fb.flush_shadow_rect(0, 0, fb.width, fb.height);
+    fb.mark_content_completed();
+}
+
 /// Re-blits the full host shadow framebuffer to GOP BAR1 VRAM after ACPI S3 resume so the
 /// desktop image reappears immediately even if display VRAM was cleared across sleep.
 pub fn flush_full_shadow_after_resume(pml4_phys: u64) {
@@ -1122,8 +1137,16 @@ pub fn flush_full_shadow_after_resume(pml4_phys: u64) {
     if fb_phys != 0 && fb_bytes > 0 {
         crate::cpu::set_identity_range_cache_attr(pml4_phys, fb_phys, fb_bytes, crate::cpu::PAT_WC_BITS);
     }
+    let blank_uncovered_lock =
+        crate::lock_screen::is_locked() && !crate::lock_screen::covers_desktop();
+    if blank_uncovered_lock {
+        fb.shadow.fill(0);
+    }
     fb.cursor_drawn = false;
     fb.flush_shadow_rect(0, 0, fb.width, fb.height);
+    if blank_uncovered_lock {
+        fb.mark_content_completed();
+    }
 }
 
 /// The display is black because nobody uses the computer. It shows no pointer then.

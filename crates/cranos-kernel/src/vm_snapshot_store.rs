@@ -532,6 +532,10 @@ impl Expected {
     }
 }
 
+fn log_refused(app_key: &str) {
+    crate::kprintln!("[vm-snapshot-store] '{app_key}' is of another guest, image or home");
+}
+
 fn begin_load(
     app_key: &str,
     expected: Expected,
@@ -551,7 +555,13 @@ fn begin_load(
         return None;
     }
     match adopted.filter(|state| state.store == store.number) {
-        Some(state) => state.manifest().is_none_or(accept).then_some(state),
+        Some(state) => {
+            let fits = state.manifest().is_none_or(accept);
+            if !fits {
+                log_refused(app_key);
+            }
+            fits.then_some(state)
+        }
         None => Some(Load::new(store, slot)),
     }
 }
@@ -576,7 +586,10 @@ pub async fn load_snapshot(
         match step {
             Ok(true) => break,
             Ok(false) => {}
-            Err(Fault::Refused) => return None,
+            Err(Fault::Refused) => {
+                log_refused(app_key);
+                return None;
+            }
             Err(Fault::Closed) => {
                 // CranOS prepares a program again without a word.
                 if !is_prepared(app_key) {

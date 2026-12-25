@@ -537,7 +537,7 @@ fn follow_catalog() {
     let mut seen = SEEN.lock();
     if seen.1 && crate::vm_snapshot_store::is_open() && !wipe::is_due() {
         crate::store_key::old_system_left();
-        crate::svm_uefi::stored::save_again();
+        crate::svm_uefi::save_stored_again();
     }
     let old_system = crate::store_key::has_old_system();
     if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == old_system {

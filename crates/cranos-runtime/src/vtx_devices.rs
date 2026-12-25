@@ -163,6 +163,20 @@ pub enum VtxDeviceSnapshotError {
 // Pure-Safe Virtual Device Bus (`VtxDeviceBus`)
 // ============================================================================
 
+/// Extended 8259A PIC vector/IRR/ISR and 16550A FIFO/THRI state preserved across Linux zygote
+/// checkpoint/restore alongside [`VtxDeviceBusSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VtxPicUartExtState {
+    pub master_icw_total: u8,
+    pub slave_icw_total: u8,
+    pub master_vec_base: u8,
+    pub slave_vec_base: u8,
+    pub pic_irr: u16,
+    pub pic_isr: u16,
+    pub uart_fifo_enabled: bool,
+    pub uart_thr_irq_pending: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PicStubState {
     master_imr: u8,
@@ -752,6 +766,32 @@ impl VtxDeviceBus {
     /// coordinator injects an IPI directly via [`VtxIrqInjector`].
     pub fn note_injected_vector(&mut self, vector: u8) {
         self.lapic.mark_in_service(vector);
+    }
+
+    /// Captures the extended legacy 8259A PIC and 16550A FIFO/THRI state for Linux zygote resume.
+    pub fn pic_uart_extended_state(&self) -> VtxPicUartExtState {
+        VtxPicUartExtState {
+            master_icw_total: self.pic.master_icw_total,
+            slave_icw_total: self.pic.slave_icw_total,
+            master_vec_base: self.pic.master_vec_base,
+            slave_vec_base: self.pic.slave_vec_base,
+            pic_irr: self.pic.irr,
+            pic_isr: self.pic.isr,
+            uart_fifo_enabled: self.uart.fifo_enabled,
+            uart_thr_irq_pending: self.uart.thr_irq_pending,
+        }
+    }
+
+    /// Restores the extended legacy 8259A PIC and 16550A FIFO/THRI state after `restore_snapshot`.
+    pub fn restore_pic_uart_extended_state(&mut self, ext: VtxPicUartExtState) {
+        self.pic.master_icw_total = ext.master_icw_total;
+        self.pic.slave_icw_total = ext.slave_icw_total;
+        self.pic.master_vec_base = ext.master_vec_base;
+        self.pic.slave_vec_base = ext.slave_vec_base;
+        self.pic.irr = ext.pic_irr;
+        self.pic.isr = ext.pic_isr;
+        self.uart.fifo_enabled = ext.uart_fifo_enabled;
+        self.uart.thr_irq_pending = ext.uart_thr_irq_pending;
     }
 
     /// Captures a serializable [`VtxDeviceBusSnapshot`] of all virtual devices on this bus.

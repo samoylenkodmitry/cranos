@@ -367,6 +367,57 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_zygote_probe (Ring-3 Linux checkpoint + dual-clone EPT CoW fork).
+            zyg_code, raw_zyg = client.post_json("/vm/vtx_zygote_probe", {})
+            zyg_resp = json.loads(raw_zyg)
+            print(
+                f"POST /vm/vtx_zygote_probe -> HTTP {zyg_code}: {json.dumps(zyg_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert zyg_resp["supported"] is True, zyg_resp
+                assert zyg_code in (200, 422), (zyg_code, zyg_resp)
+                if zyg_code == 200:
+                    assert zyg_resp["ok"] is True, zyg_resp
+                    assert zyg_resp["checkpoint_cpl"] == 3, zyg_resp
+                    assert zyg_resp["checkpoint_banner_seen"] is True, zyg_resp
+                    assert zyg_resp["snapshot_crc_ok"] is True, zyg_resp
+                    assert zyg_resp["clone_a_cpl"] == 3, zyg_resp
+                    assert zyg_resp["clone_b_cpl"] == 3, zyg_resp
+                    assert zyg_resp["clone_a_cow_pages"] >= 1, zyg_resp
+                    assert zyg_resp["clone_b_cow_pages"] >= 1, zyg_resp
+                    assert zyg_resp["clone_a_mutated"] == (0x5A594730 ^ 0x41414141), zyg_resp
+                    assert zyg_resp["clone_b_mutated"] == (0x5A594730 ^ 0x42424242), zyg_resp
+                    assert "CRANOS_VTX_CLONE_OK=41414141:1b180671" in zyg_resp["clone_a_serial"], zyg_resp
+                    assert "CRANOS_VTX_CLONE_OK=42424242:181b0572" in zyg_resp["clone_b_serial"], zyg_resp
+                    assert zyg_resp["base_sentinel_preserved"] is True, zyg_resp
+                    assert zyg_resp["clone_b_observed_base_sentinel"] is True, zyg_resp
+                    assert zyg_resp["clone_a_isolated_from_b"] is True, zyg_resp
+                    assert zyg_resp["distinct_vpids"] is True, zyg_resp
+                    assert zyg_resp["clone_a_resume_us"] < 50_000, zyg_resp
+                    assert zyg_resp["clone_b_resume_us"] < 50_000, zyg_resp
+                    assert zyg_resp["arena_bytes_after"] == 0, zyg_resp
+                    print(
+                        f"PASS Intel VT-x Ring-3 Linux zygote dual-clone CoW fork: "
+                        f"boot_us={zyg_resp['boot_to_checkpoint_us']} "
+                        f"clone_a=({zyg_resp['clone_a_resume_us']}us,{zyg_resp['clone_a_cow_pages']}p,vpid={zyg_resp['clone_a_vpid']}) "
+                        f"clone_b=({zyg_resp['clone_b_resume_us']}us,{zyg_resp['clone_b_cow_pages']}p,vpid={zyg_resp['clone_b_vpid']}) "
+                        f"snap={zyg_resp['snapshot_bytes']}B",
+                        flush=True,
+                    )
+            else:
+                assert zyg_code == 501, (zyg_code, zyg_resp)
+                assert zyg_resp["supported"] is False, zyg_resp
+                assert zyg_resp["ok"] is False, zyg_resp
+                assert isinstance(zyg_resp["error"], str) and zyg_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), zyg_resp
+                print(
+                    f"PASS Intel VT-x zygote probe non-VMX graceful fallback (HTTP 501): "
+                    f"{zyg_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

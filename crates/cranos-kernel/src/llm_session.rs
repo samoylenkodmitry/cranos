@@ -12,7 +12,9 @@ use cranos_runtime::model_load::UploadPriority;
 
 use crate::cpu;
 use crate::kprintln;
-use crate::llm_worker::{CpuJobOp, LlmCpuJob};
+use crate::llm_worker::{
+    CpuApReclaim, CpuJobOp, LlmCpuTeam, alloc_free_aps, plan_cpu_pool_budget,
+};
 use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
@@ -113,9 +115,10 @@ enum InflightCpuKind {
     },
 }
 
-struct InflightCpuStep {
-    job: LlmCpuJob,
-    kind: InflightCpuKind,
+enum CpuTeamReady {
+    Ready,
+    Pending,
+    FallbackBsp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,8 +314,10 @@ enum BgGpuReupload {
 pub struct LlmSession {
     model: Box<Model<'static>>,
     state: Option<Box<InferenceState>>,
-    inflight: Option<InflightCpuStep>,
-    cancelling: Option<LlmCpuJob>,
+    cpu_team: Option<LlmCpuTeam>,
+    inflight_kind: Option<InflightCpuKind>,
+    cpu_reclaim: Option<CpuApReclaim>,
+    cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
     pending_gpu_kv_rebuild: bool,
     waiting_busy_cores: bool,
@@ -467,7 +472,9 @@ impl LlmSession {
         Ok(Self {
             model,
             state: Some(state),
-            inflight: None,
+            cpu_team: None,
+            inflight_kind: None,
+            cpu_reclaim: None,
             cancelling: None,
             bg_gpu_reupload: None,
             pending_gpu_kv_rebuild: false,
@@ -620,7 +627,7 @@ impl LlmSession {
 
     /// Returns `true` while an off-BSP AP worker team is actively executing a CPU step.
     pub fn has_inflight_cpu_job(&self) -> bool {
-        self.inflight.is_some()
+        self.inflight_kind.is_some()
     }
 
     /// Returns `true` when CPU inference is forced onto Core 0 because zero spare APs are free.
@@ -680,12 +687,99 @@ impl LlmSession {
     }
 
     fn reap_cancelling(&mut self) {
-        if let Some(job) = self.cancelling.take() {
-            match job.try_collect() {
-                Ok((state, _)) => self.state = Some(state),
+        if let Some(team) = self.cancelling.take() {
+            match team.try_finish_shutdown() {
+                Ok(state) => {
+                    if let Some(state) = state {
+                        self.state = Some(state);
+                    }
+                }
                 Err(still_running) => self.cancelling = Some(still_running),
             }
         }
+    }
+
+    fn retire_cpu_team_nonblocking(&mut self) {
+        self.cpu_reclaim = None;
+        self.inflight_kind = None;
+        if let Some(mut team) = self.cpu_team.take() {
+            team.request_shutdown();
+            match team.try_finish_shutdown() {
+                Ok(state) => {
+                    if let Some(state) = state {
+                        self.state = Some(state);
+                    }
+                }
+                Err(still_running) => {
+                    if let Some(prev) = self.cancelling.take()
+                        && let Some(state) = prev.shutdown_and_join()
+                    {
+                        self.state = Some(state);
+                    }
+                    self.cancelling = Some(still_running);
+                }
+            }
+        }
+    }
+
+    fn install_cpu_team(&mut self, handles: Vec<smp::ApHandle>) -> CpuTeamReady {
+        let model_ptr: *const Model<'static> = &*self.model;
+        match unsafe { LlmCpuTeam::spawn_with_handles(model_ptr, handles) } {
+            Some(team) => {
+                self.cpu_team = Some(team);
+                CpuTeamReady::Ready
+            }
+            None => CpuTeamReady::FallbackBsp,
+        }
+    }
+
+    fn ensure_cpu_team_for_step(&mut self, desired_workers: usize) -> CpuTeamReady {
+        let audio = crate::hda::is_playing();
+        if let Some(team) = self.cpu_team.as_ref() {
+            let held = team.workers();
+            let avail_now = smp::available_dedicated_aps();
+            let pool_cap_other = crate::svm_smp::shared_pool_capacity_aps();
+            let pool_now = pool_cap_other.saturating_sub(avail_now);
+            let total_cap = pool_cap_other.saturating_add(held);
+            let free_if_released = avail_now.saturating_add(held);
+            let fair = cranos_runtime::llm_worker::choose_cpu_worker_budget_with_pool(
+                desired_workers,
+                free_if_released,
+                total_cap,
+                audio,
+            );
+            let target_pool_keep = (total_cap / 3).clamp(1, 4);
+            let pool_starved = pool_now > 0
+                && avail_now == 0
+                && pool_now < target_pool_keep
+                && held > total_cap.saturating_sub(target_pool_keep);
+            if held > fair.workers || pool_starved {
+                self.retire_cpu_team_nonblocking();
+                return CpuTeamReady::Pending;
+            }
+            return CpuTeamReady::Ready;
+        }
+        if let Some(reclaim) = self.cpu_reclaim.as_mut() {
+            let Some(handles) = reclaim.poll() else {
+                return CpuTeamReady::Pending;
+            };
+            self.cpu_reclaim = None;
+            return self.install_cpu_team(handles);
+        }
+        let budget = plan_cpu_pool_budget(desired_workers, audio);
+        if budget.workers == 0 {
+            return CpuTeamReady::FallbackBsp;
+        }
+        if budget.reclaim_needed == 0 {
+            let handles = alloc_free_aps(budget.workers);
+            return self.install_cpu_team(handles);
+        }
+        let mut reclaim = CpuApReclaim::start(budget.workers, budget.reclaim_needed);
+        if let Some(handles) = reclaim.poll() {
+            return self.install_cpu_team(handles);
+        }
+        self.cpu_reclaim = Some(reclaim);
+        CpuTeamReady::Pending
     }
 
     fn advance_bg_gpu_reupload(&mut self, priority: UploadPriority) {
@@ -704,7 +798,7 @@ impl LlmSession {
                 crate::net::set_active_model(Some(self));
             }
         }
-        if self.inflight.is_some() || self.cancelling.is_some() {
+        if self.inflight_kind.is_some() || self.cancelling.is_some() {
             return;
         }
 
@@ -878,16 +972,24 @@ impl LlmSession {
     }
 
     fn reclaim_any_job(&mut self) {
-        if let Some(inflight) = self.inflight.take() {
-            self.state = Some(inflight.job.cancel_and_join());
+        self.cpu_reclaim = None;
+        self.inflight_kind = None;
+        if let Some(team) = self.cpu_team.take()
+            && let Some(state) = team.shutdown_and_join()
+        {
+            self.state = Some(state);
         }
-        if let Some(job) = self.cancelling.take() {
-            self.state = Some(job.cancel_and_join());
+        if let Some(team) = self.cancelling.take()
+            && let Some(state) = team.shutdown_and_join()
+        {
+            self.state = Some(state);
         }
     }
 
     fn state_mut(&mut self) -> &mut InferenceState {
-        self.reclaim_any_job();
+        if self.state.is_none() {
+            self.reclaim_any_job();
+        }
         self.state
             .as_deref_mut()
             .expect("llm inference state missing")
@@ -942,10 +1044,7 @@ impl LlmSession {
         crate::nvgpu_exec::set_compute_boost(false);
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
-        if let Some(inflight) = self.inflight.take() {
-            inflight.job.request_cancel();
-            self.cancelling = Some(inflight.job);
-        }
+        self.retire_cpu_team_nonblocking();
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
@@ -1567,6 +1666,7 @@ impl LlmSession {
                 pending: (mut receipt, display_line),
             } => {
                 receipt.attach_invocation(ticket);
+                self.retire_cpu_team_nonblocking();
                 self.pending_build = Some(receipt);
                 let mut step = StepResult::empty();
                 piece.push_str(&display_line);
@@ -1832,31 +1932,25 @@ impl LlmSession {
                 return StepResult::empty();
             }
         }
-        if let Some(inflight) = self.inflight.take() {
-            return match inflight.job.try_collect() {
-                Err(still_running) => {
-                    self.inflight = Some(InflightCpuStep {
-                        job: still_running,
-                        kind: inflight.kind,
-                    });
-                    StepResult::empty()
+        if let Some(kind) = self.inflight_kind.take() {
+            let collected = self.cpu_team.as_mut().and_then(LlmCpuTeam::try_collect);
+            let Some((state, res)) = collected else {
+                self.inflight_kind = Some(kind);
+                return StepResult::empty();
+            };
+            self.state = Some(state);
+            return match kind {
+                InflightCpuKind::Prefill {
+                    slice_end,
+                    total,
+                    kv_base,
+                    is_tool,
+                } => self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res),
+                InflightCpuKind::DecodeSingle { tok, tool_ready } => {
+                    self.finish_decode_single(tok, tool_ready, String::new(), res)
                 }
-                Ok((state, res)) => {
-                    self.state = Some(state);
-                    match inflight.kind {
-                        InflightCpuKind::Prefill {
-                            slice_end,
-                            total,
-                            kv_base,
-                            is_tool,
-                        } => self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res),
-                        InflightCpuKind::DecodeSingle { tok, tool_ready } => {
-                            self.finish_decode_single(tok, tool_ready, String::new(), res)
-                        }
-                        InflightCpuKind::DecodeSpecVerify { base_pos } => {
-                            self.finish_spec_verify(base_pos, String::new(), res)
-                        }
-                    }
+                InflightCpuKind::DecodeSpecVerify { base_pos } => {
+                    self.finish_spec_verify(base_pos, String::new(), res)
                 }
             };
         }
@@ -1884,6 +1978,24 @@ impl LlmSession {
         // weights, KV cache, and expert cache so resume continues with zero replay cost.
         if self.is_busy() && self.inference.gpu_attached() && crate::nvgpu_exec::is_compute_paused() {
             return StepResult::empty();
+        }
+        if self.is_busy() {
+            if !self.use_cpu_backend() {
+                if self.cpu_team.is_some() || self.cpu_reclaim.is_some() {
+                    self.retire_cpu_team_nonblocking();
+                }
+            } else {
+                let desired = match self.phase {
+                    SessionPhase::Prefilling { .. } => self.prefill_runner.worker_count(),
+                    SessionPhase::Generating => self.decode_runner.worker_count(),
+                    SessionPhase::Idle => 0,
+                };
+                if desired > 0
+                    && matches!(self.ensure_cpu_team_for_step(desired), CpuTeamReady::Pending)
+                {
+                    return StepResult::empty();
+                }
+            }
         }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
@@ -1985,51 +2097,34 @@ impl LlmSession {
                     return self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res);
                 }
 
-                // CPU backend: prefer running the prefill slice completely off Core 0 on free
-                // dedicated APs (never stealing cores from the Linux vCPU pool).
-                let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
-                let state = self.state.take().expect("llm state missing");
-                let model_ptr: *const Model<'static> = &*self.model;
-                match unsafe {
-                    LlmCpuJob::try_spawn(
-                        model_ptr,
-                        state,
-                        CpuJobOp::PrefillBatch { tokens, mode },
-                        self.prefill_runner.worker_count(),
-                        crate::hda::is_playing(),
-                    )
-                } {
-                    Ok(job) => {
-                        self.waiting_busy_cores = false;
-                        self.inflight = Some(InflightCpuStep {
-                            job,
-                            kind: InflightCpuKind::Prefill {
-                                slice_end,
-                                total,
-                                kv_base,
-                                is_tool,
-                            },
-                        });
-                        StepResult::empty()
-                    }
-                    Err((state, _)) => {
-                        // Zero spare APs available: never stall Core 0 for a multi-token batch.
-                        // Run 1 token at a time with per-layer input/HTTP/cancel polling.
-                        self.state = Some(state);
-                        self.waiting_busy_cores = true;
-                        let single_end = (self.prompt.cursor + 1).min(total);
-                        let single_mode = if single_end >= total {
-                            LogitsMode::Last
-                        } else {
-                            LogitsMode::None
-                        };
-                        let runner = BspFallbackRunner::new(self.active_api_conn);
-                        let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
-                        let st = self.state.as_deref_mut().expect("llm state missing");
-                        let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
-                        self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
-                    }
+                // CPU backend: run the prefill slice off Core 0 on the turn-scoped AP team.
+                if let Some(team) = self.cpu_team.as_mut() {
+                    let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
+                    let state = self.state.take().expect("llm state missing");
+                    team.dispatch(state, CpuJobOp::PrefillBatch { tokens, mode });
+                    self.waiting_busy_cores = false;
+                    self.inflight_kind = Some(InflightCpuKind::Prefill {
+                        slice_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                    });
+                    return StepResult::empty();
                 }
+                // Zero off-BSP APs available: never stall Core 0 for a multi-token batch.
+                // Run 1 token at a time with per-layer input/HTTP/cancel polling.
+                self.waiting_busy_cores = true;
+                let single_end = (self.prompt.cursor + 1).min(total);
+                let single_mode = if single_end >= total {
+                    LogitsMode::Last
+                } else {
+                    LogitsMode::None
+                };
+                let runner = BspFallbackRunner::new(self.active_api_conn);
+                let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
+                let st = self.state.as_deref_mut().expect("llm state missing");
+                let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
+                self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
             }
             SessionPhase::Generating => {
                 let tok = self.next_token;
@@ -2341,44 +2436,28 @@ impl LlmSession {
                     self.verify_batch.push(tok);
                     self.verify_batch.extend_from_slice(&self.draft_buf);
                     let base_pos = self.state_pos();
-                    let tokens = self.verify_batch.clone();
-                    let state = self.state.take().expect("llm state missing");
-                    let model_ptr: *const Model<'static> = &*self.model;
-                    match unsafe {
-                        LlmCpuJob::try_spawn(
-                            model_ptr,
-                            state,
-                            CpuJobOp::VerifyBatch { tokens },
-                            self.decode_runner.worker_count(),
-                            crate::hda::is_playing(),
-                        )
-                    } {
-                        Ok(job) => {
-                            self.waiting_busy_cores = false;
-                            self.inflight = Some(InflightCpuStep {
-                                job,
-                                kind: InflightCpuKind::DecodeSpecVerify { base_pos },
-                            });
-                            return StepResult {
-                                piece: if piece.is_empty() { None } else { Some(piece) },
-                                finished: false,
-                            };
-                        }
-                        Err((state, _)) => {
-                            self.state = Some(state);
-                            self.waiting_busy_cores = true;
-                            let runner = BspFallbackRunner::new(self.active_api_conn);
-                            let st = self.state.as_deref_mut().expect("llm state missing");
-                            let res = self.model.forward_batch(
-                                &self.verify_batch,
-                                st,
-                                &runner,
-                                LogitsMode::All,
-                                true,
-                            );
-                            return self.finish_spec_verify(base_pos, piece, res);
-                        }
+                    if let Some(team) = self.cpu_team.as_mut() {
+                        let tokens = self.verify_batch.clone();
+                        let state = self.state.take().expect("llm state missing");
+                        team.dispatch(state, CpuJobOp::VerifyBatch { tokens });
+                        self.waiting_busy_cores = false;
+                        self.inflight_kind = Some(InflightCpuKind::DecodeSpecVerify { base_pos });
+                        return StepResult {
+                            piece: if piece.is_empty() { None } else { Some(piece) },
+                            finished: false,
+                        };
                     }
+                    self.waiting_busy_cores = true;
+                    let runner = BspFallbackRunner::new(self.active_api_conn);
+                    let st = self.state.as_deref_mut().expect("llm state missing");
+                    let res = self.model.forward_batch(
+                        &self.verify_batch,
+                        st,
+                        &runner,
+                        LogitsMode::All,
+                        true,
+                    );
+                    return self.finish_spec_verify(base_pos, piece, res);
                 }
 
                 self.update_live_metrics();
@@ -2455,40 +2534,27 @@ impl LlmSession {
             return self.finish_decode_single(tok, tool_ready, piece, res);
         }
         self.gpu_greedy_tok = None;
-        let state = self.state.take().expect("llm state missing");
-        let model_ptr: *const Model<'static> = &*self.model;
-        match unsafe {
-            LlmCpuJob::try_spawn(
-                model_ptr,
+        if let Some(team) = self.cpu_team.as_mut() {
+            let state = self.state.take().expect("llm state missing");
+            team.dispatch(
                 state,
                 CpuJobOp::ForwardToken {
                     token: tok,
                     compute_logits: true,
                 },
-                self.decode_runner.worker_count(),
-                crate::hda::is_playing(),
-            )
-        } {
-            Ok(job) => {
-                self.waiting_busy_cores = false;
-                self.inflight = Some(InflightCpuStep {
-                    job,
-                    kind: InflightCpuKind::DecodeSingle { tok, tool_ready },
-                });
-                StepResult {
-                    piece: if piece.is_empty() { None } else { Some(piece) },
-                    finished: false,
-                }
-            }
-            Err((state, _)) => {
-                self.state = Some(state);
-                self.waiting_busy_cores = true;
-                let runner = BspFallbackRunner::new(self.active_api_conn);
-                let st = self.state.as_deref_mut().expect("llm state missing");
-                let res = self.model.forward_token(tok, st, &runner, true);
-                self.finish_decode_single(tok, tool_ready, piece, res)
-            }
+            );
+            self.waiting_busy_cores = false;
+            self.inflight_kind = Some(InflightCpuKind::DecodeSingle { tok, tool_ready });
+            return StepResult {
+                piece: if piece.is_empty() { None } else { Some(piece) },
+                finished: false,
+            };
         }
+        self.waiting_busy_cores = true;
+        let runner = BspFallbackRunner::new(self.active_api_conn);
+        let st = self.state.as_deref_mut().expect("llm state missing");
+        let res = self.model.forward_token(tok, st, &runner, true);
+        self.finish_decode_single(tok, tool_ready, piece, res)
     }
 
     fn finish_decode_single(
@@ -2727,6 +2793,7 @@ impl LlmSession {
     }
 
     fn finish_generation(&mut self) {
+        self.retire_cpu_team_nonblocking();
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();

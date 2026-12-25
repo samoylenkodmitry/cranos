@@ -222,6 +222,9 @@ def in_container(guest: Guest, disk: int, seconds: int, quiet: int) -> None:
         wait_ended(guest, 30)
 
 
+STEPS = "connected", "launches_sent", "launches_succeeded", "mapped_windows", "frames_decoded"
+
+
 def click(guest: Guest, disk: int, seconds: int) -> dict:
     """Opens the editor like a click on its entry and waits for its first picture. The first click finds no
     stored Windows, so CranOS prepares one and the program waits."""
@@ -238,7 +241,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
         else:
             assert state["windows"] in ("nothing", "prepares"), state["windows"]
         if state["started_from"] == "copy":
-            for step in ("connected", "launches_sent", "launches_succeeded", "mapped_windows", "frames_decoded"):
+            for step in STEPS:
                 if agent[step]:
                     steps.setdefault(step, now)
         if state["started_from"] == "copy" and agent["mapped_windows"] and agent["frames_decoded"]:
@@ -249,7 +252,8 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
             told = now
             say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halted={state['halted']} halts={state['hlt_count']} clock_reads={state['clock_reads']} "
                 f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
-                f"copy_refused={state['copy_refused']!r} store_error={state['store_error']!r}")
+                f"copy_refused={state['copy_refused']!r} store_error={state['store_error']!r} from={state['started_from']} "
+                + " ".join(f"{step}={agent[step]}" for step in STEPS))
         # Each look takes time from the processor of Windows.
         time.sleep(0.02 if stored else 0.5)
     off = agent["clock_off_ms"]

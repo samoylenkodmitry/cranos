@@ -115,6 +115,7 @@ mod power;
 mod prepare;
 mod ps2;
 mod ring0;
+mod s3_sleep;
 mod svm;
 mod svm_mmio;
 mod svm_smp;
@@ -2108,6 +2109,7 @@ fn kernel_main(
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
     cpu::begin_rate(acpi::timer_port());
     forensics::init(boot_info);
+    s3_sleep::init(boot_info.pml4_phys_addr, boot_info.acpi_rsdp_addr);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
     local_time::follow_hardware_clock();
@@ -6671,7 +6673,17 @@ fn kernel_main(
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
                 shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
             }
+            Some(Event::SleepButton) if !lock_screen::is_shown() => {
+                if let Err(err) = s3_sleep::enter_s3() {
+                    kprintln!("[buttons] S3 sleep refused: {}", err);
+                }
+            }
             Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
+        }
+        if s3_sleep::take_resume_repaint() {
+            idle.used(cpu::now_nanos());
+            need_full_repaint = true;
+            force_render = true;
         }
         let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
         let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness, dark);

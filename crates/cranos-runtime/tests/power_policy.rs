@@ -203,6 +203,52 @@ fn missing_first_temp_sample_fails_closed_then_recovers_to_initial_fan_duty() {
 }
 
 #[test]
+fn gpu_inference_waits_for_a_real_cool_sample() {
+    use cranos_runtime::power_policy::gpu_cooling;
+
+    let mut cooling = false;
+    for (sample, expected) in [
+        (None, false),
+        (Some(87), false),
+        (Some(88), true),
+        (Some(87), true),
+        (None, true),
+        (Some(86), true),
+        (Some(85), false),
+        (Some(86), false),
+        (Some(91), true),
+        (Some(82), false),
+    ] {
+        cooling = gpu_cooling(cooling, sample);
+        assert_eq!(cooling, expected, "sample {sample:?}");
+    }
+}
+
+#[test]
+fn manual_resume_and_cooling_only_release_their_own_pause() {
+    use cranos_runtime::power_policy::gpu_inference_paused;
+
+    assert!(gpu_inference_paused(true, true, true));
+    assert!(gpu_inference_paused(true, false, true));
+    assert!(gpu_inference_paused(true, true, false));
+    assert!(!gpu_inference_paused(true, false, false));
+    assert!(!gpu_inference_paused(false, true, true));
+}
+
+#[test]
+fn active_gpu_inference_samples_even_a_cold_card_at_each_power_tick() {
+    use cranos_runtime::power_policy::gpu_poll_interval_ns;
+
+    for temp in [0, 72, 82, 88] {
+        let interval = gpu_poll_interval_ns(temp, true);
+        assert!(!should_poll_gpu_temp(299_999_999, 100_000_000, interval));
+        assert!(should_poll_gpu_temp(300_000_000, 100_000_000, interval));
+    }
+    assert_eq!(gpu_poll_interval_ns(79, false), 2_000_000_000);
+    assert_eq!(gpu_poll_interval_ns(80, false), 500_000_000);
+}
+
+#[test]
 fn initial_gpu_poll_fires_under_two_seconds_and_first_tick_forces_pstate_reconcile() {
     // At 120 ms uptime, last_poll_ns == 0 must trigger the first EC GPU read immediately.
     assert!(should_poll_gpu_temp(120_000_000, 0, 2_000_000_000));

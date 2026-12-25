@@ -670,6 +670,10 @@ struct Window {
     pings: bool,
     /// See [`SURFACE_META_ANSWERED`].
     answered: bool,
+    /// See [`SURFACE_META_BARE`].
+    bare: bool,
+    /// The time of the last [`SURFACE_META_WOKE`].
+    woke_ns: Option<u64>,
     /// The display program ends at its next poll.
     ending: bool,
     /// The X11 bridge of the session knows the event `CLOSE`.
@@ -717,7 +721,10 @@ struct V2HostWindow {
     /// In the dock only. The window keeps its place and takes no new picture.
     minimized: bool,
     bitmap: Option<ImageBitmap>,
+    /// The number of the picture on the screen.
     bitmap_seq: u64,
+    /// The number of the picture in the scene of the desktop. A copy to the screen leaves an older one there.
+    scene_seq: u64,
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
@@ -904,6 +911,8 @@ pub const SURFACE_META_PINGS: u64 = 1 << 5;
 pub const SURFACE_META_ANSWERED: u64 = 1 << 6;
 /// The guest came back from its saved memory, or it goes on after a copy.
 pub const SURFACE_META_WOKE: u64 = 1 << 7;
+/// No program has a window with a frame, but one without a frame is there, for example a splash screen.
+pub const SURFACE_META_BARE: u64 = 1 << 8;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -2622,6 +2631,7 @@ fn sync_v2_windows(
                     minimized,
                     bitmap: None,
                     bitmap_seq: 0,
+                    scene_seq: 0,
                     frame_geom_w: fw,
                     frame_geom_h: fh,
                     last_sent_resize: (0, 0),
@@ -2659,13 +2669,15 @@ fn sync_v2_windows(
             if let Some(frame) = sn.front.as_ref()
                 && let Some(hw) = st.windows.iter().find(|w| w.host_id == sn.host_id)
                 && !hw.minimized
-                && frame.commit_seq > hw.bitmap_seq
+                && let again = hw.window_state.is_some_and(|state| ui.wants_picture(state))
+                && (again || frame.commit_seq > hw.bitmap_seq)
                 && let Some(cropped) = frame.crop_visible_geometry()
             {
                 let same_size = hw.bitmap.is_some()
                     && hw.frame_geom_w == frame.geom_w
                     && hw.frame_geom_h == frame.geom_h;
                 let can_fb = allow_fast_blit
+                    && !again
                     && !changed
                     && rec_binding != Some(sn.binding)
                     && same_size
@@ -2681,7 +2693,8 @@ fn sync_v2_windows(
                     cropped,
                     hw.bar() as u32,
                     can_fb,
-                    sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
+                    // A person can have changed the size of the window since an older picture.
+                    frame.commit_seq > hw.bitmap_seq && sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
             }
         }
@@ -2749,6 +2762,9 @@ fn sync_v2_windows(
             continue;
         }
         if let Ok(img) = ImageBitmap::from_rgba8(picture.width, picture.height, picture.pixels) {
+            if let Some(state) = v2_window_state(hid) {
+                ui.use_scene(state);
+            }
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
             let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
@@ -2762,7 +2778,7 @@ fn sync_v2_windows(
             if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
                 let first = hw.bitmap.is_none();
                 hw.bitmap = Some(img);
-                hw.bitmap_seq = seq;
+                (hw.bitmap_seq, hw.scene_seq) = (seq, seq);
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
                 if (first || chosen) && !hw.maximized && !hw.fullscreen {
@@ -3033,6 +3049,10 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
         w.answered |= (flags & SURFACE_META_ANSWERED) != 0;
+        w.bare = (flags & SURFACE_META_BARE) != 0;
+        if (flags & SURFACE_META_WOKE) != 0 {
+            w.woke_ns = Some(cpu::now_nanos());
+        }
         // A guest after a copy has told this before.
         let is_new = !w.pings && (flags & SURFACE_META_PINGS) != 0;
         w.pings |= is_new;
@@ -3117,6 +3137,15 @@ impl Window {
             Asks::Nothing => self.channel.frames > 0,
             Asks::EachWindow => self.asked_windows().next().is_some(),
             Asks::AllAtOnce { windows } => windows > 0,
+        }
+    }
+
+    fn sight(&self) -> silence::Sight {
+        silence::Sight {
+            counted: self.asks != Asks::Nothing,
+            open: self.is_open() || self.bare || self.v2.windows().iter().any(|window| window.is_open()),
+            drew: self.pictures_drawn() > 0,
+            back_ns: self.woke_ns.map(|woke| cpu::now_nanos().saturating_sub(woke)),
         }
     }
 
@@ -3850,6 +3879,8 @@ impl Lease {
             restores: false,
             pings: false,
             answered: false,
+            bare: false,
+            woke_ns: None,
             ending: false,
             bridge_closes: false,
             ignores_end: false,
@@ -4139,7 +4170,10 @@ pub fn close(surface: u64) -> bool {
 
 fn close_now(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let mut why = crate::home_mark::why_not(surface);
+        // The next program of a shared container starts in its memory, also without a window.
+        let is_empty = !crate::zygote_bridge::is_zygote_host(id)
+            && windows().find(id).is_some_and(|w| w.sight().is_empty());
+        let mut why = is_empty.then_some("it has no window").or_else(|| crate::home_mark::why_not(surface));
         let save = why.is_none() && crate::home_mark::save(surface, true);
         if !save {
             let why = why.get_or_insert("the order did not reach it");
@@ -4699,8 +4733,20 @@ pub fn sync(
         pending_frame = w.channel.take();
     }
     drop(slot);
+    let window = dedicated_guest_window_state();
+    let again = window.is_some_and(|state| ui.wants_picture(state));
+    if again
+        && pending_frame.is_none()
+        && let Some(state) = window
+    {
+        // It also puts the newest picture into the window.
+        let _ = capture_live_surface(id, 0);
+        ui.use_scene(state);
+        changed = true;
+    }
     if let Some(frame) = pending_frame {
         if can_fast_blit
+            && !again
             && prev_size == (frame.width, frame.height)
             && let Some(ws) = dedicated_guest_window_state()
             && ui.fast_blit_window_body_by_state(
@@ -4729,6 +4775,9 @@ pub fn sync(
         // Hash and scan the RGBA buffer outside the `WINDOWS` spinlock so AP vCPUs
         // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
         let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels.clone());
+        if let Some(state) = window {
+            ui.use_scene(state);
+        }
         let mut slot = windows();
         if let Some(w) = slot.find(id) {
             if let Ok(image) = built {
@@ -4925,6 +4974,7 @@ pub fn status_json() -> String {
                     "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
                     "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
                     "commit_seq": w.bitmap_seq,
+                    "scene_seq": w.scene_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,
                     "maximized": w.maximized,

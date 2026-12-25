@@ -12,6 +12,8 @@
 #define SURFACE_META_PINGS 32ULL    // This display process can ask its programs.
 #define SURFACE_META_ANSWERED 64ULL // All programs have answered the last question.
 #define SURFACE_META_WOKE 128ULL    // The saved memory came back, or the guest goes on after a copy.
+// No program has a window with a frame, but one without a frame is there, for example a splash screen.
+#define SURFACE_META_BARE 256ULL
 
 // Asks the session script to end its programs while they still have their display. The session then
 // ends this process too. Returns 0 when no session listens. The caller ends by itself in that case.

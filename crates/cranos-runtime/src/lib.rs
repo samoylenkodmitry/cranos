@@ -120,6 +120,7 @@ pub mod prepare;
 pub mod process;
 pub mod program_note;
 pub mod program_types;
+pub mod read_blocks;
 pub mod read_later;
 pub mod registry;
 pub mod render;

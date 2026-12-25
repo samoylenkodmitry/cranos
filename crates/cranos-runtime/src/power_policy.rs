@@ -261,6 +261,31 @@ pub const fn evaluate_cpu_temp_sample(
     }
 }
 
+/// Use raw validated samples. The display average can lag a fast temperature rise.
+/// A missed read cannot release a pause. Cards without a sensor start unpaused.
+pub const fn gpu_cooling(was_cooling: bool, sample_c: Option<u8>) -> bool {
+    match sample_c {
+        Some(88..) => true,
+        Some(..=85) => false,
+        _ => was_cooling,
+    }
+}
+
+/// Only the model waits. Neither pause owns or clears the other one.
+pub const fn gpu_inference_paused(attached: bool, manual: bool, cooling: bool) -> bool {
+    attached && (manual || cooling)
+}
+
+pub const fn gpu_poll_interval_ns(last_c: u8, gpu_inference: bool) -> u64 {
+    if gpu_inference {
+        200_000_000
+    } else if last_c >= 80 {
+        500_000_000
+    } else {
+        2_000_000_000
+    }
+}
+
 /// Returns `true` when the EC GPU temperature sensor should be polled now.
 /// A zero `last_poll_ns` means no poll has occurred yet since boot, so early ticks (< 2 s uptime)
 /// still read the GPU sensor immediately.

@@ -1439,6 +1439,11 @@ struct CachedSurface {
     corners: edge::Corners,
     /// Left, top, right and bottom end of the picture inside the window.
     seen: (i32, i32, i32, i32),
+    /// The rows from this one on have a newer picture of a program than the scene. See
+    /// [`CranposeHost::fast_blit_window_body_by_state`].
+    copied_from: Option<u32>,
+    /// These rows must be drawn again, so the scene needs the newest picture.
+    wants_picture: bool,
 }
 
 impl CachedSurface {
@@ -1451,6 +1456,17 @@ impl CachedSurface {
             content_rev: 1,
             corners: edge::Corners::default(),
             seen: (0, 0, width as i32, height as i32),
+            copied_from: None,
+            wants_picture: false,
+        }
+    }
+
+    /// The scene gets the newest picture. The next update draws the whole surface, because it can be the same
+    /// picture as the last one of the scene.
+    fn use_scene(&mut self) {
+        self.wants_picture = false;
+        if self.copied_from.take().is_some() {
+            self.picture = Picture::default();
         }
     }
 
@@ -1476,6 +1492,7 @@ impl CachedSurface {
             return false;
         }
         self.picture = Picture::default();
+        self.wants_picture |= self.copied_from.take().is_some();
         self.width = width;
         self.height = height;
         self.rgba.resize(width as usize * height as usize * 4, 0);
@@ -1493,7 +1510,13 @@ impl CachedSurface {
         areas.clear();
         renderer.update_picture(&mut self.picture, self.width, self.height, scale, areas);
         let mut changed = None;
-        for &area in areas.iter() {
+        for &(mut area) in areas.iter() {
+            if let Some(row) = self.copied_from
+                && area.y + area.height > row
+            {
+                area.height = row.saturating_sub(area.y);
+                self.wants_picture = true;
+            }
             if area.width == 0 || area.height == 0 {
                 continue;
             }
@@ -1827,6 +1850,7 @@ impl CranposeHost {
     /// Fast-blits a 1:1 RGBA8 body frame below `body_top_px` straight into the window's cached surface,
     /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window matching `state` is
     /// unobstructed, skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
+    /// The scene keeps the older picture, see [`Self::wants_picture`].
     #[allow(clippy::too_many_arguments)]
     pub fn fast_blit_window_body_by_state(
         &mut self,
@@ -1911,6 +1935,7 @@ impl CranposeHost {
         cached.corners.line(&mut cached.rgba, cw, ch, body_top_px..ch, line);
         cached.corners.cut(&mut cached.rgba, cw, ch);
         cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
+        cached.copied_from = Some(body_top_px);
 
         // When the RTX GPU compositor is active, present through its atomic 3-slot swapchain
         // instead of bypassing directly to BAR1 so capture leases & visible_seq stay consistent!
@@ -1954,6 +1979,23 @@ impl CranposeHost {
             hw_fb.draw_cursor(cur_x, cur_y);
         }
         true
+    }
+
+    fn cached_surface(&mut self, state: cranpose::WindowState) -> Option<&mut CachedSurface> {
+        let id = self.router.windows.iter().find(|w| w.window.state() == Some(state))?.id;
+        self.window_surfaces.iter_mut().find(|(window, _)| *window == id).map(|(_, cached)| cached)
+    }
+
+    /// The desktop must draw the picture of a program again, and its scene has an older one.
+    pub fn wants_picture(&mut self, state: cranpose::WindowState) -> bool {
+        self.cached_surface(state).is_some_and(|cached| cached.wants_picture)
+    }
+
+    /// The next frame gets the newest picture of a program through the scene.
+    pub fn use_scene(&mut self, state: cranpose::WindowState) {
+        if let Some(cached) = self.cached_surface(state) {
+            cached.use_scene();
+        }
     }
 
     pub fn window_count(&self) -> usize {

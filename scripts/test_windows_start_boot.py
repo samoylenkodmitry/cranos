@@ -259,6 +259,9 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
         rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
         say(f"the processor of Windows worked {100 - rests:.0f} % of {state['elapsed_ms'] / 1000:.1f} s, "
             f"{state['nvme_read_us'] / 1e6:.2f} s of it for {state['nvme_reads']} reads of the disk")
+        if doorbells := state.get("nvme_doorbells"):
+            say(f"{state['nvme_image_bytes'] >> 20} MiB came from the image, a program read {state['nvme_image_bytes_again'] >> 20} MiB "
+                f"of them before, {state['nvme_requests'] / doorbells:.1f} open requests at a doorbell, at most {state['nvme_requests_most']}")
     return state | {"picture_s": now}
 
 

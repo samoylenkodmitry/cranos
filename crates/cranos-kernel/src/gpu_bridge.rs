@@ -17,14 +17,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut, Range};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::bar1_console::{ConsoleGeometry, grantable_bar1_excluding_console};
 use cranos_runtime::card_link::{
     CardAnswer, CardError, CardLink, CardMemory, MemoryKind as CardMemoryKind, OpenCard,
     PageOp as CardPageOp,
 };
-use cranos_runtime::gpu_protocol::{FrameDecoder, NvencInitReq, Opcode, ServiceBackingRegions};
+use cranos_runtime::gpu_protocol::{
+    Frame, FrameDecoder, GpuTelemetry, NvencInitReq, Opcode, ServiceBackingRegions, WireStatus,
+};
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::host_nvenc::{
     HostNvencEvent, HostNvencPool, HostPageOp, write_scatter_gather_rows,
@@ -103,11 +105,147 @@ impl VrBusPeerState {
     }
 }
 
+// Minimum interval between on-demand `OP_GPU_TELEMETRY` NVML queries when `/gpu/service/status`
+// is polled repeatedly (e.g. 6 Hz probes). Zero requests are sent when status is not read.
+const TELEMETRY_MIN_REFRESH_NS: u64 = 250_000_000;
+// Timeout after which an unanswered `OP_GPU_TELEMETRY` request is cleared so a later read retries.
+const TELEMETRY_TIMEOUT_NS: u64 = 2_000_000_000;
+
+struct TelemetryState {
+    next_seq: u64,
+    pending_seq: u64,
+    sent_ns: u64,
+    tx_frame: Option<Frame>,
+    last_sample: Option<(GpuTelemetry, u64)>,
+    unsupported: bool,
+}
+
+impl TelemetryState {
+    const fn new() -> Self {
+        Self {
+            next_seq: 1,
+            pending_seq: 0,
+            sent_ns: 0,
+            tx_frame: None,
+            last_sample: None,
+            unsupported: false,
+        }
+    }
+
+    fn clear_inflight(&mut self) {
+        self.pending_seq = 0;
+        self.tx_frame = None;
+    }
+
+    fn has_tx(&self) -> bool {
+        self.tx_frame.is_some()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.tx_frame.is_some() || self.pending_seq != 0
+    }
+
+    fn maybe_enqueue(&mut self, now_ns: u64) -> bool {
+        if self.unsupported {
+            return false;
+        }
+        if self.pending_seq != 0 && now_ns.saturating_sub(self.sent_ns) >= TELEMETRY_TIMEOUT_NS {
+            self.clear_inflight();
+        }
+        if self.pending_seq != 0 {
+            return false;
+        }
+        let stale = match self.last_sample {
+            Some((_, sample_ns)) => now_ns.saturating_sub(sample_ns) >= TELEMETRY_MIN_REFRESH_NS,
+            None => true,
+        };
+        if !stale {
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.checked_add(1).unwrap_or(1);
+        let Ok(frame) = Frame::gpu_telemetry(seq) else {
+            return false;
+        };
+        self.pending_seq = seq;
+        self.sent_ns = now_ns;
+        self.tx_frame = Some(frame);
+        true
+    }
+
+    fn handle_reply(&mut self, frame: &Frame, now_ns: u64) -> Result<(), String> {
+        if frame.header.seq == 0 || frame.header.seq != self.pending_seq {
+            return Ok(());
+        }
+        self.pending_seq = 0;
+        match WireStatus::from_u32(frame.header.status_or_flags) {
+            Some(WireStatus::Ok) => {
+                let sample = GpuTelemetry::decode(&frame.payload)?;
+                self.last_sample = Some((sample, now_ns));
+            }
+            Some(WireStatus::Unsupported) => {
+                self.unsupported = true;
+                self.last_sample = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn state_label(&self) -> &'static str {
+        if self.unsupported {
+            "unsupported"
+        } else if self.last_sample.is_some() {
+            "ready"
+        } else if self.pending_seq != 0 {
+            "pending"
+        } else {
+            "idle"
+        }
+    }
+
+    fn json(&self, now_ns: u64) -> String {
+        let Some((t, sample_ns)) = self.last_sample else {
+            return String::from("null");
+        };
+        let age_ms = now_ns.saturating_sub(sample_ns) / 1_000_000;
+        let gpu_w = match t.power_mw {
+            Some(mw) => format!("{}.{:02}", mw / 1000, (mw % 1000) / 10),
+            None => String::from("null"),
+        };
+        let (gpu_util, mem_util) = match t.util {
+            Some(u) => (Some(u.gpu_pct), Some(u.mem_pct)),
+            None => (None, None),
+        };
+        let (vram_used, vram_free, vram_total) = match t.vram {
+            Some(v) => (
+                format!("{}", v.used_bytes >> 20),
+                format!("{}", v.free_bytes >> 20),
+                format!("{}", v.total_bytes >> 20),
+            ),
+            None => (
+                String::from("null"),
+                String::from("null"),
+                String::from("null"),
+            ),
+        };
+        format!(
+            r#"{{"age_ms":{age_ms},"pstate":{},"power_mw":{},"gpu_w":{gpu_w},"temp_c":{},"gpu_util_pct":{},"mem_util_pct":{},"vram_used_mib":{vram_used},"vram_free_mib":{vram_free},"vram_total_mib":{vram_total}}}"#,
+            opt_u32_json(t.pstate),
+            opt_u32_json(t.power_mw),
+            opt_u32_json(t.temp_c),
+            opt_u32_json(gpu_util),
+            opt_u32_json(mem_util),
+        )
+    }
+}
+
 struct ActiveService {
     bridge: Option<VenusBridge>,
     nvenc: NvencBridge,
     host_nvenc: HostNvencPool,
     card_link: CardLink,
+    telemetry: TelemetryState,
     vr_bus: VrBus,
     vr_bus_peers: Vec<VrBusPeerState>,
     vr_bus_attached: Option<ClientGrant>,
@@ -143,6 +281,7 @@ impl ActiveService {
             nvenc: NvencBridge::new(false),
             host_nvenc: HostNvencPool::new(),
             card_link: CardLink::new(),
+            telemetry: TelemetryState::new(),
             vr_bus: VrBus::new(),
             vr_bus_peers: Vec::new(),
             vr_bus_attached: None,
@@ -222,6 +361,12 @@ fn refill_service_tx_buf(svc: &mut ActiveService) {
         && let Ok(encoded) = frame.encode()
     {
         svc.service_tx_buf.extend(encoded);
+        return;
+    }
+    if let Some(frame) = svc.telemetry.tx_frame.take()
+        && let Ok(encoded) = frame.encode()
+    {
+        svc.service_tx_buf.extend(encoded);
     }
 }
 
@@ -250,6 +395,7 @@ static SERVICE_HC_WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAITING_FENCES_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_ACTIVE_CLIENTS_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_VENUS_CLIENT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SERVICE_GEN_HINT: AtomicU64 = AtomicU64::new(0);
 static GUEST_VENUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
     [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
@@ -325,6 +471,7 @@ fn sync_atomic_hints(state: &ServiceState) {
             store_bool_if_changed(&SERVICE_TX_HINT, false, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, false, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_ACTIVE_CLIENTS_HINT, false, Ordering::Release);
+            SERVICE_VENUS_CLIENT_COUNT.store(0, Ordering::Release);
         }
         ServiceState::Active(svc) => {
             let ready = svc.service_vm_alive
@@ -336,6 +483,7 @@ fn sync_atomic_hints(state: &ServiceState) {
                 || svc.card_link.pending_message()
                 || svc.host_nvenc.has_service_tx()
                 || svc.nvenc.has_service_tx()
+                || svc.telemetry.has_tx()
                 || svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx);
             let waiting_fences = svc.service_vm_alive
                 && !svc.stopping
@@ -398,8 +546,14 @@ fn sync_atomic_hints(state: &ServiceState) {
             );
             store_bool_if_changed(&SERVICE_TX_HINT, has_tx, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, svc.stopping, Ordering::SeqCst);
-            // A parked client asks for nothing.
+            // A parked client asks for nothing, though its renderer worker still retains VRAM.
             let parked = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
+            let venus_clients = if svc.service_vm_alive && !svc.stopping {
+                svc.bridge.as_ref().map_or(0, VenusBridge::active_client_count)
+            } else {
+                0
+            };
+            SERVICE_VENUS_CLIENT_COUNT.store(venus_clients, Ordering::Release);
             store_bool_if_changed(
                 &SERVICE_ACTIVE_CLIENTS_HINT,
                 svc.service_vm_alive && !svc.stopping && svc.refcount > parked,
@@ -1437,6 +1591,7 @@ fn invalidate_service_backing() {
         if let ServiceState::Active(svc) = &mut *guard {
             let held = svc.card_link.service_dead();
             svc.host_nvenc.mark_service_dead();
+            svc.telemetry.clear_inflight();
             if let Some(bridge) = svc.bridge.as_mut() {
                 bridge.release_all_host_slot_spans();
             }
@@ -1545,6 +1700,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                 }
                 svc.host_nvenc.mark_service_dead();
                 svc.nvenc.mark_service_dead();
+                svc.telemetry.clear_inflight();
                 if svc.vr_bus_attached.take().is_some() {
                     detached_vr_game = true;
                 }
@@ -1619,6 +1775,13 @@ pub fn has_active_clients() -> bool {
     SERVICE_ACTIVE_CLIENTS_HINT.load(Ordering::Acquire)
 }
 
+/// Lock-free count of currently open Venus graphics clients (including parked renderer workers
+/// that still hold VRAM, excluding the LLM compute worker itself).
+#[inline]
+pub fn active_venus_client_count() -> usize {
+    SERVICE_VENUS_CLIENT_COUNT.load(Ordering::Acquire)
+}
+
 /// The dedicated GPU VM reads this port on VM exits, including timer wakes
 /// from HLT. It can issue a due poll itself while the desktop is drawing.
 /// No wake IPI is needed here. This CPU is about to consume the request.
@@ -1642,6 +1805,7 @@ pub fn service_port_ready() -> bool {
         || svc.card_link.has_message()
         || svc.host_nvenc.has_service_tx()
         || svc.nvenc.has_service_tx()
+        || svc.telemetry.has_tx()
     {
         return true;
     }
@@ -1679,6 +1843,7 @@ pub fn has_urgent_service_work() -> bool {
                     || svc.card_link.pending_message()
                     || svc.host_nvenc.has_service_tx()
                     || svc.nvenc.has_service_tx()
+                    || svc.telemetry.has_tx()
                     || svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx))
     )
 }
@@ -1837,6 +2002,7 @@ pub fn service_needs_poll() -> bool {
                 || svc.card_link.has_pending_ops()
                 || svc.host_nvenc.has_pending_ops()
                 || svc.nvenc.has_pending_service_ops()
+                || (!svc.stopping && svc.telemetry.has_pending())
                 || svc.bridge.as_ref().is_none_or(VenusBridge::needs_service_poll)
         }
         _ => false,
@@ -2073,6 +2239,14 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
             if let Err(err) = svc
                 .nvenc
                 .handle_service_frame(frame, |g, rh| live_nvenc_resource(bridge_ref, g, rh))
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            continue;
+        }
+        if frame.header.opcode == Opcode::GpuTelemetry && frame.header.client_generation == 0 {
+            if let Err(err) = svc.telemetry.handle_reply(&frame, crate::cpu::now_nanos())
                 && first_err.is_none()
             {
                 first_err = Some(err);
@@ -3137,7 +3311,6 @@ pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
     let dedicated_ap = is_service_dedicated_ap();
     let direct_gpu = is_direct_gpu_active();
-    let guard = lock_state_ro();
     let drain = *LAST_RENDERER_DRAIN.lock();
     let bar1_fields = format!(
         r#","dedicated_ap":{dedicated_ap},"direct_gpu":{direct_gpu},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
@@ -3148,100 +3321,115 @@ pub fn status_json() -> String {
         opt_u32_json(bar1.mid_shadow),
         opt_u32_json(bar1.mid_pixel),
     );
-    match &*guard {
-        ServiceState::Idle => format!(
-            r#"{{"active":false,"ready":false,"resident_idle":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null{bar1_fields}}}"#,
-        ),
-        ServiceState::Active(svc) => {
-            let cancel = match svc.last_unmap_cancel {
-                Some((id, rev)) => format!(
-                    r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
-                    id.instance, id.surface, rev.0
-                ),
-                None => String::from("null"),
-            };
-            let display_cancel = match svc.last_display_cancel {
-                Some(hit) => format!(
-                    r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
-                    hit.id.instance, hit.id.surface, hit.generation, hit.seq, hit.copies, hit.renderer_pending
-                ),
-                None => String::from("null"),
-            };
-            let display_outputs = svc.bridge.as_ref()
-                .and_then(|bridge| bridge.displays())
-                .map(|outputs| outputs.json())
-                .unwrap_or_else(|| String::from("null"));
-            let display_clients = svc.client_bindings.iter().filter_map(|&(id, grant)| {
-                let copies = svc.bridge.as_ref()?.client_display_copies(grant)?;
-                Some(format!(
-                    r#"{{"instance":{},"surface_id":{},"generation":{},"copies":{}}}"#,
-                    id.instance, id.surface, grant.client_generation, copies
-                ))
-            }).collect::<Vec<_>>().join(",");
-            let fence_clients = svc.client_bindings.iter().filter_map(|&(_, grant)| {
-                let f = svc.bridge.as_ref()?.fence_stats(grant)?;
-                Some(format!(
-                    concat!(
-                        r#"{{"generation":{},"fused":{},"split":{},"empty":{},"polls":{},"notifications":{},"#,
-                        r#""acks":{},"ack_ns":{},"retired":{},"retire_ns":{},"max_retire_ns":{},"#,
-                        r#""dequeued":{},"dequeue_ns":{},"max_dequeue_ns":{}}}"#
+    let mut wake_service = false;
+    let json = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Idle => format!(
+                r#"{{"active":false,"ready":false,"resident_idle":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null,"gpu_telemetry_state":"idle","gpu_telemetry":null{bar1_fields}}}"#,
+            ),
+            ServiceState::Active(svc) => {
+                let cancel = match svc.last_unmap_cancel {
+                    Some((id, rev)) => format!(
+                        r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
+                        id.instance, id.surface, rev.0
                     ),
-                    grant.client_generation, f.fused, f.split, f.empty, f.polls, f.notifications,
-                    f.acknowledgements, f.ack_ns, f.retired, f.retire_ns, f.max_retire_ns,
-                    f.dequeued, f.dequeue_ns, f.max_dequeue_ns
-                ))
-            }).collect::<Vec<_>>().join(",");
-            let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
-            let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
-            let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
-            let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
-                match svc.bridge.as_ref() {
-                    Some(b) => (
-                        b.is_service_ready(),
-                        b.active_client_count(),
-                        b.active_page_span_count(),
-                        b.pending_unmap_span_count(),
-                        b.has_waiting_fences(),
-                        b.inflight_op_count(),
-                        b.queued_cmd_count(),
-                        b.service_tx_len() + svc.service_tx_buf.len(),
-                        b.ready_completion_count(),
-                    ),
-                    None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
+                    None => String::from("null"),
                 };
-            let host_nvenc_pins = svc.host_nvenc.pinned_span_count();
-            let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
-            let card_open = !svc.card_link.is_closed();
-            let card_lost = svc.card_link.is_lost();
-            let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
-            let now = crate::cpu::now_nanos();
-            let kept = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default().iter().map(|card| {
+                let display_cancel = match svc.last_display_cancel {
+                    Some(hit) => format!(
+                        r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
+                        hit.id.instance, hit.id.surface, hit.generation, hit.seq, hit.copies, hit.renderer_pending
+                    ),
+                    None => String::from("null"),
+                };
+                let display_outputs = svc.bridge.as_ref()
+                    .and_then(|bridge| bridge.displays())
+                    .map(|outputs| outputs.json())
+                    .unwrap_or_else(|| String::from("null"));
+                let display_clients = svc.client_bindings.iter().filter_map(|&(id, grant)| {
+                    let copies = svc.bridge.as_ref()?.client_display_copies(grant)?;
+                    Some(format!(
+                        r#"{{"instance":{},"surface_id":{},"generation":{},"copies":{}}}"#,
+                        id.instance, id.surface, grant.client_generation, copies
+                    ))
+                }).collect::<Vec<_>>().join(",");
+                let fence_clients = svc.client_bindings.iter().filter_map(|&(_, grant)| {
+                    let f = svc.bridge.as_ref()?.fence_stats(grant)?;
+                    Some(format!(
+                        concat!(
+                            r#"{{"generation":{},"fused":{},"split":{},"empty":{},"polls":{},"notifications":{},"#,
+                            r#""acks":{},"ack_ns":{},"retired":{},"retire_ns":{},"max_retire_ns":{},"#,
+                            r#""dequeued":{},"dequeue_ns":{},"max_dequeue_ns":{}}}"#
+                        ),
+                        grant.client_generation, f.fused, f.split, f.empty, f.polls, f.notifications,
+                        f.acknowledgements, f.ack_ns, f.retired, f.retire_ns, f.max_retire_ns,
+                        f.dequeued, f.dequeue_ns, f.max_dequeue_ns
+                    ))
+                }).collect::<Vec<_>>().join(",");
+                let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
+                let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
+                let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
+                let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
+                    match svc.bridge.as_ref() {
+                        Some(b) => (
+                            b.is_service_ready(),
+                            b.active_client_count(),
+                            b.active_page_span_count(),
+                            b.pending_unmap_span_count(),
+                            b.has_waiting_fences(),
+                            b.inflight_op_count(),
+                            b.queued_cmd_count(),
+                            b.service_tx_len() + svc.service_tx_buf.len(),
+                            b.ready_completion_count(),
+                        ),
+                        None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
+                    };
+                let host_nvenc_pins = svc.host_nvenc.pinned_span_count();
+                let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
+                let card_open = !svc.card_link.is_closed();
+                let card_lost = svc.card_link.is_lost();
+                let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
+                let now = crate::cpu::now_nanos();
+                if svc.service_vm_alive && !svc.stopping && ready && svc.telemetry.maybe_enqueue(now)
+                {
+                    svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                    wake_service = true;
+                }
+                let telemetry_state = svc.telemetry.state_label();
+                let telemetry_json = svc.telemetry.json(now);
+                let kept = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default().iter().map(|card| {
+                    format!(
+                        r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
+                        crate::tools::json_escape(&card.program),
+                        now.saturating_sub(card.since_ns) / 1_000_000_000,
+                        card.blob_bytes
+                    )
+                }).collect::<Vec<_>>().join(",");
                 format!(
-                    r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
-                    crate::tools::json_escape(&card.program),
-                    now.saturating_sub(card.since_ns) / 1_000_000_000,
-                    card.blob_bytes
+                    r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":[{kept}],"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel},"gpu_telemetry_state":"{telemetry_state}","gpu_telemetry":{telemetry_json}{bar1_fields}}}"#,
+                    svc.service_vm_alive,
+                    svc.stopping,
+                    ready,
+                    svc.nvenc.is_nvenc_available(),
+                    svc.host_vr_refs,
+                    svc.refcount,
+                    clients,
+                    spans,
+                    unmaps,
+                    waiting_fences,
+                    inflight,
+                    queued,
+                    tx_bytes,
+                    ready_completions
                 )
-            }).collect::<Vec<_>>().join(",");
-            format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":[{kept}],"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
-                svc.service_vm_alive,
-                svc.stopping,
-                ready,
-                svc.nvenc.is_nvenc_available(),
-                svc.host_vr_refs,
-                svc.refcount,
-                clients,
-                spans,
-                unmaps,
-                waiting_fences,
-                inflight,
-                queued,
-                tx_bytes,
-                ready_completions
-            )
+            }
         }
+    };
+    if wake_service {
+        notify_service_tx_ready();
     }
+    json
 }
 
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {

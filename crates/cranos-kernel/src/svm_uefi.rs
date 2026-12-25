@@ -42,8 +42,9 @@ use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulat
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
 };
+use cranos_runtime::read_blocks::ReadBlocks;
 use cranos_runtime::virtual_nvme::{
-    CowBudget, CowReject, CowRejectReason, FrozenCowLayer, LayeredCowOverlay, NVME_SECTOR_BYTES,
+    CowBudget, CowReject, CowRejectReason, Doorbells, FrozenCowLayer, LayeredCowOverlay, NVME_SECTOR_BYTES,
     NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
@@ -453,6 +454,11 @@ struct UefiStatus {
     nvme_writes: u64,
     nvme_read_us: u64,
     nvme_write_us: u64,
+    /// The bytes that came from the image. The other ones were in the RAM.
+    nvme_image_bytes: u64,
+    /// The part of them that a guest of this stored system read before.
+    nvme_image_bytes_again: u64,
+    nvme_doorbells: Doorbells,
     cow_pages: usize,
     cow_cap_pages: usize,
     cow_allocated_bytes: usize,
@@ -560,6 +566,9 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     nvme_writes: 0,
     nvme_read_us: 0,
     nvme_write_us: 0,
+    nvme_image_bytes: 0,
+    nvme_image_bytes_again: 0,
+    nvme_doorbells: Doorbells { count: 0, requests: 0, most: 0 },
     cow_pages: 0,
     cow_cap_pages: 0,
     cow_allocated_bytes: 0,
@@ -690,6 +699,11 @@ pub fn status_json() -> String {
         "nvme_writes": st.nvme_writes,
         "nvme_read_us": st.nvme_read_us,
         "nvme_write_us": st.nvme_write_us,
+        "nvme_image_bytes": st.nvme_image_bytes,
+        "nvme_image_bytes_again": st.nvme_image_bytes_again,
+        "nvme_doorbells": st.nvme_doorbells.count,
+        "nvme_requests": st.nvme_doorbells.requests,
+        "nvme_requests_most": st.nvme_doorbells.most,
         "cow_pages": st.cow_pages,
         "cow_cap_pages": st.cow_cap_pages,
         "cow_allocated_bytes": st.cow_allocated_bytes,
@@ -918,8 +932,10 @@ impl DiskSource {
     fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
         match self {
             // Only the desktop core uses the drives.
-            Self::File { file, .. } => own_core::on_desktop(|| read_ext4_range(file, at, to)),
-            Self::Raw { disk_idx, .. } => own_core::on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok()),
+            Self::File { file, .. } => own_core::read_on_desktop(|| read_ext4_range(file, at, to)),
+            Self::Raw { disk_idx, .. } => {
+                own_core::read_on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok())
+            }
             Self::Memory { bytes, .. } => {
                 let bytes = bytes.get(at as usize..).unwrap_or_default();
                 let len = bytes.len().min(to.len());
@@ -931,9 +947,29 @@ impl DiskSource {
     }
 }
 
+/// Counts what a guest reads from the image. A second read of a block shows what CranOS could keep in the RAM.
+#[derive(Default)]
+struct ImageReads {
+    /// All containers of a stored guest share it.
+    blocks: Arc<SpinMutex<ReadBlocks>>,
+    bytes: u64,
+    again: u64,
+}
+
+impl ImageReads {
+    fn read(&mut self, source: &mut DiskSource, at: u64, to: &mut [u8]) -> bool {
+        if !matches!(source, DiskSource::Memory { .. }) {
+            self.bytes += to.len() as u64;
+            self.again += self.blocks.lock().note(at, to.len());
+        }
+        source.read(at, to)
+    }
+}
+
 /// One disk of the guest. Its changed blocks lie in the RAM above the source.
 struct GuestDisk {
     source: DiskSource,
+    image: ImageReads,
     total_sectors: u64,
     cow: LayeredCowOverlay,
     reads: u64,
@@ -999,7 +1035,11 @@ impl UefiDiskSet {
     }
 
     /// Lets the disks begin with the changes of a stored guest. New changes go above them.
-    fn begin_with(&mut self, changes: &[Arc<FrozenCowLayer>]) {
+    fn begin_with(&mut self, changes: &[Arc<FrozenCowLayer>], read: Arc<SpinMutex<ReadBlocks>>) {
+        // Only the first disk has an image.
+        if let Some(disk) = self.namespaces.first_mut() {
+            disk.image.blocks = read;
+        }
         for (disk, changes) in self.namespaces.iter_mut().zip(changes) {
             disk.cow = LayeredCowOverlay::new_shared(changes.clone());
         }
@@ -1033,6 +1073,11 @@ impl UefiDiskSet {
             (r.saturating_add(ns.read_ns), w.saturating_add(ns.write_ns))
         });
         (r_ns / 1000, w_ns / 1000)
+    }
+
+    /// The bytes from the images, and the part of them that a guest read before.
+    fn image_bytes(&self) -> (u64, u64) {
+        self.namespaces.iter().fold((0, 0), |(bytes, again), disk| (bytes + disk.image.bytes, again + disk.image.again))
     }
 
     fn cow_pages(&self) -> usize {
@@ -1157,7 +1202,7 @@ impl NvmeBackend for UefiDiskSet {
 
 impl GuestDisk {
     fn new(source: DiskSource, total_sectors: u64) -> Self {
-        Self { source, total_sectors, cow: no_changes(), reads: 0, writes: 0, read_ns: 0, write_ns: 0 }
+        Self { source, image: ImageReads::default(), total_sectors, cow: no_changes(), reads: 0, writes: 0, read_ns: 0, write_ns: 0 }
     }
 
     fn open(raw: &str) -> Result<Self, String> {
@@ -1211,9 +1256,9 @@ impl GuestDisk {
             return Err(CowRejectReason::InvalidRange);
         }
         let t0 = cpu::now_nanos();
-        let source = &mut self.source;
+        let (source, image) = (&mut self.source, &mut self.image);
         let res = self.cow.write_range_budgeted(lba * NVME_SECTOR_BYTES, src, budget, mem::heap_free_bytes, |off, buf| {
-            source.read(off, buf)
+            image.read(source, off, buf)
         });
         self.write_ns = self.write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.writes = self.writes.saturating_add(u64::from(res.is_ok()));
@@ -1226,8 +1271,8 @@ impl GuestDisk {
             return false;
         }
         let t0 = cpu::now_nanos();
-        let source = &mut self.source;
-        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| source.read(off, buf));
+        let (source, image) = (&mut self.source, &mut self.image);
+        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| image.read(source, off, buf));
         self.read_ns = self.read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.reads = self.reads.saturating_add(u64::from(ok));
         ok
@@ -2105,6 +2150,8 @@ impl UefiDebugView<'_> {
         st.nvme_writes = nw;
         st.nvme_read_us = nr_us;
         st.nvme_write_us = nw_us;
+        (st.nvme_image_bytes, st.nvme_image_bytes_again) = self.disk.image_bytes();
+        st.nvme_doorbells = self.exec.nvme.doorbells();
         st.cow_pages = self.disk.cow_pages();
         st.cow_cap_pages = self.disk.cow_cap_pages();
         st.cow_allocated_bytes = self.disk.cow_allocated_bytes();
@@ -2442,7 +2489,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     }
     let started_from = if copy.is_some() { "copy" } else { "firmware" };
     if let Some(copy) = &copy {
-        disk.begin_with(copy.disks());
+        disk.begin_with(copy.disks(), copy.read_blocks());
     }
 
     let control = ControlPagesLease::acquire()?;

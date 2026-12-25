@@ -1571,6 +1571,24 @@ impl ComputeState {
         }
     }
 
+    pub fn vram_total_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_total_mib(),
+        }
+    }
+
+    pub fn vram_budget_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_budget_mib(),
+        }
+    }
+
     pub fn vram_used_mib(&self) -> u64 {
         match &self.backend {
             ComputeBackend::Native(n) => {
@@ -1586,6 +1604,13 @@ impl ComputeState {
                 n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.vram_cur) >> 20
             }
             ComputeBackend::Shared(s) => s.vram_free_mib(),
+        }
+    }
+
+    pub fn vram_solo_free_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(_) => self.vram_free_mib(),
+            ComputeBackend::Shared(s) => s.vram_solo_free_mib(),
         }
     }
 

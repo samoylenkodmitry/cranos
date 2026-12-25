@@ -32,6 +32,107 @@ pub const TURING_BL_ROW_ALIGN: u64 = 64;
 pub const TURING_BL_HEIGHT_ALIGN: u32 = 8;
 /// Minimum 4 KiB page alignment for block-linear / mapped VRAM slices.
 pub const VRAM_PAGE_ALIGN: u64 = 4096;
+/// Fallback GPU VRAM total used when a shared card's BAR0 VRAM range cannot be queried.
+pub const SHARED_LLM_FALLBACK_TOTAL_MIB: u64 = 8192;
+/// Minimum shared-card LLM budget floor (clamped to total card VRAM on smaller GPUs).
+pub const SHARED_LLM_MIN_BUDGET_MIB: u64 = 1024;
+/// VRAM reserved for `nvidia.ko`, GOP scanout, and the GPU service when zero Venus apps run.
+pub const SHARED_LLM_SOLO_RESERVE_MIB: u64 = 1280;
+/// VRAM reserved for `nvidia.ko` + one active Venus graphics app.
+pub const SHARED_LLM_ONE_CLIENT_RESERVE_MIB: u64 = 2560;
+/// VRAM reserved for `nvidia.ko` + two or more simultaneous Venus graphics apps.
+pub const SHARED_LLM_MULTI_CLIENT_RESERVE_MIB: u64 = 3072;
+/// Safety headroom kept free inside the shared LLM budget below the expert cache ceiling.
+pub const SHARED_CACHE_HEADROOM_MIB: u64 = 256;
+
+/// Explicit expert-cache VRAM limit (`MaxMib(0)` evicts all slots rather than meaning unlimited).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheLimit {
+    /// Use all allocated expert-cache slots up to `max_slots`.
+    All,
+    /// Cap active expert-cache memory at most `mib` MiB (`0` evicts every cached slot).
+    MaxMib(u64),
+}
+
+impl CacheLimit {
+    /// Converts a config value where `0` means no manual cap (`All`) and `n > 0` means `MaxMib(n)`.
+    #[inline]
+    pub const fn from_config_mib(mib: u64) -> Self {
+        if mib == 0 {
+            Self::All
+        } else {
+            Self::MaxMib(mib)
+        }
+    }
+}
+
+/// Computes the dynamic LLM VRAM budget in MiB for the shared GPU-service compute worker.
+/// Expands when zero Venus clients are open so solo 35B keeps ~1.8 GiB more expert cache, and
+/// scales down smoothly as Venus clients open so apps keep dedicated GDDR6 headroom.
+#[inline]
+pub const fn shared_llm_budget_mib(total_vram_mib: u64, active_venus_clients: usize) -> u64 {
+    let total = if total_vram_mib == 0 {
+        SHARED_LLM_FALLBACK_TOTAL_MIB
+    } else {
+        total_vram_mib
+    };
+    let reserve = match active_venus_clients {
+        0 => SHARED_LLM_SOLO_RESERVE_MIB,
+        1 => SHARED_LLM_ONE_CLIENT_RESERVE_MIB,
+        _ => SHARED_LLM_MULTI_CLIENT_RESERVE_MIB,
+    };
+    let floor = if total < SHARED_LLM_MIN_BUDGET_MIB {
+        total
+    } else {
+        SHARED_LLM_MIN_BUDGET_MIB
+    };
+    let avail = total.saturating_sub(reserve);
+    if avail < floor { floor } else { avail }
+}
+
+/// Computes the shared-card expert-cache cap in MiB from the live GPU VRAM total, active Venus
+/// client count, fixed model VRAM (`base_vram_mib`), headroom, and optional stricter manual cap.
+#[inline]
+pub const fn shared_cache_limit_mib(
+    total_vram_mib: u64,
+    active_venus_clients: usize,
+    base_vram_mib: u64,
+    headroom_mib: u64,
+    manual_cap_mib: Option<u64>,
+) -> u64 {
+    let budget = shared_llm_budget_mib(total_vram_mib, active_venus_clients);
+    let dynamic_mib = budget.saturating_sub(base_vram_mib.saturating_add(headroom_mib));
+    match manual_cap_mib {
+        Some(cap) if cap < dynamic_mib => cap,
+        _ => dynamic_mib,
+    }
+}
+
+/// Contiguous VRAM slab backing `slot_start..slot_start + slot_count` of an expert cache bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabRange {
+    pub va: u64,
+    pub slot_start: usize,
+    pub slot_count: usize,
+}
+
+/// Resolves the GPU virtual address of `slot_index` across variable-sized slabs so growing or
+/// shrinking partial 256 MiB slabs can never address past the end of an earlier slab.
+#[inline]
+pub fn resolve_slab_slot_va(slabs: &[SlabRange], stride: usize, slot_index: usize) -> Option<u64> {
+    if let [only] = slabs {
+        return (slot_index >= only.slot_start
+            && slot_index < only.slot_start.saturating_add(only.slot_count))
+        .then(|| only.va + ((slot_index - only.slot_start) as u64) * (stride as u64));
+    }
+    for slab in slabs {
+        let end = slab.slot_start.saturating_add(slab.slot_count);
+        if slot_index >= slab.slot_start && slot_index < end {
+            return Some(slab.va + ((slot_index - slab.slot_start) as u64) * (stride as u64));
+        }
+    }
+    None
+}
 
 /// Overflow-safe power-of-two upward alignment.
 #[inline]

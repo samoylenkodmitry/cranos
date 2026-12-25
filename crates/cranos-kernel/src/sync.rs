@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Fair FIFO ticket spinlock packed into one `AtomicU64`
 /// (upper 32 bits = `next_ticket`, lower 32 bits = `now_serving`) so
 /// cross-CCX/CCD cores cannot starve each other under heavy contention.
+#[derive(Default)]
 pub struct SpinMutex<T> {
     tickets: AtomicU64,
     data: UnsafeCell<T>,

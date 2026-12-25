@@ -28,9 +28,12 @@ __attribute__((used)) static const char X11_RANDR_MARKER[] = "cran-x11-randr-v1"
 // The empty part of the display. It does not count as the first frame of an application.
 #define BACKGROUND 0x1e1e20u
 
+static int is_visible(const XWindowAttributes *attr) {
+    return attr->map_state == IsViewable && attr->class == InputOutput && attr->width >= 64 && attr->height >= 64;
+}
+
 static int is_app_window(const XWindowAttributes *attr) {
-    return attr->map_state == IsViewable && !attr->override_redirect &&
-           attr->width >= 64 && attr->height >= 64;
+    return is_visible(attr) && !attr->override_redirect;
 }
 
 /* Sleep before the next question to the host. An event of the display ends a longer sleep. A display that
@@ -315,22 +318,31 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
 // report with it also without a change.
 static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front,
                                   uint64_t *more) {
+    static int last_bare;
     Window r_ret = None, p_ret = None, *children = NULL;
     unsigned nchildren = 0;
     if (!XQueryTree(d, root, &r_ret, &p_ret, &children, &nchildren))
         return;
     unsigned active_wins = 0;
+    int bare = 0;
     for (unsigned i = 0; i < nchildren; ++i) {
         XWindowAttributes attr;
-        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr))
+        if (!XGetWindowAttributes(d, children[i], &attr))
+            continue;
+        if (is_app_window(&attr))
             ++active_wins;
+        bare |= is_visible(&attr);
     }
     if (children)
         XFree(children);
-    if (active_wins != *last_wins || front != *last_front || *more) {
+    bare &= !active_wins;
+    if (active_wins != *last_wins || bare != last_bare || front != *last_front || *more) {
         *last_wins = active_wins;
         *last_front = front;
+        last_bare = bare;
         uint64_t flags = SURFACE_META_ASKS | SURFACE_META_LAYOUTS | SURFACE_META_PINGS | *more;
+        if (bare)
+            flags |= SURFACE_META_BARE;
         *more = 0;
         (void)call(HC_SURFACE_META, flags, (uint64_t)active_wins, front);
     }

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Host checks for the private rustc registry format and the worker reply."""
+import hashlib
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from build_macro_worker import parse_build_script_stdout, prepare, registrar, write_rustc_metadata_obj
+from build_macro_worker import PINNED_COMMIT, parse_build_script_stdout, prepare, registrar, write_rustc_metadata_obj
 from test_macro_worker_boot import MAX_MACRO_REPLY, decode, encode
 
 
@@ -44,10 +46,49 @@ class MacroWorker(unittest.TestCase):
     def test_reject_changed_source_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            with patch("subprocess.check_output", return_value=b"wrong source"):
+            with patch("subprocess.check_output", return_value=b"wrong source") as curl:
                 with self.assertRaisesRegex(ValueError, "Rust source differs"):
                     prepare(None, work)
+                curl.assert_called_once()
             self.assertFalse(list(work.iterdir()))
+
+    def test_source_outage_then_verified_cache_hit(self):
+        source = b"// pinned lexer\n"
+        digest = hashlib.sha256(source).hexdigest()
+        rel = "compiler/rustc_lexer/src/lib.rs"
+        failure = subprocess.CalledProcessError(22, "curl")
+        with tempfile.TemporaryDirectory() as tmp, patch("build_macro_worker.SOURCES", {rel: digest}):
+            work = Path(tmp)
+            cache = work / "cache"
+            with patch("subprocess.check_output", side_effect=[failure, source]) as curl:
+                prepare(None, work, cache)
+                first, second = (call.args[0] for call in curl.call_args_list)
+                self.assertEqual(first[-1], f"https://raw.githubusercontent.com/rust-lang/rust/{PINNED_COMMIT}/{rel}")
+                self.assertEqual(second[-1], f"https://api.github.com/repos/rust-lang/rust/contents/{rel}?ref={PINNED_COMMIT}")
+            lexer = work / "rustc_lexer.rs"
+            lexer.unlink()
+            with patch("subprocess.check_output") as curl:
+                prepare(None, work, cache)
+                self.assertEqual(lexer.read_bytes(), source)
+                lexer.unlink()
+                (cache / digest).write_bytes(b"corrupt")
+                with self.assertRaisesRegex(ValueError, "Rust source differs"):
+                    prepare(None, work, cache)
+                self.assertFalse(lexer.exists())
+                with self.assertRaises(FileNotFoundError):
+                    prepare(work / "missing-checkout", work)
+                curl.assert_not_called()
+
+    def test_failed_or_changed_fallback_never_populates_cache(self):
+        error = subprocess.CalledProcessError(22, "curl")
+        for second, expected in [(error, subprocess.CalledProcessError), (b"wrong", ValueError)]:
+            with self.subTest(second=second), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                with patch("subprocess.check_output", side_effect=[error, second]) as curl:
+                    with self.assertRaises(expected):
+                        prepare(None, work, work / "cache")
+                    self.assertEqual(curl.call_count, 2)
+                self.assertFalse(any(p.is_file() for p in work.rglob("*")))
 
     def test_lengths_are_bytes(self):
         self.assertEqual(encode("attr", "Y", "α"), "CRNMAC1\nattr\n2\nαY")

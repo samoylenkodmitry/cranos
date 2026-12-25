@@ -65,6 +65,7 @@ mod disk_space;
 mod dnd_transfer_policy;
 mod dock_ui;
 mod elf_loader;
+mod elf_loader_policy;
 mod elf_store;
 pub mod embedded_apps;
 mod exfat;

@@ -13,7 +13,7 @@ use cranos_runtime::model_load::UploadPriority;
 use crate::cpu;
 use crate::kprintln;
 use crate::llm_worker::{CpuJobOp, LlmCpuJob};
-use crate::nvgpu_card::SharedCardOpenJob;
+use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
 use crate::tools::{self, ToolContext};
@@ -273,7 +273,7 @@ pub(crate) fn begin_gpu_upload_for_model(
     if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
         return InitialGpuUpload::Immediate(Compute::CpuOnly);
     }
-    if !(crate::nvgpu_exec::is_llm_compute_ready() || crate::nvgpu_exec::try_attach_shared_compute()) {
+    if !crate::nvgpu_exec::is_llm_compute_ready() {
         return InitialGpuUpload::Immediate(Compute::Unavailable);
     }
     match crate::nvgpu_llm::begin_upload(model) {
@@ -302,6 +302,7 @@ fn upload_model(model: &Model<'_>) -> Compute {
 }
 
 enum BgGpuReupload {
+    LeavingLostCard(SharedCardLeaveJob),
     OpeningCard(SharedCardOpenJob),
     MappingWindow,
     Uploading(GpuUploadJob),
@@ -691,7 +692,9 @@ impl LlmSession {
         if crate::nvgpu_exec::is_shared_compute_lost() {
             self.bg_gpu_reupload = None;
             crate::nvgpu_llm::unload_active();
-            crate::nvgpu_exec::teardown_shared();
+            if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
+                self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+            }
             crate::nvgpu_card::mark_shared_card_unsupported();
             if self.inference.compute == Compute::Gpu {
                 self.inference.compute = Compute::Released;
@@ -727,7 +730,12 @@ impl LlmSession {
                 && crate::gpu_bridge::is_card_service_ready()
                 && !crate::nvgpu_card::is_shared_card_unsupported()
             {
-                self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(SharedCardOpenJob::start()));
+                if !crate::gpu_bridge::is_card_link_closed() {
+                    self.bg_gpu_reupload =
+                        Some(BgGpuReupload::LeavingLostCard(SharedCardLeaveJob::start_link_only()));
+                } else {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(SharedCardOpenJob::start()));
+                }
             }
         }
 
@@ -735,6 +743,11 @@ impl LlmSession {
             return;
         };
         match bg {
+            BgGpuReupload::LeavingLostCard(mut leave_job) => {
+                if !leave_job.poll() {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+                }
+            }
             BgGpuReupload::OpeningCard(mut job) => {
                 if yielded && !job.is_leaving() {
                     self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(job));

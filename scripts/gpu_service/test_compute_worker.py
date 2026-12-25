@@ -35,8 +35,12 @@ from test_gpu_service import (
     HDR_SIZE,
     MAGIC,
     OK,
+    OP_CLIENT_CLOSE,
     OP_CLIENT_OPEN,
+    OP_GET_CAPSET,
+    OP_HELLO,
     OP_NVENC_INIT,
+    OP_PING_WORKER,
     OP_RENDERER_DRAIN,
     VERSION,
     recv_exact,
@@ -191,6 +195,39 @@ def test_worker_direct(worker_exe: Path):
     finally:
         sock.close()
 
+    # 3. Delayed software multi-chunk window mapping exercises --window-chunk-delay-ms cleanly.
+    proc, sock = spawn_worker(worker_exe, ("--software", "--window-chunk-delay-ms", "30"))
+    try:
+        open_fd = make_rw_memfd(OPEN_BYTES)
+        try:
+            st, *_ = worker_rpc(sock, WORKER_OPEN, 0, OPEN_BYTES, open_fd)
+            assert st == OK
+        finally:
+            os.close(open_fd)
+        win_total = 300 << 20
+        t0 = time.monotonic()
+        st, _, _, _, wid, wva = worker_rpc(sock, WORKER_WINDOW_BEGIN, 0, win_total)
+        assert st == OK and wid > 0 and wva % WINDOW_ALIGN == 0
+        for chunk_bytes in (256 << 20, 44 << 20):
+            cfd = make_rw_memfd(4096)
+            try:
+                st, *_ = worker_rpc(sock, WORKER_WINDOW_CHUNK, wid, chunk_bytes, cfd)
+                assert st == OK
+            finally:
+                os.close(cfd)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert elapsed_ms >= 50.0, f"expected >= 50 ms delay across 2 chunks, got {elapsed_ms:.1f} ms"
+        st, *_ = worker_rpc(sock, WORKER_GIVE, 0, wid)
+        assert st == OK
+        st, *_ = worker_rpc(sock, WORKER_CLOSE)
+        assert st == OK
+        assert proc.wait(timeout=4) == 0
+    finally:
+        sock.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=4)
+
 
 def count_pfnmap_fds(pid: int) -> int:
     count = 0
@@ -205,9 +242,152 @@ def count_pfnmap_fds(pid: int) -> int:
 
 
 def find_child_worker(parent_pid: int) -> int:
-    children = Path(f"/proc/{parent_pid}/task/{parent_pid}/children").read_text().split()
-    assert len(children) == 1, f"expected 1 compute worker child, got {children}"
-    return int(children[0])
+    children = [int(c) for c in Path(f"/proc/{parent_pid}/task/{parent_pid}/children").read_text().split()]
+    matches = []
+    for pid in children:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"cranos_compute_worker" in cmdline:
+            matches.append(pid)
+    assert len(matches) == 1, f"expected 1 compute worker child among {children}, got {matches}"
+    return matches[0]
+
+
+def test_async_window_concurrency_cancel_and_loss(service_exe: Path, worker_exe: Path):
+    """Verify async multi-chunk ReadWindow does not block Venus/supervisor RPCs,
+    handles mid-window CARD_CLOSE cancellation with zero pin leaks, and handles
+    mid-window compute-worker SIGKILL with strict CARD_LOST + pin retention."""
+    with ExitStack() as stack:
+        host, child = socket.socketpair()
+        stack.enter_context(host)
+        host.settimeout(6)
+        cmd = [
+            str(service_exe),
+            "--fd", str(child.fileno()),
+            "--compute-worker", str(worker_exe),
+            "--compute-worker-arg", "--software",
+            "--compute-worker-arg", "--window-chunk-delay-ms",
+            "--compute-worker-arg", "60",
+        ]
+        with child:
+            proc = subprocess.Popen(cmd, pass_fds=(child.fileno(),))
+
+        seq = 0
+
+        def send_frame(op: int, body: bytes = b"", gen: int = HOST_CARD_GEN, flags: int = 0) -> int:
+            nonlocal seq
+            seq += 1
+            host.sendall(struct.pack(HDR_FMT, MAGIC, VERSION, op, flags, len(body), gen, 0, seq) + body)
+            return seq
+
+        def recv_frame():
+            hdr = struct.unpack(HDR_FMT, recv_exact(host, HDR_SIZE))
+            data = recv_exact(host, hdr[4])
+            assert hdr[0] == MAGIC and hdr[1] == VERSION and hdr[6] == 0, hdr
+            return hdr[2], hdr[3], hdr[5], hdr[7], data
+
+        def call(op: int, body: bytes = b"", gen: int = HOST_CARD_GEN):
+            tag = send_frame(op, body, gen=gen)
+            rop, rst, rgen, rseq, data = recv_frame()
+            assert (rop, rgen, rseq) == (op, gen, tag), (rop, rst, rgen, rseq, op, gen, tag)
+            return rst, data
+
+        try:
+            # Open a live Venus client alongside the compute worker.
+            assert call(OP_CLIENT_OPEN, gen=10)[0] == OK
+            assert call(OP_CARD_OPEN)[0] == OK
+            assert count_pfnmap_fds(proc.pid) == 1
+
+            # 1. Start a 1 GiB (4 x 256 MiB chunks, >= 240 ms) ReadWindow asynchronously and
+            #    verify concurrent OP_HELLO and Venus OP_PING_WORKER + OP_GET_CAPSET replies
+            #    arrive immediately BEFORE the multi-chunk window completes.
+            t0 = time.monotonic()
+            win_seq = send_frame(OP_CARD_TAKE, struct.pack("<QQ", KIND_WINDOW, 1 << 30))
+            hello_seq = send_frame(OP_HELLO, gen=0)
+            ping_seq = send_frame(OP_PING_WORKER, gen=10)
+            cap_seq = send_frame(OP_GET_CAPSET, struct.pack("<II", 5, 0), gen=10)
+
+            seen = {}
+            interleaved_before_win = []
+            while len(seen) < 4:
+                rop, rst, rgen, rseq, data = recv_frame()
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                seen[rseq] = (rop, rst, rgen, data, elapsed_ms)
+                if win_seq not in seen and rseq in (hello_seq, ping_seq, cap_seq):
+                    interleaved_before_win.append((rop, elapsed_ms))
+
+            assert seen[hello_seq][1] == OK, seen[hello_seq]
+            assert seen[ping_seq][1] == OK, seen[ping_seq]
+            assert seen[cap_seq][1] in (OK, ERR_UNSUPPORTED), seen[cap_seq]
+            assert seen[win_seq][1] == OK and len(seen[win_seq][3]) == 16, seen[win_seq]
+            assert len(interleaved_before_win) >= 2, (
+                f"expected concurrent supervisor/Venus RPCs to complete before 4-chunk window; "
+                f"interleaved={interleaved_before_win}, win_ms={seen[win_seq][4]:.1f}"
+            )
+            assert seen[hello_seq][4] < 150.0, f"OP_HELLO stalled during window map: {seen[hello_seq][4]:.1f} ms"
+            assert seen[ping_seq][4] < 150.0, f"Venus PING stalled during window map: {seen[ping_seq][4]:.1f} ms"
+
+            win_id, win_va = struct.unpack("<QQ", seen[win_seq][3])
+            assert win_id > 0 and win_va % WINDOW_ALIGN == 0
+            assert call(OP_CARD_GIVE, struct.pack("<Q", win_id))[0] == OK
+            assert count_pfnmap_fds(proc.pid) == 1
+            assert call(OP_CLIENT_CLOSE, gen=10)[0] == OK
+
+            # 2. Mid-window cancellation: allocate a shared pin, start a delayed 4-chunk window,
+            #    then immediately send OP_CARD_CLOSE mid-window -> OK, zero leaked pin FDs, clean reopen.
+            st, sdata = call(OP_CARD_TAKE, struct.pack("<QQ", KIND_SHARED, 65536))
+            assert st == OK and count_pfnmap_fds(proc.pid) == 2
+            _cancel_win_seq = send_frame(OP_CARD_TAKE, struct.pack("<QQ", KIND_WINDOW, 1 << 30))
+            time.sleep(0.04)
+            t_close = time.monotonic()
+            close_seq = send_frame(OP_CARD_CLOSE)
+            rop, rst, rgen, rseq, _ = recv_frame()
+            assert (rop, rst, rgen, rseq) == (OP_CARD_CLOSE, OK, HOST_CARD_GEN, close_seq), (
+                rop, rst, rgen, rseq
+            )
+            assert (time.monotonic() - t_close) * 1000.0 < 1500.0
+            assert count_pfnmap_fds(proc.pid) == 0, "pins leaked after mid-window CARD_CLOSE cancel"
+
+            # Reopen and complete a normal multi-chunk ReadWindow right after cancellation.
+            assert call(OP_CARD_OPEN)[0] == OK and count_pfnmap_fds(proc.pid) == 1
+            st, wdata = call(OP_CARD_TAKE, struct.pack("<QQ", KIND_WINDOW, 300 << 20))
+            assert st == OK and len(wdata) == 16
+            wid2, _ = struct.unpack("<QQ", wdata)
+            assert call(OP_CARD_GIVE, struct.pack("<Q", wid2))[0] == OK
+
+            # 3. Mid-window worker crash (SIGKILL): deliver OP_CARD_LOST + OP_CARD_TAKE(ERR_WORKER_DEAD)
+            #    while holding every pin until explicit OP_CARD_CLOSE, then reopen cleanly.
+            st, _ = call(OP_CARD_TAKE, struct.pack("<QQ", KIND_SHARED, 65536))
+            assert st == OK and count_pfnmap_fds(proc.pid) == 2
+            lost_win_seq = send_frame(OP_CARD_TAKE, struct.pack("<QQ", KIND_WINDOW, 1 << 30))
+            time.sleep(0.04)
+            wpid = find_child_worker(proc.pid)
+            os.kill(wpid, signal.SIGKILL)
+
+            f1 = recv_frame()
+            f2 = recv_frame()
+            assert f1[:4] == (OP_CARD_LOST, OK, HOST_CARD_GEN, 0), f1
+            assert f2[:4] == (OP_CARD_TAKE, ERR_WORKER_DEAD, HOST_CARD_GEN, lost_win_seq), f2
+            time.sleep(0.05)
+            assert count_pfnmap_fds(proc.pid) == 2, "pins released before explicit CARD_CLOSE after mid-window SIGKILL"
+            assert call(OP_CARD_TAKE, struct.pack("<QQ", KIND_VRAM, 4096))[0] == ERR_WORKER_DEAD
+            assert count_pfnmap_fds(proc.pid) == 2
+
+            assert call(OP_CARD_CLOSE)[0] == OK
+            assert count_pfnmap_fds(proc.pid) == 0, "pins leaked after mid-window crash CARD_CLOSE"
+            assert call(OP_CARD_OPEN)[0] == OK and count_pfnmap_fds(proc.pid) == 1
+            assert call(OP_CARD_CLOSE)[0] == OK and count_pfnmap_fds(proc.pid) == 0
+            assert rpc(host, OP_RENDERER_DRAIN, 0, 9100)[0] == OK
+        finally:
+            host.close()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=4)
 
 
 def test_supervisor(service_exe: Path, worker_exe: Path, pinned: bool):
@@ -383,6 +563,8 @@ def main():
     worker = args.worker.resolve()
     test_worker_direct(worker)
     test_supervisor(service, worker, args.pinned)
+    if args.pinned:
+        test_async_window_concurrency_cancel_and_loss(service, worker)
     print(f"PASS test_compute_worker (pinned={args.pinned})")
 
 

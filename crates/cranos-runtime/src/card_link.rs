@@ -31,9 +31,46 @@ pub const fn error_at(queue: usize) -> usize {
 pub const MOST_SHARED: u64 = 64 << 20;
 /// Maximum byte length of a read-only IOMMU weights window mapped into the card.
 pub const MOST_WINDOW: u64 = (MAX_READ_WINDOW_PD_PAGES as u64) << 30;
+/// Chunk size used by the GPU service when mapping a host [`crate::iommu_domain::ReadWindow`] (256 MiB).
+pub const WINDOW_CHUNK_BYTES: u64 = 256 << 20;
 const MOST_ADDRESS: u64 = 1 << 40;
 /// The id of the memory with the queues.
 const QUEUES: u32 = 0;
+
+/// Host wait budget in milliseconds for `CardTake(MemoryKind::Window, bytes)`, scaled by 256 MiB
+/// chunk count so multi-gigabyte MoE windows finish asynchronously while Venus keeps rendering.
+pub const fn window_timeout_ms(bytes: u64) -> u64 {
+    let chunks = if bytes == 0 {
+        1
+    } else {
+        bytes.div_ceil(WINDOW_CHUNK_BYTES)
+    };
+    let ms = 4_000u64.saturating_add(chunks.saturating_mul(350));
+    if ms < 6_000 {
+        6_000
+    } else if ms > 60_000 {
+        60_000
+    } else {
+        ms
+    }
+}
+
+/// Host wait budget in milliseconds for `CardGive` of a mapped [`crate::iommu_domain::ReadWindow`].
+pub const fn window_give_timeout_ms(bytes: u64) -> u64 {
+    let chunks = if bytes == 0 {
+        1
+    } else {
+        bytes.div_ceil(WINDOW_CHUNK_BYTES)
+    };
+    let ms = 2_000u64.saturating_add(chunks.saturating_mul(200));
+    if ms < 3_000 {
+        3_000
+    } else if ms > 30_000 {
+        30_000
+    } else {
+        ms
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryKind {

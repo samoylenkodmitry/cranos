@@ -1511,8 +1511,9 @@ static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, 
             && (fds[nv_idx + i].revents || monotonic_ns() >= nv->deadline_ns)
             && !nvenc_complete(&g_clients[i], out_fd, resp_buf)) return false;
     }
-    if (fds[card_idx].revents && g_card.open && !g_card.lost) {
-        if (!card_mark_lost(&g_card, out_fd)) return false;
+    if ((fds[card_idx].revents || g_card.pend_kind != CARD_PEND_NONE)
+        && !card_poll_events(&g_card, out_fd, resp_buf, fds[card_idx].revents)) {
+        return false;
     }
     return true;
 }
@@ -1550,9 +1551,13 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
                 timeout_ms = ms > 60000 ? 60000 : (int)ms;
         }
         fds[card_idx] = (struct pollfd){
-            .fd = (g_card.open && !g_card.lost) ? g_card.sock_fd : -1,
+            .fd = card_poll_fd(&g_card),
             .events = POLLIN,
         };
+        int card_ms = card_poll_timeout_ms(&g_card);
+        if (card_ms >= 0 && (timeout_ms < 0 || card_ms < timeout_ms)) {
+            timeout_ms = card_ms;
+        }
         if (have_buffered) {
             int rc = poll(fds, count, 0);
             if ((rc > 0 || timeout_ms == 0) && !drain_aux_events(out_fd, resp_buf, fds, nv_idx, card_idx)) return false;

@@ -10,10 +10,10 @@ service. The kernel must refuse each try.
 import argparse
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
-import time
 
 from test_gpu_service import OP_CLIENT_CLOSE
 from test_parked_card import HOST, Program, Service
@@ -154,12 +154,17 @@ def run(args, env):
 
     service.ask(OP_CLIENT_CLOSE, 1)
     programs[1].draw(4, size, 3)
-    service.proc.kill()
-    service.proc.wait(timeout=20)
-    end = time.monotonic() + 5
-    while Path(f"/proc/{programs[1].worker}").exists() and status(programs[1].worker)["State"][0] != "Z":
-        assert time.monotonic() < end, "a worker goes on without its service"
-        time.sleep(0.05)
+    # The worker can disappear between two reads of /proc. Keep its identity across exit.
+    worker = os.pidfd_open(programs[1].worker)
+    try:
+        poll = select.poll()
+        poll.register(worker, select.POLLIN)
+        service.proc.kill()
+        service.proc.wait(timeout=20)
+        events = poll.poll(5000)
+        assert events and events[0][1] & select.POLLIN, "a worker goes on without its service"
+    finally:
+        os.close(worker)
     print("PASS a worker ends with its service")
 
 

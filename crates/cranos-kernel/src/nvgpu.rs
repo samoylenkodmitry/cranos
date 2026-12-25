@@ -2478,6 +2478,11 @@ impl GspInitJob {
             self.phase = GspInitPhase::RunningOnAp { handle, payload };
             None
         } else {
+            kprintln!(
+                "[nvgpu] warn: GspInitJob running synchronously on BSP (physical_cores={}, avail_dedicated_aps={})",
+                crate::smp::physical_cores(),
+                crate::smp::available_dedicated_aps(),
+            );
             let res = init_gsp_hw_from_blobs(pci, blobs);
             GSP_INITIALIZING.store(false, Ordering::Release);
             let final_res = finish_gsp_ui_attach(res);

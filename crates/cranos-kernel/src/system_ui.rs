@@ -665,7 +665,7 @@ fn hint(label: &str) {
 /// State of the Windows virtual machine and of its temporary disk.
 fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
     let state = crate::svm_uefi::windows_base::state();
-    let running = crate::svm_uefi::is_agent_mode_enabled() && state != State::Prepares;
+    let running = crate::svm_uefi::is_agent_mode_enabled() && !crate::svm_uefi::is_preparing();
     let detail = match &state {
         _ if running => "Running".into(),
         _ if !ready => "The OVMF firmware or the managed win11.img is missing.".into(),

@@ -199,7 +199,11 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
     fi
     if [[ ${CRANOS_AUDIO:-0} == 1 ]]; then
         [[ -x /mnt/vr_audio && -c /dev/snd/pcmC0D1c ]] || exit 78
-        setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers &
+        # The busy programs of the guest must not hold up its sound.
+        (
+            ulimit -r 10 || true
+            exec setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers
+        ) &
     fi
 fi
 # The folder service then keeps the marks of overlayfs in the home. An older service does not read this.

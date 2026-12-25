@@ -41,6 +41,8 @@ pub(super) struct StoredGuest {
     network_card: bool,
     /// The connection of the agent, for a guest with the agent of CranOS.
     agent: Option<LocalTcpServer>,
+    /// Windows had ended the work after its start.
+    quiet: bool,
     starts: AtomicU64,
 }
 
@@ -179,6 +181,7 @@ pub(super) fn keep(
     guest: Stopped<'_>,
     disk: &mut UefiDiskSet,
     source: WinSourceFingerprint,
+    quiet: bool,
 ) -> Result<(), String> {
     let Stopped { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
     let kernel_devices = {
@@ -266,6 +269,7 @@ pub(super) fn keep(
         disks: disk.take_changes(),
         network_card: exec.pci.has_network_card(),
         agent: guest.agent,
+        quiet,
         starts: AtomicU64::new(0),
     });
     kprintln!("[uefi] stored the guest: {}", copy.describe());
@@ -422,6 +426,11 @@ pub fn is_there() -> bool {
     STORED.lock().is_some()
 }
 
+/// The copy needs no better one.
+pub fn is_quiet() -> bool {
+    STORED.lock().as_ref().is_some_and(|copy| copy.quiet)
+}
+
 pub(super) fn current() -> Option<Arc<StoredGuest>> {
     STORED.lock().clone()
 }
@@ -447,6 +456,7 @@ pub fn status_json(with_hash: bool) -> String {
         out.insert(String::from("about"), serde_json::json!(copy.describe()));
         out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
         out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
+        out.insert(String::from("quiet"), serde_json::json!(copy.quiet));
         out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
         if with_hash {
             let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();

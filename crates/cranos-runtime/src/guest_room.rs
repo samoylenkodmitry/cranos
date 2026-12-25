@@ -1,8 +1,26 @@
-//! The rule for the memory at a start. A guest takes its memory in small parts, so the free memory of
-//! this moment is not free for a new guest. Each running program holds a reserve. A new program gets
-//! what is left, or it does not start. So no running program loses memory for a new one.
+//! The rules for the start of a guest: its window needs a place, and its memory must be there.
+//!
+//! A guest takes its memory in small parts, so the free memory of this moment is not free for a new
+//! guest. Each running program holds a reserve. A new program gets what is left, or it does not start.
+//! So no running program loses memory for a new one.
 
 use alloc::vec::Vec;
+
+/// All places for the windows of guests are taken.
+pub const TOO_MANY: &str = "too many programs are open. Close one and try again.";
+/// A build that a person can use and the picture of another computer take the common window alone.
+pub const TAKES_ALL: &str = "the window of a build or of another computer takes no other guest beside it";
+
+/// Decides if one more guest gets a window. `open` guests have one or wait for it. `alone`: one of them
+/// takes no other guest beside it, or the new one does. A guest without a window runs for nobody, so the
+/// start ends with this reason.
+pub fn window_place(open: usize, places: usize, alone: bool) -> Result<(), &'static str> {
+    match (alone, open < places) {
+        (true, _) => Err(TAKES_ALL),
+        (false, false) => Err(TOO_MANY),
+        (false, true) => Ok(()),
+    }
+}
 
 /// The start of a Linux program needs this much. Most programs never use the whole memory of the guest.
 pub const LINUX_START: u64 = 512 << 20;

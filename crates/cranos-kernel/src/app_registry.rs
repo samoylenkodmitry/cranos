@@ -804,6 +804,7 @@ pub fn launch_app(
                 if !detect_win11_vm_available() {
                     return Err(launch_error(&app.label, "blocked", "OVMF.fd not found in /cranos/OVMF.fd"));
                 }
+                live_window::place_for_guest().map_err(|why| launch_error(&app.label, "blocked", why))?;
             }
             crate::svm_uefi::windows_base::open(container)?;
             crate::win_agent_host::enqueue_app_launch(

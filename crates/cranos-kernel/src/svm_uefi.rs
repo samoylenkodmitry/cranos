@@ -2285,6 +2285,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     if agent_mode && cfg.network == GuestNetwork::NoCard {
         return Err(String::from("the agent of CranOS needs the network card of the guest"));
     }
+    // Without a window the guest would run for nobody.
+    if open_window {
+        live_window::place_for_guest()?;
+    }
 
     let _caps = require_svm_caps()?;
     if UEFI_RUNNING
@@ -2423,8 +2427,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             .filter(|s| !s.is_empty())
             .unwrap_or("UEFI / Windows 11"),
     );
+    // Another program can have taken the last place since the first look.
     let mut window_sess = if open_window {
-        live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs).ok()
+        Some(live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs)?)
     } else {
         None
     };

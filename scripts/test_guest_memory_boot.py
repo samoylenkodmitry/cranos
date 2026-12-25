@@ -9,7 +9,10 @@ reads from its disk. The test does this in one run of CranOS:
    person. The guest goes on when the memory comes back, and each piece of its memory is right.
 3. The person ends the guest that stands still.
 
-With `--app-kernel` a second run starts a Linux program while a guest uses the memory. The program does
+In a second run the picture of another computer has the window. A UEFI guest cannot get a window then, so
+it does not start, and the desktop says why. It starts when the window is free.
+
+With `--app-kernel` one more run starts a Linux program while a guest uses the memory. The program does
 not start, and the message names both sizes. It starts when the memory is free again. This needs the
 Arch Linux packages for the guest image.
 
@@ -26,6 +29,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import Request, urlopen
@@ -141,6 +145,30 @@ def exercise(cranos: Cranos) -> None:
     print("PASS the person ends a guest that stands still", flush=True)
 
 
+def start_without_a_window(cranos: Cranos) -> None:
+    stream = subprocess.Popen([sys.executable, str(SCRIPTS / "mac_window_stream.py"), "--bind", "127.0.0.1",
+                               "--port", "0", "--test-pattern", "640x360"], stdout=subprocess.PIPE, text=True)
+    try:
+        port = int(stream.stdout.readline().rsplit(":", 1)[1])
+        cranos.call(f"/remote/connect?host=10.0.2.2&port={port}", {})
+        cranos.call("/remote/pull?present=1", {})
+        cranos.until("the picture of the other computer", lambda: cranos.call("/vm/window")["active"])
+        cranos.start(256)
+        text = cranos.until("the reason", lambda: cranos.status()["last_error"])
+        state = cranos.status()
+        assert "no other guest beside it" in text and not state["running"] and not state["exits"], state
+        cranos.until("the message", lambda: "of another computer is open. Close it first." in cranos.labels())
+        print(f"PASS a guest without a place for its window does not start: {text}", flush=True)
+        cranos.call("/remote/disconnect", {})
+        cranos.start(256)
+        cranos.until("the guest", lambda: cranos.status()["exits"])
+        assert cranos.call("/vm/window")["active"], "the guest has no window"
+        print("PASS the guest starts when the window is free", flush=True)
+    finally:
+        stream.kill()
+        stream.wait()
+
+
 def linux_program(cranos: Cranos, capture: Path) -> None:
     desktop = Desktop(CranosClient("127.0.0.1", cranos.port, token=TOKEN), capture)
     free = cranos.free_mib() & ~1
@@ -172,7 +200,7 @@ def main() -> None:
     args.add_argument("--efi", required=True, type=Path)
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a compiled uefi_memory_probe.rs")
-    args.add_argument("--app-kernel", type=Path, help="the kernel for Linux programs, for the second run")
+    args.add_argument("--app-kernel", type=Path, help="the kernel for Linux programs, for the run with one")
     args.add_argument("--log", type=Path, help="keep the log of CranOS here")
     args = args.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-guest-memory-") as folder:
@@ -194,6 +222,8 @@ def main() -> None:
         build_ext4_with_files(data, files)
         try:
             probe(tmp, esp, model_disk=data, memory_mib=3072, exercise=lambda port: exercise(Cranos(port)))
+            probe(tmp, esp, model_disk=data, memory_mib=3072, allow_web=True,
+                  exercise=lambda port: start_without_a_window(Cranos(port)))
             if args.app_kernel:
                 build_ext4_with_files(data, files | linux_files(tmp, args.app_kernel))
                 build_image(str(args.efi), str(esp), None, token=TOKEN, net_cfg=NET_CFG, extra_esp_files=[

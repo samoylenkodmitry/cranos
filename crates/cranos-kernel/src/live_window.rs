@@ -3205,6 +3205,19 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
     WINDOWS.lock()
 }
 
+impl Windows {
+    /// `shares`: the new guest accepts other guests beside it. Nobody sees a `hidden` one.
+    fn place(&self, shares: bool, hidden: bool) -> Result<(), &'static str> {
+        let alone = !hidden && self.items.iter().any(|w| !w.is_app_window() || !shares);
+        cranos_runtime::guest_room::window_place(self.items.len() + self.hidden.len(), crate::tools::APP_SLOTS, alone)
+    }
+}
+
+/// Tells before the start of a guest if its window can open now.
+pub fn place_for_guest() -> Result<(), &'static str> {
+    windows().place(true, false)
+}
+
 impl Window {
     fn is_app_window(&self) -> bool {
         self.app.is_some() || self.shared_title.is_some()
@@ -3686,13 +3699,7 @@ impl Lease {
             hidden,
         } = spec;
         let mut slots = windows();
-        let is_multi = app.is_some() || shared_title.is_some();
-        if !hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi) {
-            return Err("guest window busy");
-        }
-        if slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS {
-            return Err(crate::tools::TOO_MANY);
-        }
+        slots.place(app.is_some() || shared_title.is_some(), hidden)?;
         if saved
             && let Some(candidate) = app
             && {

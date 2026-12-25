@@ -11,6 +11,8 @@
 use alloc::format;
 use alloc::string::String;
 
+use crate::guest_room::TAKES_ALL;
+
 /// Maximum character count kept by `live_window::Lease::failed` for desktop closed notices.
 pub const MAX_TOAST_CHARS: usize = 115;
 
@@ -70,6 +72,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} could not open its saved files. Check storage in Settings or start temporarily.")
     } else if is_slots_busy(&lower) {
         format!("{name} cannot start: too many programs are open. Close another program and retry.")
+    } else if lower.contains(TAKES_ALL) {
+        format!("{name} cannot start: the window of a build or of another computer is open. Close it first.")
     } else if lower.contains("client limit") {
         format!("{name} cannot start: too many programs use the graphics card. Close one and try again.")
     } else if lower.contains("startup budget") || lower.contains("without a frame") {

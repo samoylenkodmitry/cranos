@@ -1,4 +1,5 @@
-use cranos_runtime::guest_room::{LINUX_GROWTH, LINUX_START, Memory, Need, Reserves};
+use cranos_runtime::guest_room::{LINUX_GROWTH, LINUX_START, Memory, Need, Reserves, TAKES_ALL, TOO_MANY, window_place};
+use cranos_runtime::user_message::app_launch_failure;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -105,4 +106,22 @@ fn each_program_of_a_shared_guest_and_a_large_guest_hold_their_own_reserve() {
     assert_eq!(reserves.held(), LINUX_GROWTH + 10 * GIB);
     reserves.started(2);
     assert_eq!(reserves.held(), LINUX_GROWTH + 2 * GIB);
+}
+
+#[test]
+fn each_guest_without_a_place_for_its_window_gets_a_reason() {
+    assert_eq!(window_place(0, 32, false), Ok(()));
+    assert_eq!(window_place(31, 32, false), Ok(()));
+    assert_eq!(window_place(32, 32, false), Err(TOO_MANY));
+    assert_eq!(window_place(1, 32, true), Err(TAKES_ALL));
+
+    // The text is the same for each system and each program.
+    for name in ["Notes", "Windows 11"] {
+        let text = |open, alone| app_launch_failure(name, window_place(open, 32, alone).unwrap_err());
+        assert_eq!(text(32, false), format!("{name} cannot start: too many programs are open. Close another program and retry."));
+        assert_eq!(
+            text(1, true),
+            format!("{name} cannot start: the window of a build or of another computer is open. Close it first.")
+        );
+    }
 }

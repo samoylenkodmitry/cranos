@@ -80,15 +80,6 @@ pub enum ZygoteCommand {
     Shutdown,
 }
 
-/// The files of a home on its own volume at the end of a program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HomeSave {
-    Done,
-    /// The guest waited for two seconds. Linux still writes the files.
-    Late,
-    Refused,
-}
-
 /// One structured guest -> host Zygote lifecycle event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZygoteEvent {
@@ -100,8 +91,6 @@ pub enum ZygoteEvent {
     Exited {
         app_id: u32,
         exit_code: i32,
-        /// A folder home is always [`HomeSave::Done`] here, see [`crate::last_save`].
-        home: HomeSave,
     },
     Error {
         app_id: u32,
@@ -287,11 +276,6 @@ pub fn decode_event(frame: &[u8]) -> Result<ZygoteEvent, &'static str> {
         EVT_EXITED => Ok(ZygoteEvent::Exited {
             app_id,
             exit_code: arg0 as i32,
-            home: match arg1 {
-                1 => HomeSave::Late,
-                2 => HomeSave::Refused,
-                _ => HomeSave::Done,
-            },
         }),
         EVT_ERROR => {
             let msg = core::str::from_utf8(pay).unwrap_or("zygote error");
@@ -783,7 +767,7 @@ impl ZygoteGroupTable {
                 }
                 false
             }
-            ZygoteEvent::Exited { app_id, exit_code, .. } => {
+            ZygoteEvent::Exited { app_id, exit_code } => {
                 if let Some(rec) = self.apps.iter_mut().find(|a| a.app_id == *app_id) {
                     rec.state = ZygoteAppState::Exited(*exit_code);
                     return true;

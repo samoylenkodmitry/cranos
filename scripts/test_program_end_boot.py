@@ -14,8 +14,7 @@ shared  Two programs share one home. One writes many small files and ends. The o
 slow    The disk answers each flush late. The program is gone from the screen at once, and it can start again.
         CranOS says that it still saves. A stop of the storage service, as before a restart, waits for the disk.
 refused The disk refuses each write. The person reads that the program could not save.
-own     Two programs share a home on its own disk. One writes many small files and ends, and the other one
-        stays open. Then the first one ends on a slow disk, and the person reads that it still saves.
+own     The home is a volume on its own disk. The guest saves it before its end.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It uses disk
 images only.
@@ -78,15 +77,13 @@ while [[ ! -e stop ]]; do
   sleep 0.01
 done
 """
-PROGRAMS = {"writer": WRITER, "runner": RUNNER, "first": FIRST, "second": SECOND}
+PROGRAMS = {"writer": WRITER, "owner": WRITER, "runner": RUNNER, "first": FIRST, "second": SECOND}
 ROWS = """guest writer+home=dir:/vol0/homes/writer Writer
 guest runner+home=dir:/vol0/homes/runner Runner
 guest first+share=work+home=dir:/vol0/homes/work First
 #group-home
 guest second+share=work Second
-guest first+share=own+home=VOLUME Own First
-#group-home
-guest second+share=own Own Second
+guest owner+home=VOLUME Owner
 """
 
 
@@ -149,11 +146,6 @@ class Run:
     def ended(self, surface):
         return not self.is_open(surface) and not self.saving()
 
-    def launches(self, group, program):
-        """The starts of a program in a shared container."""
-        groups = self.d.get("/zygote/status")["groups"]
-        return [app for one in groups if one["group"] == group for app in one["apps"] if app["program"] == program]
-
     def time(self, program):
         """The last time from an end to the files on the disk, in ms."""
         found = re.findall(rf"\[last-save\] '{program}': vol0 has its files after (\d+) ms", self.log.read_text(errors="replace"))
@@ -202,7 +194,8 @@ def shared(run):
     time.sleep(3)
 
     def first():
-        return next(iter(run.launches("work", "first")), None)
+        groups = run.d.get("/zygote/status")["groups"]
+        return next((app for group in groups for app in group["apps"] if app["program"] == "first"), None)
 
     start_entry(run.d, 2, saved=True, wait=lambda: wait("first program", 30, first))
     wait("end of the first program", 90, lambda: first()["state"] == "exited" and not run.saving())
@@ -271,29 +264,11 @@ def refused(run):
 
 
 def own(run):
-    def state(program):
-        return [app["state"] for app in run.launches("own", program)]
-
-    def end_of_first():
-        known = len(state("first"))
-        start_entry(run.d, 4, saved=True, wait=lambda: wait("first program", 30, lambda: len(state("first")) > known))
-        wait("end of the first program", 90, lambda: state("first")[-1] == "exited")
-
-    start_entry(run.d, 5, saved=True, wait=lambda: wait("second program", 60, lambda: state("second") == ["running"]))
-    time.sleep(3)
-    end_of_first()
-    out = run.tmp / "own.copy"
-    print(f"  the disk without its cache: {run.own.copy(out)} sectors are lost", flush=True)
-    faults = faults_in(home_of(out, "/files", run.tmp / "home", HEADER) / "first", FILES)
-    run.own.slow = {"flush": 3}
-    end_of_first()
-    now = messages(run.d)
-    run.own.slow = {}
-    print(f"  on a slow disk the person reads {now[:6]}", flush=True)
-    if not any("Own First still saves" in text for text in now):
-        faults.append("the disk is slow, and the person reads nothing")
-    assert state("second") == ["running"], "the second program ended"
-    return faults
+    surface = start_entry(run.d, 4, saved=True)
+    wait("end of the program", 90, lambda: not run.is_open(surface))
+    copy = run.tmp / "own.copy"
+    print(f"  the disk without its cache: {run.own.copy(copy)} sectors are lost", flush=True)
+    return faults_in(home_of(copy, "/files", run.tmp / "home", HEADER) / "run1", FILES)
 
 
 CASES = {"exit": exit_, "quit": quit_, "shared": shared, "slow": slow, "refused": refused, "own": own}
@@ -327,7 +302,7 @@ def main():
             for name in wanted:
                 print("case", name, flush=True)
                 found = CASES[name](run)
-                print(f"{'FAIL' if found else 'PASS'} {name}: {found or 'the disk has every file'}", flush=True)
+                print(f"{'FAIL' if found else 'PASS'} {name}" + f": {found}" * bool(found), flush=True)
                 faults += found
         finally:
             shutil.copyfile(log, args.capture / "serial.log")

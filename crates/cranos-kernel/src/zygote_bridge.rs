@@ -10,7 +10,7 @@ use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
-    HomeSave, MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
+    MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
     SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup, ZygoteAppRecord,
     ZygoteAppState,
     ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
@@ -244,7 +244,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     let Ok(event) = decode_event(frame) else {
         return u64::MAX;
     };
-    if let ZygoteEvent::Exited { app_id, exit_code, .. } = event {
+    if let ZygoteEvent::Exited { app_id, exit_code } = event {
         // The desktop forgets the wish of the person as soon as the table says that the launch ended.
         crate::ended_programs::launch_ended(binding, app_id, exit_code);
     }
@@ -262,19 +262,6 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     {
         *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
     }
-    // A folder home has the same two messages, see `last_save`.
-    if let ZygoteEvent::Exited { app_id, home, .. } = &event
-        && let Some(label) = slot.table.app_label(*app_id)
-    {
-        let text = match home {
-            HomeSave::Done => None,
-            HomeSave::Late => Some("still saves: its disk is slow and does not have the last changes yet. Keep the power on."),
-            HomeSave::Refused => Some("could not save: its disk did not take the last changes. Files can be missing."),
-        };
-        if let Some(text) = text {
-            *NOTICE.lock() = Some(format!("{label} {text}"));
-        }
-    }
     let _ = slot.table.apply_event(&event);
     drop(guard);
     CHANGED.store(true, Ordering::Relaxed);
@@ -288,8 +275,8 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
                 "[zygote] group='{grp}' spawned app_id={app_id} pid={guest_pid} in {spawn_us} us"
             );
         }
-        ZygoteEvent::Exited { app_id, exit_code, home } => {
-            crate::kprintln!("[zygote] group='{grp}' app_id={app_id} exited code={exit_code} home={home:?}");
+        ZygoteEvent::Exited { app_id, exit_code } => {
+            crate::kprintln!("[zygote] group='{grp}' app_id={app_id} exited code={exit_code}");
         }
         ZygoteEvent::Error {
             app_id,

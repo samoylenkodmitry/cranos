@@ -2706,6 +2706,12 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/llm/sandbox/policy" {
+            let body = crate::llm_agent_sandbox::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/llm/sandbox/selftest" {
+            let body = crate::llm_agent_sandbox::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/fs" {
             let Some(fpath) = query_param(path, "path") else {
                 self.send_api_http_response(

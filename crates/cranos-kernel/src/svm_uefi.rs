@@ -213,6 +213,11 @@ pub fn last_error() -> String {
 }
 
 /// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
+/// The disk has more room for the stored Windows now.
+pub fn save_stored_again() {
+    stored::disk::save_again();
+}
+
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
 }
@@ -446,6 +451,7 @@ struct UefiStatus {
     e1000_link_up: bool,
     e1000_tx_frames: u64,
     e1000_rx_frames: u64,
+    e1000_irqs: u64,
     e1000_dhcp_acks: u64,
     e1000_arp_replies: u64,
     net_lease_active: bool,
@@ -540,6 +546,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     e1000_link_up: false,
     e1000_tx_frames: 0,
     e1000_rx_frames: 0,
+    e1000_irqs: 0,
     e1000_dhcp_acks: 0,
     e1000_arp_replies: 0,
     net_lease_active: false,
@@ -790,6 +797,10 @@ pub fn status_json() -> String {
         obj.insert(
             String::from("e1000_rx_frames"),
             serde_json::json!(st.e1000_rx_frames),
+        );
+        obj.insert(
+            String::from("e1000_irqs"),
+            serde_json::json!(st.e1000_irqs),
         );
         obj.insert(
             String::from("e1000_dhcp_acks"),
@@ -2142,6 +2153,7 @@ impl UefiDebugView<'_> {
         st.e1000_link_up = self.exec.e1000.link_up();
         st.e1000_tx_frames = self.exec.e1000.total_tx_frames();
         st.e1000_rx_frames = self.exec.e1000.total_rx_frames();
+        st.e1000_irqs = self.exec.e1000.total_irqs();
         st.e1000_dhcp_acks = eth_stats.dhcp_acks;
         st.e1000_arp_replies = eth_stats.arp_replies;
         st.net_lease_active = snap.net_lease_active;
@@ -2595,11 +2607,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     }
     fn apply_e1000_irq(
         pci: &mut VirtualPciBus,
-        e1000: &VirtualE1000,
+        e1000: &mut VirtualE1000,
         ioapic: &mut VirtualIoapic,
         lapic_irr: &mut [u64; 4],
     ) {
-        let level = pci.recompute_e1000_irq(e1000.irq_asserted());
+        let level = pci.recompute_e1000_irq(e1000.irq_line(cpu::now_nanos()));
         if let Some(deliv) = ioapic.set_irq(VIRTUAL_E1000_GSI, level) {
             set_irr_bit(lapic_irr, deliv.vector);
         }
@@ -3115,6 +3127,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             st.e1000_link_up = exec.e1000.link_up();
             st.e1000_tx_frames = 0;
             st.e1000_rx_frames = 0;
+            st.e1000_irqs = 0;
             st.e1000_dhcp_acks = 0;
             st.e1000_arp_replies = 0;
             st.net_lease_active = net_lease.is_some();
@@ -3431,7 +3444,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             if !exec.e1000.link_up() {
                 exec.e1000.set_link_up(true);
             }
-            apply_e1000_irq(&mut exec.pci, &exec.e1000, &mut exec.ioapic, &mut lapic_irr);
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut lapic_irr);
             kprintln!(
                 "[uefi] Virtual e1000 network lease recovered (#{} on binding {:?})",
                 net_recovery.recoveries(),
@@ -3477,6 +3490,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 &mut exec.ioapic,
                 &mut lapic_irr,
             );
+        }
+
+        // An interrupt of the network card that had to wait for its turn.
+        if exec.e1000.irq_due_ns().is_some_and(|due_ns| now_ns >= due_ns) {
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut lapic_irr);
         }
 
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
@@ -3607,7 +3625,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
                     yield_t0.saturating_add((ticks * 1_000_000_000 / u128::from(tsc_hz)) as u64)
                 });
-                rest.until(timer).await;
+                rest.until(timer.min(exec.e1000.irq_due_ns().unwrap_or(u64::MAX))).await;
                 let resume_ns = cpu::now_nanos();
                 let gap_ns = resume_ns.saturating_sub(yield_t0);
                 yield_count = yield_count.saturating_add(1);
@@ -4073,7 +4091,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 let v = exec.e1000.io_read32(off) >> shift;
                                 apply_e1000_irq(
                                     &mut exec.pci,
-                                    &exec.e1000,
+                                    &mut exec.e1000,
                                     &mut exec.ioapic,
                                     &mut lapic_irr,
                                 );
@@ -4160,7 +4178,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 }
                                 apply_e1000_irq(
                                     &mut exec.pci,
-                                    &exec.e1000,
+                                    &mut exec.e1000,
                                     &mut exec.ioapic,
                                     &mut lapic_irr,
                                 );
@@ -4256,7 +4274,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                         let v = exec.e1000.io_read32(off) >> shift;
                         apply_e1000_irq(
                             &mut exec.pci,
-                            &exec.e1000,
+                            &mut exec.e1000,
                             &mut exec.ioapic,
                             &mut lapic_irr,
                         );
@@ -4322,7 +4340,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                         }
                         apply_e1000_irq(
                             &mut exec.pci,
-                            &exec.e1000,
+                            &mut exec.e1000,
                             &mut exec.ioapic,
                             &mut lapic_irr,
                         );
@@ -4574,7 +4592,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let hi = u64::from(exec.e1000.read32(off + 4));
                                     apply_e1000_irq(
                                         &mut exec.pci,
-                                        &exec.e1000,
+                                        &mut exec.e1000,
                                         &mut exec.ioapic,
                                         &mut lapic_irr,
                                     );
@@ -4676,7 +4694,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     }
                                     apply_e1000_irq(
                                         &mut exec.pci,
-                                        &exec.e1000,
+                                        &mut exec.e1000,
                                         &mut exec.ioapic,
                                         &mut lapic_irr,
                                     );
@@ -4767,7 +4785,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let v = exec.e1000.read32(off) >> shift;
                                     apply_e1000_irq(
                                         &mut exec.pci,
-                                        &exec.e1000,
+                                        &mut exec.e1000,
                                         &mut exec.ioapic,
                                         &mut lapic_irr,
                                     );
@@ -4970,7 +4988,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     }
                                     apply_e1000_irq(
                                         &mut exec.pci,
-                                        &exec.e1000,
+                                        &mut exec.e1000,
                                         &mut exec.ioapic,
                                         &mut lapic_irr,
                                     );

@@ -162,6 +162,10 @@ pub const ICR_RXT0: u32 = 1 << 7;
 pub const ICR_MDAC: u32 = 1 << 9;
 pub const ICR_INT_ASSERTED: u32 = 1 << 31;
 const ICR_VALID_MASK: u32 = 0x0001_FFFF;
+/// The shortest time between two interrupts, also with `ITR` = 0. The 82540EM gives at most 7813 of
+/// them each second. `ITR` and this number count in steps of 256 ns.
+const ITR_LEAST: u32 = 500;
+const ITR_STEP_NS: u64 = 256;
 
 // RCTL bits
 const RCTL_EN: u32 = 1 << 1;
@@ -359,6 +363,10 @@ pub struct VirtualE1000 {
     total_tx_frames: u64,
     total_rx_frames: u64,
     rx_refilled: bool,
+    /// The interrupt line, see [`Self::irq_line`]. A stored card starts with a free line.
+    line: bool,
+    line_free_ns: u64,
+    total_irqs: u64,
 }
 
 impl VirtualE1000 {
@@ -432,6 +440,9 @@ impl VirtualE1000 {
             total_tx_frames: 0,
             total_rx_frames: 0,
             rx_refilled: false,
+            line: false,
+            line_free_ns: 0,
+            total_irqs: 0,
         };
         dev.reset_mac_and_phy();
         dev
@@ -491,6 +502,35 @@ impl VirtualE1000 {
     /// Returns `true` when any unmasked interrupt cause is currently asserted.
     pub const fn irq_asserted(&self) -> bool {
         (self.icr & self.ims) != 0
+    }
+
+    /// The level of the interrupt line at `now_ns`. After the guest took an interrupt the line stays
+    /// low for the time of `ITR`, at least for 128 us.
+    ///
+    /// Windows needs this time. A paused driver leaves a received frame in the ring and asks for the
+    /// next interrupt with `ICS` at once. Without a time between them the one processor of Windows
+    /// never comes back to the thread that ends the pause.
+    pub fn irq_line(&mut self, now_ns: u64) -> bool {
+        if !self.irq_asserted() {
+            if self.line {
+                self.line = false;
+                self.line_free_ns = now_ns.saturating_add(u64::from(self.itr.max(ITR_LEAST)) * ITR_STEP_NS);
+            }
+        } else if !self.line && now_ns >= self.line_free_ns {
+            self.line = true;
+            self.total_irqs += 1;
+        }
+        self.line
+    }
+
+    /// The time of an interrupt that waits for its turn. The line needs a call of [`Self::irq_line`] then.
+    pub fn irq_due_ns(&self) -> Option<u64> {
+        (self.irq_asserted() && !self.line).then_some(self.line_free_ns)
+    }
+
+    /// Returns the number of interrupts since the start of this card.
+    pub const fn total_irqs(&self) -> u64 {
+        self.total_irqs
     }
 
     /// Returns cumulative transmitted Ethernet frames (post-TSO segmentation).
@@ -1772,6 +1812,9 @@ impl VirtualE1000 {
             total_tx_frames,
             total_rx_frames,
             rx_refilled: false,
+            line: false,
+            line_free_ns: 0,
+            total_irqs: 0,
         })
     }
 }

@@ -5,8 +5,8 @@ use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_CMD_SET_FAN, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, PowerProfile, WorkloadState,
     advance_thermal_tier, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    evaluate_cpu_temp_sample, evaluate_workload, is_within_hold, select_fan_curves,
-    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate,
+    evaluate_cpu_temp_sample, evaluate_workload, is_light_work, is_within_hold, select_fan_curves,
+    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
 };
 
 #[path = "../../cranos-kernel/src/forensics/thermal.rs"]
@@ -164,6 +164,36 @@ fn thermal_tier_gates_cpb_boost_at_84c_and_steps_down_quietly_with_hysteresis() 
     assert_eq!(tier, 3);
     assert_eq!(advance_thermal_tier(tier, 89), 3);
     assert_eq!(advance_thermal_tier(tier, 88), 2);
+}
+
+/// The quiet fans hold a resting computer at 93 C, and 88 C never comes.
+#[test]
+fn a_program_starts_at_the_base_speed_on_a_warm_computer() {
+    let t0 = 10_000_000_000u64;
+    let work = evaluate_workload(t0 + 200_000_000, false, false, t0, 0);
+    let rest = evaluate_workload(t0 + ACTIVE_HOLD_NS, false, false, t0, 0);
+    let speed = |state, temp, light| {
+        let tier = speed_tier(advance_thermal_tier(3, temp), temp, light);
+        select_pstate(PowerProfile::Auto, state, tier, 2)
+    };
+
+    let light = is_light_work(false, Some(40));
+    assert!(light);
+    assert_eq!(speed(work, 93, light), (0, false));
+    assert_eq!(speed(rest, 93, light), (2, false), "no work, no speed");
+    assert_eq!(speed(work, 95, light), (2, false), "the fans would get loud");
+
+    // More cores work. A short peak changes nothing, long work gets the old limits.
+    let light = is_light_work(light, Some(70));
+    assert!(light);
+    let light = is_light_work(light, Some(75));
+    assert_eq!((light, speed(work, 93, light)), (false, (2, false)));
+    let light = is_light_work(light, Some(60));
+    assert_eq!((light, speed(work, 93, light)), (false, (2, false)));
+    assert!(is_light_work(light, Some(55)));
+
+    assert!(!is_light_work(true, None), "a computer without a power meter keeps the tiers");
+    assert_eq!(speed_tier(0, 70, true), 0, "a cool computer keeps the boost");
 }
 
 #[test]

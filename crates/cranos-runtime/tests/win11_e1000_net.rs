@@ -802,3 +802,87 @@ fn guest_net_recovery_bounds_retries_and_raises_lsc_on_link_return() {
     assert_eq!(rec.recoveries(), 2);
     assert_eq!(nic.read32(0x00C0), ICR_INT_ASSERTED | ICR_LSC);
 }
+
+/// One processor with the network driver of Windows while Windows pauses it. The driver leaves the
+/// received frame in the ring, asks for the next interrupt with `ICS` and allows it with `IMS`.
+/// Returns the time
+/// of the rest of Windows in one second and the number of interrupts.
+fn paused_driver(itr: u32, access_ns: u64) -> (u64, u64) {
+    let mut mem = FlatMem::new(128 * 1024);
+    let mut nic = VirtualE1000::with_mac(GUEST_MAC, true);
+    nic.write32(0x00C4, itr, &mut mem, |_| {});
+    nic.write32(0x00D0, ICR_RXT0, &mut mem, |_| {});
+    nic.write32(0x00C8, ICR_RXT0, &mut mem, |_| {});
+    let (mut now, mut rest) = (0, 0);
+    let end = 1_000_000_000;
+    while now < end {
+        if !nic.irq_line(now) {
+            // The thread that ends the pause works until the next interrupt.
+            let next = nic.irq_due_ns().expect("the driver asked for an interrupt");
+            assert!(next > now, "an interrupt that waits has a time in the future");
+            rest += next - now;
+            now = next;
+            continue;
+        }
+        let mut step = |nic: &mut VirtualE1000, write: Option<(u64, u32)>| {
+            now += access_ns;
+            match write {
+                Some((register, value)) => nic.write32(register, value, &mut mem, |_| {}),
+                None => assert!(nic.read32(0x00C0) <= ICR_INT_ASSERTED | ICR_RXT0),
+            }
+            nic.irq_line(now);
+        };
+        step(&mut nic, None);
+        step(&mut nic, Some((0x00D8, u32::MAX)));
+        step(&mut nic, None);
+        step(&mut nic, Some((0x00C8, ICR_RXT0)));
+        step(&mut nic, Some((0x00D0, ICR_RXT0)));
+    }
+    (rest, nic.total_irqs())
+}
+
+#[test]
+fn a_paused_driver_leaves_time_for_the_rest_of_windows() {
+    // 2 us for one use of a register as on the hardware, 14 us as in a guest inside a guest.
+    let (rest, irqs) = paused_driver(0, 2_000);
+    assert!(rest > 900_000_000, "{rest} ns");
+    assert!((7_000..=7_813).contains(&irqs), "{irqs} interrupts in one second");
+    let (rest, _) = paused_driver(0, 14_000);
+    assert!(rest > 400_000_000, "{rest} ns");
+    // The driver wants at most 2000 interrupts each second.
+    let (_, irqs) = paused_driver(1953, 2_000);
+    assert!((1_900..=2_001).contains(&irqs), "{irqs} interrupts in one second");
+}
+
+#[test]
+fn an_interrupt_after_a_quiet_time_comes_at_once_and_no_one_is_lost() {
+    let mut mem = FlatMem::new(128 * 1024);
+    let mut nic = VirtualE1000::with_mac(GUEST_MAC, true);
+    nic.write32(0x00D0, ICR_RXT0, &mut mem, |_| {});
+    assert!(!nic.irq_line(5));
+    assert_eq!(nic.irq_due_ns(), None);
+    nic.write32(0x00C8, ICR_RXT0, &mut mem, |_| {});
+    assert!(nic.irq_line(10), "the first one waits for nothing");
+    // The line stays high until the guest takes the interrupt.
+    assert!(nic.irq_line(1_000_000));
+    let _ = nic.read32(0x00C0);
+    assert!(!nic.irq_line(1_000_100));
+    // The next one waits, and its cause stays.
+    nic.write32(0x00C8, ICR_RXT0, &mut mem, |_| {});
+    assert!(!nic.irq_line(1_000_200));
+    assert_eq!(nic.irq_due_ns(), Some(1_128_100));
+    assert!(!nic.irq_line(1_128_099));
+    assert!(nic.irq_line(1_128_100));
+    assert_eq!(nic.irq_due_ns(), None);
+    assert_eq!(nic.read32(0x00C0) & ICR_RXT0, ICR_RXT0);
+    // A guest that forbids interrupts gets none of the waiting ones.
+    assert!(!nic.irq_line(1_128_200));
+    nic.write32(0x00C8, ICR_RXT0, &mut mem, |_| {});
+    nic.write32(0x00D8, u32::MAX, &mut mem, |_| {});
+    assert_eq!(nic.irq_due_ns(), None);
+    assert!(!nic.irq_line(9_000_000));
+    // A copy of the card starts with a free line and gives the interrupt that waits.
+    nic.write32(0x00D0, ICR_RXT0, &mut mem, |_| {});
+    let mut copy = VirtualE1000::decode_snapshot(&nic.encode_snapshot()).unwrap();
+    assert!(copy.irq_line(1));
+}

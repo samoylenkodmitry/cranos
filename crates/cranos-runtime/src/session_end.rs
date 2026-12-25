@@ -24,7 +24,8 @@ pub const SILENT_STOP_NS: u64 = 30 * SECOND;
 /// The most time that one pass adds to the silence of a guest. A desktop that stands still asks no
 /// guest, so a longer pass says nothing about the guests.
 pub const PASS_NS: u64 = SECOND / 4;
-/// The time for a caller without a person. A silent guest ends before.
+/// The time for a caller without a person. A silent guest ends before. For [`Origin::Remote`] it starts again when
+/// a window or a program closes and when a person uses the computer.
 pub const UNATTENDED_NS: u64 = 75 * SECOND;
 /// The watchdog finishes at this time also with a program or a disk that still works.
 pub const WATCHDOG_NS: u64 = 105 * SECOND;
@@ -66,7 +67,7 @@ impl Goal {
 pub enum Origin {
     /// Waits for a click.
     Person,
-    /// Stops after [`UNATTENDED_NS`] and reports the names.
+    /// Stops after [`UNATTENDED_NS`] without a change and reports the names.
     Remote,
     /// Restarts in every case, because nobody uses the computer.
     Watchdog,
@@ -341,6 +342,8 @@ struct Run {
     began: u64,
     /// The time of the last pass.
     seen: u64,
+    /// The last time when something closed or a person used the computer.
+    moved: u64,
     phase: Phase,
     members: Vec<Member>,
     /// The program that came to the front last.
@@ -404,11 +407,13 @@ pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f3
 pub struct SessionEnd {
     run: Option<Run>,
     outcome: Outcome,
+    /// For the person at the computer, see [`Self::take_message`].
+    message: Option<String>,
 }
 
 impl SessionEnd {
     pub const fn new() -> Self {
-        Self { run: None, outcome: Outcome::None }
+        Self { run: None, outcome: Outcome::None, message: None }
     }
 
     /// No program and no service may start while this is true.
@@ -425,6 +430,24 @@ impl SessionEnd {
         self.run.as_ref().map_or_else(Vec::new, |run| {
             run.members.iter().map(|member| member.program.name.clone()).collect()
         })
+    }
+
+    /// Tells the person one time why the computer goes on after a request without a person.
+    pub fn take_message(&mut self) -> Option<String> {
+        self.message.take()
+    }
+
+    /// A person used the computer at this time.
+    pub fn used(&mut self, at: u64) {
+        if let Some(run) = &mut self.run {
+            run.moved = run.moved.max(at);
+        }
+    }
+
+    /// The time until CranOS gives up. `None`: it waits without a limit, or it goes on in every case.
+    pub fn gives_up_ns(&self, now: u64) -> Option<u64> {
+        let run = self.run.as_ref().filter(|run| run.origin == Origin::Remote && run.can_cancel())?;
+        Some((run.moved + UNATTENDED_NS).saturating_sub(now))
     }
 
     /// Begins. A second click changes nothing. A person takes over a request without a person, so its
@@ -455,6 +478,7 @@ impl SessionEnd {
             origin,
             began: now,
             seen: now,
+            moved: now,
             phase: Phase::Programs,
             members: Vec::new(),
             front: None,
@@ -517,8 +541,9 @@ impl SessionEnd {
             return self.leave(Outcome::OutOfTime(Vec::new()));
         }
         match run.origin {
-            Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
+            Origin::Remote if now.saturating_sub(run.moved) >= UNATTENDED_NS && run.can_cancel() => {
                 let open = run.open();
+                self.message = Some(run.gave_up());
                 return self.leave(Outcome::OutOfTime(open));
             }
             Origin::Watchdog if elapsed >= UNATTENDED_NS => {
@@ -546,13 +571,38 @@ impl Run {
     fn take(&mut self, now: u64, programs: Vec<Program>) {
         let passed = now.saturating_sub(self.seen).min(PASS_NS);
         self.seen = now;
+        let before = self.members.len();
         self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
+        let mut closed = self.members.len() < before;
         for program in programs {
             match self.members.iter_mut().find(|member| member.program.id == program.id) {
-                Some(member) => member.take(now, passed, program),
+                Some(member) => {
+                    closed |= member.program.open && !program.open;
+                    member.take(now, passed, program);
+                }
                 None => self.members.push(Member::new(program)),
             }
         }
+        if closed {
+            self.moved = now;
+        }
+    }
+
+    fn gave_up(&self) -> String {
+        let what = if matches!(self.goal, Goal::PowerOff) { "shut down" } else { "restart" };
+        let names = |names: &[String]| match names {
+            [] => String::from("A program"),
+            [one] => one.clone(),
+            [one, other] => format!("{one} and {other}"),
+            [one, rest @ ..] => format!("{one} and {} more programs", rest.len()),
+        };
+        let open = self.open();
+        let why = match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => why.clone(),
+            (Phase::Disks { .. }, Disks::Copying(_)) => format!("CranOS still saves {}.", names(&open)),
+            _ => format!("{} still {}.", names(&open), if open.len() > 1 { "run" } else { "runs" }),
+        };
+        format!("The computer did not {what}. {why}")
     }
 
     /// The programs take turns. The last one that came to the front is the last one in the order.

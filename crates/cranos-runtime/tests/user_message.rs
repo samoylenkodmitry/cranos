@@ -504,7 +504,7 @@ fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
 
 #[test]
 fn a_program_names_the_disk_that_gives_no_answer() {
-    use cranos_runtime::sleeping_linux::{ASLEEP, Closed};
+    use cranos_runtime::sleeping_linux::{ASLEEP, Closed, Place};
     use cranos_runtime::user_message::silent_disk;
     for disk in ["Samsung SSD 990 PRO 2TB", "number 2", "A very long name of a disk that nobody can read at once"] {
         let name = disk.split_at(disk.len().min(20)).0;
@@ -520,6 +520,12 @@ fn a_program_names_the_disk_that_gives_no_answer() {
     let said = app_launch_failure("A program with quite a long name", &late);
     assert_clean_toast(&said);
     assert!(said.ends_with("cannot start: Samsung SSD 990 PRO 2TB answered too late. Restart the computer."), "{said}");
+    let place = Place { pci: (1, 0, 0), sata_port: None };
+    for raw in [Closed::NotStarted(place).tell(|_| String::new()).unwrap(), Closed::NotStarted(place).why().unwrap().into()] {
+        let said = app_launch_failure("A program with quite a long name", &raw);
+        assert_clean_toast(&said);
+        assert!(said.ends_with("cannot start: a disk did not start. Restart the computer or remove the disk."), "{said}");
+    }
     let said = app_launch_failure("Notes", ASLEEP);
     assert_clean_toast(&said);
     assert_eq!(said, "Notes cannot start: Linux is asleep on the disk. Start Linux and shut it down.");

@@ -1,5 +1,5 @@
 use cranos_boot_info::slots::HibernateLocation;
-use cranos_runtime::sleeping_linux::{Closed, OnDisk, look};
+use cranos_runtime::sleeping_linux::{Closed, OnDisk, Place, look};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, StorageLeaseTable};
 use cranos_runtime::windows_disk::WindowsDisk;
 
@@ -26,7 +26,7 @@ fn disk() -> Vec<u8> {
 
 fn asleep(disk: &[u8], variable: Option<&str>) -> bool {
     // A disk without a system comes first.
-    let closed = Closed::new(variable, &[look(variable, &[(0, 512)], |_, _| false), found(disk, variable)]);
+    let closed = Closed::new(variable, &[look(variable, &[(0, 512)], |_, _| false), found(disk, variable)], None);
     assert!(!matches!(closed, Closed::Unknown(_)));
     closed.is_closed()
 }
@@ -83,7 +83,7 @@ fn an_unknown_place_counts_as_a_sleeping_system() {
     for text in [&VARIABLE.replace("0f3e", "0f3f"), &far, &huge, "", "{}", r#"{"uuid":"0f3e","offset":7}"#, r#"{"uuid":"0f3e00010203"#] {
         assert!(asleep(&disk, Some(text)), "{text}");
     }
-    assert_eq!(Closed::new(None, &[]), Closed::No);
+    assert_eq!(Closed::new(None, &[], None), Closed::No);
 }
 
 #[test]
@@ -91,21 +91,48 @@ fn a_disk_that_never_answered_can_hold_a_sleeping_system() {
     let mut disk = disk();
     assert_eq!(look(None, &[(0, 1 << 20)], |_, _| false), None, "a disk without an answer");
     let (awake, none) = (found(&disk, None), None);
-    assert_eq!(Closed::new(None, &[awake, none]), Closed::Unknown(1));
+    assert_eq!(Closed::new(None, &[awake, none], None), Closed::Unknown(1));
     // The place of the variable holds no memory, but another Linux can sleep without a variable.
-    assert_eq!(Closed::new(Some(VARIABLE), &[none, found(&disk, Some(VARIABLE))]), Closed::Unknown(0));
+    assert_eq!(Closed::new(Some(VARIABLE), &[none, found(&disk, Some(VARIABLE))], None), Closed::Unknown(0));
     put(&mut disk, SWAP + PAGE - 10, b"S1SUSPEND\0");
-    assert_eq!(Closed::new(None, &[none, found(&disk, None)]), Closed::Asleep);
+    assert_eq!(Closed::new(None, &[none, found(&disk, None)], None), Closed::Asleep);
 
     // The table keeps the last look. A disk that is silent now had no sleeping system at the power-on.
     let mut table = StorageLeaseTable::new();
     table.looked_at(0, awake, &[]);
-    assert!(table.look_for_linux(None, 2));
+    assert!(table.look_for_linux(None, 2, None));
     assert_eq!(table.closed, Closed::Unknown(1));
     table.looked_at(1, awake, &[]);
     table.looked_at(0, None, &[]);
-    assert!(table.look_for_linux(None, 2) && !table.look_for_linux(None, 2));
+    assert!(table.look_for_linux(None, 2, None) && !table.look_for_linux(None, 2, None));
     assert_eq!(table.closed, Closed::No);
+}
+
+#[test]
+fn a_disk_that_did_not_start_closes_all_disks_until_the_next_power_on() {
+    let mut disk = disk();
+    let awake = found(&disk, None);
+    let place = Place { pci: (0, 0x17, 0), sata_port: Some(2) };
+    let closed = Closed::new(None, &[awake], Some(place));
+    assert_eq!(closed, Closed::NotStarted(place));
+    let text = "The disk at PCI 00:17.0, SATA port 2 did not start, and a Linux can sleep there. \
+                CranOS only reads the disks. Restart the computer or remove the disk.";
+    assert_eq!(closed.tell(|_| unreachable!()).unwrap(), text);
+    assert!(closed.why().unwrap().starts_with("A disk did not start, and a Linux can sleep there."));
+    // The place of the variable can be there too.
+    assert_eq!(Closed::new(Some(VARIABLE), &[], Some(place)), Closed::NotStarted(place));
+    put(&mut disk, SWAP + PAGE - 10, b"S1SUSPEND\0");
+    assert_eq!(Closed::new(None, &[found(&disk, None)], Some(place)), Closed::Asleep);
+
+    // CranOS still waits for the disk that can answer.
+    let mut table = StorageLeaseTable::new();
+    assert!(table.look_for_linux(None, 2, Some(place)));
+    assert_eq!((table.closed, table.unknown_disk()), (Closed::NotStarted(place), Some(0)));
+    table.looked_at(0, awake, &[]);
+    assert_eq!(table.unknown_disk(), Some(1));
+    table.looked_at(1, awake, &[]);
+    assert!(!table.look_for_linux(None, 2, Some(place)));
+    assert_eq!((table.closed, table.unknown_disk()), (Closed::NotStarted(place), None));
 }
 
 #[test]
@@ -143,7 +170,8 @@ fn a_sleeping_system_makes_each_partition_read_only() {
             volume_id: Vec::new(),
         }));
     }
-    for closed in [Closed::Asleep, Closed::Unknown(7), Closed::Renamed(0), Closed::No] {
+    let place = Place { pci: (1, 0, 0), sata_port: None };
+    for closed in [Closed::Asleep, Closed::NotStarted(place), Closed::Unknown(7), Closed::Renamed(0), Closed::No] {
         table.closed = closed;
         let asleep = closed != Closed::No;
         let (generation, slots) = table.claim_partitions_for_service(|_| true);
@@ -181,27 +209,58 @@ fn a_disk_that_answers_after_the_names_are_given_keeps_all_disks_closed() {
     let awake = found(&disk(), None);
     let mut table = StorageLeaseTable::new();
     // Disk 1 is silent at the power-on, so the volume of disk 2 gets its name.
-    assert!(!table.answers_too_late(0, &[FsKind::Ntfs]) && table.register_partition(part("ntfs0", 0, FsKind::Ntfs)));
-    assert!(!table.answers_too_late(2, &[FsKind::Ext4]) && table.register_partition(part("vol0", 2, FsKind::Ext4)));
+    assert!(!table.answers_too_late(0, &[(1, FsKind::Ntfs)]) && table.register_partition(part("ntfs0", 0, FsKind::Ntfs)));
+    assert!(!table.answers_too_late(2, &[(1, FsKind::Ext4)]) && table.register_partition(part("vol0", 2, FsKind::Ext4)));
     // The names of a USB stick have no order.
     assert!(table.register_partition(part("usb0", 9, FsKind::Exfat)));
     table.looked_at(0, awake, &[]);
     table.looked_at(2, awake, &[]);
-    assert!(table.look_for_linux(None, 3));
+    assert!(table.look_for_linux(None, 3, None));
     assert_eq!(table.closed, Closed::Unknown(1));
 
     // The disk has other volumes than the one behind it. No name is wrong.
-    assert!(!table.answers_too_late(1, &[FsKind::Ntfs, FsKind::Exfat]));
+    assert!(!table.answers_too_late(1, &[(1, FsKind::Ntfs), (2, FsKind::Exfat)]));
     // `vol0` was its name in each power-on before. A program would find an empty home.
-    assert!(table.answers_too_late(1, &[FsKind::Exfat, FsKind::Ext4]));
+    assert!(table.answers_too_late(1, &[(1, FsKind::Exfat), (2, FsKind::Ext4)]));
     table.looked_at(1, awake, &[]);
-    assert!(table.look_for_linux(None, 3));
+    assert!(table.look_for_linux(None, 3, None));
     assert_eq!(table.closed, Closed::Renamed(1));
     let (_, slots) = table.claim_partitions_for_service(|disk| disk < 3);
     assert!(slots.iter().all(|slot| !slot.rw), "a program can write to the wrong volume");
 
     // A known disk that was silent for some time keeps its names.
-    assert!(!table.answers_too_late(0, &[FsKind::Ntfs, FsKind::Ext4]));
+    assert!(!table.answers_too_late(0, &[(1, FsKind::Ntfs), (2, FsKind::Ext4)]));
+}
+
+#[test]
+fn a_partition_without_an_answer_shifts_no_name() {
+    let awake = found(&disk(), None);
+    let (ext4, ntfs) = (FsKind::Ext4, FsKind::Ntfs);
+    // The first partition gives no answer at the power-on, so the second one gets its name.
+    let [mut table, mut other] = [(); 2].map(|()| {
+        let mut table = StorageLeaseTable::new();
+        assert!(!table.answers_too_late(0, &[(2, ext4)]));
+        assert!(table.register_partition(PartitionDesc { part_num: 2, byte_start: 2 << 30, ..part("vol0", 0, ext4) }));
+        table.looked_at(0, None, &[]);
+        assert!(table.look_for_linux(None, 1, None));
+        assert_eq!(table.closed, Closed::Unknown(0));
+        table
+    });
+
+    // The first partition was `vol0` in each power-on before.
+    assert!(table.answers_too_late(0, &[(1, ext4), (2, ext4)]));
+    table.looked_at(0, awake, &[]);
+    assert!(table.look_for_linux(None, 1, None));
+    assert_eq!(table.closed, Closed::Renamed(0));
+
+    // It has another kind of name, so no name is wrong.
+    assert!(!other.answers_too_late(0, &[(1, ntfs), (2, ext4)]));
+    assert!(other.register_partition(part("ntfs0", 0, ntfs)));
+    other.looked_at(0, awake, &[]);
+    assert!(other.look_for_linux(None, 1, None));
+    assert_eq!(other.closed, Closed::No);
+    // Somebody makes a partition while CranOS runs. It is new and takes the next name.
+    assert!(!other.answers_too_late(0, &[(0, ext4), (1, ntfs), (2, ext4)]));
 }
 
 #[test]

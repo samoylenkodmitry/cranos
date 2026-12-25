@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
-use crate::sleeping_linux::{Closed, OnDisk};
+use crate::sleeping_linux::{Closed, OnDisk, Place};
 use crate::unsaved_files::{Time, Unsaved};
 use crate::windows_disk::WindowsDisk;
 
@@ -482,14 +482,20 @@ impl StorageLeaseTable {
         open
     }
 
-    /// Decides if a Linux can sleep on one of the first `disks` disks. Returns true when this is new.
-    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize) -> bool {
+    /// Decides if a Linux can sleep on one of the first `disks` disks, or on one that did not start. Returns true
+    /// when this is new.
+    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize, not_started: Option<Place>) -> bool {
         self.memory.resize(self.memory.len().max(disks), None);
-        let closed = match (Closed::new(variable, &self.memory[..disks]), self.renamed) {
+        let closed = match (Closed::new(variable, &self.memory[..disks], not_started), self.renamed) {
             (Closed::No, Some(disk)) => Closed::Renamed(disk),
             (closed, _) => closed,
         };
         core::mem::replace(&mut self.closed, closed) != closed
+    }
+
+    /// The first disk without a whole look since the power-on.
+    pub fn unknown_disk(&self) -> Option<usize> {
+        self.memory.iter().position(Option::is_none)
     }
 
     /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
@@ -528,14 +534,23 @@ impl StorageLeaseTable {
         self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
     }
 
-    /// A disk answers for the first time and has volumes of these kinds. Returns true when a disk behind it
-    /// already got the name of such a volume. The volumes of this disk then stay unknown.
-    pub fn answers_too_late(&mut self, disk: usize, kinds: &[FsKind]) -> bool {
-        let is_known = self.entries.iter().any(|entry| entry.desc.disk_idx == disk);
-        let took_name = |desc: &PartitionDesc| {
-            desc.disk_idx > disk && kinds.contains(&desc.fs_kind) && desc.vol_name.starts_with(desc.fs_kind.vol_prefix())
+    /// A new look at a disk found these partitions: their numbers and their file systems. Returns true when no look
+    /// before could read one of them and a volume behind it already got its name. The new volumes of this disk then
+    /// stay unknown.
+    pub fn answers_too_late(&mut self, disk: usize, parts: &[(usize, FsKind)]) -> bool {
+        // A partition that comes after a whole look is a new one, so it takes the next name.
+        let was_read = self.memory.get(disk).is_some_and(Option::is_some);
+        let took_name = |desc: &PartitionDesc, part: usize, kind: FsKind| {
+            (desc.disk_idx, desc.part_num) > (disk, part)
+                && desc.fs_kind == kind
+                && desc.vol_name.starts_with(kind.vol_prefix())
         };
-        let is_late = !is_known && self.entries.iter().any(|entry| took_name(&entry.desc));
+        let is_late = !was_read
+            && parts.iter().any(|&(part, kind)| {
+                let is_known = |desc: &PartitionDesc| (desc.disk_idx, desc.part_num) == (disk, part);
+                self.entries.iter().all(|entry| !is_known(&entry.desc))
+                    && self.entries.iter().any(|entry| took_name(&entry.desc, part, kind))
+            });
         if is_late {
             self.renamed = Some(disk);
         }

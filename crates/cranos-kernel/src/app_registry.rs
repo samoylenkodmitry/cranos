@@ -895,7 +895,7 @@ pub fn launch_app(
                 } => {
                     let temp = system_config::default_temporary(&catalog[catalog_index]);
                     if open_file.is_none()
-                        && live_window::open_after_quit(catalog_index, temp, Some(&profile_id))
+                        && live_window::open_after_close(catalog_index, temp, Some(&profile_id))
                     {
                         return Ok(format!("Launching {}", app.label));
                     }

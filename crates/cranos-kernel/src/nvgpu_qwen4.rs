@@ -29,11 +29,12 @@ use crate::cpu;
 use crate::kprintln;
 use crate::mem;
 use crate::nvgpu_card::GpuSysBuf;
-use crate::nvgpu_dflash2::NvGpuDFlash2;
+use crate::nvgpu_dflash2::{DFlash2DiskLoader, DFlash2UploadJob, NvGpuDFlash2};
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
+use crate::nvgpu_llm::UploadStep;
 use crate::nvgpu_qwen4_b_kernels as qkb;
-use crate::nvgpu_qwen4_cache::ExpertVramCache;
+use crate::nvgpu_qwen4_cache::{ExpertCacheBuildJob, ExpertVramCache};
 use crate::nvgpu_qwen4_v2_kernels as qk2;
 
 pub(crate) const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0
@@ -348,53 +349,109 @@ struct Q4Kernels {
 }
 
 impl Q4Kernels {
-    fn upload(st: &mut ComputeState) -> Result<Self, String> {
-        Ok(Self {
-            init_hc_b: st.upload_kernel_blob(&qkb::K_Q4_INIT_HC_B)?,
-            hc_norm_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_NORM_QUANT_B)?,
-            hc_lo_silu_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_LO_SILU_QUANT_B)?,
-            hc_pre_mix_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_PRE_MIX_QUANT_B)?,
-            hc_combine_b: st.upload_kernel_blob(&qkb::K_Q4_HC_COMBINE_B)?,
-            hc_combine_nq_b: st.upload_kernel_blob(&qkb::K_Q4_HC_COMBINE_NORM_QUANT_B)?,
-            ple_conv_b: st.upload_kernel_blob(&qkb::K_Q4_PLE_GATE_CONV_ADD_B)?,
-            gdn_conv_b: st.upload_kernel_blob(&qkb::K_Q4_GDN_CONV_SILU_B)?,
-            gdn_step_b: st.upload_kernel_blob(&qk2::K_Q4_GDN_STEP_B)?,
-            qsa_norm_rope_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_NORM_ROPE_KV_B)?,
-            qsa_attn_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_B)?,
-            qsa_attn_sk_part: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_SK_PART)?,
-            qsa_attn_sk_reduce: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_SK_REDUCE)?,
-            idx_pool_upd_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_POOL_UPDATE_B)?,
-            idx_score_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_SCORE_POOLS_B)?,
-            idx_top_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_TOP_POOLS_B)?,
-            router_top8_b: st.upload_kernel_blob(&qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B)?,
-            argmax_b: st.upload_kernel_blob(&qkb::K_Q4_ARGMAX_F32_B)?,
-            rmsnorm_q_b: st.upload_kernel_blob(&qkb::K_Q4_RMSNORM_QUANT_B)?,
-            repack_q4: st.upload_kernel_blob(&qk2::K_REPACK_Q8_0_TO_Q4_0)?,
-            quant_q8_rows: st.upload_kernel_blob(&qk2::K_Q4_QUANT_Q8_0_ROWS)?,
+    const BLOBS: [&'static NvKernelBlob; 41] = [
+        &qkb::K_Q4_INIT_HC_B,
+        &qkb::K_Q4_HC_NORM_QUANT_B,
+        &qkb::K_Q4_HC_LO_SILU_QUANT_B,
+        &qkb::K_Q4_HC_PRE_MIX_QUANT_B,
+        &qkb::K_Q4_HC_COMBINE_B,
+        &qkb::K_Q4_HC_COMBINE_NORM_QUANT_B,
+        &qkb::K_Q4_PLE_GATE_CONV_ADD_B,
+        &qkb::K_Q4_GDN_CONV_SILU_B,
+        &qk2::K_Q4_GDN_STEP_B,
+        &qkb::K_Q4_QSA_NORM_ROPE_KV_B,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_B,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_SK_PART,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_SK_REDUCE,
+        &qkb::K_Q4_IDX_POOL_UPDATE_B,
+        &qkb::K_Q4_IDX_SCORE_POOLS_B,
+        &qkb::K_Q4_IDX_TOP_POOLS_B,
+        &qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B,
+        &qkb::K_Q4_ARGMAX_F32_B,
+        &qkb::K_Q4_RMSNORM_QUANT_B,
+        &qk2::K_REPACK_Q8_0_TO_Q4_0,
+        &qk2::K_Q4_QUANT_Q8_0_ROWS,
+        &qk2::K_MATMUL_Q8_0_DP4A_B,
+        &qk2::K_MATMUL_Q4_0_DP4A_B,
+        &qk2::K_MATMUL_Q4_0_DP4A_B_16R,
+        &qk2::K_MATMUL_Q4_0_DP4A_B_8R,
+        &qk2::K_MATMUL_BF16_B,
+        &qk2::K_MATMUL_BF16_B_SK4,
+        &qk2::K_MOE_Q4_K_GU_SLOT,
+        &qk2::K_MOE_Q4_K_DN_SLOT,
+        &qk2::K_MOE_Q5_K_GU_SLOT,
+        &qk2::K_MOE_Q5_K_DN_SLOT,
+        &qk2::K_MOE_Q2_K_GU_SLOT,
+        &qk2::K_MOE_Q2_K_DN_SLOT,
+        &qk2::K_MOE_Q6_K_GU_SLOT,
+        &qk2::K_MOE_Q6_K_DN_SLOT,
+        &qk2::K_MOE_Q8_0_RAW_GU_SLOT,
+        &qk2::K_MOE_Q8_0_RAW_DN_SLOT,
+        &qk2::K_MOE_IQ4_XS_GU_SLOT,
+        &qk2::K_MOE_IQ4_XS_DN_SLOT,
+        &qk2::K_Q4_SILU_MUL_QUANT_SLOT,
+        &qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT,
+    ];
+
+    fn from_addrs(v: &[u64], f32_add_b: u64) -> Self {
+        Self {
+            init_hc_b: v[0],
+            hc_norm_q_b: v[1],
+            hc_lo_silu_q_b: v[2],
+            hc_pre_mix_q_b: v[3],
+            hc_combine_b: v[4],
+            hc_combine_nq_b: v[5],
+            ple_conv_b: v[6],
+            gdn_conv_b: v[7],
+            gdn_step_b: v[8],
+            qsa_norm_rope_b: v[9],
+            qsa_attn_b: v[10],
+            qsa_attn_sk_part: v[11],
+            qsa_attn_sk_reduce: v[12],
+            idx_pool_upd_b: v[13],
+            idx_score_b: v[14],
+            idx_top_b: v[15],
+            router_top8_b: v[16],
+            argmax_b: v[17],
+            rmsnorm_q_b: v[18],
+            repack_q4: v[19],
+            quant_q8_rows: v[20],
             mm: DenseMmKernels {
-                mm_q8_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q8_0_DP4A_B)?,
-                mm_q4_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B)?,
-                mm_q4_16r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_16R)?,
-                mm_q4_8r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_8R)?,
+                mm_q8_b: v[21],
+                mm_q4_b: v[22],
+                mm_q4_16r: v[23],
+                mm_q4_8r: v[24],
             },
-            mm_bf16_b: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B)?,
-            mm_bf16_b_sk4: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B_SK4)?,
-            moe_q4k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_GU_SLOT)?,
-            moe_q4k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_DN_SLOT)?,
-            moe_q5k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q5_K_GU_SLOT)?,
-            moe_q5k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q5_K_DN_SLOT)?,
-            moe_q2k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q2_K_GU_SLOT)?,
-            moe_q2k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q2_K_DN_SLOT)?,
-            moe_q6k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q6_K_GU_SLOT)?,
-            moe_q6k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q6_K_DN_SLOT)?,
-            moe_q8raw_gu: st.upload_kernel_blob(&qk2::K_MOE_Q8_0_RAW_GU_SLOT)?,
-            moe_q8raw_dn: st.upload_kernel_blob(&qk2::K_MOE_Q8_0_RAW_DN_SLOT)?,
-            moe_iq4xs_gu: st.upload_kernel_blob(&qk2::K_MOE_IQ4_XS_GU_SLOT)?,
-            moe_iq4xs_dn: st.upload_kernel_blob(&qk2::K_MOE_IQ4_XS_DN_SLOT)?,
-            silu_mul_q_slot: st.upload_kernel_blob(&qk2::K_Q4_SILU_MUL_QUANT_SLOT)?,
-            swiglu_ilv_q: st.upload_kernel_blob(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT)?,
-            f32_add_b: st.upload_kernel_blob(&qk2::K_Q4_F32_ADD_B)?,
-        })
+            mm_bf16_b: v[25],
+            mm_bf16_b_sk4: v[26],
+            moe_q4k_gu: v[27],
+            moe_q4k_dn: v[28],
+            moe_q5k_gu: v[29],
+            moe_q5k_dn: v[30],
+            moe_q2k_gu: v[31],
+            moe_q2k_dn: v[32],
+            moe_q6k_gu: v[33],
+            moe_q6k_dn: v[34],
+            moe_q8raw_gu: v[35],
+            moe_q8raw_dn: v[36],
+            moe_iq4xs_gu: v[37],
+            moe_iq4xs_dn: v[38],
+            silu_mul_q_slot: v[39],
+            swiglu_ilv_q: v[40],
+            f32_add_b,
+        }
+    }
+
+    fn upload_step(st: &mut ComputeState, addrs: &mut Vec<u64>, deadline: u64) -> Result<Option<Self>, String> {
+        while addrs.len() < Self::BLOBS.len() {
+            let va = st.upload_kernel_blob(Self::BLOBS[addrs.len()])?;
+            addrs.push(va);
+            if cpu::now_nanos() >= deadline {
+                return Ok(None);
+            }
+        }
+        let f32_add_b = st.upload_kernel_blob(&qk2::K_Q4_F32_ADD_B)?;
+        Ok(Some(Self::from_addrs(addrs, f32_add_b)))
     }
 
     fn moe_gu(&self, ty: GgmlType, ncols: u32) -> (&'static NvKernelBlob, u64, u32, u32) {
@@ -551,6 +608,9 @@ pub(crate) struct UploadStage {
     q8_ds_va: u64,
     chunk_blocks: usize,
     repack_q4_prog: u64,
+    arena_pa: u64,
+    arena_cap: u64,
+    arena_gpu_va: u64,
     row_f32: Vec<f32>,
     q8_buf: Vec<u8>,
 }
@@ -568,7 +628,16 @@ fn repack_raw_q8_chunk(
     if take == 0 {
         return Ok(());
     }
-    st.upload_bytes_to_vram(stg.raw_va, raw_q8)?;
+    let slice_pa = raw_q8.as_ptr() as u64;
+    if stg.arena_gpu_va != 0
+        && slice_pa >= stg.arena_pa
+        && slice_pa.saturating_add(raw_q8.len() as u64) <= stg.arena_pa.saturating_add(stg.arena_cap)
+    {
+        let src_va = stg.arena_gpu_va + (slice_pa - stg.arena_pa);
+        st.dma_copy_sync(stg.raw_va, src_va, raw_q8.len())?;
+    } else {
+        st.upload_bytes_to_vram(stg.raw_va, raw_q8)?;
+    }
     let prog_q8 = st.kernels.repack_q8_0;
     if !want_q4 {
         let mut p = [0u8; 28];
@@ -613,6 +682,121 @@ fn repack_raw_q8_chunk(
     Ok(())
 }
 
+fn upload_dense_mat_slice(
+    st: &mut ComputeState,
+    mat: Qwen4Mat<'_>,
+    use_q4: bool,
+    qs: u64,
+    ds: u64,
+    base_blk: usize,
+    row_start: usize,
+    row_count: usize,
+    stg: &mut UploadStage,
+) -> Result<(), String> {
+    let blks_per_row = mat.cols / 32;
+    let row_end = (row_start + row_count).min(mat.rows);
+    let r_take = row_end.saturating_sub(row_start);
+    if r_take == 0 {
+        return Ok(());
+    }
+    let chunk_cap = if use_q4 {
+        stg.chunk_blocks & !3
+    } else {
+        stg.chunk_blocks
+    };
+    if mat.ty == GgmlType::Q8_0 {
+        let start_blk = row_start * blks_per_row;
+        let total = r_take * blks_per_row;
+        let mut done = 0usize;
+        while done < total {
+            let take = (total - done).min(chunk_cap);
+            let b0 = start_blk + done;
+            repack_raw_q8_chunk(
+                st,
+                stg,
+                &mat.data[b0 * 34..(b0 + take) * 34],
+                qs,
+                ds,
+                base_blk + b0,
+                use_q4,
+            )?;
+            done += take;
+        }
+        return Ok(());
+    }
+    let row_bytes = mat.data.len() / mat.rows.max(1);
+    stg.row_f32.resize(mat.cols, 0.0);
+    let rows_per_chunk = (chunk_cap / blks_per_row).max(1).min(r_take);
+    let need_buf = rows_per_chunk * blks_per_row * 34;
+    if stg.q8_buf.len() < need_buf {
+        stg.q8_buf.resize(need_buf, 0);
+    }
+    let caps = SimdCaps::detect();
+    let mut d_vals = vec![0.0f32; blks_per_row];
+    let mut d_f16 = vec![0u16; blks_per_row];
+    let mut cur = row_start;
+    while cur < row_end {
+        let take_rows = (row_end - cur).min(rows_per_chunk);
+        for ri in 0..take_rows {
+            let r = cur + ri;
+            dequantize_row(
+                mat.ty,
+                &mat.data[r * row_bytes..(r + 1) * row_bytes],
+                &mut stg.row_f32,
+            );
+            for b in 0..blks_per_row {
+                let s = &stg.row_f32[b * 32..b * 32 + 32];
+                let mut amax = 0.0f32;
+                for &v in s {
+                    let a = v.abs();
+                    if a > amax {
+                        amax = a;
+                    }
+                }
+                d_vals[b] = amax / 127.0;
+            }
+            f32_to_f16_slice(&d_vals, &mut d_f16, caps);
+            for b in 0..blks_per_row {
+                let off = (ri * blks_per_row + b) * 34;
+                stg.q8_buf[off..off + 2].copy_from_slice(&d_f16[b].to_le_bytes());
+                let inv = if d_vals[b] > 0.0 { 1.0 / d_vals[b] } else { 0.0 };
+                let s = &stg.row_f32[b * 32..b * 32 + 32];
+                for i in 0..32 {
+                    stg.q8_buf[off + 2 + i] = round_f32_to_i8(s[i] * inv) as u8;
+                }
+            }
+        }
+        let chunk_bytes = take_rows * blks_per_row * 34;
+        repack_raw_q8_chunk(
+            st,
+            stg,
+            &stg.q8_buf[..chunk_bytes],
+            qs,
+            ds,
+            base_blk + cur * blks_per_row,
+            use_q4,
+        )?;
+        cur += take_rows;
+    }
+    Ok(())
+}
+
+fn alloc_dense_mat(
+    slab: &mut VramSlab,
+    mat: Qwen4Mat<'_>,
+    want_q4: bool,
+) -> Result<DenseMat, String> {
+    if (mat.cols % 32) != 0 {
+        return Err(format!("dense mat cols {} not multiple of 32", mat.cols));
+    }
+    let use_q4 = want_q4 && (mat.cols % 128) == 0;
+    let total = mat.rows * (mat.cols / 32);
+    let qs_stride = if use_q4 { 16u64 } else { 32u64 };
+    let qs = slab.alloc((total as u64) * qs_stride, 256)?;
+    let ds = slab.alloc((total as u64) * 2, 256)?;
+    Ok(DenseMat { qs, ds, is_q4: use_q4 })
+}
+
 fn upload_dense_mat_into(
     st: &mut ComputeState,
     mat: Qwen4Mat<'_>,
@@ -622,14 +806,8 @@ fn upload_dense_mat_into(
     base_blk: usize,
     stg: &mut UploadStage,
 ) -> Result<(), String> {
-    let blks_per_row = mat.cols / 32;
-    let total = mat.rows * blks_per_row;
-    let chunk_cap = if use_q4 {
-        stg.chunk_blocks & !3
-    } else {
-        stg.chunk_blocks
-    };
     if mat.ty == GgmlType::Q8_0 {
+        let total = mat.rows * (mat.cols / 32);
         if mat.data.len() != total * 34 {
             return Err(format!(
                 "invalid Q8_0 len {} for {}x{}",
@@ -638,77 +816,8 @@ fn upload_dense_mat_into(
                 mat.cols
             ));
         }
-        let mut done = 0usize;
-        while done < total {
-            let take = (total - done).min(chunk_cap);
-            repack_raw_q8_chunk(
-                st,
-                stg,
-                &mat.data[done * 34..(done + take) * 34],
-                qs,
-                ds,
-                base_blk + done,
-                use_q4,
-            )?;
-            done += take;
-        }
-    } else {
-        let row_bytes = mat.data.len() / mat.rows.max(1);
-        stg.row_f32.resize(mat.cols, 0.0);
-        let rows_per_chunk = (chunk_cap / blks_per_row).max(1).min(mat.rows);
-        let need_buf = rows_per_chunk * blks_per_row * 34;
-        if stg.q8_buf.len() < need_buf {
-            stg.q8_buf.resize(need_buf, 0);
-        }
-        let caps = SimdCaps::detect();
-        let mut r_done = 0usize;
-        let mut d_vals = vec![0.0f32; blks_per_row];
-        let mut d_f16 = vec![0u16; blks_per_row];
-        while r_done < mat.rows {
-            let r_take = (mat.rows - r_done).min(rows_per_chunk);
-            for ri in 0..r_take {
-                let r = r_done + ri;
-                dequantize_row(
-                    mat.ty,
-                    &mat.data[r * row_bytes..(r + 1) * row_bytes],
-                    &mut stg.row_f32,
-                );
-                for b in 0..blks_per_row {
-                    let s = &stg.row_f32[b * 32..b * 32 + 32];
-                    let mut amax = 0.0f32;
-                    for &v in s {
-                        let a = v.abs();
-                        if a > amax {
-                            amax = a;
-                        }
-                    }
-                    d_vals[b] = amax / 127.0;
-                }
-                f32_to_f16_slice(&d_vals, &mut d_f16, caps);
-                for b in 0..blks_per_row {
-                    let off = (ri * blks_per_row + b) * 34;
-                    stg.q8_buf[off..off + 2].copy_from_slice(&d_f16[b].to_le_bytes());
-                    let inv = if d_vals[b] > 0.0 { 1.0 / d_vals[b] } else { 0.0 };
-                    let s = &stg.row_f32[b * 32..b * 32 + 32];
-                    for i in 0..32 {
-                        stg.q8_buf[off + 2 + i] = round_f32_to_i8(s[i] * inv) as u8;
-                    }
-                }
-            }
-            let chunk_bytes = r_take * blks_per_row * 34;
-            repack_raw_q8_chunk(
-                st,
-                stg,
-                &stg.q8_buf[..chunk_bytes],
-                qs,
-                ds,
-                base_blk + r_done * blks_per_row,
-                use_q4,
-            )?;
-            r_done += r_take;
-        }
     }
-    Ok(())
+    upload_dense_mat_slice(st, mat, use_q4, qs, ds, base_blk, 0, mat.rows, stg)
 }
 
 pub(crate) fn upload_dense_group(
@@ -2377,44 +2486,573 @@ impl NvGpuQwen4 {
     }
 }
 
-pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
-    unload_active();
-    if !nvgpu_exec::is_llm_compute_ready() {
-        return Ok(false);
+const Q4_ZERO_STEP_BYTES: usize = 8 << 20;
+const Q4_LM_HEAD_ROW_STEP: usize = 512;
+
+struct Q4LayerPartial {
+    hc_attn: Option<HcGpu>,
+    hc_ffn: Option<HcGpu>,
+    ple: Option<Option<PleGpu>>,
+    mixer: Option<MixerGpu>,
+}
+
+enum Q4UploadStage {
+    UploadKernels { addrs: Vec<u64> },
+    AllocSlabs,
+    ZeroState { off: usize },
+    ZeroKv { off: usize },
+    UploadBase,
+    UploadLmHead { r_done: usize },
+    UploadLayer { li: usize, sub: u8, partial: Q4LayerPartial },
+    DFlash2Disk(DFlash2DiskLoader),
+    DFlash2Start,
+    DFlash2Upload(DFlash2UploadJob),
+    CacheStart,
+    CacheBuild(ExpertCacheBuildJob),
+    Finish,
+    Done,
+}
+
+struct Q4Slabs {
+    w_slab: VramSlab,
+    state_slab_va: u64,
+    state_total: usize,
+    kv_slab_va: u64,
+    kv_total: u64,
+    kv_layer_bytes: u64,
+    conv_base: u64,
+    idx_acc_base: u64,
+    gdn_save_qkvz_base: u64,
+    gdn_save_conv_base: u64,
+    gdn_save_ba_base: u64,
+    gdn_qkvz_stride: u64,
+    gdn_conv_stride: u64,
+    gdn_ba_stride: u64,
+    idx_save_k_base: u64,
+    idx_k_stride: u64,
+    stage_vram_mark: u64,
+    stg: Option<UploadStage>,
+    a: ActAddrs,
+    graphs: Vec<CachedGraph>,
+    ts_sys: GpuSysBuf,
+    ts_cap: usize,
+    commit_sys: GpuSysBuf,
+    commit_vram_va: u64,
+    commit_cap: usize,
+    graph_cap: usize,
+    emb_sys: GpuSysBuf,
+    ple_sys: GpuSysBuf,
+    cur_sys: GpuSysBuf,
+    moe_out_sys: GpuSysBuf,
+    top_idx_sys: GpuSysBuf,
+    top_w_sys: GpuSysBuf,
+    argmax_sys: GpuSysBuf,
+    exp_desc_sys: GpuSysBuf,
+}
+
+/// Stepped uploader for hybrid `Qwen4-35B-A3B` (`qwen4exp`), companion `DFlash2`, and `ExpertVramCache`.
+pub struct Qwen4UploadJob {
+    t0: u64,
+    cfg: Qwen4ConfigSnapshot,
+    n_layers: usize,
+    arena_pa: u64,
+    arena_cap: usize,
+    arena_gpu_va: u64,
+    q4k: Option<Q4Kernels>,
+    slabs: Option<Q4Slabs>,
+    lgpus: Vec<LayerGpu>,
+    dflash: Option<NvGpuDFlash2>,
+    cache: Option<ExpertVramCache>,
+    stage: Q4UploadStage,
+    allocated: bool,
+    finished: bool,
+}
+
+impl Qwen4UploadJob {
+    fn start(m: &Qwen4ExpModel<'_>) -> Result<Option<Self>, String> {
+        if let Some(reason) = check_compat(m) {
+            kprintln!("[nvgpu-qwen4] skipping GPU offload: {}", reason);
+            return Ok(None);
+        }
+        let cfg = get_config();
+        let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
+            (w.hpa(), w.bytes() as usize)
+        } else {
+            mem::model_arena_cap_range()
+        };
+        nvgpu_exec::with_compute(|st| {
+            st.reset_model_arena();
+            Ok(())
+        })?;
+        Ok(Some(Self {
+            t0: cpu::now_nanos(),
+            cfg,
+            n_layers: m.config.n_layers,
+            arena_pa,
+            arena_cap,
+            arena_gpu_va: 0,
+            q4k: None,
+            slabs: None,
+            lgpus: Vec::with_capacity(m.config.n_layers),
+            dflash: None,
+            cache: None,
+            stage: Q4UploadStage::UploadKernels { addrs: Vec::with_capacity(Q4Kernels::BLOBS.len()) },
+            allocated: true,
+            finished: false,
+        }))
     }
-    if let Some(reason) = check_compat(m) {
-        kprintln!("[nvgpu-qwen4] skipping GPU offload: {}", reason);
-        return Ok(false);
+
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.n_layers + 6;
+        let done = match &self.stage {
+            Q4UploadStage::UploadKernels { .. } => 0,
+            Q4UploadStage::AllocSlabs | Q4UploadStage::ZeroState { .. } | Q4UploadStage::ZeroKv { .. } => 1,
+            Q4UploadStage::UploadBase | Q4UploadStage::UploadLmHead { .. } => 2,
+            Q4UploadStage::UploadLayer { li, .. } => 2 + *li,
+            Q4UploadStage::DFlash2Disk(_) | Q4UploadStage::DFlash2Start | Q4UploadStage::DFlash2Upload(_) => {
+                self.n_layers + 3
+            }
+            Q4UploadStage::CacheStart | Q4UploadStage::CacheBuild(_) => self.n_layers + 4,
+            Q4UploadStage::Finish => self.n_layers + 5,
+            Q4UploadStage::Done => total,
+        };
+        (done, total)
     }
 
-    let cfg = get_config();
-    let dense_q4 = cfg.dense_q4;
-    let c = &m.config;
-    let dim = c.embed_dim;
-    let hc_dim = c.hc_dim;
-    let vocab = c.vocab_size;
-    let max_seq = c.max_seq_len;
-    let kpool = c.idx_kpool.max(1);
-    let max_pools = (max_seq / kpool).max(1);
-    let sel_stride = c.idx_top_k + kpool + 4;
-    let t0 = cpu::now_nanos();
-    let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
-        (w.hpa(), w.bytes() as usize)
-    } else {
-        mem::model_arena_cap_range()
-    };
+    pub fn step(&mut self, m: &Qwen4ExpModel<'_>, budget_ns: u64) -> Result<UploadStep, String> {
+        let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
+        // Handle async NVMe streaming of DFlash2 outside `nvgpu_exec::with_compute` so the GPU isn't locked.
+        if let Q4UploadStage::DFlash2Disk(loader) = &mut self.stage {
+            if loader.poll(budget_ns) {
+                self.stage = Q4UploadStage::DFlash2Start;
+            }
+            let (done, total) = self.progress();
+            return Ok(UploadStep::Pending { done, total });
+        }
 
-    let engine = nvgpu_exec::with_compute(|st| {
-        st.reset_model_arena();
-        let q4k = Q4Kernels::upload(st)?;
+        let res: Result<Option<NvGpuQwen4>, String> = nvgpu_exec::with_compute(|st| {
+            loop {
+                match core::mem::replace(&mut self.stage, Q4UploadStage::Done) {
+                    Q4UploadStage::Done => return Ok(None),
+                    Q4UploadStage::UploadKernels { mut addrs } => {
+                        match Q4Kernels::upload_step(st, &mut addrs, deadline)? {
+                            Some(q4k) => {
+                                self.q4k = Some(q4k);
+                                self.stage = Q4UploadStage::AllocSlabs;
+                            }
+                            None => {
+                                self.stage = Q4UploadStage::UploadKernels { addrs };
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Q4UploadStage::AllocSlabs => {
+                        let slabs = self.alloc_slabs(st, m)?;
+                        self.slabs = Some(slabs);
+                        self.stage = Q4UploadStage::ZeroState { off: 0 };
+                    }
+                    Q4UploadStage::ZeroState { mut off } => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        if off < slabs.state_total {
+                            let take = (slabs.state_total - off).min(Q4_ZERO_STEP_BYTES);
+                            st.zero_vram_range(slabs.state_slab_va + off as u64, take)?;
+                            off += take;
+                        }
+                        self.stage = if off >= slabs.state_total {
+                            Q4UploadStage::ZeroKv { off: 0 }
+                        } else {
+                            Q4UploadStage::ZeroState { off }
+                        };
+                    }
+                    Q4UploadStage::ZeroKv { mut off } => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        let kv_tot = slabs.kv_total as usize;
+                        if off < kv_tot {
+                            let take = (kv_tot - off).min(Q4_ZERO_STEP_BYTES);
+                            st.zero_vram_range(slabs.kv_slab_va + off as u64, take)?;
+                            off += take;
+                        }
+                        self.stage = if off >= kv_tot {
+                            Q4UploadStage::UploadBase
+                        } else {
+                            Q4UploadStage::ZeroKv { off }
+                        };
+                    }
+                    Q4UploadStage::UploadBase => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        slabs.a.rope_cos = upload_f32(st, &mut slabs.w_slab, &m.rope_cos)?;
+                        slabs.a.rope_sin = upload_f32(st, &mut slabs.w_slab, &m.rope_sin)?;
+                        slabs.a.out_hc_norm = upload_f32(st, &mut slabs.w_slab, &m.output_hc.norm)?;
+                        slabs.a.out_hc_down =
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.down.unwrap(), &mut stg.row_f32)?;
+                        slabs.a.out_hc_up =
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.up, &mut stg.row_f32)?;
+                        slabs.a.lm_head = alloc_dense_mat(&mut slabs.w_slab, m.output, self.cfg.dense_q4)?;
+                        self.stage = Q4UploadStage::UploadLmHead { r_done: 0 };
+                    }
+                    Q4UploadStage::UploadLmHead { mut r_done } => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        let lm = slabs.a.lm_head;
+                        let rows = m.output.rows;
+                        if r_done < rows {
+                            let take = (rows - r_done).min(Q4_LM_HEAD_ROW_STEP);
+                            upload_dense_mat_slice(
+                                st,
+                                m.output,
+                                lm.is_q4,
+                                lm.qs,
+                                lm.ds,
+                                0,
+                                r_done,
+                                take,
+                                stg,
+                            )?;
+                            r_done += take;
+                        }
+                        self.stage = if r_done >= rows {
+                            Q4UploadStage::UploadLayer {
+                                li: 0,
+                                sub: 0,
+                                partial: Q4LayerPartial {
+                                    hc_attn: None,
+                                    hc_ffn: None,
+                                    ple: None,
+                                    mixer: None,
+                                },
+                            }
+                        } else {
+                            Q4UploadStage::UploadLmHead { r_done }
+                        };
+                    }
+                    Q4UploadStage::UploadLayer { li, sub, mut partial } => {
+                        if li >= m.layers.len() {
+                            self.stage = if self.cfg.dflash_enabled {
+                                if let Some(loader) = DFlash2DiskLoader::start_if_needed() {
+                                    Q4UploadStage::DFlash2Disk(loader)
+                                } else {
+                                    Q4UploadStage::DFlash2Start
+                                }
+                            } else {
+                                Q4UploadStage::CacheStart
+                            };
+                        } else {
+                            let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                            let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                            let dense_q4 = self.cfg.dense_q4;
+                            let l = &m.layers[li];
+                            let c = &m.config;
+                            match sub {
+                                0 => {
+                                    partial.hc_attn = Some(HcGpu {
+                                        norm: upload_f32(st, &mut slabs.w_slab, &l.hc_attn.norm)?,
+                                        di: upload_dense_mat(
+                                            st,
+                                            &mut slabs.w_slab,
+                                            l.hc_attn.down_inject.unwrap(),
+                                            dense_q4,
+                                            stg,
+                                        )?,
+                                        up: upload_dense_mat(st, &mut slabs.w_slab, l.hc_attn.up, dense_q4, stg)?,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 1, partial };
+                                }
+                                1 => {
+                                    partial.hc_ffn = Some(HcGpu {
+                                        norm: upload_f32(st, &mut slabs.w_slab, &l.hc_ffn.norm)?,
+                                        di: upload_dense_mat(
+                                            st,
+                                            &mut slabs.w_slab,
+                                            l.hc_ffn.down_inject.unwrap(),
+                                            dense_q4,
+                                            stg,
+                                        )?,
+                                        up: upload_dense_mat(st, &mut slabs.w_slab, l.hc_ffn.up, dense_q4, stg)?,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 2, partial };
+                                }
+                                2 => {
+                                    let ple = if let Some(p) = &l.ple {
+                                        Some(PleGpu {
+                                            key: upload_dense_mat(st, &mut slabs.w_slab, p.key, dense_q4, stg)?,
+                                            val: upload_dense_mat(st, &mut slabs.w_slab, p.value, dense_q4, stg)?,
+                                            nk: upload_f32(st, &mut slabs.w_slab, &p.norm_key)?,
+                                            nq: upload_f32(st, &mut slabs.w_slab, &p.norm_query)?,
+                                            nc: upload_f32(st, &mut slabs.w_slab, &p.norm_conv)?,
+                                            conv: upload_f32(st, &mut slabs.w_slab, &p.conv1d)?,
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    partial.ple = Some(ple);
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 3, partial };
+                                }
+                                3 => {
+                                    let mixer = match &l.mixer {
+                                        Qwen4Mixer::DeltaNet(d) => MixerGpu::DeltaNet {
+                                            qkvz: upload_dense_mat(
+                                                st,
+                                                &mut slabs.w_slab,
+                                                d.qkv_gate.unwrap(),
+                                                dense_q4,
+                                                stg,
+                                            )?,
+                                            ba: upload_as_bf16(
+                                                st,
+                                                &mut slabs.w_slab,
+                                                d.beta_alpha.unwrap(),
+                                                &mut stg.row_f32,
+                                            )?,
+                                            conv: upload_f32(st, &mut slabs.w_slab, &d.conv1d)?,
+                                            dt: upload_f32(st, &mut slabs.w_slab, &d.dt_bias)?,
+                                            a: upload_f32(st, &mut slabs.w_slab, &d.ssm_a)?,
+                                            norm: upload_f32(st, &mut slabs.w_slab, &d.ssm_norm)?,
+                                            out: upload_dense_mat(st, &mut slabs.w_slab, d.ssm_out, dense_q4, stg)?,
+                                            cstate: slabs.conv_base + (l.recr_slot * c.ssm_conv_dim * 3 * 4) as u64,
+                                            sstate: slabs.state_slab_va + (l.recr_slot * 32 * 128 * 128 * 4) as u64,
+                                            save_qkvz: slabs.gdn_save_qkvz_base
+                                                + (l.recr_slot as u64) * slabs.gdn_qkvz_stride,
+                                            save_conv: slabs.gdn_save_conv_base
+                                                + (l.recr_slot as u64) * slabs.gdn_conv_stride,
+                                            save_ba: slabs.gdn_save_ba_base
+                                                + (l.recr_slot as u64) * slabs.gdn_ba_stride,
+                                        },
+                                        Qwen4Mixer::Qsa(q) => {
+                                            let kpool = c.idx_kpool.max(1);
+                                            let max_pools = (c.max_seq_len / kpool).max(1);
+                                            let idx_pool_layer_bytes = (max_pools * 128 * 2) as u64;
+                                            let slot_base = slabs.kv_slab_va
+                                                + (l.attn_slot as u64)
+                                                    * (2 * slabs.kv_layer_bytes + idx_pool_layer_bytes);
+                                            MixerGpu::Qsa {
+                                                wqkv: upload_dense_group(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    &[q.wq, q.wk, q.wv],
+                                                    dense_q4,
+                                                    stg,
+                                                )?,
+                                                wo: upload_dense_mat(st, &mut slabs.w_slab, q.wo, dense_q4, stg)?,
+                                                qn: upload_f32(st, &mut slabs.w_slab, &q.q_norm)?,
+                                                kn: upload_f32(st, &mut slabs.w_slab, &q.k_norm)?,
+                                                ik_proj: upload_as_bf16(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    q.idx_k_proj.unwrap(),
+                                                    &mut stg.row_f32,
+                                                )?,
+                                                iq_proj: upload_as_bf16(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    q.idx_q_proj.unwrap(),
+                                                    &mut stg.row_f32,
+                                                )?,
+                                                iq_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_q_norm)?,
+                                                ik_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_k_norm)?,
+                                                kc: slot_base,
+                                                vc: slot_base + slabs.kv_layer_bytes,
+                                                idx_pool: slot_base + 2 * slabs.kv_layer_bytes,
+                                                idx_acc: slabs.idx_acc_base + (l.attn_slot * 128 * 4) as u64,
+                                                save_k: slabs.idx_save_k_base
+                                                    + (l.attn_slot as u64) * slabs.idx_k_stride,
+                                            }
+                                        }
+                                    };
+                                    partial.mixer = Some(mixer);
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 4, partial };
+                                }
+                                _ => {
+                                    let router =
+                                        upload_as_bf16(st, &mut slabs.w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
+                                    let shexp_inp = upload_f32_as_bf16(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        l.ffn_gate_inp_shexp.as_ref().unwrap(),
+                                    )?;
+                                    let shexp_gu = upload_dense_group(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        &[l.ffn_gate_shexp.unwrap(), l.ffn_up_shexp.unwrap()],
+                                        dense_q4,
+                                        stg,
+                                    )?;
+                                    let shexp_d = upload_dense_mat(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        l.ffn_down_shexp.unwrap(),
+                                        false,
+                                        stg,
+                                    )?;
+                                    self.lgpus.push(LayerGpu {
+                                        hc_attn: partial.hc_attn.unwrap(),
+                                        hc_ffn: partial.hc_ffn.unwrap(),
+                                        ple: partial.ple.unwrap(),
+                                        mixer: partial.mixer.unwrap(),
+                                        router,
+                                        shexp_inp,
+                                        shexp_gu,
+                                        shexp_d,
+                                        gate_ty: l.ffn_gate_exps.ty,
+                                        up_ty: l.ffn_up_exps.ty,
+                                        down_ty: l.ffn_down_exps.ty,
+                                        has_gpu_cache: false,
+                                        tap_slot: None,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer {
+                                        li: li + 1,
+                                        sub: 0,
+                                        partial: Q4LayerPartial {
+                                            hc_attn: None,
+                                            hc_ffn: None,
+                                            ple: None,
+                                            mixer: None,
+                                        },
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    Q4UploadStage::DFlash2Disk(loader) => {
+                        self.stage = Q4UploadStage::DFlash2Disk(loader);
+                        return Ok(None);
+                    }
+                    Q4UploadStage::DFlash2Start => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        let q4k = self.q4k.expect("q4k missing");
+                        if let Some(job) = DFlash2UploadJob::start(
+                            st,
+                            m,
+                            slabs.a.lm_head,
+                            slabs.a.logits,
+                            m.config.max_seq_len,
+                            self.cfg.dflash_q4,
+                            q4k.quant_q8_rows,
+                            q4k.mm,
+                            q4k.rmsnorm_q_b,
+                            q4k.swiglu_ilv_q,
+                        ) {
+                            self.stage = Q4UploadStage::DFlash2Upload(job);
+                        } else {
+                            self.stage = Q4UploadStage::CacheStart;
+                        }
+                    }
+                    Q4UploadStage::DFlash2Upload(mut job) => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
+                        match job.step(st, m, stg, rem) {
+                            None => {
+                                self.stage = Q4UploadStage::DFlash2Upload(job);
+                                return Ok(None);
+                            }
+                            Some(Ok(df)) => {
+                                self.dflash = Some(df);
+                                self.stage = Q4UploadStage::CacheStart;
+                            }
+                            Some(Err(e)) => {
+                                kprintln!("[nvgpu-dflash2] upload failed: {}", e);
+                                self.stage = Q4UploadStage::CacheStart;
+                            }
+                        }
+                    }
+                    Q4UploadStage::CacheStart => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        slabs.stg = None;
+                        if self.dflash.is_none() {
+                            st.restore_vram_cursor(slabs.stage_vram_mark);
+                        }
+                        if let Some(ref df) = self.dflash {
+                            for (slot, &lid) in df.target_layers.iter().enumerate() {
+                                if lid < self.lgpus.len() {
+                                    self.lgpus[lid].tap_slot = Some(slot);
+                                }
+                            }
+                        }
+                        let cache_job = ExpertCacheBuildJob::start(
+                            st,
+                            m,
+                            16,
+                            self.arena_pa,
+                            self.arena_cap as u64,
+                            self.arena_gpu_va,
+                        )?;
+                        self.stage = Q4UploadStage::CacheBuild(cache_job);
+                    }
+                    Q4UploadStage::CacheBuild(mut cache_job) => {
+                        let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
+                        match cache_job.step(st, m, rem)? {
+                            None => {
+                                self.stage = Q4UploadStage::CacheBuild(cache_job);
+                                return Ok(None);
+                            }
+                            Some(mut cache) => {
+                                cache.set_tuning(
+                                    self.cfg.promote_min_freq,
+                                    self.cfg.max_promote_per_layer,
+                                    self.cfg.max_inflight_ce,
+                                );
+                                cache.set_limit_reclaim(st, self.cfg.cache_mib as u64);
+                                cache.last_ce_sem = 0;
+                                for (il, lg) in self.lgpus.iter_mut().enumerate() {
+                                    lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
+                                }
+                                self.cache = Some(cache);
+                                self.stage = Q4UploadStage::Finish;
+                            }
+                        }
+                    }
+                    Q4UploadStage::Finish => {
+                        let eng = self.finish_engine(st, m)?;
+                        self.stage = Q4UploadStage::Done;
+                        return Ok(Some(eng));
+                    }
+                }
+                if cpu::now_nanos() >= deadline {
+                    return Ok(None);
+                }
+            }
+        });
+        match res {
+            Ok(Some(eng)) => {
+                self.finished = true;
+                unsafe {
+                    ACTIVE_Q4 = Some(eng);
+                }
+                ACTIVE_FLAG.store(true, Ordering::Release);
+                Ok(UploadStep::Done(true))
+            }
+            Ok(None) => {
+                if matches!(self.stage, Q4UploadStage::Done) {
+                    Ok(UploadStep::Done(true))
+                } else {
+                    let (done, total) = self.progress();
+                    Ok(UploadStep::Pending { done, total })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
 
-        let arena_gpu_va = if arena_pa != 0 && arena_cap > 0 {
-            match st.ensure_model_arena_ro(arena_pa, arena_cap as u64) {
+    fn alloc_slabs(&mut self, st: &mut ComputeState, m: &Qwen4ExpModel<'_>) -> Result<Q4Slabs, String> {
+        let dense_q4 = self.cfg.dense_q4;
+        let q4k = self.q4k.expect("q4k uploaded before alloc_slabs");
+        let c = &m.config;
+        let dim = c.embed_dim;
+        let hc_dim = c.hc_dim;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+        let sel_stride = c.idx_top_k + kpool + 4;
+
+        let arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
+            match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap as u64) {
                 Ok(va) => {
                     kprintln!(
                         "[nvgpu-qwen4] mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
-                        arena_cap >> 20,
-                        arena_pa,
+                        self.arena_cap >> 20,
+                        self.arena_pa,
                         va
                     );
                     va
@@ -2427,6 +3065,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         } else {
             0
         };
+        self.arena_gpu_va = arena_gpu_va;
 
         let mut w_bytes: u64 = 0;
         w_bytes += f32_aligned(m.rope_cos.len()) + f32_aligned(m.rope_sin.len());
@@ -2513,12 +3152,11 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             st.vram_free_mib()
         );
 
-        let mut w_slab = VramSlab::new(st, w_bytes)?;
+        let w_slab = VramSlab::new(st, w_bytes)?;
         let (state_slab_va, _) = st.alloc_vram_mapped(state_total as u64, 2 << 20)?;
         let (kv_slab_va, _) = st.alloc_vram_mapped(kv_total, 2 << 20)?;
         let mut act = VramSlab::new(st, act_cap)?;
 
-        // Batched B=1..=8 activation & rollback-save buffers.
         let res_hc = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
         let hc_xn = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
         let hc_lo = act.alloc((MAX_BATCH * (c.hc_low_rank + HC_COUNT) * 4) as u64, 256)?;
@@ -2599,7 +3237,6 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let commit_sys = st.alloc_sys_buf(commit_bytes_cap, 4096)?;
         let commit_vram_va = act.alloc(commit_bytes_cap, 256)?;
 
-        // 288 KiB coherent sysmem handoff cluster (256B-aligned sub-buffers).
         let sys = st.alloc_sys_buf(294_912, 4096)?;
         let emb_sys = sys.slice(0, 65_536);
         let ple_sys = sys.slice(65_536, 65_536);
@@ -2608,7 +3245,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let top_idx_sys = sys.slice(262_144, 256);
         let top_w_sys = sys.slice(262_400, 256);
         let argmax_sys = sys.slice(262_656, 256);
-        let exp_desc_sys = sys.slice(266_240, 4096); // 4096 B block for up to 64 unique experts
+        let exp_desc_sys = sys.slice(266_240, 4096);
         let emb_sys_va = emb_sys.gpu_va();
         let ple_sys_va = ple_sys.gpu_va();
         let cur_sys_va = cur_sys.gpu_va();
@@ -2617,16 +3254,10 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let top_w_sys_va = top_w_sys.gpu_va();
         let argmax_sys_va = argmax_sys.gpu_va();
         let exp_desc_sys_va = exp_desc_sys.gpu_va();
-        let slot_g_sys_va = exp_desc_sys_va; // 512 B
-        let slot_u_sys_va = exp_desc_sys_va + 512; // 512 B
-        let slot_d_sys_va = exp_desc_sys_va + 1024; // 512 B
-        let slot_mask_sys_va = exp_desc_sys_va + 1536; // 512 B (up to 128 merged gate+up masks)
-        let slot_tokw_sys_va = exp_desc_sys_va + 2048; // 2048 B ([64][8] f32)
 
-        // Temporary upload staging reclaimed before ExpertVramCache fills remaining VRAM!
         let stage_vram_mark = st.vram_cursor();
-        let need_q4_stage = dense_q4 || (cfg.dflash_enabled && cfg.dflash_q4);
-        let chunk_blocks = ((st.stage_bytes.min(8 << 20)) / 34) & !3;
+        let need_q4_stage = dense_q4 || (self.cfg.dflash_enabled && self.cfg.dflash_q4);
+        let chunk_blocks = ((st.stage_bytes.min(4 << 20)) / 34) & !3;
         let (raw_va, _) = st.alloc_vram_mapped((chunk_blocks * 34) as u64, 2 << 20)?;
         let (q8_qs_va, q8_ds_va) = if need_q4_stage {
             let (q, _) = st.alloc_vram_mapped((chunk_blocks * 32) as u64, 2 << 20)?;
@@ -2637,189 +3268,42 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         };
         st.flush_tlb();
 
-        let mut stg = UploadStage {
+        let stg = UploadStage {
             raw_va,
             q8_qs_va,
             q8_ds_va,
             chunk_blocks,
             repack_q4_prog: q4k.repack_q4,
+            arena_pa: self.arena_pa,
+            arena_cap: self.arena_cap as u64,
+            arena_gpu_va,
             row_f32: Vec::with_capacity(hc_dim),
             q8_buf: Vec::new(),
         };
-
-        st.zero_vram_range(state_slab_va, state_total)?;
-        st.zero_vram_range(kv_slab_va, kv_total as usize)?;
-
-        let rope_cos = upload_f32(st, &mut w_slab, &m.rope_cos)?;
-        let rope_sin = upload_f32(st, &mut w_slab, &m.rope_sin)?;
-        let out_hc_norm = upload_f32(st, &mut w_slab, &m.output_hc.norm)?;
-        let out_hc_down = upload_as_bf16(st, &mut w_slab, m.output_hc.down.unwrap(), &mut stg.row_f32)?;
-        let out_hc_up = upload_as_bf16(st, &mut w_slab, m.output_hc.up, &mut stg.row_f32)?;
-        let lm_head = upload_dense_mat(st, &mut w_slab, m.output, dense_q4, &mut stg)?;
 
         let conv_base = state_slab_va + state_ssm_bytes;
         let ple_hist = conv_base + state_conv_bytes;
         let idx_acc_base = ple_hist + state_ple_bytes;
 
-        let mut lgpus = Vec::with_capacity(c.n_layers);
-        for (il, l) in m.layers.iter().enumerate() {
-            let hc_attn = HcGpu {
-                norm: upload_f32(st, &mut w_slab, &l.hc_attn.norm)?,
-                di: upload_dense_mat(st, &mut w_slab, l.hc_attn.down_inject.unwrap(), dense_q4, &mut stg)?,
-                up: upload_dense_mat(st, &mut w_slab, l.hc_attn.up, dense_q4, &mut stg)?,
-            };
-            let hc_ffn = HcGpu {
-                norm: upload_f32(st, &mut w_slab, &l.hc_ffn.norm)?,
-                di: upload_dense_mat(st, &mut w_slab, l.hc_ffn.down_inject.unwrap(), dense_q4, &mut stg)?,
-                up: upload_dense_mat(st, &mut w_slab, l.hc_ffn.up, dense_q4, &mut stg)?,
-            };
-            let ple = if let Some(p) = &l.ple {
-                Some(PleGpu {
-                    key: upload_dense_mat(st, &mut w_slab, p.key, dense_q4, &mut stg)?,
-                    val: upload_dense_mat(st, &mut w_slab, p.value, dense_q4, &mut stg)?,
-                    nk: upload_f32(st, &mut w_slab, &p.norm_key)?,
-                    nq: upload_f32(st, &mut w_slab, &p.norm_query)?,
-                    nc: upload_f32(st, &mut w_slab, &p.norm_conv)?,
-                    conv: upload_f32(st, &mut w_slab, &p.conv1d)?,
-                })
-            } else {
-                None
-            };
-            let mixer = match &l.mixer {
-                Qwen4Mixer::DeltaNet(d) => MixerGpu::DeltaNet {
-                    qkvz: upload_dense_mat(st, &mut w_slab, d.qkv_gate.unwrap(), dense_q4, &mut stg)?,
-                    ba: upload_as_bf16(st, &mut w_slab, d.beta_alpha.unwrap(), &mut stg.row_f32)?,
-                    conv: upload_f32(st, &mut w_slab, &d.conv1d)?,
-                    dt: upload_f32(st, &mut w_slab, &d.dt_bias)?,
-                    a: upload_f32(st, &mut w_slab, &d.ssm_a)?,
-                    norm: upload_f32(st, &mut w_slab, &d.ssm_norm)?,
-                    out: upload_dense_mat(st, &mut w_slab, d.ssm_out, dense_q4, &mut stg)?,
-                    cstate: conv_base + (l.recr_slot * c.ssm_conv_dim * 3 * 4) as u64,
-                    sstate: state_slab_va + (l.recr_slot * 32 * 128 * 128 * 4) as u64,
-                    save_qkvz: gdn_save_qkvz_base + (l.recr_slot as u64) * gdn_qkvz_stride,
-                    save_conv: gdn_save_conv_base + (l.recr_slot as u64) * gdn_conv_stride,
-                    save_ba: gdn_save_ba_base + (l.recr_slot as u64) * gdn_ba_stride,
-                },
-                Qwen4Mixer::Qsa(q) => {
-                    let slot_base =
-                        kv_slab_va + (l.attn_slot as u64) * (2 * kv_layer_bytes + idx_pool_layer_bytes);
-                    MixerGpu::Qsa {
-                        wqkv: upload_dense_group(st, &mut w_slab, &[q.wq, q.wk, q.wv], dense_q4, &mut stg)?,
-                        wo: upload_dense_mat(st, &mut w_slab, q.wo, dense_q4, &mut stg)?,
-                        qn: upload_f32(st, &mut w_slab, &q.q_norm)?,
-                        kn: upload_f32(st, &mut w_slab, &q.k_norm)?,
-                        ik_proj: upload_as_bf16(st, &mut w_slab, q.idx_k_proj.unwrap(), &mut stg.row_f32)?,
-                        iq_proj: upload_as_bf16(st, &mut w_slab, q.idx_q_proj.unwrap(), &mut stg.row_f32)?,
-                        iq_norm: upload_f32(st, &mut w_slab, &q.idx_q_norm)?,
-                        ik_norm: upload_f32(st, &mut w_slab, &q.idx_k_norm)?,
-                        kc: slot_base,
-                        vc: slot_base + kv_layer_bytes,
-                        idx_pool: slot_base + 2 * kv_layer_bytes,
-                        idx_acc: idx_acc_base + (l.attn_slot * 128 * 4) as u64,
-                        save_k: idx_save_k_base + (l.attn_slot as u64) * idx_k_stride,
-                    }
-                }
-            };
-            let router = upload_as_bf16(st, &mut w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
-            let shexp_inp = upload_f32_as_bf16(st, &mut w_slab, l.ffn_gate_inp_shexp.as_ref().unwrap())?;
-            let shexp_gu = upload_dense_group(
-                st,
-                &mut w_slab,
-                &[l.ffn_gate_shexp.unwrap(), l.ffn_up_shexp.unwrap()],
-                dense_q4,
-                &mut stg,
-            )?;
-            let shexp_d = upload_dense_mat(st, &mut w_slab, l.ffn_down_shexp.unwrap(), false, &mut stg)?;
-            lgpus.push(LayerGpu {
-                hc_attn,
-                hc_ffn,
-                ple,
-                mixer,
-                router,
-                shexp_inp,
-                shexp_gu,
-                shexp_d,
-                gate_ty: l.ffn_gate_exps.ty,
-                up_ty: l.ffn_up_exps.ty,
-                down_ty: l.ffn_down_exps.ty,
-                has_gpu_cache: false,
-                tap_slot: None,
-            });
-            if (il + 1) % 4 == 0 {
-                crate::fb::pump_live_mid_inference();
-            }
-        }
-
-        // Upload companion DFlash2 drafter while upload staging is alive; reclaim staging after!
-        // Note: allocate DFlash2 right after staging, so move staging reclaim cleanly after both?
-        // Actually reuse `stg` for DFlash2, then keep DFlash2 permanently allocated in VRAM
-        // (staging was only 8-16 MiB and gets bypassed only if DFlash2 loaded!).
-        // Better: load DFlash2 BEFORE reclaiming staging (only 8 MiB gap when dense=Q8_0, 16 MiB when Q4_0).
-        let dflash = if cfg.dflash_enabled {
-            NvGpuDFlash2::try_load(
-                st,
-                m,
-                lm_head,
-                logits,
-                max_seq,
-                cfg.dflash_q4,
-                &mut stg,
-                q4k.quant_q8_rows,
-                q4k.mm,
-                q4k.rmsnorm_q_b,
-                q4k.swiglu_ilv_q,
-            )
-        } else {
-            None
-        };
-        drop(stg);
-        if dflash.is_none() {
-            st.restore_vram_cursor(stage_vram_mark);
-        }
-        if let Some(ref df) = dflash {
-            for (slot, &lid) in df.target_layers.iter().enumerate() {
-                if lid < lgpus.len() {
-                    lgpus[lid].tap_slot = Some(slot);
-                }
-            }
-        }
-
-        let mut cache = ExpertVramCache::build(
-            st,
-            m,
-            16,
-            arena_pa,
-            arena_cap as u64,
-            arena_gpu_va,
-        )?;
-        cache.set_tuning(cfg.promote_min_freq, cfg.max_promote_per_layer, cfg.max_inflight_ce);
-        cache.set_limit_reclaim(st, cfg.cache_mib as u64);
-        cache.last_ce_sem = 0;
-        for (il, lg) in lgpus.iter_mut().enumerate() {
-            lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
-        }
-
-        let sem_va = st.compute_sem_va();
-        let mut eng = NvGpuQwen4 {
-            n_layers: c.n_layers,
-            dense_q4,
-            embed_dim: dim,
-            hc_dim,
-            hc_low_rank: c.hc_low_rank,
-            ssm_conv_dim: c.ssm_conv_dim,
-            ssm_d_inner: c.ssm_d_inner,
-            vocab_size: vocab,
-            max_seq_len: max_seq,
-            max_pools,
-            sel_stride,
-            idx_top_k: c.idx_top_k,
-            idx_kpool: kpool,
-            rms_eps: c.rms_norm_eps,
-            upload_ms: 0,
-            vram_used_mib: st.vram_used_mib(),
-            q4k,
-            sem_va,
-            lgpus,
+        Ok(Q4Slabs {
+            w_slab,
+            state_slab_va,
+            state_total,
+            kv_slab_va,
+            kv_total,
+            kv_layer_bytes,
+            conv_base,
+            idx_acc_base,
+            gdn_save_qkvz_base,
+            gdn_save_conv_base,
+            gdn_save_ba_base,
+            gdn_qkvz_stride,
+            gdn_conv_stride,
+            gdn_ba_stride,
+            idx_save_k_base,
+            idx_k_stride,
+            stage_vram_mark,
+            stg: Some(stg),
             a: ActAddrs {
                 res_hc,
                 hc_xn,
@@ -2853,12 +3337,12 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 act_dsum,
                 tap_va,
                 logits,
-                rope_cos,
-                rope_sin,
-                out_hc_norm,
-                out_hc_down,
-                out_hc_up,
-                lm_head,
+                rope_cos: 0,
+                rope_sin: 0,
+                out_hc_norm: 0,
+                out_hc_down: 0,
+                out_hc_up: 0,
+                lm_head: DenseMat { qs: 0, ds: 0, is_q4: dense_q4 },
                 emb_sys_va,
                 ple_sys_va,
                 cur_sys_va,
@@ -2866,39 +3350,19 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 top_idx_sys_va,
                 top_w_sys_va,
                 argmax_sys_va,
-                slot_g_sys_va,
-                slot_u_sys_va,
-                slot_d_sys_va,
-                slot_mask_sys_va,
-                slot_tokw_sys_va,
+                slot_g_sys_va: exp_desc_sys_va,
+                slot_u_sys_va: exp_desc_sys_va + 512,
+                slot_d_sys_va: exp_desc_sys_va + 1024,
+                slot_mask_sys_va: exp_desc_sys_va + 1536,
+                slot_tokw_sys_va: exp_desc_sys_va + 2048,
             },
-            cache,
-            dflash,
-            mtp: m.mtp.as_ref().map(|_| MtpRuntime::new(m)),
-            prof: Qwen4Prof::default(),
-            state_slab_va,
-            state_slab_bytes: state_total,
-            token_history: Vec::with_capacity(max_seq.min(256)),
-            ple_hist_pos: 0,
-            pending_pos0: 0,
-            pending_hpos: 0,
-            pending_btok: 0,
-            graph_cap,
-            graph_lru_tick: 0,
             graphs,
             ts_sys,
             ts_cap,
-            qmd_prof_batches: 0,
-            qmd_prof_tokens: 0,
-            qmd_prof_stats: Vec::with_capacity(48),
             commit_sys,
             commit_vram_va,
             commit_cap,
-            commit_built: false,
-            commit_last_slot: 0,
-            commit_ple_hpos_off: None,
-            commit_ku_offs: Vec::with_capacity(64),
-            commit_qsa_offs: Vec::with_capacity(c.n_attn_layers),
+            graph_cap,
             emb_sys,
             ple_sys,
             cur_sys,
@@ -2907,21 +3371,91 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             top_w_sys,
             argmax_sys,
             exp_desc_sys,
+        })
+    }
+
+    fn finish_engine(&mut self, st: &mut ComputeState, m: &Qwen4ExpModel<'_>) -> Result<NvGpuQwen4, String> {
+        let c = &m.config;
+        let dim = c.embed_dim;
+        let hc_dim = c.hc_dim;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+        let sel_stride = c.idx_top_k + kpool + 4;
+        let slabs = self.slabs.take().expect("q4 slabs missing in finish");
+        let q4k = self.q4k.expect("q4k missing in finish");
+        let cache = self.cache.take().expect("q4 cache missing in finish");
+        let sem_va = st.compute_sem_va();
+        let mut eng = NvGpuQwen4 {
+            n_layers: c.n_layers,
+            dense_q4: self.cfg.dense_q4,
+            embed_dim: dim,
+            hc_dim,
+            hc_low_rank: c.hc_low_rank,
+            ssm_conv_dim: c.ssm_conv_dim,
+            ssm_d_inner: c.ssm_d_inner,
+            vocab_size: vocab,
+            max_seq_len: max_seq,
+            max_pools,
+            sel_stride,
+            idx_top_k: c.idx_top_k,
+            idx_kpool: kpool,
+            rms_eps: c.rms_norm_eps,
+            upload_ms: 0,
+            vram_used_mib: st.vram_used_mib(),
+            q4k,
+            sem_va,
+            lgpus: core::mem::take(&mut self.lgpus),
+            a: slabs.a,
+            cache,
+            dflash: self.dflash.take(),
+            mtp: m.mtp.as_ref().map(|_| MtpRuntime::new(m)),
+            prof: Qwen4Prof::default(),
+            state_slab_va: slabs.state_slab_va,
+            state_slab_bytes: slabs.state_total,
+            token_history: Vec::with_capacity(max_seq.min(256)),
+            ple_hist_pos: 0,
+            pending_pos0: 0,
+            pending_hpos: 0,
+            pending_btok: 0,
+            graph_cap: slabs.graph_cap,
+            graph_lru_tick: 0,
+            graphs: slabs.graphs,
+            ts_sys: slabs.ts_sys,
+            ts_cap: slabs.ts_cap,
+            qmd_prof_batches: 0,
+            qmd_prof_tokens: 0,
+            qmd_prof_stats: Vec::with_capacity(48),
+            commit_sys: slabs.commit_sys,
+            commit_vram_va: slabs.commit_vram_va,
+            commit_cap: slabs.commit_cap,
+            commit_built: false,
+            commit_last_slot: 0,
+            commit_ple_hpos_off: None,
+            commit_ku_offs: Vec::with_capacity(64),
+            commit_qsa_offs: Vec::with_capacity(c.n_attn_layers),
+            emb_sys: slabs.emb_sys,
+            ple_sys: slabs.ple_sys,
+            cur_sys: slabs.cur_sys,
+            moe_out_sys: slabs.moe_out_sys,
+            top_idx_sys: slabs.top_idx_sys,
+            top_w_sys: slabs.top_w_sys,
+            argmax_sys: slabs.argmax_sys,
+            exp_desc_sys: slabs.exp_desc_sys,
             patch_copies: Vec::with_capacity(224),
             moe_scratch: Qwen4MoeScratch::new(dim, c.ff_exp, c.n_experts_used),
             grouped_scratch: Qwen4GroupedMoeScratch::new(dim, c.ff_exp, crate::smp::online_cores().max(1)),
             cur_host: vec![0.0; MAX_BATCH * dim],
             moe_host: vec![0.0; MAX_BATCH * dim],
         };
-
-        // Pre-arm B=1 with logits for immediate parity check.
         eng.select_graph(st, 1, true, HeadMode::All, false)?;
         eng.prof.rebuilds = 0;
-        eng.upload_ms = (cpu::now_nanos() - t0) / 1_000_000;
+        eng.upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
         kprintln!(
             "[nvgpu-qwen4] READY in {}ms: dense={} {} cached exp slots ({} MiB) dflash2={} ctx={} {}MiB VRAM used ({}MiB free)",
             eng.upload_ms,
-            if dense_q4 { "Q4_0" } else { "Q8_0" },
+            if self.cfg.dense_q4 { "Q4_0" } else { "Q8_0" },
             eng.cache.stats.total_slots,
             eng.cache.stats.total_mib,
             eng.dflash.is_some(),
@@ -2930,13 +3464,29 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             st.vram_free_mib()
         );
         Ok(eng)
-    })?;
-
-    unsafe {
-        ACTIVE_Q4 = Some(engine);
     }
-    ACTIVE_FLAG.store(true, Ordering::Release);
-    Ok(true)
+}
+
+impl Drop for Qwen4UploadJob {
+    fn drop(&mut self) {
+        // Drop any DFlash2 disk streamer before clearing GPU state.
+        self.stage = Q4UploadStage::Done;
+        if self.allocated && !self.finished {
+            let _ = nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                st.reset_model_arena();
+                Ok(())
+            });
+        }
+    }
+}
+
+pub fn begin_upload(m: &Qwen4ExpModel<'_>) -> Result<Option<Qwen4UploadJob>, String> {
+    unload_active();
+    if !nvgpu_exec::is_llm_compute_ready() {
+        return Ok(None);
+    }
+    Qwen4UploadJob::start(m)
 }
 
 #[inline]

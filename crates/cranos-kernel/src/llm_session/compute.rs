@@ -1,7 +1,7 @@
 //! Each model owns one cache. An upload gets a fresh cache, even if the
 //! previous device disappeared and came back between two inference steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Compute {
+pub(crate) enum Compute {
     Gpu,
     CpuOnly,
     Unavailable,

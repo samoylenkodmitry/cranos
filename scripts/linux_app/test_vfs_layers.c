@@ -204,7 +204,8 @@ static int start(int layers) {
 static void stop(void) {
     int status = 0;
     (void)umount(g_seen);
-    assert(!g_one_writer || umount(in(g_files, "home")) == 0);
+    /* A home below an overlay has no write cache. */
+    assert((umount(in(g_files, "home")) == 0) == (g_one_writer && getenv(VFS_LAYERS_ENV) == NULL));
     assert(umount(g_files) == 0);
     /* This process is the parent of the daemon now. */
     assert(waitpid(-1, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -377,7 +378,7 @@ static void test_write_cache(int own_times) {
     for (int i = 0; i < 4; ++i) {
         SAME(in(g_files, "home/movie"), i == 0 ? "pic" : TEXTS[i - 1]);
         write_file(on_disk("/home/movie"), TEXTS[i]);
-        usleep(i < 2 ? VFS_FRESH_US + 5000 : 1100000);
+        usleep(i < 2 ? 0 : 1100000);
         fd = open(in(g_files, "home/movie"), O_RDONLY);
         char text[64] = "";
         assert(fd >= 0 && read(fd, text, sizeof(text)) == (ssize_t)strlen(TEXTS[i]) && close(fd) == 0);
@@ -415,7 +416,7 @@ static void put_settings_back(void) {
     for (int i = 0; i < 2; ++i) write_setting(SETTINGS[i], g_settings[i]);
 }
 
-/* The same steps again with the write cache for the home. */
+/* The same steps again for a home with one writer. */
 static void clean_folders(void) {
     char command[256];
     snprintf(command, sizeof(command), "rm -rf '%s' '%s'/*", on_disk("/home"), g_image);

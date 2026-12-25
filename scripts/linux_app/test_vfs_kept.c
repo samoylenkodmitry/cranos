@@ -419,7 +419,8 @@ static void linux_hears_of_changes_by_others(void) {
     assert(set_file(node, FATTR_MTIME, 0, second) == 0 && g_calls == calls);
     open_node(node);
     release(node);
-    assert(g_calls == calls && look(g_home, "note") == node);
+    /* The open came without a search, so it asked the disk. The release sent nothing. */
+    assert(g_calls == calls + 1 && look(g_home, "note") == node);
     assert(set_file(node, FATTR_MTIME, 0, second - 9) == 0 && time_of("/home/note") == second - 9);
     assert(write_node(node, "one") == 0 && set_file(node, FATTR_SIZE | FATTR_MTIME, 3, second - 8) == 0);
     assert(time_of("/home/note") == second - 8 && look(g_home, "note") == node);
@@ -439,12 +440,14 @@ static void linux_hears_of_changes_by_others(void) {
 
     /* Linux opens a file by its number for a second. An open some time after the search asks the disk. */
     struct fuse_open_in wish = {.flags = O_RDONLY};
-    usleep(VFS_FRESH_US + 5000);
+    next = look(g_home, "note");
     calls = g_calls;
     open_node(next);
     release(next);
+    assert(g_calls == calls);
+    open_node(next);
+    release(next);
     assert(g_calls == calls + 1);
-    usleep(VFS_FRESH_US + 5000);
     put("/home/note", "short");
     assert(ask(FUSE_OPEN, next, &wish, sizeof(wish), NULL, 0) == -ESTALE);
     uint64_t before = next;

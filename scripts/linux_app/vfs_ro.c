@@ -639,8 +639,8 @@ typedef struct {
     /* A write came after the last time from Linux. The disk gave the file this time then, or 0. */
     int wrote;
     uint32_t wrote_at;
-    /* The bridge knew the size and the time of the file on the disk at this moment. */
-    int64_t checked_us;
+    /* The bridge told Linux the size and the time at this moment. The first open after it sets 0. */
+    int64_t looked_us;
     /* Somebody else changed the file. The next search for its name gets a new number. Linux only gives this
      * one back. */
     int old;
@@ -765,9 +765,9 @@ static int vfs_state_grow(VfsState *st, size_t cap) {
 /* Linux has each change on the disk after 90 s. `unsaved_files.rs` has the same number. */
 #define VFS_WRITTEN_AFTER 900u
 
-/* An open mostly follows the search for its name at once. After a longer time the bridge looks at the disk again. */
+/* An open mostly follows the search for its name at once. A later open must look at the disk again. */
 #ifndef VFS_FRESH_US
-#define VFS_FRESH_US 20000
+#define VFS_FRESH_US 2000
 #endif
 
 /* Notes the last change for this file. */
@@ -900,7 +900,7 @@ static int64_t clock_us(void) {
 
 /* Linux has these facts of a file from now on. */
 static void node_seen(VfsInode *node) {
-    node->checked_us = clock_us();
+    node->looked_us = clock_us();
     node->seen_size = node->size;
     node->seen_mtime = node->mtime;
     node->seen_mtime_ns = 0;
@@ -1783,13 +1783,14 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         /* Linux keeps a name for a second. When somebody else changed the file meanwhile, an open would read the
          * new text with the old size and fill the rest with zeros. This error makes Linux look for the name again. */
-        if (st->cached && node->opens == 0 && clock_us() - node->checked_us > VFS_FRESH_US) {
+        int64_t looked_us = node->looked_us;
+        node->looked_us = 0;
+        if (st->cached && node->opens == 0 && clock_us() - looked_us > VFS_FRESH_US) {
             uint64_t size = 0;
             uint32_t flags = 0, mode = 0, mtime = 0;
             int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0, &size, &flags, &mode, &mtime,
                                  NULL, 0, NULL);
             if (err == 0) {
-                node->checked_us = clock_us();
                 inode_renew(st, node->path, (flags & (VFS_FLAG_IS_DIR | VFS_FLAG_IS_SYMLINK)) == 0, size, mtime);
             }
             if (err == -ENOENT || node->old) {
@@ -2484,6 +2485,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         if (is_file) {
             child->created = 1;
             node_changed(child);
+            node_seen(child);
         }
         struct fuse_entry_out out;
         memset(&out, 0, sizeof(out));
@@ -2645,7 +2647,9 @@ static void write_setting(const char *path, const char *text) {
  * for a home in an image. It sends it before the end of a close or an fsync. Returns the open device or -1. */
 static int mount_cached_home(const char *place) {
     uint32_t flags = 0;
-    if (vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, "/home", NULL, 0, NULL, &flags, NULL, NULL, NULL, 0,
+    /* Overlayfs keeps the number of a file that it knows. A new number would end in an error for the program. */
+    if (getenv(VFS_LAYERS_ENV) != NULL ||
+        vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, "/home", NULL, 0, NULL, &flags, NULL, NULL, NULL, 0,
                    NULL) != 0 ||
         (flags & VFS_FLAG_ONE_WRITER) == 0 || (mkdir(place, 0700) != 0 && errno != EEXIST)) {
         return -1;

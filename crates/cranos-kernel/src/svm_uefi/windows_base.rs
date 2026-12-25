@@ -6,8 +6,13 @@
 //! early copy still has work of the start before it, and each container repeats this work. So CranOS prepares
 //! Windows again when no Windows program is open. The new copy takes the place of the early one. A click ends
 //! this second preparation and opens from the early copy.
+//!
+//! The quiet copy also goes to the disk, see [`super::stored::disk`]. After the next power-on CranOS reads it
+//! from there, and no Windows starts.
 
 use super::*;
+
+type Load = Pin<Box<dyn Future<Output = Result<(), Missing>> + Send>>;
 
 const LOOK_NS: u64 = 250_000_000;
 /// The desktop and the programs of a person start first.
@@ -31,6 +36,9 @@ struct Base {
     refused: bool,
     /// The last preparation stood still.
     stood_still: bool,
+    /// The disk had its turn, and it gave no copy. CranOS prepares Windows now.
+    disk_asked: bool,
+    next_load_ns: u64,
     empty_since_ns: Option<u64>,
     /// Why Windows programs cannot open.
     problem: String,
@@ -44,9 +52,18 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     ended: None,
     refused: false,
     stood_still: false,
+    disk_asked: false,
+    next_load_ns: 0,
     empty_since_ns: None,
     problem: String::new(),
 });
+
+/// The copy on its way from the disk.
+static LOAD: SpinMutex<Option<Load>> = SpinMutex::new(None);
+
+pub(super) fn is_loading() -> bool {
+    LOAD.lock().is_some()
+}
 
 /// What a person can know about the Windows of all programs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +89,7 @@ pub fn state() -> State {
     if stored::is_there() {
         return State::Ready;
     }
-    if is_preparing() {
+    if is_preparing() || is_loading() {
         return State::Prepares;
     }
     match &BASE.lock().problem {
@@ -116,7 +133,35 @@ pub(super) fn ended(role: Role, result: Result<(), String>) {
     BASE.lock().ended = Some((role, result));
 }
 
+/// Goes on with the copy from the disk.
+fn step_load() {
+    // The load looks at the programs that wait and at the memory, so it runs without a lock.
+    let Some(mut load) = LOAD.lock().take() else { return };
+    let Poll::Ready(result) = load.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        *LOAD.lock() = Some(load);
+        return;
+    };
+    let mut base = BASE.lock();
+    base.next_look_ns = 0;
+    let Err(why) = result else { return };
+    kprintln!("[windows-base] no Windows from the disk: {}", why.text());
+    match why {
+        Missing::NoCopy => {}
+        Missing::Useless(_) | Missing::Unfit => _ = stored::forget(),
+        // The copy on the disk is good. Nobody waits, so it can come later.
+        Missing::NotNow(_) if base.wanted.is_none() => {
+            base.disk_asked = false;
+            base.next_load_ns = cpu::now_nanos() + EMPTY_NS;
+        }
+        Missing::NotNow(_) => {}
+    }
+}
+
 pub fn poll() {
+    step_load();
+    if is_loading() {
+        return;
+    }
     let now = cpu::now_nanos();
     let mut base = BASE.lock();
     if now < base.next_look_ns {
@@ -125,6 +170,12 @@ pub fn poll() {
     base.next_look_ns = now + LOOK_NS;
     if base.next_try_ns == 0 && base.wanted.is_none() {
         base.next_try_ns = now + FIRST_NS;
+    }
+    stored::disk::save();
+    if stored::is_there() {
+        base.disk_asked = false;
+        // A program can need the memory of the copy. Its start comes before the next load.
+        base.next_load_ns = now + FIRST_NS;
     }
     if is_running() {
         let role = *UEFI_ROLE.lock();
@@ -145,6 +196,21 @@ pub fn poll() {
         (true, None) => crate::win_agent_host::drop_waiting("no Windows 11 VM is currently running"),
         (false, Some(_)) => base.wanted = None,
         _ => {}
+    }
+    if !stored::is_there() && !base.disk_asked && crate::store_key::is_there() {
+        // The programs of the person come first after a power-on.
+        if base.wanted.is_none() && (now < base.next_load_ns || !crate::vm_snapshot_store::prefetch_is_done()) {
+            return;
+        }
+        let last = base.wanted.clone().or_else(|| base.last.clone());
+        match last.or_else(crate::app_registry::first_windows_container) {
+            Some(container) => {
+                base.disk_asked = true;
+                *LOAD.lock() = Some(Box::pin(stored::disk::load(preparation(&container))));
+            }
+            None => base.next_load_ns = now + FIRST_NS,
+        }
+        return;
     }
     let next = match &base.wanted {
         Some(container) if stored::is_there() => container.clone(),

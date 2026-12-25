@@ -165,7 +165,7 @@ flowchart TD
 | State | Lifetime | Linux implementation |
 | --- | --- | --- |
 | Container | One app owns a dedicated instance or a group shares an instance. The profile supplies its image and permissions. | [`ContainerProfile` and `AppRecord`](../crates/cranos-runtime/src/app_model.rs) |
-| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). The Windows guest uses [one copy in the RAM](windows.md#the-stored-windows). |
+| Common stored system | One booted Linux serves every Linux app. One booted Windows serves every Windows app. The copy survives power-off on the NVMe disk. A launch forks it and attaches the app image, the home and the file grants to the new instance. | The managed Linux guest uses [`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs). The Windows guest uses [`base:@windows`](windows.md#the-stored-windows). |
 | Prepared program | CranOS starts a program before a person opens it and keeps its memory. The first click continues it. | [`prepare.rs`](../crates/cranos-kernel/src/prepare.rs) |
 | Kept program | A saved session contains the app and its container together. One restore can make the guest ready and resume the app. | [`app:<key>`](../crates/cranos-kernel/src/vm_snapshot_host.rs) |
 
@@ -238,9 +238,11 @@ The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot 
 | The common Linux checkpoint removes the kernel boot. Each fork still has to attach devices and prepare the display. The disk read can delay an early click. The store needs free space to survive power-off. | 3, 4 | 112 |
 | CranOS prepares a program before the click only after an install through CranOS or a first start by a person. It skips programs with granted folders, a headset or a graphics card of their own. Such a first start took about 0.6 s for a calculator and 3.6 s for Wine Notepad in the emulator. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
-| CranOS prepares Windows 11 again after each power-on, because the copy lies only in the RAM. A click before the end of this work waits. The changes of a container are gone after its last program closes. Only one Windows container runs at a time. | 3, 4, 5 | 102 |
+| A click on a Windows program waits while CranOS has no stored Windows. This happens after an update of CranOS or after a start of the installed Windows. The changes of a container are gone after its last program closes. Only one Windows container runs at a time. | 3, 4, 5 | 102 |
+| With a password for CranOS the stored Windows lies only in the RAM. CranOS then prepares it again after each power-on. | 3, 4 | 110 |
 | Apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |
-| The store currently holds unencrypted app memory. | 5 | 110 |
+| The store holds the memory of apps without encryption. The homes have no encryption either. | 5 | 110 |
+| The key of the stored Windows lies in a variable of the firmware. A person with the drive alone cannot read this Windows. A person with the whole computer can start another system and read the key. A TPM could give the key only to an unchanged CranOS. | 5 | 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
 | A closed program keeps its [graphics card](../crates/cranos-kernel/src/gpu_bridge/parking.rs) only until the graphics service ends. CranOS wakes it before a restart and asks it to close. After a power cut it starts new. CranOS does not see yet that the memory of the card becomes short. | 5, 9 | 111 |
@@ -371,7 +373,7 @@ flowchart LR
   - `EFI/cranos/LOCK.KEY` holds a salt and the result of PBKDF2 with HMAC-SHA256. One check takes about 0.3 seconds. `LOCKTRY.DAT` counts the wrong attempts before each check, so a restart gives no new attempt. When the disk does not take the number, the check begins 30 seconds after the key. A power cut then gives no fast attempts, and a bad disk does not lock the person out. After five wrong attempts the wait grows from 30 seconds to 15 minutes.
   - A damaged password file uses its copy `LOCK.BAK`. Without a good copy the computer stays locked. The person starts another system and removes `LOCK.KEY`.
   - The display can turn off after 2 to 30 minutes without a key or a movement of the mouse. This is a black picture with the lowest brightness. The desktop locks then. Sound, a full screen program and an active headset keep the display on. CranOS cannot recognize a film without sound in a window, so a new installation has this setting on **Never**. Programs, installs and copies of memory go on behind the black picture. The first key or click only turns the display on. The [boot test](../scripts/test_idle_boot.py) closes a program behind it.
-  - The password does not encrypt the disk. Another system on this computer can read the files.
+  - The password does not encrypt the disk. Another system on this computer can read the files and the saved memory of programs.
   - The [boot test](../scripts/test_lock_boot.py) presses real keys in QEMU.
 
 ## 9. Crate & Module Map

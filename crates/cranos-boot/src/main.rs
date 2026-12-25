@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod board_key;
 mod elf;
 mod paging;
 mod pci;
@@ -13,6 +14,7 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use cranos_boot_info::bad_memory::{self, BadPages};
+use cranos_boot_info::board_key::{BoardKey, RETIRE_FILE, Retired};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
     PixelFormat, UefiBootEntry, slots::{FirmwareRandom, HibernateLocation},
@@ -325,6 +327,9 @@ struct EspConfig {
     static_mask: [u8; 4],
     static_gw: [u8; 4],
     static_dns: [u8; 4],
+    /// The keys of the board that a person retired. Each drive can name one.
+    retired_keys: [Retired; 4],
+    retired_count: usize,
 }
 
 fn parse_ipv4_ascii(s: &str) -> Option<[u8; 4]> {
@@ -450,6 +455,8 @@ fn load_esp_config_and_model(
         static_mask: [255, 255, 255, 0],
         static_gw: [0; 4],
         static_dns: [0; 4],
+        retired_keys: [[0; 24]; 4],
+        retired_count: 0,
     };
     let mut model: Option<LoadedModel> = None;
 
@@ -485,6 +492,13 @@ fn load_esp_config_and_model(
 
         hold_bad_pages(bs, st, root, modules, held);
         let cranos_dir = open_file_ro(root, "\\EFI\\cranos");
+
+        if let Some(dir) = cranos_dir
+            && let Some(file) = cfg.retired_keys.get_mut(cfg.retired_count)
+            && read_dir_small_file(dir, RETIRE_FILE, file) == file.len()
+        {
+            cfg.retired_count += 1;
+        }
 
         if !cfg.vnc_disabled
             && let Some(dir) = cranos_dir
@@ -889,6 +903,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         collect_ventoy_os_param(bs, st);
     let hibernate_location = hibernate_location(st);
     let firmware_random = firmware_random(bs);
+    let board_key = board_key::obtain(bs, st, &esp_cfg.retired_keys[..esp_cfg.retired_count]);
     use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
     let device = slot_ab::boot_device(bs, image_handle);
     let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();
@@ -1145,13 +1160,16 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             ventoy_img_loc_len,
             ventoy_img_loc_addr,
         };
-        (boot_info_phys as *mut BootInfoV2).write(BootInfoV2 {
+        let boot_info = boot_info_phys as *mut BootInfoV2;
+        boot_info.write(BootInfoV2 {
             prefix,
             update,
             esp_guid,
             hibernate_location,
             firmware_random,
+            board_key: BoardKey::NONE,
         });
+        board_key.move_to(&mut (*boot_info).board_key);
     }
 
     enable_sse_avx();

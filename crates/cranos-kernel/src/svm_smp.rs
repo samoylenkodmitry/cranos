@@ -1834,10 +1834,7 @@ impl VcpuExecContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VcpuSliceResult {
     Preempted,
-    Halted {
-        deadline_tsc: Option<u64>,
-        poll_1ms: bool,
-    },
+    Halted { deadline_tsc: Option<u64> },
     Exited,
 }
 
@@ -1878,10 +1875,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         vc.waiting_pooled_vfs = false;
                         return VcpuSliceResult::Exited;
                     }
-                    return VcpuSliceResult::Halted {
-                        deadline_tsc: None,
-                        poll_1ms: false,
-                    };
+                    return VcpuSliceResult::Halted { deadline_tsc: None };
                 }
                 PooledVfsResume::Aborted => {
                     vc.waiting_pooled_vfs = false;
@@ -2221,10 +2215,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             (None, true) => Some(check_now.saturating_add(cycles_1ms)),
                             (d, false) => d,
                         };
-                        slice_result = VcpuSliceResult::Halted {
-                            deadline_tsc,
-                            poll_1ms: need_1ms_poll,
-                        };
+                        slice_result = VcpuSliceResult::Halted { deadline_tsc };
                         break;
                     }
                     let poll_budget = halt_poll.poll_cycles();
@@ -2302,10 +2293,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             (None, true) => Some(after_now.saturating_add(cycles_1ms)),
                             (d, false) => d,
                         };
-                        slice_result = VcpuSliceResult::Halted {
-                            deadline_tsc,
-                            poll_1ms: need_1ms_poll,
-                        };
+                        slice_result = VcpuSliceResult::Halted { deadline_tsc };
                         break;
                     }
                     let block_start = core::arch::x86_64::_rdtsc();
@@ -3355,10 +3343,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                                 direct_vfs::Direct::Desktop => {
                                                     waiting_pooled_vfs = true;
                                                     crate::smp::wake_bsp();
-                                                    slice_result = VcpuSliceResult::Halted {
-                                                        deadline_tsc: None,
-                                                        poll_1ms: false,
-                                                    };
+                                                    slice_result = VcpuSliceResult::Halted { deadline_tsc: None };
                                                     break;
                                                 }
                                                 direct_vfs::Direct::Ended => {
@@ -3368,10 +3353,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                             }
                                         }
                                         PooledVfsSubmit::BusyYield => {
-                                            slice_result = VcpuSliceResult::Halted {
-                                                deadline_tsc: None,
-                                                poll_1ms: false,
-                                            };
+                                            slice_result = VcpuSliceResult::Halted { deadline_tsc: None };
                                             break;
                                         }
                                         PooledVfsSubmit::Aborted => {

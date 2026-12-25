@@ -2,14 +2,16 @@
 """Zero-dependency host CLI for operating bare-metal CranOS rescue nodes over LAN."""
 
 import argparse
+import http.client
+import io
 import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 
 
 class CranosClient:
@@ -17,30 +19,162 @@ class CranosClient:
         self.host, self.port = host, port
         self.base = f"http://{host}:{port}"
         self.token = token or os.environ.get("CRANOS_TOKEN") or ""
+        self._lock = threading.Lock()
+        self._idle: list[tuple[http.client.HTTPConnection, float]] = []
+        self.connect_count = 0
+        self.requests_sent = 0
 
-    def _headers(self, extra: dict | None = None) -> dict:
+    def close(self) -> None:
+        with self._lock:
+            conns, self._idle = self._idle, []
+        for conn, _ in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _headers(self, extra: dict | None = None, *, keep_alive: bool = True) -> dict:
         h = dict(extra or {})
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
+        if not any(k.lower() == "connection" for k in h):
+            h["Connection"] = "keep-alive" if keep_alive else "close"
         return h
 
-    def get(self, path: str, timeout: int = 20) -> tuple[bytes, dict]:
-        req = urllib.request.Request(self.base + path, headers=self._headers())
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read(), dict(r.headers)
+    def _acquire(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        picked = None
+        with self._lock:
+            while self._idle:
+                conn, idle_since = self._idle.pop()
+                if now - idle_since <= 15.0:
+                    picked = conn
+                    break
+                stale.append(conn)
+            if picked is None:
+                self.connect_count += 1
+        for conn in stale:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if picked is not None:
+            picked.timeout = timeout
+            sock = getattr(picked, "sock", None)
+            if sock is not None:
+                sock.settimeout(timeout)
+            return picked, True
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout), False
+
+    def _release(self, conn: http.client.HTTPConnection) -> None:
+        drop = None
+        with self._lock:
+            if len(self._idle) < 4:
+                self._idle.append((conn, time.monotonic()))
+            else:
+                drop = conn
+        if drop is not None:
+            try:
+                drop.close()
+            except OSError:
+                pass
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        extra_headers: dict | None = None,
+        timeout: float = 20,
+    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
+        # Only idempotent GET requests reuse pooled keep-alive sockets or retry a
+        # dropped pooled connection. Mutating requests (POST, DELETE, ...) always
+        # open a fresh connection and never retry automatically, so a lost reply
+        # after the server executed a write never duplicates side effects.
+        is_get = method.upper() == "GET"
+        headers = self._headers(extra_headers, keep_alive=is_get)
+        wants_close = any(
+            k.lower() == "connection" and "close" in str(v).lower()
+            for k, v in headers.items()
+        )
+        for attempt in range(2 if is_get else 1):
+            if attempt == 0 and is_get and not wants_close:
+                conn, reused = self._acquire(timeout)
+            else:
+                with self._lock:
+                    self.connect_count += 1
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+                reused = False
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status, reason, msg = resp.status, resp.reason, resp.headers
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                keep = (
+                    is_get
+                    and not wants_close
+                    and not bool(getattr(resp, "will_close", False))
+                    and "close" not in conn_hdr
+                )
+                if keep:
+                    self._release(conn)
+                else:
+                    conn.close()
+                with self._lock:
+                    self.requests_sent += 1
+                return status, reason, msg, raw
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ) as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if is_get and reused and attempt == 0:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except http.client.HTTPException as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise urllib.error.URLError(exc) from exc
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+        raise urllib.error.URLError("HTTP request retry exhausted")
+
+    def get(
+        self,
+        path: str,
+        timeout: int = 20,
+        headers: dict | None = None,
+    ) -> tuple[bytes, dict]:
+        status, reason, msg, raw = self._request("GET", path, extra_headers=headers, timeout=timeout)
+        if status >= 400:
+            raise urllib.error.HTTPError(self.base + path, status, reason, msg, io.BytesIO(raw))
+        return raw, dict(msg.items())
 
     def post_json(self, path: str, obj: dict, timeout: int = 30) -> tuple[int, str]:
-        req = urllib.request.Request(
-            self.base + path,
-            data=json.dumps(obj).encode("utf-8"),
-            headers=self._headers({"Content-Type": "application/json"}),
-            method="POST",
+        data = json.dumps(obj).encode("utf-8")
+        status, _, _, raw = self._request(
+            "POST",
+            path,
+            body=data,
+            extra_headers={"Content-Type": "application/json"},
+            timeout=timeout,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.status, r.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", errors="replace")
+        return status, raw.decode("utf-8", errors="replace")
 
     def end_session(self, path: str, payload: dict, seconds: float = 90) -> dict:
         """Restart the computer with /reboot or turn it off with /poweroff.
@@ -67,9 +201,10 @@ class CranosClient:
 
     def delete(self, path: str, payload=None, timeout: int = 20) -> bytes:
         data = None if payload is None else json.dumps(payload).encode()
-        req = urllib.request.Request(self.base + path, data=data, headers=self._headers(), method="DELETE")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
+        status, reason, msg, raw = self._request("DELETE", path, body=data, timeout=timeout)
+        if status >= 400:
+            raise urllib.error.HTTPError(self.base + path, status, reason, msg, io.BytesIO(raw))
+        return raw
 
     def pull_file(self, remote_path: str, local_out: str, chunk_bytes: int = 1024 * 1024) -> int:
         enc = urllib.parse.quote(remote_path, safe="/:")

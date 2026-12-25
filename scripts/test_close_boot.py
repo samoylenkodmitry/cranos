@@ -106,12 +106,19 @@ def exercise(client, log_path, capture):
     assert titles() == before, (before, titles())
     print("PASS a closed program comes back with all its windows", flush=True)
 
-    # 2. "Quit" ends the program in order and forgets its memory.
+    # 2. "Quit" ends the program in order and forgets its memory. This also holds for a start at once,
+    # while the old run still ends.
+    quit_menu()
+    wait_windows(d, "the end of all windows", lambda ws: not ws)
+    old, session = session, start_entry(d, THREE)
+    wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
+    assert titles() == fresh, titles()
+    ends(old)
+    assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
     quit_menu()
     ends(session)
-    assert not saved() and not panel("anyway"), (saved(), panel("anyway"))
     session = start_entry(d, THREE)
-    wait_windows(d, "three new windows", lambda ws: len(ws) == 3)
+    wait_windows(d, "three new windows again", lambda ws: len(ws) == 3)
     assert titles() == fresh, titles()
     quit_menu()
     ends(session)

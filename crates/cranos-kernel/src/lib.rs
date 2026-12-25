@@ -5979,6 +5979,9 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                        continue;
+                    }
                     if !temporary
                         && let Some(idx) = entry
                         && let Some(binding) = live_window::running_binding_for_app(idx)
@@ -6003,6 +6006,8 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         s.actions.push(UiAction::FocusV2Window(window));
                         s.notify();
+                    } else if live_window::open_after_quit(idx, false) {
+                        continue;
                     } else if let Some(binding) = live_window::running_binding_for_app(idx)
                         && live_window::focus_live_surface(binding)
                     {

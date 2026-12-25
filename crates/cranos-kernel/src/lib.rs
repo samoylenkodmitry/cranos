@@ -36,6 +36,7 @@ mod keyboard;
 mod local_time;
 mod compiler_differential;
 mod compose_rt;
+mod config_backup_policy;
 mod container_mount_policy;
 mod container_net_firewall;
 mod core_tls;

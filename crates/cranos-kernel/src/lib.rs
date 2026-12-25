@@ -67,6 +67,7 @@ mod idt;
 mod i2c_hid;
 mod input;
 mod guest_requests;
+mod guest_room;
 mod intents;
 mod links;
 mod documents;
@@ -6365,6 +6366,11 @@ fn kernel_main(
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
                 UiAction::CloseEnded(panel) => ended_programs::close(panel),
+                UiAction::QuitClosed(name) => session_end::delete_memory(&name),
+                UiAction::OpenAgain(panel) if ended_programs::shows_programs(panel) => {
+                    ended_programs::close(panel);
+                    open_containers(&mut ui, &shared);
+                }
                 UiAction::OpenAgain(panel) => {
                     if let Err(why) = ended_programs::open_again(panel) {
                         zygote_bridge::set_notice(why);

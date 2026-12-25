@@ -253,7 +253,7 @@ fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'
 }
 
 fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
-    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
+    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or(cranos_runtime::guest_room::TOO_MANY)
 }
 
 /// So many programs can start now.

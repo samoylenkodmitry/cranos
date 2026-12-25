@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use cranos_runtime::ended_program::{End, Notice, Panel, Panels, is_clean};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed};
+use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed, memory_refusal};
 
 use crate::sync::SpinMutex;
 use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
@@ -26,6 +26,27 @@ struct Waiting {
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
 /// The panels of [`WAITING`] have the numbers from here on. A panel of [`PANELS`] never has one.
 const WAITING_ID: u64 = 1 << 63;
+
+/// The last program that did not start, because the memory belongs to the open programs.
+static REFUSED: SpinMutex<Option<Shown>> = SpinMutex::new(None);
+const REFUSED_ID: u64 = 1 << 62;
+
+/// Shows a panel in place of this message when it is a refusal because of the memory.
+pub fn refused(message: &str) -> bool {
+    let Some((title, text)) = memory_refusal(message) else { return false };
+    *REFUSED.lock() = Some(Shown { id: REFUSED_ID, title, text, button: Some("Show Open Programs") });
+    true
+}
+
+/// A program started, so the old refusal says nothing any more.
+pub fn forget_refusal() {
+    REFUSED.lock().take();
+}
+
+/// The button of this panel shows the open programs.
+pub const fn shows_programs(id: u64) -> bool {
+    id == REFUSED_ID
+}
 
 /// The question of a guest for memory. It leaves the desktop when the guest goes on or ends.
 pub struct MemoryQuestion(Binding);
@@ -53,7 +74,7 @@ pub struct Shown {
     pub id: u64,
     pub title: String,
     pub text: String,
-    /// The button that starts the program.
+    /// The button that starts the program, or that helps in another way.
     pub button: Option<&'static str>,
 }
 
@@ -72,10 +93,12 @@ pub fn panels() -> Vec<Shown> {
         text: "The memory is full. Close another program and it goes on. If you end it, its changes that are not saved are lost.".into(),
         button: Some("End It"),
     }));
+    panels.extend(REFUSED.lock().clone());
     panels
 }
 
 pub fn close(id: u64) {
+    REFUSED.lock().take_if(|refused| refused.id == id);
     PANELS.lock().take(id);
     WAITING.lock().iter_mut().filter(|one| waiting_id(one.guest) == id).for_each(|one| one.seen = true);
 }

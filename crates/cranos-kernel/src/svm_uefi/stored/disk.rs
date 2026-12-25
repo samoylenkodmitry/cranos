@@ -159,10 +159,11 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
         if !fits {
             return Err(Missing::Unfit);
         }
+        let need = crate::guest_room::with_reserves(bytes + room);
         if urgent() {
-            crate::vm_snapshot_host::make_room("", bytes + room).await;
+            crate::vm_snapshot_host::make_room(&[], need).await;
         }
-        crate::vm_snapshot_host::has_room(bytes + room).map_err(|_| FULL)
+        crate::vm_snapshot_host::has_room(need).map_err(|_| FULL)
     };
     let copy = Arc::new(put_together(system::load(WINDOWS, check, urgent).await?).await?);
     kprintln!("[uefi] the stored guest came from the disk: {}", copy.describe());

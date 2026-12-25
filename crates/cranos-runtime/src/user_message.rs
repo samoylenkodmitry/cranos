@@ -11,6 +11,8 @@
 use alloc::format;
 use alloc::string::String;
 
+use crate::guest_room::TAKES_ALL;
+
 /// Maximum character count kept by `live_window::Lease::failed` for desktop closed notices.
 pub const MAX_TOAST_CHARS: usize = 115;
 
@@ -31,7 +33,7 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let exit_code = parse_exit_status(&lower);
 
     let msg = if stripped.starts_with(MEMORY_NEED) {
-        format!("{name} cannot start: {stripped}. Close another program.")
+        format!("{name} cannot start: {stripped}. Quit another program.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if lower.contains("windows was not shut down") {
@@ -40,7 +42,7 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
     } else if lower.contains("windows ended before it was ready") {
         format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
-    } else if lower.contains("other programs use the memory") {
+    } else if has_no_memory(&lower) {
         format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
@@ -70,6 +72,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} could not open its saved files. Check storage in Settings or start temporarily.")
     } else if is_slots_busy(&lower) {
         format!("{name} cannot start: too many programs are open. Close another program and retry.")
+    } else if lower.contains(TAKES_ALL) {
+        format!("{name} cannot start: the window of a build or of another computer is open. Close it first.")
     } else if lower.contains("client limit") {
         format!("{name} cannot start: too many programs use the graphics card. Close one and try again.")
     } else if lower.contains("startup budget") || lower.contains("without a frame") {
@@ -132,18 +136,26 @@ pub fn stick_not_opened(raw_reason: &str) -> &'static str {
     }
 }
 
-/// The reason when CranOS starts nothing, because the program would have too little memory later. It has
-/// both sizes. [`app_launch_failure`] keeps this text for the person.
-pub fn not_enough_memory(need: u64, free: u64) -> String {
-    let size = |mib: u64, round: u64| match mib {
-        0..1024 => format!("{mib} MB"),
-        _ => format!("{}.{} GB", (mib + round) * 10 / 1024 / 10, (mib + round) * 10 / 1024 % 10),
-    };
-    // The larger number never looks like the smaller one.
-    format!("{MEMORY_NEED}{} of memory and {} is free", size(need.div_ceil(1 << 20), 102), size(free >> 20, 0))
+/// The reason when CranOS starts nothing, because a program would have too little memory later. It has
+/// the size that is missing. [`app_launch_failure`] keeps this text for the person.
+pub fn memory_is_missing(bytes: u64) -> String {
+    // The person never closes too little because of the rounding.
+    match bytes.div_ceil(1 << 20) {
+        mib @ 0..1024 => format!("{MEMORY_NEED}{mib} MB more memory"),
+        mib => format!("{MEMORY_NEED}{}.{} GB more memory", (mib + 102) * 10 / 1024 / 10, (mib + 102) * 10 / 1024 % 10),
+    }
 }
 
 const MEMORY_NEED: &str = "it needs ";
+
+/// The title and the text of the panel for a refusal because of the memory. `message` comes from
+/// [`app_launch_failure`] or [`did_not_start`]. Each other message has no panel.
+pub fn memory_refusal(message: &str) -> Option<(String, String)> {
+    let (title, reason) = message.split_once(": ")?;
+    let size = reason.strip_prefix(MEMORY_NEED)?.split_once(" more memory")?.0;
+    let text = format!("It needs {size} more memory. Quit a program that you do not use and start it again.");
+    Some((title.into(), text))
+}
 
 /// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
 pub fn did_not_start(app_label: &str, reason: &str) -> String {
@@ -503,8 +515,13 @@ fn is_storage_unavailable(lower: &str) -> bool {
         || lower.contains("home write failed")
 }
 
+fn has_no_memory(lower: &str) -> bool {
+    ["other programs use the memory", "control pages failed", "arena ram"].iter().any(|reason| lower.contains(reason))
+}
+
 fn is_slots_busy(lower: &str) -> bool {
     lower.contains("too many programs")
+        || lower.contains("no free guest slot")
         || lower.contains("smp pool slots")
         || lower.contains("control page slots")
         || (lower.contains("already running") && lower.contains("slot"))

@@ -3246,6 +3246,19 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
     WINDOWS.lock()
 }
 
+impl Windows {
+    /// `shares`: the new guest accepts other guests beside it. Nobody sees a `hidden` one.
+    fn place(&self, shares: bool, hidden: bool) -> Result<(), &'static str> {
+        let alone = !hidden && self.items.iter().any(|w| !w.is_app_window() || !shares);
+        cranos_runtime::guest_room::window_place(self.items.len() + self.hidden.len(), crate::tools::APP_SLOTS, alone)
+    }
+}
+
+/// Tells before the start of a guest if its window can open now.
+pub fn place_for_guest() -> Result<(), &'static str> {
+    windows().place(true, false)
+}
+
 impl Window {
     fn is_app_window(&self) -> bool {
         self.app.is_some() || self.shared_title.is_some()
@@ -3735,12 +3748,7 @@ impl Lease {
             hidden,
         } = spec;
         let mut slots = windows();
-        let is_multi = app.is_some() || shared_title.is_some();
-        if (!hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi))
-            || slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS
-        {
-            return Err("guest window busy");
-        }
+        slots.place(app.is_some() || shared_title.is_some(), hidden)?;
         if saved
             && let Some(candidate) = app
             && {
@@ -5081,7 +5089,16 @@ pub fn GuestView(
     let entries = catalog();
     let sessions = running
         .iter()
-        .map(|&(index, surface, saved)| Session { index, surface, saved, from })
+        .map(|&(index, surface, saved)| {
+            let programs = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
+            let programs = programs.map_or_else(Vec::new, |id| crate::zygote_bridge::programs_of(&entries, id));
+            let names: Vec<_> = programs.into_iter().map(|(_, name, _)| name).collect();
+            let name = match names.is_empty() {
+                true => entries.get(index).map_or_else(|| "Linux".into(), |entry| entry.label.clone()),
+                false => names.join(", "),
+            };
+            Session { index, name, surface, saved, from }
+        })
         .collect();
     let free = running.len() < crate::tools::APP_SLOTS;
     let containers = entries
@@ -5109,5 +5126,6 @@ pub fn GuestView(
         .collect();
     let names = entries.iter().map(|entry| entry.label.clone()).collect();
     let loaded_percent = crate::vm_snapshot_store::load_percent();
-    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, containers }, scroll, shared);
+    let closed = crate::vm_snapshot_host::closed_in_ram();
+    ContainersView(ContainersState { busy, loaded_percent, free, names, sessions, closed, containers }, scroll, shared);
 }

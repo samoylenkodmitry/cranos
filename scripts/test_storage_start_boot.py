@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The storage service starts before the first click of a person (#415 point 104).
+"""The storage service starts before the first click of a person (#415 point 128).
 
 click    The disk has the prepared Linux from the boot before, as on each later day. A program with a folder
          home opens at the first click. The service is ready without a click. The test prints the time to the

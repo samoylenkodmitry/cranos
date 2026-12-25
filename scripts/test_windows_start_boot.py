@@ -263,14 +263,19 @@ def close_program(guest: Guest) -> None:
     while not any(focused()):
         assert time.monotonic() < end, "the window of the program has no focus"
         time.sleep(0.02)
-    before = guest.call("/vm/uefi/status")["win_agent"]["events_sent"]
-    guest.call("/input", {"type": "key", "code": "F4", "alt": True})
-    end = time.monotonic() + 30
-    while (agent := guest.call("/vm/uefi/status")["win_agent"])["mapped_windows"]:
-        assert time.monotonic() < end, (
-            f"the program did not close, it got {agent['events_sent'] - before} events, focus: {focused()}")
-        time.sleep(0.2)
-    wait_ended(guest, 120)
+    # Windows can lose a key that comes right after the first picture (point 124 of #415). A person
+    # presses it again.
+    for lost in range(4):
+        before = guest.call("/vm/uefi/status")["win_agent"]["events_sent"]
+        guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+        end = time.monotonic() + 8
+        while (agent := guest.call("/vm/uefi/status")["win_agent"])["mapped_windows"] and time.monotonic() < end:
+            time.sleep(0.2)
+        if not agent["mapped_windows"]:
+            wait_ended(guest, 120)
+            return
+        say(f"Alt+F4 number {lost + 1} was lost, Windows got {agent['events_sent'] - before} events, focus: {focused()}")
+    raise AssertionError("the program did not close")
 
 
 def prepares(state: dict) -> bool:

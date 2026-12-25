@@ -117,6 +117,29 @@ enum InflightCpuKind {
     },
 }
 
+enum InflightGpuKind {
+    Prefill {
+        slice_end: usize,
+        total: usize,
+        kv_base: usize,
+        is_tool: bool,
+        pos0: usize,
+        slice_len: usize,
+        greedy_only: bool,
+        is_final_slice: bool,
+    },
+    DecodeSingle {
+        tok: u32,
+        pos: usize,
+        tool_ready: bool,
+        greedy_only: bool,
+    },
+    DecodeSpecVerify {
+        base_pos: usize,
+        greedy_only: bool,
+    },
+}
+
 enum CpuTeamReady {
     Ready,
     Pending,
@@ -330,6 +353,7 @@ pub struct LlmSession {
     state: Option<Box<InferenceState>>,
     cpu_team: Option<LlmCpuTeam>,
     inflight_kind: Option<InflightCpuKind>,
+    inflight_gpu: Option<InflightGpuKind>,
     cpu_reclaim: Option<CpuApReclaim>,
     cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
@@ -489,6 +513,7 @@ impl LlmSession {
             state: Some(state),
             cpu_team: None,
             inflight_kind: None,
+            inflight_gpu: None,
             cpu_reclaim: None,
             cancelling: None,
             bg_gpu_reupload: None,
@@ -987,7 +1012,19 @@ impl LlmSession {
         }
     }
 
+    fn abort_inflight_gpu(&mut self) {
+        let had = self.inflight_gpu.take().is_some();
+        if crate::nvgpu_qwen4::abort_active_batch() && had {
+            if let Some(st) = self.state.as_deref_mut() {
+                st.reset();
+            }
+            self.kv_tokens.clear();
+            self.metrics.kv_pos = 0;
+        }
+    }
+
     fn reclaim_any_job(&mut self) {
+        self.abort_inflight_gpu();
         self.cpu_reclaim = None;
         self.inflight_kind = None;
         if let Some(team) = self.cpu_team.take()
@@ -1063,6 +1100,7 @@ impl LlmSession {
 
     pub fn stop(&mut self) {
         crate::nvgpu_exec::set_compute_boost(false);
+        self.abort_inflight_gpu();
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         self.retire_cpu_team_nonblocking();
@@ -1912,6 +1950,7 @@ impl LlmSession {
         preserve_next: Option<u32>,
         from_prefill: bool,
     ) -> StepResult {
+        self.inflight_gpu = None;
         crate::nvgpu_llm::detach_active_for_async_unload();
         if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
             self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
@@ -1989,6 +2028,9 @@ impl LlmSession {
                 }
             };
         }
+        if let Some(kind) = self.inflight_gpu.take() {
+            return self.advance_inflight_gpu(kind, String::new());
+        }
         if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
             let receipt = self.pending_build.take().unwrap();
             if let Some((invocation, result)) = tools::take_completed_build(receipt) {
@@ -2057,7 +2099,12 @@ impl LlmSession {
                     && crate::nvgpu_qwen4::is_active()
                     && self.model.qwen4exp().is_some()
                 {
-                    let slice = &self.prompt.tokens[self.prompt.cursor..slice_end];
+                    let rem = total.saturating_sub(self.prompt.cursor);
+                    let plan = crate::vram_arbiter::plan_inference_chunk(rem.min(batch_limit));
+                    let chunk_len = plan.chunk_tokens.clamp(1, rem.min(batch_limit));
+                    let gpu_slice_end = self.prompt.cursor + chunk_len;
+                    let gpu_is_final = gpu_slice_end >= total;
+                    let slice = &self.prompt.tokens[self.prompt.cursor..gpu_slice_end];
                     let pos0 = self.state_pos();
                     let win_cap = crate::nvgpu_qwen4::dflash_win_cap();
                     let inject_skip = if win_cap == 0 {
@@ -2068,50 +2115,47 @@ impl LlmSession {
                             .saturating_sub(self.prompt.cursor)
                             .min(slice.len())
                     };
-                    let greedy_only = is_final_slice && self.use_greedy_sampling();
-                    let bmode = if is_final_slice {
+                    let greedy_only = gpu_is_final && self.use_greedy_sampling();
+                    let bmode = if gpu_is_final {
                         crate::nvgpu_qwen4::BatchLogitsMode::Last
                     } else {
                         crate::nvgpu_qwen4::BatchLogitsMode::None
                     };
-                    let mut greedy = [0u32; 8];
                     self.gpu_greedy_tok = None;
                     let q4 = self.model.qwen4exp().unwrap();
-                    let state = self.state.as_deref_mut().expect("llm state missing");
-                    let logits_dst = if is_final_slice && !greedy_only {
-                        Some(state.logits.as_mut_slice())
-                    } else {
-                        None
-                    };
-                    let res = match crate::nvgpu_qwen4::forward_batch(
+                    if let Err(e) = crate::nvgpu_qwen4::begin_forward_batch(
                         q4,
                         slice,
                         pos0,
                         bmode,
                         true,
                         inject_skip,
-                        logits_dst,
-                        &mut greedy,
-                        &self.decode_runner,
                     ) {
-                        Ok(()) => {
-                            if greedy_only {
-                                self.gpu_greedy_tok = Some(greedy[0]);
-                            }
-                            state.set_pos(pos0 + slice.len());
-                            Ok(())
+                        kprintln!("[nvgpu-qwen4] prefill begin_forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.waiting_busy_cores = false;
+                            return self.recover_lost_shared_gpu(String::new(), None, true);
                         }
-                        Err(e) => {
-                            kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
-                            if crate::nvgpu_exec::is_shared_compute_lost() {
-                                self.waiting_busy_cores = false;
-                                return self.recover_lost_shared_gpu(String::new(), None, true);
-                            }
-                            Err("nvgpu-qwen4 prefill failed")
-                        }
+                        self.waiting_busy_cores = false;
+                        return self.finish_prefill_slice(
+                            gpu_slice_end,
+                            total,
+                            kv_base,
+                            is_tool,
+                            Err("nvgpu-qwen4 prefill failed"),
+                        );
+                    }
+                    let kind = InflightGpuKind::Prefill {
+                        slice_end: gpu_slice_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                        pos0,
+                        slice_len: slice.len(),
+                        greedy_only,
+                        is_final_slice: gpu_is_final,
                     };
-                    self.waiting_busy_cores = false;
-                    return self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res);
+                    return self.advance_inflight_gpu(kind, String::new());
                 }
 
                 if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
@@ -2287,25 +2331,16 @@ impl LlmSession {
                     if !greedy_only && self.qwen4_spec_logits.len() < b_tok * vocab {
                         self.qwen4_spec_logits.resize(b_tok * vocab, 0.0);
                     }
-                    let logits_dst = if greedy_only {
-                        None
-                    } else {
-                        Some(&mut self.qwen4_spec_logits[..b_tok * vocab])
-                    };
-                    let mut greedy_out = [0u32; 8];
                     let q4 = self.model.qwen4exp().unwrap();
-                    if let Err(e) = crate::nvgpu_qwen4::forward_batch(
+                    if let Err(e) = crate::nvgpu_qwen4::begin_forward_batch(
                         q4,
                         &self.verify_batch,
                         base_pos,
                         bmode,
                         false,
                         0,
-                        logits_dst,
-                        &mut greedy_out,
-                        &self.decode_runner,
                     ) {
-                        kprintln!("[nvgpu-qwen4] verify forward_batch error: {}", e);
+                        kprintln!("[nvgpu-qwen4] verify begin_forward_batch error: {}", e);
                         if crate::nvgpu_exec::is_shared_compute_lost() {
                             self.kv_tokens.push(tok);
                             return self.recover_lost_shared_gpu(piece, None, false);
@@ -2316,156 +2351,13 @@ impl LlmSession {
                         r.finished = true;
                         return r;
                     }
-
-                    let mut accepted = 0usize;
-                    let mut final_next = 0u32;
-                    let mut hit_stop = false;
-                    let mut hit_tool = false;
-                    for i in 0..self.draft_buf.len() {
-                        let target_tok = if greedy_only {
-                            greedy_out[i]
-                        } else if self.use_greedy_sampling() {
-                            self.sampler
-                                .sample_greedy(&self.qwen4_spec_logits[i * vocab..(i + 1) * vocab])
-                        } else {
-                            self.sampler.sample(
-                                &mut self.qwen4_spec_logits[i * vocab..(i + 1) * vocab],
-                                &self.generated_tokens,
-                            )
-                        };
-                        if target_tok == self.draft_buf[i] {
-                            accepted += 1;
-                            if self.model.tokenizer.is_stop_token(target_tok) {
-                                hit_stop = true;
-                                final_next = target_tok;
-                                break;
-                            }
-                            self.generated_tokens.push(target_tok);
-                            self.metrics.tokens_generated = self.generated_tokens.len();
-                            self.metrics.total_tokens_ever += 1;
-                            if self.consume_generated_token(target_tok, &mut piece) {
-                                hit_tool = true;
-                                break;
-                            }
-                        } else {
-                            final_next = target_tok;
-                            break;
-                        }
-                    }
-
-                    if !hit_stop && !hit_tool && accepted == self.draft_buf.len() {
-                        let last = self.draft_buf.len();
-                        final_next = if greedy_only {
-                            greedy_out[last]
-                        } else if self.use_greedy_sampling() {
-                            self.sampler.sample_greedy(
-                                &self.qwen4_spec_logits[last * vocab..(last + 1) * vocab],
-                            )
-                        } else {
-                            self.sampler.sample(
-                                &mut self.qwen4_spec_logits[last * vocab..(last + 1) * vocab],
-                                &self.generated_tokens,
-                            )
-                        };
-                    }
-
-                    if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
-                        kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
-                        if crate::nvgpu_exec::is_shared_compute_lost() {
-                            self.kv_tokens
-                                .extend_from_slice(&self.verify_batch[..accepted + 1]);
-                            let preserve = (!hit_stop && !hit_tool).then_some(final_next);
-                            return self.recover_lost_shared_gpu(piece, preserve, false);
-                        }
-                        self.finish_generation();
-                        let mut r = StepResult::empty();
-                        r.piece = if piece.is_empty() { None } else { Some(piece) };
-                        r.finished = true;
-                        return r;
-                    }
-                    self.state_mut().set_pos(base_pos + accepted + 1);
-                    self.kv_tokens
-                        .extend_from_slice(&self.verify_batch[..accepted + 1]);
-                    self.metrics.kv_pos = self.state_pos();
-                    self.metrics.spec_drafted += self.draft_buf.len() as u64;
-                    self.metrics.spec_accepted += accepted as u64;
-                    self.metrics.spec_accept_pct = if self.metrics.spec_drafted > 0 {
-                        ((self.metrics.spec_accepted * 100) / self.metrics.spec_drafted) as u32
-                    } else {
-                        0
-                    };
-                    // Adaptive DFlash2 draft depth with two-level hysteresis to avoid wasted
-                    // routed MoE experts on low-acceptance code while keeping k=7 on math/edits.
-                    self.df2_win_drafted += self.draft_buf.len() as u32;
-                    self.df2_win_accepted += accepted as u32;
-                    if crate::nvgpu_qwen4::dflash_adaptive() {
-                        if self.df2_win_drafted >= 20 {
-                            let acc = self.df2_win_accepted;
-                            let dft = self.df2_win_drafted;
-                            if acc * 5 < dft {
-                                self.df2_cooldown = 12;
-                                self.df2_dyn_draft = 4;
-                            } else if acc * 100 < dft * 35 {
-                                self.df2_dyn_draft = 4;
-                            } else if acc * 100 >= dft * 45 {
-                                self.df2_dyn_draft = 0;
-                            }
-                            self.df2_win_drafted = 0;
-                            self.df2_win_accepted = 0;
-                        }
-                    } else if self.df2_win_drafted >= 28 {
-                        if self.df2_win_accepted * 4 < self.df2_win_drafted {
-                            self.df2_cooldown = 16;
-                        }
-                        self.df2_win_drafted = 0;
-                        self.df2_win_accepted = 0;
-                    }
-
-                    match cranos_runtime::tool_completion::resolve_speculative_tool_step(
-                        hit_tool,
-                        accepted,
-                        final_next,
-                        &mut (&mut *self, &mut piece),
-                        |(sess, piece)| sess.dispatch_pending_tool(piece),
-                        |(sess, _), idx| {
-                            if greedy_only {
-                                greedy_out[idx]
-                            } else if sess.use_greedy_sampling() {
-                                sess.sampler.sample_greedy(
-                                    &sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab],
-                                )
-                            } else {
-                                sess.sampler.sample(
-                                    &mut sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab],
-                                    &sess.generated_tokens,
-                                )
-                            }
+                    return self.advance_inflight_gpu(
+                        InflightGpuKind::DecodeSpecVerify {
+                            base_pos,
+                            greedy_only,
                         },
-                    ) {
-                        cranos_runtime::tool_completion::SpeculativeToolStep::Return(res) => {
-                            return res;
-                        }
-                        cranos_runtime::tool_completion::SpeculativeToolStep::Continue(tok) => {
-                            final_next = tok;
-                        }
-                    }
-
-                    self.next_token = final_next;
-                    if hit_stop || self.generated_tokens.len() >= self.max_gen_tokens {
-                        if hit_stop
-                            && self.pending_tool_call.is_some()
-                            && let Some(res) = self.dispatch_pending_tool(&mut piece)
-                        {
-                            return res;
-                        }
-                        self.hit_length =
-                            !hit_stop && self.generated_tokens.len() >= self.max_gen_tokens;
-                        self.finish_generation();
-                        let mut r = StepResult::empty();
-                        r.piece = if piece.is_empty() { None } else { Some(piece) };
-                        r.finished = true;
-                        return r;
-                    }
+                        piece,
+                    );
                 } else {
                     self.verify_batch.clear();
                     self.verify_batch.push(tok);
@@ -2494,11 +2386,6 @@ impl LlmSession {
                     );
                     return self.finish_spec_verify(base_pos, piece, res);
                 }
-
-                self.update_live_metrics();
-                let mut r = StepResult::empty();
-                r.piece = if piece.is_empty() { None } else { Some(piece) };
-                r
             }
         }
     }
@@ -2558,8 +2445,347 @@ impl LlmSession {
         StepResult::empty()
     }
 
+    fn advance_inflight_gpu(&mut self, kind: InflightGpuKind, piece: String) -> StepResult {
+        let Some(q4) = self.model.qwen4exp() else {
+            self.abort_inflight_gpu();
+            self.waiting_busy_cores = false;
+            return StepResult::empty();
+        };
+        let budget_ns = crate::vram_arbiter::gpu_step_budget_ns();
+        let vocab = self.model.config.vocab_size;
+        let b_tok_spec = self.verify_batch.len();
+        let step_res = match &kind {
+            InflightGpuKind::Prefill {
+                is_final_slice,
+                greedy_only,
+                ..
+            } => {
+                let state = self.state.as_deref_mut().expect("llm state missing");
+                let logits_dst = if *is_final_slice && !*greedy_only {
+                    Some(state.logits.as_mut_slice())
+                } else {
+                    None
+                };
+                crate::nvgpu_qwen4::step_forward_batch(q4, logits_dst, budget_ns)
+            }
+            InflightGpuKind::DecodeSingle { greedy_only, .. } => {
+                let state = self.state.as_deref_mut().expect("llm state missing");
+                let logits_dst = if !*greedy_only {
+                    Some(state.logits.as_mut_slice())
+                } else {
+                    None
+                };
+                crate::nvgpu_qwen4::step_forward_batch(q4, logits_dst, budget_ns)
+            }
+            InflightGpuKind::DecodeSpecVerify { greedy_only, .. } => {
+                let logits_dst = if *greedy_only {
+                    None
+                } else {
+                    Some(&mut self.qwen4_spec_logits[..b_tok_spec * vocab])
+                };
+                crate::nvgpu_qwen4::step_forward_batch(q4, logits_dst, budget_ns)
+            }
+        };
+
+        match step_res {
+            Ok(crate::nvgpu_qwen4::ForwardStep::Pending) => {
+                self.inflight_gpu = Some(kind);
+                self.waiting_busy_cores = false;
+                StepResult {
+                    piece: if piece.is_empty() { None } else { Some(piece) },
+                    finished: false,
+                }
+            }
+            Ok(crate::nvgpu_qwen4::ForwardStep::Done(greedy_out)) => {
+                self.waiting_busy_cores = false;
+                match kind {
+                    InflightGpuKind::Prefill {
+                        slice_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                        pos0,
+                        slice_len,
+                        greedy_only,
+                        ..
+                    } => {
+                        if greedy_only {
+                            self.gpu_greedy_tok = Some(greedy_out[0]);
+                        }
+                        self.state_mut().set_pos(pos0 + slice_len);
+                        self.finish_prefill_slice(slice_end, total, kv_base, is_tool, Ok(()))
+                    }
+                    InflightGpuKind::DecodeSingle {
+                        tok,
+                        pos,
+                        tool_ready,
+                        greedy_only,
+                    } => {
+                        if greedy_only {
+                            self.gpu_greedy_tok = Some(greedy_out[0]);
+                        }
+                        self.state_mut().set_pos(pos + 1);
+                        self.finish_decode_single(tok, tool_ready, piece, Ok(()))
+                    }
+                    InflightGpuKind::DecodeSpecVerify {
+                        base_pos,
+                        greedy_only,
+                    } => self.finish_qwen4_spec_verify(base_pos, greedy_only, greedy_out, piece),
+                }
+            }
+            Err(e) => {
+                self.waiting_busy_cores = false;
+                match kind {
+                    InflightGpuKind::Prefill {
+                        slice_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                        ..
+                    } => {
+                        kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            return self.recover_lost_shared_gpu(String::new(), None, true);
+                        }
+                        self.finish_prefill_slice(
+                            slice_end,
+                            total,
+                            kv_base,
+                            is_tool,
+                            Err("nvgpu-qwen4 prefill failed"),
+                        )
+                    }
+                    InflightGpuKind::DecodeSingle {
+                        tok, tool_ready, ..
+                    } => {
+                        kprintln!("[nvgpu-qwen4] decode forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens.push(tok);
+                            return self.recover_lost_shared_gpu(piece, None, false);
+                        }
+                        self.finish_decode_single(tok, tool_ready, piece, Err("gpu forward failed"))
+                    }
+                    InflightGpuKind::DecodeSpecVerify { .. } => {
+                        kprintln!("[nvgpu-qwen4] verify forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            if let Some(&tok) = self.verify_batch.first() {
+                                self.kv_tokens.push(tok);
+                            }
+                            return self.recover_lost_shared_gpu(piece, None, false);
+                        }
+                        self.finish_generation();
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        r
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_qwen4_spec_verify(
+        &mut self,
+        base_pos: usize,
+        greedy_only: bool,
+        greedy_out: [u32; 8],
+        mut piece: String,
+    ) -> StepResult {
+        let vocab = self.model.config.vocab_size;
+        let mut accepted = 0usize;
+        let mut final_next = 0u32;
+        let mut hit_stop = false;
+        let mut hit_tool = false;
+        for i in 0..self.draft_buf.len() {
+            let target_tok = if greedy_only {
+                greedy_out[i]
+            } else if self.use_greedy_sampling() {
+                self.sampler
+                    .sample_greedy(&self.qwen4_spec_logits[i * vocab..(i + 1) * vocab])
+            } else {
+                self.sampler.sample(
+                    &mut self.qwen4_spec_logits[i * vocab..(i + 1) * vocab],
+                    &self.generated_tokens,
+                )
+            };
+            if target_tok == self.draft_buf[i] {
+                accepted += 1;
+                if self.model.tokenizer.is_stop_token(target_tok) {
+                    hit_stop = true;
+                    final_next = target_tok;
+                    break;
+                }
+                self.generated_tokens.push(target_tok);
+                self.metrics.tokens_generated = self.generated_tokens.len();
+                self.metrics.total_tokens_ever += 1;
+                if self.consume_generated_token(target_tok, &mut piece) {
+                    hit_tool = true;
+                    break;
+                }
+            } else {
+                final_next = target_tok;
+                break;
+            }
+        }
+
+        if !hit_stop && !hit_tool && accepted == self.draft_buf.len() {
+            let last = self.draft_buf.len();
+            final_next = if greedy_only {
+                greedy_out[last]
+            } else if self.use_greedy_sampling() {
+                self.sampler
+                    .sample_greedy(&self.qwen4_spec_logits[last * vocab..(last + 1) * vocab])
+            } else {
+                self.sampler.sample(
+                    &mut self.qwen4_spec_logits[last * vocab..(last + 1) * vocab],
+                    &self.generated_tokens,
+                )
+            };
+        }
+
+        if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
+            kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
+            if crate::nvgpu_exec::is_shared_compute_lost() {
+                self.kv_tokens
+                    .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                let preserve = (!hit_stop && !hit_tool).then_some(final_next);
+                return self.recover_lost_shared_gpu(piece, preserve, false);
+            }
+            self.finish_generation();
+            let mut r = StepResult::empty();
+            r.piece = if piece.is_empty() { None } else { Some(piece) };
+            r.finished = true;
+            return r;
+        }
+        self.state_mut().set_pos(base_pos + accepted + 1);
+        self.kv_tokens
+            .extend_from_slice(&self.verify_batch[..accepted + 1]);
+        self.metrics.kv_pos = self.state_pos();
+        self.metrics.spec_drafted += self.draft_buf.len() as u64;
+        self.metrics.spec_accepted += accepted as u64;
+        self.metrics.spec_accept_pct = if self.metrics.spec_drafted > 0 {
+            ((self.metrics.spec_accepted * 100) / self.metrics.spec_drafted) as u32
+        } else {
+            0
+        };
+        // Adaptive DFlash2 draft depth with two-level hysteresis to avoid wasted
+        // routed MoE experts on low-acceptance code while keeping k=7 on math/edits.
+        self.df2_win_drafted += self.draft_buf.len() as u32;
+        self.df2_win_accepted += accepted as u32;
+        if crate::nvgpu_qwen4::dflash_adaptive() {
+            if self.df2_win_drafted >= 20 {
+                let acc = self.df2_win_accepted;
+                let dft = self.df2_win_drafted;
+                if acc * 5 < dft {
+                    self.df2_cooldown = 12;
+                    self.df2_dyn_draft = 4;
+                } else if acc * 100 < dft * 35 {
+                    self.df2_dyn_draft = 4;
+                } else if acc * 100 >= dft * 45 {
+                    self.df2_dyn_draft = 0;
+                }
+                self.df2_win_drafted = 0;
+                self.df2_win_accepted = 0;
+            }
+        } else if self.df2_win_drafted >= 28 {
+            if self.df2_win_accepted * 4 < self.df2_win_drafted {
+                self.df2_cooldown = 16;
+            }
+            self.df2_win_drafted = 0;
+            self.df2_win_accepted = 0;
+        }
+
+        match cranos_runtime::tool_completion::resolve_speculative_tool_step(
+            hit_tool,
+            accepted,
+            final_next,
+            &mut (&mut *self, &mut piece),
+            |(sess, piece)| sess.dispatch_pending_tool(piece),
+            |(sess, _), idx| {
+                if greedy_only {
+                    greedy_out[idx]
+                } else if sess.use_greedy_sampling() {
+                    sess.sampler
+                        .sample_greedy(&sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab])
+                } else {
+                    sess.sampler.sample(
+                        &mut sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab],
+                        &sess.generated_tokens,
+                    )
+                }
+            },
+        ) {
+            cranos_runtime::tool_completion::SpeculativeToolStep::Return(res) => {
+                return res;
+            }
+            cranos_runtime::tool_completion::SpeculativeToolStep::Continue(tok) => {
+                final_next = tok;
+            }
+        }
+
+        self.next_token = final_next;
+        if hit_stop || self.generated_tokens.len() >= self.max_gen_tokens {
+            if hit_stop
+                && self.pending_tool_call.is_some()
+                && let Some(res) = self.dispatch_pending_tool(&mut piece)
+            {
+                return res;
+            }
+            self.hit_length = !hit_stop && self.generated_tokens.len() >= self.max_gen_tokens;
+            self.finish_generation();
+            let mut r = StepResult::empty();
+            r.piece = if piece.is_empty() { None } else { Some(piece) };
+            r.finished = true;
+            return r;
+        }
+
+        self.update_live_metrics();
+        let mut r = StepResult::empty();
+        r.piece = if piece.is_empty() { None } else { Some(piece) };
+        r
+    }
+
     fn run_decode_single(&mut self, tok: u32, tool_ready: bool, piece: String) -> StepResult {
         if !self.use_cpu_backend() {
+            if self.inference.gpu_attached()
+                && crate::nvgpu_qwen4::is_active()
+                && self.model.qwen4exp().is_some()
+            {
+                let pos = self.state_pos();
+                let greedy_only = self.use_greedy_sampling();
+                let bmode = if greedy_only {
+                    crate::nvgpu_qwen4::BatchLogitsMode::AllGreedy
+                } else {
+                    crate::nvgpu_qwen4::BatchLogitsMode::AllLogits
+                };
+                self.gpu_greedy_tok = None;
+                let q4 = self.model.qwen4exp().unwrap();
+                if let Err(e) =
+                    crate::nvgpu_qwen4::begin_forward_batch(q4, &[tok], pos, bmode, true, 0)
+                {
+                    kprintln!("[nvgpu-qwen4] decode begin_forward_batch error: {}", e);
+                    self.waiting_busy_cores = false;
+                    if crate::nvgpu_exec::is_shared_compute_lost() {
+                        self.kv_tokens.push(tok);
+                        return self.recover_lost_shared_gpu(piece, None, false);
+                    }
+                    return self.finish_decode_single(
+                        tok,
+                        tool_ready,
+                        piece,
+                        Err("gpu forward failed"),
+                    );
+                }
+                return self.advance_inflight_gpu(
+                    InflightGpuKind::DecodeSingle {
+                        tok,
+                        pos,
+                        tool_ready,
+                        greedy_only,
+                    },
+                    piece,
+                );
+            }
             let res = self.forward_one_token_sync(tok, true);
             self.waiting_busy_cores = false;
             if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {

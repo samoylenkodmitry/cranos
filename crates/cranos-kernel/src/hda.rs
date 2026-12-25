@@ -64,9 +64,14 @@ const SD_BDPL: usize = 0x18;
 const SD_BDPU: usize = 0x1C;
 
 const SAMPLE_RATE: usize = 48_000;
+const FMT_48KHZ_16BIT_MONO: u16 = 0x0010;
 const FMT_48KHZ_16BIT_STEREO: u16 = 0x0011;
 const STREAM_TAG: u32 = 1;
+const MIC_STREAM_TAG: u32 = 2;
 const PCM_BUF_BYTES: usize = cranos_runtime::audio::PLAYBACK_BYTES;
+const MIC_BUF_BYTES: usize = 64 * 1024;
+const MIC_RING_SAMPLES: usize = 32_768;
+const MIC_CHUNK_BYTES: usize = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -102,18 +107,73 @@ impl WaveKind {
     }
 }
 
+struct MicRing {
+    buf: [i16; MIC_RING_SAMPLES],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl MicRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; MIC_RING_SAMPLES],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+    }
+
+    fn push_stereo_s16le(&mut self, bytes: &[u8]) {
+        for frame in bytes.chunks_exact(4) {
+            let l = i16::from_le_bytes([frame[0], frame[1]]);
+            let r = i16::from_le_bytes([frame[2], frame[3]]);
+            if self.len + 2 > MIC_RING_SAMPLES {
+                self.tail = (self.tail + 2) & (MIC_RING_SAMPLES - 1);
+                self.len = self.len.saturating_sub(2);
+            }
+            self.buf[self.head] = l;
+            self.buf[(self.head + 1) & (MIC_RING_SAMPLES - 1)] = r;
+            self.head = (self.head + 2) & (MIC_RING_SAMPLES - 1);
+            self.len += 2;
+        }
+    }
+
+    fn drain_f32(&mut self, dst: &mut [f32]) -> usize {
+        const INV_I16: f32 = 1.0 / 32_768.0;
+        let n = dst.len().min(self.len) & !1;
+        for out in &mut dst[..n] {
+            *out = f32::from(self.buf[self.tail]) * INV_I16;
+            self.tail = (self.tail + 1) & (MIC_RING_SAMPLES - 1);
+        }
+        self.len -= n;
+        n
+    }
+}
+
 struct HdaController {
     pci_loc: (u8, u8, u8),
     vendor: u16,
     device: u16,
     bar0: u64,
     sd_out_base: u64,
+    sd_in_base: Option<u64>,
     codec_addr: u8,
     codec_vendor: u32,
     dac_nids: Vec<u8>,
     dac_amps: Vec<(u8, u32)>,
     pin_nids: Vec<u8>,
-    /// The answered settings of the output path. A controller reset clears them.
+    adc_nids: Vec<u8>,
+    mic_pin_nids: Vec<u8>,
+    mic_channels: u8,
+    mic_fmt: u16,
+    /// The answered settings of the output and input paths. A controller reset clears them.
     setup: Vec<(u8, u32)>,
     corb_phys: u64,
     rirb_phys: u64,
@@ -124,11 +184,17 @@ struct HdaController {
     use_immediate: bool,
     bdl_phys: u64,
     pcm_phys: u64,
+    mic_bdl_phys: u64,
+    mic_pcm_phys: u64,
+    mic_read_pos: usize,
     dma_verified: bool,
     retry: Retry,
 }
 
 static HDA_READY: AtomicBool = AtomicBool::new(false);
+static HDA_MIC_READY: AtomicBool = AtomicBool::new(false);
+static MIC_RUNNING: AtomicBool = AtomicBool::new(false);
+static MIC_RING: SpinMutex<MicRing> = SpinMutex::new(MicRing::new());
 /// The end of the current clip, or zero.
 static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
@@ -457,6 +523,281 @@ impl HdaController {
         dac_info
     }
 
+    fn find_input_pin_path(
+        &mut self,
+        nid: u8,
+        depth: u8,
+        visited: &mut Vec<u8>,
+    ) -> Option<(u8, Vec<(u8, u8)>)> {
+        if depth > 4 || visited.contains(&nid) {
+            return None;
+        }
+        visited.push(nid);
+        let conns = self.get_conn_list(nid);
+        let mut best: Option<(u8, Vec<(u8, u8)>)> = None;
+        for (idx, &child) in conns.iter().enumerate() {
+            let c_wcaps = self.get_param(child, 0x09);
+            let c_type = (c_wcaps >> 20) & 0xF;
+            let candidate = if c_type == 0x4 {
+                let pincap = self.get_param(child, 0x0C);
+                if (pincap & (1 << 5)) == 0 {
+                    None
+                } else {
+                    let cfg = self.verb(child, 0xF1C00).unwrap_or(0);
+                    let port_conn = (cfg >> 30) & 0x3;
+                    let def_dev = (cfg >> 20) & 0xF;
+                    if port_conn == 1 {
+                        None
+                    } else {
+                        let prio = match (def_dev, port_conn) {
+                            (0xA, 2) => Some(0u8), // Integrated/fixed mic
+                            (0xA, _) => Some(1u8), // Mic-in jack
+                            (0x8, _) => Some(2u8), // Line-in (QEMU hda-duplex)
+                            (0x9, _) => Some(3u8), // Aux-in
+                            _ => None,
+                        };
+                        prio.map(|p| (p, alloc::vec![(child, idx as u8)]))
+                    }
+                }
+            } else if matches!(c_type, 0x2 | 0x3) {
+                self.find_input_pin_path(child, depth + 1, visited).map(|(p, mut sub)| {
+                    sub.insert(0, (child, idx as u8));
+                    (p, sub)
+                })
+            } else {
+                None
+            };
+            if let Some((prio, path)) = candidate
+                && best.as_ref().is_none_or(|(bp, _)| prio < *bp)
+            {
+                best = Some((prio, path));
+            }
+        }
+        visited.pop();
+        best
+    }
+
+    fn amp_gain_step(
+        &mut self,
+        afg_nid: u8,
+        nid: u8,
+        wcaps: u32,
+        is_input: bool,
+        prefer_mid: bool,
+    ) -> u32 {
+        let present = if is_input {
+            (wcaps & (1 << 1)) != 0
+        } else {
+            (wcaps & (1 << 2)) != 0
+        };
+        if !present {
+            return 0;
+        }
+        let param = if is_input { 0x0D } else { 0x12 };
+        let cap_nid = if (wcaps & (1 << 7)) != 0 { nid } else { afg_nid };
+        let amp_cap = self.get_param(cap_nid, param);
+        let nsteps = (amp_cap >> 8) & 0x7F;
+        let offset = amp_cap & 0x7F;
+        if nsteps == 0 {
+            0
+        } else if offset > 0 {
+            offset.min(nsteps)
+        } else if prefer_mid {
+            nsteps / 2
+        } else {
+            0
+        }
+        .min(0x7F)
+    }
+
+    fn configure_input_path(
+        &mut self,
+        afg_nid: u8,
+        adc_nid: u8,
+        path: &[(u8, u8)],
+    ) -> Option<(u8, u8, u16)> {
+        let &(_, first_idx) = path.first()?;
+        self.set(adc_nid, 0x70500); // Power ADC to D0
+        let adc_wcaps = self.get_param(adc_nid, 0x09);
+        let stereo = (adc_wcaps & 1) != 0;
+        let channels = if stereo { 2u8 } else { 1u8 };
+        let fmt = if stereo {
+            FMT_48KHZ_16BIT_STEREO
+        } else {
+            FMT_48KHZ_16BIT_MONO
+        };
+        if self.get_conn_list(adc_nid).len() > 1 {
+            self.set(adc_nid, 0x70100 | (first_idx as u32));
+        }
+        if (adc_wcaps & (1 << 1)) != 0 {
+            let gain = self.amp_gain_step(afg_nid, adc_nid, adc_wcaps, true, true);
+            self.set(adc_nid, 0x37000 | ((first_idx as u32) << 8) | gain);
+        }
+        // Set format before stream tag while the input stream is stopped.
+        self.set(adc_nid, 0x20000 | (fmt as u32));
+        self.set(adc_nid, 0x70600 | (MIC_STREAM_TAG << 4));
+
+        let mut pin_nid = None;
+        for i in 0..path.len() {
+            let (nid, _) = path[i];
+            self.set(nid, 0x70500); // D0
+            let wcaps = self.get_param(nid, 0x09);
+            let wtype = (wcaps >> 20) & 0xF;
+            if let Some(&(_, next_idx)) = path.get(i + 1) {
+                if wtype == 0x3 && self.get_conn_list(nid).len() > 1 {
+                    self.set(nid, 0x70100 | (next_idx as u32));
+                }
+                if (wcaps & (1 << 1)) != 0 {
+                    let gain = self.amp_gain_step(afg_nid, nid, wcaps, true, false);
+                    self.set(nid, 0x37000 | ((next_idx as u32) << 8) | gain);
+                }
+                if (wcaps & (1 << 2)) != 0 {
+                    let gain = self.amp_gain_step(afg_nid, nid, wcaps, false, false);
+                    self.set(nid, 0x3B000 | gain);
+                }
+            } else {
+                let pincap = self.get_param(nid, 0x0C);
+                let cfg = self.verb(nid, 0xF1C00).unwrap_or(0);
+                let def_dev = (cfg >> 20) & 0xF;
+                let mut pin_ctl = 0x20u32; // IN_EN
+                if def_dev == 0xA {
+                    if (pincap & (1 << 12)) != 0 {
+                        pin_ctl |= 0x04; // 80% VREF bias
+                    } else if (pincap & (1 << 10)) != 0 {
+                        pin_ctl |= 0x01; // 50% VREF bias
+                    } else if (pincap & (1 << 13)) != 0 {
+                        pin_ctl |= 0x05; // 100% VREF bias
+                    }
+                }
+                self.set(nid, 0x70700 | pin_ctl);
+                if (wcaps & (1 << 1)) != 0 {
+                    let gain = self.amp_gain_step(afg_nid, nid, wcaps, true, false);
+                    self.set(nid, 0x37000 | gain);
+                }
+                pin_nid = Some(nid);
+            }
+        }
+        pin_nid.map(|pin| (pin, channels, fmt))
+    }
+
+    fn init_mic_path(&mut self, afg_nid: u8, w_start: u8, w_count: u8) {
+        if self.sd_in_base.is_none() {
+            return;
+        }
+        let mut candidates: Vec<(u8, u8, Vec<(u8, u8)>)> = Vec::new();
+        for nid in w_start..w_start.saturating_add(w_count) {
+            let wcaps = self.get_param(nid, 0x09);
+            let wtype = (wcaps >> 20) & 0xF;
+            if wtype != 0x1 || (wcaps & (1 << 9)) != 0 {
+                continue; // Not an analog Audio Input (ADC)
+            }
+            let mut visited = Vec::new();
+            if let Some((prio, path)) = self.find_input_pin_path(nid, 0, &mut visited) {
+                candidates.push((prio, nid, path));
+            }
+        }
+        candidates.sort_by_key(|c| c.0);
+        let Some((_, adc_nid, path)) = candidates.into_iter().next() else {
+            return;
+        };
+        let (Some(bdl_phys), Some(pcm_phys)) = (
+            mem::alloc_dma_zeroed(4096, 4096),
+            mem::alloc_dma_zeroed(MIC_BUF_BYTES, 4096),
+        ) else {
+            return;
+        };
+        if let Some((pin_nid, channels, fmt)) = self.configure_input_path(afg_nid, adc_nid, &path) {
+            self.mic_bdl_phys = bdl_phys;
+            self.mic_pcm_phys = pcm_phys;
+            self.mic_channels = channels;
+            self.mic_fmt = fmt;
+            self.adc_nids.push(adc_nid);
+            self.mic_pin_nids.push(pin_nid);
+        }
+    }
+
+    fn stop_mic_dma(&mut self) {
+        MIC_RUNNING.store(false, Ordering::Release);
+        let Some(sd) = self.sd_in_base else {
+            return;
+        };
+        let ctl = mmio_r32(sd, SD_CTL);
+        mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
+        let deadline = cpu::now_nanos() + 5_000_000;
+        while (mmio_r32(sd, SD_CTL) & (1 << 1)) != 0 && cpu::now_nanos() < deadline {
+            core::hint::spin_loop();
+        }
+        mmio_w8(sd, SD_STS, 0x1C);
+    }
+
+    fn start_mic_dma(&mut self) -> bool {
+        let Some(sd) = self.sd_in_base else {
+            return false;
+        };
+        if self.mic_bdl_phys == 0 || self.mic_pcm_phys == 0 || self.adc_nids.is_empty() {
+            return false;
+        }
+        self.stop_mic_dma();
+        unsafe {
+            core::ptr::write_bytes(self.mic_pcm_phys as *mut u8, 0, MIC_BUF_BYTES);
+        }
+
+        mmio_w32(sd, SD_CTL, 1);
+        let d1 = cpu::now_nanos() + 5_000_000;
+        while (mmio_r32(sd, SD_CTL) & 1) == 0 {
+            if cpu::now_nanos() >= d1 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_w32(sd, SD_CTL, 0);
+        let d2 = cpu::now_nanos() + 5_000_000;
+        while (mmio_r32(sd, SD_CTL) & 1) != 0 {
+            if cpu::now_nanos() >= d2 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+
+        let part0 = MIC_BUF_BYTES / 2;
+        let part1 = MIC_BUF_BYTES - part0;
+        let bdl = self.mic_bdl_phys as *mut BdlEntry;
+        unsafe {
+            bdl.add(0).write_volatile(BdlEntry {
+                addr: self.mic_pcm_phys,
+                len: part0 as u32,
+                ioc: 0,
+            });
+            bdl.add(1).write_volatile(BdlEntry {
+                addr: self.mic_pcm_phys + part0 as u64,
+                len: part1 as u32,
+                ioc: 0,
+            });
+        }
+        fence(Ordering::SeqCst);
+
+        mmio_w8(sd, SD_STS, 0x1C);
+        mmio_w32(sd, SD_CBL, MIC_BUF_BYTES as u32);
+        mmio_w16(sd, SD_LVI, 1);
+        mmio_w16(sd, SD_FMT, self.mic_fmt);
+        mmio_w32(sd, SD_BDPL, self.mic_bdl_phys as u32);
+        mmio_w32(sd, SD_BDPU, (self.mic_bdl_phys >> 32) as u32);
+        fence(Ordering::SeqCst);
+
+        self.mic_read_pos = 0;
+        mmio_w32(sd, SD_CTL, (MIC_STREAM_TAG << 20) | (1 << 1));
+        let deadline = cpu::now_nanos() + 5_000_000;
+        while (mmio_r32(sd, SD_CTL) & (1 << 1)) == 0 {
+            if cpu::now_nanos() >= deadline {
+                self.stop_mic_dma();
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        MIC_RUNNING.store(true, Ordering::Release);
+        true
+    }
+
     fn stop_stream(&mut self) -> bool {
         self.stop_dma(false)
     }
@@ -578,6 +919,10 @@ impl HdaController {
         pci_write32(bus, dev, func, 0x04, command | 0x06 | (1 << 10));
         // The specification requires a stopped stream before the reset.
         mmio_w32(self.sd_out_base, SD_CTL, 0);
+        if let Some(sd_in) = self.sd_in_base {
+            mmio_w32(sd_in, SD_CTL, 0);
+            MIC_RUNNING.store(false, Ordering::Release);
+        }
         if matches!(mmio_r16(self.bar0, REG_GCAP), 0 | 0xFFFF)
             || reset_link(self.bar0).is_none_or(|codecs| codecs & (1 << self.codec_addr) == 0)
         {
@@ -686,6 +1031,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         kprintln!("[hda] {:02x}:{:02x}.{} oss=0 GCAP={:#x}", dev.bus, dev.dev, dev.func, gcap);
         return None;
     }
+    let sd_in_base = (iss > 0).then_some(bar0 + 0x80);
     let sd_out_base = bar0 + 0x80 + iss * 0x20;
 
     let Some(statests) = reset_link(bar0) else {
@@ -719,11 +1065,16 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             device: dev.device,
             bar0,
             sd_out_base,
+            sd_in_base,
             codec_addr: cad,
             codec_vendor: 0,
             dac_nids: Vec::new(),
             dac_amps: Vec::new(),
             pin_nids: Vec::new(),
+            adc_nids: Vec::new(),
+            mic_pin_nids: Vec::new(),
+            mic_channels: 2,
+            mic_fmt: FMT_48KHZ_16BIT_STEREO,
             setup: Vec::new(),
             corb_phys,
             rirb_phys,
@@ -734,6 +1085,9 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             use_immediate: false,
             bdl_phys,
             pcm_phys,
+            mic_bdl_phys: 0,
+            mic_pcm_phys: 0,
+            mic_read_pos: 0,
             dma_verified: false,
             retry: Retry::new(),
         };
@@ -822,10 +1176,11 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         }
 
         if !ctrl.dac_nids.is_empty() {
+            ctrl.init_mic_path(afg, w_start, w_count);
             let (dma_ok, lpib) = ctrl.verify_dma_silent();
             ctrl.dma_verified = dma_ok;
             kprintln!(
-                "[hda] Ready {:02x}:{:02x}.{} {:04x}:{:04x} BAR0={:#x} codec={:#010x} pins={:?} dacs={:?} mode={} dma_ok={} lpib={}",
+                "[hda] Ready {:02x}:{:02x}.{} {:04x}:{:04x} BAR0={:#x} codec={:#010x} pins={:?} dacs={:?} mic_pins={:?} adcs={:?} mic_ch={} mode={} dma_ok={} lpib={}",
                 dev.bus,
                 dev.dev,
                 dev.func,
@@ -835,6 +1190,9 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
                 vendor_id,
                 ctrl.pin_nids,
                 ctrl.dac_nids,
+                ctrl.mic_pin_nids,
+                ctrl.adc_nids,
+                ctrl.mic_channels,
                 if ctrl.use_immediate { "IMM" } else { "CORB" },
                 dma_ok,
                 lpib
@@ -866,9 +1224,13 @@ pub fn init(pml4_phys: u64) -> bool {
     for d in devs.iter().copied() {
         if let Some(ctrl) = try_init_controller(pml4_phys, d) {
             let (bus, dev, func) = ctrl.pci_loc;
+            let mic_ready = ctrl.sd_in_base.is_some()
+                && !ctrl.adc_nids.is_empty()
+                && ctrl.mic_pcm_phys != 0;
             LOCATION.store(u32::from_be_bytes([0, bus, dev, func]), Ordering::Release);
             *DEVICE.lock() = Some(ctrl);
             HDA_READY.store(true, Ordering::Release);
+            HDA_MIC_READY.store(mic_ready, Ordering::Release);
             let cfg = crate::audio::config();
             crate::audio::sync_from_system_config(cfg);
             return true;
@@ -880,6 +1242,118 @@ pub fn init(pml4_phys: u64) -> bool {
 
 pub fn is_ready() -> bool {
     HDA_READY.load(Ordering::Acquire)
+}
+
+/// Returns true when an analog Intel HDA input stream (ADC + connected input pin) is ready.
+pub fn is_mic_ready() -> bool {
+    HDA_MIC_READY.load(Ordering::Acquire) && !LOST.load(Ordering::Acquire)
+}
+
+/// Starts non-blocking 48 kHz 16-bit Intel HDA microphone DMA capture on input stream tag 2.
+pub fn start_mic() -> bool {
+    if !is_mic_ready() {
+        return false;
+    }
+    if MIC_RUNNING.load(Ordering::Acquire) {
+        return true;
+    }
+    MIC_RING.lock().clear();
+    let mut device = DEVICE.lock();
+    let Some(c) = device.as_mut() else {
+        return false;
+    };
+    c.start_mic_dma()
+}
+
+/// Stops Intel HDA microphone DMA capture while preserving already-buffered samples for drain.
+pub fn stop_mic() {
+    if let Some(c) = DEVICE.lock().as_mut() {
+        c.stop_mic_dma();
+    } else {
+        MIC_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Advances the HDA microphone DMA read cursor, pushes decoded stereo frames into the bounded
+/// ring buffer, and forwards S16LE audio to [`crate::audio::push_mic_pcm`] when `MicSource::Auto`
+/// has no connected VR headset microphone.
+pub fn poll_mic() {
+    if !MIC_RUNNING.load(Ordering::Acquire) || !is_mic_ready() {
+        return;
+    }
+    let mut raw = [0u8; MIC_CHUNK_BYTES];
+    let mut stereo = [0u8; MIC_CHUNK_BYTES * 2];
+    for _ in 0..(MIC_BUF_BYTES / MIC_CHUNK_BYTES) {
+        let chunk = {
+            let Some(mut device) = DEVICE.try_lock() else {
+                break;
+            };
+            let Some(c) = device.as_mut() else {
+                break;
+            };
+            let Some(sd) = c.sd_in_base else {
+                c.stop_mic_dma();
+                break;
+            };
+            if c.mic_pcm_phys == 0 {
+                c.stop_mic_dma();
+                break;
+            }
+            if (mmio_r32(sd, SD_CTL) & (1 << 1)) == 0 {
+                c.stop_mic_dma();
+                break;
+            }
+            let channels = c.mic_channels.max(1);
+            let frame_bytes = usize::from(channels) * 2;
+            let lpib = (mmio_r32(sd, SD_LPIB) as usize) % MIC_BUF_BYTES;
+            let hw = lpib - (lpib % frame_bytes);
+            let rp = c.mic_read_pos;
+            let avail = if hw >= rp {
+                hw - rp
+            } else {
+                MIC_BUF_BYTES - rp + hw
+            };
+            let raw_take = avail.min(MIC_CHUNK_BYTES).min(MIC_BUF_BYTES - rp);
+            let raw_take = raw_take - (raw_take % frame_bytes);
+            if raw_take == 0 {
+                break;
+            }
+            fence(Ordering::Acquire);
+            for (slot, dst_word) in raw[..raw_take].chunks_exact_mut(2).enumerate() {
+                let sample = unsafe {
+                    ((c.mic_pcm_phys as usize + rp) as *const u16)
+                        .add(slot)
+                        .read_volatile()
+                };
+                dst_word.copy_from_slice(&sample.to_le_bytes());
+            }
+            c.mic_read_pos = (rp + raw_take) % MIC_BUF_BYTES;
+            (raw_take, channels)
+        };
+        let (raw_take, channels) = chunk;
+        let stereo_bytes = if channels == 1 {
+            let mut out = 0usize;
+            for s in raw[..raw_take].chunks_exact(2) {
+                stereo[out..out + 2].copy_from_slice(s);
+                stereo[out + 2..out + 4].copy_from_slice(s);
+                out += 4;
+            }
+            &stereo[..out]
+        } else {
+            &raw[..raw_take]
+        };
+        MIC_RING.lock().push_stereo_s16le(stereo_bytes);
+        if crate::audio::config().mic_source == cranos_runtime::audio::MicSource::Auto
+            && !crate::vr_runtime::is_connected()
+        {
+            crate::audio::push_mic_pcm(stereo_bytes);
+        }
+    }
+}
+
+/// Drains captured 48 kHz interleaved stereo `f32` samples (`[-1.0, 1.0)`) from the HDA mic ring.
+pub fn drain_mic_f32(dst: &mut [f32]) -> usize {
+    MIC_RING.lock().drain_f32(dst)
 }
 
 /// The output exists and has not lost its device.
@@ -980,6 +1454,7 @@ pub fn suspend_for_s3() {
     if let Some(mut device) = DEVICE.try_lock()
         && let Some(c) = device.as_mut()
     {
+        c.stop_mic_dma();
         c.stop_stream();
         mmio_w32(c.bar0, REG_INTCTL, 0);
         mmio_w8(c.bar0, REG_CORBCTL, 0);
@@ -1019,12 +1494,14 @@ pub fn shutdown() {
         return;
     };
     HDA_READY.store(false, Ordering::Release);
+    HDA_MIC_READY.store(false, Ordering::Release);
     // A fault can reboot the machine while this core holds the lock. The end of
     // bus mastering stops all DMA of the controller in that case.
     let deadline = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < deadline {
         if let Some(mut device) = DEVICE.try_lock() {
             if let Some(c) = device.as_mut() {
+                c.stop_mic_dma();
                 c.stop_stream();
                 mmio_w32(c.bar0, REG_INTCTL, 0);
                 mmio_w8(c.bar0, REG_CORBCTL, 0);
@@ -1062,6 +1539,7 @@ pub fn poll() {
     } else {
         stream::poll_headset_only();
     }
+    poll_mic();
 }
 
 fn synth_sample(wave: WaveKind, phase: f64, rng: &mut u32) -> f64 {

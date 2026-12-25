@@ -18,6 +18,7 @@ mod boot_trace;
 mod brightness;
 mod buttons;
 mod startup;
+mod build_graph;
 mod build_job;
 mod build_service;
 mod card_test;
@@ -35,6 +36,7 @@ mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;
 mod cranpose_host;
+mod cranpose_platform;
 pub mod cranpose_services_host;
 mod cranscript;
 mod crash_log;
@@ -124,6 +126,7 @@ mod prepare;
 mod ps2;
 mod resource_quota;
 mod ring0;
+mod s3_device_policy;
 mod s3_sleep;
 mod svm;
 mod svm_mmio;
@@ -149,6 +152,7 @@ mod system_config;
 mod system_tray;
 mod system_ui;
 mod crandesk_app;
+mod crangram_app;
 mod cranvr_ui;
 mod vr_spatial_workspace;
 mod tls;
@@ -199,6 +203,7 @@ mod vr_runtime;
 mod vram_arbiter;
 mod vulkan_host;
 pub mod warm_handoff;
+mod warm_handoff_quiesce;
 mod web;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_custom;
@@ -7043,6 +7048,7 @@ fn kernel_main(
         hda::poll();
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
+        cranpose_platform::poll_audio_input();
         if let Some(cover) = &mut cover {
             cover.poll(dark);
             if need_full_repaint {

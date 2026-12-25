@@ -21,6 +21,34 @@ pub const CARD_VA_LIMIT: u64 = 1u64 << 40;
 /// Minimum alignment and trailing guard gap between shared-card GPU VA allocations (`2 MiB`).
 pub const CARD_VA_ALIGN: u64 = 2u64 << 20;
 
+/// Result of polling a non-blocking shared-GPU `CardClose` teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardLeavePoll {
+    /// Teardown is still waiting for the GPU service to confirm worker close.
+    Pending,
+    /// The GPU service explicitly confirmed worker close (or the service VM exited/idled).
+    Confirmed,
+    /// The teardown deadline expired before the GPU service confirmed worker close.
+    TimedOut,
+}
+
+impl CardLeavePoll {
+    /// Returns `true` once teardown has reached a terminal state (confirmed or timed out).
+    pub const fn is_done(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+
+    /// Returns `true` only when the GPU service explicitly confirmed worker close.
+    pub const fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+
+    /// Returns `true` when the teardown poll exited due to deadline expiry without confirmation.
+    pub const fn is_timed_out(self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+}
+
 /// Lifecycle state of the host physical Model Arena during model unload and GPU teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelArenaReclaimState {
@@ -58,6 +86,10 @@ pub struct AsyncReclaimTiming {
     pub arena_release_us: u64,
     /// Total end-to-end background reclaim latency from unload initiation to arena release (microseconds).
     pub total_us: u64,
+    /// True only when the GPU service confirmed `CardClose` cleanup before the deadline.
+    pub service_confirmed: bool,
+    /// True when the `CardClose` poll deadline expired without service-side confirmation.
+    pub timed_out: bool,
     /// True if the IOMMU failed to confirm window close and the weights pages were quarantined.
     pub quarantined: bool,
 }
@@ -67,6 +99,8 @@ pub struct AsyncReclaimTiming {
 pub struct ModelArenaReclaimCoordinator {
     state: ModelArenaReclaimState,
     pinned_bytes: usize,
+    service_confirmed: bool,
+    timed_out: bool,
 }
 
 impl Default for ModelArenaReclaimCoordinator {
@@ -81,12 +115,24 @@ impl ModelArenaReclaimCoordinator {
         Self {
             state: ModelArenaReclaimState::Idle,
             pinned_bytes: 0,
+            service_confirmed: false,
+            timed_out: false,
         }
     }
 
     /// Returns the current reclamation state.
     pub const fn state(&self) -> ModelArenaReclaimState {
         self.state
+    }
+
+    /// Returns `true` if the most recent GPU teardown was confirmed by the GPU service.
+    pub const fn service_confirmed(&self) -> bool {
+        self.service_confirmed
+    }
+
+    /// Returns `true` if the most recent GPU teardown ended on deadline expiry without service confirmation.
+    pub const fn timed_out(&self) -> bool {
+        self.timed_out
     }
 
     /// Returns `true` while physical Model Arena pages MUST stay pinned and must NOT be given to
@@ -127,6 +173,8 @@ impl ModelArenaReclaimCoordinator {
         }
         if async_gpu_teardown {
             self.pinned_bytes = self.pinned_bytes.max(arena_bytes);
+            self.service_confirmed = false;
+            self.timed_out = false;
             self.state = ModelArenaReclaimState::DrainingGpu {
                 weights_window_open,
             };
@@ -134,26 +182,42 @@ impl ModelArenaReclaimCoordinator {
         }
         if weights_window_open && !iommu_closed_now {
             self.pinned_bytes = self.pinned_bytes.max(arena_bytes.max(1));
+            self.service_confirmed = false;
+            self.timed_out = false;
             self.state = ModelArenaReclaimState::Quarantined;
             return self.state;
         }
         self.pinned_bytes = 0;
+        self.service_confirmed = true;
+        self.timed_out = false;
         self.state = ModelArenaReclaimState::Idle;
         self.state
     }
 
-    /// Completes an in-flight asynchronous GPU teardown after the GPU service confirms worker close
-    /// or `CardGive` completion.
+    /// Completes an in-flight asynchronous GPU teardown given the terminal [`CardLeavePoll`]
+    /// result and hardware IOMMU revocation status.
     ///
-    /// Releases the Model Arena to [`ModelArenaReclaimState::Idle`] only when `iommu_closed` is
-    /// `true`; otherwise transitions permanently to [`ModelArenaReclaimState::Quarantined`].
-    pub fn finish_gpu_teardown(&mut self, iommu_closed: bool) -> ModelArenaReclaimState {
+    /// Keeps the arena pinned in [`ModelArenaReclaimState::DrainingGpu`] if `leave` is still
+    /// [`CardLeavePoll::Pending`]. Records [`Self::service_confirmed`] vs [`Self::timed_out`]
+    /// explicitly so deadline expiry is never mistaken for confirmed service cleanup, and
+    /// transitions permanently to [`ModelArenaReclaimState::Quarantined`] whenever an open
+    /// weights window could not be closed by the hardware IOMMU.
+    pub fn finish_gpu_teardown(
+        &mut self,
+        leave: CardLeavePoll,
+        iommu_closed: bool,
+    ) -> ModelArenaReclaimState {
+        if !leave.is_done() {
+            return self.state;
+        }
         match self.state {
             ModelArenaReclaimState::Idle => ModelArenaReclaimState::Idle,
             ModelArenaReclaimState::Quarantined => ModelArenaReclaimState::Quarantined,
             ModelArenaReclaimState::DrainingGpu {
                 weights_window_open,
             } => {
+                self.service_confirmed = leave.is_confirmed();
+                self.timed_out = leave.is_timed_out();
                 if weights_window_open && !iommu_closed {
                     self.pinned_bytes = self.pinned_bytes.max(1);
                     self.state = ModelArenaReclaimState::Quarantined;

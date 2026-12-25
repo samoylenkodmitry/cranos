@@ -29,7 +29,7 @@ use cranpose_render_common::{HitTestTarget, RenderScene, Renderer, text_fonts::T
 use cranpose_render_pixels::{Picture, PixelRect, PixelsRenderer};
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
-use cranpose_ui::{Point, PointerIcon, SemanticsAction, SemanticsNode, Size};
+use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
 use cranos_shell::edge;
 
@@ -140,7 +140,7 @@ fn collect_controls(
         (b.y + b.height).min(clip.3),
     );
     let details = node.details();
-    let clickable = node.actions.iter().any(|a| matches!(a, SemanticsAction::Click { .. }));
+    let clickable = node.clickable;
     let label = node.accessibility_label().map(|l| l.into_owned()).unwrap_or_default();
     let tag = details.test_tag.clone().unwrap_or_default();
     let named = clickable || !label.is_empty() || !tag.is_empty();

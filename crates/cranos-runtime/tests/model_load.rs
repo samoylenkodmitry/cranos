@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use cranos_runtime::model_load::{
-    BACKGROUND_STEP_BUDGET_NS, DiskExtent, ExtentCursor, FOREGROUND_STEP_BUDGET_NS, StreamStep,
-    UploadPriority, WINDOW_QUIET_NS,
+    BACKGROUND_STEP_BUDGET_NS, DiskExtent, ExtentCursor, FOREGROUND_STEP_BUDGET_NS,
+    GSP_AUTOSTART_DELAY_NS, GspAutoStartDecision, GspAutoStartInputs, StreamStep, UploadPriority,
+    WINDOW_QUIET_NS, evaluate_gsp_autostart,
 };
+use cranos_runtime::write_queue::{Change, ChangeKind, QueuedFile, WriteQueue};
 
 #[test]
 fn cursor_covers_holes_reads_and_unaligned_tail() {
@@ -123,4 +127,134 @@ fn upload_priority_yields_background_to_drawing_windows_and_pause() {
     // Once windows have been quiet for WINDOW_QUIET_NS and compute is not paused, background runs.
     assert!(!UploadPriority::Background.should_yield(t, t - WINDOW_QUIET_NS, false));
     assert!(!UploadPriority::Background.should_yield(t, 0, false));
+}
+
+#[test]
+fn gsp_autostart_policy_enforces_delay_and_skip_guards() {
+    let base = GspAutoStartInputs {
+        elapsed_since_interactive_ns: GSP_AUTOSTART_DELAY_NS,
+        startup_done: true,
+        has_supported_gpu: true,
+        is_hypervisor: false,
+        gsp_ready_or_initializing: false,
+        user_unloaded: false,
+        iommu_assigned_or_quarantined: false,
+        gpu_service_or_direct_active: false,
+        vr_active: false,
+        model_loading: false,
+        boot_autostart_gpu_pending: false,
+        crash_mark_present: false,
+    };
+    assert_eq!(evaluate_gsp_autostart(&base), GspAutoStartDecision::Start);
+
+    // Waiting guards: delay, startup, pending boot autostart apps.
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            elapsed_since_interactive_ns: GSP_AUTOSTART_DELAY_NS - 1,
+            ..base
+        }),
+        GspAutoStartDecision::Wait
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            startup_done: false,
+            ..base
+        }),
+        GspAutoStartDecision::Wait
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            boot_autostart_gpu_pending: true,
+            ..base
+        }),
+        GspAutoStartDecision::Wait
+    );
+
+    // Permanent skip guards: no GPU, hypervisor, crash mark, user unload, GPU in use / VR, model loading.
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            has_supported_gpu: false,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("no_supported_gpu")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            is_hypervisor: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("no_supported_gpu")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            crash_mark_present: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("previous_crash_mark")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            user_unloaded: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("user_unloaded")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            vr_active: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("gpu_in_use")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            gpu_service_or_direct_active: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("gpu_in_use")
+    );
+    assert_eq!(
+        evaluate_gsp_autostart(&GspAutoStartInputs {
+            model_loading: true,
+            ..base
+        }),
+        GspAutoStartDecision::Skip("model_loading")
+    );
+}
+
+#[test]
+fn write_queue_remove_hides_pending_file_and_tracks_completion() {
+    let mut q = WriteQueue::new();
+    q.push(Change {
+        path: String::from("esp0:/EFI/cranos/GSP.TRY"),
+        data: Arc::new(b"1\n".to_vec()),
+        kind: ChangeKind::VerifiedReplace,
+    })
+    .unwrap();
+    assert_eq!(
+        q.newest_state("esp0:/efi/cranos/gsp.try"),
+        Some(QueuedFile::Data(&Arc::new(b"1\n".to_vec())))
+    );
+
+    q.push(Change {
+        path: String::from("esp0:/EFI/cranos/GSP.TRY"),
+        data: Arc::new(Vec::new()),
+        kind: ChangeKind::Remove,
+    })
+    .unwrap();
+    let rm_num = q.number();
+    assert_eq!(
+        q.newest_state("esp0:/EFI/cranos/GSP.TRY"),
+        Some(QueuedFile::Removed)
+    );
+    assert_eq!(q.newest("esp0:/EFI/cranos/GSP.TRY"), None);
+
+    assert_eq!(q.begin().unwrap().kind, ChangeKind::VerifiedReplace);
+    assert!(q.end(Ok(())).is_some());
+    assert_eq!(q.result(rm_num), None);
+
+    assert_eq!(q.begin().unwrap().kind, ChangeKind::Remove);
+    assert!(q.end(Ok(())).is_some());
+    assert_eq!(q.result(rm_num), Some(Ok(())));
+    assert_eq!(q.newest_state("esp0:/EFI/cranos/GSP.TRY"), None);
 }

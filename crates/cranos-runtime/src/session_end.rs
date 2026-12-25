@@ -365,7 +365,8 @@ pub struct View {
     pub title: String,
     /// Each line starts with the name of the program, or the title has the name.
     pub lines: Vec<String>,
-    pub cancel: bool,
+    /// The label of the button that keeps everything.
+    pub cancel: Option<&'static str>,
     /// The name of the next program that the person can bring to the front.
     pub show: Option<String>,
     /// The label of the button that goes on by force.
@@ -639,7 +640,7 @@ impl Run {
             goal: Goal::Quit,
             title: member.program.name.clone(),
             lines: alloc::vec![member.quit_status(now).into()],
-            cancel: member.is_undecided(),
+            cancel: member.is_undecided().then_some("Cancel"),
             show: member.can_show().then(|| member.program.name.clone()),
             anyway: member.takes_consent(now).then_some("Force Quit"),
         })
@@ -652,7 +653,7 @@ impl Run {
             goal: self.goal,
             title: if restart { "The computer restarts" } else { "The computer shuts down" }.into(),
             lines: Vec::new(),
-            cancel: self.can_cancel(),
+            cancel: self.can_cancel().then_some("Cancel"),
             show: self.next_to_show().map(|member| member.program.name.clone()),
             anyway: None,
         };

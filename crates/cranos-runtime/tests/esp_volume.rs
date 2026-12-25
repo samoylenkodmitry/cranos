@@ -764,3 +764,49 @@ fn a_power_loss_leaves_the_old_or_new_kernel_update() {
         },
     );
 }
+
+#[test]
+fn a_power_loss_keeps_crash_mark_valid_during_write_and_remove() {
+    const MARK: &str = "/esp/EFI/cranos/GSP.TRY";
+    let _guard = format(8);
+    fat32::ensure_dir("/esp/EFI/cranos").unwrap();
+
+    // Writing the crash mark must survive power cuts cleanly (either absent or full "1\n").
+    cut_everywhere(
+        "write crash mark",
+        || {
+            let n = fat32::replace_verified_later(MARK, b"1\n".to_vec().into(), 64)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(n).unwrap()
+        },
+        |done| match read(MARK) {
+            Some(data) => assert_eq!(data, b"1\n"),
+            None => assert!(!done),
+        },
+    );
+    assert_eq!(read(MARK).unwrap(), b"1\n");
+
+    // Removing the crash mark must survive power cuts cleanly (either full "1\n" or absent).
+    cut_everywhere(
+        "remove crash mark",
+        || {
+            let n = fat32::remove_later(MARK)?;
+            assert!(fat32::finish(u64::MAX / 2));
+            fat32::result(n).unwrap()
+        },
+        |done| match read(MARK) {
+            Some(data) => {
+                assert_eq!(data, b"1\n");
+                assert!(!done);
+            }
+            None => {}
+        },
+    );
+    assert!(read(MARK).is_none());
+
+    // Removing an already absent file succeeds silently.
+    let n = fat32::remove_later(MARK).unwrap();
+    assert!(fat32::finish(u64::MAX / 2));
+    assert_eq!(fat32::result(n), Some(Ok(())));
+    check_filesystem();
+}

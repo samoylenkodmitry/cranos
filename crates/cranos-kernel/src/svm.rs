@@ -5690,8 +5690,15 @@ pub async fn run_installed_with_handoff_mode(
             return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
         }
         let info = crate::iommu::probe_ivrs()?;
+        await_gsp_init_idle().await;
+        let was_native = crate::nvgpu::is_ready();
+        let t_unload = crate::cpu::now_nanos();
         crate::nvgpu_qwen4::unload_active();
         let _ = crate::nvgpu::unload_gsp()?;
+        if was_native {
+            let unload_ms = crate::cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
+            crate::kprintln!("[gpu-handoff] target=direct native_gsp_unload_ms={}", unload_ms);
+        }
         crate::vram_arbiter::reset_gop_scratch();
         #[cfg(feature = "wgpu-custom")]
         crate::wgpu_custom::reset_gr_fault();
@@ -6214,6 +6221,21 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
 /// processor. The emulator tests draw with it.
 const SOFTWARE_GPU_SERVICE: &str = "vol0:/cranos/software-gpu-service.img";
 
+async fn await_gsp_init_idle() {
+    let deadline = crate::cpu::now_nanos().saturating_add(15_000_000_000);
+    while crate::nvgpu::is_initializing() && crate::cpu::now_nanos() < deadline {
+        let mut yielded = false;
+        core::future::poll_fn(|_| {
+            if core::mem::replace(&mut yielded, true) {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
@@ -6230,8 +6252,15 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         Err(why) => (None, Some(software().ok_or(why)?)),
     };
     if card.is_some() {
+        await_gsp_init_idle().await;
+        let was_native = crate::nvgpu::is_ready();
+        let t_unload = crate::cpu::now_nanos();
         crate::nvgpu_qwen4::unload_active();
         let _ = crate::nvgpu::unload_gsp()?;
+        if was_native {
+            let unload_ms = crate::cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
+            crate::kprintln!("[gpu-handoff] target=gpu-service native_gsp_unload_ms={}", unload_ms);
+        }
         crate::vram_arbiter::reset_gop_scratch();
         #[cfg(feature = "wgpu-custom")]
         crate::wgpu_custom::reset_gr_fault();

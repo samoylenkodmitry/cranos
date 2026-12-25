@@ -293,7 +293,7 @@ static MODEL_WEIGHTS_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic
 /// permanently in use (`MODEL_ARENA_USED = MODEL_ARENA_CAP`, no `place_models`) until reboot.
 static MODEL_ARENA_HELD_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
 static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, SparseVmId};
+use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, GuestFrames, SparseVmId};
 
 static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
 
@@ -677,6 +677,18 @@ pub fn release_all_sparse_guest_frames(vm_id: SparseVmId) -> usize {
     guest_ram()
         .as_mut()
         .map_or(0, |pool| pool.release_all_sparse(vm_id))
+}
+
+/// The memory that a guest has of its own. See [`GuestFrames`].
+pub fn guest_frames(vm_id: SparseVmId) -> GuestFrames {
+    guest_ram().as_ref().map_or_else(GuestFrames::default, |pool| pool.guest_frames(vm_id))
+}
+
+/// The person sees the first picture of this guest now.
+pub fn guest_shows_picture(vm_id: SparseVmId) {
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.guest_shows_picture(vm_id);
+    }
 }
 
 /// Gives the frames of `chunks` to a snapshot. See [`FramePool::keep_frames`].

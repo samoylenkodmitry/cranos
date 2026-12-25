@@ -364,3 +364,33 @@ fn quarantine_range_returns_false_without_mutating_pool_when_occupied_or_out_of_
     assert_eq!(pool.alloc_sparse_frame(SparseVmId(12), cap), None);
     assert!(pool.reserve_contiguous(cap, FRAME_2M).is_err());
 }
+
+#[test]
+fn the_growth_of_a_guest_counts_from_its_first_picture() {
+    let mut pool = FramePool::new(0x4000_0000, 12 * FRAME_2M);
+    let (guest, other) = (SparseVmId(1), SparseVmId(2));
+    let take = |pool: &mut FramePool, vm| pool.alloc_sparse_frame(vm, 0).unwrap();
+    // The start needs three frames and gives two back.
+    let start: Vec<u64> = (0..3).map(|_| take(&mut pool, guest)).collect();
+    assert!(pool.free_sparse_frame(guest, start[0]) && pool.free_sparse_frame(guest, start[1]));
+    assert_eq!(pool.guest_frames(guest).growth_bytes(), None, "no picture yet");
+    pool.guest_shows_picture(guest);
+    assert_eq!(pool.guest_frames(guest).growth_bytes(), Some(0), "the start does not count");
+
+    take(&mut pool, other);
+    let more: Vec<u64> = (0..4).map(|_| take(&mut pool, guest)).collect();
+    // A frame that comes back and goes out again counts one time.
+    assert!(pool.free_sparse_frame(guest, more[0]));
+    take(&mut pool, guest);
+    pool.guest_shows_picture(guest);
+    let own = pool.guest_frames(guest);
+    assert_eq!((own.now, own.most, own.growth_bytes()), (5, 5, Some(4 * FRAME_2M)));
+
+    // The closed program gives its memory to its copy. The largest number stays until the end.
+    assert!(pool.keep_frames(guest, [start[2], more[1]].into_iter()));
+    let own = pool.guest_frames(guest);
+    assert_eq!((own.now, own.most, own.growth_bytes()), (3, 5, Some(4 * FRAME_2M)));
+    assert_eq!(pool.release_all_sparse(guest), 3);
+    assert_eq!(pool.guest_frames(guest), Default::default());
+    assert_eq!(pool.guest_frames(other).now, 1);
+}

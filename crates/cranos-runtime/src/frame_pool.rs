@@ -57,11 +57,32 @@ enum FrameState {
     Bad,
 }
 
+/// The frames of one demand-paged guest. The shared frames of its snapshot do not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestFrames {
+    pub now: usize,
+    /// The largest number at one time.
+    pub most: usize,
+    /// The number at the first picture of the guest.
+    pub at_picture: Option<usize>,
+    /// The largest number since the first picture.
+    most_after_picture: usize,
+}
+
+impl GuestFrames {
+    /// How much the guest grew after its first picture. A guest without a picture has no such number.
+    pub fn growth_bytes(self) -> Option<usize> {
+        self.at_picture.map(|frames| (self.most_after_picture - frames) * FRAME_2M)
+    }
+}
+
 /// Unified physical 2 MiB frame allocator sharing one contiguous arena with upward-growing models.
 pub struct FramePool {
     base_hpa: u64,
     frames: Vec<FrameState>,
     contiguous_slots: [Option<ContiguousLease>; SLOTS],
+    /// The guests with frames of their own.
+    guests: Vec<(SparseVmId, GuestFrames)>,
     generation: u64,
     contiguous_count: usize,
     sparse_count: usize,
@@ -81,6 +102,7 @@ impl FramePool {
             base_hpa,
             frames: vec![FrameState::Free; count],
             contiguous_slots: [None; SLOTS],
+            guests: Vec::new(),
             generation: 0,
             contiguous_count: 0,
             sparse_count: 0,
@@ -321,7 +343,33 @@ impl FramePool {
         let idx = self.free_for_guests(model_used_bytes).next()?;
         self.frames[idx] = FrameState::Sparse(vm_id);
         self.sparse_count += 1;
+        let guest = self.guest_mut(vm_id);
+        guest.now += 1;
+        guest.most = guest.most.max(guest.now);
+        guest.most_after_picture = guest.most_after_picture.max(guest.now);
         Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
+    }
+
+    fn guest_mut(&mut self, vm_id: SparseVmId) -> &mut GuestFrames {
+        let index = self.guests.iter().position(|(id, _)| *id == vm_id).unwrap_or_else(|| {
+            self.guests.push((vm_id, GuestFrames::default()));
+            self.guests.len() - 1
+        });
+        &mut self.guests[index].1
+    }
+
+    /// The frames of a guest that runs. They are zero for a guest without an own frame.
+    pub fn guest_frames(&self, vm_id: SparseVmId) -> GuestFrames {
+        self.guests.iter().find(|(id, _)| *id == vm_id).map(|(_, guest)| *guest).unwrap_or_default()
+    }
+
+    /// The person sees the first picture of the guest now. A later call changes nothing.
+    pub fn guest_shows_picture(&mut self, vm_id: SparseVmId) {
+        let guest = self.guest_mut(vm_id);
+        if guest.at_picture.is_none() {
+            guest.at_picture = Some(guest.now);
+            guest.most_after_picture = guest.now;
+        }
     }
 
     fn frame_at(&mut self, hpa: u64) -> Option<&mut FrameState> {
@@ -339,6 +387,7 @@ impl FramePool {
         };
         *frame = FrameState::Free;
         self.sparse_count -= 1;
+        self.guest_mut(vm_id).now -= 1;
         true
     }
 
@@ -357,6 +406,7 @@ impl FramePool {
                 } else {
                     *frame = FrameState::Kept(1);
                     self.kept_count += 1;
+                    self.guest_mut(vm_id).now -= 1;
                 }
             }
         }
@@ -391,6 +441,7 @@ impl FramePool {
             }
         }
         self.sparse_count -= freed;
+        self.guests.retain(|(id, _)| *id != vm_id);
         freed
     }
 }

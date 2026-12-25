@@ -4420,6 +4420,7 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
             SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
+        let mut shown = false;
         pool::set_background(slot_idx, args.surface.is_some_and(|id| crate::live_window::is_hidden(id.surface)));
         SMP_APP_SAVE_ORDER[slot_idx].open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
         if let Some(vg) = args.venus_grant {
@@ -4613,6 +4614,13 @@ pub(crate) async fn run_smp_guest<'a>(
             }
             crate::gpu_bridge::drain_pending_fb_updates();
             let _ = pool::reap_drained_workers();
+            if !shown
+                && let (Some(id), Some(vm_id)) = (args.surface, args.sparse_vm_id)
+                && crate::live_window::has_shown(id, None)
+            {
+                mem::guest_shows_picture(vm_id);
+                shown = true;
+            }
             cranos_runtime::checkpoint().await;
         }
 

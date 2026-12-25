@@ -4955,14 +4955,18 @@ async unsafe fn run_guest_sliced_ex(
         let faults = npt.demand_fault_count();
         let reclaimed = mmio_bus.balloon_reclaimed_2m_chunks();
         if faults > 0 || reclaimed > 0 {
+            let own = sparse_vm_id.map(mem::guest_frames).unwrap_or_default();
+            // The measured value for the reserve of a running guest comes from this line.
+            let growth = own.growth_bytes().map_or_else(|| "none".into(), |bytes| format!("{}MiB", bytes >> 20));
             crate::kprintln!(
-                "[guest-ram] sparse={} demand_faults={} faulted={}MiB cow_faults={} balloon_reclaimed={}MiB total={}MiB",
+                "[guest-ram] sparse={} demand_faults={} faulted={}MiB cow_faults={} balloon_reclaimed={}MiB total={}MiB most={}MiB growth_after_picture={growth}",
                 use_sparse_ram,
                 faults,
                 faults * 2,
                 cow_faults,
                 reclaimed * 2,
                 ram_size >> 20,
+                own.most * 2,
             );
         }
     }

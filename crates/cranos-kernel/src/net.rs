@@ -5290,6 +5290,24 @@ impl NetStack {
                     );
                 }
             }
+        } else if method == "GET" && path_base == "/gpu/arbiter/policy" {
+            let body = crate::gpu_queue_arbiter::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/arbiter/selftest" {
+            match crate::gpu_queue_arbiter::selftest_json() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "GET" && path_base == "/zygote/status" {
             let body = format!("{}\n", crate::zygote_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

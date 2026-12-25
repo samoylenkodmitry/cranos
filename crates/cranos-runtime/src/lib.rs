@@ -66,6 +66,7 @@ pub mod gpu_driver_sdk;
 pub mod gpu_fault_recovery;
 pub mod gpu_hal_arch;
 pub mod gpu_protocol;
+pub mod gpu_queue_arbiter;
 pub mod gpu_service;
 pub mod gpu_startup_policy;
 pub mod gpu_vas;

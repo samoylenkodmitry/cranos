@@ -24,8 +24,10 @@ impl Drop for Lease {
     }
 }
 
+/// CranOS can prepare the stored Windows again, so its memory counts like a copy on the disk.
 fn memory(own: &[&str]) -> Memory {
-    Memory { free: mem::free_guest_ram_bytes() as u64, saved_copies: copies::spare_bytes(own) }
+    let saved_copies = copies::spare_bytes(own) + crate::svm_uefi::stored::unused_bytes();
+    Memory { free: mem::free_guest_ram_bytes() as u64, saved_copies }
 }
 
 /// Takes the memory for a guest with this instance, or explains to a person why it does not start. A

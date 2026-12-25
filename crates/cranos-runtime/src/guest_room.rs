@@ -28,8 +28,9 @@ impl Need {
 pub struct Memory {
     /// Nobody uses it.
     pub free: u64,
-    /// The copies of closed programs that are complete on a disk. They can leave the memory at once. A
-    /// copy without its place on a disk is used memory, also while CranOS still writes it.
+    /// The copies of closed programs that are complete on a disk, and the stored systems that CranOS can
+    /// make again. They can leave the memory at once. The copy of a program without its place on a disk
+    /// is used memory, also while CranOS still writes it.
     pub saved_copies: u64,
 }
 

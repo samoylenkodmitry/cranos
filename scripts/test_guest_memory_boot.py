@@ -160,6 +160,7 @@ def start_without_a_window(cranos: Cranos) -> None:
         cranos.until("the message", lambda: "of another computer is open. Close it first." in cranos.labels())
         print(f"PASS a guest without a place for its window does not start: {text}", flush=True)
         cranos.call("/remote/disconnect", {})
+        cranos.until("the end of the picture", lambda: not cranos.call("/vm/window")["active"])
         cranos.start(256)
         cranos.until("the guest", lambda: cranos.status()["exits"])
         assert cranos.call("/vm/window")["active"], "the guest has no window"

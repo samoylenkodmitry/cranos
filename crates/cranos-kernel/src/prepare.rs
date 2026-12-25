@@ -219,6 +219,14 @@ pub async fn make_way(target: &Entry, key: &str) {
     }
 }
 
+/// A person needs the memory of a program that CranOS prepares. Returns false when nothing is prepared now.
+pub fn gives_memory() -> bool {
+    let mut slot = JOB.lock();
+    let Some(job) = slot.as_mut() else { return false };
+    job.wanted = true;
+    true
+}
+
 /// A person starts a program again without its memory. A prepared copy that ended early does not come back.
 pub fn start_fresh(entry: &Entry) {
     let key = memory_name(entry);
@@ -298,7 +306,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
             || live_window::is_starting()
             || crate::session_end::is_active(),
         hot: crate::power::snapshot().temp_c.is_some_and(|temp| temp >= HOT_C),
-        free_bytes: crate::mem::free_guest_ram_bytes() as u64 + copies::spare_bytes(),
+        free_bytes: crate::guest_room::free_bytes(),
         free_places: crate::tools::free_places(),
     }
 }

@@ -261,6 +261,8 @@ pub enum UiAction {
     CloseEnded(u64),
     /// Starts the program of this panel.
     OpenAgain(u64),
+    /// Ends a closed program that waits in the memory. The text is the name of its memory.
+    QuitClosed(String),
     LockScreen,
     /// Opens the screen that sets, changes or removes the password.
     Password(crate::lock_screen::Task),

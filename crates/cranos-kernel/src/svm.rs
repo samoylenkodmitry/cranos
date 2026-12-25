@@ -791,7 +791,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=4 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 loglevel=5 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -2065,6 +2065,10 @@ impl Uart16550 {
     }
 
     pub(crate) fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
+        let _ = self.write_port_tx(port, val, out);
+    }
+
+    pub(crate) fn write_port_tx(&mut self, port: u16, val: u8, out: &mut Vec<u8>) -> Option<u8> {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
             0x3F8 if !dlab => {
@@ -2086,14 +2090,33 @@ impl Uart16550 {
                         &out[start..end],
                     );
                 }
+                Some(val)
             }
-            0x3F9 if !dlab => self.ier = val,
-            0x3FB => self.lcr = val,
-            0x3FC => self.mcr = val,
-            0x3FF => self.scr = val,
-            0x070 => self.rtc.write_index(val),
-            0x071 => self.rtc.write_data(val),
-            _ => {}
+            0x3F9 if !dlab => {
+                self.ier = val;
+                None
+            }
+            0x3FB => {
+                self.lcr = val;
+                None
+            }
+            0x3FC => {
+                self.mcr = val;
+                None
+            }
+            0x3FF => {
+                self.scr = val;
+                None
+            }
+            0x070 => {
+                self.rtc.write_index(val);
+                None
+            }
+            0x071 => {
+                self.rtc.write_data(val);
+                None
+            }
+            _ => None,
         }
     }
 
@@ -2614,15 +2637,19 @@ impl VmExecState<'_> {
                     if !is_in && port == 0x3F8 {
                         let is_rep = (self.exit_info1 & (1 << 3)) != 0;
                         let count = if is_rep { self.regs.rcx } else { 1 }.min(4096);
-                        let prev_len = self.serial_out.len();
+                        let mut pushed = Vec::new();
                         for _ in 0..count {
-                            if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) } {
-                                self.uart.write_port(port, b, &mut self.serial_out);
+                            if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) }
+                                && let Some(tx) =
+                                    self.uart.write_port_tx(port, b, &mut self.serial_out)
+                                && self.gpu_service_ctrl
+                            {
+                                pushed.push(tx);
                             }
                             self.regs.rsi = self.regs.rsi.wrapping_add(1);
                         }
-                        if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
-                            crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
+                        if !pushed.is_empty() {
+                            crate::gpu_bridge::push_service_serial(&pushed);
                         }
                         if is_rep {
                             self.regs.rcx = self.regs.rcx.saturating_sub(count);
@@ -2711,10 +2738,11 @@ impl VmExecState<'_> {
                                 _ => self.pic_imr = byte,
                             }
                         } else {
-                            let prev_len = self.serial_out.len();
-                            self.uart.write_port(port, byte, &mut self.serial_out);
-                            if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
-                                crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
+                            if let Some(tx) =
+                                self.uart.write_port_tx(port, byte, &mut self.serial_out)
+                                && self.gpu_service_ctrl
+                            {
+                                crate::gpu_bridge::push_service_serial(&[tx]);
                             }
                         }
                     }

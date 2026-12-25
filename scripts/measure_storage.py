@@ -34,7 +34,7 @@ NAME = "measure"
 KINDS = ["folder", "image"]
 # More names in the image, so a later kind needs no new image.
 SPARE = ["folder", "image", "gather", "other"]
-TESTS = {"files": 900, "page": 500}  # The size of the home in MiB
+TESTS = {"files": 900, "page": 500, "rest": 64}  # The size of the home in MiB
 LINES = {
     "small-make": "2000 files of 4 KiB, make", "small-make-saved": "2000 files of 4 KiB, make and save",
     "small-read": "2000 files of 4 KiB, read", "small-delete": "2000 files of 4 KiB, delete",
@@ -43,6 +43,10 @@ LINES = {
     "large-1m": "256 MiB in pieces of 1 MiB, saved",
     "page-asked": "Firefox asks for the first page", "page-shown": "Firefox shows the first page",
     "page-click": "from the click to the first page",
+    "rest-service": "a minute at rest, file service, ms", "rest-sleeps": "a minute at rest, sleeps of the service",
+    "rest-exits": "at rest, exits of the guest in a second",
+    "tick-service": "a line each second, file service, ms", "tick-sleeps": "a line each second, sleeps",
+    "tick-exits": "a line each second, exits in a second",
 }
 
 
@@ -64,7 +68,7 @@ def make_image(source, out, browser):
             for test in TESTS:
                 script = f"{test}-{kind}.sh"
                 work = f"page /host/results/{test}-{kind}.txt {browser}" if test == "page" else \
-                    f"files /host/results/{test}-{kind}.txt"
+                    f"{test} /host/results/{test}-{kind}.txt"
                 (tmp / script).write_text(f'#!/bin/bash\ncd "$HOME"\nexec /mnt/home_speed {work}\n')
                 lines += [f"write {script} /apps/{script}", f"sif /apps/{script} mode 0100755"]
         commands(out, lines, tmp)
@@ -205,10 +209,13 @@ def measure(person, test, kind, data):
     person.launcher(entry["label"], f"launcher:container:{person.index(entry)}")
     clicked = time.monotonic()
 
-    last = {}
+    last, exits = {}, {}
 
     def ended():
         last.update(d.post("/storage/vfs", {"action": "read", "path": place}))
+        for word in ("rest-begin", "rest-sleeps", "tick-begin", "tick-sleeps"):
+            if last["ok"] and f"\n{word} " in last["text"] and word not in exits:
+                exits[word] = time.monotonic(), guest_exits(d)
         return last["text"] if last["ok"] and "\nend " in last["text"] else None
 
     try:
@@ -234,7 +241,16 @@ def measure(person, test, kind, data):
             d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
         wait_for("end of the program", lambda: person.sessions() <= known, 60)
     numbers = {word: float(rest) for word, rest in rows if word in LINES}
+    for part in ("rest", "tick") if test == "rest" else ():
+        (begin, first), (end, final) = exits[f"{part}-begin"], exits[f"{part}-sleeps"]
+        numbers[f"{part}-exits"] = round((final - first) / (end - begin))
     return numbers | ({"page-click": round(spent, 2)} if test == "page" else {})
+
+
+def guest_exits(d):
+    """Return how often the guests gave their processors to CranOS so far. The storage service has its own count."""
+    others = "halt_poll_hit", "ipi_skipped", "halt_wake"
+    return sum(count for name, count in d.get("/vm/status")["smp_exits"].items() if name not in others)
 
 
 def requests(d):
@@ -258,7 +274,7 @@ def run(person, args, chosen, data):
     saved = args.folder / "homes.json"
     results = json.loads(saved.read_text()) if saved.exists() else {"kinds": {}}
     results["stores"] = speeds(person.steps.log_text())  # The log loses its first lines later.
-    for test in args.test or TESTS:
+    for test in args.test or ("files", "page"):
         for turn in range(args.rounds):
             for kind in chosen:
                 with person.steps(f"{test}-{kind}-{turn + 1}"):
@@ -394,7 +410,7 @@ def main():
         part.add_argument("--profile", type=Path, required=part is linux, help="the used home from the part emulator")
     for part in (linux, machine, qemu):
         part.add_argument("--kind", action="append", metavar="NAME[=OPTIONS]", help="the default is folder and image")
-        part.add_argument("--test", action="append", choices=tuple(TESTS), help="the default is both")
+        part.add_argument("--test", action="append", choices=tuple(TESTS), help="the default is files and page")
         part.add_argument("--rounds", type=int, default=1, help="the kinds take turns so many times")
     qemu.add_argument("--memory", type=int, default=16384, help="MiB")
     for part in (machine, only_log, qemu):

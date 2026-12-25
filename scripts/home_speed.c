@@ -2,11 +2,13 @@
 
    home_speed files RESULT          the work with files, in the current folder
    home_speed page RESULT PROGRAM   starts a browser and waits until it has drawn its first page
+   home_speed rest RESULT          a minute without work, then a minute with one short line in a file each second
 
-   Each line of RESULT has a name and a number of seconds. The last line is "end ok" or "end" with the reason of a
+   Each line of RESULT has a name and a number, most often of seconds. The last line is "end ok" or "end" with the reason of a
    fault. RESULT lies in a mounted folder, so CranOS can read it for each kind of home. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +29,8 @@
 #define LARGE (256u << 20)
 #define PORT 8123
 #define CLIENTS 16
+#define REST 60
+#define SERVICES 8
 
 static FILE *result;
 
@@ -203,6 +207,72 @@ static void files(void)
     large_file(1 << 20, "1m");
 }
 
+/* The processor time and the number of sleeps of the file service in this guest. */
+static void service_use(double *ms, double *sleeps)
+{
+    char path[64], text[256];
+    DIR *folder = opendir("/proc");
+    struct dirent *entry;
+    int found = 0;
+
+    *ms = *sleeps = 0;
+    must(folder != NULL, "/proc");
+    while ((entry = readdir(folder))) {
+        int pid = atoi(entry->d_name), ours = 0;
+        struct timespec t;
+        clockid_t clock;
+        FILE *file;
+
+        if (pid <= 0) continue;
+        snprintf(path, sizeof path, "/proc/%d/status", pid);
+        if (!(file = fopen(path, "r"))) continue;
+        while (fgets(text, sizeof text, file)) {
+            if (!strncmp(text, "Name:", 5)) ours = !strcmp(text, "Name:\tvfs_ro\n");
+            if (ours && !strncmp(text, "voluntary_ctxt_switches:", 24)) *sleeps += atof(text + 24);
+        }
+        fclose(file);
+        if (!ours) continue;
+        must(clock_getcpuclockid(pid, &clock) == 0 && clock_gettime(clock, &t) == 0, "the clock of the file service");
+        *ms += t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+        found++;
+    }
+    closedir(folder);
+    if (!found) fail("this guest has no file service");
+}
+
+static void one_minute(const char *name, int writes)
+{
+    double ms, sleeps, end = now() + REST, next = now(), ms_after, sleeps_after;
+    char label[32];
+
+    /* The script reads the exits of the guest when it sees this line, and again at the end of the minute. */
+    snprintf(label, sizeof label, "%s-begin", name);
+    line(label, 0);
+    sleep(1);
+    service_use(&ms, &sleeps);
+    while (now() < end) {
+        if (writes) {
+            int fd = open("speed-log", O_WRONLY | O_CREAT | O_APPEND, 0600);
+            must(fd >= 0 && write(fd, "one line of a program\n", 22) == 22 && close(fd) == 0, "speed-log");
+        }
+        next += 1;
+        while (now() < next) usleep((useconds_t)((next - now()) * 1e6) + 1);
+    }
+    service_use(&ms_after, &sleeps_after);
+    snprintf(label, sizeof label, "%s-service", name);
+    line(label, ms_after - ms);
+    snprintf(label, sizeof label, "%s-sleeps", name);
+    line(label, sleeps_after - sleeps);
+}
+
+static void rest(void)
+{
+    sleep(10);
+    one_minute("rest", 0);
+    one_minute("tick", 1);
+    must(unlink("speed-log") == 0, "speed-log");
+}
+
 static const char PAGE[] =
     "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\r\n"
     "<!doctype html><title>First page</title><body style='background:teal;color:white;font:40px sans-serif'>"
@@ -292,7 +362,8 @@ int main(int argc, char **argv)
     fprintf(result, "begin 0\n");
     fflush(result);
     if (argc == 4 && !strcmp(argv[1], "page")) return page(argv[3]);
-    files();
+    if (!strcmp(argv[1], "rest")) rest();
+    else files();
     fputs("end ok\n", result);
     fclose(result);
     /* The container stays until the script closes it. */

@@ -65,6 +65,11 @@ pub(crate) fn record_dns_resolved() {
     let _ = record_once(&DNS_RESOLVED_TSC);
 }
 
+#[inline]
+pub(crate) fn snapshot_store_recorded() -> bool {
+    SNAPSHOT_STORE_READY_TSC.load(Ordering::Relaxed) != 0
+}
+
 pub(crate) fn record_snapshot_store_ready() {
     let _ = record_once(&SNAPSHOT_STORE_READY_TSC);
 }

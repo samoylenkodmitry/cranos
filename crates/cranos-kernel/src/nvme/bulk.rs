@@ -25,8 +25,8 @@ pub(super) const QUEUE: u16 = 2;
 pub const PLACES: usize = 16;
 const PIECE: usize = 512 * 1024;
 const PAGE: usize = 4096;
-/// A user without a waiting person gets so many places when no other queue 1 I/O is active.
-const PLACES_LATER: usize = 8;
+/// A user without a waiting person gets so many places.
+const PLACES_LATER: usize = 4;
 /// It gets one place while other users of the drive work. Their last request is younger than this time.
 const OTHERS_NS: u64 = 5_000_000;
 /// The driver gives up the second queue after so many answers without a command.

@@ -431,6 +431,9 @@ pub async fn load_or_get_app_snapshot_checked(
     // Only a cache miss needs the initial disk probe at power-on.
     if slot == cranos_runtime::linux_base::KEY {
         crate::vm_snapshot_store::opened().await;
+        if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+            crate::boot_trace::record_snapshot_store_ready();
+        }
     }
     // When either layout is possible the manifest above makes the final decision.
     let (mem_mib, vcpus) = if previous.is_some() { (0, 0) } else { (mem_mib, vcpus) };

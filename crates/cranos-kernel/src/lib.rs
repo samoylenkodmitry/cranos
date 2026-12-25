@@ -2774,6 +2774,9 @@ fn kernel_main(
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if !boot_trace::snapshot_store_recorded() && vm_snapshot_store::is_open() {
+                boot_trace::record_snapshot_store_ready();
+            }
             if program_icons::step() {
                 shared.borrow_mut().notify();
             }

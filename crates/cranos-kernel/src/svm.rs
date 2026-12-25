@@ -5623,6 +5623,9 @@ pub async fn run_installed_with_handoff_mode(
         return Err("Linux applications need the host preemption timer".into());
     }
     crate::vm_snapshot_store::opened().await;
+    if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+        crate::boot_trace::record_snapshot_store_ready();
+    }
     let app_key = crate::session_end::memory_name(target);
     let hidden = crate::live_window::is_hidden(id.surface);
     // The guest continues with its own copy or with a clone of the common system. A copy on the disk
@@ -5696,6 +5699,9 @@ pub async fn run_installed_with_handoff_mode(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
+    if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+        crate::boot_trace::record_snapshot_store_ready();
+    }
         // A program that keeps no memory has no old one to miss.
         home_number = Some(match target.keep_memory {
             true => crate::home_mark::start(&app_key, &folder, &target.label).await,

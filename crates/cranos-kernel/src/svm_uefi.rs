@@ -2360,7 +2360,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         Role::Preparation => ram_bytes + own + one_container,
         Role::Programs => one_container,
     };
-    if cfg.role == Role::Container && !stored::is_there() && !windows_base::is_loading() {
+    // [`windows_base`] loads the copy for the programs of a person.
+    let by_hand = matches!(cfg.role, Role::Desktop | Role::Container);
+    if by_hand && !stored::is_there() && !windows_base::is_loading() {
         match stored::disk::load(cfg.clone()).await {
             Ok(()) | Err(Missing::NoCopy) => {}
             // The next stored guest takes the place of this copy.

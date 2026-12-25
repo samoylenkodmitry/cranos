@@ -22,11 +22,12 @@ use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
 use cranos_runtime::iommu_domain::ReadWindow;
+use cranos_runtime::vram_layout::{SHARED_LLM_FALLBACK_TOTAL_MIB, shared_llm_budget_mib};
 
 use crate::cpu;
 use crate::gpu_bridge;
 use crate::kprintln;
-use crate::nvgpu::{flush_dma_pub, pci_gpu_bar0, wr32_pub};
+use crate::nvgpu::{flush_dma_pub, pci_gpu_bar0, vram_size_mib, wr32_pub};
 use crate::nvgpu_exec::{LoadedKernels, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 
@@ -39,7 +40,6 @@ const CODE_BYTES: u64 = 8 << 20;
 const STAGE_TOTAL_BYTES: u64 = 4 << 20;
 const SCRATCH_QMD_OFF: usize = (STAGE_TOTAL_BYTES as usize) - 0x1000;
 const STAGE_USABLE_BYTES: usize = SCRATCH_QMD_OFF;
-const SHARED_VRAM_BUDGET_MIB: u64 = 5120;
 const CARD_OPEN_TIMEOUT_MS: u64 = 2_500;
 const CARD_RPC_TIMEOUT_MS: u64 = 2_000;
 const CARD_LEAVE_TIMEOUT_MS: u64 = 5_000;
@@ -320,6 +320,7 @@ pub struct SharedCardState {
     stage_buf: GpuSysBuf,
     scratch_qmd: GpuSysBuf,
     vram_allocs: Vec<CardMemory>,
+    vram_total_mib: u64,
     vram_bytes_used: u64,
     sys_allocs: Vec<CardMemory>,
     weights_window: Option<(u32, ReadWindow, u64)>,
@@ -718,6 +719,12 @@ impl SharedCardOpenJob {
                     ui_frost_box_h: 0, ui_frost_box_v_masked: 0, ui_glass_blur_h: 0,
                     ui_glass_blur_v_tint: 0,
                 };
+                let detected_vram_mib = vram_size_mib(bar0);
+                let vram_total_mib = if (512..=65536).contains(&detected_vram_mib) {
+                    detected_vram_mib
+                } else {
+                    SHARED_LLM_FALLBACK_TOTAL_MIB
+                };
                 let mut st = Box::new(SharedCardState {
                     open,
                     bar0,
@@ -731,6 +738,7 @@ impl SharedCardOpenJob {
                     stage_buf,
                     scratch_qmd,
                     vram_allocs: Vec::new(),
+                    vram_total_mib,
                     vram_bytes_used: LMEM_BYTES + CODE_BYTES,
                     sys_allocs: Vec::new(),
                     weights_window: None,
@@ -1550,12 +1558,28 @@ impl SharedCardState {
         }
     }
 
+    pub fn vram_total_mib(&self) -> u64 {
+        self.vram_total_mib
+    }
+
+    pub fn vram_budget_mib(&self) -> u64 {
+        shared_llm_budget_mib(self.vram_total_mib, gpu_bridge::active_venus_client_count())
+    }
+
+    pub fn vram_solo_budget_mib(&self) -> u64 {
+        shared_llm_budget_mib(self.vram_total_mib, 0)
+    }
+
     pub fn vram_used_mib(&self) -> u64 {
         self.vram_bytes_used >> 20
     }
 
     pub fn vram_free_mib(&self) -> u64 {
-        SHARED_VRAM_BUDGET_MIB.saturating_sub(self.vram_used_mib())
+        self.vram_budget_mib().saturating_sub(self.vram_used_mib())
+    }
+
+    pub fn vram_solo_free_mib(&self) -> u64 {
+        self.vram_solo_budget_mib().saturating_sub(self.vram_used_mib())
     }
 
     pub fn zero_vram_range(&mut self, dst_va: u64, len: usize) -> Result<(), String> {

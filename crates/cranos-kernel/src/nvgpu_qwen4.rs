@@ -24,6 +24,9 @@ use cranos_llm::{
     GgmlType, ParallelRunner, Qwen4ExpModel, Qwen4ExpState, Qwen4GroupedMoeScratch, Qwen4Mat,
     Qwen4Mixer, Qwen4MoeScratch,
 };
+use cranos_runtime::vram_layout::{
+    CacheLimit, SHARED_CACHE_HEADROOM_MIB, shared_cache_limit_mib,
+};
 
 use crate::cpu;
 use crate::kprintln;
@@ -223,14 +226,30 @@ pub fn set_config(u: Qwen4ConfigUpdate) {
             CFG_MAX_INFLIGHT_CE.load(Ordering::Relaxed),
         );
         if u.cache_mib.is_some() {
-            let lim = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+            let manual_mib = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+            let manual_opt = (manual_mib > 0).then_some(manual_mib);
             if nvgpu_exec::with_compute(|st| {
-                g.cache.set_limit_reclaim(st, lim);
+                let limit = if st.is_shared_card() {
+                    let vc = crate::gpu_bridge::active_venus_client_count();
+                    g.last_venus_clients = vc;
+                    LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+                    CacheLimit::MaxMib(shared_cache_limit_mib(
+                        st.vram_total_mib(),
+                        vc,
+                        g.base_vram_mib,
+                        SHARED_CACHE_HEADROOM_MIB,
+                        manual_opt,
+                    ))
+                } else {
+                    CacheLimit::from_config_mib(manual_mib)
+                };
+                g.cache.set_limit_reclaim(st, limit);
+                g.vram_used_mib = st.vram_used_mib();
                 Ok(())
             })
             .is_err()
             {
-                g.cache.set_limit(lim);
+                g.cache.set_limit(CacheLimit::from_config_mib(manual_mib));
             }
         }
     }
@@ -1290,6 +1309,8 @@ struct NvGpuQwen4 {
     idx_kpool: usize,
     rms_eps: f32,
     upload_ms: u64,
+    base_vram_mib: u64,
+    last_venus_clients: usize,
     vram_used_mib: u64,
     q4k: Q4Kernels,
     sem_va: u64,
@@ -1344,7 +1365,60 @@ struct NvGpuQwen4 {
 }
 
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static LAST_RECONCILED_VENUS_CLIENTS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static mut ACTIVE_Q4: Option<NvGpuQwen4> = None;
+
+fn apply_shared_vram_budget(g: &mut NvGpuQwen4, st: &mut ComputeState, vc: usize) {
+    let manual_mib = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+    let cap = shared_cache_limit_mib(
+        st.vram_total_mib(),
+        vc,
+        g.base_vram_mib,
+        SHARED_CACHE_HEADROOM_MIB,
+        (manual_mib > 0).then_some(manual_mib),
+    );
+    g.cache.set_limit_reclaim(st, CacheLimit::MaxMib(cap));
+    g.last_venus_clients = vc;
+    g.vram_used_mib = st.vram_used_mib();
+    LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+    kprintln!(
+        "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
+        vc,
+        st.vram_budget_mib(),
+        g.cache.stats.total_slots,
+        g.cache.stats.total_mib,
+        g.vram_used_mib,
+        st.vram_free_mib()
+    );
+}
+
+/// Adjusts shared-card expert cache slabs whenever the number of open Venus clients changes,
+/// freeing 256 MiB slabs via `CardGive` when apps open and reclaiming solo VRAM when apps close.
+pub fn reconcile_shared_vram_budget() {
+    if !ACTIVE_FLAG.load(Ordering::Acquire) {
+        return;
+    }
+    let vc = crate::gpu_bridge::active_venus_client_count();
+    if vc == LAST_RECONCILED_VENUS_CLIENTS.load(Ordering::Relaxed) {
+        return;
+    }
+    if !nvgpu_exec::is_shared_compute_ready() {
+        return;
+    }
+    let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
+        return;
+    };
+    if vc == g.last_venus_clients {
+        LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+        return;
+    }
+    let _ = nvgpu_exec::with_compute(|st| {
+        if st.is_shared_card() {
+            apply_shared_vram_budget(g, st, vc);
+        }
+        Ok(())
+    });
+}
 
 impl NvGpuQwen4 {
     fn dflash_ready(&self) -> bool {
@@ -1544,6 +1618,7 @@ pub fn status_line() -> String {
 
 pub fn unload_active() {
     ACTIVE_FLAG.store(false, Ordering::Release);
+    LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
     let mut old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
     if let Some(ref mut g) = old {
         let _ = nvgpu_exec::with_compute(|st| {
@@ -1560,6 +1635,7 @@ pub fn unload_active() {
 /// freshly mapped shared `ReadWindow`.
 pub(crate) fn clear_active_for_reupload() {
     ACTIVE_FLAG.store(false, Ordering::Release);
+    LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
     unsafe {
         let _ = (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take();
     }
@@ -2607,6 +2683,8 @@ pub struct Qwen4UploadJob {
     lgpus: Vec<LayerGpu>,
     dflash: Option<NvGpuDFlash2>,
     cache: Option<ExpertVramCache>,
+    base_vram_mib: u64,
+    last_venus_clients: usize,
     stage: Q4UploadStage,
     waiting_card_rpc: bool,
     boosted: bool,
@@ -2638,6 +2716,8 @@ impl Qwen4UploadJob {
             lgpus: Vec::with_capacity(m.config.n_layers),
             dflash: None,
             cache: None,
+            base_vram_mib: 0,
+            last_venus_clients: 0,
             stage: Q4UploadStage::ResetArena,
             waiting_card_rpc: false,
             boosted: false,
@@ -3046,6 +3126,7 @@ impl Qwen4UploadJob {
                                 }
                             }
                         }
+                        self.base_vram_mib = st.vram_used_mib();
                         let cache_job = ExpertCacheBuildJob::start(
                             st,
                             m,
@@ -3070,7 +3151,21 @@ impl Qwen4UploadJob {
                                     self.cfg.max_promote_per_layer,
                                     self.cfg.max_inflight_ce,
                                 );
-                                cache.set_limit_reclaim(st, self.cfg.cache_mib as u64);
+                                let manual_mib = self.cfg.cache_mib as u64;
+                                let limit = if st.is_shared_card() {
+                                    let vc = crate::gpu_bridge::active_venus_client_count();
+                                    self.last_venus_clients = vc;
+                                    CacheLimit::MaxMib(shared_cache_limit_mib(
+                                        st.vram_total_mib(),
+                                        vc,
+                                        self.base_vram_mib,
+                                        SHARED_CACHE_HEADROOM_MIB,
+                                        (manual_mib > 0).then_some(manual_mib),
+                                    ))
+                                } else {
+                                    CacheLimit::from_config_mib(manual_mib)
+                                };
+                                cache.set_limit_reclaim(st, limit);
                                 cache.last_ce_sem = 0;
                                 for (il, lg) in self.lgpus.iter_mut().enumerate() {
                                     lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
@@ -3096,9 +3191,11 @@ impl Qwen4UploadJob {
         match res {
             Ok(Some(eng)) => {
                 self.finished = true;
+                let vc = eng.last_venus_clients;
                 unsafe {
                     ACTIVE_Q4 = Some(eng);
                 }
+                LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
                 ACTIVE_FLAG.store(true, Ordering::Release);
                 Ok(UploadStep::Done(true))
             }
@@ -3646,6 +3743,8 @@ impl Qwen4UploadJob {
             idx_kpool: kpool,
             rms_eps: c.rms_norm_eps,
             upload_ms: 0,
+            base_vram_mib: self.base_vram_mib,
+            last_venus_clients: self.last_venus_clients,
             vram_used_mib: st.vram_used_mib(),
             q4k,
             sem_va,
@@ -4009,6 +4108,12 @@ pub fn forward_batch(
     };
 
     nvgpu_exec::with_compute(|st| {
+        if st.is_shared_card() {
+            let vc = crate::gpu_bridge::active_venus_client_count();
+            if vc != g.last_venus_clients {
+                apply_shared_vram_budget(g, st, vc);
+            }
+        }
         let qmd_prof = CFG_QMD_PROF.load(Ordering::Relaxed);
         let g_slot = g.select_graph(st, b_tok, commit, head, qmd_prof)?;
         if qmd_prof {

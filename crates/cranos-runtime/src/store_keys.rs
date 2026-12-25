@@ -396,7 +396,9 @@ impl Keys {
     /// key of the firmware goes to the next kernel. A computer with a password has none. The next kernel reads
     /// `STORE.KEY` itself, so a person with a password types it again.
     pub fn leave(&mut self) -> Option<MainKey> {
-        core::mem::replace(self, Self { is_open: false, ..Self::new() }).board.take()
+        // A computer with a password still writes no open copy.
+        let nothing = Self { is_open: false, protection: self.protection.clone(), ..Self::new() };
+        core::mem::replace(self, nothing).board.take()
     }
 
     /// Reads the files again after [`Found::Unreadable`]. With a password the keys then wait for it.

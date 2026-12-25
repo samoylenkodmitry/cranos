@@ -10,6 +10,18 @@ pub fn allocate_id() -> u64 {
         .expect("boot identifier space exhausted")
 }
 
+/// Immutable activation identifier for a running app or background task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstanceId(pub u64);
+
+/// Immutable surface attachment identifier distinguishing same-title windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SurfaceId(pub u64);
+
+/// Stable identifier for a published action callable across launcher, chat, and generated apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActionId(pub u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant<T> {
     run: u64,
@@ -21,6 +33,22 @@ pub struct Status {
     pub handle: u64,
     pub run: Option<u64>,
     pub surface: Option<u64>,
+}
+
+impl Status {
+    pub const fn instance_id(&self) -> Option<InstanceId> {
+        match self.run {
+            Some(id) => Some(InstanceId(id)),
+            None => None,
+        }
+    }
+
+    pub const fn surface_id(&self) -> Option<SurfaceId> {
+        match self.surface {
+            Some(id) => Some(SurfaceId(id)),
+            None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -113,6 +113,7 @@ static void write_file(const char *path, const char *text) {
 
 /* A program reads files while Linux has not sent all their writes. */
 static void read_unsent_files(int cached) {
+    fflush(stdout);
     pid_t program = fork();
     if (program == 0) {
         int reads = 0;

@@ -41,7 +41,8 @@ IMAGE = "/cranos/stored_probe.img"
 WORKING_IMAGE = "/cranos/working_probe.img"
 BLOCK = 1000
 FIELDS = "n born disk memory_wrong tsc hpet pm ref page clock".split()
-LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS))
+# The guest can print the last number of a line at this moment. Such a line has no end yet.
+LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS) + r"(?=[\r\n])")
 STEP = 0.2
 RESET_AT = 80
 

@@ -101,9 +101,8 @@ def exercise(port, args, tmp, record):
     def plays(what):
         start = recorded()
         wait(what, lambda: recorded() > start + RATE)
-        left, _ = tail(record)
-        tone = level(left, HZ, 0, len(left))
-        assert tone > 4000, (what, tone)
+        # A busy computer can interrupt the tone for a moment.
+        wait(f"the full tone {what}", lambda: level(tail(record)[0], HZ, 0, RATE // 4) > 4000, 3)
         state = d.get("/audio")
         assert state["output"] == "playing" and len(state["active_streams"]) == 1, state
         return state

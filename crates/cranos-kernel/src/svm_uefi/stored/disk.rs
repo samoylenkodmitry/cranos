@@ -12,6 +12,7 @@ use cranos_runtime::win_snapshot::StoredWindows;
 
 use super::super::Machine;
 use super::*;
+use crate::store_key::{self, Kind};
 use crate::vm_snapshot_store::pack::Memory;
 use crate::vm_snapshot_store::save::{self, System};
 use crate::vm_snapshot_store::system::{self, Loaded, Missing};
@@ -75,10 +76,21 @@ impl Memory for Parts {
     }
 }
 
+/// A copy can go to the disk. After the first password the store first overwrites a copy with the key of the
+/// firmware.
+fn may_save() -> bool {
+    store_key::can_save(Kind::Systems) && !store_key::has_old_system()
+}
+
+/// The disk can have a copy, and its key comes with the password of a person.
+pub(in crate::svm_uefi) fn waits_for_key() -> bool {
+    !store_key::is_settled() && crate::vm_snapshot_store::may_have_slot(WINDOWS)
+}
+
 /// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
     let Some(copy) = current().filter(|copy| copy.quiet) else { return };
-    if !crate::store_key::is_there() || copy.saved.swap(true, Ordering::Relaxed) {
+    if !may_save() || copy.saved.swap(true, Ordering::Relaxed) {
         return;
     }
     let record = StoredWindows {
@@ -101,7 +113,8 @@ pub(in crate::svm_uefi) fn save() {
     }
 }
 
-/// The store has more room now. The memory of closed programs can have pushed the copy out before.
+/// The disk does not have the copy any more, and the copy in the RAM can go there again. The memory of closed
+/// programs pushed it out and the store has more room now, or CranOS removed it together with its old key.
 pub(in crate::svm_uefi) fn save_again() {
     if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
         copy.saved.store(false, Ordering::Relaxed);
@@ -144,11 +157,11 @@ impl Drop for Frames {
     }
 }
 
-/// Loads the copy from the disk when it fits `container`. The caller deletes a copy that nobody can use.
+/// Loads the copy from the disk when it fits `container`.
 pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
     // A click can come before the store is open. Without this wait the disk seems to have no copy.
     crate::vm_snapshot_store::opened().await;
-    if !crate::store_key::is_there() || system::disk_mib(WINDOWS).is_none() {
+    if system::disk_mib(WINDOWS).is_none() {
         return Err(Missing::NoCopy);
     }
     let machine = Machine::open(&container).map_err(|_| Missing::NotNow("the disk with Windows does not open"))?;

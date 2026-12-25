@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
-use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Screen, View};
+use cranos_runtime::lock::{self, Derive, Disk, Key, Press, Screen, Typed, View};
 use cranos_runtime::session_end::{Goal, Origin};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
@@ -24,11 +24,11 @@ pub use cranos_runtime::lock::Task;
 
 use crate::cranpose_host::CranposeHost;
 use crate::input::{self, InputEvent, KeyCode, KeyedEvent};
+use crate::store_key::{self, file};
 use crate::sync::SpinMutex;
 use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
 
-const FOLDER: &str = "/esp/EFI/cranos";
 const KEY_PATH: &str = "/esp/EFI/cranos/LOCK.KEY";
 const COPY_PATH: &str = "/esp/EFI/cranos/LOCK.BAK";
 const ATTEMPTS_PATH: &str = "/esp/EFI/cranos/LOCKTRY.DAT";
@@ -46,47 +46,42 @@ struct Files;
 
 impl Disk for Files {
     fn write_attempts(&mut self, count: u32) -> Result<(), String> {
-        write(ATTEMPTS_PATH, &lock::encode_attempts(count))
+        fat32::write_file_safe(ATTEMPTS_PATH, &lock::encode_attempts(count)).map(|_| ()).map_err(|error| {
+            kprintln!("[lock] {ATTEMPTS_PATH}: {error}");
+            String::from(error)
+        })
     }
 
     fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
-        let file = lock::encode(key);
-        // A new stick without a file of settings has no such folder. The writes below report a failure.
-        let _ = fat32::ensure_dir(FOLDER);
-        if key.is_some() {
-            // The key without a password goes away first. After a power cut here the computer has neither.
-            crate::store_key::retire()?;
-        }
-        write(KEY_PATH, &file)?;
-        // The first write left the old password in the copy.
-        let _ = write(COPY_PATH, &file);
-        Ok(())
+        store_key::write(key)
     }
-}
 
-fn write(path: &str, data: &[u8]) -> Result<(), String> {
-    fat32::write_file_safe(path, data).map(|_| ()).map_err(|error| {
-        kprintln!("[lock] {path}: {error}");
-        String::from(error)
-    })
+    fn typed(&mut self, typed: &Typed, key: &Key) {
+        store_key::typed(typed, key);
+    }
+
+    fn checked(&mut self, right: bool) {
+        store_key::checked(right);
+    }
+
+    fn typed_new(&mut self, typed: &Typed, rounds: u32) {
+        store_key::typed_new(typed, rounds);
+    }
+
+    fn is_ready(&mut self) -> bool {
+        store_key::is_ready()
+    }
 }
 
 fn read(path: &str) -> Result<Vec<u8>, &'static str> {
     fat32::read_complete(path, MAX_FILE)
 }
 
-fn file<'a>(read: &'a Result<Vec<u8>, &'static str>) -> File<'a> {
-    match read {
-        Ok(bytes) => File::Content(bytes),
-        Err(fat32::NOT_FOUND) => File::Missing,
-        Err(_) => File::Unreadable,
-    }
-}
-
 /// Reads the password before the first picture of the desktop.
 pub fn restore() {
     let (key, copy, attempts) = (read(KEY_PATH), read(COPY_PATH), read(ATTEMPTS_PATH));
     let protection = lock::protection(file(&key), file(&copy));
+    store_key::restore(&protection);
     with(|screen| *screen = Screen::at_start(protection, lock::decode_attempts(file(&attempts)), cpu::now_nanos()));
 }
 
@@ -123,23 +118,28 @@ pub fn open(task: Task) {
     core::hint::black_box(Derive::new(b"sample", b"salt", SAMPLE).step(SAMPLE));
     let rounds = lock::rounds_for(SAMPLE, cpu::now_nanos().saturating_sub(began));
     let salt = crate::pal::random();
+    store_key::drop_new();
     with(|screen| screen.open(task, salt, rounds));
 }
 
-/// Does a part of a running check. Returns `true` while more is to do.
+/// Does a part of a running check, and of the work on the keys behind the password. Returns `true` while more is
+/// to do.
 pub fn work() -> bool {
-    if !is_shown() {
-        return false;
-    }
-    with(|screen| {
-        let until = cpu::now_nanos() + WORK_NS;
-        let mut now = cpu::now_nanos();
-        while screen.has_work(now) && now < until {
-            screen.work(2_000, now, &mut Files);
-            now = cpu::now_nanos();
-        }
-        screen.has_work(now)
-    })
+    let checks = is_shown()
+        && with(|screen| {
+            let until = cpu::now_nanos() + WORK_NS;
+            let mut now = cpu::now_nanos();
+            while screen.has_work(now) && now < until {
+                screen.work(2_000, now, &mut Files);
+                now = cpu::now_nanos();
+                if screen.waits_for_keys() {
+                    // Another processor or a later pass has to end its part first.
+                    break;
+                }
+            }
+            screen.has_work(now)
+        });
+    store_key::step() | checks
 }
 
 /// What the picture shows. A change of it draws a new picture.

@@ -1,4 +1,6 @@
 """Negative controls for the guest queue probe and CranOS framebuffer snapshots."""
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import struct
@@ -6,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import capture_prompt_parity as parity
 from capture_model_switch import capture, progress, unload
 from capture_shared_gpu import measure as measure_chat, sample as sample_chat, sample_windows
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
@@ -36,6 +39,158 @@ TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
 TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=17620000 "
             "error_ns=4700 late_ns=16610000\n"
             "FENCE_POLLS first_ns=315042 count=2 call_ns=22000 final_ns=11000 negative_ns=0 timer_ns=16610000\n")
+
+
+class PromptProbeTests(unittest.TestCase):
+    class Machine:
+        def __init__(self):
+            self.original = dict(dflash=False, mtp=True)
+            self.config = self.original.copy()
+            self.prompts = []
+            self.loads = []
+            self.active = None
+            self.gpu = False
+            self.logs = b"prior state\n"
+            self.pause = 4_056_781
+            self.count = 0
+            self.fault = None
+
+        def get(self, path, timeout):
+            if path == "/logs":
+                return self.logs, {}
+            if path == "/desktop/pause":
+                old, self.pause = self.pause, 0
+                row = dict(longest_us=old, disk_us=123)
+            elif path == "/models":
+                row = dict(models=[dict(index=i) for i in range(3)])
+            elif path == "/gpu/config":
+                row = self.config | dict(status="100 cached exp slots")
+            elif path == "/gpu/service/status":
+                row = dict(ready=True, alive=True, stopping=False, card_lost=False,
+                           card_open=self.gpu, active_spans=42, pending_unmaps=0)
+            elif path == "/health":
+                row = dict(loading=False, model=self.active, gpu_llm=self.gpu,
+                           inference=dict(backend="hybrid" if self.gpu else "cpu"),
+                           milestones=dict(model_ready_ms=len(self.loads)))
+            else:
+                raise AssertionError(path)
+            return json.dumps(row), {}
+
+        def post_json(self, path, body, timeout):
+            if path == "/gpu/config":
+                assert self.active is None
+                self.config = body
+                row = body
+            elif path == "/models/load":
+                assert self.active is None and body["fallback"] == "fail"
+                self.gpu = body["backend"] == "gpu"
+                index = int(body["index"])
+                self.loads.append((index, self.gpu))
+                self.active = f"test-{index}"
+                row = dict(ok=True, index=index, model=self.active)
+            elif path == "/models/unload":
+                self.active = None
+                self.gpu = False
+                row = dict(ok=True, unloaded=True)
+            elif path == "/v1/chat/completions":
+                assert body["greedy"] and body["clear"] and body["return_token_ids"]
+                assert not body["stream"] and not body["enable_thinking"]
+                self.prompts.append(body["messages"][0]["content"])
+                self.count += 1
+                self.pause = 8_000
+                ids = [5, 7]
+                if self.fault and self.gpu:
+                    self.fault(self, ids)
+                active = str(self.gpu).lower()
+                self.logs += (f"[llm] Done: 2 tok | ctx=39 | TTFT=77ms | 36.9 tok/s | 116.0 GB/s | "
+                              f"gpu={active} | DF2=2/7 (28%) | LoopCD=OFF | tools=0\n").encode()
+                row = dict(choices=[dict(token_ids=ids, message=dict(content="private reply"))],
+                           usage=dict(completion_tokens=2))
+            else:
+                raise AssertionError(path)
+            return 200, json.dumps(row)
+
+    def probe(self, client, **kwargs):
+        trace = io.StringIO()
+        public = io.StringIO()
+
+        def windows(machine, service, surfaces):
+            return [dict(identity=(i,), commits=machine.count, retired=3 * machine.count)
+                    for i in surfaces]
+
+        with patch("capture_prompt_parity.venus_windows", windows), redirect_stdout(public):
+            passed = parity.capture(client, 0, [4, 7], trace=trace, **kwargs)
+        self.assertNotIn("private reply", public.getvalue())
+        self.assertIn("private reply", trace.getvalue())
+        self.assertIsNone(client.active)
+        self.assertEqual(client.config, client.original)
+        return passed, [json.loads(line) for line in public.getvalue().splitlines()]
+
+    def test_comparison_repeats_the_interlude_and_separates_prompt_pauses(self):
+        client = self.Machine()
+        passed, rows = self.probe(client, source=1, interlude=2)
+        self.assertTrue(passed)
+        self.assertEqual(client.loads, [(0, False)] + 2 * [(1, True), (2, False), (0, True)])
+        self.assertEqual(len(rows), 13)
+        self.assertEqual(client.prompts[:3], client.prompts[-3:])
+        for row in rows:
+            self.assertEqual((row["longest_us"], row["disk_us"]), (8000, 123))
+            self.assertEqual((row["ttft_ms"], row["ctx"], row["accepted"], row["drafted"]), (77, 39, 2, 7))
+            self.assertEqual(row["windows"], [dict(commits=1, retired=3)] * 2)
+
+        client = self.Machine()
+        client.fault = lambda c, ids: setattr(c, "pause", 724_978) if c.count == 4 else None
+        passed, rows = self.probe(client)
+        self.assertFalse(passed)
+        self.assertEqual([r["longest_us"] for r in rows[3:6]], [724_978, 8000, 8000])
+
+    def test_first_token_and_later_draft_mismatches(self):
+        for index in (0, 1):
+            client = self.Machine()
+            client.fault = lambda c, ids: ids.__setitem__(index, 99) if c.config["dflash"] else None
+            passed, rows = self.probe(client)
+            self.assertFalse(passed)
+            self.assertEqual(rows[3]["first_cpu_mismatch"], index)
+            self.assertTrue(rows[3]["cpu_text_matches"])
+            self.assertEqual(rows[6]["first_draft_mismatch"], index)
+        self.assertEqual(parity.difference([1], [1, 2]), 1)
+
+    def test_rejects_stale_logs_and_restores_settings_after_bad_replies(self):
+        done = "[llm] Done: 2 tok | ctx=39 | TTFT=7ms | speed | gpu=true | DF2=2/7"
+        overlap = "x" * 70 + done
+        metrics, _ = parity.diagnostics("old" + overlap, overlap + "\n" + done, 2, True)
+        self.assertEqual(metrics["ttft_ms"], 7)
+        with self.assertRaises(ValueError):
+            parity.diagnostics(done, done, 2, True)
+        with self.assertRaises(ValueError):
+            parity.diagnostics("missing", done, 2, True)
+        client = self.Machine()
+        client.fault = lambda c, ids: ids.clear()
+        with self.assertRaisesRegex(ValueError, "one ID"):
+            self.probe(client)
+        self.assertEqual(client.config, client.original)
+        self.assertIsNone(client.active)
+        client = self.Machine()
+        client.active = "existing"
+        with self.assertRaisesRegex(ValueError, "unloaded model"):
+            self.probe(client)
+        self.assertEqual(client.active, "existing")
+        self.assertEqual(client.loads, [])
+
+    def test_probe_does_not_unload_a_replacement_with_the_same_name(self):
+        client = self.Machine()
+        with self.assertRaisesRegex(ValueError, "no longer owns"):
+            with parity.model(client, 0, True):
+                client.loads.append((0, True))  # New activation timestamp.
+        self.assertEqual(client.active, "test-0")
+
+    def test_probe_rejects_a_lost_backend_even_with_valid_token_ids(self):
+        client = self.Machine()
+        client.fault = lambda c, ids: setattr(c, "gpu", False)
+        with self.assertRaisesRegex(ValueError, "backend changed"):
+            self.probe(client)
+        self.assertEqual(client.config, client.original)
+        self.assertIsNone(client.active)
 
 
 class EvidenceTests(unittest.TestCase):

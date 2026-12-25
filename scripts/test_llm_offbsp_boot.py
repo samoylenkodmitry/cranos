@@ -146,6 +146,7 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                         "/v1/chat/completions",
                         {
                             "messages": [{"role": "user", "content": "probe " * 20}],
+                            "return_token_ids": True,
                             "max_tokens": 3,
                             "temperature": 0.0,
                             "enable_thinking": False,
@@ -176,6 +177,8 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             resp = chat_box["resp"]
             content = resp["choices"][0]["message"]["content"]
             assert "READY" in content, resp
+            # The test model emits READY (vocabulary index 2) for each output token.
+            assert resp["choices"][0]["token_ids"] == [2] * resp["usage"]["completion_tokens"], resp
             max_lat = max(latencies_ms) if latencies_ms else 0.0
             print(
                 f"PASS cpus={cpus}: chat returned {content!r}, "
@@ -241,6 +244,7 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                     timeout=30.0,
                 )
                 assert follow["choices"][0]["message"]["content"] == "READY", follow
+                assert "token_ids" not in follow["choices"][0], follow
 
             # 3) Clicking Stop (or fresh Escape) while a live API completion is running must
             #    deliver a clean terminal HTTP response instead of stranding the client.
@@ -252,6 +256,7 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                         "/v1/chat/completions",
                         {
                             "messages": [{"role": "user", "content": "stoppable " * 30}],
+                            "return_token_ids": True,
                             "max_tokens": 4,
                             "temperature": 0.0,
                             "enable_thinking": False,
@@ -270,11 +275,14 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
             assert not st.is_alive(), "live API request hung after StopGeneration"
             assert "err" not in stop_box, stop_box
             assert "choices" in stop_box["resp"], stop_box
+            stopped = stop_box["resp"]
+            assert stopped["choices"][0]["token_ids"] == [2] * stopped["usage"]["completion_tokens"], stopped
             # A subsequent completion must still succeed cleanly after stopping the live API turn.
             after_stop = request(
                 "/v1/chat/completions",
                 {
                     "messages": [{"role": "user", "content": "after api stop"}],
+                    "return_token_ids": True,
                     "max_tokens": 1,
                     "temperature": 0.0,
                     "enable_thinking": False,
@@ -283,6 +291,7 @@ def run_case(efi: Path, cpus: int, gguf_bytes: bytes) -> None:
                 timeout=30.0,
             )
             assert after_stop["choices"][0]["message"]["content"] == "READY", after_stop
+            assert after_stop["choices"][0]["token_ids"] == [2], after_stop
             print(
                 f"PASS cpus={cpus}: back-to-back Escape cancels + live API stop recovered cleanly",
                 flush=True,

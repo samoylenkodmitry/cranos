@@ -25,6 +25,8 @@ pub enum ChangeKind {
     New { free: u64 },
     /// Verified copy-on-write replacement (system updates, up to 128 MiB); no blind retry, caller tracks result.
     VerifiedReplace,
+    /// Small verified replacement without a `.BAK` copy; the caller has a second file and tracks the result.
+    OnlyReplace,
     /// Removes a small file on disk (e.g. clearing a transient crash mark); caller tracks result.
     Remove,
 }
@@ -96,7 +98,7 @@ impl WriteQueue {
             .map(|(_, other)| other.data.len())
             .sum();
         let limit = match change.kind {
-            ChangeKind::SmallReplace | ChangeKind::Remove => MAX_BYTES,
+            ChangeKind::SmallReplace | ChangeKind::OnlyReplace | ChangeKind::Remove => MAX_BYTES,
             ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
         };
         if others == MAX_CHANGES || bytes.saturating_add(change.data.len()) > limit {

@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import struct
 import subprocess
@@ -32,6 +33,7 @@ from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_base_template_boot import build_multi_image_disk, wait_visible_app
 from test_linux_base_boot import COLORS, checkpoint, make_program
+from test_lock_boot import PASSWORD, Person, set_password
 from test_guest_windows_boot import windows
 from test_pooled_vfs_boot import build_initrd, build_storage_initrd
 from test_program_look_boot import becomes, look
@@ -43,6 +45,7 @@ from test_uefi_vm_boot import build_ext4_with_files
 RAM = Path("/dev/shm")
 MARK = "CRANOS_WINDOWS_TEST"
 PROGRAM = r"C:\Windows\System32\notepad.exe"
+NEEDS_PASSWORD = "Editor cannot start: its saved memory needs the password. Type it at the lock screen first."
 SCREENS = {
     "firmware": ("tianocore", "start boot option"),
     "repair": ("automatic repair", "diagnosing your pc", "recovery"),
@@ -64,7 +67,8 @@ class Guest:
 
     def fetch(self, path: str, body: dict | None = None) -> bytes:
         data = json.dumps(body).encode() if body is not None else None
-        request = Request(f"http://127.0.0.1:{self.port}{path}", data, {"Content-Type": "application/json"})
+        heads = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('CRANOS_TOKEN', '')}"}
+        request = Request(f"http://127.0.0.1:{self.port}{path}", data, heads)
         with urlopen(request, timeout=60) as reply:
             return reply.read()
 
@@ -349,7 +353,67 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
     assert not guest.call("/vm/uefi/status")["running"], "CranOS prepares Windows again after a quiet copy"
 
 
-def before_power_off(guest: Guest, disk: int, seconds: int) -> None:
+def places(err: Exception) -> str:
+    return " ".join(f"{Path(at.filename).name}:{at.lineno}" for at in traceback.extract_tb(err.__traceback__))
+
+
+@contextlib.contextmanager
+def without_text():
+    """An error of the desktop can hold the title of a window. Only its place leaves the test."""
+    try:
+        yield
+    except AssertionError as err:
+        raise AssertionError(f"at {places(err)}") from None
+
+
+def first_password(guest: Guest, person: Person, log: Path) -> None:
+    """The person sets a password. The copy with the key of the firmware goes away, and a new one comes."""
+    before, begin = len(log.read_text(errors="replace")), time.monotonic()
+    with without_text():
+        set_password(person)
+    say(f"the password is set after {time.monotonic() - begin:.0f} s")
+    at = before
+    for text in "no old memory of a program without copies is on the disk", "persisted 'base:@windows'":
+        begin = time.monotonic()
+        while (found := log.read_text(errors="replace").find(text, at)) < 0:
+            assert time.monotonic() - begin < 300, f"the log has no line with {text!r}"
+            time.sleep(0.5)
+        at = found
+        say(f"{text!r} after {time.monotonic() - begin:.0f} s")
+    assert stored(guest)["disk"] == "saved", stored(guest)["disk"]
+
+
+def before_password(guest: Guest, person: Person, disk: int) -> None:
+    """The computer is locked. No Windows starts, and a click gets the reason. Then the person types the password."""
+    def nothing_runs() -> None:
+        state = guest.call("/vm/uefi/status")
+        assert not state["running"] and state["windows"] == "nothing", f"{state['running']} {state['windows']!r}"
+
+    # Without a password CranOS prepares Windows 20 seconds after its start.
+    end = time.monotonic() + 40
+    while time.monotonic() < end:
+        nothing_runs()
+        time.sleep(1)
+    reply = guest.call("/vm/uefi/launch_app", {
+        "exe": PROGRAM, "label": "Editor", "disk": f"disk:{disk}", "network": "agent"})
+    assert reply.get("ok"), reply
+    for _ in range(10):
+        time.sleep(1)
+        nothing_runs()
+    with without_text():
+        person.shows_only_the_lock()
+        person.type(PASSWORD + "\n")
+        person.opened()
+        person.press(tag="bar:notices")
+        end = time.monotonic() + 5
+        while not any(NEEDS_PASSWORD in c["label"] for c in person.controls()):
+            assert time.monotonic() < end, "no message"
+            time.sleep(0.1)
+        person.press(tag="bar:notices")
+    say("no Windows started before the password, and the click before it got the reason")
+
+
+def before_power_off(guest: Guest, disk: int, seconds: int, password) -> None:
     """Prepares Windows and waits until the quiet copy is on the disk."""
     click(guest, disk, seconds)
     close_program(guest)
@@ -361,6 +425,8 @@ def before_power_off(guest: Guest, disk: int, seconds: int) -> None:
         time.sleep(0.5)
     say(f"the copy is on the disk {time.monotonic() - begin:.0f} s later, it has {copy['ram_bytes'] >> 20} MiB of memory "
         f"and {copy['disk_bytes'] >> 20} MiB of disk blocks")
+    if password:
+        password()
     click(guest, disk, 90)
     close_program(guest)
     guest.call("/poweroff", {})
@@ -372,9 +438,11 @@ def before_power_off(guest: Guest, disk: int, seconds: int) -> None:
     assert time.monotonic() < end, "CranOS does not turn the computer off"
 
 
-def after_power_off(guest: Guest, disk: int) -> None:
+def after_power_off(guest: Guest, disk: int, password) -> None:
     """The first click comes at once. It must not wait for a start of Windows."""
     assert not stored(guest)["present"], "the RAM has a copy after a power-off"
+    if password:
+        password()
     first = click(guest, disk, 90)["picture_s"]
     close_program(guest)
     second = click(guest, disk, 90)["picture_s"]
@@ -485,8 +553,9 @@ def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
     watch(guest, seconds + 120, lambda state: time.monotonic() > end)
 
 
-def exercise(port: int, args: argparse.Namespace, heads: Path, again: bool) -> None:
-    guest = Guest(port)
+def exercise(port: int, args: argparse.Namespace, tmp: Path, qmp: Path, again: bool) -> None:
+    guest, heads = Guest(port), tmp / "heads.pcap"
+    person = Person(CranosClient("127.0.0.1", port), None, qmp)
     guest.call("/config", {"time_zone": "UTC"})
     disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
     others = len(packets_of_guest(heads))
@@ -494,7 +563,11 @@ def exercise(port: int, args: argparse.Namespace, heads: Path, again: bool) -> N
         if args.linux:
             beside_linux(guest, port, disk, args.seconds)
         elif args.power_off:
-            (after_power_off(guest, disk) if again else before_power_off(guest, disk, args.seconds))
+            if again:
+                after_power_off(guest, disk, args.password and (lambda: before_password(guest, person, disk)))
+            else:
+                before_power_off(guest, disk, args.seconds,
+                                 args.password and (lambda: first_password(guest, person, tmp / "serial.log")))
         elif args.programs:
             (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
         elif args.container:
@@ -546,7 +619,7 @@ def run(args: argparse.Namespace) -> None:
             if args.linux:
                 build_linux(tmp, args)
             else:
-                build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
+                build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG, token=os.environ.get("CRANOS_TOKEN"))
                 files = {"cranos_root/cranos/OVMF.fd": args.ovmf}
                 if args.power_off:
                     files["cranos_root/cranos/snapshots.img"] = store = tmp / "store.img"
@@ -556,9 +629,10 @@ def run(args: argparse.Namespace) -> None:
                 build_ext4_with_files(data, files)
                 (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
+                qmp = tmp / f"keys-{again}.qmp"
                 probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus or (8 if args.linux else 4), keep_variables=True,
-                      exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
-                      extra_devices=[*dump_device(tmp / "heads.pcap"),
+                      exercise=lambda port: exercise(port, args, tmp, qmp, again),
+                      extra_devices=[*dump_device(tmp / "heads.pcap"), "-qmp", f"unix:{qmp},server=on,wait=off",
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
                                      "-device", "nvme,drive=windows,serial=WINDOWS"])
                 for line in (tmp / "serial.log").read_text(errors="replace").splitlines():
@@ -570,8 +644,7 @@ def run(args: argparse.Namespace) -> None:
             raise
         except Exception as err:
             # Another error can hold a text of the guest.
-            places = [f"{Path(at.filename).name}:{at.lineno}" for at in traceback.extract_tb(err.__traceback__)]
-            say(f"FAIL {type(err).__name__} at {' '.join(places)}")
+            say(f"FAIL {type(err).__name__} at {places(err)}")
             for line in panic(tmp / "serial.log"):
                 say(line)
             raise
@@ -589,6 +662,7 @@ def main() -> None:
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
     args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
+    args.add_argument("--password", action="store_true", help="with --power-off: set a password, so the next start is locked")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--cpus", type=int, help="the cores of the emulator. Windows gets a core of its own from the fifth core on")
@@ -597,6 +671,9 @@ def main() -> None:
     args = args.parse_args()
     if os.environ.get(MARK):
         return run(args)
+    if args.password:
+        # A locked computer without a token answers nobody.
+        os.environ["CRANOS_TOKEN"] = secrets.token_hex(16)
     # The log of CranOS can hold the title of a window, so only the lines of `say` leave this process.
     lines = subprocess.Popen([sys.executable, "-u", "-B", *sys.argv], env={**os.environ, MARK: "1"},
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")

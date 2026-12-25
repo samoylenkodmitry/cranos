@@ -1115,6 +1115,11 @@ impl LlmSession {
         self.hit_length && !self.hit_stop_seq
     }
 
+    /// Generated IDs for this turn only. The model's prompt and KV cache are separate.
+    pub(super) fn completion_token_ids(&self) -> &[u32] {
+        &self.generated_tokens
+    }
+
     /// Marks the active generation stopped due to a client-provided stop sequence.
     pub fn stop_for_sequence(&mut self) {
         self.hit_stop_seq = true;

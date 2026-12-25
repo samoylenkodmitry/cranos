@@ -11,6 +11,8 @@ mod audio;
 mod battery;
 mod blk_channel;
 mod block;
+mod boot_budget;
+mod boot_driver_guard;
 mod boot_slots;
 mod boot_trace;
 mod brightness;
@@ -28,6 +30,7 @@ mod live_window;
 mod keyboard;
 mod local_time;
 mod compose_rt;
+mod container_mount_policy;
 mod core_tls;
 mod cpu;
 mod cranpose_host;
@@ -56,6 +59,7 @@ mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod gpu_fault_recovery;
 mod guest_clock;
 mod vr_games;
 mod gpu_hal;
@@ -117,6 +121,7 @@ mod persist;
 mod power;
 mod prepare;
 mod ps2;
+mod resource_quota;
 mod ring0;
 mod s3_sleep;
 mod svm;
@@ -127,20 +132,24 @@ mod win_agent_host;
 mod sandbox;
 mod search_index;
 mod serial;
+mod shader_pack_store;
 mod smp;
 mod smp_selftest;
 mod spare_work;
 mod sticks;
 mod storage_bridge;
+mod storage_driver_sdk;
 mod store_key;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
 mod zygote_bridge;
 mod sync;
 mod system_config;
+mod system_tray;
 mod system_ui;
 mod crandesk_app;
 mod cranvr_ui;
+mod vr_spatial_workspace;
 mod tls;
 mod tasks;
 mod interactive;
@@ -165,6 +174,7 @@ mod usb_serial;
 mod triage_look;
 mod driver_host;
 mod driver_service;
+mod gpu_driver_sdk;
 mod toolchain;
 mod toolchain_bootstrap;
 mod tools;
@@ -1522,7 +1532,21 @@ impl BootAutostart {
         }
         let mut still_pending = Vec::new();
         let mut triggered_render = false;
+        // The saved memory of a program needs the password first. A container without one starts behind the lock.
+        let locked = store_key::state() == store_key::State::Locked;
+        let waits = |app: &cranos_runtime::system_config::BootApp| match app {
+            cranos_runtime::system_config::BootApp::Builtin(_) => false,
+            cranos_runtime::system_config::BootApp::App(_) => true,
+            cranos_runtime::system_config::BootApp::Container(key) => {
+                let mut own = catalog.iter().filter(|e| cranos_runtime::system_config::container_key(e) == *key);
+                own.any(|entry| entry.keep_memory && vm_snapshot_store::may_have_slot(&session_end::memory_name(entry)))
+            }
+        };
         for app in core::mem::take(&mut self.pending) {
+            if locked && waits(&app) {
+                still_pending.push(app);
+                continue;
+            }
             match app {
                 cranos_runtime::system_config::BootApp::Builtin(b) => {
                     let Some(id) = desktop::AppId::from_builtin_boot_app(b) else {
@@ -1630,6 +1654,7 @@ struct ActiveApiStream {
     model: String,
     stream: bool,
     include_usage: bool,
+    return_token_ids: bool,
     external_tools: bool,
     stop: Vec<String>,
     prompt_tokens: usize,
@@ -1780,6 +1805,7 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
             &api.tool_calls,
             fr,
             usage,
+            api.return_token_ids.then(|| sess.completion_token_ids()),
         );
         net::finish_api_json(api.conn_idx, &body);
     }
@@ -2319,15 +2345,13 @@ fn kernel_main(
         persist::auto_load_if_present();
         system_config::restore();
         lock_screen::restore();
-        if lock_screen::has_password() {
-            store_key::forget();
-        }
         tasks::restore();
         interactive::restore();
         native::restore();
         driver_host::restore();
         dev_loop::restore();
         toolchain_bootstrap::restore();
+        shader_pack_store::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");
@@ -4122,6 +4146,7 @@ fn kernel_main(
                         model,
                         stream: req.stream,
                         include_usage: req.include_usage,
+                        return_token_ids: req.return_token_ids,
                         external_tools,
                         stop: req.stop,
                         prompt_tokens,

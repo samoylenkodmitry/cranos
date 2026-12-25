@@ -766,6 +766,35 @@ fn a_power_loss_leaves_the_old_or_new_kernel_update() {
 }
 
 #[test]
+fn a_file_with_a_second_one_leaves_the_second_one_alone() {
+    const KEY: &str = "/esp/EFI/cranos/STORE.KEY";
+    const COPY: &str = "/esp/EFI/cranos/STORE.BAK";
+    let _guard = format(8);
+    fat32::ensure_dir("/esp/EFI/cranos").unwrap();
+    fat32::replace_only(KEY, b"damaged").unwrap();
+    fat32::replace_only(COPY, b"old").unwrap();
+    // The usual write would bring the damaged contents into the good file.
+    let now = |path: &str, data: &[u8]| fat32::replace_only(path, data);
+    let later = |path: &str, data: &[u8]| {
+        let number = fat32::replace_only_later(path, data.to_vec().into())?;
+        assert!(fat32::finish(u64::MAX / 2));
+        fat32::result(number).unwrap()
+    };
+    let ways: [&dyn Fn(&str, &[u8]) -> Result<(), &'static str>; 2] = [&now, &later];
+    for write in ways {
+        cut_everywhere(
+            "two files",
+            || write(KEY, b"new").and_then(|()| write(COPY, b"new")),
+            |done| {
+                let (key, copy) = (read(KEY).unwrap(), read(COPY).unwrap());
+                assert!(key == b"new" || key == b"damaged" && copy == b"old");
+                assert!(copy == b"new" || copy == b"old" && !done);
+            },
+        );
+    }
+}
+
+#[test]
 fn a_power_loss_keeps_crash_mark_valid_during_write_and_remove() {
     const MARK: &str = "/esp/EFI/cranos/GSP.TRY";
     let _guard = format(8);

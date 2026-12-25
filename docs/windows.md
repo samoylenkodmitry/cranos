@@ -56,6 +56,8 @@ python3 scripts/test_windows_start_boot.py --efi dist/cranos.efi --ovmf /path/to
     --disk /path/to/windows.img --programs
 ```
 
+`--power-off --hours-later 14` turns the computer off and starts it with a clock that is 14 hours ahead. This is the start after a night.
+
 ## Remote access
 
 VNC allows unauthenticated viewing and input by default, even with an HTTP bearer token. A private sign-in should use both a fresh random token in `/EFI/cranos/token` and the `/EFI/cranos/no_vnc` marker. The image builder accepts `--token` and `--no-vnc` together. CranOS does not show the token file to containers, to the HTTP file requests or to the tools of the model, and they cannot change it. Change it from another system. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.

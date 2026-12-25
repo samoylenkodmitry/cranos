@@ -167,15 +167,15 @@ fn wait_interrupt(me: usize) {
     let wanted = TAKEN[me].fetch_add(1, SeqCst) + 1;
     let begin = unsafe { _rdtsc() };
     loop {
-        unsafe { asm!("cli", options(nomem, nostack)) };
+        unsafe { asm!("cli", options(nostack)) };
         if SEEN[me].load(SeqCst) >= wanted {
-            unsafe { asm!("sti", options(nomem, nostack)) };
+            unsafe { asm!("sti", options(nostack)) };
             return;
         }
         if WORKS.load(SeqCst) {
-            unsafe { asm!("sti", "pause", options(nomem, nostack)) };
+            unsafe { asm!("sti", "pause", options(nostack)) };
         } else {
-            unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+            unsafe { asm!("sti", "hlt", options(nostack)) };
         }
         // The timer of the firmware wakes the first processor. Nothing else wakes the second one.
         if me == FIRST && unsafe { _rdtsc() }.wrapping_sub(begin) > LONGEST_WAIT {
@@ -258,6 +258,8 @@ fn wrong_words(n: u64, counted: u64) -> u64 {
 fn step(me: usize, n: u64) -> u64 {
     let (other, piece) = (1 - me, n as usize % PIECES);
 
+    // The interrupt that opened this step has arrived. Two of them at the same time count as one.
+    meet(me, "begin of a step");
     let begin = unsafe { _rdtsc() };
     const TRIPS: u64 = 32;
     for i in 0..TRIPS {
@@ -305,18 +307,19 @@ fn step(me: usize, n: u64) -> u64 {
         meet(me, "meeting before the walk");
         for group in WALK.rev() {
             write(piece, group * 4, me, mark(me, n));
+            let count = COUNTED.load(SeqCst);
+            until(me, "count of the second processor", || COUNTED.load(SeqCst) != count);
         }
         WALKED.store(n, SeqCst);
     } else {
         let pages = COUNTERS.start * 4..COUNTERS.end * 4;
         pages.clone().for_each(|page| write(piece, page, COUNTER, 0));
+        COUNTED.store(0, SeqCst);
         meet(me, "meeting before the walk");
-        let mut count = 0;
         while WALKED.load(SeqCst) != n {
             pages.clone().for_each(|page| write(piece, page, COUNTER, read(piece, page, COUNTER) + 1));
-            count += 1;
+            COUNTED.fetch_add(1, SeqCst);
         }
-        COUNTED.store(count, SeqCst);
     }
     meet(me, "meeting after the walk");
     WRONG_WORDS.fetch_add(wrong_words(n, COUNTED.load(SeqCst)), SeqCst);
@@ -327,7 +330,7 @@ fn step(me: usize, n: u64) -> u64 {
 /// The work of the second processor from one start to the next one.
 extern "efiapi" fn second(_: *mut u8) {
     let gates = unsafe { take_interrupts(SECOND) };
-    unsafe { asm!("sti", options(nomem, nostack)) };
+    unsafe { asm!("sti", options(nostack)) };
     let mut last = STEP.load(SeqCst);
     meet(SECOND, "");
     loop {
@@ -345,7 +348,7 @@ extern "efiapi" fn second(_: *mut u8) {
         }
     }
     unsafe {
-        asm!("cli", options(nomem, nostack));
+        asm!("cli", options(nostack));
         load_gates(&gates);
     }
 }

@@ -41,7 +41,6 @@ def check_both(text: str, what: str, steps: int) -> None:
     trips, counts = zip(*found.values())
     print(f"{what}: {len(found)} steps of both processors, an interrupt and its answer took {min(trips)} to "
           f"{max(trips)} ticks, the second processor counted {min(counts)} to {max(counts)} times", flush=True)
-    assert min(counts), f"{what}: the second processor did not write during the walk of the first one"
 
 
 def control(tmp: Path, image: Path, what: str) -> None:

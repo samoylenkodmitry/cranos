@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "frame_probe.h"
+#include "idle_wait.h"
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "session_end.h"
@@ -32,6 +33,17 @@ static int is_app_window(const XWindowAttributes *attr) {
            attr->width >= 64 && attr->height >= 64;
 }
 
+/* Sleep before the next question to the host. An event of the display ends a longer sleep. A display that
+ * sends events all the time still leaves a millisecond for the other programs of the guest. */
+static void x11_rest(Display *d, uint64_t quiet_ms) {
+    int wait = cranos_idle_wait_ms(quiet_ms);
+    struct pollfd events = {.fd = ConnectionNumber(d), .events = POLLIN};
+    if (wait == 1 || XPending(d))
+        usleep(1000);
+    else
+        (void)poll(&events, 1, wait);
+}
+
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
 #include "open_inbox.h"
@@ -46,13 +58,6 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 }
 #endif
 
-/* The loop asks the host for input about every millisecond. Each hundredth turn also asks for a
- * file or a link that the person opened in this program. This adds no wake of an idle guest. */
-static void x11_poll_inbox(void) {
-    static unsigned turns;
-    if (++turns % 100u == 0) (void)cranos_inbox_poll(call);
-}
-
 struct x11_clip_state {
     Window win;
     Atom a_clipboard;
@@ -60,7 +65,7 @@ struct x11_clip_state {
     Atom a_utf8_string;
     Atom a_prop;
     Window last_owner;
-    unsigned poll_ticks;
+    uint64_t looked_ms;
     struct clip_bundle host;
     /* Guest->host capture state */
     int capturing;
@@ -247,7 +252,7 @@ static void xclip_handle_selection_notify(Display *d, struct x11_clip_state *xc,
     xclip_request_next(d, xc);
 }
 
-static void xclip_tick(Display *d, struct x11_clip_state *xc) {
+static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
     /* 1. Host -> Guest approved clipboard delivery. */
     uint64_t info = call(HC_CLIPBOARD_POLL, 0, 0, 0);
     if (info && info != UINT64_MAX) {
@@ -292,7 +297,7 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
     }
 
     /* 2. Guest -> Host immediate capture whenever an X11 client owns CLIPBOARD. */
-    if (!xc->capturing && (++xc->poll_ticks % 200u) == 0u) {
+    if (!xc->capturing && cranos_is_due(&xc->looked_ms, now_ms, 200)) {
         Window owner = XGetSelectionOwner(d, xc->a_clipboard);
         if (owner != None && owner != xc->win) {
             xc->last_owner = owner;
@@ -306,8 +311,10 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
     }
 }
 
-// `front` is the launch of the program in front, or 0.
-static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front) {
+// `front` is the launch of the program in front, or 0. `more`: flags for one report. The caller sends a
+// report with it also without a change.
+static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front,
+                                  uint64_t *more) {
     Window r_ret = None, p_ret = None, *children = NULL;
     unsigned nchildren = 0;
     if (!XQueryTree(d, root, &r_ret, &p_ret, &children, &nchildren))
@@ -320,10 +327,12 @@ static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsig
     }
     if (children)
         XFree(children);
-    if (active_wins != *last_wins || front != *last_front) {
+    if (active_wins != *last_wins || front != *last_front || *more) {
         *last_wins = active_wins;
         *last_front = front;
-        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS, (uint64_t)active_wins, front);
+        uint64_t flags = SURFACE_META_ASKS | SURFACE_META_LAYOUTS | SURFACE_META_PINGS | *more;
+        *more = 0;
+        (void)call(HC_SURFACE_META, flags, (uint64_t)active_wins, front);
     }
 }
 #endif
@@ -615,8 +624,8 @@ static void next_window(Display *d, Window root) {
         XFree(children);
 }
 
-static int takes_close_request(Display *d, Window w) {
-    Atom *protocols = NULL, close = XInternAtom(d, "WM_DELETE_WINDOW", False);
+static int takes_message(Display *d, Window w, const char *name) {
+    Atom *protocols = NULL, close = XInternAtom(d, name, False);
     int count = 0, found = 0;
     if (!XGetWMProtocols(d, w, &protocols, &count))
         return 0;
@@ -626,12 +635,21 @@ static int takes_close_request(Display *d, Window w) {
     return found;
 }
 
-static void ask_window_to_close(Display *d, Window w) {
+static int takes_close_request(Display *d, Window w) {
+    return takes_message(d, w, "WM_DELETE_WINDOW");
+}
+
+static void send_message(Display *d, Window w, const char *name) {
     XEvent ev = {.xclient = {.type = ClientMessage, .window = w, .format = 32}};
     ev.xclient.message_type = XInternAtom(d, "WM_PROTOCOLS", False);
-    ev.xclient.data.l[0] = (long)XInternAtom(d, "WM_DELETE_WINDOW", False);
+    ev.xclient.data.l[0] = (long)XInternAtom(d, name, False);
     ev.xclient.data.l[1] = CurrentTime;
+    ev.xclient.data.l[2] = (long)w;
     XSendEvent(d, w, False, NoEventMask, &ev);
+}
+
+static void ask_window_to_close(Display *d, Window w) {
+    send_message(d, w, "WM_DELETE_WINDOW");
 }
 
 // The X server gives each connection its own range of numbers. So two windows of one program have the same
@@ -670,19 +688,84 @@ static void close_list(Display *d, const Window *windows, unsigned long n, const
     }
 }
 
+// A window manager puts each window into a frame, so its own list has the windows. The caller frees a list
+// that is not NULL. `count` is zero without a window manager.
+static unsigned char *managed_windows(Display *d, Window root, unsigned long *count) {
+    Atom type = None;
+    int format = 0;
+    unsigned long rest = 0;
+    unsigned char *list = NULL;
+    XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST", False), 0, 1024, False,
+                       XA_WINDOW, &type, &format, count, &rest, &list);
+    if (type != XA_WINDOW || format != 32)
+        *count = 0;
+    return list;
+}
+
+// The windows whose program has not answered yet. A program without this message counts as answering.
+static Window silent_windows[64];
+static unsigned silent_count;
+
+static void ask_windows(Display *d, const Window *windows, unsigned long n) {
+    for (unsigned long i = 0; i < n && silent_count < 64; ++i) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(d, windows[i], &attr) || attr.map_state != IsViewable ||
+            !takes_message(d, windows[i], "_NET_WM_PING"))
+            continue;
+        send_message(d, windows[i], "_NET_WM_PING");
+        silent_windows[silent_count++] = windows[i];
+    }
+}
+
+// Ask the programs if they still answer. A program sends the message back to the root window.
+static void ping_programs(Display *d, Window root) {
+    Window r, p, *children = NULL;
+    unsigned child_count = 0;
+    unsigned long count = 0;
+    unsigned char *list = managed_windows(d, root, &count);
+    silent_count = 0;
+    if (count)
+        ask_windows(d, (const Window *)list, count);
+    else if (XQueryTree(d, root, &r, &p, &children, &child_count))
+        ask_windows(d, children, child_count);
+    if (list)
+        XFree(list);
+    if (children)
+        XFree(children);
+}
+
+#ifndef CRANOS_X11_TEST
+static void window_answers(Window w) {
+    for (unsigned i = 0; i < silent_count; ++i)
+        if (silent_windows[i] == w)
+            silent_windows[i--] = silent_windows[--silent_count];
+}
+
+static void take_answer(Display *d, const XClientMessageEvent *ev) {
+    if (ev->message_type == XInternAtom(d, "WM_PROTOCOLS", False) && ev->format == 32 &&
+        (Atom)ev->data.l[0] == XInternAtom(d, "_NET_WM_PING", False))
+        window_answers((Window)ev->data.l[2]);
+}
+
+// A window that is gone gives no answer. A window in the frame of a window manager ends without an event.
+static int all_answered(Display *d) {
+    for (unsigned i = silent_count; i-- > 0;) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(d, silent_windows[i], &attr))
+            window_answers(silent_windows[i]);
+    }
+    return silent_count == 0;
+}
+#endif
+
 static void close_windows(Display *d, Window root) {
     Window r, p, *children = NULL;
     unsigned child_count = 0, shown = 0;
     if (!XQueryTree(d, root, &r, &p, &children, &child_count))
         children = NULL, child_count = 0;
-    Atom type = None;
-    int format = 0;
-    unsigned long count = 0, rest = 0;
-    unsigned char *list = NULL;
-    // A window manager puts each window into a frame, so its own list has the windows.
-    XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST", False), 0, 1024, False,
-                       XA_WINDOW, &type, &format, &count, &rest, &list);
-    if (type == XA_WINDOW && format == 32 && count) {
+    unsigned long count = 0;
+    unsigned char *list = managed_windows(d, root, &count);
+    if (count) {
         close_list(d, (const Window *)list, count, children, child_count, 1);
     } else if (child_count) {
         Window *apps = malloc(child_count * sizeof(*apps));
@@ -877,8 +960,13 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);
     unsigned last_meta_wins = UINT_MAX, last_front = 0;
+    int pinged = 0;
+    uint64_t more_meta = 0;
     unsigned meta_ticks = 0;
+    uint64_t inbox_ms = 0;
 #endif
+    // The time of the last input, event of the display or new picture.
+    uint64_t busy_ms = probe_clock() / 1000000;
     for (;;) {
         int forced = resize_present;
         resize_present = 0;
@@ -889,6 +977,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             dirty = 1;
             // A new session of the desktop learns the windows and the layouts at the next tick.
             last_meta_wins = UINT_MAX;
+            more_meta |= SURFACE_META_WOKE;
             meta_ticks = 0;
         }
 #endif
@@ -899,6 +988,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
+            busy_ms = probe_clock() / 1000000;
             if (c.damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
             else if (rr.ready && ev.type == rr.event_base + X11_RR_SCREEN_CHANGE_NOTIFY)
@@ -912,6 +1002,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     placed_remove(&c.placed, ev.xdestroywindow.window);
             }
 #ifndef CRANOS_X11_TEST
+            else if (ev.type == ClientMessage && ev.xclient.window == root)
+                take_answer(d, &ev.xclient);
             else if (ev.type == SelectionRequest)
                 xclip_handle_selection_request(d, &xclip, &ev.xselectionrequest);
             else if (ev.type == SelectionNotify)
@@ -925,10 +1017,19 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         }
         front_tick(&front, probe_clock() / 1000000);
 #ifndef CRANOS_X11_TEST
-        xclip_tick(d, &xclip);
-        x11_poll_inbox();
-        if ((++meta_ticks % 20u) == 1u) {
-            x11_sync_surface_meta(d, root, front.launch, &last_meta_wins, &last_front);
+        const uint64_t now_ms = probe_clock() / 1000000;
+        xclip_tick(d, &xclip, now_ms);
+        // The desktop leaves a file or a link here that the person opened in this program.
+        if (cranos_is_due(&inbox_ms, now_ms, 100))
+            (void)cranos_inbox_poll(call);
+        if (pinged && all_answered(d)) {
+            pinged = 0;
+            more_meta |= SURFACE_META_ANSWERED;
+            meta_ticks = 0;
+        }
+        // A quiet guest makes few rounds. A click in the dock must know the program in front before that.
+        if ((++meta_ticks % 20u) == 1u || front.launch != last_front) {
+            x11_sync_surface_meta(d, root, front.launch, &last_meta_wins, &last_front, &more_meta);
             if (!first_frame)
                 tell_windows(last_meta_wins != 0);
         }
@@ -962,6 +1063,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     started = (src[i] & 0xffffff) != 0 && (src[i] & 0xffffff) != BACKGROUND;
             }
             if (started && (forced || memcmp(src, c.last, c.n * 4))) {
+                busy_ms = probe_clock() / 1000000;
                 memcpy(c.last, src, c.n * 4);
                 if (!c.native) {
                     for (size_t i = 0; i < c.n; ++i)
@@ -986,10 +1088,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             XDestroyImage(x);
         }
         XFlush(d);
-        if (!started && !dirty && !XEventsQueued(d, QueuedAlready)) {
-            struct pollfd pfd = {.fd = ConnectionNumber(d), .events = POLLIN};
-            (void)poll(&pfd, 1, 5);
-        }
         unsigned pending_rw = 0, pending_rh = 0;
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
@@ -1006,9 +1104,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pending_rh = 0;
                     break;
                 }
-                usleep(1000);
+                x11_rest(d, dirty ? 0 : probe_clock() / 1000000 - busy_ms);
                 break;
             }
+            busy_ms = probe_clock() / 1000000;
             if (mirror.interval)
                 mirror_input(&mirror, probe_clock());
             probe_event(&probe, e, c.last);
@@ -1089,7 +1188,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 9:
                 if (!a)
                     close_windows(d, root);
-                else if (!ask_session_to_end()) {
+                else if (a == 2) {
+                    ping_programs(d, root);
+#ifndef CRANOS_X11_TEST
+                    pinged = 1;
+#endif
+                } else if (!ask_session_to_end()) {
                     x11_randr_fini(&rr);
                     return 0;
                 }

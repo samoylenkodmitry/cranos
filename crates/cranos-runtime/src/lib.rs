@@ -88,6 +88,7 @@ pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
 pub mod linux_base;
+pub mod model_load;
 pub mod llm_worker;
 pub mod lock;
 #[cfg(all(
@@ -122,6 +123,7 @@ pub mod sealed;
 pub mod serial_fifo;
 pub mod service;
 pub mod session_end;
+pub mod silence;
 pub mod sleeping_linux;
 pub mod snapshot_store_init;
 pub mod sntp;

@@ -22,8 +22,8 @@ mod queue;
 #[path = "fat32/snapshot.rs"]
 mod snapshot;
 pub(crate) use queue::{
-    finish, is_saving, number, poll, replace_verified_later, result, save, save_new, settled,
-    take_failure, wait_result, write_after_fault,
+    finish, is_saving, number, poll, remove_later, replace_verified_later, result, save, save_new,
+    settled, take_failure, wait_result, write_after_fault,
 };
 pub(crate) use snapshot::{Snapshot, read_complete_later};
 
@@ -842,6 +842,58 @@ impl Fat32Volume {
         let new_first = self.write_chain_data(io, data).await?;
         self.add_entry(io, place, 0x20, new_first, data.len() as u32).await
     }
+
+    /// Durably removes a single file if present (marks its short + LFN directory entries deleted
+    /// first, then frees its FAT32 cluster chain). Succeeds silently when the file is already gone.
+    async fn remove_file(&self, io: &mut Io, rel: &str) -> Result<()> {
+        let (dir_parts, file_name) = split_name(rel)?;
+        let mut dir_cluster = self.root_cluster;
+        for part in dir_parts.split('/').filter(|s| !s.is_empty()) {
+            let entries = self.list_dir_cluster(io, dir_cluster).await?;
+            let Some(sub) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(part)) else {
+                return Ok(());
+            };
+            if !sub.is_dir {
+                return Err("parent component is not a directory");
+            }
+            dir_cluster = if sub.first_cluster >= 2 {
+                sub.first_cluster
+            } else {
+                self.root_cluster
+            };
+        }
+        let entries = self.open_folder(io, dir_cluster).await?;
+        let Some(existing) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(file_name)) else {
+            return Ok(());
+        };
+        if existing.is_dir {
+            return Err("cannot remove directory");
+        }
+        // Locate the directory cluster holding `existing.entry_disk_byte` so any immediately
+        // preceding LFN entries in the same cluster are marked deleted atomically with the short entry.
+        let chain = self.cluster_chain(io, dir_cluster, MAX_FOLDER_CLUSTERS).await?;
+        for cl in chain {
+            let base = self.cluster_disk_byte(cl)?;
+            let end = base + self.cluster_bytes as u64;
+            if existing.entry_disk_byte >= base && existing.entry_disk_byte < end {
+                let mut cbuf = vec![0u8; self.cluster_bytes];
+                io.read(base, &mut cbuf).await?;
+                let at = (existing.entry_disk_byte - base) as usize;
+                let lfn_count = cbuf[..at]
+                    .rchunks(32)
+                    .take_while(|ent| ent[0] != DELETED && ent[11] == LONG_NAME)
+                    .count();
+                let start = at - lfn_count * 32;
+                delete_entries(&mut cbuf[start..at + 32]);
+                commit(io, [base], &cbuf).await?;
+                if existing.first_cluster >= 2 {
+                    self.free_chain(io, existing.first_cluster, existing.size).await?;
+                }
+                return Ok(());
+            }
+        }
+        Err("directory entry cluster not found")
+    }
 }
 
 /// Writes the bytes that make earlier writes visible, such as a directory entry. The earlier
@@ -1233,8 +1285,10 @@ pub fn list_dir(path: &str) -> Result<Vec<(String, bool, u32)>> {
 
 pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let (vol, rel) = resolve_esp(path)?;
-    if let Some(data) = queue::newest(&full_path(vol, &rel)) {
-        return Ok(data[..data.len().min(max_bytes)].to_vec());
+    match queue::newest_state(&full_path(vol, &rel)) {
+        Some(queue::Queued::Data(data)) => return Ok(data[..data.len().min(max_bytes)].to_vec()),
+        Some(queue::Queued::Removed) => return Err(NOT_FOUND),
+        None => {}
     }
     now(async {
         let mut io = Io::new(vol, true)?;
@@ -1272,8 +1326,12 @@ pub fn ensure_dir(path: &str) -> Result<()> {
 /// Read exactly one bounded file. Never accept a prefix of a larger or damaged file.
 pub(crate) fn read_complete(path: &str, limit: usize) -> Result<Vec<u8>> {
     let (vol, rel) = resolve_esp(path)?;
-    if let Some(data) = queue::newest(&full_path(vol, &rel)) {
-        return if data.len() > limit { Err("ESP file exceeds size limit") } else { Ok(data.to_vec()) };
+    match queue::newest_state(&full_path(vol, &rel)) {
+        Some(queue::Queued::Data(data)) => {
+            return if data.len() > limit { Err("ESP file exceeds size limit") } else { Ok(data.to_vec()) };
+        }
+        Some(queue::Queued::Removed) => return Err(NOT_FOUND),
+        None => {}
     }
     now(async { vol.read_whole(&mut Io::new(vol, true)?, &rel, limit).await })
 }

@@ -1057,6 +1057,32 @@ pub fn window_of_session(windows: &[V2WindowEntry], session_id: u64) -> Option<H
     shown.or_else(|| own.next()).map(|w| w.host_id)
 }
 
+/// Returns true when `host_id` is the only ordinary window of its guest. A dialog, a tool window and
+/// a menu do not count. A window in the dock does.
+pub fn is_last_window(windows: &[V2WindowEntry], host_id: HostWindowId) -> bool {
+    let is_ordinary = |w: &&V2WindowEntry| matches!(w.kind, WindowKind::Normal) && w.parent_host_id.is_none();
+    let mut ordinary = windows.iter().filter(is_ordinary);
+    let Some(own) = ordinary.clone().find(|w| w.host_id == host_id) else { return false };
+    ordinary.all(|w| w.host_id == host_id || w.session_id != own.session_id)
+}
+
+/// Puts the windows of closed guests into `away`, where they keep their places. They come back above
+/// the others when their guest shows them again. Returns the number of these windows. A window that
+/// is not shown by an open guest is gone.
+pub fn put_windows_away<T>(
+    windows: &mut Vec<T>,
+    away: &mut Vec<T>,
+    is_shown: impl Fn(&T) -> bool,
+    is_closed: impl Fn(&T) -> bool,
+) -> usize {
+    let back: Vec<T> = away.extract_if(.., |w| is_shown(w)).collect();
+    away.retain(&is_closed);
+    away.extend(windows.extract_if(.., |w| !is_shown(w)).filter(&is_closed));
+    let count = back.len();
+    windows.extend(back);
+    count
+}
+
 fn shown_windows(windows: &[V2WindowEntry]) -> Vec<V2WindowEntry> {
     windows.iter().filter(|w| !w.hidden).cloned().collect()
 }

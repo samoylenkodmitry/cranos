@@ -25,6 +25,15 @@ pub enum ChangeKind {
     New { free: u64 },
     /// Verified copy-on-write replacement (system updates, up to 128 MiB); no blind retry, caller tracks result.
     VerifiedReplace,
+    /// Removes a small file on disk (e.g. clearing a transient crash mark); caller tracks result.
+    Remove,
+}
+
+/// Latest queued visibility of a file path before it reaches the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedFile<'a> {
+    Data(&'a Arc<Vec<u8>>),
+    Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +96,7 @@ impl WriteQueue {
             .map(|(_, other)| other.data.len())
             .sum();
         let limit = match change.kind {
-            ChangeKind::SmallReplace => MAX_BYTES,
+            ChangeKind::SmallReplace | ChangeKind::Remove => MAX_BYTES,
             ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
         };
         if others == MAX_CHANGES || bytes.saturating_add(change.data.len()) > limit {
@@ -138,9 +147,23 @@ impl WriteQueue {
         self.changes.is_empty()
     }
 
-    /// The contents that the file gets. `None`: the disk has the newest ones.
+    /// Latest queued state of `path`. `None`: the disk has the newest state.
+    pub fn newest_state(&self, path: &str) -> Option<QueuedFile<'_>> {
+        self.changes.iter().rev().find(|(_, change)| change.is_for(path)).map(|(_, change)| {
+            if change.kind == ChangeKind::Remove {
+                QueuedFile::Removed
+            } else {
+                QueuedFile::Data(&change.data)
+            }
+        })
+    }
+
+    /// The contents that the file gets. `None`: the disk has the newest ones (or a removal is queued).
     pub fn newest(&self, path: &str) -> Option<&Arc<Vec<u8>>> {
-        self.changes.iter().rev().find(|(_, change)| change.is_for(path)).map(|(_, change)| &change.data)
+        match self.newest_state(path) {
+            Some(QueuedFile::Data(data)) => Some(data),
+            Some(QueuedFile::Removed) | None => None,
+        }
     }
 
     /// The files that wait. A file can be in the list more than one time. The newest one is the last.

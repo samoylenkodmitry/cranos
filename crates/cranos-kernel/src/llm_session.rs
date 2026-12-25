@@ -8,15 +8,19 @@ use cranos_llm::{
     ParallelRunner, RouteCrackEngine, Sampler, Utf8StreamDecoder,
 };
 
+use cranos_runtime::model_load::UploadPriority;
+
 use crate::cpu;
 use crate::kprintln;
 use crate::llm_worker::{CpuJobOp, LlmCpuJob};
+use crate::nvgpu_card::SharedCardOpenJob;
+use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
 use crate::tools::{self, ToolContext};
 
 mod compute;
 mod prompt;
-use compute::Compute;
+pub(crate) use compute::Compute;
 use prompt::Prompt;
 
 pub struct SmpRunner {
@@ -231,7 +235,7 @@ pub struct InferenceInfo {
 }
 
 impl InferenceInfo {
-    fn gpu_attached(self) -> bool {
+    pub(crate) fn gpu_attached(self) -> bool {
         self.compute == Compute::Gpu
     }
 
@@ -248,8 +252,42 @@ impl InferenceInfo {
     }
 }
 
-fn upload_model(model: &Model<'_>) -> Compute {
-    match crate::nvgpu_llm::try_load_model(model) {
+/// Parsed GGUF model plus optional non-dense state built off Core 0 before GPU weight upload.
+pub struct ParsedModel {
+    pub model: Box<Model<'static>>,
+    pub state: Option<Box<InferenceState>>,
+    pub dense_kv_elements: usize,
+    pub parse_ms: u64,
+}
+
+/// Initial GPU upload decision returned by [`begin_gpu_upload_for_model`].
+pub enum InitialGpuUpload {
+    Immediate(Compute),
+    Job(GpuUploadJob),
+}
+
+pub(crate) fn begin_gpu_upload_for_model(
+    model: &Model<'_>,
+    profile: cranos_runtime::boot_profile::BootProfile,
+) -> InitialGpuUpload {
+    if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
+        return InitialGpuUpload::Immediate(Compute::CpuOnly);
+    }
+    if !(crate::nvgpu_exec::is_llm_compute_ready() || crate::nvgpu_exec::try_attach_shared_compute()) {
+        return InitialGpuUpload::Immediate(Compute::Unavailable);
+    }
+    match crate::nvgpu_llm::begin_upload(model) {
+        Ok(Some(job)) => InitialGpuUpload::Job(job),
+        Ok(None) => InitialGpuUpload::Immediate(Compute::Unsupported),
+        Err(err) => {
+            kprintln!("[nvgpu-llm] upload start failed: {}", err);
+            InitialGpuUpload::Immediate(Compute::UploadFailed)
+        }
+    }
+}
+
+pub(crate) fn compute_from_upload_result(res: Result<bool, String>) -> Compute {
+    match res {
         Ok(true) => Compute::Gpu,
         Ok(false) => Compute::Unsupported,
         Err(err) => {
@@ -259,11 +297,23 @@ fn upload_model(model: &Model<'_>) -> Compute {
     }
 }
 
+fn upload_model(model: &Model<'_>) -> Compute {
+    compute_from_upload_result(crate::nvgpu_llm::try_load_model(model))
+}
+
+enum BgGpuReupload {
+    OpeningCard(SharedCardOpenJob),
+    MappingWindow,
+    Uploading(GpuUploadJob),
+}
+
 pub struct LlmSession {
     model: Box<Model<'static>>,
     state: Option<Box<InferenceState>>,
     inflight: Option<InflightCpuStep>,
     cancelling: Option<LlmCpuJob>,
+    bg_gpu_reupload: Option<BgGpuReupload>,
+    pending_gpu_kv_rebuild: bool,
     waiting_busy_cores: bool,
     active_api_conn: Option<usize>,
     prefill_runner: SmpRunner,
@@ -313,33 +363,45 @@ pub struct LlmSession {
 }
 
 impl LlmSession {
-    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    /// Parses a GGUF buffer already resident in physical RAM. Safe to run on a dedicated AP core
+    /// because it performs only read-only parsing and heap allocation without touching kernel globals.
     ///
     /// # Safety
     /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
-    pub unsafe fn load_from_phys_with_profile(
+    pub unsafe fn parse_from_phys(
         phys_addr: u64,
         size: u64,
         max_seq_len: usize,
-        profile: cranos_runtime::boot_profile::BootProfile,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<ParsedModel, &'static str> {
         let t0 = cpu::now_nanos();
         let bytes: &'static [u8] =
             unsafe { core::slice::from_raw_parts(phys_addr as *const u8, size as usize) };
         let model = Model::load(bytes, max_seq_len)?;
-        let mut state = model.new_state_with_dense_kv(|elements| {
-            // The desktop owns a single active session. It drops the preceding
-            // session before reusing the arena for a new model.
-            let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
-            kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
-            Ok(cache)
-        })?;
+        let dense_kv_elements = model.dense_kv_elements()?;
+        // Non-dense models (Qwen4Exp, Inkling2) build their heap state completely off Core 0.
+        let state = if dense_kv_elements == 0 {
+            Some(Box::new(model.new_state()))
+        } else {
+            None
+        };
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+        Ok(ParsedModel {
+            model: Box::new(model),
+            state,
+            dense_kv_elements,
+            parse_ms,
+        })
+    }
 
-        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%
-        // AVX2 FMA (~140 W) pushes a laptop chassis past 95 C PROCHOT within seconds.
-        // Keeping 1 CCD (8 physical cores) active with 32-token batched prefill holds full
-        // P0 (3500 MHz) clocks while the second CCD stays parked in MWAIT C1.
+    /// Completes session activation from a previously parsed model, initialized state, and GPU
+    /// upload outcome without blocking Core 0 on weight upload or synchronous CPU parity passes.
+    pub fn from_parts(
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        profile: cranos_runtime::boot_profile::BootProfile,
+        compute: Compute,
+    ) -> Result<Self, &'static str> {
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
         let prefill_workers = if model.config.is_moe && all_phys > 8 {
             8
@@ -359,21 +421,16 @@ impl LlmSession {
             None
         };
 
-        let compute = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
-            Compute::CpuOnly
-        } else if crate::nvgpu_exec::is_llm_compute_ready()
-            || crate::nvgpu_exec::try_attach_shared_compute()
-        {
-            upload_model(&model)
-        } else {
-            Compute::Unavailable
-        };
         let inference = InferenceInfo {
             supports_tools: model.tokenizer.supports_any_tools(),
             compute,
         };
         let gpu_active = inference.gpu_attached();
-        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, compute.cpu_reason())?;
+        cranos_runtime::boot_profile::enforce_fallback_policy(
+            profile,
+            gpu_active,
+            compute.cpu_reason(),
+        )?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -382,70 +439,6 @@ impl LlmSession {
         } else {
             decode_workers
         };
-
-        // Run a fast BOS (+ 2nd token on recurrent qwen4exp) logit parity check right after GPU upload.
-        if gpu_active {
-            let bos = model
-                .tokenizer
-                .bos_id
-                .or(model.tokenizer.im_start_id)
-                .unwrap_or(1);
-            let test_toks: &[u32] = if model.qwen4exp().is_some() {
-                &[bos, 8678] // <|im_start|>, "system" — exercises DeltaNet state, PLE bigram, QSA KV!
-            } else {
-                &[bos]
-            };
-            let cpu_runner = SmpRunner::new(decode_workers);
-            let mut gpu_logits = alloc::vec![0f32; model.config.vocab_size];
-            for (ti, &tok) in test_toks.iter().enumerate() {
-                let tg = cpu::now_nanos();
-                match crate::nvgpu_llm::forward_token(
-                    &model,
-                    tok,
-                    ti,
-                    true,
-                    Some(&mut gpu_logits),
-                    &cpu_runner,
-                ) {
-                    Ok(Some(g_top)) => {
-                        let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
-                        let tc = cpu::now_nanos();
-                        if model.forward_token(tok, &mut state, &cpu_runner, true).is_ok() {
-                            let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
-                            let mut max_diff = 0.0f32;
-                            let mut c_top = 0usize;
-                            let mut c_best = f32::NEG_INFINITY;
-                            for (i, (&cl, &gl)) in
-                                state.logits.iter().zip(gpu_logits.iter()).enumerate()
-                            {
-                                let d = (cl - gl).abs();
-                                if d > max_diff {
-                                    max_diff = d;
-                                }
-                                if cl > c_best {
-                                    c_best = cl;
-                                    c_top = i;
-                                }
-                            }
-                            kprintln!(
-                                "[nvgpu-llm] parity pos={} tok={}: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
-                                ti, tok, max_diff, c_top, g_top, c_ms, g_ms
-                            );
-                        }
-                    }
-                    Ok(None) => {
-                        kprintln!("[nvgpu-llm] parity skipped pos={}", ti);
-                    }
-                    Err(e) => {
-                        kprintln!("[nvgpu-llm] parity failed pos={}: {}", ti, e);
-                        break;
-                    }
-                }
-            }
-            state.reset();
-            crate::nvgpu_llm::reset_state();
-            crate::nvgpu_qwen4::reset_prof();
-        }
 
         kprintln!(
             "[llm] Loaded {} ({}) in {}ms: {}P/{}L dim={} ffn={} experts={}/{} heads={}/{} ctx={} bytes/tok={}MiB prefill={}c decode={}c rc2={} tools={} gpu={}",
@@ -469,11 +462,14 @@ impl LlmSession {
             gpu_active,
         );
 
+        let max_seq_len = model.config.max_seq_len;
         Ok(Self {
-            model: Box::new(model),
-            state: Some(Box::new(state)),
+            model,
+            state: Some(state),
             inflight: None,
             cancelling: None,
+            bg_gpu_reupload: None,
+            pending_gpu_kv_rebuild: false,
             waiting_busy_cores: false,
             active_api_conn: None,
             prefill_runner: SmpRunner::new(prefill_workers),
@@ -521,6 +517,41 @@ impl LlmSession {
             metrics: PerfMetrics::default(),
             parse_ms,
         })
+    }
+
+    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    ///
+    /// # Safety
+    /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
+    pub unsafe fn load_from_phys_with_profile(
+        phys_addr: u64,
+        size: u64,
+        max_seq_len: usize,
+        profile: cranos_runtime::boot_profile::BootProfile,
+    ) -> Result<Self, &'static str> {
+        let parsed = unsafe { Self::parse_from_phys(phys_addr, size, max_seq_len)? };
+        let state = match parsed.state {
+            Some(st) => st,
+            None => Box::new(parsed.model.new_state_with_dense_kv(|elements| {
+                let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
+                kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
+                Ok(cache)
+            })?),
+        };
+        let compute = match begin_gpu_upload_for_model(&parsed.model, profile) {
+            InitialGpuUpload::Immediate(c) => c,
+            InitialGpuUpload::Job(mut job) => {
+                let outcome = loop {
+                    match job.step(&parsed.model, 50_000_000) {
+                        Ok(UploadStep::Pending { .. }) => crate::fb::pump_live_mid_inference(),
+                        Ok(UploadStep::Done(ok)) => break Ok(ok),
+                        Err(e) => break Err(e),
+                    }
+                };
+                compute_from_upload_result(outcome)
+            }
+        };
+        Self::from_parts(parsed.model, state, parsed.parse_ms, profile, compute)
     }
 
     pub fn model_name(&self) -> &str {
@@ -596,13 +627,240 @@ impl LlmSession {
         self.waiting_busy_cores && self.is_busy()
     }
 
-    /// Non-blockingly reaps any cancelled off-BSP CPU job once its AP team exits the current layer.
-    pub fn poll_background(&mut self) {
+    /// Returns `true` when background GPU weight re-upload can make immediate progress on Core 0
+    /// without violating "windows go first" or compute pause.
+    pub fn wants_bg_upload_poll(&self) -> bool {
+        let Some(ref bg) = self.bg_gpu_reupload else {
+            return false;
+        };
+        if let BgGpuReupload::OpeningCard(job) = bg {
+            return job.is_leaving() || job.wants_immediate_poll();
+        }
+        if matches!(bg, BgGpuReupload::MappingWindow) {
+            return false;
+        }
+        let priority = if self.is_busy() {
+            UploadPriority::Foreground
+        } else {
+            UploadPriority::Background
+        };
+        let paused = crate::nvgpu_exec::is_compute_paused();
+        !paused
+            && !priority.should_yield(
+                cpu::now_nanos(),
+                crate::gpu_bridge::last_venus_present_ns(),
+                paused,
+            )
+    }
+
+    fn can_proactively_attach_gpu(&self) -> bool {
+        if self.profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu
+            || crate::nvgpu_llm::is_active()
+            || !matches!(
+                self.inference.compute,
+                Compute::Gpu | Compute::Released | Compute::Unavailable
+            )
+        {
+            return false;
+        }
+        let native_ok = crate::nvgpu_exec::is_compute_ready()
+            && !crate::iommu::is_gpu_assigned()
+            && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
+            && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+        if native_ok {
+            return true;
+        }
+        if crate::nvgpu_exec::is_shared_compute_ready() {
+            return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+        }
+        !crate::nvgpu_exec::is_compute_ready()
+            && crate::gpu_bridge::is_card_service_ready()
+            && !crate::nvgpu_card::is_shared_card_unsupported()
+    }
+
+    fn reap_cancelling(&mut self) {
         if let Some(job) = self.cancelling.take() {
             match job.try_collect() {
                 Ok((state, _)) => self.state = Some(state),
                 Err(still_running) => self.cancelling = Some(still_running),
             }
+        }
+    }
+
+    fn advance_bg_gpu_reupload(&mut self, priority: UploadPriority) {
+        if crate::nvgpu_exec::is_shared_compute_lost() {
+            self.bg_gpu_reupload = None;
+            crate::nvgpu_llm::unload_active();
+            crate::nvgpu_exec::teardown_shared();
+            crate::nvgpu_card::mark_shared_card_unsupported();
+            if self.inference.compute == Compute::Gpu {
+                self.inference.compute = Compute::Released;
+                if !self.kv_tokens.is_empty() {
+                    self.pending_gpu_kv_rebuild = true;
+                }
+                crate::net::set_active_model(Some(self));
+            }
+        }
+        if self.inflight.is_some() || self.cancelling.is_some() {
+            return;
+        }
+
+        let now = cpu::now_nanos();
+        let paused = crate::nvgpu_exec::is_compute_paused();
+        let yielded = paused
+            || priority.should_yield(now, crate::gpu_bridge::last_venus_present_ns(), paused);
+
+        if self.bg_gpu_reupload.is_none() {
+            if yielded || !self.can_proactively_attach_gpu() {
+                return;
+            }
+            if self.inference.compute == Compute::Gpu && !crate::nvgpu_llm::is_active() {
+                self.inference.compute = Compute::Released;
+                if !self.kv_tokens.is_empty() {
+                    self.pending_gpu_kv_rebuild = true;
+                }
+                crate::net::set_active_model(Some(self));
+            }
+            if crate::nvgpu_exec::is_llm_compute_ready() {
+                self.begin_bg_window_or_upload();
+            } else if !crate::nvgpu_exec::is_compute_ready()
+                && crate::gpu_bridge::is_card_service_ready()
+                && !crate::nvgpu_card::is_shared_card_unsupported()
+            {
+                self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(SharedCardOpenJob::start()));
+            }
+        }
+
+        let Some(bg) = self.bg_gpu_reupload.take() else {
+            return;
+        };
+        match bg {
+            BgGpuReupload::OpeningCard(mut job) => {
+                if yielded && !job.is_leaving() {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(job));
+                    return;
+                }
+                match job.poll(priority.step_budget_ns()) {
+                    None => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(job));
+                    }
+                    Some(Ok(shared)) => {
+                        if crate::nvgpu_exec::install_shared_compute(shared) {
+                            self.begin_bg_window_or_upload();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        kprintln!("[nvgpu-card] background shared compute attach skipped: {}", err);
+                    }
+                }
+            }
+            BgGpuReupload::MappingWindow => {
+                if !crate::nvgpu_exec::is_shared_compute_ready() {
+                    return;
+                }
+                match crate::nvgpu_exec::with_compute(|st| Ok(st.poll_model_arena_ro())) {
+                    Ok(None) => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::MappingWindow);
+                    }
+                    Ok(Some(Ok(_))) => {
+                        self.begin_bg_weight_upload();
+                    }
+                    Ok(Some(Err(err))) => {
+                        kprintln!("[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload", err);
+                        self.begin_bg_weight_upload();
+                    }
+                    Err(_) => {}
+                }
+            }
+            BgGpuReupload::Uploading(mut job) => {
+                if yielded {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+                    return;
+                }
+                if !crate::nvgpu_exec::is_llm_compute_ready() {
+                    // Card ownership changed mid-upload; drop job cleanly (closes ReadWindow).
+                    return;
+                }
+                match job.step(&self.model, priority.step_budget_ns()) {
+                    Ok(UploadStep::Pending { .. }) => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+                    }
+                    Ok(UploadStep::Done(ok)) => {
+                        drop(job);
+                        self.finish_bg_weight_upload(Ok(ok));
+                    }
+                    Err(err) => {
+                        drop(job);
+                        self.finish_bg_weight_upload(Err(err));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blockingly reaps any cancelled off-BSP CPU job and, while idle, advances proactive
+    /// background shared-card GPU re-upload (yielding whenever Venus windows are actively drawing).
+    pub fn poll_background(&mut self) {
+        self.reap_cancelling();
+        if !self.is_busy() {
+            self.advance_bg_gpu_reupload(UploadPriority::Background);
+        }
+    }
+
+    fn begin_bg_window_or_upload(&mut self) {
+        if crate::nvgpu_exec::is_shared_compute_ready()
+            && let Some(win) = crate::mem::model_weights_window()
+        {
+            match crate::nvgpu_exec::with_compute(|st| {
+                st.start_model_arena_ro(win.hpa(), win.bytes())
+            }) {
+                Ok(None) => {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::MappingWindow);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    kprintln!(
+                        "[nvgpu-card] async weights ReadWindow start skipped ({}); continuing staged upload",
+                        err
+                    );
+                }
+            }
+        }
+        self.begin_bg_weight_upload();
+    }
+
+    fn begin_bg_weight_upload(&mut self) {
+        match begin_gpu_upload_for_model(&self.model, self.profile) {
+            InitialGpuUpload::Job(job) => {
+                self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+            }
+            InitialGpuUpload::Immediate(compute) => {
+                if self.inference.compute != compute {
+                    self.inference.compute = compute;
+                    crate::net::set_active_model(Some(self));
+                }
+            }
+        }
+    }
+
+    fn finish_bg_weight_upload(&mut self, res: Result<bool, String>) {
+        let next = compute_from_upload_result(res);
+        let prev = self.inference.compute;
+        self.inference.compute = next;
+        if next == Compute::Gpu {
+            self.gpu_greedy_tok = None;
+            crate::nvgpu_llm::reset_state();
+            if !self.kv_tokens.is_empty() {
+                self.pending_gpu_kv_rebuild = true;
+            }
+            kprintln!(
+                "[llm] background GPU re-upload ready ({})",
+                self.inference.current().0
+            );
+        }
+        if next != prev {
+            crate::net::set_active_model(Some(self));
         }
     }
 
@@ -668,6 +926,7 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        crate::nvgpu_exec::set_compute_boost(false);
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         if let Some(inflight) = self.inflight.take() {
@@ -680,6 +939,7 @@ impl LlmSession {
     }
 
     pub fn clear_context(&mut self) {
+        self.pending_gpu_kv_rebuild = false;
         self.cancel_pending_build();
         self.reclaim_any_job();
         self.waiting_busy_cores = false;
@@ -1460,7 +1720,7 @@ impl LlmSession {
                     && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false)
             },
             || upload_model(&self.model),
-        );
+        ) || core::mem::take(&mut self.pending_gpu_kv_rebuild);
         if self.inference.compute != previous {
             crate::net::set_active_model(Some(self));
         }
@@ -1542,9 +1802,22 @@ impl LlmSession {
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
-        self.poll_background();
+        self.reap_cancelling();
         if self.cancelling.is_some() {
             return StepResult::empty();
+        }
+        if self.is_busy() {
+            if crate::nvgpu_exec::is_compute_paused()
+                && (self.inference.gpu_attached()
+                    || self.bg_gpu_reupload.is_some()
+                    || self.can_proactively_attach_gpu())
+            {
+                return StepResult::empty();
+            }
+            self.advance_bg_gpu_reupload(UploadPriority::Foreground);
+            if self.bg_gpu_reupload.is_some() {
+                return StepResult::empty();
+            }
         }
         if let Some(inflight) = self.inflight.take() {
             return match inflight.job.try_collect() {
@@ -2489,6 +2762,15 @@ impl LlmSession {
 
 impl Drop for LlmSession {
     fn drop(&mut self) {
+        let closing_window = matches!(self.bg_gpu_reupload, Some(BgGpuReupload::MappingWindow));
+        self.bg_gpu_reupload = None;
+        if closing_window {
+            let _ = crate::nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                Ok(())
+            });
+        }
+        crate::nvgpu_exec::set_compute_boost(false);
         self.cancel_pending_build();
         self.reclaim_any_job();
         if self.inference.gpu_attached() {

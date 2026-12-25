@@ -227,7 +227,8 @@ def run_ui_only(efi: Path) -> None:
         probe(tmp, esp, model_disk=disk, exercise=exercise_ui_only)
 
 
-def build_app_image(out_img: Path, include_beta: bool) -> None:
+def build_app_image(out_img: Path, include_beta: bool, change=lambda img, temp: None) -> None:
+    """`change` can put other programs into the image."""
     import build as linux_build
 
     out_img.parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +260,7 @@ def build_app_image(out_img: Path, include_beta: bool) -> None:
             (tree / "apps/beta.sh").write_text(BETA_SCRIPT, encoding="utf-8")
             (tree / "apps/beta.sh").chmod(0o755)
             shutil.copyfile(tree / "apps/calc.x11", tree / "apps/beta.x11")
+        change(img, temp)
 
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(32 << 20, files // 4)

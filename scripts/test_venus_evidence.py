@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from capture_shared_gpu import measure as measure_chat, sample as sample_chat
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import check_flip_trace, check_live_output, compositor_fences, verify
@@ -37,6 +38,58 @@ TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=1762
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_chat_counts_only_frames_between_content_chunks(self):
+        def point(t, n):
+            return dict(start=t, end=t + 0.1, backend="gpu", identity=(1, 2, 3), model="test",
+                        copies=n, imports=n, frames=n, presented=n)
+
+        samples = [point(0, 0), point(2, 10), point(4, 35), point(6, 36)]
+        report = measure_chat(samples, 0, [1, 3, 5], 6)
+        self.assertEqual(report["frames"], 25)
+        self.assertEqual(report["samples"], 2)
+        for change in (dict(copies=10), dict(imports=10), dict(presented=10),
+                       dict(identity=(1, 2, 4)), dict(model="another"), dict(frames=9)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                measure_chat([*samples[:2], samples[2] | change, samples[3]], 0, [1, 3, 5], 6)
+        for events in ([1, 5], [3, 4, 5]):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                measure_chat(samples, 0, events, 6)
+
+    def test_chat_requires_a_live_compute_worker_and_matching_window(self):
+        health = dict(inference=dict(backend="hybrid"), gpu_llm=True, loading=False, model="test")
+        output = dict(instance=1, surface_id=2, generation=3, copies=7)
+        service = dict(alive=True, ready=True, card_open=True, card_lost=False, stopping=False,
+                       display_clients=[output])
+        window = dict(active=True, saved=False, focused=True, instance=1, surface_id=2,
+                      frames=7, presented=7, venus_imports=7)
+        replies = {"/health": health, "/gpu/service/status": service, "/vm/window": window}
+
+        class Server:
+            def get(self, path, timeout):
+                return json.dumps(replies[path]), {}
+
+        self.assertEqual(sample_chat(Server())["identity"], (1, 2, 3))
+        for target, change in ((health, dict(inference=dict(backend="cpu"))),
+                               (health, dict(gpu_llm=False)), (service, dict(card_open=False)),
+                               (service, dict(card_lost=True)), (window, dict(instance=2))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                sample_chat(Server())
+
+        window.update(sessions=[{}], v2_windows=[dict(focused=True, has_frame=True, minimized=False,
+                                                      host_id=10, launch_id=1, commit_seq=18)])
+        service["fence_clients"] = [dict(generation=4, retired=9), dict(generation=3, retired=12)]
+        point = sample_chat(Server())
+        self.assertEqual((point["retired"], point["commits"]), (12, 18))
+        window["sessions"].append({})
+        with self.assertRaises(ValueError):
+            sample_chat(Server())
+        a = point | dict(start=2, end=2.2)
+        b = point | dict(start=4, end=4.2, commits=45)
+        with self.assertRaises(ValueError):
+            measure_chat([a, b], 0, [1, 3, 5], 4)
+        b["retired"] += 6
+        self.assertEqual(measure_chat([a, b], 0, [1, 3, 5], 4)["commits"], 27)
+
     def test_qemu_fences_match_context_id_and_reply_even_across_minute_rollover(self):
         lines = [
             "2026-01-01T00:00:58.000000Z virtio_gpu_cmd_ctx_create ctx 0x2, name wl_headless",

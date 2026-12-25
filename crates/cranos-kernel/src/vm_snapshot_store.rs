@@ -39,6 +39,8 @@ pub mod close;
 mod closed;
 #[path = "vm_snapshot_store/create.rs"]
 pub mod create;
+#[path = "vm_snapshot_store/grow.rs"]
+mod grow;
 #[path = "vm_snapshot_store/load.rs"]
 mod load;
 #[path = "vm_snapshot_store/pack.rs"]

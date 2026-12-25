@@ -29,8 +29,8 @@ use cranos_runtime::power_policy::{
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
     evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
-    select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
-    should_reconcile_pstate,
+    is_light_work, select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
+    should_reconcile_pstate, speed_tier,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -111,6 +111,7 @@ static INTEL_CUR_MHZ: AtomicU32 = AtomicU32::new(0);
 static ENERGY: SpinMutex<Option<(EnergyMeter, u32)>> = SpinMutex::new(None);
 /// `u32::MAX`: no number yet.
 static CPU_W: AtomicU32 = AtomicU32::new(u32::MAX);
+static LIGHT_WORK: AtomicBool = AtomicBool::new(false);
 static HAS_CLEVO_EC: AtomicBool = AtomicBool::new(false);
 static CLEVO_SUBSYS: AtomicU32 = AtomicU32::new(0);
 static CLEVO_MANUAL_MASK: AtomicU8 = AtomicU8::new(0);
@@ -428,6 +429,10 @@ pub fn sync_current_core_policy(last_epoch: &mut u64) {
         apply_current_core_policy();
         *last_epoch = cur;
     }
+}
+
+fn cpu_w() -> Option<u32> {
+    Some(CPU_W.load(Ordering::Relaxed)).filter(|&watts| watts != u32::MAX)
 }
 
 fn apply_policy_all_cores(pstate: u8, boost: bool, force: bool) {
@@ -850,7 +855,9 @@ pub fn tick(busy: bool) -> bool {
     let max_p = MAX_PSTATE.load(Ordering::Relaxed);
 
     if HAS_AMD_PSTATES.load(Ordering::Acquire) {
-        let (want_p, want_boost) = select_pstate(prof, workload, tier, max_p);
+        let light = is_light_work(LIGHT_WORK.load(Ordering::Relaxed), cpu_w());
+        LIGHT_WORK.store(light, Ordering::Relaxed);
+        let (want_p, want_boost) = select_pstate(prof, workload, speed_tier(tier, eff_cpu, light), max_p);
         let force = !PSTATE_RECONCILED.swap(true, Ordering::AcqRel);
         apply_policy_all_cores(want_p, want_boost, force);
     }
@@ -1029,7 +1036,7 @@ pub fn snapshot() -> PowerSnapshot {
         pstate: p,
         pstate_mhz: mhz,
         boost_enabled: TARGET_BOOST.load(Ordering::Acquire),
-        cpu_w: Some(CPU_W.load(Ordering::Relaxed)).filter(|&watts| watts != u32::MAX),
+        cpu_w: cpu_w(),
         fan_duty: if HAS_CLEVO_EC.load(Ordering::Acquire) && fan > 0 {
             Some(fan)
         } else {

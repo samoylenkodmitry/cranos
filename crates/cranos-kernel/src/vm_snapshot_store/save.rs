@@ -161,7 +161,8 @@ pub fn step() -> bool {
             return creating;
         }
         super::find_lost();
-        return super::closed::step() || close::step() || wipe::step() | creating;
+        // The store closes for the growth and then forgets the heads of removed copies, so this work comes last.
+        return creating || super::closed::step() || close::step() || wipe::step() || super::grow::step();
     };
     // The copy can take a block that gets zeros or an older copy now.
     close::stop();
@@ -250,7 +251,7 @@ pub fn holds_eject(service_runs: bool) -> bool {
     let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty() || wipe::has_heads();
     crate::prepare::is_running()
         || (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
-        || (service_runs && super::create::is_running())
+        || (service_runs && (super::create::is_running() || super::grow::is_away()))
 }
 
 /// Ends all jobs. These programs start fresh after a restart.
@@ -262,6 +263,7 @@ pub fn abandon() {
     wipe::stop();
     wipe::leave_heads();
     super::create::abandon();
+    super::grow::abandon();
 }
 
 fn failed(error: &'static str) -> String {
@@ -553,7 +555,7 @@ impl Output {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
                 return Ok(Self { number: store.number, disk: store.disk });
             }
-            if super::create::is_running() {
+            if super::create::is_running() || super::grow::is_away() {
                 limit = now_nanos() + OPEN_LIMIT_NS;
                 checkpoint().await;
                 continue;

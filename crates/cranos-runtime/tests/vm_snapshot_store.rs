@@ -100,6 +100,8 @@ struct Disk {
     svc_gen: u64,
     svc_linux_asleep: bool,
     svc_settled: bool,
+    /// A program starts, and it has no window yet.
+    starting: bool,
     svc_last_eject: bool,
     svc_total_bytes: u64,
     svc_free_bytes: u64,
@@ -163,6 +165,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     svc_gen: 0,
     svc_linux_asleep: false,
     svc_settled: true,
+    starting: false,
     svc_last_eject: false,
     svc_total_bytes: 0,
     svc_free_bytes: 0,
@@ -772,6 +775,19 @@ mod read_later {
     }
 }
 
+mod svm_uefi {
+    /// The calls for a new save of Windows.
+    pub static AGAIN: super::AtomicUsize = super::AtomicUsize::new(0);
+    pub fn save_stored_again() {
+        AGAIN.fetch_add(1, super::Ordering::Relaxed);
+    }
+}
+
+fn guest_samples() -> Vec<cranos_runtime::snapshot_store_init::GuestSample> {
+    let starts = disk().starting;
+    starts.then_some(cranos_runtime::snapshot_store_init::GuestSample { id: (1, 1), open: false }).into_iter().collect()
+}
+
 mod prepare {
     pub fn is_running() -> bool {
         false
@@ -1249,6 +1265,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     disk.svc_gen = 0;
     disk.svc_linux_asleep = false;
     disk.svc_settled = true;
+    disk.starting = false;
     disk.svc_last_eject = false;
     disk.svc_total_bytes = 0;
     disk.svc_free_bytes = 0;
@@ -2286,6 +2303,101 @@ fn missing_store_is_created_with_real_zero_writes_on_first_save() {
     assert!(!d.svc_files.contains_key("/vol0/cranos/.snapshots.img.tmp"));
     assert_eq!(d.svc_files["/vol0/cranos/snapshots.img"].len(), CAPACITY);
     assert!(d.svc_files["/vol0/cranos/snapshots.img"].iter().all(|&b| b == 0));
+}
+
+const STORE_FILE: &str = "/vol0/cranos/snapshots.img";
+
+/// A computer with a small store file from an older CranOS. The service has the disk.
+fn small_store(free_mib: u64) {
+    enable_service(8 << 10, free_mib, true);
+    let mut d = disk();
+    d.svc_running = true;
+    d.svc_gen = 1;
+    d.svc_files.insert(STORE_FILE.into(), vec![0; CAPACITY]);
+}
+
+/// Lets the desktop rest for this time. Returns the size of the file in MiB after each look.
+fn rest(seconds: u64) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    for _ in 0..seconds {
+        disk().now += 1_000_000_000;
+        for _ in 0..4000 {
+            step_prefetch();
+            if !pass() {
+                break;
+            }
+        }
+        let d = disk();
+        assert_eq!(d.claims, 1, "the store is open after each piece");
+        sizes.push(d.svc_files[STORE_FILE].len() / MIB);
+    }
+    sizes
+}
+
+#[test]
+fn a_small_store_grows_in_short_pieces_and_keeps_its_copies() {
+    let _lock = boot();
+    small_store(2 << 10);
+    assert!(save("one", 7).is_ok());
+    rest(3);
+    let before = disk().svc_writes;
+    assert_eq!((before, svc_mib()), (0, 64), "the first minute belongs to the programs");
+
+    let sizes = rest(75);
+    assert!(sizes.windows(2).all(|two| two[1] - two[0] <= 128), "{sizes:?}");
+    // Half of the usable space with the file: 8 GiB keep 819 MiB free.
+    assert_eq!(svc_mib(), (2048 - 64 - 819 + 64) / 2);
+    assert_eq!(load("one"), Some(7));
+    assert!(status_json().contains(&format!("\"capacity_mib\":{}", svc_mib())), "{}", status_json());
+    assert_eq!(svm_uefi::AGAIN.swap(0, Ordering::Relaxed), 1, "Windows gets its place again");
+
+    // It is large enough now, also after the next start of the computer.
+    let writes = disk().svc_writes;
+    rest(5);
+    assert_eq!(disk().svc_writes, writes);
+}
+
+#[test]
+fn a_store_grows_only_while_no_program_starts() {
+    let _lock = boot();
+    small_store(2 << 10);
+    assert!(save("one", 7).is_ok());
+    disk().now += 61_000_000_000;
+    while disk().svc_writes < 10 {
+        step_prefetch();
+        pass();
+    }
+    // A start needs the store in the middle of a piece.
+    disk().starting = true;
+    let mut passes = 0;
+    while disk().claims == 0 {
+        pass();
+        passes += 1;
+    }
+    assert!(passes < 20, "{passes}");
+    assert_eq!(load("one"), Some(7));
+    let writes = disk().svc_writes;
+    rest(5);
+    assert_eq!(disk().svc_writes, writes);
+    disk().starting = false;
+    rest(30);
+    assert!(disk().svc_writes > writes);
+}
+
+#[test]
+fn a_full_disk_stops_the_growth_and_the_store_goes_on() {
+    let _lock = boot();
+    small_store(2 << 10);
+    assert!(save("one", 7).is_ok());
+    disk().svc_fail_write_after = 300;
+    rest(80);
+    assert!(svc_mib() > 64 && svc_mib() < 256, "{}", svc_mib());
+    assert_eq!(load("one"), Some(7));
+    assert!(save("two", 8).is_ok());
+}
+
+fn svc_mib() -> usize {
+    disk().svc_files[STORE_FILE].len() / MIB
 }
 
 #[test]
@@ -3337,6 +3449,41 @@ fn a_store_that_opens_again_does_not_end_the_work() {
         assert!(vm_snapshot_store::delete_slot("later"));
         work("the head");
         assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+    }
+}
+
+/// The growth closes the store. It waits for the open copies, the zeros and the heads of removed copies.
+#[test]
+fn a_small_store_grows_after_the_work_of_the_password() {
+    use cranos_runtime::sealed::PREFIX;
+    for steps in (0..40).step_by(4) {
+        let _lock = boot();
+        small_store(2 << 10);
+        first_password();
+        // The time for the growth comes in the middle of the work.
+        disk().now += 61_000_000_000;
+        (0..steps).for_each(|_| _ = pass());
+        disk().now += 61_000_000_000;
+        let is_closed = || vm_snapshot_store::close::open_copies() == Some(0) && !vm_snapshot_store::wipe::is_due();
+        while !is_closed() {
+            assert_eq!(disk().svc_writes, 0, "{steps}: the growth comes before the work");
+            step_prefetch();
+            pass();
+        }
+        assert_eq!((readable_early(), svc_mib()), (0, 64), "{steps}");
+        // A person quits a program at the same time.
+        let place = START as usize + slot("later").offset as usize;
+        assert!(vm_snapshot_store::delete_slot("later"));
+        disk().now += 2_000_000_000;
+        while svc_mib() == 64 {
+            step_prefetch();
+            pass();
+        }
+        assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+        rest(75);
+        assert_eq!(svc_mib(), (2048 - 64 - 819 + 64) / 2);
+        assert_eq!(vm_snapshot_store::close::open_copies(), Some(0));
+        assert_eq!(load_all("early").unwrap(), memory(7).repeat(3));
     }
 }
 

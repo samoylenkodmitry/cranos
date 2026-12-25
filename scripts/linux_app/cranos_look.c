@@ -24,6 +24,7 @@
 #define GNOME "org.gnome.desktop.interface"
 #define WINDOWS "org.gnome.desktop.wm.preferences"
 #define SCHEME "color-scheme"
+#define THEME "gtk-theme"
 
 enum { UNKNOWN, DARK, LIGHT };
 
@@ -68,7 +69,7 @@ static const struct { const char *space, *key, *value; } DEFAULTS[] = {
 /* The person can choose these in ~/.config/gtk-4.0/settings.ini. */
 static const struct { const char *name, *space, *key, *type; } OWN[] = {
     {"gtk-decoration-layout", WINDOWS, "button-layout", "s"},
-    {"gtk-theme-name", GNOME, "gtk-theme", "s"},
+    {"gtk-theme-name", GNOME, THEME, "s"},
     {"gtk-icon-theme-name", GNOME, "icon-theme", "s"},
     {"gtk-cursor-theme-name", GNOME, "cursor-theme", "s"},
     {"gtk-cursor-theme-size", GNOME, "cursor-size", "i"},
@@ -131,7 +132,15 @@ static GVariant *read_one(const char *space, const char *key) {
     if (!strcmp(space, GNOME) && !strcmp(key, SCHEME))
         return g_variant_ref_sink(g_variant_new_string(look == DARK ? "prefer-dark" : "default"));
     GSettings *settings = settings_of(space);
-    if (has_key(settings, key)) return g_settings_get_value(settings, key);
+    if (has_key(settings, key)) {
+        value = g_settings_get_value(settings, key);
+        /* The theme of GTK has two names. It must fit a color scheme of the person. */
+        if (!strcmp(space, GNOME) && !strcmp(key, THEME) && g_str_has_prefix(g_variant_get_string(value, NULL), "Adwaita")) {
+            g_variant_unref(value);
+            value = g_variant_ref_sink(g_variant_new_string(scheme() == DARK ? "Adwaita-dark" : "Adwaita"));
+        }
+        return value;
+    }
     for (gsize i = 0; i < G_N_ELEMENTS(DEFAULTS); i++)
         if (!strcmp(DEFAULTS[i].space, space) && !strcmp(DEFAULTS[i].key, key))
             return g_variant_ref_sink(g_variant_new_parsed(DEFAULTS[i].value));
@@ -220,7 +229,10 @@ static void tell(const char *space, const char *key) {
 static void on_setting(GSettings *settings, const char *key, void *space) {
     (void)settings;
     tell(space, key);
-    if (!strcmp(space, GNOME) && !strcmp(key, SCHEME)) tell(LOOK, SCHEME);
+    if (!strcmp(space, GNOME) && !strcmp(key, SCHEME)) {
+        tell(LOOK, SCHEME);
+        tell(GNOME, THEME);
+    }
 }
 
 /* This program sleeps until the file changes. */
@@ -233,6 +245,7 @@ static void on_file(GFileMonitor *monitor, GFile *file, GFile *other, GFileMonit
     if (scheme() != before) {
         tell(LOOK, SCHEME);
         tell(GNOME, SCHEME);
+        tell(GNOME, THEME);
     }
 }
 
@@ -243,7 +256,7 @@ static void lost(GDBusConnection *from, const char *name, void *loop) {
 
 /* The profile of dconf names the database "cranos_look" (guest_tools.py). */
 static int tell_dconf(void) {
-    static const char *const keys[] = {SCHEME, "gtk-theme", NULL};
+    static const char *const keys[] = {SCHEME, THEME, NULL};
     g_autoptr(GDBusConnection) programs = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     return !programs ||
            !g_dbus_connection_emit_signal(programs, NULL, "/ca/desrt/dconf/cranos_look", "ca.desrt.dconf.Writer", "Notify",

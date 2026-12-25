@@ -166,14 +166,17 @@ def check(tool, root):
     service = subprocess.Popen([tool])
     wait(lambda: ask(FRONT, "ReadOne", GNOME, "font-name") == "(<'Mono 9'>,)", "GSettings has another font")
     assert ask(FRONT, "ReadOne", GNOME, "cursor-size") == "(<24>,)"
+    assert ask(FRONT, "ReadOne", GNOME, "gtk-theme") == "(<'Adwaita'>,)"
     assert ask(FRONT, "ReadOne", WINDOWS, "button-layout") == "(<'close:'>,)"
     signals = Watch(FRONT, root / "own-signals")
     keyfile.write_text("[org/gnome/desktop/interface]\nfont-name='Mono 9'\ncolor-scheme='prefer-dark'\n")
     signals.sees("SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 1>)")
+    signals.sees("SettingChanged ('org.gnome.desktop.interface', 'gtk-theme', <'Adwaita-dark'>)")
     look.write_text("1")
     time.sleep(1.5)
     look.write_text("2")
     time.sleep(1.5)
+    assert ask(FRONT, "ReadOne", GNOME, "gtk-theme") == "(<'Adwaita-dark'>,)", "the theme has another look"
     assert ask(FRONT, "ReadOne", LOOK, "color-scheme") == "(<uint32 1>,)", "the choice of the person is lost"
     assert signals.end().count("'org.freedesktop.appearance'") == 1
     keyfile.unlink()

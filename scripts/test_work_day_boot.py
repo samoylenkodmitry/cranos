@@ -974,6 +974,7 @@ def many_programs(p):
     """Start one program after the other. The first click without a window must give a message."""
     steps, d = p.steps, p.d
     entries = [e for e in p.catalog() if e["program"].startswith("many")]
+    assert entries, "the disk has no programs for this case, start it without --keep"
     refused = None
 
     def no_memory():

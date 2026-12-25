@@ -939,7 +939,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         // The desktop leaves a file or a link here that the person opened in this program.
         if (cranos_is_due(&inbox_ms, now_ms, 100))
             (void)cranos_inbox_poll(call);
-        if ((++meta_ticks % 20u) == 1u) {
+        // A quiet guest makes few rounds. A click in the dock must know the program in front before that.
+        if ((++meta_ticks % 20u) == 1u || front.launch != last_front) {
             x11_sync_surface_meta(d, root, front.launch, &last_meta_wins, &last_front);
             if (!first_frame)
                 tell_windows(last_meta_wins != 0);

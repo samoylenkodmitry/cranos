@@ -276,7 +276,7 @@ def run_with_password(efi: Path, kernel_elf: Path, cpus: int) -> None:
         files = {
             "CRANOS_B.ELF": kernel,
             "SLOTB.MET": (
-                f"tries=1/1\npromoted=0\nsize={len(kernel)}\nsha256={hashlib.sha256(kernel).hexdigest()}\n"
+                f"tries=0/1\npromoted=0\nsize={len(kernel)}\nsha256={hashlib.sha256(kernel).hexdigest()}\n"
             ).encode(),
             "LOCK.KEY": key_file(PASSWORD),
         }
@@ -308,6 +308,7 @@ def run_with_password(efi: Path, kernel_elf: Path, cpus: int) -> None:
             person = Person(CranosClient("127.0.0.1", port, token=token), None, tmp / "keys.qmp")
             unlock(person, 0)
             assert get_json(person.client, "/boot/warm-handoff/status")["has_board_key"] is False
+            post_json(person.client, "/boot/arm_b", {"tries": 1})
             offset = log.stat().st_size
             post_json(person.client, "/boot/warm-reboot", {"target": "auto"})
             wait_log_after(

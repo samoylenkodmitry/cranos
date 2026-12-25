@@ -241,7 +241,57 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
         f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
-    return state
+    return state | {"picture_s": now}
+
+
+def stored(guest: Guest) -> dict:
+    return guest.call("/vm/uefi/stored")
+
+
+def close_program(guest: Guest) -> None:
+    guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+    end = time.monotonic() + 30
+    while guest.call("/vm/uefi/status")["win_agent"]["mapped_windows"]:
+        assert time.monotonic() < end, "the program did not close"
+        time.sleep(0.2)
+    wait_ended(guest, 120)
+
+
+def wait_second(guest: Guest, seconds: int, done) -> None:
+    """Waits for CranOS. It prepares Windows again without a click, and the early copy stays usable."""
+    begin, told = time.monotonic(), 0.0
+    while not done(state := guest.call("/vm/uefi/status")):
+        now = time.monotonic() - begin
+        assert state["windows"] == "ready", state["windows"]
+        assert now < seconds, f"the second preparation did not come so far: {state['shutdown_reason']!r}"
+        if now - told > 30:
+            told = now
+            say(f"{now:6.1f} s running={state['running']} from={state['started_from']} phase={state['win_agent']['phase']} "
+                f"halts={state['hlt_count']} reads={state['nvme_reads']}")
+        time.sleep(1)
+
+
+def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
+    """A person clicks before Windows is ready. The first copy is early. CranOS replaces it when no program is
+    open. A click ends this work once, and the program opens from the early copy."""
+    early = click(guest, disk, seconds)["picture_s"]
+    assert stored(guest)["quiet"] is False, "the first copy is not early"
+    close_program(guest)
+    working = lambda state: state["running"] and state["started_from"] == "firmware" and state["nvme_reads"] > 2000
+    wait_second(guest, 120, working)
+    again = click(guest, disk, 90)["picture_s"]
+    assert stored(guest)["quiet"] is False and stored(guest)["starts"] == 2, stored(guest)
+    say(f"a click in the second preparation: the program opened from the early copy after {again:.2f} s")
+    close_program(guest)
+    wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
+    times = []
+    for _ in range(2):
+        times.append(click(guest, disk, 90)["picture_s"])
+        close_program(guest)
+    say(f"first picture from the early copy {again:.2f} s, from the quiet copy {times[0]:.2f} s and {times[1]:.2f} s, first click {early:.0f} s")
+    assert max(times) < again / 2, "the quiet copy is not faster"
+    time.sleep(40)
+    assert not guest.call("/vm/uefi/status")["running"], "CranOS prepares Windows again after a quiet copy"
 
 
 def with_programs(guest: Guest, disk: int, seconds: int) -> None:
@@ -283,7 +333,7 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     others = len(packets_of_guest(heads))
     try:
         if args.programs:
-            with_programs(guest, disk, args.seconds)
+            (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
         elif args.container:
             in_container(guest, disk, args.seconds, args.quiet)
         else:
@@ -342,6 +392,7 @@ def main() -> None:
     args.add_argument("--network", choices=("none", "agent"), default="none")
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
+    args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")

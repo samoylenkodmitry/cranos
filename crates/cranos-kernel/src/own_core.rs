@@ -18,7 +18,7 @@ use crate::{core_tls, cpu, nvme, svm_smp};
 const FOR_PROGRAMS: usize = 3;
 /// A key or a packet for the guest wakes no core, so the guest looks for them after this time.
 const LONGEST_REST_NS: u64 = 1_000_000;
-/// The desktop core gives this time to a read of the guest. Most reads end in it.
+/// The desktop core gives this time to the first look at a read of the guest. Most reads end in it.
 const READ_NS: u64 = 1_000_000;
 /// The desktop goes on for this time before its next look at a slow read.
 const BETWEEN_LOOKS_NS: u64 = 100_000;
@@ -159,10 +159,12 @@ pub fn read_on_desktop<T: Send>(mut reader: impl FnMut() -> T + Send) -> T {
         return reader();
     }
     let mut read: Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(read_later(reader));
+    let mut wait = READ_NS;
     loop {
-        if let Poll::Ready(result) = on_desktop(|| nvme::poll_for(&mut read, READ_NS)) {
+        if let Poll::Ready(result) = on_desktop(|| nvme::poll_for(&mut read, wait)) {
             return result;
         }
+        wait = 0;
         sleep(BETWEEN_LOOKS_NS);
     }
 }

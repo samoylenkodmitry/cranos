@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Run a UEFI guest with two processors, store it and start containers from the copy (#415 point 133).
+
+The guest is `scripts/uefi_stored_probe.rs` with `scripts/uefi_second_processor.rs`. It stops itself when one
+processor sees an old page, loses a write, a register or an interrupt, or when a clock goes back.
+
+1. QEMU runs the guest without CranOS. This shows that the guest is right on a correct computer.
+2. CranOS stores the guest while the second processor sleeps. The first container goes on. A reset inside the
+   second container starts both processors again.
+3. CranOS stores the guest while both processors work, and two containers go on.
+
+`--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
+the Rust target x86_64-unknown-uefi.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+from make_usb_image import build_image
+from test_stored_uefi_boot import BLOCK, RESET_AT, SCRIPTS, Cranos, Run, check_goes_on, check_steps
+from test_task_boot import ovmf_paths, probe
+from test_uefi_vm_boot import build_ext4_with_files
+
+LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_words=0 wrong_before=0 "
+                  r"wrong_registers=0 clock_back=0(?=[\r\n])")
+IMAGES = {"sleeps": b"", "works": b"WORK"}
+
+
+def check_both(text: str, what: str, steps: int) -> None:
+    processors = {int(count) for count in re.findall(r"SECOND processors=(\d+)", text)}
+    assert processors <= {2}, f"{what}: the guest has {processors} processors and not 2"
+    found = {int(n): (int(trip), int(counted)) for n, trip, counted in LINE.findall(text)}
+    assert len(found) >= steps, f"{what}: {len(found)} steps of both processors and not {steps}"
+    trips, counts = zip(*found.values())
+    print(f"{what}: {len(found)} steps of both processors, an interrupt and its answer took {min(trips)} to "
+          f"{max(trips)} ticks, the second processor counted {min(counts)} to {max(counts)} times", flush=True)
+    assert min(counts), f"{what}: the second processor did not write during the walk of the first one"
+
+
+def control(tmp: Path, image: Path, what: str) -> None:
+    """The same guest on two processors of QEMU, without CranOS."""
+    code, template = ovmf_paths()
+    variables, log = tmp / "control.fd", tmp / "control.log"
+    shutil.copyfile(template, variables)
+    log.write_text("")
+    process = subprocess.Popen([
+        "qemu-system-x86_64", "-machine", "q35", "-enable-kvm", "-m", "512", "-smp", "2",
+        "-cpu", "host,hv-time,hv-vpindex,hv-vapic", "-display", "none", "-monitor", "none", "-serial", f"file:{log}",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", f"if=pflash,format=raw,file={variables}",
+        "-drive", f"id=disk,if=none,format=raw,file={image},snapshot=on", "-device", "nvme,drive=disk,serial=CONTROL"])
+    try:
+        # The sleeping guest resets the computer at this step and begins again.
+        wanted = f"SECOND n={RESET_AT} .*SECOND n=10 " if what == "sleeps" else f"SECOND n={RESET_AT} "
+        end = time.monotonic() + 120
+        while not re.search(wanted, text := log.read_text(errors="replace"), re.DOTALL):
+            assert "failed" not in text and "panic" not in text, text[-2000:]
+            assert process.poll() is None and time.monotonic() < end, text[-2000:]
+            time.sleep(0.2)
+    finally:
+        process.kill()
+        process.wait()
+    check_both(text, f"control, the second processor {what}", RESET_AT)
+
+
+def exercise(cranos: Cranos, image: str, works: bool) -> None:
+    what = "guest that works" if works else "guest that sleeps"
+    cranos.call("/config", {"time_zone": "UTC"})
+    base = Run(cranos, image=image)
+    base.until(lambda seen: seen[-1]["n"] >= 9)
+    state = base.take(cranos.store())
+    check_both(base.text, what, 8)
+    assert state["shutdown_reason"] == "stored", state["store_error"]
+    last, stored = base.seen[-1], cranos.call("/vm/uefi/stored?hash=1")
+    print(f"{what}: stored copy {stored}", flush=True)
+
+    one = Run(cranos, image=image)
+    state = one.until(lambda seen: seen[-1]["n"] >= last["n"] + 25)
+    assert state["started_from"] == "copy", state["copy_refused"]
+    check_goes_on(last, one, f"first container of the {what}")
+    check_steps(one.seen, f"first container of the {what}")
+    check_both(one.text, f"first container of the {what}", 24)
+    print(f"{state['memory_copies']} copies of memory, {state['memory_copied_mib']} MiB", flush=True)
+    cranos.stop()
+
+    # CranOS copies the pages that the first container changed before this one runs. Its later steps meet new ones.
+    two = Run(cranos, image=image)
+    two.until(lambda seen: seen[-1]["n"] >= last["n"] + 50)
+    check_steps(two.seen, f"second container of the {what}")
+    check_both(two.text, f"second container of the {what}", 49)
+    if not works:
+        state = two.until(lambda seen: seen[-1]["born"] != last["born"] and seen[-1]["n"] >= 10, 120)
+        assert state["warm_resets"] == 1, state["warm_resets"]
+    cranos.stop()
+    assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == stored["hash"], "a container changed the stored copy"
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--efi", type=Path)
+    args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
+    args.add_argument("--only-control", action="store_true")
+    args = args.parse_args()
+    assert args.efi or args.only_control, "--efi names the CranOS under test"
+    with tempfile.TemporaryDirectory(prefix="cranos-two-") as folder:
+        tmp = Path(folder)
+        guest = tmp / "probe.efi"
+        subprocess.run(["rustc", "+nightly", "--edition", "2024", "--target", "x86_64-unknown-uefi",
+                        "-C", "opt-level=s", "-C", "panic=abort",
+                        str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
+        images = {}
+        for name, first in IMAGES.items():
+            images[name] = tmp / f"{name}.img"
+            build_image(str(guest), str(images[name]), None)
+            with open(images[name], "r+b") as file:
+                file.seek((BLOCK + 1) * 512)
+                file.write(first.ljust(8, b"\0") + b"TWO")
+            control(tmp, images[name], name)
+        print("PASS the guest is right on two processors of QEMU", flush=True)
+        if args.only_control:
+            return
+        esp, data = tmp / "esp.img", tmp / "data.img"
+        build_image(str(args.efi), str(esp), None)
+        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
+            f"cranos_root/cranos/{name}.img": image for name, image in images.items()})
+        for name in images:
+            probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=8,
+                  exercise=lambda port: exercise(Cranos(port), f"/cranos/{name}.img", name == "works"))
+    print("PASS a stored UEFI guest with two processors")
+
+
+if __name__ == "__main__":
+    main()

@@ -52,7 +52,7 @@ flowchart TB
 
 The [shared GPU design](docs/architecture.md#shared-gpu) gives windows priority for the next frame. The offline model can use the remaining capacity. Launch order and the last session must never decide who gets the card.
 
-CranOS still uses separate drivers for native inference and Venus graphics. The model can rebuild its conversation cache on the CPU during a handoff. Simultaneous acceleration through the graphics service remains [open in point 117](https://github.com/samoylenkodmitry/cranos/issues/415).
+CranOS runs the offline model beside accelerated Venus windows on one GPU. The graphics service owns the card while those windows run. The model stays in CranOS and submits work through its own queues. A [physical RTX 2070 test](https://github.com/samoylenkodmitry/cranos/issues/415) covered both launch orders. The first move from the native driver to the service requires a model upload. An ordinary pause keeps the model cache.
 
 ## Desktop
 

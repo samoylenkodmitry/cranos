@@ -10,7 +10,8 @@
 //
 // "bad" in the report is the number of old words. "copies" is the number of slow first writes. It must be
 // more than 100 after a start with kept memory, else the check proves nothing. The file "reports" keeps the
-// line of each check. The title of the window shows the last one. The argument is the memory in MiB.
+// line of each check. The window is blue before a check. After it the window is green without an old word, red
+// with one and yellow when the check proves nothing. The argument is the memory in MiB.
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -156,13 +157,21 @@ static int write_line(const char *name, const char *mode, int checks, int keys) 
     return !fclose(file);
 }
 
+enum { BLUE = 0x4080c0, GREEN = 0x209040, YELLOW = 0xe0c020, RED = 0xd02020 };
+
+static void paint(Display *display, Window window, unsigned long color) {
+    XSetWindowBackground(display, window, color);
+    XClearWindow(display, window);
+    XFlush(display);
+}
+
 static int report(Display *display, Window window, int checks, int keys) {
-    char title[100];
-    snprintf(title, sizeof(title), checks ? "Check %d: %u copies, %u old words" : "Press F3", checks, copies,
-             old[0] + old[1]);
-    XStoreName(display, window, title);
-    return write_line("reports", "a", checks, keys) && write_line("report.part", "w", checks, keys)
-        && !rename("report.part", "report");
+    if (!write_line("reports", "a", checks, keys) || !write_line("report.part", "w", checks, keys)
+        || rename("report.part", "report"))
+        return 0;
+    if (checks)
+        paint(display, window, old[0] + old[1] ? RED : copies > 100 ? GREEN : YELLOW);
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -186,7 +195,7 @@ int main(int argc, char **argv) {
     Display *display = XOpenDisplay(NULL);
     if (!display)
         return 4;
-    Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 1120, 700, 0, 0, 0x4080c0);
+    Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 1120, 700, 0, 0, BLUE);
     XSelectInput(display, window, KeyPressMask | StructureNotifyMask);
     XMapWindow(display, window);
     for (int checks = 0, keys = 0;;) {
@@ -202,6 +211,7 @@ int main(int argc, char **argv) {
                 keys++;
             if (key != XK_F3)
                 continue;
+            paint(display, window, BLUE);
             old[0] = old[1] = copies = early = 0;
             pthread_barrier_wait(&begin);
             pthread_barrier_wait(&end);

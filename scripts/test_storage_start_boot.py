@@ -11,8 +11,9 @@ without  No program writes to a folder, so the disks stay closed.
 nodisk   The computer has no disk for the service. The desktop works, and CranOS tries one time only.
 fault    A second disk gives an error for each read from the start of the service. The program on the first
          disk opens.
-silent   The second disk gives no answer from this moment for 8 s. The desktop answers all the time, and the
-         program opens after the disk. The emulator itself stands still when a disk is silent for longer.
+silent   The second disk gives no answer from this moment for 8 s. The program opens after the disk answers. The
+         test prints how long the desktop stands still then (#415 point 132). The emulator itself stands
+         still when a disk is silent for longer.
 restart  A person restarts the computer while the service starts. The volume must be clean after that.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.

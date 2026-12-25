@@ -50,6 +50,11 @@ const PORT_CMD_POD: u32 = 1 << 2;
 const PORT_CMD_FRE: u32 = 1 << 4;
 const PORT_CMD_FR: u32 = 1 << 14;
 const PORT_CMD_CR: u32 = 1 << 15;
+/// The port lets an idle connection sleep: `ASP` selects slumber.
+const PORT_CMD_ALPE: u32 = 1 << 26;
+const PORT_CMD_ASP: u32 = 1 << 27;
+const PORT_CMD_ICC: u32 = 0xF << 28;
+const PORT_CMD_ICC_ACTIVE: u32 = 1 << 28;
 const PORT_IS_TFES: u32 = 1 << 30;
 
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
@@ -393,6 +398,12 @@ fn probe_port(
 ) -> Result<Option<AhciPort>, &'static str> {
     let pb = abar + 0x100 + (port_num as u64) * 0x80;
     let device = || sata_port(rd32(pb + PORT_SSTS), rd32(pb + PORT_SIG));
+    if device() == SataPort::Asleep {
+        // The port keeps the connection awake from now on.
+        let cmd = rd32(pb + PORT_CMD) & !(PORT_CMD_ICC | PORT_CMD_ALPE | PORT_CMD_ASP);
+        wr32(pb + PORT_CMD, cmd | PORT_CMD_ICC_ACTIVE | PORT_CMD_SUD | PORT_CMD_POD);
+        let _ = wait_mask(pb + PORT_SSTS, 0xF00, 0x100, 100);
+    }
     if device() == SataPort::NoDisk {
         return Ok(None);
     }
@@ -437,7 +448,8 @@ fn probe_port(
     let is_free = wait_mask(pb + PORT_TFD, 0x88, 0, 500);
     // The signature of a device that the firmware did not use arrives here.
     match device() {
-        SataPort::Disk if is_free => {}
+        // The device can let its connection sleep again. The next command wakes it.
+        SataPort::Disk | SataPort::Asleep if is_free => {}
         SataPort::NoDisk => return Ok(None),
         _ => return Err("the port has no working device"),
     }

@@ -129,6 +129,8 @@ pub enum SataPort {
     /// No disk, for example an optical drive.
     NoDisk,
     Disk,
+    /// The connection of a device saves power, for example after a restart out of another system.
+    Asleep,
     /// A device is here, but it does not talk to the controller yet.
     Unknown,
 }
@@ -142,6 +144,8 @@ pub fn sata_port(status: u32, signature: u32) -> SataPort {
         // 1: a device without a connection. 3: a device with a connection.
         _ if !matches!(detected, 1 | 3) => SataPort::NoDisk,
         OPTICAL_DRIVE | ENCLOSURE => SataPort::NoDisk,
+        // Partial, slumber and the sleep of the device.
+        _ if detected == 3 && matches!(power, 2 | 6 | 8) => SataPort::Asleep,
         0x0000_0101 if detected == 3 && power == 1 => SataPort::Disk,
         _ => SataPort::Unknown,
     }

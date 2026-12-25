@@ -188,7 +188,7 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel"):
         parser.add_argument("--" + option, required=True, type=Path)
     cases = {"known": known, "start": start, "order": order, "never": never,
-             "setup": not_started("nvme,mqes=1"), "sectors": not_started("nvme,logical_block_size=8192")}
+             "setup": not_started("nvme,mqes=1"), "sectors": not_started("nvme,logical_block_size=8192,physical_block_size=8192")}
     parser.add_argument("--case", choices=cases, help="run only one case")
     parser.add_argument("--old-storage", type=Path, help="an earlier STORAGE.CPO. It opens no volume after its start")
     parser.add_argument("--capture", type=Path)

@@ -217,8 +217,12 @@ fn a_sata_device_that_does_not_talk_can_be_a_disk() {
     for (status, signature) in [(0, silent), (0, disk), (4, silent), (0x133, optical_drive), (0x101, optical_drive)] {
         assert_eq!(sata_port(status, signature), SataPort::NoDisk, "{status:#x}");
     }
-    // No connection, a disk that sleeps, a disk that the firmware did not start, a box with more disks.
-    for (status, signature) in [(1, silent), (0x633, disk), (0x133, silent), (0x133, 0x9669_0101)] {
+    // A restart out of Linux can leave the connection like this. CranOS wakes it.
+    for status in [0x233, 0x633, 0x833] {
+        assert_eq!([disk, silent, optical_drive].map(|kind| sata_port(status, kind)), [SataPort::Asleep, SataPort::Asleep, SataPort::NoDisk]);
+    }
+    // No connection, a disk that the firmware did not start, a box with more disks.
+    for (status, signature) in [(1, silent), (0x601, disk), (0x133, silent), (0x133, 0x9669_0101)] {
         assert_eq!(sata_port(status, signature), SataPort::Unknown, "{status:#x}");
     }
 }

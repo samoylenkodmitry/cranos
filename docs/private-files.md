@@ -71,7 +71,7 @@ A Linux in hibernation can have its memory on one disk and its files on another 
 
 A look counts only when each of its reads got an answer. A failed read of the partition table or of the start of a partition leaves the disk unknown. CranOS then looks again and opens the readable partitions until that time.
 
-CranOS cannot look at a disk whose controller, namespace or SATA port did not start. It cannot start one after the power-on either, so all volumes stay open only for reading until the next power-on. The message names the place of the disk on the PCI bus. The kernel log has the reason. An empty namespace, an empty SATA port and an optical drive are no disks. CranOS has no driver for a SATA controller in RAID mode, so it sees no disk there.
+CranOS cannot look at a disk whose controller, namespace or SATA port did not start. It cannot start one after the power-on either, so all volumes stay open only for reading until the next power-on. The message names the place of the disk on the PCI bus. The kernel log has the reason. CranOS wakes a SATA connection that saves power before it judges the port. An empty namespace, an empty SATA port and an optical drive are no disks. CranOS has no driver for a SATA controller in RAID mode, so it sees no disk there.
 
 The names of the volumes follow the order of the disks that answer at the power-on. A silent disk in front of a named one would have taken an earlier name. The same is true for a partition without an answer. So a program can now find another volume behind the name of its home. In this case all volumes stay open only for reading until the next power-on, and the message asks for it.
 

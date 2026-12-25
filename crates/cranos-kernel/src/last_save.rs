@@ -51,9 +51,11 @@ pub fn changed(guest: Binding, vol: &str) {
 }
 
 /// One program of a shared guest ended. Every core can call it.
-pub fn program_ended(guest: Binding, program: &str, hidden: bool) {
+pub fn launch_ended(guest: Binding, launch: u32) {
+    let Some(program) = zygote_bridge::app_label_for_launch(guest, launch) else { return };
+    let hidden = live_window::is_hidden(guest.surface);
     let mut saves = SAVES.lock();
-    saves.program_ended(guest, program, hidden, now_nanos());
+    saves.program_ended(guest, &program, hidden, now_nanos());
 }
 
 /// The guest ended, also after an error or a stop by CranOS. It sends no more requests.

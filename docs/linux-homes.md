@@ -8,7 +8,21 @@ A group shares one guest account. The group needs its own volume. The individual
 
 The [dual GPU build](windows.md#one-image-with-two-gpu-modes) accepts one `--home "steam=$STEAM_ID"` binding. The builder adds the same volume ID to both Steam entries. A saved launch in either mode reserves the volume. The other entry then offers only **Open Temporary**. Closing the saved session releases the volume for either mode. A different program or image needs a separate volume ID.
 
-Closing the CranOS window cancels the VM. A saved home retains writes already committed to disk. A process can lose buffered changes on cancellation or power loss. Exit the application inside Linux before closing its guest when the latest changes matter. The system disk and the temporary compiler workspace never become part of the home.
+The system disk and the temporary compiler workspace never become part of the home.
+
+## The files at the end of a program
+
+A close asks the program to end, so it can write its files. The disk gets these files too. Rules: `cranos_runtime::last_save`.
+
+- **Folder home**: The storage service answers a write when Linux has it in the memory. CranOS notes which volumes each guest changed. At the end of the guest, or of one program in a shared container, it asks the service to bring all changes of these volumes to the disk. This also holds for mounted folders, for opened documents and for a guest that crashed or that CranOS stopped. A volume without a change gets no request.
+- **Home on its own volume**: Linux in the guest writes the changes of the home before the last program ends. In a shared container it does this at the end of each program. A guest that crashed can lose the changes of its last three seconds.
+- **No wait**: The window is gone at once, and the program can start again. Its icon in the dock keeps the mark of a running program until the disk has the files. `saving` in `GET /storage/service` has the names of these programs. A restart and a shutdown wait for the disk.
+- **Other programs**: One request serves all programs that ended before it. A thread of the service waits for the disk, so the requests of other programs go on.
+- **Errors**: The person reads a message when the disk refuses a change, and also when the disk needs more than a minute.
+
+A program can still have changes in its own memory when it crashes or when it ignores the order to end. No system can save these changes. A program that saves a file to the drive (`fsync`) has the promise of the drive before its end, as in Linux.
+
+The [test](../scripts/test_program_end_boot.py) copies the disk without its write cache at the moment of the end. It compares each file of the home in this copy. It has the same needs as the [home test](private-files.md#a-disk-that-stops-answering-or-leaves).
 
 ## Provision a test installation
 

@@ -248,6 +248,10 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
         // The desktop forgets the wish of the person as soon as the table says that the launch ended.
         crate::ended_programs::launch_ended(binding, app_id, exit_code);
     }
+    if let ZygoteEvent::Exited { app_id, .. } | ZygoteEvent::Error { app_id, .. } = event {
+        // The program counts as open until the disk has its files.
+        crate::last_save::launch_ended(binding, app_id);
+    }
     let mut guard = GROUPS.lock();
     let Some(slot) = guard.iter_mut().find(|g| g.binding == binding) else {
         return u64::MAX;
@@ -258,16 +262,8 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     {
         *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
     }
-    let ended = match &event {
-        ZygoteEvent::Exited { app_id, .. } | ZygoteEvent::Error { app_id, .. } => slot.table.app_label(*app_id),
-        ZygoteEvent::Spawned { .. } => None,
-    };
-    let (ended, hidden) = (ended.map(String::from), slot.hidden);
     let _ = slot.table.apply_event(&event);
     drop(guard);
-    if let Some(program) = ended {
-        crate::last_save::program_ended(binding, &program, hidden);
-    }
     CHANGED.store(true, Ordering::Relaxed);
     match event {
         ZygoteEvent::Spawned {

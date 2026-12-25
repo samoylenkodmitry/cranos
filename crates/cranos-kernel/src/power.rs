@@ -22,12 +22,15 @@ use crate::kprintln;
 use crate::pci::{pci_read32, pci_write32};
 use crate::serial::{inb, outb};
 use crate::smp;
+use crate::sync::SpinMutex;
+use cranos_runtime::energy::EnergyMeter;
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    evaluate_cpu_temp_sample, evaluate_workload, is_within_hold, select_fan_curves,
-    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate,
+    evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
+    select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
+    should_reconcile_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -37,6 +40,10 @@ const HWCR_CPB_DIS_BIT: u64 = 1 << 25;
 const MSR_AMD_PSTATE_CUR_LIM: u32 = 0xC001_0061;
 const MSR_AMD_PSTATE_CTL: u32 = 0xC001_0062;
 const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
+
+// The energy of the whole processor and its units, for AMD and for Intel
+const AMD_ENERGY: [u32; 2] = [0xC001_0299, 0xC001_029B];
+const INTEL_ENERGY: [u32; 2] = [0x606, 0x611];
 
 // AMD Zen 2/3 SMN thermal sensor (k10temp F17H_M01H_THM_TCON_CUR_TMP)
 const AMD_SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
@@ -84,6 +91,8 @@ pub struct PowerSnapshot {
     pub pstate: u8,
     pub pstate_mhz: u32,
     pub boost_enabled: bool,
+    /// The mean power of the processor in the last second. Some processors have no counter for it.
+    pub cpu_w: Option<u32>,
     pub fan_duty: Option<u8>,
     pub gpu_fan_duty: Option<u8>,
     pub has_pstate: bool,
@@ -98,6 +107,10 @@ static HAS_INTEL_DTS_TEMP: AtomicBool = AtomicBool::new(false);
 static INTEL_USE_PKG_DTS: AtomicBool = AtomicBool::new(false);
 static INTEL_TJMAX_C: AtomicU8 = AtomicU8::new(100);
 static INTEL_CUR_MHZ: AtomicU32 = AtomicU32::new(0);
+/// The meter and the register with the energy.
+static ENERGY: SpinMutex<Option<(EnergyMeter, u32)>> = SpinMutex::new(None);
+/// `u32::MAX`: no number yet.
+static CPU_W: AtomicU32 = AtomicU32::new(u32::MAX);
 static HAS_CLEVO_EC: AtomicBool = AtomicBool::new(false);
 static CLEVO_SUBSYS: AtomicU32 = AtomicU32::new(0);
 static CLEVO_MANUAL_MASK: AtomicU8 = AtomicU8::new(0);
@@ -115,6 +128,7 @@ static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
 static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
+static GPU_COOLING: AtomicBool = AtomicBool::new(false);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_CPU: AtomicU8 = AtomicU8::new(0);
@@ -479,6 +493,13 @@ pub fn init() {
         return;
     }
 
+    let has_amd_energy = is_amd && __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 14) != 0;
+    if has_amd_energy || is_intel {
+        let [units, energy] = if is_amd { AMD_ENERGY } else { INTEL_ENERGY };
+        let read = |register| crate::ring0::safe_rdmsr(register).ok();
+        *ENERGY.lock() = read(energy).and_then(|_| read(units)).and_then(EnergyMeter::new).map(|meter| (meter, energy));
+    }
+
     if is_amd && matches!(family, 0x17 | 0x19 | 0x1A) {
         let cur_lim = unsafe { cpu::rdmsr(MSR_AMD_PSTATE_CUR_LIM) };
         let max_p = ((cur_lim >> 4) & 0x7) as u8;
@@ -613,8 +634,11 @@ pub fn thermal_tier() -> u8 {
     THERMAL_TIER.load(Ordering::Acquire)
 }
 
-/// Hard thermal safety yield only above genuine emergency limits (CPU >= 97 C or GPU >= 92 C)
-/// so normal quiet operation up to 95 C stays completely unthrottled while preventing shutoffs.
+pub fn is_gpu_cooling() -> bool {
+    GPU_COOLING.load(Ordering::Acquire)
+}
+
+/// Emergency yield for active work at CPU >= 97 C or GPU >= 91 C.
 pub fn thermal_cooldown_ms() -> u64 {
     let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
         LAST_TEMP_C.load(Ordering::Acquire)
@@ -745,6 +769,10 @@ pub fn tick(busy: bool) -> bool {
         (now.saturating_sub(last) / 1_000_000).clamp(100, 2000)
     };
     LAST_TICK_NS.store(now, Ordering::Relaxed);
+    if let Some((meter, register)) = ENERGY.lock().as_mut().filter(|(meter, _)| meter.is_due(now)) {
+        let power = meter.read(unsafe { cpu::rdmsr(*register) } as u32, now);
+        CPU_W.store(power.map_or(u32::MAX, |milliwatts| (milliwatts + 500) / 1000), Ordering::Relaxed);
+    }
 
     let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
     let prev_boost = TARGET_BOOST.load(Ordering::Relaxed);
@@ -784,22 +812,20 @@ pub fn tick(busy: bool) -> bool {
         0
     };
 
-    // Poll live EC GPU temp on the initial post-boot tick (LAST_GPU_POLL_NS == 0), then
-    // every 2.0 s (every 500 ms when warm >= 80 C).
+    // A cold card can reach the pause threshold within the normal idle poll interval.
     let prev_gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
     if has_ec {
-        let gpu_iv = if prev_gpu_t >= 80 {
-            500_000_000
-        } else {
-            2_000_000_000
-        };
+        let gpu_iv = gpu_poll_interval_ns(prev_gpu_t, busy && crate::nvgpu_llm::is_active());
         let last_gpu = LAST_GPU_POLL_NS.load(Ordering::Relaxed);
         if should_poll_gpu_temp(now, last_gpu, gpu_iv) {
             LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
-            if let Some(gt) = read_clevo_ec_gpu_temp_c() {
+            let sample = read_clevo_ec_gpu_temp_c();
+            let cooling = gpu_cooling(is_gpu_cooling(), sample);
+            if let Some(gt) = sample {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
                 let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
+            GPU_COOLING.store(cooling, Ordering::Release);
         }
     }
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
@@ -1003,6 +1029,7 @@ pub fn snapshot() -> PowerSnapshot {
         pstate: p,
         pstate_mhz: mhz,
         boost_enabled: TARGET_BOOST.load(Ordering::Acquire),
+        cpu_w: Some(CPU_W.load(Ordering::Relaxed)).filter(|&watts| watts != u32::MAX),
         fan_duty: if HAS_CLEVO_EC.load(Ordering::Acquire) && fan > 0 {
             Some(fan)
         } else {

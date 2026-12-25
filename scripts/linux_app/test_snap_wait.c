@@ -1,9 +1,21 @@
 /* Host test: the guest goes on when it cannot save. It needs root for its own mounts and processes. The
  * test answers the calls in the place of CranOS. */
 #define CRANOS_TEST
+#define _GNU_SOURCE
+#include <sys/wait.h>
+#include <unistd.h>
+/* A child ends just after a look for ended children. */
+static int g_ends_late;
+static pid_t late_waitpid(pid_t pid, int *status, int options) {
+    pid_t ended = waitpid(pid, status, options);
+    if (!ended && g_ends_late) usleep(100000);
+    return ended;
+}
+#define waitpid(pid, status, options) late_waitpid(pid, status, options)
 #define main cranos_snap_wait_main
 #include "cranos_snap_wait.c"
 #undef main
+#undef waitpid
 #include <assert.h>
 #include <sched.h>
 #include <sys/prctl.h>
@@ -183,6 +195,22 @@ static void check_card_stayed(void) {
     assert(g_seen->flags == (SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE | SNAP_FLAG_CARD));
 }
 
+/* The session ends between two looks for ended children. */
+static void check_end(void) {
+    memset(g_seen, 0, sizeof(*g_seen));
+    put("/tmp/count", "");
+    pid_t guest = fork();
+    if (guest == 0) {
+        alarm(5);
+        g_ends_late = 1;
+        char *words[] = {"/proc/self/exe", "end", NULL};
+        _exit(run_live_session(2, words, 0));
+    }
+    int status = 0;
+    assert(guest > 0 && waitpid(guest, &status, 0) == guest);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 7);
+}
+
 static int tests(void) {
     assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) && !mount("proc", "/proc", "proc", 0, NULL));
     const char *places[] = {"/sys", "/dev", "/tmp"};
@@ -200,6 +228,8 @@ static int tests(void) {
     assert(is_card_file("/dev/dri/renderD128") && is_card_file("/dev/dri/card0"));
     assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
     assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
+
+    check_end();
 
     /* The program holds the card at a close, and at a copy of an open program. */
     for (uint64_t order = 1; order <= 2; order++) {
@@ -237,6 +267,7 @@ static int tests(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2) return 7;
     if (argc == 3) return program(!strcmp(argv[2], "card"));
     assert(!unshare(CLONE_NEWNS | CLONE_NEWPID));
     pid_t first = fork();

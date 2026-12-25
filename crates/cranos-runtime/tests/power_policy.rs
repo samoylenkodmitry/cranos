@@ -17,21 +17,21 @@ fn diagnostics_follows_the_limit_until_the_processor_cools() {
     let hot = advance_thermal_tier(0, 93);
     let cooling = advance_thermal_tier(hot, 91);
     assert_eq!(
-        thermal::cpu_line(91, cooling, 2200, Some(80)),
+        thermal::cpu_line(91, cooling, 2200, None, Some(80)),
         "[WARN] CPU thermal: 91 C @ 2200 MHz, thermal tier 3/3, fan setting 31%"
     );
     let cooler = advance_thermal_tier(cooling, 88);
-    assert_eq!(thermal::cpu_line(88, cooler, 0, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
+    assert_eq!(thermal::cpu_line(88, cooler, 0, None, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
 }
 
 #[test]
 fn diagnostics_keeps_the_temperature_warning_with_a_lower_limit() {
     let tier = cranos_runtime::power_policy::advance_thermal_tier_for_workload(0, 95, true);
     assert_eq!(
-        thermal::cpu_line(95, tier, 3500, Some(255)),
-        "[WARN] CPU thermal: 95 C @ 3500 MHz, thermal tier 2/3, fan setting 100%"
+        thermal::cpu_line(95, tier, 3500, Some(142), Some(255)),
+        "[WARN] CPU thermal: 95 C @ 3500 MHz, 142 W, thermal tier 2/3, fan setting 100%"
     );
-    assert_eq!(thermal::cpu_line(68, 0, 3500, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
+    assert_eq!(thermal::cpu_line(68, 0, 3500, None, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
 }
 
 #[test]
@@ -200,6 +200,52 @@ fn missing_first_temp_sample_fails_closed_then_recovers_to_initial_fan_duty() {
     // Explicit manual override wins in both initial and steady-state ticks.
     assert_eq!(select_fan_duty_step(0, 48, 2, 180), 180);
     assert_eq!(select_fan_duty_step(48, 60, 52, 180), 180);
+}
+
+#[test]
+fn gpu_inference_waits_for_a_real_cool_sample() {
+    use cranos_runtime::power_policy::gpu_cooling;
+
+    let mut cooling = false;
+    for (sample, expected) in [
+        (None, false),
+        (Some(87), false),
+        (Some(88), true),
+        (Some(87), true),
+        (None, true),
+        (Some(86), true),
+        (Some(85), false),
+        (Some(86), false),
+        (Some(91), true),
+        (Some(82), false),
+    ] {
+        cooling = gpu_cooling(cooling, sample);
+        assert_eq!(cooling, expected, "sample {sample:?}");
+    }
+}
+
+#[test]
+fn manual_resume_and_cooling_only_release_their_own_pause() {
+    use cranos_runtime::power_policy::gpu_inference_paused;
+
+    assert!(gpu_inference_paused(true, true, true));
+    assert!(gpu_inference_paused(true, false, true));
+    assert!(gpu_inference_paused(true, true, false));
+    assert!(!gpu_inference_paused(true, false, false));
+    assert!(!gpu_inference_paused(false, true, true));
+}
+
+#[test]
+fn active_gpu_inference_samples_even_a_cold_card_at_each_power_tick() {
+    use cranos_runtime::power_policy::gpu_poll_interval_ns;
+
+    for temp in [0, 72, 82, 88] {
+        let interval = gpu_poll_interval_ns(temp, true);
+        assert!(!should_poll_gpu_temp(299_999_999, 100_000_000, interval));
+        assert!(should_poll_gpu_temp(300_000_000, 100_000_000, interval));
+    }
+    assert_eq!(gpu_poll_interval_ns(79, false), 2_000_000_000);
+    assert_eq!(gpu_poll_interval_ns(80, false), 500_000_000);
 }
 
 #[test]

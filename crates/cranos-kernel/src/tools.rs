@@ -38,7 +38,7 @@ use crate::xhci;
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Route native apps and monitors by handle. Use list to discover handles, run IDs and surfaces. Open attaches a view. Start runs in the background. Close needs the current run and surface. Stop needs the current run. Metrics reports process scheduling for a handle and current run. Invoke requires the current run, surface and a listed control. Supply input for text. Refresh the surface after input.","name":"application","parameters":{"properties":{"action":{"enum":["list","open","start","close","stop","invoke","metrics"],"type":"string"},"handle":{"type":"integer"},"run":{"type":"integer"},"surface":{"type":"integer"},"control":{"type":"string"},"input":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build native Rust controls. For an editable text field start the source with @field 2 then a newline. Each button returns &str from state or input. Example: @field 2\nApply: input\nRevert: state. Pass input for a programmatic press. For a stopwatch, timer or counter use the following format. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Optional backend for build/append: auto (default), linux_guest, or native_process. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"backend":{"enum":["auto","linux_guest","native_process"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"input":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. The source gpu_c 1000 60 1 line keeps one minute at one sample per second. The fields are sensor (cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct), period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use width 1 for raw readings unless the user asks for smoothing. Use the current result for smoothing. Only plotted_average is smoothed. The latest reading and peak are always raw, even on a bar graph. The window holds valid readings and gaps. The readings count since start can exceed the window. Use list to find existing ids. Use open for a graph. Query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. The source gpu_c 1000 60 1 line keeps one minute at one sample per second. The fields are sensor (cpu_c|gpu_c|cpu_mhz|cpu_w|cpu_fan_pct|gpu_fan_pct), period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use width 1 for raw readings unless the user asks for smoothing. Use the current result for smoothing. Only plotted_average is smoothed. The latest reading and peak are always raw, even on a bar graph. The window holds valid readings and gaps. The readings count since start can exceed the window. Use list to find existing ids. Use open for a graph. Query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Manage kernel updates and inspect crash logs. Actions include status and last_crash. arm_last stages a candidate with tries=1..5 and requires build_id and artifact matching kernel_output. promote saves the current healthy trial as Stable. clear requests Recovery A.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
@@ -3235,7 +3235,7 @@ fn start_with_shared_home(
             }
             .await;
             if let Err(reason) = result {
-                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                crate::ended_programs::log_error(binding, &target.label, &reason);
                 lease.ended(programs, &reason);
             }
         })
@@ -3328,7 +3328,7 @@ fn start_entry(
                 ephemeral,
             );
             if let Err(reason) = run.await {
-                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                crate::ended_programs::log_error(lease.0, &target.label, &reason);
                 if builder.is_some() {
                     lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
                 } else {
@@ -3463,7 +3463,7 @@ pub fn prepare_guest(
             crate::svm::run_installed_with_handoff(host.as_ref().unwrap_or(&target), binding, None).await
         };
         if let Err(reason) = result.await {
-            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            crate::ended_programs::log_error(binding, &target.label, &reason);
             if !crate::live_window::is_hidden(surface) {
                 lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
             }
@@ -3587,7 +3587,7 @@ fn start_guest_as(
             ephemeral,
         );
         if let Err(reason) = run.await {
-            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            crate::ended_programs::log_error(lease.0, &target.label, &reason);
             lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
         }
     }));

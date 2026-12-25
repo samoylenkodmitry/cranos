@@ -242,6 +242,18 @@ impl InferenceInfo {
         self.compute == Compute::Gpu
     }
 
+    pub(crate) fn gpu_cooling(self) -> bool {
+        self.gpu_attached() && crate::nvgpu_llm::is_active() && crate::power::is_gpu_cooling()
+    }
+
+    fn gpu_paused(self) -> bool {
+        cranos_runtime::power_policy::gpu_inference_paused(
+            self.gpu_attached(),
+            crate::nvgpu_exec::is_compute_paused(),
+            self.gpu_cooling(),
+        )
+    }
+
     pub fn current(self) -> (&'static str, Option<&'static str>) {
         if let Some(reason) = self.compute.cpu_reason() {
             ("cpu", Some(reason))
@@ -1026,6 +1038,11 @@ impl LlmSession {
 
     pub fn is_busy(&self) -> bool {
         self.phase != SessionPhase::Idle
+    }
+
+    /// Keep the request live during a pause. Card loss still needs teardown and recovery.
+    pub fn can_step(&self) -> bool {
+        self.is_busy() && (!self.inference.gpu_paused() || crate::nvgpu_exec::is_shared_compute_lost())
     }
 
     pub fn is_hidden_thinking(&self) -> bool {
@@ -1921,6 +1938,7 @@ impl LlmSession {
         }
         if self.is_busy() {
             if crate::nvgpu_exec::is_compute_paused()
+                && !crate::nvgpu_exec::is_shared_compute_lost()
                 && (self.inference.gpu_attached()
                     || self.bg_gpu_reupload.is_some()
                     || self.can_proactively_attach_gpu())
@@ -1974,9 +1992,9 @@ impl LlmSession {
                 finished: true,
             };
         }
-        // Normal batch-boundary pause: stop new GPU submissions while preserving the channel,
-        // weights, KV cache, and expert cache so resume continues with zero replay cost.
-        if self.is_busy() && self.inference.gpu_attached() && crate::nvgpu_exec::is_compute_paused() {
+        // An upload or recovery can attach a GPU during this step. Check again before
+        // submitting a batch. A pause keeps the channel, weights and KV cache intact.
+        if self.is_busy() && self.inference.gpu_paused() {
             return StepResult::empty();
         }
         if self.is_busy() {

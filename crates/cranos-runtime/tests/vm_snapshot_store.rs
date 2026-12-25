@@ -43,6 +43,8 @@ const BANK_B: u64 = START + 4096;
 
 struct Disk {
     data: Vec<u8>,
+    /// Drive writes and direct edits by the tests can change these bytes between flushes.
+    changed: Vec<std::ops::Range<usize>>,
     /// A power cut can lose these writes.
     unflushed: Vec<(u64, Vec<u8>)>,
     flushed: Vec<u8>,
@@ -122,6 +124,7 @@ type Command = Option<Vec<(u64, Vec<u8>)>>;
 
 static DISK: Mutex<Disk> = Mutex::new(Disk {
     data: Vec::new(),
+    changed: Vec::new(),
     unflushed: Vec::new(),
     flushed: Vec::new(),
     in_flight: None,
@@ -646,24 +649,33 @@ mod nvme {
             self.sent = sent;
             for super::Sent { at, data, .. } in ended {
                 self.heads.push(data[70..102].to_vec());
-                self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
+                self.edit(at as usize, data.len()).copy_from_slice(&data);
                 self.unflushed.push((at, data));
             }
+        }
+
+        pub fn edit(&mut self, at: usize, len: usize) -> &mut [u8] {
+            self.changed.push(at..at + len);
+            &mut self.data[at..at + len]
+        }
+
+        pub fn flush(&mut self) {
+            for range in self.changed.drain(..) {
+                self.flushed[range.clone()].copy_from_slice(&self.data[range]);
+            }
+            self.unflushed.clear();
         }
 
         pub fn end_command(&mut self) {
             match self.in_flight.take() {
                 None => {}
-                Some(None) => {
-                    self.unflushed.clear();
-                    self.flushed.copy_from_slice(&self.data);
-                }
+                Some(None) => self.flush(),
                 Some(Some(parts)) => {
                     for (at, data) in parts {
                         if data.len() > 4096 {
                             self.heads.push(data[70..102].to_vec());
                         }
-                        self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
+                        self.edit(at as usize, data.len()).copy_from_slice(&data);
                         self.unflushed.push((at, data));
                     }
                 }
@@ -979,7 +991,8 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     vm_snapshot_store::wipe::set_rules(Rules::unknown());
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
-    disk.flushed = disk.data.clone();
+    disk.flushed = vec![0; START as usize + CAPACITY];
+    disk.changed.clear();
     (disk.unflushed, disk.in_flight, disk.sent) = (Vec::new(), None, Vec::new());
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
@@ -1072,7 +1085,7 @@ fn an_invalid_bank_is_not_an_error() {
     save("one", 1).unwrap();
     save("two", 2).unwrap();
     // A power cut during the write of bank A leaves an invalid page. Bank B has the older index.
-    disk().data[BANK_A as usize] ^= 1;
+    disk().edit(BANK_A as usize, 1)[0] ^= 1;
     disk().resets += 1;
     assert_eq!((load("one"), load("two")), (Some(1), None));
 }
@@ -1096,18 +1109,51 @@ fn power_cut(kept: impl Fn(usize, usize) -> bool) {
     disk.in_flight.take_if(|command| command.is_none());
     disk.end_command();
     disk.end_writes(|_| true);
-    disk.data = disk.flushed.clone();
+    // Replay surviving writes in order. Overlapping writes can lose different bytes.
     let writes = std::mem::take(&mut disk.unflushed);
     for (i, (at, data)) in writes.iter().enumerate() {
         if kept(i, writes.len()) {
-            disk.data[*at as usize..*at as usize + data.len()].copy_from_slice(data);
+            disk.flushed[*at as usize..*at as usize + data.len()].copy_from_slice(data);
         }
     }
-    disk.flushed = disk.data.clone();
+    // The two images already agree everywhere else.
+    let Disk { data, flushed, changed, .. } = &mut *disk;
+    for range in changed.drain(..) {
+        data[range.clone()].copy_from_slice(&flushed[range]);
+    }
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     disk.now += 2_000_000_000;
     drop(disk);
     reset_probe();
+}
+
+#[test]
+fn simulated_disk_recovers_every_subset_of_overlapping_writes() {
+    let writes = [(2, vec![1; 5]), (4, vec![2; 4]), (1, vec![3; 3])];
+    for mask in 0..8 {
+        let _lock = boot();
+        let mut expected = [7; 10];
+        {
+            let mut disk = disk();
+            disk.edit(0, 10).copy_from_slice(&expected);
+            disk.in_flight = Some(None);
+            disk.end_command();
+            disk.edit(9, 1)[0] = 8;
+            for (i, (at, bytes)) in writes.iter().enumerate() {
+                disk.in_flight = Some(Some(vec![(*at as u64, bytes.clone())]));
+                disk.end_command();
+                if mask & (1 << i) != 0 {
+                    expected[*at..*at + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+            assert_eq!(&disk.data[..10], &[7, 3, 3, 3, 2, 2, 2, 2, 7, 8]);
+        }
+        power_cut(|i, _| mask & (1 << i) != 0);
+        let disk = disk();
+        assert_eq!(&disk.data[..10], &expected, "live bytes after mask {mask}");
+        assert_eq!(&disk.flushed[..10], &expected, "stable bytes after mask {mask}");
+        assert!(disk.changed.is_empty() && disk.unflushed.is_empty());
+    }
 }
 
 /// Two copies, then an entry that fills the store. The next copy takes the place of "old".
@@ -1136,9 +1182,8 @@ fn full_store_after(copies: impl FnOnce()) {
     let page = encode_store_index(&index).unwrap();
     let at = if index.seq & 1 == 0 { BANK_A } else { BANK_B } as usize;
     let mut disk = disk();
-    disk.data[at..at + 4096].copy_from_slice(&page);
-    disk.flushed = disk.data.clone();
-    disk.unflushed.clear();
+    disk.edit(at, 4096).copy_from_slice(&page);
+    disk.flush();
     drop(disk);
     reset_probe();
 }
@@ -1694,7 +1739,7 @@ fn a_damaged_copy_does_not_continue() {
         let _lock = boot();
         save_large("one", 1, 6).unwrap();
         let slot = entries()[0].offset + (damaged + 1) * 2 * MIB as u64 - 9;
-        disk().data[(START + slot) as usize] ^= 1;
+        disk().edit((START + slot) as usize, 1)[0] ^= 1;
         restart();
         idle(20);
         assert!(cached().is_empty());
@@ -1830,7 +1875,7 @@ fn a_free_core_copies_and_checks_the_memory() {
     assert_eq!(start.pass(), Some(Some(1)));
     // The check finds a wrong byte.
     let slot = entries()[0].offset + 6 * MIB as u64 - 9;
-    disk().data[(START + slot) as usize] ^= 1;
+    disk().edit((START + slot) as usize, 1)[0] ^= 1;
     let mut start = begin_start("one");
     while !spare_work::is_busy() {
         assert!(start.pass().is_none());
@@ -1870,7 +1915,7 @@ fn the_store_packs_the_memory() {
     assert!((2 * MIB as u64..2 * MIB as u64 + 200_000).contains(&entry.byte_len), "{}", entry.byte_len);
     assert!(load_all("one").unwrap() == chunks.concat());
     // The check finds a wrong byte in the packed data.
-    disk().data[(START + entry.offset) as usize + 4096 * 2] ^= 1;
+    disk().edit((START + entry.offset) as usize + 4096 * 2, 1)[0] ^= 1;
     assert!(load_all("one").is_none());
     assert_eq!(disk().unreadable, 1);
 }
@@ -1889,8 +1934,8 @@ fn a_copy_without_packing_still_continues() {
     let mut index = SnapshotStoreIndex { slots: entries(), seq: 100, ..Default::default() };
     let offset = 20 * MIB as u64;
     index.add(SnapshotStoreSlot { app_key: "old".into(), offset, byte_len: entry.len() as u64, ..Default::default() });
-    disk().data[(START + offset) as usize..][..entry.len()].copy_from_slice(&entry);
-    disk().data[BANK_A as usize..][..4096].copy_from_slice(&encode_store_index(&index).unwrap());
+    disk().edit((START + offset) as usize, entry.len()).copy_from_slice(&entry);
+    disk().edit(BANK_A as usize, 4096).copy_from_slice(&encode_store_index(&index).unwrap());
     reset_probe();
     assert!(load_all("old").unwrap() == chunks.concat());
     assert_eq!(load("new"), Some(1));
@@ -2145,7 +2190,7 @@ fn check_free_blocks_are_zero(at: &str) {
         let used = |s: &&SnapshotStoreSlot| (s.offset as usize..(s.offset + s.byte_len) as usize).contains(&place);
         if slots.iter().find(used).is_none() {
             let block = &disk.flushed[START as usize + place..][..4096];
-            assert!(block.iter().all(|byte| *byte == 0), "{at}: old memory at {place}");
+            assert!(block == [0; 4096], "{at}: old memory at {place}");
         }
         place += 4096;
     }
@@ -2153,7 +2198,8 @@ fn check_free_blocks_are_zero(at: &str) {
 
 /// The bytes that are not zero behind the index.
 fn has_memory() -> bool {
-    disk().flushed[START as usize + 2 * MIB..].iter().any(|byte| *byte != 0)
+    const EMPTY: [u8; 4096] = [0; 4096];
+    disk().flushed[START as usize + 2 * MIB..].chunks(4096).any(|page| page != &EMPTY[..page.len()])
 }
 
 #[test]
@@ -2216,7 +2262,7 @@ fn a_wipe_reaches_each_entry_and_the_rest_behind_a_packed_copy() {
     };
     // Old memory of the programs fills the store. Smaller copies take its place later.
     disk().flushed[START as usize + 2 * MIB..].fill(0xEE);
-    disk().data[START as usize + 2 * MIB..].fill(0xEE);
+    disk().edit(START as usize + 2 * MIB, CAPACITY - 2 * MIB).fill(0xEE);
     set(true);
     for i in 0..24 {
         save(&key(i), SPARSE + i as u8).unwrap();
@@ -2504,9 +2550,9 @@ fn a_copy_of_another_computer_or_a_damaged_one_never_starts() {
     let (head, end) = (8192, entries()[0].byte_len);
     // The key, the list, and a byte in each chunk.
     for at in [60, 200, head + 5000, head + 2 * MIB as u64 + 9, end - 4096] {
-        disk().data[(place + at) as usize] ^= 1;
+        disk().edit((place + at) as usize, 1)[0] ^= 1;
         assert!(matches!(load_system(), Err(Missing::Useless(_))), "byte {at}");
-        disk().data[(place + at) as usize] ^= 1;
+        disk().edit((place + at) as usize, 1)[0] ^= 1;
     }
     assert_eq!(load_system(), Ok(1));
     assert_eq!(mem::RAM.lock().unwrap().owned.values().map(Vec::len).sum::<usize>(), 0, "a load keeps frames");

@@ -848,7 +848,7 @@ fn build_triage_report(nvme_health: &[nvme::ControllerHealth], nvme_gpt: &str) -
 
     let pwr = power::snapshot();
     if let Some(tc) = pwr.temp_c {
-        findings.push(thermal::cpu_line(tc, power::thermal_tier(), pwr.pstate_mhz, pwr.fan_duty));
+        findings.push(thermal::cpu_line(tc, power::thermal_tier(), pwr.pstate_mhz, pwr.cpu_w, pwr.fan_duty));
     }
     if let Some(gt) = pwr.gpu_temp_c {
         if gt >= 88 {

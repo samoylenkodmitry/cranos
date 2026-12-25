@@ -65,6 +65,7 @@ fn sensor(s: Sensor) -> Option<u32> {
         Sensor::Gpu => p.gpu_temp_c.map(u32::from),
         Sensor::CpuFan => p.fan_duty.map(pct),
         Sensor::GpuFan => p.gpu_fan_duty.map(pct),
+        Sensor::Power => p.cpu_w,
         Sensor::Clock => (p.pstate_mhz != 0).then_some(p.pstate_mhz),
     }
 }
@@ -224,6 +225,7 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
                 Sensor::Cpu,
                 Sensor::Gpu,
                 Sensor::Clock,
+                Sensor::Power,
                 Sensor::CpuFan,
                 Sensor::GpuFan,
             ];

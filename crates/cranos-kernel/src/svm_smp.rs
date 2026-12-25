@@ -2567,13 +2567,23 @@ pub(super) unsafe fn run_vcpu_slice(
                         if !is_in && port == 0x3F8 {
                             let is_rep = (exit_info1 & (1 << 3)) != 0;
                             let count = if is_rep { regs.rcx } else { 1 }.min(4096);
-                            let mut dev = shared.devices.lock();
-                            let d = &mut *dev;
-                            for _ in 0..count {
-                                if let Some(b) = shared.mem.read_u8(regs.rsi) {
-                                    d.uart.write_port(port, b, &mut d.serial_out);
+                            let mut pushed = Vec::new();
+                            {
+                                let mut dev = shared.devices.lock();
+                                let d = &mut *dev;
+                                let prev_len = d.serial_out.len();
+                                for _ in 0..count {
+                                    if let Some(b) = shared.mem.read_u8(regs.rsi) {
+                                        d.uart.write_port(port, b, &mut d.serial_out);
+                                    }
+                                    regs.rsi = regs.rsi.wrapping_add(1);
                                 }
-                                regs.rsi = regs.rsi.wrapping_add(1);
+                                if shared.gpu_service_ctrl && d.serial_out.len() > prev_len {
+                                    pushed.extend_from_slice(&d.serial_out[prev_len..]);
+                                }
+                            }
+                            if !pushed.is_empty() {
+                                crate::gpu_bridge::push_service_serial(&pushed);
                             }
                             if is_rep {
                                 regs.rcx = regs.rcx.saturating_sub(count);
@@ -2596,102 +2606,112 @@ pub(super) unsafe fn run_vcpu_slice(
                         {
                             // Non-ICW 8259A EOI / slave PIC / port 0x80 io_delay: no state change.
                         } else {
-                            let mut dev = shared.devices.lock();
-                            dev.io_exits = dev.io_exits.saturating_add(1);
-                            if is_in {
-                                let val = if let Some(pci_val) =
-                                    dev.pci_rt.as_ref().and_then(|pci| pci.io_read(port, width))
-                                {
-                                    pci_val as u64
-                                } else if port == 0x40 {
-                                    dev.pit.read(core::arch::x86_64::_rdtsc()) as u64
-                                } else if port == 0x21 {
-                                    dev.pic_imr as u64
-                                } else {
-                                    dev.uart.read_port(port)
-                                };
-                                let mask = width.mask() as u64;
-                                wr_u64(v, SAVE_RAX, (rax & !mask) | (val & mask));
-                            } else {
-                                if (port == 0x064 && byte == 0xFE)
-                                    || (port == 0x0CF9 && (byte & 0x04) != 0)
-                                {
-                                    dev.shutdown = Some(0);
-                                    shared.stop.store(true, Ordering::Release);
-                                    shared.wake_all_aps();
-                                    break;
-                                }
-                                let pci_handled = if let Some(pci) = dev.pci_rt.as_mut() {
-                                    let prev_syncs = pci.npt_sync_count();
-                                    let mut npt_guard = shared.npt.lock();
-                                    let res = if let Some(npt) = npt_guard.as_mut() {
-                                        let mut flushed = false;
-                                        let out = pci.io_write(port, width, rax as u32, npt, || {
-                                            flushed = true;
-                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                            vmcb_clean &= !VMCB_CLEAN_NP;
-                                        });
-                                        if flushed {
-                                            let new_gen = shared.bump_npt_gen(vcpu_id);
-                                            local_npt_gen = new_gen;
-                                            notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                                        }
-                                        out
-                                    } else {
-                                        Ok(false)
-                                    };
-                                    if pci.npt_sync_count() != prev_syncs {
-                                        if shared.gpu_service_ctrl {
-                                            crate::gpu_bridge::update_service_bar1(
-                                                pci.primary_bar1_mapping(),
-                                            );
-                                        } else if shared.direct_gpu {
-                                            crate::gpu_bridge::update_direct_gpu_bar1(
-                                                pci.primary_bar1_mapping(),
-                                                false,
-                                            );
-                                        }
-                                    }
-                                    res.unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                if pci_handled {
-                                    // Handled by PCI Type-1 passthrough bus.
-                                } else if port == 0x43 {
-                                    dev.pit.control(byte, core::arch::x86_64::_rdtsc());
-                                    shared.note_pit(&dev, vcpu_id, local_exits);
-                                } else if port == 0x40 {
-                                    dev.pit.write(byte, core::arch::x86_64::_rdtsc());
-                                    shared.note_pit(&dev, vcpu_id, local_exits);
-                                } else if port == 0x20 {
-                                    if (byte & 0x10) != 0 {
-                                        dev.pic_icw_step = 1;
-                                        dev.pic_has_icw4 = (byte & 1) != 0;
-                                        shared.note_pit(&dev, vcpu_id, local_exits);
-                                    }
-                                } else if port == 0x21 {
-                                    match dev.pic_icw_step {
-                                        1 => {
-                                            dev.pic_vec_base = byte & 0xF8;
-                                            dev.pic_icw_step = 2;
-                                        }
-                                        2 => dev.pic_icw_step = if dev.pic_has_icw4 { 3 } else { 0 },
-                                        3 => dev.pic_icw_step = 0,
-                                        _ => dev.pic_imr = byte,
-                                    }
-                                    shared.note_pit(&dev, vcpu_id, local_exits);
-                                    let mut peek = dev.next_device_irq;
-                                    if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek)
-                                        .is_some()
+                            let mut pushed_byte: Option<u8> = None;
+                            {
+                                let mut dev = shared.devices.lock();
+                                dev.io_exits = dev.io_exits.saturating_add(1);
+                                if is_in {
+                                    let val = if let Some(pci_val) =
+                                        dev.pci_rt.as_ref().and_then(|pci| pci.io_read(port, width))
                                     {
-                                        shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
-                                        shared.wake_vcpu0(vcpu_id, local_exits);
-                                    }
+                                        pci_val as u64
+                                    } else if port == 0x40 {
+                                        dev.pit.read(core::arch::x86_64::_rdtsc()) as u64
+                                    } else if port == 0x21 {
+                                        dev.pic_imr as u64
+                                    } else {
+                                        dev.uart.read_port(port)
+                                    };
+                                    let mask = width.mask() as u64;
+                                    wr_u64(v, SAVE_RAX, (rax & !mask) | (val & mask));
                                 } else {
-                                    let d = &mut *dev;
-                                    d.uart.write_port(port, byte, &mut d.serial_out);
+                                    if (port == 0x064 && byte == 0xFE)
+                                        || (port == 0x0CF9 && (byte & 0x04) != 0)
+                                    {
+                                        dev.shutdown = Some(0);
+                                        shared.stop.store(true, Ordering::Release);
+                                        shared.wake_all_aps();
+                                        break;
+                                    }
+                                    let pci_handled = if let Some(pci) = dev.pci_rt.as_mut() {
+                                        let prev_syncs = pci.npt_sync_count();
+                                        let mut npt_guard = shared.npt.lock();
+                                        let res = if let Some(npt) = npt_guard.as_mut() {
+                                            let mut flushed = false;
+                                            let out = pci.io_write(port, width, rax as u32, npt, || {
+                                                flushed = true;
+                                                wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                            });
+                                            if flushed {
+                                                let new_gen = shared.bump_npt_gen(vcpu_id);
+                                                local_npt_gen = new_gen;
+                                                notify.seen_npt_gen.store(new_gen, Ordering::Release);
+                                            }
+                                            out
+                                        } else {
+                                            Ok(false)
+                                        };
+                                        if pci.npt_sync_count() != prev_syncs {
+                                            if shared.gpu_service_ctrl {
+                                                crate::gpu_bridge::update_service_bar1(
+                                                    pci.primary_bar1_mapping(),
+                                                );
+                                            } else if shared.direct_gpu {
+                                                crate::gpu_bridge::update_direct_gpu_bar1(
+                                                    pci.primary_bar1_mapping(),
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                        res.unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
+                                    if pci_handled {
+                                        // Handled by PCI Type-1 passthrough bus.
+                                    } else if port == 0x43 {
+                                        dev.pit.control(byte, core::arch::x86_64::_rdtsc());
+                                        shared.note_pit(&dev, vcpu_id, local_exits);
+                                    } else if port == 0x40 {
+                                        dev.pit.write(byte, core::arch::x86_64::_rdtsc());
+                                        shared.note_pit(&dev, vcpu_id, local_exits);
+                                    } else if port == 0x20 {
+                                        if (byte & 0x10) != 0 {
+                                            dev.pic_icw_step = 1;
+                                            dev.pic_has_icw4 = (byte & 1) != 0;
+                                            shared.note_pit(&dev, vcpu_id, local_exits);
+                                        }
+                                    } else if port == 0x21 {
+                                        match dev.pic_icw_step {
+                                            1 => {
+                                                dev.pic_vec_base = byte & 0xF8;
+                                                dev.pic_icw_step = 2;
+                                            }
+                                            2 => dev.pic_icw_step = if dev.pic_has_icw4 { 3 } else { 0 },
+                                            3 => dev.pic_icw_step = 0,
+                                            _ => dev.pic_imr = byte,
+                                        }
+                                        shared.note_pit(&dev, vcpu_id, local_exits);
+                                        let mut peek = dev.next_device_irq;
+                                        if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek)
+                                            .is_some()
+                                        {
+                                            shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
+                                            shared.wake_vcpu0(vcpu_id, local_exits);
+                                        }
+                                    } else {
+                                        let d = &mut *dev;
+                                        let prev_len = d.serial_out.len();
+                                        d.uart.write_port(port, byte, &mut d.serial_out);
+                                        if shared.gpu_service_ctrl && d.serial_out.len() > prev_len {
+                                            pushed_byte = Some(d.serial_out[prev_len]);
+                                        }
+                                    }
                                 }
+                            }
+                            if let Some(b) = pushed_byte {
+                                crate::gpu_bridge::push_service_serial(&[b]);
                             }
                         }
                     }

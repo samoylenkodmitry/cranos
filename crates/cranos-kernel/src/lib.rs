@@ -34,6 +34,7 @@ mod local_time;
 mod compiler_differential;
 mod compose_rt;
 mod container_mount_policy;
+mod container_net_firewall;
 mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;

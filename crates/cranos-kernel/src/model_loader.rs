@@ -1351,17 +1351,16 @@ impl ActiveModelLoad {
                     drop(job);
                     let compute = llm_session::compute_from_upload_result(Ok(ok));
                     self.finish_session(
-                        idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
+                        idx, model_meta, model, state, parse_ms, load_ms, compute, None, task, shared,
                         session,
                     );
                     redraw = true;
                 }
                 Err(err) => {
-                    drop(job);
                     let compute = llm_session::compute_from_upload_result(Err(err));
                     self.finish_session(
-                        idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
-                        session,
+                        idx, model_meta, model, state, parse_ms, load_ms, compute, Some(job),
+                        task, shared, session,
                     );
                     redraw = true;
                 }
@@ -1952,7 +1951,7 @@ impl ActiveModelLoad {
         match llm_session::begin_gpu_upload_for_model(&model, task.profile) {
             InitialGpuUpload::Immediate(compute) => {
                 self.finish_session(
-                    idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
+                    idx, model_meta, model, state, parse_ms, load_ms, compute, None, task, shared,
                     session,
                 );
             }
@@ -1989,11 +1988,16 @@ impl ActiveModelLoad {
         parse_ms: u64,
         load_ms: u64,
         compute: Compute,
+        failed_upload: Option<GpuUploadJob>,
         task: LoadTask,
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
     ) {
-        match LlmSession::from_parts(model, state, parse_ms, task.profile, compute) {
+        let mut result = LlmSession::from_parts(model, state, parse_ms, task.profile, compute);
+        if let Some(job) = failed_upload {
+            llm_session::retire_failed_upload(job, result.as_mut().ok());
+        }
+        match result {
             Ok(sess) => {
                 task.load_prof.log(sess.model_name(), "ok");
                 net::set_model_loading(false);

@@ -21,8 +21,10 @@ use crate::smp;
 use crate::tools::{self, ToolContext};
 
 mod compute;
+mod failed_upload;
 mod prompt;
 pub(crate) use compute::Compute;
+pub(crate) use failed_upload::retire_failed_upload;
 use prompt::Prompt;
 
 pub struct SmpRunner {
@@ -911,7 +913,7 @@ impl LlmSession {
                         self.finish_bg_weight_upload(Ok(ok));
                     }
                     Err(err) => {
-                        drop(job);
+                        retire_failed_upload(job, Some(self));
                         self.finish_bg_weight_upload(Err(err));
                     }
                 }

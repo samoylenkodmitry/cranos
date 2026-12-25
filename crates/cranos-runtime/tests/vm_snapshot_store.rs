@@ -3498,6 +3498,44 @@ fn a_small_store_grows_after_the_work_of_the_password() {
     }
 }
 
+/// A program closes and another one leaves while the store is closed for a piece of the growth.
+#[test]
+fn a_save_and_a_removal_wait_for_the_piece_of_the_growth() {
+    use cranos_runtime::sealed::PREFIX;
+    for (saves, removes) in [(true, false), (false, true), (true, true)] {
+        let _lock = boot();
+        small_store(2 << 10);
+        store_key::change("", PASSWORD);
+        all_closed("an empty store");
+        save("early", 7).unwrap();
+        save("later", 8).unwrap();
+        let place = START as usize + slot("later").offset as usize;
+        disk().now += 61_000_000_000;
+        while disk().svc_writes < 10 {
+            step_prefetch();
+            pass();
+        }
+        assert_eq!(disk().claims, 0);
+        if saves {
+            start("mine", 9);
+        }
+        if removes {
+            vm_snapshot_store::delete_slot("later");
+        }
+        let mut passes = 0;
+        while pass() || disk().claims == 0 {
+            passes += 1;
+            assert!(passes < 20_000, "{saves} {removes}: the store does not open");
+        }
+        rest(1);
+        assert_eq!(load("mine"), saves.then_some(9), "{removes}");
+        assert_eq!(load("later"), (!removes).then_some(8), "{saves}");
+        let is_reused = saves && START as usize + slot("mine").offset as usize == place;
+        assert!(!removes || is_reused || disk().flushed[place..place + PREFIX] == [0; PREFIX], "{saves}: the head stays");
+        assert_eq!(load("early"), Some(7));
+    }
+}
+
 #[test]
 fn a_removal_of_the_password_ends_the_work() {
     for steps in (0..60).step_by(6) {

@@ -39,6 +39,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod display_topology;
 mod disk_space;
 mod dock_ui;
 mod elf_loader;

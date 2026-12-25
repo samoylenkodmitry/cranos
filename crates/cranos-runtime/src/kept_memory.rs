@@ -5,6 +5,9 @@
 use alloc::{string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
+/// The name of the stored Windows in the store.
+pub const WINDOWS: &str = "base:@windows";
+
 /// The image and the program of a copy. The rest of its name has the graphics and the home.
 fn program_of(copy: &str) -> &str {
     copy.split(['+', '~']).next().unwrap_or(copy)
@@ -15,25 +18,38 @@ fn program_of(copy: &str) -> &str {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
     rows: Vec<(String, bool)>,
+    /// The systems that CranOS must not keep on the disk.
+    refused: Vec<String>,
 }
 
 impl Rules {
     /// Without a catalog each copy stays.
     pub const fn unknown() -> Self {
-        Self { rows: Vec::new() }
+        Self { rows: Vec::new(), refused: Vec::new() }
     }
 
     /// Takes the names of the copies and the switch of each program in the catalog. Programs with one guest
     /// have one name for it.
     pub fn new(rows: Vec<(String, bool)>) -> Self {
-        Self { rows }
+        Self { rows, refused: Vec::new() }
+    }
+
+    /// Refuses the copy of a started system, for example of a Windows with the sign-in of a person.
+    pub fn without_system(mut self, copy: &str) -> Self {
+        self.refused.push(copy.into());
+        self
+    }
+
+    /// The names from [`Self::without_system`].
+    pub fn refused_systems(&self) -> &[String] {
+        &self.refused
     }
 
     /// Returns false for a copy that CranOS must neither make nor use. CranOS overwrites it on the disk.
     pub fn allows(&self, copy: &str) -> bool {
         // A template has no home and no data of a program.
         if copy.starts_with("base:") {
-            return true;
+            return !self.refused.iter().any(|refused| refused == copy);
         }
         if self.rows.iter().any(|(name, _)| name == copy) {
             return self.rows.iter().filter(|(name, _)| name == copy).all(|(_, keeps)| *keeps);
@@ -95,6 +111,8 @@ mod tests {
         assert_ne!(rules.off()[0], rules.off()[1]);
         assert!(Rules::unknown().allows("pkg_notes/notes~77"));
         assert_eq!(Rules::unknown().off(), []);
+        let rules = rules.without_system("base:@other");
+        assert!(!rules.allows("base:@other") && rules.allows("base:@linux") && rules.off() == off);
     }
 
     #[test]

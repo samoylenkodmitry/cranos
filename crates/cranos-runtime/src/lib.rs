@@ -118,6 +118,7 @@ pub mod registry;
 pub mod render;
 pub mod saved_apps;
 pub mod scheduler;
+pub mod sealed;
 pub mod serial_fifo;
 pub mod service;
 pub mod session_end;

@@ -2,16 +2,24 @@
 //!
 //! Every index on the disk stays true, also when the power fails between two writes:
 //! 1. The old entry of the program leaves the index, and also the entries in the way. Flush.
-//! 2. The chunks go to the free place, then the header with their hashes. Flush.
+//! 2. The packed chunks go to the free place, then the header with their hashes. Flush.
 //! 3. The new entry goes into the index. Flush.
 //!
+//! A started system can hold the sign-in of a person, so its copy is encrypted, see [`cranos_runtime::sealed`].
+//! Each job takes a new key at its start and encrypts each chunk once.
+//!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
-//! A cancelled job can leave commands in the drive. The driver starts no new write before their end, so an
-//! old write never lands on a newer copy.
+//! A cancelled job can leave commands in the drive. An old write never lands on a newer copy or on the zeros
+//! of a wipe:
+//! - The first queue ends its old command before the next one. Each job changes the index there before its
+//!   chunks go to the second queue.
+//! - The second queue takes no write before the end of a write without a user. [`Output::write`] waits for
+//!   it too.
 
+use super::pack::{Chunks, Memory, Packed};
 use super::{
     NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
-    ensure_store_open, run, write_index,
+    ensure_store_open, run, wipe, write_index,
 };
 use crate::chunk_writer::ChunkWriter;
 use crate::cpu::now_nanos;
@@ -29,11 +37,13 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
-use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_disk_header};
+use cranos_runtime::sealed::{self, Block};
+use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_packed_header};
 
-/// A flush of some GiB can take longer than the limit of a flush. A flush after so many blocks of 2 MiB
-/// stays short.
-const FLUSH_CHUNKS: usize = 128;
+/// One step gives this many bytes to the disk. This takes less than a millisecond.
+const PIECE: usize = 512 * 1024;
+/// A flush of some GiB can take longer than the limit of a flush. A flush after so many bytes stays short.
+const FLUSH_BYTES: usize = 256 << 20;
 /// The store can open late, for example when the storage service must start first.
 const OPEN_LIMIT_NS: u64 = 30_000_000_000;
 /// The expected time for 1 MiB before the first measurement.
@@ -45,6 +55,18 @@ pub struct Copy {
     pub key: String,
     pub image_size: u64,
     pub home_write_seq: u64,
+    /// No person used the program yet. Its copy takes no place of another program.
+    pub prepared: bool,
+}
+
+/// A started system. CranOS can make it again, so it takes no place of a person.
+pub struct System {
+    pub memory: Arc<dyn Memory>,
+    pub key: &'static str,
+    pub label: &'static str,
+    /// What the next start of CranOS must know about this copy. It is encrypted like the memory.
+    pub about: Vec<u8>,
+    pub mem_mib: u32,
 }
 
 /// A copy that is not on the disk yet.
@@ -56,6 +78,10 @@ pub struct Saving {
 
 struct Job {
     key: String,
+    /// The name of a system. The catalog has the names of the programs.
+    label: Option<&'static str>,
+    /// CranOS made the copy without a person, so a restart does not wait for it.
+    prepared: bool,
     total_mib: u64,
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
@@ -73,11 +99,31 @@ static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 /// Queues a copy. It replaces an older copy of the same program.
 pub fn start(copy: Copy) {
     cancel(&copy.key);
-    cancel_prefetch_for(&copy.key);
+    cancel_prefetch_for(|key| key == copy.key);
+    if !wipe::allows(&copy.key) {
+        return;
+    }
     JOBS.lock().push_back(Job {
         key: copy.key.clone(),
+        label: None,
+        prepared: copy.prepared,
         total_mib: copy.snap.chunk_frames.len() as u64 * 2,
-        work: Box::pin(write(copy)),
+        work: Box::pin(write(Source::program(copy))),
+    });
+}
+
+/// Queues the copy of a started system. It replaces the older copy of this system.
+pub fn start_system(system: System) {
+    cancel(system.key);
+    if !wipe::allows(system.key) {
+        return;
+    }
+    JOBS.lock().push_back(Job {
+        key: system.key.into(),
+        label: Some(system.label),
+        prepared: true,
+        total_mib: system.memory.chunks() as u64 * 2,
+        work: Box::pin(write(Source::system(system))),
     });
 }
 
@@ -95,7 +141,18 @@ pub fn step() -> bool {
     REMOVALS.lock().splice(0..0, removals);
     let creating = super::create::step() | removing;
     // A poll can reach the other functions of this file, so it runs without the lock.
-    let Some(mut job) = JOBS.lock().pop_front() else { return creating };
+    let next = JOBS.lock().pop_front();
+    let Some(mut job) = next else {
+        // A cancelled job can leave work without a processor for it. This work still holds the memory.
+        crate::spare_work::help(now_nanos() + super::STEP_NS);
+        if super::create::is_ending() {
+            wipe::stop();
+            return creating;
+        }
+        return wipe::step() | creating;
+    };
+    // The copy can take a block that gets zeros now.
+    wipe::stop();
     match job.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Pending => JOBS.lock().push_front(job),
         Poll::Ready(Ok(())) => {}
@@ -114,7 +171,11 @@ pub fn busy() -> Vec<Saving> {
     let mut list: Vec<Saving> = jobs
         .iter()
         .map(|job| Saving {
-            label: vm_snapshot_host::program_label(&job.key).unwrap_or_else(|| job.key.clone()),
+            label: job
+                .label
+                .map(String::from)
+                .or_else(|| vm_snapshot_host::program_label(&job.key))
+                .unwrap_or_else(|| job.key.clone()),
             done_mib: core::mem::take(&mut done).min(job.total_mib),
             total_mib: job.total_mib,
         })
@@ -158,11 +219,24 @@ pub fn cancel(key: &str) {
     jobs.retain(|job| job.key != key);
 }
 
+/// Like [`cancel`] for all copies with such a name.
+pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
+    let keys: Vec<String> = JOBS.lock().iter().map(|job| job.key.clone()).filter(|key| ends(key)).collect();
+    keys.iter().for_each(|key| cancel(key));
+}
+
+/// Ends the jobs of prepared programs. A restart does not wait for them.
+pub fn cancel_prepared() {
+    let prepared: Vec<_> = JOBS.lock().iter().filter(|job| job.prepared).map(|job| job.key.clone()).collect();
+    prepared.iter().for_each(|key| cancel(key));
+}
+
 /// Returns true while a copy or a removal can still reach the disk. The last eject before a restart waits for it.
 /// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
 pub fn holds_eject(service_runs: bool) -> bool {
     let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty();
-    (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
+    crate::prepare::is_running()
+        || (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
         || (service_runs && super::create::is_running())
 }
 
@@ -171,111 +245,239 @@ pub fn abandon() {
     DONE_MIB.store(0, Ordering::Relaxed);
     JOBS.lock().clear();
     REMOVALS.lock().clear();
+    wipe::stop();
     super::create::abandon();
 }
 
 fn failed(error: &'static str) -> String {
-    format!("write CRANDSK2: {error}")
+    format!("write CRANDSK3: {error}")
 }
 
-fn header(manifest: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), String> {
-    encode_disk_header(manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))
+/// What stands before the chunks.
+enum Head {
+    Program(SnapshotManifest),
+    System(sealed::Save, Vec<u8>),
 }
 
-async fn write(copy: Copy) -> Result<(), String> {
-    let Copy { snap, key, image_size, home_write_seq, .. } = copy;
+impl Head {
+    /// The place of each chunk behind the start of the copy, and the length of the copy.
+    fn places(&self, stored: &[u32]) -> Result<(Vec<u64>, u64), String> {
+        match self {
+            // The hashes come later. They do not change the size of the header.
+            Self::Program(manifest) => {
+                let (header, offsets) = header(manifest, stored)?;
+                let end = offsets.last().zip(stored.last());
+                let end = end.map_or(header.len() as u64, |(&at, &len)| at + u64::from(len));
+                Ok((offsets, end))
+            }
+            Self::System(_, about) => {
+                let (_, places, end) = sealed::places(about.len(), stored.iter().copied());
+                Ok((places, end))
+            }
+        }
+    }
+
+    fn finish(self, key: &str, blocks: &[Block]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Program(mut manifest) => {
+                let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
+                for (chunk, block) in manifest.chunks.iter_mut().zip(blocks) {
+                    chunk.sha256 = block.sha256;
+                }
+                Ok(header(&manifest, &stored)?.0)
+            }
+            Self::System(save, about) => save.finish(key, &about, blocks).map_err(String::from),
+        }
+    }
+}
+
+fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), String> {
+    encode_packed_header(manifest, stored).map_err(|e| format!("encode CRANDSK3 header: {e}"))
+}
+
+/// The copy may take these places in the store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    Person,
+    Prepared,
+    System,
+}
+
+/// The work of one job.
+struct Source {
+    memory: Arc<dyn Memory>,
+    head: Result<Head, &'static str>,
+    rank: Rank,
+    version: u64,
+    /// The entry for the index. Its place comes later.
+    entry: SnapshotStoreSlot,
+}
+
+impl Source {
+    fn program(copy: Copy) -> Self {
+        let Copy { snap, key, image_size, home_write_seq, prepared } = copy;
+        let manifest = snap.manifest.clone();
+        Self {
+            rank: if prepared { Rank::Prepared } else { Rank::Person },
+            version: manifest.platform.as_ref().map_or(0, |platform| platform.image.version()),
+            entry: SnapshotStoreSlot {
+                app_key: key,
+                image_size,
+                home_write_seq,
+                mem_mib: manifest.mem_mib,
+                chunk_count: manifest.chunks.len() as u32,
+                vcpu_count: manifest.vcpus.len() as u8,
+                ..SnapshotStoreSlot::default()
+            },
+            head: Ok(Head::Program(manifest)),
+            memory: snap,
+        }
+    }
+
+    fn system(system: System) -> Self {
+        let System { memory, key, about, mem_mib, .. } = system;
+        Self {
+            rank: Rank::System,
+            version: 0,
+            entry: SnapshotStoreSlot {
+                app_key: key.into(),
+                mem_mib,
+                chunk_count: memory.chunks() as u32,
+                vcpu_count: 1,
+                ..SnapshotStoreSlot::default()
+            },
+            // This job is the only user of the new key.
+            head: crate::store_key::new_save().map(|save| Head::System(save, about)),
+            memory,
+        }
+    }
+}
+
+async fn write(source: Source) -> Result<(), String> {
+    let Source { memory, head, rank, version, entry } = source;
+    let head = head?;
+    let key = entry.app_key.clone();
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
     DONE_MIB.store(0, Ordering::Relaxed);
     if key.is_empty() || key.len() > 128 {
         return Err("invalid name".to_string());
     }
-    let mut manifest = snap.manifest.clone();
-    // The hashes come later. They do not change the size of the header.
-    let (header_bytes, offsets) = header(&manifest)?;
-    let byte_len = offsets
-        .last()
-        .zip(manifest.chunks.last())
-        .map_or(header_bytes.len() as u64, |(&at, chunk)| at + chunk.byte_len as u64);
-    if offsets.len() != snap.chunk_frames.len() {
+    let mut out = Output::open().await?;
+    // The place on the disk needs the size. So all chunks are packed twice, and no copy of them fills the RAM.
+    let mut stored = Vec::with_capacity(memory.chunks());
+    let mut chunks = Chunks::measure(&memory);
+    while let Some(packed) = chunks.next().await {
+        stored.push(packed.len);
+        DONE_MIB.fetch_add(1, Ordering::Relaxed);
+    }
+    let (offsets, byte_len) = head.places(&stored)?;
+    if offsets.len() != memory.chunks() {
         return Err("snapshot chunk count mismatch".to_string());
     }
 
-    let mut out = Output::open().await?;
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
     while super::LOADS.load(Ordering::Acquire) > 0 {
         checkpoint().await;
     }
-    let place = out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key)).await?;
-    let (place, removed) =
-        place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
-    removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
-
-    let frames = snap.chunk_frames.iter().map(|&(_, frame)| frame).collect();
-    let places = manifest.chunks.iter().zip(&offsets).map(|(chunk, offset)| {
-        let places = out.store(|store| store.translate_slices(place + offset, chunk.byte_len as usize))?;
-        places.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
-    });
-    let places = places.collect::<Result<_, String>>()?;
-    let mut chunks = ChunkWriter::new(out.disk, snap, frames, places).map_err(failed)?;
-    let mut end = 0;
-    while chunks.left() > 0 {
-        end += FLUSH_CHUNKS;
-        while !chunks.step(end, now_nanos() + STEP_NS).map_err(failed)? {
-            out.next_turn(&chunks).await?;
+    let place = match rank {
+        Rank::Prepared => {
+            let place = out.change_index(|store| {
+                store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
+            });
+            let Some((place, _)) = place.await? else {
+                super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+                return Err("no free place for a prepared program".to_string());
+            };
+            place
         }
-        chunks.flush().await.map_err(failed)?;
-    }
-    let hashes = loop {
-        if let Some(hashes) = chunks.hashes() {
-            break hashes;
+        Rank::System => {
+            let place = out.change_index(|store| store.index.make_room_for_system(store.capacity, byte_len, &key));
+            place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
         }
-        chunks.step(end, now_nanos() + STEP_NS).map_err(failed)?;
-        out.next_turn(&chunks).await?;
+        Rank::Person => {
+            let place = out.change_index(|store| {
+                // Nobody misses a prepared program, and CranOS makes a system again.
+                let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
+                let (place, mut removed) = store.index.make_room(store.capacity, byte_len, &key)?;
+                removed.retain(|key| !quiet.contains(key));
+                Some((place, removed))
+            });
+            let place = place.await?;
+            let (place, removed) =
+                place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+            removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+            place
+        }
     };
-    for (chunk, hash) in manifest.chunks.iter_mut().zip(hashes) {
-        chunk.sha256 = hash;
+
+    let save_key = match &head {
+        Head::System(save, _) => Some(save.key().clone()),
+        Head::Program(_) => None,
+    };
+    let mut chunks = Chunks::new(&memory, save_key);
+    let mut blocks = Vec::with_capacity(stored.len());
+    let mut writer = ChunkWriter::<Packed>::new(out.disk).map_err(failed)?;
+    let mut unsafe_bytes = 0;
+    loop {
+        while unsafe_bytes < FLUSH_BYTES
+            && writer.wants_more()
+            && let Some(packed) = chunks.take()
+        {
+            let (len, sha256, number) = (packed.len, packed.sha256, blocks.len());
+            if stored[number] != len {
+                return Err("the memory of the copy changed".to_string());
+            }
+            writer.add(out.ranges(place + offsets[number], len as usize)?, packed).map_err(failed)?;
+            blocks.push(Block { len, sha256 });
+            unsafe_bytes += len as usize;
+            DONE_MIB.fetch_add(1, Ordering::Relaxed);
+        }
+        let is_last = blocks.len() == stored.len();
+        if writer.step().map_err(failed)? && (is_last || unsafe_bytes >= FLUSH_BYTES) {
+            writer.flush().await.map_err(failed)?;
+            unsafe_bytes = 0;
+            if is_last {
+                break;
+            }
+        }
+        crate::spare_work::help(now_nanos() + STEP_NS);
+        checkpoint().await;
+        // The job ends when the store opened again.
+        out.store(|_| ())?;
     }
-    let most = chunks.most();
-    out.write(place, &header(&manifest)?.0).await?;
+    for (i, piece) in head.finish(&key, &blocks)?.chunks(PIECE).enumerate() {
+        out.write(place + (i * PIECE) as u64, piece).await?;
+    }
     out.flush().await?;
 
-    let entry = SnapshotStoreSlot {
-        app_key: key.clone(),
-        offset: place,
-        byte_len,
-        image_size,
-        home_write_seq,
-        generation: 0,
-        mem_mib: manifest.mem_mib,
-        chunk_count: manifest.chunks.len() as u32,
-        vcpu_count: manifest.vcpus.len() as u8,
-    };
-    let named = out.change_index(|store| store.index.add(entry)).await;
+    let (vcpus, home_seq) = (entry.vcpu_count, entry.home_write_seq);
+    let entry = SnapshotStoreSlot { offset: place, byte_len, ..entry };
+    let named = out.change_index(|store| store.index.add_copy(entry, version, rank == Rank::Prepared)).await;
     if named.is_err() {
         // The drive can lose this entry. The next change of the index removes it for sure.
         out.store(|store| store.remove(&key))?;
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB, {} chunks, vcpus={}, home_seq={home_write_seq}) in {} us, {most} requests at one time",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us, {} requests at one time",
         byte_len >> 20,
-        manifest.chunks.len(),
-        manifest.vcpus.len(),
+        blocks.len(),
         now_nanos().saturating_sub(began) / 1_000,
+        writer.most(),
     );
     Ok(())
 }
 
 /// The open store of one job. It ends when the store opens again, because the index can be another one.
-struct Output {
-    number: u64,
+pub(super) struct Output {
+    pub(super) number: u64,
     disk: nvme::OpenDisk,
 }
 
 impl Output {
-    async fn open() -> Result<Self, String> {
+    pub(super) async fn open() -> Result<Self, String> {
         let mut limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
@@ -302,14 +504,14 @@ impl Output {
         }
     }
 
-    fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
         store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
     }
 
     /// Changes the index and waits until the change is on the disk.
-    async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
+    pub(super) async fn change_index<T>(&self, change: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let value = self.store(|store| {
             store.changes += 1;
             change(store)
@@ -318,14 +520,20 @@ impl Output {
         Ok(value)
     }
 
-    async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
-        let ranges = self
-            .store(|store| store.translate_slices(at, data.len()))?
-            .ok_or("snapshot store write out of extent bounds")?;
+    fn ranges(&self, at: u64, len: usize) -> Result<Vec<(u64, usize)>, String> {
+        let ranges = self.store(|store| store.translate_slices(at, len))?;
+        ranges.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
+    }
+
+    pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+        while nvme::has_lost_write(self.disk).map_err(failed)? {
+            checkpoint().await;
+        }
+        let ranges = self.ranges(at, data.len())?;
         self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
     }
 
-    async fn flush(&mut self) -> Result<(), String> {
+    pub(super) async fn flush(&mut self) -> Result<(), String> {
         self.command(nvme::Job::flush(self.disk)).await
     }
 
@@ -335,12 +543,5 @@ impl Output {
         // The drive takes one command at a time. In this pass the running programs can use it.
         checkpoint().await;
         result.map(drop).map_err(failed)
-    }
-
-    /// Lets the desktop go on. Fails when the store opened again.
-    async fn next_turn<T: Send + Sync>(&self, chunks: &ChunkWriter<T>) -> Result<(), String> {
-        DONE_MIB.store(chunks.written() as u64 >> 20, Ordering::Relaxed);
-        checkpoint().await;
-        self.store(|_| ())
     }
 }

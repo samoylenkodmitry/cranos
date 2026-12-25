@@ -26,7 +26,7 @@ use cranos_runtime::nvme_recovery::{
     BootPollState, Controller, Event, poll_boot_controllers, shutdown_controllers_concurrent,
 };
 pub use background::WAIT as RECOVERY_WAIT;
-pub use bulk::{Blank, Piece, Stream, Ticket};
+pub use bulk::{Piece, Stream, Ticket, has_lost_write};
 pub use disk::{OpenDisk, is_recovering, read_bytes, read_bytes_phys};
 pub use job::{Job, Work, poll_for};
 use queue::{NvmeCmd, NvmeQueue};

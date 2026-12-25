@@ -1,6 +1,7 @@
 /*
  * Checks files that lose their name while a program has them open or mapped. The host side of
- * vfs_ro.c is a folder with real files, so a wrong order of the steps loses real content.
+ * vfs_ro.c is a folder with real files, so a wrong order of the steps loses real content. It also checks
+ * the open files after a crash of the storage service.
  */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -26,42 +27,7 @@ struct fuse_release_in { uint64_t fh; uint32_t flags, release_flags; uint64_t lo
 struct fuse_fsync_in { uint64_t fh; uint32_t fsync_flags, padding; };
 #endif
 
-static char g_disk[] = "/tmp/cranos-kept-XXXXXX";
-static int g_no_exchange, g_disk_full, g_folder_lost, g_calls;
-/* This name must lead to one of the two texts after every call. */
-static const char *g_name, *g_old, *g_new;
-
-static int swap_or_move(const char *from, const char *to, uint32_t flags) {
-    if ((flags & RENAME_EXCHANGE) == 0) {
-        return rename(from, to);
-    }
-    if (g_no_exchange) {
-        errno = EINVAL;
-        return -1;
-    }
-#ifdef __linux__
-    return (int)syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags);
-#else
-    return renamex_np(from, to, RENAME_SWAP);
-#endif
-}
-
-static const char *on_disk(const char *path) {
-    static char full[2][1200];
-    static int turn;
-    turn = !turn;
-    snprintf(full[turn], sizeof(full[turn]), "%s%s", g_disk, path);
-    return full[turn];
-}
-
-static const char *text_of(const char *path) {
-    static char text[64];
-    int fd = open(on_disk(path), O_RDONLY);
-    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1u);
-    if (fd >= 0) close(fd);
-    text[n < 0 ? 0 : n] = '\0';
-    return n < 0 ? "no file" : text;
-}
+#include "vfs_folder_host.h"
 
 static void put(const char *path, const char *text) {
     int fd = open(on_disk(path), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -76,94 +42,6 @@ static int count(const char *folder) {
     for (struct dirent *e; (e = readdir(d)) != NULL;) n += e->d_name[0] != '.' || e->d_name[1] > '.';
     closedir(d);
     return n;
-}
-
-static size_t list(const char *path, unsigned char *out) {
-    struct dirent **found = NULL;
-    size_t len = 0;
-    int n = scandir(on_disk(path), &found, NULL, alphasort);
-    for (int i = 0; i < n; ++i) {
-        const char *name = found[i]->d_name;
-        if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
-            char full[1500];
-            struct stat st;
-            snprintf(full, sizeof(full), "%s/%s", on_disk(path), name);
-            assert(lstat(full, &st) == 0);
-            memset(out + len, 0, 12);
-            out[len] = S_ISDIR(st.st_mode);
-            put_le16(out + len + 2, (uint16_t)strlen(name));
-            memcpy(out + len + 12, name, strlen(name));
-            len += 12u + strlen(name);
-        }
-        free(found[i]);
-    }
-    free(found);
-    return n < 0 ? SIZE_MAX : len;
-}
-
-static uint64_t host_call(unsigned char *page, size_t len) {
-    uint16_t op = get_le16(page + 4);
-    uint64_t arg0 = get_le64(page + 8);
-    uint32_t arg1 = get_le32(page + 16), pay = get_le32(page + 20), aux0 = get_le32(page + 24);
-    int more = op == VFS_OP_WRITE || op == VFS_OP_RENAME;
-    char path[VFS_MAX_PATH + 1] = {0}, second[VFS_MAX_PATH + 1] = {0};
-    unsigned char *data = page + VFS_HEADER_BYTES;
-    uint32_t path_len = more ? aux0 : pay, rest = pay - path_len;
-    struct stat st = {0};
-    long rc = 0;
-    size_t out = 0;
-    assert(len >= VFS_BUF_BYTES && path_len > 0 && path_len <= VFS_MAX_PATH);
-    memcpy(path, data, path_len);
-    ++g_calls;
-    if (op == VFS_OP_RENAME) {
-        assert(rest <= VFS_MAX_PATH);
-        memcpy(second, data + path_len, rest);
-        if (g_folder_lost && strstr(second, VFS_KEPT_DIR)) {
-            g_folder_lost = 0;
-            (void)rmdir(on_disk("/home/" VFS_KEPT_DIR));
-        }
-        rc = swap_or_move(on_disk(path), on_disk(second), arg1);
-    } else if (op == VFS_OP_READDIR) {
-        out = list(path, data);
-        rc = out == SIZE_MAX ? -1 : 0;
-    } else if (op == VFS_OP_MKDIR) {
-        errno = ENOSPC;
-        rc = g_disk_full ? -1 : mkdir(on_disk(path), arg1);
-    } else if (op == VFS_OP_RMDIR) {
-        rc = rmdir(on_disk(path));
-    } else if (op == VFS_OP_UNLINK) {
-        rc = unlink(on_disk(path));
-    } else if (op == VFS_OP_TRUNCATE) {
-        rc = truncate(on_disk(path), (off_t)arg0);
-    } else if (op == VFS_OP_CHMOD) {
-        rc = chmod(on_disk(path), arg1);
-    } else if (op == VFS_OP_STAT) {
-        rc = lstat(on_disk(path), &st);
-    } else {
-        int fd = open(on_disk(path), O_RDWR | (op == VFS_OP_CREATE ? O_CREAT | (int)(aux0 & O_TRUNC) : 0), 0644);
-        rc = fd < 0 ? -1 : 0;
-        if (fd >= 0 && op == VFS_OP_WRITE) {
-            rc = pwrite(fd, data + path_len, rest, (off_t)arg0);
-            arg0 = (uint64_t)rc;
-        } else if (fd >= 0 && op == VFS_OP_READ) {
-            rc = pread(fd, data, arg1, (off_t)arg0);
-            out = rc < 0 ? 0 : (size_t)rc;
-        } else {
-            assert(op == VFS_OP_CREATE || op == VFS_OP_FSYNC);
-        }
-        if (fd >= 0) close(fd);
-        if (op == VFS_OP_CREATE) arg0 = 0;
-    }
-    put_le16(page + 6, (uint16_t)(rc < 0 ? -errno : 0));
-    put_le64(page + 8, op == VFS_OP_STAT ? (uint64_t)st.st_size : arg0);
-    put_le32(page + 16, op == VFS_OP_READDIR ? 0 : VFS_FLAG_WRITABLE | (S_ISDIR(st.st_mode) ? VFS_FLAG_IS_DIR : 0));
-    put_le32(page + 20, (uint32_t)out);
-    put_le32(page + 24, (uint32_t)st.st_mode);
-    if (g_name) {
-        const char *now = text_of(g_name);
-        assert(strcmp(now, g_old) == 0 || strcmp(now, g_new) == 0);
-    }
-    return 0;
 }
 
 /* The kernel side: one request, its error and the start of its answer. */
@@ -222,6 +100,12 @@ static int write_node(uint64_t node, const char *text) {
     memset(&wr, 0, sizeof(wr));
     wr.size = (uint32_t)strlen(text);
     return ask(FUSE_WRITE, node, &wr, sizeof(wr), text, wr.size);
+}
+
+static int save(uint64_t node) {
+    struct fuse_fsync_in fs;
+    memset(&fs, 0, sizeof(fs));
+    return ask(FUSE_FSYNC, node, &fs, sizeof(fs), NULL, 0);
 }
 
 static const char *read_node(uint64_t node) {
@@ -310,9 +194,7 @@ static void deleted_file_lives_until_its_last_release(void) {
     sa.valid = FATTR_SIZE;
     sa.size = 3;
     assert(ask(FUSE_SETATTR, node, &sa, sizeof(sa), NULL, 0) == 0 && strcmp(read_node(node), "new") == 0);
-    struct fuse_fsync_in fs;
-    memset(&fs, 0, sizeof(fs));
-    assert(ask(FUSE_FSYNC, node, &fs, sizeof(fs), NULL, 0) == 0);
+    assert(save(node) == 0);
 
     /* No program sees the place of the file. */
     assert(count(KEPT) == 1 && !listed(g_home, VFS_KEPT_DIR) && look(g_home, VFS_KEPT_DIR) == 0);
@@ -397,6 +279,58 @@ static void full_disk_still_deletes(void) {
     assert(count(KEPT) == -1);
 }
 
+static void a_crash_puts_no_change_into_another_file(void) {
+    put("/home/note", "old text");
+    put("/home/open", "old text");
+    uint64_t saved = create(g_home, "saved", "saved"), draft = create(g_home, "draft", "draft");
+    uint64_t closed = create(g_home, "closed", "closed"), log = create(g_home, "log", "log");
+    release(closed);
+    g_now += 2 * VFS_WRITTEN_AFTER;
+    assert(write_node(saved, "SAVED") == 0 && save(saved) == 0 && write_node(draft, "DRAFT") == 0);
+    open_node(closed);
+    assert(write_node(closed, "CLOSED") == 0);
+    release(closed);
+    /* The replaced file is open too. */
+    uint64_t old = look(g_home, "open"), note = create(g_home, "note.new", "new text");
+    uint64_t next = create(g_home, "open.new", "new text");
+    open_node(old);
+    assert(save(old) == 0 && save(note) == 0 && save(next) == 0);
+    assert(move(g_home, "note.new", g_home, "note", 0) == 0 && move(g_home, "open.new", g_home, "open", 0) == 0);
+
+    /* The service ends. The disk had the new names only in the memory of the service. */
+    g_crash = g_now;
+    g_now += 10;
+    put("/home/note", "old text");
+    put("/home/open", "old text");
+    uint64_t lost[] = {note, next, old, draft};
+    for (size_t i = 0; i < sizeof(lost) / sizeof(lost[0]); ++i) {
+        assert(write_node(lost[i], "X") == -EIO && save(lost[i]) == -EIO && strcmp(read_node(lost[i]), "no file") == 0);
+    }
+    assert(strcmp(text_of("/home/note"), "old text") == 0 && strcmp(text_of("/home/open"), "old text") == 0);
+
+    /* A saved file goes on. So does a file whose last change is old enough. */
+    assert(write_node(saved, "more") == 0 && save(saved) == 0 && write_node(log, "LOG") == 0 && save(log) == 0);
+
+    /* The program gets one error for a file that it closed before the crash. */
+    open_node(closed);
+    assert(strcmp(read_node(closed), "CLOSED") == 0 && write_node(closed, "again!") == 0 && save(closed) == -EIO);
+    release(closed);
+    open_node(closed);
+    assert(write_node(closed, "again!") == 0 && save(closed) == 0);
+
+    /* After the last close the program works with the file on the disk. */
+    release(draft);
+    open_node(draft);
+    assert(write_node(draft, "again") == 0 && save(draft) == 0 && strcmp(text_of("/home/draft"), "again") == 0);
+    for (size_t i = 0; i < sizeof(lost) / sizeof(lost[0]); ++i) release(lost[i]);
+    release(closed), release(saved), release(log);
+    static const char *const names[] = {"note", "open", "draft", "closed", "saved", "log"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        assert(remove_name(FUSE_UNLINK, g_home, names[i]) == 0);
+    }
+    assert(count(KEPT) == -1);
+}
+
 static void next_start_cleans_the_home_but_not_a_shared_folder(void) {
     char old_name[80], new_name[80];
     unsigned long long now = (unsigned long long)time(NULL);
@@ -445,6 +379,7 @@ int main(void) {
     replaced_file_lives_and_its_name_never_goes(0);
     open_file_follows_its_folder();
     full_disk_still_deletes();
+    a_crash_puts_no_change_into_another_file();
     next_start_cleans_the_home_but_not_a_shared_folder();
     mounted_folder_keeps_its_own_files();
     assert(count("/home") == 0);

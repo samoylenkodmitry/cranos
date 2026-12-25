@@ -542,6 +542,11 @@ fn reset() -> ! {
         None => kprintln!("[reboot] DMA quiesced; reset via PCI 0xCF9"),
     }
     busy_wait_us(5_000);
+    reset_now()
+}
+
+/// The reset alone. It takes no lock, so each core can do it while another one hangs.
+pub fn reset_now() -> ! {
     unsafe {
         asm!("cli", options(nomem, nostack));
         // 1. Official ACPI FADT RESET_REG (matches Linux acpi_reboot(); fires vendor SMM/EC reset when present).

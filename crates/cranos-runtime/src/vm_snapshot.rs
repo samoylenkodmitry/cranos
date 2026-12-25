@@ -5,18 +5,30 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-use crate::guest_tools::GuestTools;
+use crate::kept_memory::Rules;
+use crate::program_note::{self, ProgramNote};
 use crate::time_zone::Zone;
+use crate::venus_bridge::CardToken;
+use crate::zygote::{MAX_ZYGOTE_APPS_PER_GROUP, SavedApp, SavedGroup};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
 pub const SNAPSHOT_VERSION_V3: u32 = 3;
 pub const SNAPSHOT_VERSION_V4: u32 = 4;
+/// The memory of a shared guest. Its programs are a part of the manifest.
+pub const SNAPSHOT_VERSION_V5: u32 = 5;
 pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
+/// The chunks are packed, see [`crate::packed_chunk`]. The hash of a chunk is the hash of its packed form.
+pub const PACKED_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK3";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
-pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
+pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 32;
+/// An older CranOS knows only so many entries. It ignores the other ones and drops them with its next write.
+const OLD_STORE_SLOTS: usize = 16;
+const CLEAN_MAGIC: &[u8; 8] = b"CRANCLN1";
+/// Each program of the catalog has a name of its own and one with the other programs of its home.
+const MAX_CLEAN_MARKS: usize = 2 * crate::linux_app::MAX_ENTRIES;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_VERSION_V2: u32 = 2;
@@ -39,6 +51,14 @@ pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 pub const HC_SNAPSHOT_POLL: u64 = 0xC4A0_001F;
 /// The answer to a guest that cannot save. Its programs run on, and the desktop asks them to close.
 pub const SNAPSHOT_GOES_ON: u64 = 3;
+/// The reason in `rbx` of [`HC_SNAPSHOT_POLL`] of a guest with a process that holds the graphics card. The
+/// guest asks whether its card can stay as it is. The answer is [`SNAPSHOT_KEEPS_CARD`] or another number.
+pub const SNAP_ASKS_FOR_CARD: u64 = 2;
+/// CranOS keeps the card for the next start. The guest stops its programs and leaves the card alone.
+pub const SNAPSHOT_KEEPS_CARD: u64 = 4;
+/// The answer to [`HC_SNAPSHOT_READY`] with [`SNAP_FLAG_CARD`] while the card still works for the
+/// guest. The guest asks again.
+pub const SNAPSHOT_CARD_BUSY: u64 = 2;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
 /// template VM immediately after capturing the snapshot.
 pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
@@ -49,6 +69,9 @@ pub const SNAP_FLAG_LIVE_SESSION: u64 = 1 << 1;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` marking a reusable app-agnostic empty container
 /// base template (`base:{image}`) captured with `virtio-gpu` unbound and no app or home mounted.
 pub const SNAP_FLAG_BASE_TEMPLATE: u64 = 1 << 2;
+/// Flag passed in `rcx` to `HC_SNAPSHOT_READY` of a guest that did not give its graphics card back. CranOS
+/// must answer [`SNAPSHOT_KEEPS_CARD`] before. The copy then needs the same card again.
+pub const SNAP_FLAG_CARD: u64 = 1 << 3;
 pub const MAX_SNAPSHOT_VCPUS: usize = 16;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 8192; // up to 16 GiB sparse RAM
 pub const MAX_SNAPSHOT_VIRTIO_DEVS: usize = 16;
@@ -83,12 +106,8 @@ impl ChunkCheck {
         self.0.update(bytes);
     }
 
-    pub fn end(self) -> [u8; 32] {
-        self.0.finalize().into()
-    }
-
     pub fn ends_with(self, hash: &[u8; 32]) -> bool {
-        self.end() == *hash
+        self.0.finalize().as_slice() == hash
     }
 }
 
@@ -344,17 +363,10 @@ impl SnapshotImage {
         self.size != 0 && self.superblock_sha256 != [0; 32]
     }
 
-    /// The identity of a template. It has the guest tools of the kernel in its memory, so other
-    /// tools make another template. The kept memory of a program does not use this identity: it can
-    /// hold work that the person did not save, and it runs on with its own tools.
-    pub fn with_tools(self, tools: &GuestTools) -> Self {
-        if !self.has_identity() || tools.is_empty() {
-            return self;
-        }
-        let mut both = [0; 64];
-        both[..32].copy_from_slice(&self.superblock_sha256);
-        both[32..].copy_from_slice(&tools.digest());
-        Self { superblock_sha256: sha256_chunk(&both), ..self }
+    /// A short name for this version of an image. It is never 0.
+    pub fn version(self) -> u64 {
+        let [a, b, c, d, e, f, g, h, ..] = self.superblock_sha256;
+        (u64::from_le_bytes([a, b, c, d, e, f, g, h]) ^ self.size).max(1)
     }
 
     /// The disk is reopened after loading the boot assets. A normal app can
@@ -407,6 +419,8 @@ pub struct PlatformSnapshot {
     pub app_key: String,
     pub image: SnapshotImage,
     pub home_write_seq: u64,
+    /// The programs of a shared guest.
+    pub group: Option<SavedGroup>,
 }
 
 /// Per-clone metadata injected by the hypervisor into the guest's `HC_SNAPSHOT_READY`
@@ -678,10 +692,18 @@ pub struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
+    /// The card that this copy needs. `render_base` is the address of the virtual card.
+    pub fn card(&self, render_base: u64) -> Option<CardToken> {
+        let platform = self.platform.as_ref()?;
+        let has_card = platform.virtio_devs.iter().any(|device| device.base_gpa == render_base);
+        has_card.then(|| CardToken { program: platform.app_key.clone(), copy: platform.capture_tsc })
+    }
+
     /// Apply the same checks to RAM, persistent slots and legacy per-program files.
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
     /// `home` is `None` for a program without a home. 0 stands for a home without proof.
+    /// 0 for `mem_mib` fits every size. A guest continues with the size in its manifest.
     pub fn matches_guest(
         &self,
         key: &str,
@@ -696,10 +718,20 @@ impl SnapshotManifest {
                 && p.image == image
                 && home != Some(0)
                 && p.home_write_seq == home.unwrap_or(0)
-                && self.mem_mib as usize == mem_mib
+                && kept_size_fits(self.mem_mib as usize, mem_mib)
                 && self.vcpus.len() == vcpus as usize
         })
     }
+}
+
+/// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
+/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
+pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
+    if configured_mib == 0 { 0 } else { today_mib }
+}
+
+fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
+    kept_mib == expected_mib || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {
@@ -776,7 +808,13 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             || p.image.size != 0
             || p.home_write_seq != 0
     });
-    let version = if has_image_id {
+    let group = m.platform.as_ref().and_then(|p| p.group.as_ref());
+    if group.is_some() && !has_image_id {
+        return Err("the copy of a shared guest needs its image");
+    }
+    let version = if group.is_some() {
+        SNAPSHOT_VERSION_V5
+    } else if has_image_id {
         SNAPSHOT_VERSION_V4
     } else if has_smp_state {
         SNAPSHOT_VERSION_V3
@@ -945,9 +983,56 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             }
         }
     }
+    if let Some(group) = group {
+        push_group(&mut out, group)?;
+    }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
     Ok(out)
+}
+
+fn push_group(out: &mut Vec<u8>, group: &SavedGroup) -> Result<(), &'static str> {
+    if group.apps.len() > MAX_ZYGOTE_APPS_PER_GROUP {
+        return Err("too many programs in the copy of a shared guest");
+    }
+    push_u32(out, group.capabilities);
+    push_u32(out, group.next_app_id);
+    out.push(group.apps.len() as u8);
+    for app in &group.apps {
+        push_u32(out, app.app_id);
+        push_u32(out, app.guest_pid);
+        for text in [&app.program, &app.label] {
+            let len = u8::try_from(text.len()).map_err(|_| "the name of a program is too long")?;
+            out.push(len);
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> {
+    const SHORT: &str = "truncated programs of a shared guest";
+    fn take<'a>(body: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], &'static str> {
+        let bytes = body.get(*pos..*pos + len).ok_or(SHORT)?;
+        *pos += len;
+        Ok(bytes)
+    }
+    let mut group =
+        SavedGroup { capabilities: rd_u32(body, pos)?, next_app_id: rd_u32(body, pos)?, ..SavedGroup::default() };
+    let count = take(body, pos, 1)?[0] as usize;
+    if count > MAX_ZYGOTE_APPS_PER_GROUP {
+        return Err("too many programs in the copy of a shared guest");
+    }
+    for _ in 0..count {
+        let (app_id, guest_pid) = (rd_u32(body, pos)?, rd_u32(body, pos)?);
+        let mut text = || {
+            let len = take(body, pos, 1)?[0] as usize;
+            let text = core::str::from_utf8(take(body, pos, len)?).map_err(|_| "a name is no text")?;
+            Ok::<_, &'static str>(String::from(text))
+        };
+        group.apps.push(SavedApp { app_id, guest_pid, program: text()?, label: text()? });
+    }
+    Ok(group)
 }
 
 /// Verifies the `CRANSNP1` magic, version (`1` or `2`), and trailing SHA-256 checksum,
@@ -966,7 +1051,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut pos = 8usize;
     let ver = rd_u32(body, &mut pos)?;
-    if !(SNAPSHOT_VERSION..=SNAPSHOT_VERSION_V4).contains(&ver) {
+    if !(SNAPSHOT_VERSION..=SNAPSHOT_VERSION_V5).contains(&ver) {
         return Err("unsupported snapshot version");
     }
     let mem_mib = rd_u32(body, &mut pos)?;
@@ -1283,6 +1368,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
         } else {
             (String::new(), SnapshotImage::default(), 0, Vec::new())
         };
+        let group = if ver >= SNAPSHOT_VERSION_V5 { Some(read_group(body, &mut pos)?) } else { None };
         Some(PlatformSnapshot {
             pic_icw_step,
             pic_has_icw4,
@@ -1311,6 +1397,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             app_key,
             image,
             home_write_seq,
+            group,
         })
     } else {
         None
@@ -1329,32 +1416,47 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     })
 }
 
-/// Decoded header of a `CRANDSK2` persistent NVMe/disk VM snapshot container.
+/// Decoded header of a `CRANDSK2` or `CRANDSK3` persistent NVMe/disk VM snapshot container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSnapshotHeader {
     pub header_bytes: usize,
     pub manifest: SnapshotManifest,
     pub chunk_offsets: Vec<u64>,
+    /// The length of each chunk on the disk.
+    pub stored: Vec<u32>,
 }
 
 /// Encodes the 4 KiB-aligned `CRANDSK2` disk snapshot header (magic, lengths, SHA-256-verified
 /// `CRANSNP1` manifest, per-chunk 4 KiB-aligned file offsets, and header SHA-256) and returns
 /// `(header_bytes, chunk_offsets)` so the caller can stream raw 2 MiB chunks sequentially to disk.
 pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+    encode_header(m, None)
+}
+
+/// The header of an entry with packed chunks. `stored` has the length of each chunk on the disk.
+pub fn encode_packed_header(m: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+    if stored.len() != m.chunks.len() {
+        return Err("disk snapshot payload count mismatch");
+    }
+    encode_header(m, Some(stored))
+}
+
+fn encode_header(m: &SnapshotManifest, stored: Option<&[u32]>) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
     let manifest_bytes = encode_manifest(m)?;
     let chunk_count = m.chunks.len();
     // Fixed prefix (24 B) + manifest + offset table (chunk_count * 8) + trailing SHA-256 (32 B).
     let raw_len = 24usize
         .checked_add(manifest_bytes.len())
         .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(stored.map_or(0, |stored| stored.len() * 4)))
         .and_then(|v| v.checked_add(32))
         .ok_or("disk snapshot header overflow")?;
     let aligned_header_len = raw_len.div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
     let mut offsets = Vec::with_capacity(chunk_count);
     let mut cur_off = aligned_header_len as u64;
-    for c in &m.chunks {
+    for (i, c) in m.chunks.iter().enumerate() {
         offsets.push(cur_off);
-        let padded = (c.byte_len as u64)
+        let padded = (stored.map_or(c.byte_len, |stored| stored[i]) as u64)
             .div_ceil(DISK_SNAPSHOT_ALIGN as u64)
             .checked_mul(DISK_SNAPSHOT_ALIGN as u64)
             .ok_or("disk snapshot chunk offset overflow")?;
@@ -1364,7 +1466,7 @@ pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &
     }
 
     let mut out = Vec::with_capacity(aligned_header_len);
-    out.extend_from_slice(DISK_SNAPSHOT_MAGIC);
+    out.extend_from_slice(if stored.is_some() { PACKED_SNAPSHOT_MAGIC } else { DISK_SNAPSHOT_MAGIC });
     push_u32(&mut out, aligned_header_len as u32);
     push_u32(&mut out, manifest_bytes.len() as u32);
     push_u32(&mut out, chunk_count as u32);
@@ -1373,20 +1475,29 @@ pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &
     for &off in &offsets {
         push_u64(&mut out, off);
     }
+    for &len in stored.unwrap_or_default() {
+        push_u32(&mut out, len);
+    }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
     out.resize(aligned_header_len, 0);
     Ok((out, offsets))
 }
 
-/// Validates and decodes the `CRANDSK2` header prefix of a persistent disk snapshot image.
+/// The start of an entry in the store. The length of the header stands behind it.
+pub fn has_disk_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(DISK_SNAPSHOT_MAGIC) || bytes.starts_with(PACKED_SNAPSHOT_MAGIC)
+}
+
+/// Validates and decodes the `CRANDSK2` or `CRANDSK3` header prefix of a persistent disk snapshot image.
 pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static str> {
     if bytes.len() < 24 + 32 {
         return Err("disk snapshot header too short");
     }
-    if &bytes[0..8] != DISK_SNAPSHOT_MAGIC {
+    if !has_disk_magic(bytes) {
         return Err("bad disk snapshot magic");
     }
+    let packed = bytes.starts_with(PACKED_SNAPSHOT_MAGIC);
     let mut pos = 8usize;
     let header_len = rd_u32(bytes, &mut pos)? as usize;
     let manifest_len = rd_u32(bytes, &mut pos)? as usize;
@@ -1400,7 +1511,7 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
     }
     let hash_pos = 24usize
         .checked_add(manifest_len)
-        .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(chunk_count.checked_mul(if packed { 12 } else { 8 })?))
         .ok_or("disk snapshot length overflow")?;
     if header_len < hash_pos + 32 || !header_len.is_multiple_of(DISK_SNAPSHOT_ALIGN) {
         return Err("invalid disk snapshot header alignment");
@@ -1429,10 +1540,19 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
         let _ = c;
         chunk_offsets.push(off);
     }
+    let mut stored = Vec::with_capacity(chunk_count);
+    for c in &manifest.chunks {
+        let len = if packed { rd_u32(bytes, &mut pos)? } else { c.byte_len };
+        if len == 0 || len > c.byte_len || !(len as usize).is_multiple_of(DISK_SNAPSHOT_ALIGN) {
+            return Err("invalid length of a disk snapshot chunk");
+        }
+        stored.push(len);
+    }
     Ok(DiskSnapshotHeader {
         header_bytes: header_len,
         manifest,
         chunk_offsets,
+        stored,
     })
 }
 
@@ -1491,6 +1611,13 @@ pub struct SnapshotStoreSlot {
 pub struct SnapshotStoreIndex {
     pub seq: u64,
     pub slots: Vec<SnapshotStoreSlot>,
+    /// The programs without copies, see [`crate::kept_memory::mark`]. No block of the store has old
+    /// memory of such a program after the end of the wipe. A new copy takes the mark away. The marks of the
+    /// systems on the disk also stand here, see [`Self::make_room_for_system`].
+    pub clean: Vec<u64>,
+    /// A wipe began and did not end. It overwrites all free blocks.
+    pub wiping: bool,
+    pub notes: Vec<ProgramNote>,
 }
 
 /// One pass over the slots present at mount. A failed launch or cache eviction
@@ -1503,7 +1630,8 @@ pub struct SnapshotPrefetch {
 impl SnapshotPrefetch {
     pub fn new(index: &SnapshotStoreIndex) -> Self {
         let mut remaining = index.slots.clone();
-        remaining.sort_by_key(|s| s.generation);
+        // The last one comes first: the programs of the person, then the prepared ones by their use.
+        remaining.sort_by_key(|slot| index.rank(slot));
         Self { remaining }
     }
 
@@ -1589,50 +1717,247 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        let mut next = self.clone();
+        next.replace(key);
         // The old per-image bases hold no user work. Retire them on upgrade only
         // when the new system actually fits. A failed attempt leaves the index intact.
         if key == crate::linux_base::KEY {
-            let mut kept = self.clone();
             let mut removed = Vec::new();
-            kept.slots.retain(|s| {
-                if s.app_key == key {
-                    return false;
-                }
-                if s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@") {
+            next.slots.retain(|s| {
+                let old = s.app_key.starts_with("base:") && !s.app_key.starts_with("base:@");
+                if old {
                     removed.push(s.app_key.clone());
-                    return false;
                 }
-                true
+                !old
             });
-            if kept.slots.len() >= MAX_SNAPSHOT_STORE_SLOTS {
-                return None;
-            }
-            let at = kept.find_free_region(capacity_bytes, need_bytes, None)?;
-            *self = kept;
+            // Each Linux program starts from this copy. So it can also take the place of another system.
+            let (index, (at, others)) = [false, true].into_iter().find_map(|systems| {
+                let mut index = next.clone();
+                let place = index.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+                    index.is_prepared(&slot.app_key) || (systems && slot.app_key.starts_with("base:"))
+                })?;
+                Some((index, place))
+            })?;
+            *self = index;
+            removed.extend(others);
             return Some((at, removed));
         }
-        self.slots.retain(|s| s.app_key != key);
+        // CranOS can make its own copies again, so they leave before the memory of a person. The common Linux
+        // is small, and each program starts from it. It leaves only when this saves the memory of a person or
+        // when nothing else is left.
+        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut index = next.clone();
+            let place = index.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
+                (linux || slot.app_key != crate::linux_base::KEY) && (persons || index.rank(slot).0 < 2)
+            });
+            if place.is_some() {
+                *self = index;
+                return place;
+            }
+        }
+        self.remove(key);
+        None
+    }
+
+    /// Like [`Self::make_room`] for a prepared program. It gets free space or the place of prepared
+    /// programs with an earlier use. Everything else stays, also the copy of a person of this `version`.
+    /// Without a place the index does not change.
+    pub fn make_room_for_prepared(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        version: u64,
+    ) -> Option<(u64, Vec<String>)> {
+        if self.has_version(key, version) && !self.is_prepared(key) {
+            return None;
+        }
+        let used = self.note(key).map_or(0, |note| note.used);
+        let mut next = self.clone();
+        next.replace(key);
+        let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+            index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
+        })?;
+        *self = next;
+        Some(place)
+    }
+
+    /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
+    /// place of prepared programs. Without a place the index does not change.
+    pub fn make_room_for_system(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+    ) -> Option<(u64, Vec<String>)> {
+        let mut next = self.clone();
+        next.replace(key);
+        let place =
+            next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
+        // The disk has blocks of this system from now on, also without an entry for it.
+        let used = system_mark(key);
+        next.clean.retain(|mark| *mark != used);
+        next.clean.truncate(MAX_CLEAN_MARKS - 1);
+        next.clean.push(used);
+        *self = next;
+        Some(place)
+    }
+
+    /// Returns false when a copy of this version had no place before and would get none now.
+    pub fn can_prepare(&self, capacity_bytes: u64, key: &str, version: u64) -> bool {
+        let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
+        known.is_none_or(|note| {
+            let need_bytes = u64::from(note.mib) << 20;
+            self.clone().make_room_for_prepared(capacity_bytes, need_bytes, key, version).is_some()
+        })
+    }
+
+    /// Removes entries until `need_bytes` are free. Only entries that `may_go` can leave.
+    fn take_place(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        reserve: u64,
+        may_go: impl Fn(&Self, &SnapshotStoreSlot) -> bool,
+    ) -> Option<(u64, Vec<String>)> {
         Self::default().find_free_region(capacity_bytes, need_bytes, None)?;
-        // A reproducible system copy always yields to the memory of a program.
-        self.slots.sort_by_key(|s| (!s.app_key.starts_with("base:"), s.generation));
         let mut removed = Vec::new();
         loop {
             let place = self
-                .find_place(capacity_bytes, need_bytes, None, 1)
+                .find_place(capacity_bytes, need_bytes, None, reserve)
                 .or_else(|| self.find_free_region(capacity_bytes, need_bytes, None));
             if let Some(place) = place
-                && self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
+                && self.has_entry()
             {
                 return Some((place, removed));
             }
-            removed.push(self.slots.remove(0).app_key);
+            let first = self.slots.iter().filter(|slot| may_go(self, slot)).min_by_key(|slot| self.rank(slot))?;
+            let key = first.app_key.clone();
+            self.remove(&key);
+            removed.push(key);
         }
     }
 
+    /// The index has a place for one more entry with a long name, for the marks and for the note of each entry.
+    fn has_entry(&self) -> bool {
+        let bytes = |key: usize| slot_bytes(key) + program_note::bytes(key);
+        let marks = CLEAN_MAGIC.len() + 2 + self.clean.len() * 8;
+        let all = marks + self.slots.iter().map(|slot| bytes(slot.app_key.len())).sum::<usize>();
+        self.slots.len() < OLD_STORE_SLOTS
+            || (self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
+                && all + bytes(MAX_KEY) <= SNAPSHOT_STORE_INDEX_BYTES - INDEX_HEAD - INDEX_TAIL)
+    }
+
+    /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
+    /// reproducible system copy yields to the memory of a program that a person used.
+    fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
+        if self.is_prepared(&slot.app_key) {
+            return (0, self.note(&slot.app_key).map_or(0, |note| note.used), slot.generation);
+        }
+        (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+    }
+
+    pub fn note(&self, key: &str) -> Option<&ProgramNote> {
+        self.notes.iter().find(|note| note.key == key)
+    }
+
+    /// The entry of `key` has the program before its first use.
+    pub fn is_prepared(&self, key: &str) -> bool {
+        self.note(key).is_some_and(|note| note.prepared)
+    }
+
+    /// Removes the entry of `key`. Returns false when it has none.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|slot| slot.app_key != key);
+        if let Some(note) = self.notes.iter_mut().find(|note| note.key == key) {
+            note.prepared = false;
+        }
+        self.slots.len() < before
+    }
+
+    /// Like [`Self::remove`] before a new copy of `key`. The chunks of a copy reach the disk before its
+    /// entry. A copy that never ends leaves them there, so the program is not clean from now on.
+    fn replace(&mut self, key: &str) {
+        self.remove(key);
+        let mark = crate::kept_memory::mark(key);
+        self.clean.retain(|clean| *clean != mark);
+    }
+
     /// Adds the entry of a finished copy as the newest one.
-    pub fn add(&mut self, mut slot: SnapshotStoreSlot) {
+    pub fn add(&mut self, slot: SnapshotStoreSlot) {
+        self.add_copy(slot, 0, false);
+    }
+
+    /// `version`: see [`SnapshotImage::version`]. `prepared`: nobody used the program yet.
+    pub fn add_copy(&mut self, mut slot: SnapshotStoreSlot, version: u64, prepared: bool) {
         slot.generation = self.slots.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+        if version != 0 || self.note(&slot.app_key).is_some() {
+            program_note::change(&mut self.notes, &slot.app_key, |note| {
+                (note.version, note.prepared, note.refused) = (version, prepared, 0);
+                note.mib = slot.byte_len.div_ceil(1 << 20) as u32;
+            });
+        }
         self.slots.push(slot);
+    }
+
+    /// The store has a copy of this version. An older CranOS wrote no version, and the start decides then.
+    pub fn has_version(&self, key: &str, version: u64) -> bool {
+        self.slots.iter().any(|slot| slot.app_key == key)
+            && self.note(key).is_none_or(|note| note.version == version || note.version == 0)
+    }
+
+    /// Returns true when the disk can have old memory of a program without copies.
+    pub fn needs_wipe(&self, rules: &Rules) -> bool {
+        self.wiping
+            || rules.off().iter().any(|mark| !self.clean.contains(mark))
+            || rules.refused_systems().iter().any(|key| self.clean.contains(&system_mark(key)))
+            || self.slots.iter().any(|slot| !rules.allows(&slot.app_key))
+    }
+
+    /// Removes the entries of the programs without copies. All free blocks can have old memory of these
+    /// programs, because a removed or replaced copy leaves its blocks as they are. Returns the names of
+    /// the removed entries, `None` when a wipe with these rules runs already.
+    pub fn begin_wipe(&mut self, rules: &Rules) -> Option<Vec<String>> {
+        let refused = |slot: &SnapshotStoreSlot| !rules.allows(&slot.app_key);
+        let names: Vec<String> =
+            self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
+        let mut off = rules.off();
+        off.truncate(MAX_CLEAN_MARKS);
+        let refused = |mark: &u64| rules.refused_systems().iter().any(|key| *mark == system_mark(key));
+        if self.wiping
+            && names.is_empty()
+            && off.iter().all(|mark| self.clean.contains(mark))
+            && !self.clean.iter().any(refused)
+        {
+            return None;
+        }
+        names.iter().for_each(|name| {
+            self.remove(name);
+        });
+        // The wipe reaches the old blocks of an allowed system too, but its entry stays.
+        let systems = self.slots.iter().filter(|slot| slot.app_key.starts_with("base:")).map(|slot| system_mark(&slot.app_key));
+        let systems: Vec<u64> = systems.filter(|mark| self.clean.contains(mark)).collect();
+        off.truncate(MAX_CLEAN_MARKS - systems.len());
+        self.clean = off;
+        self.clean.extend(systems);
+        self.wiping = true;
+        Some(names)
+    }
+
+    /// Returns the place and the length of the next free blocks at `from` or behind it.
+    pub fn next_free(&self, capacity_bytes: u64, from: u64, most: u64) -> Option<(u64, u64)> {
+        const BLOCK: u64 = DISK_SNAPSHOT_ALIGN as u64;
+        let end = |slot: &SnapshotStoreSlot| {
+            slot.offset.saturating_add(slot.byte_len).div_ceil(BLOCK).saturating_mul(BLOCK)
+        };
+        let mut at = from.max(Self::DATA_BASE_OFFSET);
+        while let Some(slot) = self.slots.iter().find(|slot| slot.offset <= at && at < end(slot)) {
+            at = end(slot);
+        }
+        let next = self.slots.iter().map(|slot| slot.offset).filter(|&offset| offset > at).min();
+        let len = next.unwrap_or(capacity_bytes).min(capacity_bytes).saturating_sub(at).min(most);
+        (len > 0).then_some((at, len))
     }
 }
 
@@ -1660,36 +1985,100 @@ pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> Me
     }
 }
 
-/// Encodes a [`SnapshotStoreIndex`] into a fixed 4096-byte `CRANIDX1` sector with SHA-256.
+/// The index has this mark while its blocks can hold the system `key`. It stands beside the marks of
+/// [`crate::kept_memory::mark`], which say the opposite about a program.
+fn system_mark(key: &str) -> u64 {
+    crate::kept_memory::mark(&alloc::format!("used {key}"))
+}
+
+const MAX_KEY: usize = 128;
+/// The start of the index before the entries.
+const INDEX_HEAD: usize = 24;
+/// The start of the notes, the length of the later entries and the hash.
+const INDEX_TAIL: usize = 5 + 2 + 32;
+
+const fn slot_bytes(key_len: usize) -> usize {
+    2 + key_len + 5 * 8 + 2 * 4 + 1
+}
+
+fn push_slot(out: &mut Vec<u8>, slot: &SnapshotStoreSlot) -> Result<(), &'static str> {
+    if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
+        return Err("invalid snapshot store slot key");
+    }
+    push_u16(out, slot.app_key.len() as u16);
+    out.extend_from_slice(slot.app_key.as_bytes());
+    for number in [slot.offset, slot.byte_len, slot.image_size, slot.home_write_seq, slot.generation] {
+        push_u64(out, number);
+    }
+    push_u32(out, slot.mem_mib);
+    push_u32(out, slot.chunk_count);
+    out.push(slot.vcpu_count);
+    Ok(())
+}
+
+fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static str> {
+    let len = rd_u16(bytes, pos)? as usize;
+    if len == 0 || len > MAX_KEY || bytes.len() < *pos + slot_bytes(len) - 2 {
+        return Err("invalid snapshot store slot");
+    }
+    let key = core::str::from_utf8(&bytes[*pos..*pos + len]).map_err(|_| "non-utf8 slot key")?;
+    *pos += len;
+    let slot = SnapshotStoreSlot {
+        app_key: String::from(key),
+        offset: rd_u64(bytes, pos)?,
+        byte_len: rd_u64(bytes, pos)?,
+        image_size: rd_u64(bytes, pos)?,
+        home_write_seq: rd_u64(bytes, pos)?,
+        generation: rd_u64(bytes, pos)?,
+        mem_mib: rd_u32(bytes, pos)?,
+        chunk_count: rd_u32(bytes, pos)?,
+        vcpu_count: bytes[*pos],
+    };
+    *pos += 1;
+    Ok(slot)
+}
+
+/// Splits the end of the index into the notes and the entries behind them. Their length stands at the end.
+fn later_slots(rest: &[u8]) -> Option<(&[u8], Vec<SnapshotStoreSlot>)> {
+    let (rest, len) = rest.split_last_chunk()?;
+    let (notes, later) = rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
+    let (mut slots, mut pos) = (Vec::new(), 0);
+    while pos < later.len() {
+        slots.push(rd_slot(later, &mut pos).ok()?);
+    }
+    (!slots.is_empty()).then_some((notes, slots))
+}
+
+/// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
 pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
     if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
+    let (first, later) = idx.slots.split_at(idx.slots.len().min(OLD_STORE_SLOTS));
     let mut out = Vec::with_capacity(SNAPSHOT_STORE_INDEX_BYTES);
     out.extend_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
     push_u32(&mut out, 1);
-    push_u32(&mut out, idx.slots.len() as u32);
+    push_u32(&mut out, first.len() as u32);
     push_u64(&mut out, idx.seq);
-    for s in &idx.slots {
-        if s.app_key.is_empty() || s.app_key.len() > 128 {
-            return Err("invalid snapshot store slot key");
-        }
-        push_u16(&mut out, s.app_key.len() as u16);
-        out.extend_from_slice(s.app_key.as_bytes());
-        push_u64(&mut out, s.offset);
-        push_u64(&mut out, s.byte_len);
-        push_u64(&mut out, s.image_size);
-        push_u64(&mut out, s.home_write_seq);
-        push_u64(&mut out, s.generation);
-        push_u32(&mut out, s.mem_mib);
-        push_u32(&mut out, s.chunk_count);
-        out.push(s.vcpu_count);
+    first.iter().try_for_each(|slot| push_slot(&mut out, slot))?;
+    // An older CranOS ignores the bytes behind the entries and does not write them again. The wipe then
+    // begins anew.
+    if idx.wiping || !idx.clean.is_empty() {
+        out.extend_from_slice(CLEAN_MAGIC);
+        out.push(idx.wiping as u8);
+        out.push(idx.clean.len().min(MAX_CLEAN_MARKS) as u8);
+        idx.clean.iter().take(MAX_CLEAN_MARKS).for_each(|mark| push_u64(&mut out, *mark));
     }
-    if out.len() + 32 > SNAPSHOT_STORE_INDEX_BYTES {
-        return Err("snapshot store index exceeds 4 KiB");
-    }
+    let mut tail = Vec::new();
+    later.iter().try_for_each(|slot| push_slot(&mut tail, slot))?;
+    let len = tail.len() as u16;
+    push_u16(&mut tail, len);
+    let at = (SNAPSHOT_STORE_INDEX_BYTES - 32).checked_sub(tail.len()).filter(|&at| at >= out.len());
+    let at = at.ok_or("snapshot store index exceeds 4 KiB")?;
+    out.extend_from_slice(&program_note::encode(&idx.notes, at - out.len()));
     let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
     page[..out.len()].copy_from_slice(&out);
+    page[at..at + tail.len()].copy_from_slice(&tail);
     let digest = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
     page[SNAPSHOT_STORE_INDEX_BYTES - 32..].copy_from_slice(&digest);
     Ok(page)
@@ -1700,59 +2089,38 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     if bytes.len() < SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index too short");
     }
-    let page = &bytes[..SNAPSHOT_STORE_INDEX_BYTES];
-    let computed = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
-    if computed.as_slice() != &page[SNAPSHOT_STORE_INDEX_BYTES - 32..] {
+    let (page, hash) = bytes[..SNAPSHOT_STORE_INDEX_BYTES].split_at(SNAPSHOT_STORE_INDEX_BYTES - 32);
+    if Sha256::digest(page).as_slice() != hash {
         return Err("snapshot store index SHA-256 mismatch");
     }
     if &page[0..8] != SNAPSHOT_STORE_INDEX_MAGIC {
         return Err("bad snapshot store index magic");
     }
     let mut pos = 8usize;
-    let ver = rd_u32(page, &mut pos)?;
-    if ver != 1 {
+    if rd_u32(page, &mut pos)? != 1 {
         return Err("unsupported snapshot store index version");
     }
     let count = rd_u32(page, &mut pos)? as usize;
-    if count > MAX_SNAPSHOT_STORE_SLOTS {
+    if count > OLD_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
     let seq = rd_u64(page, &mut pos)?;
-    let mut slots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let klen = rd_u16(page, &mut pos)? as usize;
-        if klen == 0 || klen > 128 || pos + klen > SNAPSHOT_STORE_INDEX_BYTES - 32 {
-            return Err("invalid snapshot store slot key");
-        }
-        let app_key = String::from(
-            core::str::from_utf8(&page[pos..pos + klen]).map_err(|_| "non-utf8 slot key")?,
-        );
-        pos += klen;
-        let offset = rd_u64(page, &mut pos)?;
-        let byte_len = rd_u64(page, &mut pos)?;
-        let image_size = rd_u64(page, &mut pos)?;
-        let home_write_seq = rd_u64(page, &mut pos)?;
-        let generation = rd_u64(page, &mut pos)?;
-        let mem_mib = rd_u32(page, &mut pos)?;
-        let chunk_count = rd_u32(page, &mut pos)?;
-        if pos >= SNAPSHOT_STORE_INDEX_BYTES - 32 {
-            return Err("truncated snapshot store slot");
-        }
-        let vcpu_count = page[pos];
-        pos += 1;
-        slots.push(SnapshotStoreSlot {
-            app_key,
-            offset,
-            byte_len,
-            image_size,
-            home_write_seq,
-            generation,
-            mem_mib,
-            chunk_count,
-            vcpu_count,
-        });
-    }
-    Ok(SnapshotStoreIndex { seq, slots })
+    let mut slots = (0..count).map(|_| rd_slot(page, &mut pos)).collect::<Result<Vec<_>, _>>()?;
+    // The notes of an older CranOS can reach the end of the page. Then no later entries stand there.
+    let rest = &page[pos..];
+    let (rest, later) = later_slots(rest).unwrap_or((rest, Vec::new()));
+    let (wiping, clean, notes) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
+    slots.extend(later);
+    slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
+    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(notes) })
+}
+
+/// Reads the marks at the start of `rest` and returns the bytes behind them.
+fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
+    let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
+    let (marks, rest) = rest.split_at_checked(head[1] as usize * 8)?;
+    let marks = marks.chunks_exact(8).map(|b| b.iter().rev().fold(0, |n, b| n << 8 | *b as u64)).collect();
+    Some((head[0] != 0, marks, rest))
 }
 
 /// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must

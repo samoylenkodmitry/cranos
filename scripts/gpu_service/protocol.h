@@ -47,6 +47,11 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_DISPLAY_SET_MODE       = 32,
     CRANOS_GPU_OP_DISPLAY_SCANOUT_SETUP  = 33,
     CRANOS_GPU_OP_DISPLAY_SCANOUT_BLIT   = 34,
+    CRANOS_GPU_OP_CARD_OPEN              = 35,
+    CRANOS_GPU_OP_CARD_TAKE              = 36,
+    CRANOS_GPU_OP_CARD_GIVE              = 37,
+    CRANOS_GPU_OP_CARD_CLOSE             = 38,
+    CRANOS_GPU_OP_CARD_LOST              = 39,
 };
 
 enum cranos_gpu_status {

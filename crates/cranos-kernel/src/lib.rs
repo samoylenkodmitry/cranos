@@ -18,6 +18,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod card_test;
 mod chunk_reader;
 mod chunk_writer;
 mod clipboard;
@@ -59,6 +60,7 @@ mod gpu_hal;
 mod gpu_status;
 mod hda;
 mod home_mark;
+mod kept_cards;
 mod hw_watchdog;
 mod hwids;
 mod idt;
@@ -84,6 +86,7 @@ mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
+mod nvgpu_card;
 mod nvgpu_dflash2;
 mod nvgpu_exec;
 mod nvgpu_kernels;
@@ -104,6 +107,7 @@ mod pci;
 mod pci_passthrough;
 mod persist;
 mod power;
+mod prepare;
 mod ps2;
 mod ring0;
 mod svm;
@@ -117,7 +121,9 @@ mod serial;
 mod smp;
 mod smp_selftest;
 mod spare_work;
+mod sticks;
 mod storage_bridge;
+mod store_key;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
 mod zygote_bridge;
@@ -143,6 +149,7 @@ mod worker;
 mod dev_loop;
 mod disk_look;
 mod tools_look;
+mod unsaved_files;
 mod triage_look;
 mod driver_host;
 mod driver_service;
@@ -981,8 +988,13 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
     }
 }
 
-fn effective_gpu_status(bare_metal_ready: bool, venus_gpu: gpu_status::GpuStatus) -> String {
-    if bare_metal_ready {
+/// The model computes with the driver of CranOS, or beside the programs through the graphics service.
+fn model_has_gpu() -> bool {
+    nvgpu::is_ready() || nvgpu_exec::is_shared_compute_ready()
+}
+
+fn effective_gpu_status(model_has_gpu: bool, venus_gpu: gpu_status::GpuStatus) -> String {
+    if model_has_gpu {
         String::from("Runs on the graphics card")
     } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
         String::from("An app uses the graphics card")
@@ -1061,7 +1073,7 @@ fn ensure_gpu_compute_for_llm(
     hw_fb: &mut fb::Framebuffer,
     show_cursor: bool,
 ) -> bool {
-    if nvgpu::is_ready() {
+    if model_has_gpu() {
         return true;
     }
     if power::snapshot().is_hypervisor || !nvgpu::has_supported_gpu() {
@@ -1079,15 +1091,17 @@ fn ensure_gpu_compute_for_llm(
                 }
             }
             Err(reason) => {
+                // Open programs and closed programs with a place keep the service. The model joins them there.
+                let ready = nvgpu_exec::try_attach_shared_compute();
+                kprintln!("[llm] keeping the graphics service: {reason}. The model shares the card: {ready}");
                 let mut s = shared.borrow_mut();
-                s.gpu_ready = false;
-                s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
-                s.desktop.show_toast(
-                    format!("The model runs on the processor. A Linux app uses the graphics card: {reason}"),
-                    cpu::now_nanos(),
-                );
+                s.gpu_ready = ready;
+                s.gpu_status = effective_gpu_status(ready, gpu_bridge::desktop_status());
+                if !ready {
+                    s.desktop.show_toast(cranos_runtime::user_message::gpu_busy_notice(), cpu::now_nanos());
+                }
                 s.notify();
-                return false;
+                return ready;
             }
             Ok(false) => {}
         }
@@ -1279,6 +1293,28 @@ fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::Ui
     let _ = raise_builtin_window(ui, desktop::AppId::Guest);
 }
 
+fn focus_running_program(
+    ui: &mut CranposeHost,
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    idx: usize,
+    saved: bool,
+) -> bool {
+    if let Some(window) = live_window::window_of_program_mode(idx, saved) {
+        let mut s = shared.borrow_mut();
+        s.desktop.launcher = None;
+        s.actions.push(UiAction::FocusV2Window(window));
+        s.notify();
+        return true;
+    }
+    if let Some(binding) = live_window::running_binding_for_app_mode(idx, saved)
+        && live_window::focus_live_surface(binding)
+    {
+        open_builtin_window(ui, shared, desktop::AppId::Guest);
+        return true;
+    }
+    false
+}
+
 fn start_triage_llm_diagnosis(
     shared: &Rc<core::cell::RefCell<ui::UiShared>>,
     session: &mut Option<LlmSession>,
@@ -1345,6 +1381,11 @@ impl BootAutostart {
         }
     }
 
+    /// The programs of the person come before the prepared ones.
+    fn is_done(&self) -> bool {
+        self.prepare_linux && self.pending.is_empty()
+    }
+
     fn poll(
         &mut self,
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
@@ -1354,6 +1395,7 @@ impl BootAutostart {
         // Check again after installation when the catalog was empty at startup.
         if self.prepare_linux {
             svm::linux_base::poll();
+            svm_uefi::windows_base::poll();
         }
         if self.pending.is_empty() {
             return false;
@@ -2199,6 +2241,11 @@ fn kernel_main(
         }
     }
 
+    if has_update {
+        // SAFETY: the loader gives this page to the kernel, and nobody reads it yet.
+        store_key::take(unsafe { &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key });
+    }
+
     // Old loaders only provide the BootInfo prefix. The V2 entry tag
     // explicitly grants access to the initialized tail in the same page.
     let extended = has_update.then(|| unsafe {
@@ -2206,6 +2253,7 @@ fn kernel_main(
     });
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
+    pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));
     let trial_watchdog_secs =
         cranos_boot_info::watchdog::decode_trial_watchdog_word(boot_info.trial_watchdog_tagged);
     let initial_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
@@ -2363,6 +2411,9 @@ fn kernel_main(
         persist::auto_load_if_present();
         system_config::restore();
         lock_screen::restore();
+        if lock_screen::has_password() {
+            store_key::forget();
+        }
         tasks::restore();
         interactive::restore();
         native::restore();
@@ -2429,7 +2480,7 @@ fn kernel_main(
         let (pcie_s, _) = forensics::pcie_audit_report();
         let smbios_s = forensics::smbios_report();
         let acpi_s = acpi::audit_tables_report();
-        let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
+        let grep_ok = ext4::grep_dir("/home", "utf8-test", 5)
             .map(|r| r.contains("utf8-test"))
             .unwrap_or(false);
         if smart_s.contains("SMART:")
@@ -2471,7 +2522,7 @@ fn kernel_main(
         2048
     };
 
-    // The session decides GPU attachment at construction time.
+    // The session can rebuild its cache when compute moves between devices.
     let mut session: Option<LlmSession> = None;
 
     let simd_label = if feats.avx_vnni {
@@ -2517,6 +2568,7 @@ fn kernel_main(
     } else {
         1.0
     };
+    fb::set_scale(ui_scale);
     let logical_w = (boot_info.fb.width as f32) / ui_scale;
     let logical_h = (boot_info.fb.height as f32) / ui_scale;
     let shared = UiShared::new(
@@ -2641,7 +2693,7 @@ fn kernel_main(
         && model_cfg.is_some();
     if !start_gpu {
         let mut s = shared.borrow_mut();
-        s.gpu_status = effective_gpu_status(nvgpu::is_ready(), gpu_bridge::desktop_status());
+        s.gpu_status = effective_gpu_status(model_has_gpu(), gpu_bridge::desktop_status());
     }
     if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
@@ -2764,6 +2816,9 @@ fn kernel_main(
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
+            if boot_autostart.is_done() {
+                prepare::poll(idle.rests_ns(polled_ns));
+            }
         }
         if deferred.is_none() {
             vr_host::poll();
@@ -2821,6 +2876,7 @@ fn kernel_main(
             s.notify();
         }
         guest_volume::poll_closing();
+        storage_bridge::poll_restart();
         let storage_ui_changed = storage_bridge::take_ui_changed();
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();
@@ -2832,6 +2888,10 @@ fn kernel_main(
             shared.borrow_mut().notify();
         }
         toolchain::poll();
+
+        if deferred.is_none() && sticks::poll() {
+            files_ui::sticks_changed(&UiHandle(Rc::clone(&shared)));
+        }
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
@@ -2850,7 +2910,8 @@ fn kernel_main(
             | tools_look::poll(&shared)
             | app_installer::poll(&shared)
             | vr_captures::poll()
-            | boot_slots::poll();
+            | boot_slots::poll()
+            | sticks::is_busy();
         if let Some(report) = triage_for_llm {
             start_triage_llm_diagnosis(&shared, &mut session, &report);
         }
@@ -3254,7 +3315,7 @@ fn kernel_main(
                         let mut s = shared.borrow_mut();
                         apply_session_summary(&mut s.sys, None);
                         s.active_model_idx = None;
-                        s.gpu_ready = nvgpu::is_ready();
+                        s.gpu_ready = model_has_gpu();
                         s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                         s.messages.clear();
                         s.draft.clear();
@@ -3728,102 +3789,33 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::VmSnapshotCapture { conn_idx, payload } => {
-                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
-                    let name = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("linux-snap");
-                    let kernel_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("kernel").and_then(|x| x.as_str()));
-                    let initrd_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("initrd").and_then(|x| x.as_str()));
-                    let blk_ro_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
-                    let mem_mib = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("mem_mib").and_then(|x| x.as_u64()))
-                        .unwrap_or(256) as usize;
-                    let timeout_ms = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
-                        .unwrap_or(60_000);
-                    let reply = match cranos_runtime::drive(
+                    net_tasks.spawn_http(conn_idx, async move {
+                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
+                        let number = |key: &str| asked[key].as_u64();
                         svm::capture_linux_snapshot_http(
-                            name,
-                            kernel_path,
-                            initrd_path,
-                            blk_ro_path,
-                            mem_mib,
-                            timeout_ms,
-                        ),
-                        || {
-                            net::poll();
-                            Ok(())
-                        },
-                    ) {
-                        Ok(json) => json,
-                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                    };
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        reply.as_bytes(),
-                    );
+                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
+                            asked["kernel"].as_str(),
+                            asked["initrd"].as_str(),
+                            asked["blk_ro"].as_str(),
+                            number("mem_mib").unwrap_or(256) as usize,
+                            number("timeout_ms").unwrap_or(60_000),
+                        )
+                        .await
+                    });
                 }
                 net::PendingHttpAction::VmSnapshotRestore { conn_idx, payload } => {
-                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
-                    let name = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("linux-snap");
-                    let open_url = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("open_url").and_then(|x| x.as_str()))
-                        .unwrap_or("");
-                    let open_file = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("open_file").and_then(|x| x.as_str()))
-                        .unwrap_or("");
-                    let blk_ro_path = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
-                    let disk_roundtrip = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("disk_roundtrip").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
-                    let timeout_ms = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
-                        .unwrap_or(30_000);
-                    let reply = match cranos_runtime::drive(
+                    net_tasks.spawn_http(conn_idx, async move {
+                        let asked = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
                         svm::restore_linux_snapshot_http(
-                            name,
-                            open_url,
-                            open_file,
-                            blk_ro_path,
-                            disk_roundtrip,
-                            timeout_ms,
-                        ),
-                        || {
-                            net::poll();
-                            Ok(())
-                        },
-                    ) {
-                        Ok(json) => json,
-                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                    };
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        reply.as_bytes(),
-                    );
+                            asked["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("linux-snap"),
+                            asked["open_url"].as_str().unwrap_or(""),
+                            asked["open_file"].as_str().unwrap_or(""),
+                            asked["blk_ro"].as_str(),
+                            asked["disk_roundtrip"].as_bool().unwrap_or(false),
+                            asked["timeout_ms"].as_u64().unwrap_or(30_000),
+                        )
+                        .await
+                    });
                 }
                 net::PendingHttpAction::VmUefiBoot { conn_idx, payload } => {
                     let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
@@ -3847,10 +3839,6 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
                         .unwrap_or(true);
-                    let background = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("background").and_then(|x| x.as_bool()))
-                        .unwrap_or(false);
                     let title = parsed
                         .as_ref()
                         .and_then(|v| v.get("title").and_then(|x| x.as_str()))
@@ -3859,6 +3847,22 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
                         .unwrap_or(false);
+                    let container =
+                        parsed.as_ref().and_then(|v| v.get("container")?.as_bool()).unwrap_or(false);
+                    let role = if container { svm_uefi::Role::Container } else { svm_uefi::Role::Desktop };
+                    let network = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("network")?.as_str())
+                        .map_or(Some(svm_uefi::GuestNetwork::Full), svm_uefi::GuestNetwork::parse);
+                    let Some(network) = network else {
+                        net::finish_http_response(
+                            conn_idx,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"network is full, agent or none\"}\n",
+                        );
+                        continue;
+                    };
                     let cfg = svm_uefi::UefiVmLaunchConfig {
                         firmware_path: firmware,
                         disk_spec: disk,
@@ -3866,26 +3870,16 @@ fn kernel_main(
                         max_ms,
                         open_window,
                         title,
-                        agent_mode,
+                        agent_mode: agent_mode || container,
+                        role,
+                        network,
                         backing_override: None,
                         container_label: None,
                     };
-                    let reply = if background {
-                        match svm_uefi::spawn_background(cfg) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
-                    } else {
-                        match cranos_runtime::drive(
-                            Box::pin(svm_uefi::boot_uefi_vm_http(cfg)),
-                            || {
-                                net::poll();
-                                Ok(())
-                            },
-                        ) {
-                            Ok(json) => json,
-                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                        }
+                    // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
+                    let reply = match svm_uefi::spawn_background(cfg) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                     };
                     net::finish_http_response(
                         conn_idx,
@@ -5473,7 +5467,7 @@ fn kernel_main(
                     let mut s = shared.borrow_mut();
                     apply_session_summary(&mut s.sys, None);
                     s.active_model_idx = None;
-                    s.gpu_ready = nvgpu::is_ready();
+                    s.gpu_ready = model_has_gpu();
                     s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                     s.messages.clear();
                     s.draft.clear();
@@ -5979,15 +5973,17 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary)) {
+                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary, None)) {
                         continue;
                     }
-                    if !temporary
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ExplicitGuestStart,
+                            temporary,
+                        )
                         && let Some(idx) = entry
-                        && let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
                     if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
@@ -6002,29 +5998,29 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenOrResumeContainer(idx) => {
-                    if let Some(window) = live_window::window_of_program(idx) {
-                        let mut s = shared.borrow_mut();
-                        s.actions.push(UiAction::FocusV2Window(window));
-                        s.notify();
-                    } else if live_window::open_after_quit(idx, false) {
+                    let catalog = live_window::catalog();
+                    let temporary = catalog
+                        .get(idx)
+                        .is_some_and(system_config::default_temporary);
+                    if live_window::open_after_quit(idx, temporary, None) {
                         continue;
-                    } else if let Some(binding) = live_window::running_binding_for_app(idx)
-                        && live_window::focus_live_surface(binding)
+                    }
+                    if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
+                        cranos_runtime::app_model::focus_rule_for_launch(
+                            cranos_runtime::app_model::LaunchTrigger::ContainerIcon,
+                            temporary,
+                        )
+                        && focus_running_program(&mut ui, &shared, idx, saved)
                     {
-                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
+                        continue;
+                    }
+                    let answer = tools::start_guest(Some(idx), temporary);
+                    if let Some(text) = tools::start_error(Some(idx), &answer) {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(text, cpu::now_nanos());
+                        s.notify();
                     } else {
-                        let catalog = live_window::catalog();
-                        let temporary = catalog
-                            .get(idx)
-                            .is_some_and(system_config::default_temporary);
-                        let answer = tools::start_guest(Some(idx), temporary);
-                        if let Some(text) = tools::start_error(Some(idx), &answer) {
-                            let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(text, cpu::now_nanos());
-                            s.notify();
-                        } else {
-                            open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
-                        }
+                        open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                     }
                 }
                 UiAction::SelectGuest(from, to) => {
@@ -6037,14 +6033,14 @@ fn kernel_main(
                     live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
                     shared.borrow_mut().notify();
                 }
-                UiAction::ShowGuest { binding, dock } => {
-                    let shown = live_window::common_guests()
+                UiAction::ShowGuest { binding, launch, dock } => {
+                    let hides = live_window::common_guests()
                         .iter()
-                        .any(|guest| guest.binding == binding && guest.shown);
-                    let next = if dock && shown {
+                        .any(|guest| guest.binding == binding && guest.launch == launch && guest.shown && guest.hides);
+                    let next = if dock && hides {
                         live_window::use_guest(binding);
                         UiAction::WinDockClick(desktop::AppId::Guest)
-                    } else if live_window::focus_live_surface(binding) {
+                    } else if live_window::show_program(binding, launch.as_slice()) {
                         UiAction::WinOpen(desktop::AppId::Guest)
                     } else {
                         continue;
@@ -6053,6 +6049,7 @@ fn kernel_main(
                     s.actions.push(next);
                     s.notify();
                 }
+                UiAction::EndKeptCard(program) => kept_cards::close(&program),
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
@@ -6854,7 +6851,7 @@ fn kernel_main(
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
                 let clk = local_time::clock_text();
-                let gr = nvgpu::is_ready();
+                let gr = model_has_gpu();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
                 if s.desktop.clock_text != clk {
@@ -6895,7 +6892,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared);
+        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
@@ -7225,6 +7222,7 @@ fn kernel_main(
                 shared.borrow_mut().notify();
             }
         }
+        kept_cards::poll();
         session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
@@ -7233,6 +7231,7 @@ fn kernel_main(
             if session.take().is_some() {
                 mem::release_model_arena();
             }
+            card_test::run_before(goal);
             cpu::finish(goal);
         }
         if let Some(action) = session_end::take_show() {

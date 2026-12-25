@@ -20,6 +20,8 @@ enum GuestNetSlot {
         extra: Option<Ports>,
         vr_grant: Option<VrPeerGrant>,
         slot_idx: usize,
+        /// The guest sent a packet that got no answer.
+        asked: bool,
     },
 }
 
@@ -201,19 +203,21 @@ impl Lease {
             .iter()
             .position(Option::is_none)
             .ok_or("no free network slot")?;
-        if let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
+        let hidden = crate::live_window::is_hidden(id.surface);
+        if !hidden && let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
             routers[index] = Some(bound);
             return Ok(Self(id));
         }
         // Physical link is already up while DHCP is completing: admit a pending lease so
         // Chrome / autostart VMs boot in parallel with DHCP and bind on the first packet.
-        if st.router.interfaces().iter().any(|i| i.link_up) {
+        if hidden || st.router.interfaces().iter().any(|i| i.link_up) {
             routers[index] = Some(GuestNetSlot::Pending {
                 id,
                 web,
                 extra,
                 vr_grant,
                 slot_idx: index,
+                asked: false,
             });
             return Ok(Self(id));
         }
@@ -341,6 +345,13 @@ fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usi
     }
 }
 
+/// The program of this hidden guest waits for an answer from the network.
+pub fn has_asked(surface: u64) -> bool {
+    active().iter().flatten().any(|slot| {
+        matches!(slot, GuestNetSlot::Pending { id, asked: true, .. } if id.surface == surface)
+    })
+}
+
 // Safe to call directly from BSP or dedicated SMP AP cores. Lock order is always
 // `NET_STATE` -> `ACTIVE` so cross-core RX/TX never deadlocks with `net::poll()`.
 // A full NIC queue or an unresolved link-layer address drops one packet; Linux retries.
@@ -377,8 +388,14 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
         extra,
         vr_grant,
         slot_idx,
-    }) = slot.as_ref()
+        asked,
+    }) = slot.as_mut()
     {
+        // Nobody opened this program yet, so its packets go nowhere.
+        if crate::live_window::is_hidden(id.surface) {
+            *asked |= cranos_runtime::guest_net::wants_answer(page);
+            return Some(0);
+        }
         if let Some(bound) = bind_slot(st, *id, *web, *extra, *vr_grant, *slot_idx) {
             *slot = Some(bound);
         } else {

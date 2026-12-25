@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Start an installed Windows as a guest of CranOS and wait for its desktop (#415 point 102).
+
+The disk image can belong to a person. So the test keeps everything in the RAM of the test machine and
+prints only numbers: no picture, no name of a file and no text of the guest. QEMU opens the image for
+reading, and CranOS keeps the changes of the guest in the RAM. QEMU has no way out of the machine, and
+the control port listens on 127.0.0.1 only. The test counts the packets that leave CranOS by their heads.
+
+The desktop is ready when Ctrl+Esc opens the start menu and a second Ctrl+Esc closes it again. Neither
+the picture of the start nor the sign-in screen does that.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from urllib.request import Request, urlopen
+
+from make_usb_image import build_image
+from test_task_boot import probe
+from test_uefi_network_boot import NET_CFG, dump_device, packets_of_guest
+from test_uefi_vm_boot import build_ext4_with_files
+
+RAM = Path("/dev/shm")
+MARK = "CRANOS_WINDOWS_TEST"
+PROGRAM = r"C:\Windows\System32\notepad.exe"
+SCREENS = {
+    "firmware": ("tianocore", "start boot option"),
+    "repair": ("automatic repair", "diagnosing your pc", "recovery"),
+    "stop error": ("ran into a problem", "stop code"),
+    "devices": ("getting devices ready", "getting ready"),
+    "update": ("working on updates", "getting windows ready", "don't turn off"),
+    "greeting": ("welcome", "preparing windows"),
+    "sign-in": ("password", "sign-in options", "enter your pin", "i forgot my pin"),
+    "set-up page": ("finish setting up", "set up your", "remind me", "let's", "privacy settings"),
+    "start menu": ("pinned", "recommended", "all apps", "type here to search"),
+    "desktop": ("recycle bin",),
+}
+"""Words of an English Windows. The test prints only the kind on the left."""
+
+
+class Guest:
+    def __init__(self, port: int):
+        self.port, self.begin = port, time.monotonic()
+
+    def fetch(self, path: str, body: dict | None = None) -> bytes:
+        data = json.dumps(body).encode() if body is not None else None
+        request = Request(f"http://127.0.0.1:{self.port}{path}", data, {"Content-Type": "application/json"})
+        with urlopen(request, timeout=60) as reply:
+            return reply.read()
+
+    def call(self, path: str, body: dict | None = None) -> dict:
+        return json.loads(self.fetch(path, body))
+
+    def screen(self) -> str:
+        """The kind of the screen by the words on it. The words stay in this function."""
+        words = subprocess.run(["tesseract", "stdin", "stdout"], input=self.fetch("/screen.bmp"),
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="replace").lower()
+        kinds = "+".join(kind for kind, texts in SCREENS.items() if any(text in words for text in texts))
+        return f"{kinds or 'unknown'}/{len(re.findall('[a-z]{3,}', words))} words"
+
+    def picture(self) -> bytes:
+        """Every pixel of the window of the guest as one byte."""
+        bmp = self.fetch("/screen.bmp?scale=2")
+        assert bmp[:2] == b"BM" and bmp[28:30] == b"\x18\x00"
+        start = int.from_bytes(bmp[10:14], "little")
+        width, height = (int.from_bytes(bmp[at:at + 4], "little", signed=True) for at in (18, 22))
+        line = (width * 3 + 3) // 4 * 4
+        rows = [bmp[start + y * line:start + y * line + width * 3] for y in range(abs(height))]
+        if height > 0:
+            rows.reverse()
+        window = next(w for w in self.call("/desktop")["windows"] if w["app"] == "guest")
+        x, y, w, h = (max(0, round(window[side] / 2)) for side in ("x", "y", "w", "h"))
+        # The title of the window belongs to CranOS.
+        return b"".join(row[x * 3:(x + w) * 3:3] for row in rows[y + 16:y + h])
+
+    def start_menu(self) -> None:
+        self.call("/input", {"type": "key", "code": "Escape", "ctrl": True})
+        time.sleep(2.5)
+
+
+def changed(one: bytes, two: bytes) -> float:
+    """The part of the pixels that differ clearly, from 0 to 1."""
+    if len(one) != len(two) or not one:
+        return 1.0
+    return sum(abs(a - b) > 12 for a, b in zip(one, two)) / len(one)
+
+
+def has_desktop(guest: Guest) -> tuple[bool, str]:
+    closed = guest.picture()
+    guest.start_menu()
+    menu, screen = guest.picture(), guest.screen()
+    guest.start_menu()
+    opened, back = changed(closed, menu), changed(closed, guest.picture())
+    return opened > 0.08 and back < 0.02, f"{opened:.3f} opened, {back:.3f} stayed, screen={screen}"
+
+
+def say(text: str) -> None:
+    """Prints a line of numbers. The log of CranOS can name windows, so `run` keeps only these lines."""
+    print(f"{MARK} {text}", flush=True)
+
+
+def watch(guest: Guest, seconds: int, ready) -> float:
+    """Prints the state of the guest until `ready` finds what it wants."""
+    before, kinds = b"", ""
+    while (now := time.monotonic() - guest.begin) < seconds:
+        time.sleep(8)
+        state, picture = guest.call("/vm/uefi/status"), guest.picture()
+        agent = state["win_agent"]
+        say(f"{now:6.1f} s exits={state['exits']} halts={state['hlt_count']} "
+            f"reads={state['nvme_reads']} writes={state['nvme_writes']} resets={state['warm_resets']} "
+            f"disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
+            f"memory={guest.call('/vm/snapshots')['sparse_guest_ram_bytes'] >> 20} MiB "
+            f"dark={sum(p < 16 for p in picture) / max(len(picture), 1):.2f} "
+            f"changed={changed(before, picture):.3f} screen={guest.screen()} agent={agent['phase']} "
+            f"stop_error={state['stop_error']!r}")
+        if state.get("layer_kinds", "") != kinds:
+            kinds = state["layer_kinds"]
+            say(f"         {kinds}")
+        before = picture
+        assert state["running"], f"the guest ended: {state['shutdown_reason']!r} {state['last_error']!r}"
+        if ready(state):
+            return now
+    raise AssertionError(f"not ready after {seconds} s")
+
+
+def wait_ended(guest: Guest, seconds: int) -> dict:
+    end = time.monotonic() + seconds
+    while (state := guest.call("/vm/uefi/status"))["running"]:
+        assert time.monotonic() < end, f"the guest did not end: {state['store_error']!r}"
+        time.sleep(0.2)
+    return state
+
+
+def open_program(guest: Guest, disk: int) -> None:
+    """Starts a container out of the copy and opens the editor of Windows at once. The time counts from
+    the click to the first picture of the window."""
+    start(guest, disk, "agent", True)
+    reply = guest.call("/vm/uefi/launch_app", {"exe": PROGRAM, "label": "Editor"})
+    assert reply.get("ok"), reply
+    connected = 0.0
+    while True:
+        state = guest.call("/vm/uefi/status")
+        agent, now = state["win_agent"], time.monotonic() - guest.begin
+        assert state["running"], f"the container ended: {state['shutdown_reason']!r} {state['last_error']!r}"
+        connected = connected or (now if agent["phase"] == "ready" else 0.0)
+        if agent["mapped_windows"] and agent["frames_decoded"]:
+            break
+        assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
+        assert now < 300, f"no window: phase={agent['phase']} launches={agent['launches_sent']}"
+        time.sleep(0.02)
+    assert state["started_from"] == "copy", f"{state['started_from']} {state['copy_refused']!r}"
+    say(f"first picture of the program after {now:.2f} s, agent connected after {connected:.2f} s, "
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied")
+
+
+def start(guest: Guest, disk: int, network: str, container: bool) -> None:
+    reply = guest.call("/vm/uefi/boot", {
+        "firmware": "vol0:/cranos/OVMF.fd", "disk": f"disk:{disk}", "mem_mib": 4096, "max_ms": 0,
+        "window": True, "background": True, "network": network, "agent": network == "agent",
+        "container": container, "title": "Windows"})
+    assert reply.get("ok"), reply
+    guest.begin = time.monotonic()
+
+
+def wait_quiet(guest: Guest, seconds: int) -> None:
+    """Waits until Windows finished the work after its start: it reads its disk less than 50 times in a second
+    and its processor halts more than 10 times in a second."""
+    last = []
+
+    def quiet(state: dict) -> bool:
+        last.append((time.monotonic(), state["nvme_reads"], state["hlt_count"]))
+        (since, reads, halts), (now, *new) = last[max(len(last) - 4, 0)], last[-1]
+        return len(last) > 3 and new[0] - reads < 50 * (now - since) and new[1] - halts > 10 * (now - since)
+
+    begin = time.monotonic()
+    watch(guest, begin - guest.begin + seconds, lambda state: quiet(state) or time.monotonic() - begin > seconds - 30)
+    say(f"Windows works on for {time.monotonic() - begin:.0f} s, "
+        f"{(last[-1][2] - last[0][2]) / (last[-1][0] - last[0][0] + 1):.0f} halts in a second")
+
+
+def in_container(guest: Guest, disk: int, seconds: int, quiet: int) -> None:
+    """The agent opens instead of the desktop. CranOS stores this Windows and opens a program in two copies."""
+    start(guest, disk, "agent", True)
+    ready = watch(guest, seconds, lambda state: state["win_agent"]["phase"] == "ready")
+    say(f"the agent is ready after {ready:.0f} s")
+    wait_quiet(guest, quiet)
+    guest.call("/vm/uefi/store", {})
+    begin = time.monotonic()
+    state = wait_ended(guest, 60)
+    stored = guest.call("/vm/uefi/stored")
+    say(f"stored after {time.monotonic() - begin:.1f} s: {stored}")
+    assert stored["present"], state["store_error"]
+    for _ in range(2):
+        open_program(guest, disk)
+        end = time.monotonic() + 40
+        watch(guest, 60, lambda state: time.monotonic() > end)
+        guest.call("/vm/uefi/stop", {})
+        wait_ended(guest, 30)
+
+
+def click(guest: Guest, disk: int, seconds: int) -> dict:
+    """Opens the editor like a click on its entry and waits for its first picture. The first click finds no
+    stored Windows, so CranOS prepares one and the program waits."""
+    guest.begin = time.monotonic()
+    reply = guest.call("/vm/uefi/launch_app", {
+        "exe": PROGRAM, "label": "Editor", "disk": f"disk:{disk}", "network": "agent"})
+    assert reply.get("ok"), reply
+    stored, told = 0.0, 0.0
+    while True:
+        state = guest.call("/vm/uefi/status")
+        agent, now = state["win_agent"], time.monotonic() - guest.begin
+        if state["windows"] == "ready":
+            stored = stored or now
+        else:
+            assert state["windows"] in ("nothing", "prepares"), state["windows"]
+        if state["started_from"] == "copy" and agent["mapped_windows"] and agent["frames_decoded"]:
+            break
+        assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
+        assert now < seconds, f"no window: windows={state['windows']!r} phase={agent['phase']}"
+        if now - told > 20:
+            told = now
+            say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halts={state['hlt_count']} clock_reads={state['clock_reads']} "
+                f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
+                f"copy_refused={state['copy_refused']!r} store_error={state['store_error']!r}")
+        # Each look takes time from the processor of Windows.
+        time.sleep(0.02 if stored else 0.5)
+    off = agent["clock_off_ms"]
+    assert off is not None and abs(off) < 1000, f"the clock of Windows is {off} ms off, it was read {state['clock_reads']} times"
+    windows = [one["app"] for one in guest.call("/desktop")["windows"] if one.get("open", True)]
+    assert "guest" not in windows, "the desktop shows the screen of Windows"
+    say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
+    return state | {"picture_s": now}
+
+
+def stored(guest: Guest) -> dict:
+    return guest.call("/vm/uefi/stored")
+
+
+def close_program(guest: Guest) -> None:
+    guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+    end = time.monotonic() + 30
+    while guest.call("/vm/uefi/status")["win_agent"]["mapped_windows"]:
+        assert time.monotonic() < end, "the program did not close"
+        time.sleep(0.2)
+    wait_ended(guest, 120)
+
+
+def wait_second(guest: Guest, seconds: int, done) -> None:
+    """Waits for CranOS. It prepares Windows again without a click, and the early copy stays usable."""
+    begin, told = time.monotonic(), 0.0
+    while not done(state := guest.call("/vm/uefi/status")):
+        now = time.monotonic() - begin
+        assert state["windows"] == "ready", state["windows"]
+        assert now < seconds, f"the second preparation did not come so far: {state['shutdown_reason']!r}"
+        if now - told > 30:
+            told = now
+            say(f"{now:6.1f} s running={state['running']} from={state['started_from']} phase={state['win_agent']['phase']} "
+                f"halts={state['hlt_count']} reads={state['nvme_reads']}")
+        time.sleep(1)
+
+
+def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
+    """A person clicks before Windows is ready. The first copy is early. CranOS replaces it when no program is
+    open. A click ends this work once, and the program opens from the early copy."""
+    early = click(guest, disk, seconds)["picture_s"]
+    assert stored(guest)["quiet"] is False, "the first copy is not early"
+    close_program(guest)
+    working = lambda state: state["running"] and state["started_from"] == "firmware" and state["nvme_reads"] > 2000
+    wait_second(guest, 120, working)
+    again = click(guest, disk, 90)["picture_s"]
+    assert stored(guest)["quiet"] is False and stored(guest)["starts"] == 2, stored(guest)
+    say(f"a click in the second preparation: the program opened from the early copy after {again:.2f} s")
+    close_program(guest)
+    wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
+    times = []
+    for _ in range(2):
+        times.append(click(guest, disk, 90)["picture_s"])
+        close_program(guest)
+    say(f"first picture from the early copy {again:.2f} s, from the quiet copy {times[0]:.2f} s and {times[1]:.2f} s, first click {early:.0f} s")
+    assert max(times) < again / 2, "the quiet copy is not faster"
+    time.sleep(40)
+    assert not guest.call("/vm/uefi/status")["running"], "CranOS prepares Windows again after a quiet copy"
+
+
+def before_power_off(guest: Guest, disk: int, seconds: int) -> None:
+    """Prepares Windows and waits until the quiet copy is on the disk."""
+    click(guest, disk, seconds)
+    close_program(guest)
+    if not stored(guest)["quiet"]:
+        wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
+    begin = time.monotonic()
+    while (copy := stored(guest))["disk"] != "saved":
+        assert time.monotonic() - begin < 300, f"the copy does not reach the disk: {copy['disk']}"
+        time.sleep(0.5)
+    say(f"the copy is on the disk {time.monotonic() - begin:.0f} s later, it has {copy['ram_bytes'] >> 20} MiB of memory "
+        f"and {copy['disk_bytes'] >> 20} MiB of disk blocks")
+    click(guest, disk, 90)
+    close_program(guest)
+    guest.call("/poweroff", {})
+    end = time.monotonic() + 90
+    with contextlib.suppress(OSError):
+        while time.monotonic() < end:
+            guest.call("/health")
+            time.sleep(0.5)
+    assert time.monotonic() < end, "CranOS does not turn the computer off"
+
+
+def after_power_off(guest: Guest, disk: int) -> None:
+    """The first click comes at once. It must not wait for a start of Windows."""
+    assert not stored(guest)["present"], "the RAM has a copy after a power-off"
+    first = click(guest, disk, 90)["picture_s"]
+    close_program(guest)
+    second = click(guest, disk, 90)["picture_s"]
+    close_program(guest)
+    say(f"first picture {first:.2f} s after the first click of this power-on, {second:.2f} s after the second click")
+
+
+def with_programs(guest: Guest, disk: int, seconds: int) -> None:
+    """A person opens a program three times. Windows starts only once and nobody sees its screen."""
+    for _ in range(3):
+        click(guest, disk, seconds)
+        time.sleep(5)
+        guest.call("/input", {"type": "key", "code": "F4", "alt": True})
+        end = time.monotonic() + 30
+        while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:
+            assert time.monotonic() < end, "the program did not close"
+            time.sleep(0.2)
+        begin = time.monotonic()
+        state = wait_ended(guest, 120)
+        say(f"the container ended {time.monotonic() - begin:.0f} s after its last window: {state['shutdown_reason']!r}, "
+            f"windows={state['windows']}")
+        assert state["windows"] == "ready", state["windows"]
+
+
+def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
+    def found(state: dict) -> bool:
+        if state["nvme_reads"] < 2000:
+            return False
+        ready, seen = has_desktop(guest)
+        say(f"         Ctrl+Esc: {seen}")
+        return ready
+
+    start(guest, disk, network, False)
+    ready = watch(guest, seconds, found)
+    say(f"desktop after {ready:.0f} s")
+    end = time.monotonic() + 60
+    watch(guest, seconds + 120, lambda state: time.monotonic() > end)
+
+
+def exercise(port: int, args: argparse.Namespace, heads: Path, again: bool) -> None:
+    guest = Guest(port)
+    guest.call("/config", {"time_zone": "UTC"})
+    disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
+    others = len(packets_of_guest(heads))
+    try:
+        if args.power_off:
+            (after_power_off(guest, disk) if again else before_power_off(guest, disk, args.seconds))
+        elif args.programs:
+            (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
+        elif args.container:
+            in_container(guest, disk, args.seconds, args.quiet)
+        else:
+            with_desktop(guest, disk, args.network, args.seconds)
+    finally:
+        with contextlib.suppress(OSError):
+            guest.call("/vm/uefi/stop", {})
+        say(f"{len(packets_of_guest(heads)) - others} packets of the guest left CranOS")
+        if args.network == "none":
+            # This guest has no card, so the packets come from CranOS. Their kind shows the part that sends.
+            for head in packets_of_guest(heads)[others:]:
+                say(f"packet kind={head[12:14].hex()} protocol={head[23]} ports={head[34:38].hex()}")
+    assert len(packets_of_guest(heads)) == others, "a packet of the guest left CranOS"
+
+
+def panic(log: Path) -> list[str]:
+    """The place in the source of CranOS and the reason, when CranOS ended by a fault."""
+    lines = log.read_text(errors="replace").splitlines() if log.exists() else []
+    at = next((i for i, line in enumerate(lines) if "CRANOS RUST PANIC" in line), len(lines))
+    return lines[at:at + 4]
+
+
+def run(args: argparse.Namespace) -> None:
+    # A stopped test removes its folder too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # The folder has the log of CranOS, so it is in the RAM and goes away with the test.
+    with tempfile.TemporaryDirectory(prefix="cranos-windows-", dir=RAM) as folder:
+        tmp = Path(folder)
+        esp, data = tmp / "esp.img", tmp / "data.img"
+        try:
+            build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
+            files = {"cranos_root/cranos/OVMF.fd": args.ovmf}
+            if args.power_off:
+                files["cranos_root/cranos/snapshots.img"] = store = tmp / "store.img"
+                with open(store, "wb") as file:
+                    for _ in range(args.store):
+                        file.write(b"\1" * (1 << 20))
+            build_ext4_with_files(data, files)
+            (tmp / "store.img").unlink(missing_ok=True)
+            for again in (False, True)[:1 + args.power_off]:
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4, keep_variables=True,
+                      exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
+                      extra_devices=[*dump_device(tmp / "heads.pcap"),
+                                     "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
+                                     "-device", "nvme,drive=windows,serial=WINDOWS"])
+                for line in (tmp / "serial.log").read_text(errors="replace").splitlines():
+                    # These lines have numbers and no text of the guest.
+                    if line.startswith(("[vm-snapshot-store]", "[store-key]")):
+                        say(line)
+        except AssertionError as err:
+            say(f"FAIL {err}")
+            raise
+        except Exception as err:
+            # Another error can hold a text of the guest.
+            places = [f"{Path(at.filename).name}:{at.lineno}" for at in traceback.extract_tb(err.__traceback__)]
+            say(f"FAIL {type(err).__name__} at {' '.join(places)}")
+            for line in panic(tmp / "serial.log"):
+                say(line)
+            raise
+    say("PASS")
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--efi", required=True, type=Path)
+    args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
+    args.add_argument("--disk", required=True, type=Path, help="a disk image with an installed Windows")
+    args.add_argument("--network", choices=("none", "agent"), default="none")
+    args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
+    args.add_argument("--programs", action="store_true", help="open a program like a person does")
+    args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
+    args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
+    args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
+    args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
+    args.add_argument("--seconds", type=int, default=1500)
+    args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
+    args = args.parse_args()
+    if os.environ.get(MARK):
+        return run(args)
+    # The log of CranOS can hold the title of a window, so only the lines of `say` leave this process.
+    lines = subprocess.Popen([sys.executable, "-u", "-B", *sys.argv], env={**os.environ, MARK: "1"},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    signal.signal(signal.SIGTERM, lambda *_: lines.terminate())
+    for line in lines.stdout:
+        if line.startswith(f"{MARK} "):
+            print(line[len(MARK) + 1:], end="", flush=True)
+    sys.exit(lines.wait())
+
+
+if __name__ == "__main__":
+    main()

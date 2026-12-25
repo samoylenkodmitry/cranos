@@ -150,6 +150,8 @@ pub enum ConfigChange {
     /// `None` goes back to the zone that the system finds on the disks at its next start.
     SetZone(Option<Zone>),
     SetClock(ClockStyle),
+    /// Time servers on or off.
+    SetNetworkTime(bool),
     /// An empty list goes back to the layouts that the system finds on the disks at its next start.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
@@ -266,6 +268,7 @@ where
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
     crate::keyboard::apply();
+    crate::prepare::look_again();
     Ok(saved)
 }
 
@@ -319,6 +322,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::MoveInDock { app, onto } => cfg.dock.move_to(&app, &onto),
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
+            ConfigChange::SetNetworkTime(on) => cfg.set_network_time(on),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
         }
@@ -448,12 +452,13 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
         Some(idx) if idx >= next.len() => return Err("container index out of range".into()),
         Some(idx) => {
             cranos_runtime::linux_app::replace_entry(&mut next, idx, entry);
-            // Focus and file delivery find the running guest by its index. Only the display label
-            // can change while a guest uses the row. A new home also changes the other rows of the
-            // group.
+            // Focus and file delivery find the running guest by its index. Only the display label and
+            // the switch for the memory can change while a guest uses the row, see
+            // [`live_window::keeps_memory`]. A new home also changes the other rows of the group.
             for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
                 let mut old = old.clone();
                 old.label.clone_from(&new.label);
+                old.keep_memory = new.keep_memory;
                 if old != *new && live_window::is_in_use(i) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",
@@ -461,7 +466,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
                 }
             }
         }
-        None => next.push(entry),
+        None => cranos_runtime::linux_app::add_entry(&mut next, entry),
     }
     let next = live_window::save_catalog_edit(next, None)?;
     if let Some(index) = index {
@@ -478,11 +483,21 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
 /// Records a package install. A new entry goes to `/esp/EFI/cranos/LINUX.CFG` and the live catalog.
 pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> {
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    let (image, program) = (String::from(entry.image()), String::from(entry.program()));
     let result = register_install(&mut next, entry);
     if matches!(result, InstalledEntry::Added(_)) {
         live_window::save_catalog_edit(next, None)?;
     }
+    note_installed(&image, &program);
     Ok(result)
+}
+
+/// The person wants this program, so CranOS can start it before the first click.
+fn note_installed(image: &str, program: &str) {
+    let catalog = live_window::catalog();
+    if let Some(entry) = catalog.iter().find(|entry| entry.image() == image && entry.program() == program) {
+        crate::prepare::note_installed(entry);
+    }
 }
 
 /// Records a package installed into an existing container, promoting an unshared container to
@@ -516,6 +531,7 @@ pub fn register_installed_in_container(
         })?;
         crate::app_registry::refresh();
     }
+    note_installed(&target.image, program);
     Ok(added)
 }
 
@@ -620,6 +636,7 @@ pub fn status_json() -> String {
                 "vfs_ro": entry.vfs_ro,
                 "allow_grants": entry.allow_grants,
                 "clipboard_policy": entry.clipboard_policy.as_str(),
+                "keep_memory": entry.keep_memory,
                 "share_group": entry.share_group,
                 "mounts": entry.mounts.iter().map(|m| serde_json::json!({
                     "alias": m.alias,
@@ -726,6 +743,7 @@ pub fn status_json() -> String {
             "zone": cfg.time.zone.map(Zone::name),
             "found": crate::local_time::found_zone().map(Zone::name),
             "clock": cfg.time.clock.as_str(),
+            "network": cfg.time.network,
         },
         "keyboard": {
             "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
@@ -771,6 +789,7 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "dock"
                 | "time_zone"
                 | "clock"
+                | "network_time"
                 | "keyboard_layouts"
         ) {
             return Err(format!("unknown config field: {key}"));
@@ -863,6 +882,9 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("clock") {
             let name = v.as_str().ok_or("invalid clock")?;
             cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
+        }
+        if let Some(v) = obj.get("network_time") {
+            cfg.set_network_time(v.as_bool().ok_or("invalid network_time")?);
         }
         if let Some(v) = obj.get("keyboard_layouts") {
             cfg.set_keyboard_layouts(match v.as_str() {
@@ -1048,6 +1070,10 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 None => existing.as_ref().map_or(0, |e| e.vcpus),
                 Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
             };
+            let keep_memory = match obj.get("keep_memory") {
+                Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
+                None => existing.as_ref().is_none_or(|e| e.keep_memory),
+            };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
@@ -1070,7 +1096,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
-            .map(|e| e.with_clipboard_policy(clipboard_policy))
+            .map(|e| e.with_clipboard_policy(clipboard_policy).with_keep_memory(keep_memory))
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;

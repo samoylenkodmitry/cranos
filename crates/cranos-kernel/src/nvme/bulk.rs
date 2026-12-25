@@ -236,6 +236,11 @@ impl NvmeController {
     }
 }
 
+/// Returns true while the drive can still do a write of the second queue that nobody waits for.
+pub fn has_lost_write(disk: OpenDisk) -> Result<bool> {
+    Ok(locate(disk.index, 0, 0)?.0.bulk.commands.iter().any(Command::is_lost_write))
+}
+
 /// One user of the second queue. A controller with one queue does its requests one after the other.
 ///
 /// Only the desktop core uses it. A [`Piece`] can go to another core.

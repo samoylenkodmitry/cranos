@@ -51,6 +51,7 @@ static int old_desktop;
 static CranosPresentV2 shown[16];
 static unsigned shown_count;
 static uint64_t surface_flags;
+static uint64_t desktop_scale = SCALE_ONE;
 
 static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
     unsigned at = 0;
@@ -91,6 +92,8 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
         shown[shown_count++] = *(const CranosPresentV2 *)ptr;
     if (op == HC_SURFACE_META)
         surface_flags = ptr;
+    if (op == HC_CLOCK)
+        return dims == CLOCK_ASKS_SCALE ? desktop_scale : 0;
     return 0;
 }
 
@@ -284,9 +287,8 @@ static void check_direct(void) {
 
 static struct wl_resource *wm;
 
-static struct surface_state *popup_at(struct wl_resource *parent, struct wl_resource *positioner,
-                                      int32_t x, int32_t y, int32_t w, int32_t h) {
-    struct surface_state *s = surface();
+static void open_popup(struct surface_state *s, struct wl_resource *parent, struct wl_resource *positioner,
+                       int32_t x, int32_t y, int32_t w, int32_t h) {
     wm_base_get_xdg_surface(client, wm, 0, s->resource);
     xdg_surface_get_popup(client, s->xdg_surface, 0, parent, positioner);
     surface_commit(client, s->resource);
@@ -298,6 +300,12 @@ static struct surface_state *popup_at(struct wl_resource *parent, struct wl_reso
     assert((int32_t)msg[2] == x && (int32_t)msg[3] == y);
     assert((int32_t)msg[4] == w && (int32_t)msg[5] == h);
     assert(msg[6] == wl_resource_get_id(s->xdg_surface) && (msg[7] & 0xffff) == XDG_SURFACE_CONFIGURE);
+}
+
+static struct surface_state *popup_at(struct wl_resource *parent, struct wl_resource *positioner,
+                                      int32_t x, int32_t y, int32_t w, int32_t h) {
+    struct surface_state *s = surface();
+    open_popup(s, parent, positioner, x, y, w, h);
     return s;
 }
 
@@ -345,6 +353,25 @@ static void check_popup(void) {
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X);
     struct surface_state *child = popup_at(menu->xdg_surface, p, -17, 22, 200, 100);
     assert(child->popup_x == 396 && child->popup_y == 89);
+    // GTK 4 closes a menu that moves and opens it again on the same surface.
+    popup_grab(client, child->xdg_popup, NULL, 0);
+    child->mapped = 1;
+    wl_resource_destroy(child->xdg_popup);
+    wl_resource_destroy(child->xdg_surface);
+    commit(child, NULL);
+    assert(!child->mapped && !child->popup_grab);
+    open_popup(child, menu->xdg_surface, p, -17, 22, 200, 100);
+    // A menu can also lose its picture and keep its role.
+    child->mapped = 1;
+    commit(child, NULL);
+    assert(!child->mapped && child->xdg_popup);
+    wl_client_flush(client);
+    uint32_t msg[9];
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) < 0);
+    surface_commit(client, child->resource);
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) == (ssize_t)sizeof(msg));
+    assert(msg[0] == wl_resource_get_id(child->xdg_popup) && msg[6] == wl_resource_get_id(child->xdg_surface));
     dismiss(child);
     dismiss(menu);
     assert(srv.canvas[69 * srv.width + 414] != 0xff123456);
@@ -358,6 +385,20 @@ static void check_popup(void) {
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 482, 200, 100));
+    // The desktop is larger than the canvas. The menu can leave its window and stays on the desktop.
+    wl_list_init(&srv.outputs);
+    root->v2_mapped = 1;
+    root->local_win_id = 9;
+    const uint64_t work = 1000 | 700 << 16, top = CRANOS_PLACE_ZERO + 50;
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO + 300ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == 300 && root->place_y == 50 && screen_size(&srv, 0) == 1000 && screen_size(&srv, 1) == 700);
+    dismiss(popup_at(root->xdg_surface, p, 500, 482, 200, 100));
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (CRANOS_PLACE_ZERO - 400ULL) << 24 | top, 9, 0, 0, work);
+    assert(root->place_x == -400);
+    dismiss(popup_at(root->xdg_surface, p, 593, 482, 200, 100));
+    root->v2_mapped = 0;
+    root->local_win_id = 0;
+    srv.work_w = srv.work_h = 0;
     positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
                                               XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
     dismiss(popup_at(root->xdg_surface, p, 430, 592, 200, 33));
@@ -848,7 +889,8 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     srv.hypercall = prev_hc;
 }
 
-/* Reads one configure event of `top` and returns its states as bits. */
+/* Reads one configure event of `top` and returns its states as bits. The program always learns that it
+ * draws no edge and no shadow. */
 static uint32_t configured(struct wl_resource *top) {
     uint32_t msg[64], states = 0;
     wl_client_flush(client);
@@ -856,7 +898,75 @@ static uint32_t configured(struct wl_resource *top) {
     assert(msg[0] == wl_resource_get_id(top) && (msg[1] & 0xffff) == XDG_TOPLEVEL_CONFIGURE);
     for (uint32_t i = 0; i < msg[4] / 4; ++i)
         states |= 1U << msg[5 + i];
-    return states;
+    const uint32_t sides = 1U << XDG_TOPLEVEL_STATE_TILED_LEFT | 1U << XDG_TOPLEVEL_STATE_TILED_RIGHT |
+                           1U << XDG_TOPLEVEL_STATE_TILED_TOP | 1U << XDG_TOPLEVEL_STATE_TILED_BOTTOM;
+    assert((states & sides) == sides);
+    return states & ~sides;
+}
+
+/* Reads one event with one number. Returns the object of the event. */
+static struct wl_resource *answered(uint32_t number) {
+    uint32_t msg[4];
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) == 12);
+    assert(msg[1] == 12u << 16 && msg[2] == number);
+    return wl_client_get_object(client, msg[0]);
+}
+
+/* The desktop draws the title bar of each program, also when the program asks for its own one. */
+static void check_title_bars(void) {
+    const uint32_t desktop = ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
+    drain_wire();
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    xdg_deco_mgr_get_toplevel_decoration(client, NULL, 0, s->xdg_toplevel);
+    struct wl_resource *bar = answered(desktop);
+    xdg_deco_impl.set_mode(client, bar, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    assert(answered(desktop) == bar);
+    xdg_deco_impl.unset_mode(client, bar);
+    assert(answered(desktop) == bar);
+    wl_resource_destroy(bar);
+    drain_wire();
+
+    bind_kde_decoration_mgr(client, &srv, 1, 0);
+    struct wl_resource *manager = answered(KDE_DECORATION_SERVER);
+    kde_decoration_manager_impl.create(client, manager, 0, s->resource);
+    bar = answered(KDE_DECORATION_SERVER);
+    assert(bar != manager);
+    kde_decoration_impl.request_mode(client, bar, 1);
+    assert(answered(KDE_DECORATION_SERVER) == bar);
+    wl_resource_destroy(bar);
+    wl_resource_destroy(manager);
+    drain_wire();
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    puts("PASS the desktop draws the title bar of each program");
+}
+
+/* GTK 4 can close a window and open it again on the same surface. It then waits for a first size again. */
+static void check_window_comes_back(void) {
+    int prev_v2 = srv.wm_v2;
+    srv.wm_v2 = 1;
+    drain_wire();
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    surface_commit(client, s->resource);
+    (void)configured(s->xdg_toplevel);
+    s->target_w = 500;
+    wl_resource_destroy(s->xdg_toplevel);
+    surface_commit(client, s->resource);
+    drain_wire();
+    xdg_surface_get_toplevel(client, s->xdg_surface, 0);
+    surface_commit(client, s->resource);
+    (void)configured(s->xdg_toplevel);
+    assert(!s->target_w);
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    puts("PASS a window that comes back gets a first size");
 }
 
 static void check_v2_title_bar_buttons(void) {
@@ -1209,8 +1319,176 @@ static void check_restored_windows(struct wl_resource *picture) {
     puts("PASS a program from saved memory comes back with each window once");
 }
 
+static void request(int to, const uint32_t *words, size_t count, int fd) {
+    struct iovec text = {(void *)words, count * sizeof *words};
+    union { struct cmsghdr head; char room[CMSG_SPACE(sizeof fd)]; } extra = {0};
+    struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1};
+    if (fd >= 0) {
+        message.msg_control = &extra;
+        message.msg_controllen = sizeof extra;
+        extra.head = (struct cmsghdr){
+            .cmsg_len = CMSG_LEN(sizeof fd), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+        memcpy(CMSG_DATA(&extra.head), &fd, sizeof fd);
+    }
+    assert(sendmsg(to, &message, 0) == (ssize_t)text.iov_len);
+}
+
+/* A program on a large screen sends a picture through shared memory. The desktop takes 3840 x 2160. A
+ * program with whole scales can send more. */
+static void check_large_picture(void) {
+    enum { W = MAX_BUFFER_W, H = MAX_BUFFER_H, DISPLAY = 1, REGISTRY, SHM, POOL, FITS, TOO_WIDE };
+    const uint32_t bytes = W * H * 4, color = 0x00336699, format = WL_SHM_FORMAT_XRGB8888;
+    struct wl_display *display = wl_display_create();
+    assert(display && !wl_display_init_shm(display));
+    int pair[2], memory = memfd_create("picture", MFD_CLOEXEC);
+    assert(memory >= 0 && !ftruncate(memory, bytes));
+    assert(pwrite(memory, &color, sizeof color, bytes - sizeof color) == sizeof color);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct wl_client *program = wl_client_create(display, pair[0]);
+    struct wl_event_loop *events = wl_display_get_event_loop(display);
+    assert(program);
+
+    // The only global of this display is `wl_shm`. Its number is the first word of the answer.
+    request(pair[1], (uint32_t[]){DISPLAY, 12u << 16 | 1, REGISTRY}, 3, -1);
+    assert(!wl_event_loop_dispatch(events, 100));
+    wl_client_flush(program);
+    uint32_t global[16];
+    assert(recv(pair[1], global, sizeof global, 0) > 12 && global[0] == REGISTRY);
+    uint32_t bind[8] = {REGISTRY, 32u << 16, global[2], 7, 0, 0, 1, SHM};
+    memcpy(&bind[4], "wl_shm", 7);
+    request(pair[1], bind, 8, -1);
+    request(pair[1], (uint32_t[]){SHM, 16u << 16, POOL, bytes}, 4, memory);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, FITS, 0, W, H, W * 4, format}, 8, -1);
+    request(pair[1], (uint32_t[]){POOL, 32u << 16, TOO_WIDE, 0, W + 1, 1, W * 4 + 4, format}, 8, -1);
+    // The kernel hands out the bytes behind a file descriptor in a later read.
+    for (int i = 0; i < 10 && !wl_client_get_object(program, TOO_WIDE); ++i)
+        assert(!wl_event_loop_dispatch(events, 100));
+
+    struct surface_state s = {.server = &srv};
+    struct wl_resource *fits = wl_client_get_object(program, FITS);
+    struct wl_resource *too_wide = wl_client_get_object(program, TOO_WIDE);
+    assert(fits && too_wide);
+    assert(!ingest_shm_buffer(&s, wl_shm_buffer_get(fits)));
+    assert(s.buf_w == W && s.buf_h == H && s.pixels[(size_t)W * H - 1] == (0xff000000U | color));
+    assert(ingest_shm_buffer(&s, wl_shm_buffer_get(too_wide)) && s.buf_w == W);
+    free(s.pixels);
+    wl_client_destroy(program);
+    wl_display_destroy(display);
+    close(pair[1]);
+    close(memory);
+    puts("PASS a window of a large screen gets its whole picture");
+}
+
+/* The first number of the last event `code` for `to`. Reads all events. */
+static uint32_t last_event(struct wl_resource *to, uint32_t code) {
+    uint32_t words[256], found = UINT32_MAX;
+    wl_client_flush(client);
+    ssize_t bytes = recv(wire, words, sizeof words, MSG_DONTWAIT);
+    assert(bytes < (ssize_t)sizeof words);
+    for (ssize_t at = 0; at * 4 + 8 <= bytes; at += words[at + 1] >> 18) {
+        if (words[at] == wl_resource_get_id(to) && (words[at + 1] & 0xffff) == code)
+            found = words[at + 2];
+    }
+    return found;
+}
+
+static void move_to_scale(struct surface_state *s, uint64_t scale) {
+    desktop_scale = scale;
+    wm_v2_dispatch_event(&srv, (uint64_t)CRANOS_EV_PLACE << 48 | (uint64_t)CRANOS_PLACE_ZERO << 24 |
+                         CRANOS_PLACE_ZERO, s->local_win_id, s->host_token, 1000, 1200ULL << 16 | 1600);
+}
+
+static CranosPresentV2 next_picture(struct surface_state *s, struct wl_resource *buf) {
+    (void)next_answer(s, buf);
+    CranosPresentV2 p = shown[--shown_count];
+    assert(p.logical_buffer_w == 32 && p.logical_buffer_h == 32 && p.geom_w == 32 && p.geom_h == 32);
+    assert(p.stride_bytes == p.raster_w * 4);
+    return p;
+}
+
+/* A desktop with a scale of 1.75 shows a window of 32 x 32 points with 56 x 56 pixels. */
+static void check_scale(void) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    srv.wm_v2 = srv.hypercall = 1;
+    srv.mirror.interval = 0;
+    shown_count = 0;
+    // The left half of a picture of 64 pixels is black.
+    static uint32_t old_pixels[64 * 64];
+    memcpy(old_pixels, pixels, sizeof old_pixels);
+    for (int i = 0; i < 64 * 64; ++i)
+        pixels[i] = i % 64 < 32 ? 0 : 0x00ffffff;
+
+    struct wl_resource *manager = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, 1, 0);
+    struct wl_resource *viewporter = wl_resource_create(client, &wp_viewporter_interface, 1, 0);
+    struct surface_state *s = toplevel_surface("Sharp", "org.example.sharp");
+    struct surface_state *whole = toplevel_surface("Whole", "org.example.whole");
+    struct surface_state *plain = toplevel_surface("Plain", "org.example.plain");
+    struct wl_resource *small = sized_buffer(32, 32), *dense = sized_buffer(56, 56);
+    struct wl_resource *twice = sized_buffer(64, 64);
+
+    // An older desktop answers with the time.
+    desktop_scale = 1790000000;
+    drain_wire();
+    fractional_get(client, manager, 0, s->resource);
+    assert(s->fractional && srv.scale == SCALE_ONE && last_event(s->fractional, 0) == SCALE_ONE);
+    bind_output(client, &srv, 3, 0);
+    struct seat_resource *out = wl_container_of(srv.outputs.next, out, link);
+    assert(last_event(out->res, WL_OUTPUT_SCALE) == 1);
+    CranosPresentV2 p = next_picture(s, small);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)s->pixels);
+    assert(last_event(s->resource, WL_SURFACE_ENTER) == wl_resource_get_id(out->res));
+
+    // The window moves to a desktop with 1.75. The program learns it and draws again.
+    move_to_scale(s, 210);
+    assert(srv.scale == 210 && last_event(s->fractional, 0) == 210);
+    move_to_scale(s, 210);
+    assert(last_event(s->fractional, 0) == UINT32_MAX);
+    bind_output(client, &srv, 3, 0);
+    out = wl_container_of(srv.outputs.next, out, link);
+    assert(last_event(out->res, WL_OUTPUT_SCALE) == 2);
+    viewporter_get_viewport(client, viewporter, 0, s->resource);
+    viewport_set_destination(client, s->viewport, 32, 32);
+    p = next_picture(s, dense);
+    assert(p.raster_w == 56 && p.raster_h == 56 && p.pixels_gva == (uintptr_t)s->pixels);
+
+    // A program with whole numbers draws 64 pixels. The desktop gets 56 with the same parts.
+    surface_set_buffer_scale(client, whole->resource, 2);
+    p = next_picture(whole, twice);
+    assert(p.raster_w == 56 && p.raster_h == 56 && p.pixels_gva == (uintptr_t)whole->win_pixels);
+    for (int y = 0; y < 56; ++y)
+        assert(whole->win_pixels[y * 56 + 27] == 0xff000000U && whole->win_pixels[y * 56 + 28] == 0xffffffffU);
+
+    // A program that knows no scale keeps its picture. The desktop enlarges it.
+    p = next_picture(plain, small);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)plain->pixels);
+
+    // Back on the first desktop, an old picture gets the size of this desktop until the program draws.
+    move_to_scale(s, SCALE_ONE);
+    assert(last_event(s->fractional, 0) == SCALE_ONE);
+    p = next_picture(s, dense);
+    assert(p.raster_w == 32 && p.pixels_gva == (uintptr_t)s->win_pixels);
+
+    memcpy(pixels, old_pixels, sizeof old_pixels);
+    srv.work_w = srv.work_h = 0;
+    struct surface_state *all[] = {s, whole, plain};
+    for (int i = 0; i < 3; ++i) {
+        wl_resource_destroy(all[i]->xdg_toplevel);
+        wl_resource_destroy(all[i]->resource);
+    }
+    drain_wire();
+    shown_count = 0;
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a program learns the scale of the desktop and its picture has the pixels of the screen");
+}
+
 int main(void) {
+    srv.scale = SCALE_ONE;
+    wl_list_init(&srv.outputs);
     check_output_retirement();
+    check_large_picture();
     check_readback();
     check_direct();
     check_probe();
@@ -1328,9 +1606,12 @@ int main(void) {
 
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
+    check_title_bars();
     check_v2_title_bar_buttons();
+    check_window_comes_back();
     check_v2_fullscreen();
     check_v2_size_answers();
+    check_scale();
     check_restored_windows(second);
     check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);

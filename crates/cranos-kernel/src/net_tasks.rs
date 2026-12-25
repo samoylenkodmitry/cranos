@@ -12,8 +12,8 @@ use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Ver
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
-    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, tools, ui::UiShared,
-    ui_kit, web,
+    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, system_config, tools,
+    ui::UiShared, ui_kit, web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
@@ -52,6 +52,7 @@ enum HttpJobOutcome {
         hits: Vec<app_installer::PackageSearchHit>,
         errors: Vec<String>,
     },
+    Json(Result<String, String>),
 }
 
 enum SntpOutcome {
@@ -169,6 +170,15 @@ impl NetTasks {
                 "application/json",
                 b"{\"ok\":false,\"error\":\"too many concurrent network requests\"}\n",
             );
+        }
+    }
+
+    /// Runs a long request while the desktop goes on. The answer is a JSON text.
+    pub fn spawn_http(&mut self, conn_idx: usize, job: impl Future<Output = Result<String, String>> + 'static) {
+        let Some(token) = net::http_conn_token(conn_idx) else { return };
+        if self.http_jobs.spawn((conn_idx, token), async move { HttpJobOutcome::Json(job.await) }).is_err() {
+            let body = b"{\"ok\":false,\"error\":\"too many requests run now\"}\n";
+            net::finish_http_response_for(conn_idx, token, "503 Service Unavailable", "application/json", body);
         }
     }
 
@@ -292,6 +302,10 @@ impl NetTasks {
 
         for ((conn_idx, token), outcome) in self.http_jobs.poll_all() {
             match outcome {
+                HttpJobOutcome::Json(result) => {
+                    let body = result.unwrap_or_else(|why| format!("{{\"ok\":false,\"error\":{why:?}}}\n"));
+                    net::finish_http_response_for(conn_idx, token, "200 OK", "application/json", body.as_bytes());
+                }
                 HttpJobOutcome::WebSearch { query, result } => {
                     let (status, body) = match result {
                         Ok((results, note)) => {
@@ -377,7 +391,8 @@ impl NetTasks {
                     let clk = local_time::clock_text();
                     {
                         let mut s = shared.borrow_mut();
-                        if s.desktop.clock_text != clk {
+                        // The settings show the time of the last answer.
+                        if s.desktop.clock_text != clk || s.desktop.is_visible(desktop::AppId::Triage) {
                             s.desktop.clock_text = clk;
                             s.notify();
                         }
@@ -415,7 +430,11 @@ impl NetTasks {
                 }
             }
         }
-        let disabled = self.sntp_cfg.as_ref().is_some_and(Vec::is_empty);
+        let no_servers = self.sntp_cfg.as_ref().is_some_and(Vec::is_empty);
+        if no_servers {
+            local_time::set_no_servers();
+        }
+        let disabled = no_servers || !system_config::time().network;
         let now = cpu::now_nanos();
         let iface_rev = net::interfaces_revision();
         if self

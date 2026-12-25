@@ -1018,23 +1018,23 @@ pub fn capture_window(
                     let Some(cropped) = frame.crop_visible_geometry() else {
                         return Err(BridgeStatus::Invalid);
                     };
-                    let expected = cropped.len();
+                    let expected = cropped.pixels.len();
                     if expected == 0 || expected > MAX_SNAPSHOT_BYTES {
                         return Err(BridgeStatus::Invalid);
                     }
                     if expected > dst_cap {
                         return Err(BridgeStatus::BufferTooSmall);
                     }
-                    if !write_chunk(0, &cropped) {
+                    if !write_chunk(0, &cropped.pixels) {
                         return Err(BridgeStatus::Invalid);
                     }
                     let mut st = BRIDGE.lock();
                     st.snapshots_served = st.snapshots_served.wrapping_add(1);
                     Ok(CapturedFrameMeta {
                         content_seq: frame.commit_seq,
-                        width: frame.geom_w,
-                        height: frame.geom_h,
-                        stride_bytes: frame.geom_w * 4,
+                        width: cropped.width,
+                        height: cropped.height,
+                        stride_bytes: cropped.width * 4,
                         pixel_format: DesktopPixelFormat::Rgbx8,
                         cursor_in_video: false,
                         byte_len: expected,

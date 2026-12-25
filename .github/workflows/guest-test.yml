@@ -65,7 +65,7 @@ jobs:
         if: steps.find.outputs.run == ''
         id: toolchain
         run: |
-          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi,x86_64-pc-windows-gnu
           sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
           echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
           lock=$(python3 .github/scripts/cargo-cache.py --key)
@@ -81,10 +81,19 @@ jobs:
             ~/.cargo/registry/src
             target/release/build
             target/x86_64-cranos/release/build
+      # The job "guest-kernel" of cranos.yml fills this cache on main. Without it, build.sh compiles the kernel.
+      - name: Reuse the kernel of the guests
+        if: steps.find.outputs.run == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          path: dist/guest-kernel
       - name: Build the EFI
         if: steps.find.outputs.run == ''
         run: |
-          bash .github/scripts/install-ubuntu.sh libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
+          kernel="$PWD/dist/guest-kernel/bzImage"
+          if [ -s "$kernel" ]; then export CRANOS_GUEST_KERNEL="$kernel"; fi
+          bash .github/scripts/install-ubuntu.sh gcc-mingw-w64-x86-64-win32 flex bison bc libelf-dev libssl-dev kmod libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev libglib2.0-dev libasound2-dev
           bash scripts/build.sh
       - if: steps.find.outputs.run == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -184,13 +193,19 @@ jobs:
       - name: Install QEMU and the libraries of the test programs
         if: steps.cpu.outputs.amd == 'yes'
         run: |
-          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf cpio kmod zstd e2fsprogs dosfstools ntfs-3g \
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf x11-apps cpio kmod zstd e2fsprogs dosfstools ntfs-3g \
             exfatprogs btrfs-progs xfsprogs libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libx11-dev \
-            libxtst-dev libxdamage-dev libvulkan-dev libdbus-1-dev libpng-dev
+            libxtst-dev libxdamage-dev libvulkan-dev libdbus-1-dev libpng-dev libglib2.0-dev libasound2-dev
           test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
           release=$(ls guest/modules)
           sudo cp -r "guest/modules/$release" /usr/lib/modules/
           bash scripts/linux_app/render_initrd.sh "$release" "$PWD/guest/CRANOSBL.CPO"
+      - name: Install the compiler of the small UEFI guests
+        if: steps.cpu.outputs.amd == 'yes' && (contains(inputs.test, 'uefi') || contains(inputs.test, 'windows') || contains(inputs.test, 'memory'))
+        run: |
+          rustup toolchain install nightly --profile minimal --target x86_64-unknown-uefi
+          # A test fills an NTFS volume in a name space of its own.
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the test
         if: steps.cpu.outputs.amd == 'yes'
         shell: bash

@@ -283,7 +283,7 @@ impl GpuHal for TuringGpuHal {
     fn submit(&self, first_qmd_va: u64) -> Result<(u64, u32), String> {
         nvgpu_exec::with_compute(|st| {
             let (sem_va, payload) = st.next_compute_sem();
-            st.submit_qmd_chain_async(first_qmd_va);
+            st.submit_qmd_chain_async(first_qmd_va)?;
             Ok((sem_va, payload))
         })
     }

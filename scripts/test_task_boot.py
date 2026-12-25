@@ -158,10 +158,13 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, first_devices=(), extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, remote_screen=None):
+          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, remote_screen=None,
+          keep_variables=False):
+    """`keep_variables`: the firmware of this start has the variables of the last one."""
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
-    shutil.copyfile(template, variables)
+    if not (keep_variables and variables.exists()):
+        shutil.copyfile(template, variables)
     log = tmp / "serial.log"
     log.write_text("")
     with socket.socket() as sock:
@@ -183,7 +186,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.
-        # The secondary CPU spins while the bootstrap CPU sleeps. Under
+        # A second CPU looks for work in a loop before it sleeps. Under
         # instruction counting that can cost more than 90 host seconds
         # per guest second before a DHCP retry. Let QEMU advance to the
         # next timer when the guest halts. Regular TCG and KVM keep SMP.
@@ -595,6 +598,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         # requests must surface failure without publishing an ELF or hanging.
         def vm(**args):
             return request("/tool", {"name": "vm_exec", "args": args})["result"]
+        def failed(build_id):
+            """CranOS has a Linux kernel. The job ends when it finds no start files on the disk."""
+            end = time.monotonic() + 10
+            while not (status := vm(action="status", build_id=build_id)).startswith("error:"):
+                assert time.monotonic() < end, status
+                time.sleep(0.05)
         assert vm(cmd="true").startswith("error:")
         svm_ready = request("/vm/status")["ready_for_vmrun"]
         expected_linux = "available" if svm_ready else "unsupported"
@@ -639,12 +648,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             raise AssertionError("Expected HTTP 400 from stale elf_run_build")
         ticket = vm(action="start", cmd="true")
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
-        assert vm(action="status", build_id=build_id).startswith("error:")
+        failed(build_id)
         # A failed launch must retire its surface even before the first frame.
         ticket = vm(action="window")
         assert "surface_id=" in ticket, ticket
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
-        assert vm(action="status", build_id=build_id).startswith("error:")
+        failed(build_id)
         assert not request("/vm/window")["active"]
         assert request("/vm/status")["vm_arena_used_bytes"] == 0
         assert not next(w for w in request("/desktop")["windows"] if w["app"] == "guest")["open"]

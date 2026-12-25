@@ -33,6 +33,7 @@ use crate::desktop::{
     AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
 };
 use crate::llm_session::SessionPhase;
+use crate::svm_uefi::windows_base::State;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
@@ -723,7 +724,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
         windows.push(command.checked(is_front(id)).into());
     }
     for guest in crate::live_window::common_guests() {
-        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         let command = Command::new(guest.label, act(shared, show));
         windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }
@@ -758,9 +759,6 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     let surface = info.binding.surface;
     let mode = if info.saved { "Saved" } else { "Temporary" };
     let mut detail = format!("{}, {mode}", info.label);
-    if info.client_decorations {
-        detail.push_str(", borderless");
-    }
     if info.active_windows > 1 {
         detail.push_str(&format!(", {} windows", info.active_windows));
     }
@@ -798,11 +796,10 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
         let relaunch = act(shared, relaunch);
         items.push(Command::new("Relaunch App", relaunch).tag("menu:relaunch").into());
     }
-    if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {
-        let open = crate::win_agent_host::recovery_desktop_active();
-        let label = if open { "Return to App Windows" } else { "Open Recovery Desktop" };
-        let run = act(shared, UiAction::SetWinRecoveryDesktop(!open));
-        items.push(Command::new(label, run).tag("menu:recovery").into());
+    // The settings of the container open this view.
+    if crate::win_agent_host::recovery_desktop_active() {
+        let back = act(shared, UiAction::SetWinRecoveryDesktop(false));
+        items.push(Command::new("Return to App Windows", back).tag("menu:recovery").into());
     }
     let all = act(shared, UiAction::ShowContainers { dock: false });
     items.push(Command::new("All Containers…", all).tag("menu:containers").into());
@@ -1676,7 +1673,11 @@ fn WaitingApps(shared: &Shared, waiting: Vec<(cranos_runtime::win_lifecycle::Run
         ColumnSpec::default(),
         move || {
             let p = palette();
-            Label("Waiting for Windows".into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
+            let title = match crate::svm_uefi::windows_base::state() {
+                State::Ready => "Opening",
+                _ => "CranOS prepares Windows",
+            };
+            Label(title.into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
             for (run, label) in &waiting {
                 let cancel = Rc::new(act(&shared, UiAction::CancelWindowsLaunch(*run)));
                 let label = label.clone();

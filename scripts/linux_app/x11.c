@@ -6,6 +6,7 @@
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -35,7 +36,6 @@ static int is_app_window(const XWindowAttributes *attr) {
 #include "clipboard_wire.h"
 #include "open_inbox.h"
 #define HC_SURFACE_META 0xc4a00021ULL
-#define SURFACE_META_CSD 1ULL
 // This program takes event 9. The number of windows is exact, also zero.
 #define SURFACE_META_ASKS 8ULL
 static volatile sig_atomic_t g_force_present = 0;
@@ -306,51 +306,24 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
     }
 }
 
-static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
-                                  int *last_csd, unsigned *last_wins) {
+// `front` is the launch of the program in front, or 0.
+static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front) {
     Window r_ret = None, p_ret = None, *children = NULL;
     unsigned nchildren = 0;
     if (!XQueryTree(d, root, &r_ret, &p_ret, &children, &nchildren))
         return;
     unsigned active_wins = 0;
-    int top_csd = 0;
     for (unsigned i = 0; i < nchildren; ++i) {
         XWindowAttributes attr;
-        if (!XGetWindowAttributes(d, children[i], &attr))
-            continue;
-        if (!is_app_window(&attr))
-            continue;
-        int csd = 0;
-        if (a_motif != None) {
-            Atom actual_type = None;
-            int actual_fmt = 0;
-            unsigned long nitems = 0, bytes_after = 0;
-            unsigned char *prop = NULL;
-            if (XGetWindowProperty(d, children[i], a_motif, 0, 5, False,
-                                   AnyPropertyType, &actual_type, &actual_fmt,
-                                   &nitems, &bytes_after, &prop) != Success)
-                continue; // The child can disappear after XGetWindowAttributes.
-            if (prop) {
-                if (actual_fmt == 32 && nitems >= 3) {
-                    const unsigned long *hints = (const unsigned long *)prop;
-                    // MWM_HINTS_DECORATIONS with zero decorations requests a client title.
-                    csd = (hints[0] & 2UL) != 0 && hints[2] == 0UL;
-                }
-                XFree(prop);
-            }
-        }
-        // XQueryTree lists children from bottom to top. A window without
-        // hints must not inherit the decoration policy of a lower window.
-        ++active_wins;
-        top_csd = csd;
+        if (XGetWindowAttributes(d, children[i], &attr) && is_app_window(&attr))
+            ++active_wins;
     }
     if (children)
         XFree(children);
-    if (top_csd != *last_csd || active_wins != *last_wins) {
-        *last_csd = top_csd;
+    if (active_wins != *last_wins || front != *last_front) {
         *last_wins = active_wins;
-        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS | (top_csd ? SURFACE_META_CSD : 0ULL),
-                   (uint64_t)active_wins, 0);
+        *last_front = front;
+        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS, (uint64_t)active_wins, front);
     }
 }
 #endif
@@ -607,8 +580,7 @@ static void place_windows(Display *d, Window root, int w, int h,
         XFree(children);
 }
 
-// Shows the lowest window. A window manager must do this itself, because it
-// decides the order and the keyboard focus of its windows.
+// Asks a window manager for the lowest window. It decides the order and the keyboard focus of its windows.
 static void next_window(Display *d, Window root) {
     Atom type = None;
     int format = 0;
@@ -635,7 +607,7 @@ static void next_window(Display *d, Window root) {
         if (!XGetWindowAttributes(d, children[i], &attr) || !is_app_window(&attr))
             continue;
         XRaiseWindow(d, children[i]);
-        // Without a window manager the keys go to the window below the pointer.
+        // This window manager has no list. The keys can go to the window below the pointer.
         XWarpPointer(d, None, children[i], 0, 0, 0, 0, attr.width / 2, attr.height / 2);
         break;
     }
@@ -667,6 +639,8 @@ static void ask_window_to_close(Display *d, Window w) {
 static int same_program(Display *d, Window a, Window b) {
     return !((a ^ b) & ~((_XPrivDisplay)d)->private4);
 }
+
+#include "x11_front.h"
 
 static int program_takes_close_request(Display *d, Window w, const Window *windows, unsigned long n) {
     for (unsigned long i = 0; i < n; ++i)
@@ -889,6 +863,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     c.has_damage = XDamageQueryExtension(d, &damage_event, &damage_error);
     c.damage = c.has_damage ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
     int started = 0, dirty = 1, moved = 1, resize_present = 0;
+    struct x11_front front;
+    if (!front_open(&front))
+        return 2;
     unsigned idle = 0;
     c.copy = XCreatePixmap(d, root, c.w, c.h, (unsigned)DefaultDepth(d, 0));
     XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
@@ -899,9 +876,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 #ifndef CRANOS_X11_TEST
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);
-    Atom a_motif = XInternAtom(d, "_MOTIF_WM_HINTS", False);
-    int last_meta_csd = -1;
-    unsigned last_meta_wins = 0;
+    unsigned last_meta_wins = UINT_MAX, last_front = 0;
     unsigned meta_ticks = 0;
 #endif
     for (;;) {
@@ -913,7 +888,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             forced = 1;
             dirty = 1;
             // A new session of the desktop learns the windows and the layouts at the next tick.
-            last_meta_csd = -1;
+            last_meta_wins = UINT_MAX;
             meta_ticks = 0;
         }
 #endif
@@ -946,12 +921,14 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         if (moved) {
             moved = 0;
             place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
+            XFlush(d);
         }
+        front_tick(&front, probe_clock() / 1000000);
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
         x11_poll_inbox();
         if ((++meta_ticks % 20u) == 1u) {
-            x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
+            x11_sync_surface_meta(d, root, front.launch, &last_meta_wins, &last_front);
             if (!first_frame)
                 tell_windows(last_meta_wins != 0);
         }
@@ -1047,15 +1024,20 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pending_rh = 0;
                 }
                 if (a < c.w && b < c.h)
-                    XTestFakeMotionEvent(d, 0, (int)a, (int)b, 0);
+                    XTestFakeMotionEvent(front.d, 0, (int)a, (int)b, 0);
                 break;
             case 2:
-                if (a == 272)
-                    XTestFakeButtonEvent(d, 1, pressed = !!b, 0);
+                if (a != 272)
+                    break;
+                pressed = !!b;
+                if (pressed)
+                    front_press(&front, 1);
+                else
+                    XTestFakeButtonEvent(front.d, 1, False, 0);
                 break;
             case 3:
                 if (a < 248)
-                    XTestFakeKeyEvent(d, a + 8, keys[a + 8] = !!b, 0);
+                    front_key(&front, a + 8, keys[a + 8] = !!b);
                 break;
             case CRANOS_EV_KEYBOARD:
                 set_keyboard(d, a, b, layouts);
@@ -1063,8 +1045,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 4:
                 if (a >= 4 && a <= 7 && b <= 32) {
                     for (unsigned i = 0; i < b; ++i) {
-                        XTestFakeButtonEvent(d, a, True, 0);
-                        XTestFakeButtonEvent(d, a, False, 0);
+                        XTestFakeButtonEvent(front.d, a, True, 0);
+                        XTestFakeButtonEvent(front.d, a, False, 0);
                     }
                 }
                 break;
@@ -1077,17 +1059,18 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             case 6:
                 if (!a) {
                     if (pressed)
-                        XTestFakeButtonEvent(d, 1, 0, 0);
+                        XTestFakeButtonEvent(front.d, 1, False, 0);
                     pressed = 0;
                     for (int i = 8; i < 256; ++i)
                         if (keys[i])
-                            XTestFakeKeyEvent(d, i, keys[i] = 0, 0);
+                            front_key(&front, (unsigned)i, keys[i] = 0);
                 }
                 break;
             case 8:
-                if (b)
-                    next_window(d, root);
-                else if (ctl_fifo) {
+                if (b) {
+                    if (!front_next(&front))
+                        next_window(d, root);
+                } else if (ctl_fifo) {
                     int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {
                         char msg[32];
@@ -1100,6 +1083,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     }
                 }
                 break;
+            case CRANOS_EV_SHOW:
+                front_show(&front, b, a);
+                break;
             case 9:
                 if (!a)
                     close_windows(d, root);
@@ -1109,7 +1095,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 }
                 break;
             }
-            XFlush(d);
+            // The next key uses the other connection. The server must know this event before it.
+            XSync(d, False);
+            XFlush(front.d);
             probe_flush(&probe);
         }
     }

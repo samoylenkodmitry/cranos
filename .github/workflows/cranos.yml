@@ -215,12 +215,58 @@ jobs:
           persist-credentials: false
       - name: Build pkgbuilder.img and install a local package without the network
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb x11-xkb-utils xkb-data libx11-data libx11-dev libxtst-dev libxdamage-dev libxrandr2 libasound2-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon pkg-config fakeroot pacman-package-manager makepkg libgl1 libglx-mesa0 libegl1 libegl-mesa0 libglu1-mesa libgl1-mesa-dri libgbm1 mesa-utils librsvg2-bin libglib2.0-bin shared-mime-info zstd libarchive-tools fonts-dejavu-core kmod
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb x11-xkb-utils xkb-data libx11-data libx11-dev libxtst-dev libxdamage-dev libxrandr2 libasound2-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev libglib2.0-dev dbus-daemon pkg-config fakeroot pacman-package-manager makepkg libgl1 libglx-mesa0 libegl1 libegl-mesa0 libglu1-mesa libgl1-mesa-dri libgbm1 mesa-utils librsvg2-bin libglib2.0-bin shared-mime-info zstd libarchive-tools fonts-dejavu-core kmod
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 -B scripts/linux_app/test_builder_install.py
 
-  kernel:
+  # The EFI has this Linux kernel for the storage service and for each Linux program.
+  guest-kernel:
     needs: plan
+    if: needs.plan.outputs.efi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Reuse the kernel of equal sources
+        id: built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          path: dist/guest-kernel
+      - name: Build the kernel
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          bash .github/scripts/install-ubuntu.sh flex bison bc libelf-dev libssl-dev kmod
+          python3 -B scripts/guest_kernel/build.py --out dist/guest-kernel --jobs "$(nproc)"
+      - name: Start it in a virtual machine
+        run: |
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 e2fsprogs cpio libc6-dev
+          test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
+          python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --runs 3
+          python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --invalid
+          python3 -B scripts/guest_kernel/test_late_disks.py --kernel dist/guest-kernel/bzImage
+      # Linux has the license GPL-2.0. It asks for the source at the place of the binary.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kernel-source
+          path: dist/guest-kernel/source
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      # A Mac cannot compile this kernel. Its builds of the EFI take it from here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kernel
+          path: |
+            dist/guest-kernel
+            !dist/guest-kernel/source
+          if-no-files-found: error
+          retention-days: 14
+
+  kernel:
+    needs: [plan, guest-kernel]
     if: needs.plan.outputs.efi == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -236,7 +282,7 @@ jobs:
       - name: Install the kernel toolchain
         id: toolchain
         run: |
-          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi --target x86_64-pc-windows-gnu
           sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
           echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
           lock=$(python3 .github/scripts/cargo-cache.py --key)
@@ -257,8 +303,22 @@ jobs:
             target/release/build
             target/x86_64-cranos/release/build
       - run: python3 scripts/check_kernel_atomics.py --self-test
-      - name: Install the libraries of the guest tools
-        run: bash .github/scripts/install-ubuntu.sh libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev
+      - name: Install the libraries of the guest tools and the linker of the Windows agent
+        run: bash .github/scripts/install-ubuntu.sh gcc-mingw-w64-x86-64-win32 libx11-dev libxtst-dev libxdamage-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvulkan-dev libdbus-1-dev libpng-dev libglib2.0-dev libasound2-dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-kernel
+          path: dist/guest-kernel
+      - name: Give the path of the Linux kernel to each build
+        run: |
+          echo "CRANOS_GUEST_KERNEL=$PWD/dist/guest-kernel/bzImage" >> "$GITHUB_ENV"
+          {
+            echo "cranos.efi and cranos-kernel hold the Linux kernel that the manifest below describes."
+            echo "Its license is GPL-2.0. The source, the configuration and the build script are in the"
+            echo "artifact guest-kernel-source of the same run:"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            cat dist/guest-kernel/manifest.json
+          } > dist/linux-source.txt
       - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
@@ -270,7 +330,7 @@ jobs:
           CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
           bash scripts/build.sh
           sha256sum -c "$RUNNER_TEMP/default.sha256"
-      - name: Verify the embedded kernel and its guest tools
+      - name: Verify the embedded kernel, its guest tools and its Linux kernel
         run: |
           mv target/guest-tools.cpio.gz "$RUNNER_TEMP/guest-tools.cpio.gz"
           python3 -B scripts/linux_app/guest_tools.py target/guest-tools.cpio.gz
@@ -279,20 +339,27 @@ jobs:
           from pathlib import Path
           kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
           tools = Path("target/guest-tools.cpio.gz").read_bytes()
+          linux = Path("dist/guest-kernel/bzImage").read_bytes()
+          agent = Path("target/cranos-win-agent.exe").read_bytes()
           assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
           assert tools and tools in kernel
+          assert linux and linux in kernel
+          assert agent and agent in kernel
           PY
-      # A Mac cannot compile these tools. Its builds of the EFI take them from here.
+      # A Mac cannot compile the guest tools. Its builds of the EFI take them from here.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guest-tools
-          path: target/guest-tools.cpio.gz
+          path: |
+            target/guest-tools.cpio.gz
+            target/cranos-win-agent.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel
           path: |
             dist/cranos.efi
+            dist/linux-source.txt
             target/x86_64-cranos/release/cranos-kernel
           if-no-files-found: error
           retention-days: 1
@@ -393,12 +460,12 @@ jobs:
           "$RUNNER_TEMP/gpu_status"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/wifi/rings.rs -o "$RUNNER_TEMP/wifi_rings"
           "$RUNNER_TEMP/wifi_rings"
-      - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
+      - run: cargo +nightly test --locked -p cranos-llm --test quant_simd_parity --test cancel_inference
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libxrandr2 libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev dbus-daemon fakeroot pacman-package-manager makepkg
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth xwayland libasound2-dev libxtst-dev libxdamage-dev libxrandr2 libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libdbus-1-dev libpng-dev libglib2.0-dev libglib2.0-bin dbus-daemon xdg-desktop-portal xdg-desktop-portal-gtk fakeroot pacman-package-manager makepkg
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
@@ -413,6 +480,8 @@ jobs:
           CRANOS_VR_PORT=9950 xvfb-run -a -s "-screen 0 320x200x24 -extension DAMAGE" "$RUNNER_TEMP/mirror"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_window_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-window"
           xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-window"
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_front_test.c -pthread -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-front"
+          timeout 120 xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-front"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_place_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-place"
           (cd "$RUNNER_TEMP" && xvfb-run -a -s "-screen 0 320x200x24" ./x11-place)
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_keyboard_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-keyboard"
@@ -470,11 +539,16 @@ jobs:
           "$RUNNER_TEMP/test-vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_kept.c -o "$RUNNER_TEMP/test-vfs-kept"
           "$RUNNER_TEMP/test-vfs-kept"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_layers.c -o "$RUNNER_TEMP/test-vfs-layers"
+          sudo "$RUNNER_TEMP/test-vfs-layers"
+          python3 -m py_compile scripts/test_prepared_home_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_guest_tools.c -o "$RUNNER_TEMP/test-guest-tools"
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
           python3 -m py_compile scripts/test_linux_base_boot.py scripts/test_base_template_boot.py
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          cc -O2 -static -Wall -Wextra -Werror scripts/other_system.c -o "$RUNNER_TEMP/other-system"
+          python3 -m py_compile scripts/test_other_system_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
           cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"
           python3 -m py_compile scripts/day_steps.py scripts/test_restart_loss_boot.py scripts/test_work_day_boot.py scripts/check_hardware_day.py scripts/measure_storage.py
@@ -482,9 +556,11 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py
-          python3 -m py_compile scripts/test_usb_stick_boot.py
+          python3 -m py_compile scripts/test_usb_stick_boot.py scripts/test_usb_files_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
           "$RUNNER_TEMP/test-home-marks"
+          cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_file_table.c -o "$RUNNER_TEMP/test-file-table"
+          (cd "$RUNNER_TEMP" && ./test-file-table)
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"
@@ -525,9 +601,11 @@ jobs:
           image = ServiceImage(tmp)
           image.build_daemon(tmp)
           image.build_display_owner(tmp)
+          image.build_compute_worker(tmp)
           PY
           python3 scripts/gpu_service/test_fenced_submit.py "$RUNNER_TEMP/cranos_gpu_service" --count 32
           python3 scripts/gpu_service/test_display_client.py "$RUNNER_TEMP/cranos_gpu_service"
+          python3 scripts/gpu_service/test_compute_worker.py "$RUNNER_TEMP/cranos_gpu_service" "$RUNNER_TEMP/cranos_compute_worker"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c "${drm_flags[@]}" -o "$RUNNER_TEMP/test-display-kms"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"
           "$RUNNER_TEMP/test-fence-wakeup"
@@ -536,6 +614,7 @@ jobs:
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py
           python3 scripts/linux_app/test_launch.py
+          python3 -B scripts/linux_app/test_cranos_look.py
           # Two tests use mounts or a root of their own.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           python3 scripts/linux_app/test_script_commands.py
@@ -565,6 +644,8 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # The account has about 20 machines for all its repositories, and GitHub serves them in order.
+      max-parallel: 4
       matrix:
         suite: [desktop, updates, storage, workers, devices, programs, toolchain]
     steps:

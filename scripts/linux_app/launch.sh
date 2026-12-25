@@ -130,6 +130,18 @@ fi
 if [[ -x /mnt/cranos/bin/xdg-open && ! -f /mnt/usr/share/applications/cranos-open.desktop ]]; then
     export PATH=/mnt/cranos/bin:$PATH XDG_DATA_DIRS=/mnt/cranos/share:/usr/share:/usr/local/share
 fi
+# The desktop draws the title bar with its buttons. These defaults tell a program that draws its own
+# title bar to put no buttons there. GTK reads the last folder last, then the home of the person.
+if [[ -d /mnt/cranos/window ]]; then
+    export XDG_CONFIG_DIRS=${XDG_CONFIG_DIRS:-/etc/xdg}:/mnt/cranos/window
+    # A portal of the image finds the service with the look of the desktop there.
+    export XDG_DATA_DIRS=${XDG_DATA_DIRS:-/usr/share:/usr/local/share}:/mnt/cranos/window
+    [[ -e /etc/dconf/profile/user ]] || export DCONF_PROFILE=/mnt/cranos/window/dconf-profile
+    if [[ ! -e /etc/glib-2.0/settings/defaults ]]; then
+        { mkdir -p /etc/glib-2.0/settings && ln -s /mnt/cranos/window/gsettings /etc/glib-2.0/settings/defaults; } \
+            2>/dev/null || true
+    fi
+fi
 fi
 if [[ $1 == base ]]; then
     exec /mnt/cranos_snap_wait --base-template
@@ -160,10 +172,6 @@ if [[ ${CRANOS_HOME:-0} == 1 ]]; then
     mkdir -p /tmp/volume/files
     mount -n --bind /tmp/volume/files /tmp/home
 fi
-members=("$1")
-if [[ $1 == shared ]]; then
-    read -r -a members < /mnt/etc/cran-group
-fi
 has_fs() {
     local a b
     while read -r a b || [[ -n ${a:-} ]]; do
@@ -171,20 +179,6 @@ has_fs() {
     done < /proc/filesystems
     return 1
 }
-if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
-    if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
-        insmod /mnt/overlay.ko
-    fi
-    # Overlayfs requires an empty work directory after a cancelled guest.
-    # The upper layer contains the durable prefix. Never remove that layer.
-    [[ ! -L /tmp/volume/changes && ! -L /tmp/home/prefix ]] || exit 75
-    rm -rf -- /tmp/volume/overlay-work
-    mkdir /tmp/volume/overlay-work
-    mkdir -p /tmp/volume/changes /tmp/home/prefix
-    mount -n -t overlay -o lowerdir=/mnt/prefix,upperdir=/tmp/volume/changes,workdir=/tmp/volume/overlay-work overlay /tmp/home/prefix
-    chown 1000:1000 /tmp/home/prefix
-    export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
-fi
 if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
    [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
     if [[ ! -c /dev/snd/pcmC0D1c && -r /proc/modules ]]; then
@@ -205,9 +199,15 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
     fi
     if [[ ${CRANOS_AUDIO:-0} == 1 ]]; then
         [[ -x /mnt/vr_audio && -c /dev/snd/pcmC0D1c ]] || exit 78
-        setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers &
+        # The busy programs of the guest must not hold up its sound.
+        (
+            ulimit -r 10 || true
+            exec setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers
+        ) &
     fi
 fi
+# The folder service then keeps the marks of overlayfs in the home. An older service does not read this.
+[[ ! -d /mnt/prefix ]] || export CRANOS_VFS_LAYERS=1
 if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     [[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79
     if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
@@ -366,6 +366,53 @@ if [[ -n $vfs_base ]]; then
         done
     fi
     chown 1000:1000 "${home_owned[@]}" 2>/dev/null || true
+fi
+unset CRANOS_VFS_LAYERS
+# An image can bring a prepared folder for the home. The home keeps its changes in a layer on top. So a new home
+# has the whole folder at once, an update of the image reaches each home, and a file of the home always wins.
+# A home that uses the default folder of Wine keeps it.
+if [[ -d /mnt/prefix && ( -e /tmp/home/prefix || ! -e /tmp/home/.wine ) ]]; then
+    if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
+        insmod /mnt/overlay.ko
+    fi
+    changes=/tmp/volume/changes layer_work=/tmp/volume/overlay-work version=/tmp/volume/prefix-version
+    folder_home=0
+    if [[ -n $vfs_base && ${CRANOS_DIR_HOME:-0} == 1 && ${CRANOS_HOME:-0} != 1 ]]; then
+        folder_home=1
+        changes=$vfs_base/home/prefix layer_work=$vfs_base/home/.cran-overlay-work
+        version=$vfs_base/home/.cran-prefix-version
+    fi
+    if [[ -L $changes || -L /tmp/home/prefix ]]; then
+        # A person can have the folder at another place.
+        [[ $folder_home == 1 ]] || exit 75
+    else
+        # Overlayfs requires an empty work directory after a cancelled guest.
+        # The upper layer contains the durable prefix. Never remove that layer.
+        rm -rf -- "$layer_work"
+        mkdir "$layer_work"
+        mkdir -p "$changes" /tmp/home/prefix
+        if mount -n -t overlay -o "lowerdir=/mnt/prefix,upperdir=$changes,workdir=$layer_work" overlay /tmp/home/prefix; then
+            # Wine renews its registry after an update. It compares the version in this file with its own.
+            # The registry is in the home, so the home keeps the version of its first start until Wine
+            # writes a new one.
+            if [[ -r /mnt/prefix/.update-timestamp && ! -e $changes/.update-timestamp ]]; then
+                now=$(< /mnt/prefix/.update-timestamp)
+                if [[ ! -s $version ]]; then
+                    printf '%s\n' "$now" > "$version"
+                elif [[ $(< "$version") != "$now" ]]; then
+                    printf '%s\n' "$(< "$version")" > /tmp/home/prefix/.update-timestamp
+                    chown 1000:1000 /tmp/home/prefix/.update-timestamp
+                fi
+            fi
+        elif [[ $folder_home == 1 ]]; then
+            echo "launch.sh: this volume cannot hold changes of the prepared folder, so the program fills its own" >&2
+            rm -rf -- "$layer_work"
+        else
+            exit 75
+        fi
+        chown 1000:1000 /tmp/home/prefix
+    fi
+    export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
 fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
     if [[ $CRANOS_OPEN_FILE == /grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
@@ -587,6 +634,9 @@ if [[ -s /tools/kept ]]; then
     printf '%s\n' "$(< /tools/kept)" >&2
 fi
 if [[ ${1:-} == zygote ]]; then
+    if [[ ${CRANOS_LIVE_SNAP:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then
+        exec /mnt/cranos_snap_wait --live-session -- /mnt/cranos_zygote
+    fi
     exec /mnt/cranos_zygote
 fi
 if [[ ${1:-} == pkgbuilder ]]; then

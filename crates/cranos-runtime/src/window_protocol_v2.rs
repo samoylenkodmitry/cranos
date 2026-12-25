@@ -25,6 +25,16 @@ pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
 /// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
 pub const CLOSE_REQUEST: u16 = 9;
 pub const POINTER_LEAVE: u16 = 10;
+/// Place of a window in the work area of the desktop. See [`place_event`].
+pub const PLACE: u16 = 12;
+const PLACE_ZERO: i32 = 1 << 20;
+
+/// Numbers of a [`PLACE`] event. The guest keeps the menus of the window inside of the work area.
+/// The window can lie partly outside, so its place can be negative.
+pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u32, u64) {
+    let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
+    (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
+}
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -48,12 +58,14 @@ pub const DEFAULT_SESSION_BYTE_BUDGET: usize = 128 * 1024 * 1024;
 pub const MAX_POLL_V2_QUEUE: usize = crate::surface::INPUT_LIMIT;
 
 /// Allowed `WindowMetaV2::flags` bitmask (`bits 4..31` must be zero).
-pub const META_FLAG_CSD: u32 = 1 << 0;
+/// The picture has the title bar of Windows. A Linux program never gets this flag: the desktop draws
+/// the title bar for each of them.
+pub const META_FLAG_HAS_FRAME: u32 = 1 << 0;
 pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
 pub const META_FLAG_GRAB_INPUT: u32 = 1 << 2;
 pub const META_FLAG_ANCHOR_RECT: u32 = 1 << 3;
 pub const META_FLAGS_MASK: u32 =
-    META_FLAG_CSD | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+    META_FLAG_HAS_FRAME | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
 
 /// Allowed `PresentV2::opaque_flags` bitmask (`bits 2..31` must be zero).
 pub const PRESENT_FLAG_OPAQUE: u32 = 1 << 0;
@@ -481,27 +493,42 @@ pub struct FrameV2 {
     pub pixels: Vec<u8>,
 }
 
+/// The visible part of a frame. The size counts pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CroppedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 impl FrameV2 {
     /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
-    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin.
-    pub fn crop_visible_geometry(&self) -> Option<Vec<u8>> {
-        if self.logical_buffer_w != self.raster_w || self.logical_buffer_h != self.raster_h {
-            return None;
-        }
+    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin. The geometry is in
+    /// points. A program can draw more pixels than points for a large screen, so the picture has its
+    /// own size in pixels.
+    pub fn crop_visible_geometry(&self) -> Option<CroppedFrame> {
+        let pixels_of = |points: u32, raster: u32, logical: u32| {
+            ((u64::from(points) * u64::from(raster) * 2 + u64::from(logical)) / (u64::from(logical) * 2)) as u32
+        };
+        let across = |points| pixels_of(points, self.raster_w, self.logical_buffer_w).min(self.raster_w);
+        let down = |points| pixels_of(points, self.raster_h, self.logical_buffer_h).min(self.raster_h);
+        let (left, top) = (across(self.geom_x), down(self.geom_y));
+        let width = across(self.geom_x + self.geom_w).checked_sub(left).filter(|&w| w > 0)?;
+        let height = down(self.geom_y + self.geom_h).checked_sub(top).filter(|&h| h > 0)?;
         let expected = (self.raster_w as usize)
             .checked_mul(self.raster_h as usize)?
             .checked_mul(4)?;
         if self.pixels.len() != expected {
             return None;
         }
-        let dst_row = (self.geom_w as usize).checked_mul(4)?;
+        let dst_row = (width as usize).checked_mul(4)?;
         let src_row = (self.raster_w as usize).checked_mul(4)?;
-        let mut out = Vec::with_capacity(dst_row.checked_mul(self.geom_h as usize)?);
-        for row in 0..self.geom_h as usize {
-            let sy = (self.geom_y as usize + row) * src_row + (self.geom_x as usize) * 4;
-            out.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+        let mut pixels = Vec::with_capacity(dst_row.checked_mul(height as usize)?);
+        for row in 0..height as usize {
+            let sy = (top as usize + row) * src_row + (left as usize) * 4;
+            pixels.extend_from_slice(&self.pixels[sy..sy + dst_row]);
         }
-        Some(out)
+        Some(CroppedFrame { width, height, pixels })
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -667,7 +694,7 @@ pub struct MappedSurfaceV2 {
     pub launch_id: u32,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
-    pub csd: bool,
+    pub has_frame: bool,
     pub resizable: bool,
     /// Smallest picture that the program accepts. 0 means that it did not say.
     pub min_size: (u32, u32),
@@ -871,7 +898,7 @@ impl WindowSurfaceTableV2 {
                     launch_id: meta.launch_id,
                     kind: meta.decoded_kind(),
                     modal_scope,
-                    csd: (meta.flags & META_FLAG_CSD) != 0,
+                    has_frame: (meta.flags & META_FLAG_HAS_FRAME) != 0,
                     resizable: meta.resizable(),
                     min_size: (meta.min_w, meta.min_h),
                     grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
@@ -938,7 +965,7 @@ impl WindowSurfaceTableV2 {
                 if !new_app_id.is_empty() {
                     win.app_id = new_app_id;
                 }
-                win.csd = (meta.flags & META_FLAG_CSD) != 0;
+                win.has_frame = (meta.flags & META_FLAG_HAS_FRAME) != 0;
                 win.resizable = meta.resizable();
                 win.min_size = (meta.min_w, meta.min_h);
                 win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;
@@ -1161,7 +1188,7 @@ impl WindowSurfaceTableV2 {
 
     /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
     /// A `MOTION` replaces the last event when this is a `MOTION` of the same window token. A
-    /// `RESIZE` replaces the `RESIZE` of the same window token at any place of the queue.
+    /// `RESIZE` or a `PLACE` replaces the one of the same window token at any place of the queue.
     pub fn push_event(
         &mut self,
         host_id: HostWindowId,
@@ -1186,6 +1213,8 @@ impl WindowSurfaceTableV2 {
         };
         if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
             self.poll_queue.pop_back();
+        } else if kind == PLACE {
+            self.poll_queue.retain(|old| !same(old, PLACE));
         } else if (kind == RESIZE || correction.is_some())
             && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
             && let Some(old) = self.poll_queue.remove(old)
@@ -1207,9 +1236,9 @@ impl WindowSurfaceTableV2 {
     fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
-            // The guest must hear each size. The queue has at most one new size for each window.
+            // The guest must hear each size and place. The queue has at most one of them for each window.
             let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
-            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| kind != RESIZE)) {
+            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| !matches!(kind, RESIZE | PLACE))) {
                 self.poll_queue.remove(pos);
             }
         }
@@ -1226,6 +1255,7 @@ impl WindowSurfaceTableV2 {
         matches!(
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
+                | PLACE
         )
     }
 

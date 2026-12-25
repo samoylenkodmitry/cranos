@@ -87,7 +87,7 @@ fn the_service_opens_the_disks_of_windows_for_reading() {
         ([CutOff, Closed], &["vol0", "ntfs1", "exfat0"], Some(CUT_OFF)),
     ] {
         table.windows = vec![("ntfs0".into(), states[0]), ("ntfs1".into(), states[1])];
-        let (generation, slots) = table.claim_partitions_for_service();
+        let (generation, slots) = table.claim_partitions_for_service(|_| true);
         let open: Vec<_> = slots.iter().filter(|slot| slot.rw).map(|slot| slot.desc.vol_name.as_str()).collect();
         assert_eq!(open, writable, "{states:?}");
         assert_eq!(table.closed_by_windows("ntfs0"), why, "{states:?}");
@@ -95,6 +95,6 @@ fn the_service_opens_the_disks_of_windows_for_reading() {
         for slot in &slots {
             assert_eq!(slot.serial.ends_with(":ro"), !slot.rw, "{}", slot.serial);
         }
-        table.release_service_generation(generation);
+        table.release_service_generation(generation, 1);
     }
 }

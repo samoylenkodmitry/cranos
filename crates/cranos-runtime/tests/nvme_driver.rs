@@ -2224,8 +2224,10 @@ fn no_write_starts_before_the_end_of_a_lost_one() {
     device().collect = true;
     pass(10);
     let mut old = stream();
-    drop(try_write(&mut old, 0, 1).unwrap().expect("no place is free"));
-    drop(old);
+    let ticket = try_write(&mut old, 0, 1).unwrap().expect("no place is free");
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
+    drop((ticket, old));
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(true));
     let mut next = stream();
     pass(50);
     assert!(try_write(&mut next, 0, 2).unwrap().is_none(), "the drive can still do the old write later");
@@ -2236,6 +2238,7 @@ fn no_write_starts_before_the_end_of_a_lost_one() {
     background::poll();
     assert!(load.poll().unwrap().is_ok());
     answer_all();
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
     let mut ticket = try_write(&mut next, 0, 2).unwrap().expect("no place is free");
     answer_all();
     assert!(ticket.poll().unwrap().is_ok());

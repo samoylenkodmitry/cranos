@@ -33,6 +33,38 @@ else
     export CRANOS_GUEST_TOOLS
 fi
 
+# CranOS starts its Linux guests with this kernel and takes none from an installed system. The first
+# build takes some minutes. Only Linux can compile it.
+if [[ -z "${CRANOS_GUEST_KERNEL:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
+    folder="$(python3 -B "$ROOT/scripts/guest_kernel/build.py" --cached --jobs "${CARGO_BUILD_JOBS:-$(nproc)}")"
+    export CRANOS_GUEST_KERNEL="$folder/bzImage"
+elif [[ "${CRANOS_GUEST_KERNEL:-}" == none ]]; then
+    echo "WARNING: this EFI has no Linux kernel. It starts no Linux program and no storage service." >&2
+    unset CRANOS_GUEST_KERNEL
+elif [[ ! -s "${CRANOS_GUEST_KERNEL:-}" ]]; then
+    echo "Set CRANOS_GUEST_KERNEL to the bzImage from the artifact guest-kernel of CI." >&2
+    echo "Set it to none for a test without Linux programs. Do not install such an EFI." >&2
+    exit 1
+else
+    CRANOS_GUEST_KERNEL="$(cd "$(dirname "$CRANOS_GUEST_KERNEL")" && pwd)/$(basename "$CRANOS_GUEST_KERNEL")"
+    export CRANOS_GUEST_KERNEL
+fi
+
+# The kernel holds the program that shows the windows of a Windows guest. MinGW links it.
+if [[ -z "${CRANOS_WINDOWS_AGENT:-}" ]] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    export CRANOS_WINDOWS_AGENT="$ROOT/target/cranos-win-agent.exe"
+    bash "$ROOT/scripts/build_win_agent.sh" "$CRANOS_WINDOWS_AGENT"
+elif [[ -z "${CRANOS_WINDOWS_AGENT:-}" ]]; then
+    echo "WARNING: this EFI has no agent for Windows. No Windows container can start with it." >&2
+    echo "         Install MinGW, or set CRANOS_WINDOWS_AGENT to cranos-win-agent.exe from CI." >&2
+elif [[ ! -s "$CRANOS_WINDOWS_AGENT" ]]; then
+    echo "CRANOS_WINDOWS_AGENT names no program: $CRANOS_WINDOWS_AGENT" >&2
+    exit 1
+else
+    CRANOS_WINDOWS_AGENT="$(cd "$(dirname "$CRANOS_WINDOWS_AGENT")" && pwd)/$(basename "$CRANOS_WINDOWS_AGENT")"
+    export CRANOS_WINDOWS_AGENT
+fi
+
 # A time server cannot set the clock to a time before this one.
 if [[ -z "${CRANOS_BUILD_TIME:-}" ]]; then
     CRANOS_BUILD_TIME="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || true)"

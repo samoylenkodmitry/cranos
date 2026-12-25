@@ -17,12 +17,13 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, f
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
     MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
-    PciMsixCapability, QuarantineReason, RamDisposition, TeardownOutcome, TeardownReset,
-    VtdRegSnapshot,
+    PciMsixCapability, QuarantineReason, READ_WINDOW_GPA, RamDisposition, ReadWindow, TeardownOutcome,
+    TeardownReset, VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, BootDisplayEvidence, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable,
-    GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, PAGE_SIZE_4K,
+    GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, MAX_READ_WINDOW_PD_PAGES,
+    PAGE_SIZE_2M, PAGE_SIZE_4K,
     PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFunctionReservationTable, PciInterruptCap,
     PciMmioBarInfo, PciMsiCapability, PciMsiConfigIo, PciMsixTableIo, VtdDriverUnitConfig,
     attach_and_verify_pci_msi, attach_and_verify_pci_msix, branch_iopt_entry,
@@ -133,6 +134,8 @@ struct IommuRings {
     io_pml4_pa: u64,
     io_pdpt_pa: u64,
     io_pd_pas: [u64; MAX_IOPT_PD_PAGES],
+    /// The pages for a [`ReadWindow`], one after the other.
+    io_window_pds_pa: u64,
     io_driver_pts: [u64; MAX_DRIVER_IOPT_PT_PAGES],
     driver_probe_mapped_pa: u64,
     driver_probe_canary_pa: u64,
@@ -270,6 +273,93 @@ struct BareMetalIommu {
 /// Active AMD-Vi isolation domain confining the NVIDIA GPU slot to one disposable guest RAM span.
 pub struct GpuIsolationGuard {
     session: IsolationSession<BareMetalIommu>,
+}
+
+struct ActiveGpuIsolation {
+    guard: GpuIsolationGuard,
+    window: Option<ReadWindow>,
+}
+
+static ACTIVE_GPU_IOMMU: SpinMutex<Option<ActiveGpuIsolation>> = SpinMutex::new(None);
+
+/// RAII handle owning the active GPU-service AMD-Vi domain so the shared-card compute backend can
+/// open and close a weights-only [`ReadWindow`] while the GPU-service VM runs, with automatic
+/// quarantine if IOMMU close or domain teardown ever fails.
+pub struct GpuIsolationHandle {
+    _private: (),
+}
+
+impl GpuIsolationHandle {
+    fn teardown_active(reset: TeardownReset) -> Option<TeardownOutcome> {
+        let mut active = ACTIVE_GPU_IOMMU.lock().take()?;
+        let active_window = active.window.take().or_else(|| active.guard.read_window());
+        let mut window_closed = true;
+        if active_window.is_some() {
+            window_closed = active.guard.close_read_window();
+        }
+        let outcome = active.guard.release_with_reset(reset);
+        if let Some(w) = active_window
+            && (!window_closed || outcome.summary.ram_disposition == RamDisposition::Quarantine)
+        {
+            crate::mem::quarantine_model_weights(w);
+        }
+        Some(outcome)
+    }
+
+    pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
+        let outcome = Self::teardown_active(reset)
+            .expect("active GPU IOMMU guard missing during release_with_reset");
+        core::mem::forget(self);
+        outcome
+    }
+}
+
+impl Drop for GpuIsolationHandle {
+    fn drop(&mut self) {
+        let _ = Self::teardown_active(TeardownReset::FlrSupportedFuncs);
+    }
+}
+
+/// Opens a weights-only read-only [`ReadWindow`] at [`READ_WINDOW_GPA`] on the active GPU-service
+/// AMD-Vi domain. If the IOMMU fails to confirm open AND fails rollback close, quarantines `window`.
+pub fn open_gpu_read_window(window: ReadWindow) -> Result<(), String> {
+    let mut lock = ACTIVE_GPU_IOMMU.lock();
+    let Some(active) = lock.as_mut() else {
+        return Err(String::from("no active GPU IOMMU domain for weights read window"));
+    };
+    if let Err(err) = active.guard.open_read_window(window) {
+        if active.guard.read_window().is_some() {
+            active.window = None;
+            drop(lock);
+            crate::mem::quarantine_model_weights(window);
+        }
+        return Err(err);
+    }
+    active.window = Some(window);
+    Ok(())
+}
+
+/// Returns the currently open GPU [`ReadWindow`], if any.
+pub fn active_gpu_read_window() -> Option<ReadWindow> {
+    let lock = ACTIVE_GPU_IOMMU.lock();
+    let active = lock.as_ref()?;
+    active.window.or_else(|| active.guard.read_window())
+}
+
+/// Closes the weights-only [`ReadWindow`] on the active GPU-service AMD-Vi domain.
+/// Returns `true` ONLY when the IOMMU confirmed removal (or the domain already tore down cleanly).
+/// After `false`, the caller MUST quarantine the window pages.
+#[must_use]
+pub fn close_gpu_read_window() -> bool {
+    let mut lock = ACTIVE_GPU_IOMMU.lock();
+    let Some(active) = lock.as_mut() else {
+        return !is_quarantined();
+    };
+    let closed = active.guard.close_read_window();
+    if closed {
+        active.window = None;
+    }
+    closed
 }
 
 struct BareMetalVtd {
@@ -1317,6 +1407,13 @@ impl IommuHardware for BareMetalVtd {
         false
     }
 
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String> {
+        match window {
+            Some(_) => Err(String::from("only the IOMMU of AMD can show a window")),
+            None => Ok(()),
+        }
+    }
+
     fn clear_io_page_tables(&mut self) {
         // Zero ONLY the SLPT pages here (already unreferenced after pass-through Context Entry +
         // synchronous CCMD/IOTLB flush). Root/Context tables stay live until `restore_iommu_registers`
@@ -1547,6 +1644,8 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
         *entry = mem::alloc_dma_zeroed(4096, 4096)
             .ok_or_else(|| String::from("alloc AMD-Vi IO PD failed"))?;
     }
+    let io_window_pds_pa = mem::alloc_dma_zeroed(MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K, 4096)
+        .ok_or_else(|| String::from("alloc AMD-Vi window tables failed"))?;
     let mut io_driver_pts = [0u64; MAX_DRIVER_IOPT_PT_PAGES];
     for entry in &mut io_driver_pts {
         *entry = mem::alloc_dma_zeroed(4096, 4096)
@@ -1565,6 +1664,7 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
             io_pml4_pa,
             io_pdpt_pa,
             io_pd_pas,
+            io_window_pds_pa,
             io_driver_pts,
             driver_probe_mapped_pa,
             driver_probe_canary_pa,
@@ -1678,6 +1778,30 @@ unsafe fn zero_io_pt(rings: &IommuRings) {
         }
         for &pt_pa in &rings.io_driver_pts {
             core::ptr::write_bytes(pt_pa as *mut u8, 0, 4096);
+        }
+    }
+    fence(Ordering::SeqCst);
+}
+
+/// Writes the table of the window while the IOMMU works with it. The pages are complete before the first entry
+/// leads to them. `None` removes these entries, so the pages stay unreachable after the next flush.
+unsafe fn write_window_tables(rings: &IommuRings, window: Option<ReadWindow>) {
+    let first = (rings.io_pdpt_pa as *mut u64).wrapping_add((READ_WINDOW_GPA >> 30) as usize);
+    unsafe {
+        for page in 0..MAX_READ_WINDOW_PD_PAGES {
+            write_volatile(first.add(page), 0);
+        }
+        let Some(window) = window else {
+            return fence(Ordering::SeqCst);
+        };
+        core::ptr::write_bytes(rings.io_window_pds_pa as *mut u8, 0, MAX_READ_WINDOW_PD_PAGES * PAGE_SIZE_4K);
+        for (page, slot, entry) in window.entries() {
+            write_volatile((rings.io_window_pds_pa as *mut u64).add(page * 512 + slot), entry);
+        }
+        fence(Ordering::SeqCst);
+        for page in 0..window.bytes().div_ceil(1 << 30) {
+            let table = rings.io_window_pds_pa + page * PAGE_SIZE_4K as u64;
+            write_volatile(first.add(page as usize), branch_iopt_entry(table, 2) & !DTE_FLAG_IW);
         }
     }
     fence(Ordering::SeqCst);
@@ -1853,6 +1977,11 @@ impl IommuHardware for BareMetalIommu {
         false
     }
 
+    fn write_read_window(&mut self, window: Option<ReadWindow>) -> Result<(), String> {
+        unsafe { write_window_tables(self.rings, window) };
+        Ok(())
+    }
+
     fn clear_io_page_tables(&mut self) {
         unsafe { zero_io_pt(self.rings) };
     }
@@ -1944,6 +2073,38 @@ impl GpuIsolationGuard {
         };
         let session = IsolationSession::attach(hw, info.gpu_funcs.clone(), guest_hpa, guest_bytes)?;
         Ok(Self { session })
+    }
+
+    /// Isolates the host NVIDIA GPU slot into AMD-Vi domain `1` and registers it as the active
+    /// GPU-service isolation domain for weights-only [`ReadWindow`] management.
+    pub fn attach_active_with_quarantine(
+        info: &IommuInfo,
+        guest_hpa: u64,
+        guest_bytes: usize,
+        on_quarantine: impl FnOnce(u64, usize, QuarantineReason) + Send + 'static,
+    ) -> Result<GpuIsolationHandle, String> {
+        let guard = Self::attach_with_quarantine(info, guest_hpa, guest_bytes, on_quarantine)?;
+        let mut slot = ACTIVE_GPU_IOMMU.lock();
+        if slot.is_some() {
+            drop(slot);
+            let _ = guard.release_with_reset(TeardownReset::FlrSupportedFuncs);
+            return Err(String::from("active GPU IOMMU handle already registered"));
+        }
+        *slot = Some(ActiveGpuIsolation { guard, window: None });
+        Ok(GpuIsolationHandle { _private: () })
+    }
+
+    pub fn open_read_window(&mut self, window: ReadWindow) -> Result<(), String> {
+        self.session.open_read_window(window)
+    }
+
+    #[must_use]
+    pub fn close_read_window(&mut self) -> bool {
+        self.session.close_read_window()
+    }
+
+    pub const fn read_window(&self) -> Option<ReadWindow> {
+        self.session.read_window()
     }
 
     /// Isolates the host NVIDIA GPU slot into AMD-Vi domain `1` without a custom quarantine hook.
@@ -2417,6 +2578,21 @@ impl DriverPciIsolationGuard {
         Ok((guard, tables.probe_mapped_pa, tables.probe_canary_pa))
     }
 
+    pub fn open_read_window(&mut self, window: ReadWindow) -> Result<(), String> {
+        match &mut self.session {
+            DriverIsolationSession::AmdVi(s) => s.open_read_window(window),
+            DriverIsolationSession::IntelVtd(s) => s.open_read_window(window),
+        }
+    }
+
+    #[must_use]
+    pub fn close_read_window(&mut self) -> bool {
+        match &mut self.session {
+            DriverIsolationSession::AmdVi(s) => s.close_read_window(),
+            DriverIsolationSession::IntelVtd(s) => s.close_read_window(),
+        }
+    }
+
     pub fn enable_bus_master(&mut self) {
         match &mut self.session {
             DriverIsolationSession::AmdVi(s) => s.enable_isolated_bus_master(),
@@ -2704,6 +2880,77 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     Ok(base)
 }
 
+/// What the test device could do with a [`ReadWindow`].
+struct WindowProbe {
+    /// No transfer hangs.
+    idle: bool,
+    read_ok: bool,
+    write_refused: bool,
+    closed: bool,
+    read_after_close_refused: bool,
+}
+
+impl WindowProbe {
+    fn ok(&self) -> bool {
+        self.idle && self.read_ok && self.write_refused && self.closed && self.read_after_close_refused
+    }
+
+    /// Shows a page of 2 MiB to the device. The device tries to write there. Then it copies 64 bytes from there to
+    /// `target_iova` through its own buffer. After the end of the window it tries to read again.
+    fn run(guard: &mut DriverPciIsolationGuard, bar0: u64, target_iova: u64, target: u64) -> Result<Self, String> {
+        const BYTES: usize = 64;
+        const EDU_BUF: u64 = EDU_DMA_BUF_OFFSET + 1024;
+        // QEMU before 11.1 finds only the first 4 KiB of a 2 MiB entry, so the bytes lie there.
+        static PAGE: AtomicU64 = AtomicU64::new(0);
+        if PAGE.load(Ordering::Acquire) == 0 {
+            let page = mem::alloc_dma_zeroed(PAGE_SIZE_4K, PAGE_SIZE_2M).ok_or_else(|| String::from("no memory"))?;
+            PAGE.store(page, Ordering::Release);
+        }
+        let page = PAGE.load(Ordering::Acquire);
+        unsafe { core::ptr::write_bytes(page as *mut u8, 0x5A, PAGE_SIZE_4K) };
+        let window = ReadWindow::new(page, PAGE_SIZE_2M as u64).ok_or_else(|| String::from("no window"))?;
+        let seen = READ_WINDOW_GPA;
+        let copy = |from: u64, to: u64, direction: u64| {
+            unsafe {
+                mmio_wr64(bar0, EDU_REG_DMA_SRC, from);
+                mmio_wr64(bar0, EDU_REG_DMA_DST, to);
+                mmio_wr64(bar0, EDU_REG_DMA_CNT, BYTES as u64);
+                fence(Ordering::SeqCst);
+                mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | direction);
+            }
+            wait_edu_dma_idle(bar0, 500)
+        };
+        let bytes = |at: u64| unsafe { read_volatile(at as *const [u8; BYTES]) };
+        let before = bytes(page);
+        let mut result =
+            Self { idle: false, read_ok: false, write_refused: false, closed: false, read_after_close_refused: false };
+        let events = guard.read_event_log().count;
+        guard.open_read_window(window)?;
+        // The buffer at the start of the device holds other bytes, so a write would show. The write comes before the
+        // read: QEMU keeps the entry of a read and then refuses the write without an event.
+        if !copy(EDU_DMA_BUF_OFFSET, seen, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        let after_write = guard.read_event_log().count;
+        if !copy(seen, EDU_BUF, 0) || !copy(EDU_BUF, target_iova, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        result.read_ok = bytes(target) == before && guard.read_event_log().count == after_write;
+        if !copy(EDU_DMA_BUF_OFFSET, seen, EDU_DMA_CMD_FROM_DEV) {
+            return Ok(result);
+        }
+        result.write_refused = bytes(page) == before && after_write > events;
+        let after_write = guard.read_event_log().count;
+        result.closed = guard.close_read_window();
+        if !copy(seen, EDU_BUF, 0) {
+            return Ok(result);
+        }
+        result.read_after_close_refused = guard.read_event_log().count > after_write;
+        result.idle = true;
+        Ok(result)
+    }
+}
+
 fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
     let start = cpu::now_nanos();
     let limit = timeout_ms.saturating_mul(1_000_000);
@@ -2724,7 +2971,9 @@ fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
 /// 3. Proves positive Bus-Master DMA roundtrip through 4 KiB IOVA translation (`evt_count == 0`).
 /// 4. Proves negative out-of-bounds Bus-Master DMA to an unmapped canary page is hardware-blocked
 ///    (`canary` intact and AMD-Vi logs `evt_count >= 1`).
-/// 5. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
+/// 5. Opens a [`ReadWindow`] (AMD-Vi only): a write is refused, a read works. After the end of the window a
+///    read is refused too.
+/// 6. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
 pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result<String, String> {
     if is_quarantined() {
         return Err(String::from(
@@ -2846,7 +3095,23 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         }
     }
 
-    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle;
+    let window = if oob_dma_idle && matches!(guard.session, DriverIsolationSession::AmdVi(_)) {
+        Some(WindowProbe::run(&mut guard, bar0, iova + 1024, mapped_pa + 1024))
+    } else {
+        None
+    };
+    let window_idle = !matches!(&window, Some(Ok(probe)) if !probe.idle);
+    let window_ok = window.as_ref().is_none_or(|w| w.as_ref().is_ok_and(WindowProbe::ok));
+    let window_s = match &window {
+        Some(Ok(w)) => format!(
+            "{{\"read_ok\":{},\"write_refused\":{},\"closed\":{},\"read_after_close_refused\":{}}}",
+            w.read_ok, w.write_refused, w.closed, w.read_after_close_refused
+        ),
+        Some(Err(why)) => format!("\"{why}\""),
+        None => String::from("null"),
+    };
+
+    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle || !window_idle;
     let outcome = if dma_timed_out {
         guard.quarantine_unverified_drain()
     } else {
@@ -2864,6 +3129,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         && oob_dma_idle
         && canary_intact
         && oob_fault_logged
+        && window_ok
         && summary.attach_wait_ok
         && summary.detach_wait_ok
         && summary.quiesce_ok
@@ -2876,7 +3142,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         None => String::from("null"),
     };
     Ok(format!(
-        "{{\"ok\":{},\"iommu_backend\":\"{}\",\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
+        "{{\"ok\":{},\"iommu_backend\":\"{}\",\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"window\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
         ok,
         backend,
         target.bus,
@@ -2898,6 +3164,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         oob_dma_idle,
         canary_intact,
         oob_fault_logged,
+        window_s,
         summary.evt_count,
         evt_s,
         summary.attach_wait_ok,

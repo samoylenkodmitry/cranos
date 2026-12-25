@@ -627,6 +627,47 @@ fn a_route_without_speakers_counts_a_late_source_without_a_lead() {
 }
 
 #[test]
+fn a_silent_source_leaves_without_a_gap_and_comes_back() {
+    for sources in [1, 2] {
+        let mut m = playing(sources);
+        let sound = m.next;
+        let mut stop = None;
+        // The program ends. Its guest sends silence for two seconds and then nothing.
+        for period in 0..500 {
+            if period < 400 {
+                let written = m.player.mixer.write_or_drop(m.now, SOURCE, &[0; PACKET_BYTES]);
+                assert_eq!(written, Some(PACKET_BYTES));
+            }
+            if sources == 2 {
+                m.other(1);
+            }
+            if m.poll() == Action::Stop {
+                stop.get_or_insert(period * 5);
+            }
+            m.wait(5 * MS);
+        }
+        assert_eq!((m.player.mixer.causes, m.speakers.len()), (Causes::default(), sound));
+        // One second of silence, the lead and the time for short pauses.
+        assert_eq!(stop.is_some(), sources == 1);
+        assert!(stop.is_none_or(|ms| (1_200..1_400).contains(&ms)), "{stop:?}");
+
+        // The next sound plays from its first frame, without the delay of the time before.
+        m.gaps = 0;
+        for _ in 0..100 {
+            m.period();
+            if sources == 2 {
+                m.other(1);
+            }
+            m.poll();
+            m.wait(5 * MS);
+        }
+        assert_eq!((m.player.mixer.causes, m.gaps), (Causes::default(), 0));
+        assert_eq!(m.speakers[sound..], (sound..m.speakers.len()).collect::<Vec<_>>());
+        assert!(m.next - m.speakers.len() <= LEAD + 2 * PERIOD, "{} frames wait", m.next - m.speakers.len());
+    }
+}
+
+#[test]
 fn an_idle_core_plays_a_native_program_while_the_desktop_is_late() {
     for (covered, expected) in [
         (false, Counts { missed: 1, ..Counts::default() }),

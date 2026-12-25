@@ -30,8 +30,18 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     let exit_code = parse_exit_status(&lower);
 
-    let msg = if lower.contains("restarts or shuts down") {
+    let msg = if stripped.starts_with(MEMORY_NEED) {
+        format!("{name} cannot start: {stripped}. Close another program.")
+    } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
+    } else if lower.contains("windows was not shut down") {
+        format!("{name} cannot start: Windows was not shut down. Start it without CranOS and shut it down.")
+    } else if lower.contains("sign-in of windows did not end") {
+        format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
+    } else if lower.contains("windows ended before it was ready") {
+        format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
+    } else if lower.contains("other programs use the memory") {
+        format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
@@ -106,6 +116,35 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     cap_single_line(&msg, MAX_TOAST_CHARS)
 }
 
+/// Says why the file service of a USB stick did not start, from the reason in the log.
+pub fn stick_not_opened(raw_reason: &str) -> &'static str {
+    let lower = raw_reason.to_ascii_lowercase();
+    if is_slots_busy(&lower) {
+        "Too many programs are open. Close one of them and open the stick again."
+    } else if is_memory_failure(&lower) {
+        "The memory is low. Close a program and open the stick again."
+    } else if is_missing_boot_assets(&lower) || lower.contains("storage.cpo") {
+        "The files of the storage service are missing. Reinstall the CranOS boot files."
+    } else if is_virtualization_failure(&lower) {
+        "This computer cannot run the storage service, because hardware virtualization is off."
+    } else {
+        "The file service of the stick did not start. Open the stick again."
+    }
+}
+
+/// The reason when CranOS starts nothing, because the program would have too little memory later. It has
+/// both sizes. [`app_launch_failure`] keeps this text for the person.
+pub fn not_enough_memory(need: u64, free: u64) -> String {
+    let size = |mib: u64, round: u64| match mib {
+        0..1024 => format!("{mib} MB"),
+        _ => format!("{}.{} GB", (mib + round) * 10 / 1024 / 10, (mib + round) * 10 / 1024 % 10),
+    };
+    // The larger number never looks like the smaller one.
+    format!("{MEMORY_NEED}{} of memory and {} is free", size(need.div_ceil(1 << 20), 102), size(free >> 20, 0))
+}
+
+const MEMORY_NEED: &str = "it needs ";
+
 /// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
 pub fn did_not_start(app_label: &str, reason: &str) -> String {
     let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");
@@ -122,6 +161,9 @@ pub fn app_ended(app_label: &str) -> String {
 pub fn home_closed(app_label: &str) -> String {
     format!("{} cannot open its saved files", sanitize_short(app_label, MAX_LABEL_CHARS, "The program"))
 }
+
+/// A container of Windows ended in the middle of the work of its programs.
+pub const WINDOWS_ENDED: &str = "Windows ended because of an error. Its programs are closed without their last changes.";
 
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
@@ -274,9 +316,9 @@ pub fn file_not_saved(path: &str, raw_reason: &str) -> String {
     cap_single_line(&format!("{what} will be lost at a restart. {why}"), MAX_TOAST_CHARS)
 }
 
-/// Plain-language toast when local GPU activation is blocked by a running graphics app.
+/// A service can keep driving the display after its last app closes.
 pub fn gpu_busy_notice() -> String {
-    String::from("The graphics card is in use by a running program. Close it to use the GPU here.")
+    String::from("The graphics card is in use. The model can use the processor.")
 }
 
 /// Formats a plain-language Files status line after opening a document in an application.
@@ -378,6 +420,7 @@ fn is_windows_already_running(lower: &str) -> bool {
 fn is_missing_windows_disk(lower: &str) -> bool {
     lower.contains("no nvme disks")
         || lower.contains("windows image found")
+        || lower.contains("has no windows")
         || lower.contains("disk:auto")
 }
 
@@ -437,6 +480,7 @@ fn is_missing_boot_assets(lower: &str) -> bool {
     lower.contains("vmlinuz")
         || lower.contains("cranosbl.cpo")
         || lower.contains("bzimage")
+        || lower.contains("without its linux kernel")
         || (lower.contains("fat32 read") && !lower.contains("storage.cpo"))
 }
 

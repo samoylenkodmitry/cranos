@@ -65,6 +65,8 @@ pub struct FramePool {
     generation: u64,
     contiguous_count: usize,
     sparse_count: usize,
+    /// Part of sparse_count. Two snapshots may hold the same physical frame.
+    kept_count: usize,
     quarantined_count: usize,
     bad_count: usize,
     /// The first frame of a model. See [`Self::model_offset`].
@@ -82,6 +84,7 @@ impl FramePool {
             generation: 0,
             contiguous_count: 0,
             sparse_count: 0,
+            kept_count: 0,
             quarantined_count: 0,
             bad_count: 0,
             model_first: 0,
@@ -108,11 +111,15 @@ impl FramePool {
         self.model_first * FRAME_2M
     }
 
-    /// Puts the next model on the larger side of the bad frames. No model may be in memory.
+    /// Puts the next model on the largest run of usable frames, avoiding both faulty (`Bad`)
+    /// and permanently DMA-quarantined (`Quarantined`) frames. No model may be in memory.
     pub fn place_models(&mut self) {
         let mut first = 0;
         let mut best = 0..0;
-        for run in self.frames.split(|&frame| frame == FrameState::Bad) {
+        for run in self
+            .frames
+            .split(|&frame| matches!(frame, FrameState::Bad | FrameState::Quarantined))
+        {
             if run.len() > best.len() {
                 best = first..first + run.len();
             }
@@ -161,6 +168,11 @@ impl FramePool {
 
     pub fn sparse_bytes(&self) -> usize {
         self.sparse_count * FRAME_2M
+    }
+
+    /// Physical memory held by one or more snapshots.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.kept_count * FRAME_2M
     }
 
     pub fn contiguous_bytes(&self) -> usize {
@@ -261,6 +273,36 @@ impl FramePool {
         true
     }
 
+    /// Permanently quarantines a 2 MiB-aligned physical range (such as a model weights
+    /// [`crate::iommu_domain::ReadWindow`] whose IOMMU close failed) so neither future models,
+    /// dense KV caches, nor guest VMs can ever reuse those pages until reboot.
+    pub fn quarantine_range(&mut self, hpa: u64, bytes: usize) -> bool {
+        let Some(offset) = hpa.checked_sub(self.base_hpa).and_then(|d| usize::try_from(d).ok()) else {
+            return false;
+        };
+        if bytes == 0 || !offset.is_multiple_of(FRAME_2M) || !bytes.is_multiple_of(FRAME_2M) {
+            return false;
+        }
+        let first = offset / FRAME_2M;
+        let count = bytes / FRAME_2M;
+        let Some(end) = first.checked_add(count).filter(|&e| e <= self.frames.len()) else {
+            return false;
+        };
+        if !self.frames[first..end]
+            .iter()
+            .all(|s| matches!(s, FrameState::Free | FrameState::Quarantined | FrameState::Bad))
+        {
+            return false;
+        }
+        for frame in &mut self.frames[first..end] {
+            if *frame == FrameState::Free {
+                *frame = FrameState::Quarantined;
+                self.quarantined_count += 1;
+            }
+        }
+        true
+    }
+
     /// Releases a non-quarantined contiguous lease back to the unified frame pool.
     pub fn release_contiguous(&mut self, lease: ContiguousLease) -> bool {
         if !self.accessible_contiguous(lease) {
@@ -310,10 +352,12 @@ impl FramePool {
         if known {
             for frame in hpas {
                 let Some(frame) = self.frame_at(frame) else { continue };
-                *frame = match *frame {
-                    FrameState::Kept(users) => FrameState::Kept(users + 1),
-                    _ => FrameState::Kept(1),
-                };
+                if let FrameState::Kept(users) = frame {
+                    *users += 1;
+                } else {
+                    *frame = FrameState::Kept(1);
+                    self.kept_count += 1;
+                }
             }
         }
         known
@@ -332,6 +376,7 @@ impl FramePool {
                 _ => {}
             }
         }
+        self.kept_count -= freed;
         self.sparse_count -= freed;
         freed
     }

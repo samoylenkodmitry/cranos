@@ -670,7 +670,7 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
         _ if running => "Running".into(),
         _ if !ready => "The OVMF firmware or the managed win11.img is missing.".into(),
         State::Ready => "Programs open from the stored Windows.".into(),
-        State::Prepares => "CranOS prepares Windows. This happens after each start of the computer.".into(),
+        State::Prepares => "CranOS prepares Windows.".into(),
         State::Failed(why) => cranos_runtime::user_message::app_launch_failure("Windows", why),
         State::Nothing => String::new(),
     };
@@ -686,6 +686,16 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
     });
     if ready {
         rows.note(cranos_runtime::windows_container::CHANGES);
+        rows.note(if crate::lock_screen::has_password() {
+            "A password protects CranOS, so the prepared Windows does not go to the disk. CranOS prepares it again after each start \
+             of the computer."
+        } else if crate::store_key::is_there() {
+            "The prepared Windows lies on the disk and is encrypted. This computer holds the key, so a person with this \
+             computer can open it. Your files and the saved memory of other programs are not encrypted."
+        } else {
+            "This computer cannot keep a key, so the prepared Windows does not go to the disk. CranOS prepares it again after each \
+             start of the computer."
+        });
     }
     if let Some((container, usage)) = crate::svm_uefi::active_temp_disk_usage()
         && usage.cap_pages > 0

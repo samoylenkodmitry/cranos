@@ -2363,12 +2363,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     if cfg.role == Role::Container && !stored::is_there() && !windows_base::is_loading() {
         match stored::disk::load(cfg.clone()).await {
             Ok(()) | Err(Missing::NoCopy) => {}
-            Err(why) => {
-                kprintln!("[uefi] no stored guest from the disk: {}", why.text());
-                if matches!(why, Missing::Useless(_) | Missing::Unfit) {
-                    stored::forget();
-                }
-            }
+            // The next stored guest takes the place of this copy.
+            Err(why) => kprintln!("[uefi] no stored guest from the disk: {}", why.text()),
         }
     }
     // The copy for this guest does not leave the RAM.

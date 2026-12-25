@@ -1,0 +1,133 @@
+//! Writes blocks of saved memory to the drive. The drive works on several requests at a time.
+//!
+//! The desktop core only sends the requests and takes the answers. A free processor copies a block into the
+//! buffers of the driver, see [`crate::spare_work`]. The writer keeps the block until its last copy.
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::nvme::{OpenDisk, Piece, Stream, Ticket};
+use crate::spare_work::{self, Work};
+use crate::sync::SpinMutex;
+
+/// So many parts have a buffer at one time. The loads can use the other buffers.
+const OPEN: usize = 8;
+
+type Result<T> = core::result::Result<T, &'static str>;
+
+/// The data of one block. It does not change.
+pub trait Data: Send + Sync + 'static {
+    fn bytes(&self) -> &[u8];
+}
+
+struct Part<T> {
+    place: u64,
+    len: usize,
+    block: Arc<T>,
+    at: usize,
+}
+
+struct Shared {
+    /// Places on the disk with their data in a buffer of the driver.
+    filled: SpinMutex<Vec<(u64, Piece)>>,
+    /// The writer ended. The rest of the work has no use.
+    left: AtomicBool,
+}
+
+pub struct ChunkWriter<T: Data> {
+    shared: Arc<Shared>,
+    stream: Stream,
+    piece: usize,
+    parts: VecDeque<Part<T>>,
+    running: Vec<Ticket>,
+    /// So many parts wait for a copy or for the drive, or the drive works on them.
+    open: usize,
+}
+
+impl<T: Data> Drop for ChunkWriter<T> {
+    fn drop(&mut self) {
+        self.shared.left.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<T: Data> ChunkWriter<T> {
+    pub fn new(disk: OpenDisk) -> Result<Self> {
+        let stream = Stream::new(disk);
+        let piece = stream.piece()?;
+        let shared = Arc::new(Shared { filled: SpinMutex::new(Vec::new()), left: AtomicBool::new(false) });
+        Ok(Self { shared, stream, piece, parts: VecDeque::new(), running: Vec::new(), open: 0 })
+    }
+
+    /// Returns false while enough blocks wait. More of them would only fill the RAM.
+    pub fn wants_more(&self) -> bool {
+        self.parts.len() < OPEN
+    }
+
+    /// Takes a block for these places on the disk.
+    pub fn add(&mut self, places: Vec<(u64, usize)>, block: T) -> Result<()> {
+        if places.iter().map(|place| place.1).sum::<usize>() != block.bytes().len() {
+            return Err("a block does not fit to its places");
+        }
+        let block = Arc::new(block);
+        let mut at = 0;
+        for (mut place, mut len) in places {
+            while len > 0 {
+                let take = len.min(self.piece);
+                self.parts.push_back(Part { place, len: take, block: block.clone(), at });
+                (place, len, at) = (place + take as u64, len - take, at + take);
+            }
+        }
+        Ok(())
+    }
+
+    /// Works without a wait. Returns true when the drive has answered the writes of all blocks. The data can
+    /// still be in the cache of the drive, see [`Self::flush`].
+    pub fn step(&mut self) -> Result<bool> {
+        let mut index = 0;
+        while let Some(ticket) = self.running.get_mut(index) {
+            let Some(answer) = ticket.poll() else {
+                index += 1;
+                continue;
+            };
+            answer?;
+            self.running.swap_remove(index);
+            self.open -= 1;
+        }
+        loop {
+            // A copy on another processor can end at any time, so the lock does not stay.
+            let Some((place, piece)) = self.shared.filled.lock().pop() else { break };
+            let Some(ticket) = self.stream.write(place, &piece, false)? else {
+                self.shared.filled.lock().push((place, piece));
+                break;
+            };
+            self.running.push(ticket);
+        }
+        let mut works = Vec::new();
+        while self.open < OPEN && !self.parts.is_empty() {
+            let Some(blank) = self.stream.blank()? else { break };
+            let Some(Part { place, len, block, at }) = self.parts.pop_front() else { break };
+            self.open += 1;
+            let shared = self.shared.clone();
+            works.push(Work::new(move || {
+                if !shared.left.load(Ordering::Relaxed) {
+                    let piece = blank.fill(&block.bytes()[at..at + len]);
+                    shared.filled.lock().push((place, piece));
+                }
+                None
+            }));
+        }
+        spare_work::give(works);
+        Ok(self.open == 0 && self.parts.is_empty())
+    }
+
+    /// Brings the blocks to the disk. Call it after a true answer of [`Self::step`].
+    pub async fn flush(&mut self) -> Result<()> {
+        self.stream.flush().await
+    }
+
+    /// The number of requests that the drive had at one time.
+    pub fn most(&self) -> usize {
+        self.stream.most()
+    }
+}

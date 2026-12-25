@@ -1,22 +1,29 @@
 //! Writes the memory of closed programs into the store. The desktop core does it in short steps.
 //!
 //! Every index on the disk stays true, also when the power fails between two writes:
-//! 1. The old entry of the program leaves the index, and also the entries in the way. Flush.
-//! 2. The packed chunks go to the free place, then the header with their hashes. Flush.
-//! 3. The new entry goes into the index. Flush.
+//! 1. The old entry of a program leaves the index. A free place that holds the unpacked copy needs no more.
+//!    Without such a place all chunks are packed one time for their size, and the entries in the way leave
+//!    too. Flush.
+//! 2. The packed chunks go to the free place. Flush. Then the header with their hashes. Flush.
+//! 3. The new entry goes into the index. The older copy of a started system leaves it in the same step. Flush.
 //!
 //! A started system can hold the sign-in of a person, so its copy is encrypted, see [`cranos_runtime::sealed`].
 //! Each job takes a new key at its start and encrypts each chunk once.
 //!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
-//! A cancelled job can leave one command in the drive. The driver ends it before the next command, so an
-//! old write never lands on a newer copy.
+//! A cancelled job can leave commands in the drive. An old write never lands on a newer copy or on the zeros
+//! of a wipe:
+//! - The first queue ends its old command before the next one. Each job changes the index there before its
+//!   chunks go to the second queue.
+//! - The second queue takes no write before the end of a write without a user. [`Output::write`] waits for
+//!   it too.
 
-use super::pack::{Chunks, Memory};
+use super::pack::{Chunks, Memory, Packed};
 use super::{
-    NEVER, NEXT_PROBE, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
+    NEVER, NEXT_PROBE, STEP_NS, STORE, STORE_COMES, STORE_FILE_PATH, StoreBacking, cancel_prefetch_for,
     ensure_store_open, run, wipe, write_index,
 };
+use crate::chunk_writer::ChunkWriter;
 use crate::cpu::now_nanos;
 use crate::nvme;
 use crate::sync::SpinMutex;
@@ -33,7 +40,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
 use cranos_runtime::sealed::{self, Block};
-use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_packed_header};
+use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::vm_snapshot::{
+    DISK_SNAPSHOT_ALIGN, SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, encode_packed_header,
+};
 
 /// One step gives this many bytes to the disk. This takes less than a millisecond.
 const PIECE: usize = 512 * 1024;
@@ -244,6 +254,10 @@ pub fn abandon() {
     super::create::abandon();
 }
 
+fn failed(error: &'static str) -> String {
+    format!("write CRANDSK3: {error}")
+}
+
 /// What stands before the chunks.
 enum Head {
     Program(SnapshotManifest),
@@ -355,51 +369,45 @@ async fn write(source: Source) -> Result<(), String> {
         return Err("invalid name".to_string());
     }
     let mut out = Output::open().await?;
-    // The place on the disk needs the size. So all chunks are packed twice, and no copy of them fills the RAM.
-    let mut stored = Vec::with_capacity(memory.chunks());
-    let mut chunks = Chunks::measure(&memory);
-    while let Some(packed) = chunks.next().await {
-        stored.push(packed.len);
-        DONE_MIB.fetch_add(1, Ordering::Relaxed);
-    }
-    let (offsets, byte_len) = head.places(&stored)?;
-    if offsets.len() != memory.chunks() {
-        return Err("snapshot chunk count mismatch".to_string());
-    }
-
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
-    while super::LOADS.load(Ordering::Acquire) > 0 {
-        checkpoint().await;
+    let loads_end = async || {
+        while super::LOADS.load(Ordering::Acquire) > 0 {
+            checkpoint().await;
+        }
+    };
+    loads_end().await;
+    let count = memory.chunks();
+    let (offsets, most_bytes) = head.places(&vec![CHUNK as u32; count])?;
+    if offsets.len() != count {
+        return Err("snapshot chunk count mismatch".to_string());
     }
-    let place = match rank {
-        Rank::Prepared => {
-            let place = out.change_index(|store| {
-                store.index.make_room_for_prepared(store.capacity, byte_len, &key, version)
-            });
-            let Some((place, _)) = place.await? else {
-                super::change_note(&key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
-                return Err("no free place for a prepared program".to_string());
-            };
-            place
-        }
-        Rank::System => {
-            let place = out.change_index(|store| store.index.make_room_for_system(store.capacity, byte_len, &key));
-            place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
-        }
-        Rank::Person => {
-            let place = out.change_index(|store| {
-                // Nobody misses a prepared program, and CranOS makes a system again.
-                let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
-                let (place, mut removed) = store.index.make_room(store.capacity, byte_len, &key)?;
-                removed.retain(|key| !quiet.contains(key));
-                Some((place, removed))
-            });
-            let place = place.await?;
-            let (place, removed) =
-                place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
-            removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
-            place
+    let first = offsets.first().copied().unwrap_or(most_bytes);
+    let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
+        // The memory of a person stays when a prepared program has the same version.
+        let is_refused = rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
+        (!is_refused).then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System)).flatten()
+    };
+    let mut place = None;
+    if out.store(|store| find(&mut store.index.clone(), store.capacity))?.is_some() {
+        place = out.change_index(|store| find(&mut store.index, store.capacity)).await?;
+    }
+    let mut size_ms = 0;
+    // A chunk has 2 MiB. Each pass over it counts as a half.
+    let (place, room, mib) = match place {
+        Some(place) => (place, most_bytes, 2),
+        None => {
+            let began = now_nanos();
+            let mut stored = Vec::with_capacity(count);
+            let mut chunks = Chunks::measure(&memory);
+            while let Some(packed) = chunks.next().await {
+                stored.push(packed.len);
+                DONE_MIB.fetch_add(1, Ordering::Relaxed);
+            }
+            size_ms = now_nanos().saturating_sub(began) / 1_000_000;
+            loads_end().await;
+            let byte_len = head.places(&stored)?.1;
+            (make_room(&out, rank, &key, version, byte_len).await?, byte_len, 1)
         }
     };
 
@@ -408,24 +416,40 @@ async fn write(source: Source) -> Result<(), String> {
         Head::Program(_) => None,
     };
     let mut chunks = Chunks::new(&memory, save_key);
-    let mut blocks = Vec::with_capacity(stored.len());
+    let mut blocks = Vec::with_capacity(count);
+    let mut writer = ChunkWriter::<Packed>::new(out.disk).map_err(failed)?;
     let mut unsafe_bytes = 0;
-    for (&len, &offset) in stored.iter().zip(&offsets) {
-        let Some(packed) = chunks.next().await.filter(|packed| packed.len == len) else {
-            return Err("the memory of the copy changed".to_string());
-        };
-        let data = packed.bytes.as_deref().unwrap_or_else(|| chunks.raw());
-        for (i, piece) in data.chunks(PIECE).enumerate() {
-            out.write(place + offset + (i * PIECE) as u64, piece).await?;
+    let mut at = first;
+    loop {
+        while unsafe_bytes < FLUSH_BYTES
+            && writer.wants_more()
+            && let Some(packed) = chunks.take()
+        {
+            let (len, sha256) = (packed.len, packed.sha256);
+            if at + u64::from(len) > room {
+                return Err("the memory of the copy changed".to_string());
+            }
+            writer.add(out.ranges(place + at, len as usize)?, packed).map_err(failed)?;
+            blocks.push(Block { len, sha256 });
+            at += u64::from(len).next_multiple_of(DISK_SNAPSHOT_ALIGN as u64);
+            unsafe_bytes += len as usize;
+            DONE_MIB.fetch_add(mib, Ordering::Relaxed);
         }
-        blocks.push(Block { len, sha256: packed.sha256 });
-        DONE_MIB.fetch_add(1, Ordering::Relaxed);
-        unsafe_bytes += data.len();
-        if unsafe_bytes >= FLUSH_BYTES {
+        let is_last = blocks.len() == count;
+        if writer.step().map_err(failed)? && (is_last || unsafe_bytes >= FLUSH_BYTES) {
+            writer.flush().await.map_err(failed)?;
             unsafe_bytes = 0;
-            out.flush().await?;
+            if is_last {
+                break;
+            }
         }
+        crate::spare_work::help(now_nanos() + STEP_NS);
+        checkpoint().await;
+        // The job ends when the store opened again.
+        out.store(|_| ())?;
     }
+    let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
+    let byte_len = head.places(&stored)?.1;
     for (i, piece) in head.finish(&key, &blocks)?.chunks(PIECE).enumerate() {
         out.write(place + (i * PIECE) as u64, piece).await?;
     }
@@ -440,12 +464,47 @@ async fn write(source: Source) -> Result<(), String> {
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us, {size_ms} ms of it for the size, {} requests at one time",
         byte_len >> 20,
         blocks.len(),
         now_nanos().saturating_sub(began) / 1_000,
+        writer.most(),
     );
     Ok(())
+}
+
+/// Takes older copies out of the index until the new one fits. Returns its place.
+async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: u64) -> Result<u64, String> {
+    Ok(match rank {
+        Rank::Prepared => {
+            let place = out.change_index(|store| {
+                store.index.make_room_for_prepared(store.capacity, byte_len, key, version)
+            });
+            let Some((place, _)) = place.await? else {
+                super::change_note(key, |note| (note.version, note.mib) = (version, byte_len.div_ceil(1 << 20) as u32));
+                return Err("no free place for a prepared program".to_string());
+            };
+            place
+        }
+        Rank::System => {
+            let place = out.change_index(|store| store.index.make_room_for_system(store.capacity, byte_len, key));
+            place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
+        }
+        Rank::Person => {
+            let place = out.change_index(|store| {
+                // Nobody misses a prepared program, and CranOS makes a system again.
+                let quiet: Vec<_> = store.index.notes.iter().filter(|n| n.prepared).map(|n| n.key.clone()).collect();
+                let (place, mut removed) = store.index.make_room(store.capacity, byte_len, key)?;
+                removed.retain(|key| !quiet.contains(key));
+                Some((place, removed))
+            });
+            let place = place.await?;
+            let (place, removed) =
+                place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+            removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
+            place
+        }
+    })
 }
 
 /// The open store of one job. It ends when the store opens again, because the index can be another one.
@@ -498,10 +557,16 @@ impl Output {
         Ok(value)
     }
 
+    fn ranges(&self, at: u64, len: usize) -> Result<Vec<(u64, usize)>, String> {
+        let ranges = self.store(|store| store.translate_slices(at, len))?;
+        ranges.ok_or_else(|| "snapshot store write out of extent bounds".to_string())
+    }
+
     pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
-        let ranges = self
-            .store(|store| store.translate_slices(at, data.len()))?
-            .ok_or("snapshot store write out of extent bounds")?;
+        while nvme::has_lost_write(self.disk).map_err(failed)? {
+            checkpoint().await;
+        }
+        let ranges = self.ranges(at, data.len())?;
         self.command(nvme::Job::write(self.disk, ranges, data.to_vec())).await
     }
 
@@ -514,6 +579,6 @@ impl Output {
         self.disk = disk;
         // The drive takes one command at a time. In this pass the running programs can use it.
         checkpoint().await;
-        result.map(drop).map_err(|error| format!("write CRANDSK3: {error}"))
+        result.map(drop).map_err(failed)
     }
 }

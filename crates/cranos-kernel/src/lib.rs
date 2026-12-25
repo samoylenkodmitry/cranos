@@ -20,6 +20,7 @@ mod build_job;
 mod build_service;
 mod card_test;
 mod chunk_reader;
+mod chunk_writer;
 mod clipboard;
 mod launcher;
 mod last_save;

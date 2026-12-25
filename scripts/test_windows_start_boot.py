@@ -269,7 +269,7 @@ def stored(guest: Guest, more: str = "") -> dict:
     return guest.call("/vm/uefi/stored" + more)
 
 
-def close_program(guest: Guest) -> None:
+def close_window(guest: Guest) -> None:
     def focused() -> list[bool]:
         return [window["focused"] for window in guest.call("/vm/window").get("v2_windows", [])]
 
@@ -287,10 +287,14 @@ def close_program(guest: Guest) -> None:
         while (agent := guest.call("/vm/uefi/status")["win_agent"])["mapped_windows"] and time.monotonic() < end:
             time.sleep(0.2)
         if not agent["mapped_windows"]:
-            wait_ended(guest, 120)
             return
         say(f"Alt+F4 number {lost + 1} was lost, Windows got {agent['events_sent'] - before} events, focus: {focused()}")
     raise AssertionError("the program did not close")
+
+
+def close_program(guest: Guest) -> None:
+    close_window(guest)
+    wait_ended(guest, 120)
 
 
 def prepares(state: dict) -> bool:
@@ -410,11 +414,7 @@ def with_programs(guest: Guest, disk: int, seconds: int) -> None:
             say(f"the open Windows program is {other} {time.monotonic() - began:.1f} s after the desktop")
             if other == "light":
                 shows_its_edge(desktop, host)
-        guest.call("/input", {"type": "key", "code": "F4", "alt": True})
-        end = time.monotonic() + 30
-        while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:
-            assert time.monotonic() < end, "the program did not close"
-            time.sleep(0.2)
+        close_window(guest)
         begin = time.monotonic()
         state = wait_ended(guest, 120)
         say(f"the container ended {time.monotonic() - begin:.0f} s after its last window: {state['shutdown_reason']!r}, "

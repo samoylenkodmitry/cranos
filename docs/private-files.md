@@ -106,9 +106,11 @@ The last test needs QEMU 11. An older version cannot remove a namespace. The tes
 
 ## The memory of stored programs
 
-The saved memory of programs can have some GiB. A [second queue](../crates/cranos-kernel/src/nvme/bulk.rs) of the controller reads it. The driver sends up to 16 requests of 512 KiB at one time. A start that a person waits for can use all of them. The other loads use four. While a guest or a file uses the drive, the other loads use one, so they never stop. The first queue stays free for these users. A controller with one queue gets one request after the other in the first queue. The log says so.
+The saved memory of programs can have some GiB. A [second queue](../crates/cranos-kernel/src/nvme/bulk.rs) of the controller reads and writes it. The driver sends up to 16 requests of 512 KiB at one time. A start that a person waits for can use all of them. The other loads and the saves use four. While a guest or a file uses the drive, they use one, so they never stop. The first queue stays free for these users. A controller with one queue gets one request after the other in the first queue. The log says so.
 
 The driver owns a buffer for each request. It can be used again when the drive has answered or the reset has ended, and when no core reads the data. A load that ends early leaves its requests to the driver. Each command has a number of its own, also after a cancel. A command without an answer after 5 s ends all requests of this queue with an error, and the recovery begins. The recovery makes both queues again.
+
+A save that ends early can leave writes in the drive. They can still change the disk. The second queue takes no new write before their end. The zeros of a wipe go through the first queue, and they wait too. So an old write never lands on a newer copy or on the zeros. A save takes at most half of the buffers, so a start always finds one. The data is safe only after a flush. A reset between a write and its flush ends the save.
 
 The [reader](../crates/cranos-kernel/src/chunk_reader.rs) sends the requests on the desktop core. A processor without other work copies the data and compares the SHA-256 of each block of 2 MiB. It does this in [pieces](../crates/cranos-kernel/src/spare_work.rs) of less than 1 ms. A computer without a free processor does the pieces on the desktop core. The memory goes to a program only after all sums are right.
 

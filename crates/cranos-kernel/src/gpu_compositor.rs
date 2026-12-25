@@ -396,9 +396,41 @@ pub fn count_ui_composition() {
 
 /// Number of screen pixels that the CPU compositor drew again.
 static CPU_REDRAWN_PX: AtomicU64 = AtomicU64::new(0);
+/// Number of screen pixels composited on the GPU across daily-desktop and `wgpu_host` passes.
+static GPU_DAMAGED_PX: AtomicU64 = AtomicU64::new(0);
+/// Number of `CranposeWgpuHost` frames composited on the GPU path.
+static WGPU_GPU_COMPOSITES: AtomicU64 = AtomicU64::new(0);
+/// Number of `CranposeWgpuHost` frames composited on the CPU shadow fallback path.
+static WGPU_CPU_COMPOSITES: AtomicU64 = AtomicU64::new(0);
+/// Number of secondary window layers composited by `CranposeWgpuHost`.
+static WGPU_LAYERS_COMPOSITED: AtomicU64 = AtomicU64::new(0);
+/// Total damaged pixel area composited by `CranposeWgpuHost`.
+static WGPU_DAMAGED_PX: AtomicU64 = AtomicU64::new(0);
+/// Number of zero-damage frames skipped by `CranposeWgpuHost`.
+static WGPU_ZERO_DAMAGE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn count_cpu_redrawn_px(pixels: u64) {
     CPU_REDRAWN_PX.fetch_add(pixels, Ordering::Relaxed);
+}
+
+/// Records one `CranposeWgpuHost` compositing pass (GPU vs CPU fallback) and its damaged area.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn record_wgpu_composite(used_gpu: bool, damaged_px: u64, layers_composited: u64) {
+    if used_gpu {
+        WGPU_GPU_COMPOSITES.fetch_add(1, Ordering::Relaxed);
+        GPU_DAMAGED_PX.fetch_add(damaged_px, Ordering::Relaxed);
+    } else {
+        WGPU_CPU_COMPOSITES.fetch_add(1, Ordering::Relaxed);
+        CPU_REDRAWN_PX.fetch_add(damaged_px, Ordering::Relaxed);
+    }
+    WGPU_LAYERS_COMPOSITED.fetch_add(layers_composited, Ordering::Relaxed);
+    WGPU_DAMAGED_PX.fetch_add(damaged_px, Ordering::Relaxed);
+}
+
+/// Records one `CranposeWgpuHost` frame skipped with zero pending damage.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn record_wgpu_zero_damage_skip() {
+    WGPU_ZERO_DAMAGE_SKIPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Selects the preferred compositor backend (`cpu_reference` or `gpu_textured_quad`).
@@ -1027,6 +1059,7 @@ pub fn compose_and_present(
         st.has_pending_retry = st.scene.as_ref().unwrap().has_unpresented_damage();
         st.active_backend = CompositorBackendKind::GpuTexturedQuad;
         st.gpu_timing.record(elapsed_us);
+        GPU_DAMAGED_PX.fetch_add(sub.damage.area_px(), Ordering::Relaxed);
         let vseq = st.scene.as_ref().unwrap().visible_seq();
         GPU_VISIBLE_SEQ.store(vseq, Ordering::Release);
         st.drain_retired_scenes();
@@ -1184,7 +1217,8 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
     up_to_date
 }
 
-/// Live JSON telemetry for `GET /gpu/compositor` (backend, sequence, timings, VRAM pool, pins).
+/// Live JSON telemetry for `GET /gpu/compositor` and `GET /gpu/compositor/status`
+/// (backend, sequence, timings, damaged pixel area, wgpu composite counts, VRAM pool, pins).
 pub fn status_json() -> String {
     let st = STATE.lock();
     let (vseq, fence, front_slot, skipped, aborted, pins, win_count, retired_backings) =
@@ -1202,7 +1236,7 @@ pub fn status_json() -> String {
         });
     let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = vram_arbiter::persistent_pool_stats();
     format!(
-        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
+        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"gpu_damaged_px\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"wgpu_gpu_composites\":{},\"wgpu_cpu_composites\":{},\"wgpu_layers_composited\":{},\"wgpu_damaged_px\":{},\"wgpu_zero_damage_skips\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
         st.active_backend.as_str(),
         st.preferred_backend.as_str(),
         nvgpu_ui::is_ready(),
@@ -1222,11 +1256,17 @@ pub fn status_json() -> String {
         st.gpu_timing.last_us,
         st.gpu_timing.avg_us(),
         st.gpu_timing.p99_us(),
+        GPU_DAMAGED_PX.load(Ordering::Relaxed),
         st.cpu_timing.frames,
         st.cpu_timing.last_us,
         st.cpu_timing.avg_us(),
         st.cpu_timing.p99_us(),
         CPU_REDRAWN_PX.load(Ordering::Relaxed),
+        WGPU_GPU_COMPOSITES.load(Ordering::Relaxed),
+        WGPU_CPU_COMPOSITES.load(Ordering::Relaxed),
+        WGPU_LAYERS_COMPOSITED.load(Ordering::Relaxed),
+        WGPU_DAMAGED_PX.load(Ordering::Relaxed),
+        WGPU_ZERO_DAMAGE_SKIPS.load(Ordering::Relaxed),
         st.ui_timing.frames,
         st.ui_timing.last_us,
         st.ui_timing.total_us,

@@ -129,6 +129,7 @@ mod win_agent_host;
 mod sandbox;
 mod search_index;
 mod serial;
+mod shader_pack_store;
 mod smp;
 mod smp_selftest;
 mod spare_work;
@@ -2333,6 +2334,7 @@ fn kernel_main(
         driver_host::restore();
         dev_loop::restore();
         toolchain_bootstrap::restore();
+        shader_pack_store::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");

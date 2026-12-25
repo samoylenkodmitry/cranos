@@ -151,6 +151,7 @@ pub mod service_ipc;
 pub mod service_log;
 pub mod session_end;
 pub mod shader_handles;
+pub mod shader_pack_store;
 pub mod silence;
 pub mod sleeping_linux;
 pub mod snapshot_store_init;

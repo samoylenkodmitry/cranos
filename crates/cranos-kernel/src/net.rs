@@ -3078,6 +3078,22 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/shaders/store" {
+            let body = crate::shader_pack_store::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/shaders/store/verify" {
+            match crate::shader_pack_store::verify_self_check_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/gpu/virtio_probe" {
             match crate::virtio_gpu::run_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

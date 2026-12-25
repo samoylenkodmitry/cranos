@@ -16,13 +16,12 @@ use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::capture_storage::{
-    CaptureTarget, RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, choose_capture_target, classify_capture_file,
-    is_safe_capture_filename,
+    CaptureSaveOutcome, CaptureStore, CaptureTarget, MAX_CAPTURE_STORE_BYTES,
+    MAX_SINGLE_CAPTURE_BYTES, PendingCapture, RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR,
+    SavedCaptureNote, choose_capture_target, classify_capture_file, is_safe_capture_filename,
 };
 use cranos_runtime::host_desktop::DesktopPixelFormat;
-use cranos_runtime::work_state::{
-    DocumentWork, EvictionPlan, SaveOutcome, SaveToken, WorkState, plan_ram_eviction,
-};
+use cranos_runtime::work_state::{SaveToken, WorkState};
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
 };
@@ -37,9 +36,8 @@ use crate::{cpu, fat32, fb, kprintln};
 const IDENTITY_ESP_PATH: &str = "/esp/CRANVR.ID";
 const PAIRED_ESP_PATH: &str = "/esp/CRANVR.KEY";
 
-const MAX_STORE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SINGLE_CAPTURE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_INFLIGHT_TRANSFERS: usize = 4;
+const MAX_COLLISION_RETRIES: u8 = 32;
 
 // ============================================================================
 // ESP Identity & Paired Headset Key Persistence
@@ -118,88 +116,11 @@ pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
 // ============================================================================
 
 /// Outcome of storing a capture: distinguishes confirmed durable persistence from RAM-only fallback.
-#[derive(Clone, Debug)]
-pub struct SavedCapture {
-    pub name: String,
-    pub bytes: usize,
-    pub persisted_path: Option<String>,
-    pub persist_error: Option<String>,
-}
+pub type SavedCapture = SavedCaptureNote;
 
-impl SavedCapture {
-    pub fn user_note(&self, verb: &str) -> String {
-        if let Some(ref path) = self.persisted_path {
-            format!("{verb}: {path}")
-        } else if let Some(ref err) = self.persist_error {
-            format!("RAM only ({err}): {}", self.name)
-        } else {
-            format!("RAM only: {}", self.name)
-        }
-    }
-}
+static CAPTURE_STORE: Mutex<CaptureStore> = Mutex::new(CaptureStore::new());
 
-struct StoredCapture {
-    name: String,
-    content_type: &'static str,
-    kind: &'static str,
-    size_bytes: usize,
-    bytes: Option<Arc<Vec<u8>>>,
-    persisted_path: Option<String>,
-    persist_error: Option<String>,
-    created_ns: u64,
-    work: DocumentWork,
-}
-
-struct CaptureStoreState {
-    entries: VecDeque<StoredCapture>,
-    ram_bytes: usize,
-    seq: u32,
-    next_work_id: u64,
-    hydrated: bool,
-}
-
-impl CaptureStoreState {
-    const fn new() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            ram_bytes: 0,
-            seq: 0,
-            next_work_id: 1,
-            hydrated: false,
-        }
-    }
-
-    fn alloc_work_id(&mut self) -> u64 {
-        let id = self.next_work_id;
-        self.next_work_id = self.next_work_id.saturating_add(1).max(1);
-        id
-    }
-
-    fn new_name(&mut self, prefix: &str, ext: &str) -> String {
-        loop {
-            self.seq = self.seq.wrapping_add(1);
-            let name = unique_name(prefix, ext, self.seq);
-            if !self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
-                return name;
-            }
-        }
-    }
-
-    /// Gives a capture another name.
-    fn rename(&mut self, old: &str) -> String {
-        let (stem, ext) = old.rsplit_once('.').unwrap_or((old, "png"));
-        self.seq = self.seq.wrapping_add(1);
-        let name = format!("{stem}-{:03}.{ext}", self.seq);
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == old) {
-            entry.name = name.clone();
-        }
-        name
-    }
-}
-
-static CAPTURE_STORE: Mutex<CaptureStoreState> = Mutex::new(CaptureStoreState::new());
-
-fn store_lock() -> MutexGuard<'static, CaptureStoreState> {
+fn store_lock() -> MutexGuard<'static, CaptureStore> {
     CAPTURE_STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -218,7 +139,7 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
 /// Adds the pictures and the recordings of the disks to the list. Only a remote request needs the list. The
 /// first one waits for the disks.
 fn ensure_hydrated() {
-    if store_lock().hydrated {
+    if store_lock().is_hydrated() {
         return;
     }
     let mut roots = fat32::data_mounts();
@@ -238,30 +159,13 @@ fn ensure_hydrated() {
                 let Some((kind, content_type)) = classify_capture_file(&name, is_video_dir) else {
                     continue;
                 };
-                discovered.push(StoredCapture {
-                    persisted_path: Some(format!("{dir}/{name}")),
-                    name,
-                    content_type,
-                    kind,
-                    size_bytes: size as usize,
-                    bytes: None,
-                    persist_error: None,
-                    created_ns: 0,
-                    work: DocumentWork::new_clean(0),
-                });
+                let full_path = format!("{dir}/{name}");
+                discovered.push((name, kind, content_type, size as usize, full_path));
             }
         }
     }
 
-    let mut st = store_lock();
-    st.hydrated = true;
-    for mut item in discovered {
-        if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&item.name)) {
-            let id = st.alloc_work_id();
-            item.work = DocumentWork::new_clean(id);
-            st.entries.push_back(item);
-        }
-    }
+    store_lock().hydrate_discovered(discovered);
 }
 
 static ROOT: Mutex<Option<String>> = Mutex::new(None);
@@ -311,6 +215,7 @@ struct Job {
     kind: &'static str,
     bytes: Arc<Vec<u8>>,
     save_token: SaveToken,
+    collision_retries: u8,
     then: Then,
     step: Step,
 }
@@ -327,15 +232,23 @@ impl Job {
 
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static HEADSET_NOTES: Mutex<VecDeque<(CaptureKind, String)>> = Mutex::new(VecDeque::new());
-/// The results of the remote request in [`Then::AnswerAll`]: on the disk, refused.
-static TRIED: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// Per-client results of remote requests in [`Then::AnswerAll`]: `(persisted, failed)`.
+static TRIED: Mutex<BTreeMap<(usize, u64), (usize, usize)>> = Mutex::new(BTreeMap::new());
 
 fn lock<T>(what: &'static Mutex<T>) -> MutexGuard<'static, T> {
     what.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn add_job(name: String, kind: &'static str, bytes: Arc<Vec<u8>>, save_token: SaveToken, then: Then) {
-    lock(&JOBS).push_back(Job { name, kind, bytes, save_token, then, step: Step::New });
+fn add_job(pending: PendingCapture, then: Then) {
+    lock(&JOBS).push_back(Job {
+        name: pending.name,
+        kind: pending.kind,
+        bytes: pending.bytes,
+        save_token: pending.token,
+        collision_retries: 0,
+        then,
+        step: Step::New,
+    });
 }
 
 /// Aggregate [`WorkState`] across all captures currently tracked in the store.
@@ -343,7 +256,7 @@ fn add_job(name: String, kind: &'static str, bytes: Arc<Vec<u8>>, save_token: Sa
 /// Empty store resolves to [`WorkState::Unknown`]; any pending, RAM-only, or flush-failed
 /// capture resolves to [`WorkState::Unsaved`].
 pub fn work_state() -> WorkState {
-    WorkState::combine(store_lock().entries.iter().map(|e| e.work.state()))
+    store_lock().work_state()
 }
 
 /// Some captures are not on the disk yet.
@@ -362,58 +275,12 @@ pub fn save_capture(
     bytes: Vec<u8>,
     then: Then,
 ) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err(String::from("Capture produced no bytes."));
-    }
-    if bytes.len() > MAX_SINGLE_CAPTURE_BYTES {
-        return Err(format!(
-            "Capture exceeds {} MiB limit.",
-            MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024)
-        ));
-    }
-    let bytes = Arc::new(bytes);
-    let size_bytes = bytes.len();
+    let created_ns = cpu::now_nanos();
     let mut st = store_lock();
-    let name = st.new_name(prefix, ext);
-    // Drop cached RAM bytes only from durably Saved captures; never evict unsaved captures.
-    let summary: Vec<(WorkState, usize)> = st
-        .entries
-        .iter()
-        .map(|e| (e.work.state(), e.bytes.as_ref().map_or(0, |b| b.len())))
-        .collect();
-    match plan_ram_eviction(&summary, size_bytes, MAX_STORE_BYTES) {
-        EvictionPlan::DropSavedCaches(indices) => {
-            for idx in indices {
-                if let Some(entry) = st.entries.get_mut(idx)
-                    && let Some(buf) = entry.bytes.take()
-                {
-                    st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
-                }
-            }
-        }
-        EvictionPlan::PreserveUnsaved => {
-            return Err(String::from(
-                "Capture memory is full with unsaved captures. Free disk space and save them first.",
-            ));
-        }
-    }
-    let work_id = st.alloc_work_id();
-    let mut work = DocumentWork::new_unsaved(work_id);
-    let save_token = work.begin_save();
-    st.ram_bytes = st.ram_bytes.saturating_add(size_bytes);
-    st.entries.push_back(StoredCapture {
-        name: name.clone(),
-        content_type,
-        kind,
-        size_bytes,
-        bytes: Some(Arc::clone(&bytes)),
-        persisted_path: None,
-        persist_error: None,
-        created_ns: cpu::now_nanos(),
-        work,
-    });
+    let name = st.alloc_unique_name(|seq| unique_name(prefix, ext, seq));
+    let pending = st.stage_capture(name.clone(), content_type, kind, bytes, created_ns)?;
     drop(st);
-    add_job(name.clone(), kind, bytes, save_token, then);
+    add_job(pending, then);
     Ok(name)
 }
 
@@ -436,62 +303,57 @@ pub fn poll() -> bool {
         }
         Step::Search(look) => match look.poll() {
             None => return true,
-            Some(Ok(target)) => job.write(target).map_err(|why| (SaveOutcome::Failed, why)),
-            Some(Err(why)) => Err((SaveOutcome::Volatile, why)),
+            Some(Ok(target)) => job.write(target).map_err(|why| (false, why)),
+            Some(Err(why)) => Err((true, why)),
         },
         Step::Write(number, target) => match fat32::result(*number) {
             None => return true,
             Some(Ok(())) => Ok(Some(target.full_path.clone())),
             // A clock that went back can give the name of an older picture.
             Some(Err(fat32::EXISTS)) => {
-                let target = target.clone();
-                job.name = store_lock().rename(&job.name);
-                job.write(target).map_err(|why| (SaveOutcome::Failed, why))
+                if job.collision_retries >= MAX_COLLISION_RETRIES {
+                    Err((false, fat32::EXISTS))
+                } else {
+                    let target = target.clone();
+                    match store_lock().rename_on_collision(&job.name) {
+                        Ok(renamed) => {
+                            job.name = renamed;
+                            job.collision_retries = job.collision_retries.saturating_add(1);
+                            job.write(target).map_err(|why| (false, why))
+                        }
+                        Err(why) => Err((false, why)),
+                    }
+                }
             }
-            Some(Err(why)) => Err((SaveOutcome::Failed, why)),
+            Some(Err(why)) => Err((false, why)),
         },
     };
-    let (outcome, path) = match result {
+    let outcome = match result {
         Ok(None) => return true,
-        Ok(Some(path)) => (SaveOutcome::Durable, Ok(path)),
-        Err((outcome, why)) => (outcome, Err(String::from(why))),
+        Ok(Some(path)) => CaptureSaveOutcome::Durable(path),
+        Err((true, why)) => CaptureSaveOutcome::Volatile(String::from(why)),
+        Err((false, why)) => CaptureSaveOutcome::Failed(String::from(why)),
     };
-    let Some(Job { name, kind, bytes, save_token, then, .. }) = jobs.pop_front() else { return false };
-    let last_try = !jobs.iter().any(|job| matches!(job.then, Then::AnswerAll(_)));
+    let Some(Job { name, bytes, save_token, then, .. }) = jobs.pop_front() else {
+        return false;
+    };
+    let last_try = match then {
+        Then::AnswerAll(client) => !jobs.iter().any(|job| {
+            matches!(
+                job.then,
+                Then::AnswerAll(other) if other.conn_idx == client.conn_idx && other.token == client.token
+            )
+        }),
+        _ => false,
+    };
     drop(jobs);
-    let (persisted_path, persist_error) = match path {
-        Ok(path) => {
-            kprintln!("[vr] persisted capture: {path} ({} B)", bytes.len());
-            (Some(path), None)
-        }
-        Err(why) => {
-            kprintln!("[vr] capture kept in RAM only ({why}): {name} ({} B)", bytes.len());
-            (None, Some(why))
-        }
-    };
-    {
-        let mut st = store_lock();
-        if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
-            entry.persisted_path = persisted_path.clone();
-            entry.persist_error = persist_error.clone();
-            let _ = entry.work.finish_save(save_token, outcome);
-        } else if persisted_path.is_some() {
-            let content_type = classify_capture_file(&name, kind == "video").map_or("application/octet-stream", |(_, ty)| ty);
-            let work_id = st.alloc_work_id();
-            st.entries.push_back(StoredCapture {
-                name: name.clone(),
-                content_type,
-                kind,
-                size_bytes: bytes.len(),
-                bytes: None,
-                persisted_path: persisted_path.clone(),
-                persist_error: None,
-                created_ns: cpu::now_nanos(),
-                work: DocumentWork::new_clean(work_id),
-            });
-        }
+    let saved = store_lock().complete_save(&name, save_token, outcome);
+    if let Some(ref path) = saved.persisted_path {
+        kprintln!("[vr] persisted capture: {path} ({} B)", bytes.len());
+    } else if let Some(ref why) = saved.persist_error {
+        kprintln!("[vr] capture kept in RAM only ({why}): {} ({} B)", saved.name, bytes.len());
     }
-    tell(SavedCapture { name, bytes: bytes.len(), persisted_path, persist_error }, then, last_try);
+    tell(saved, then, last_try);
     true
 }
 
@@ -513,11 +375,22 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
             answer(client, body);
         }
         Then::AnswerAll(client) => {
-            let mut tried = lock(&TRIED);
-            if saved.persisted_path.is_some() { tried.0 += 1 } else { tried.1 += 1 }
-            if last_try {
-                answer_all(client, core::mem::take(&mut tried));
-            }
+            let key = (client.conn_idx, client.token);
+            let counts = {
+                let mut tried = lock(&TRIED);
+                let counts = tried.entry(key).or_insert((0, 0));
+                if saved.persisted_path.is_some() {
+                    counts.0 += 1;
+                } else {
+                    counts.1 += 1;
+                }
+                if last_try {
+                    tried.remove(&key).unwrap_or((0, 0))
+                } else {
+                    return;
+                }
+            };
+            answer_all(client, counts);
         }
         Then::Nothing => {}
     }
@@ -566,24 +439,12 @@ pub fn capture_desktop_screenshot(prefix: &str, then: Then) -> Result<String, St
 
 /// Tries all captures again that are only in the memory. The answer comes after the last one.
 pub fn retry_unsaved(client: HttpClient) {
-    let unsaved: Vec<_> = {
-        let jobs = lock(&JOBS);
-        let mut st = store_lock();
-        st.entries
-            .iter_mut()
-            .filter(|e| e.persisted_path.is_none() && !jobs.iter().any(|job| job.name == e.name))
-            .filter_map(|e| {
-                let bytes = Arc::clone(e.bytes.as_ref()?);
-                let token = e.work.begin_save();
-                Some((e.name.clone(), e.kind, bytes, token))
-            })
-            .collect()
-    };
+    let unsaved = store_lock().begin_retries();
     if unsaved.is_empty() {
         return answer_all(client, (0, 0));
     }
-    for (name, kind, bytes, token) in unsaved {
-        add_job(name, kind, bytes, token, Then::AnswerAll(client));
+    for pending in unsaved {
+        add_job(pending, Then::AnswerAll(client));
     }
 }
 
@@ -592,22 +453,19 @@ pub fn list_captures_json() -> String {
     ensure_hydrated();
     let storage_root = active_storage_root();
     let st = store_lock();
-    let mut ram_only_count = 0usize;
-    let store_work = WorkState::combine(st.entries.iter().map(|e| e.work.state()));
+    let ram_only_count = st.ram_only_count();
+    let store_work = st.work_state();
     let items: Vec<serde_json::Value> = st
-        .entries
+        .entries()
         .iter()
         .map(|e| {
-            if e.persisted_path.is_none() {
-                ram_only_count += 1;
-            }
             serde_json::json!({
                 "name": e.name,
                 "kind": e.kind,
                 "content_type": e.content_type,
                 "bytes": e.size_bytes,
-                "persisted": e.persisted_path.is_some(),
-                "work_state": e.work.state().as_str(),
+                "persisted": e.is_persisted(),
+                "work_state": e.work_state().as_str(),
                 "path": e.persisted_path,
                 "persist_error": e.persist_error,
                 "created_ns": e.created_ns,
@@ -620,8 +478,8 @@ pub fn list_captures_json() -> String {
         "ram_only_count": ram_only_count,
         "work_state": store_work.as_str(),
         "storage_root": storage_root,
-        "total_bytes": st.ram_bytes,
-        "limit_bytes": MAX_STORE_BYTES,
+        "total_bytes": st.ram_bytes(),
+        "limit_bytes": MAX_CAPTURE_STORE_BYTES,
         "captures": items,
     })
     .to_string()
@@ -636,7 +494,7 @@ pub fn read_capture(name: &str) -> Option<(&'static str, Arc<Vec<u8>>)> {
     ensure_hydrated();
     let (content_type, cached, persisted_path, size_bytes) = {
         let st = store_lock();
-        let entry = st.entries.iter().rev().find(|e| e.name == clean)?;
+        let entry = st.find_by_name(clean)?;
         (
             entry.content_type,
             entry.bytes.clone(),
@@ -656,7 +514,7 @@ pub fn read_capture(name: &str) -> Option<(&'static str, Arc<Vec<u8>>)> {
 
 pub fn capture_count() -> usize {
     ensure_hydrated();
-    store_lock().entries.len()
+    store_lock().entries().len()
 }
 
 // ============================================================================

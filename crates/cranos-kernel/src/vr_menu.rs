@@ -209,8 +209,10 @@ pub fn build_app_model(
         })
         .collect();
 
-    let captures_root = vr_captures::active_storage_root()
-        .unwrap_or_else(|| String::from("RAM-only (no writable FAT32 storage)"));
+    let recording_storage_detail = match vr_captures::active_storage_root() {
+        Some(root) => format!("Saves to {root}/Pictures/Screenshots & Videos/Recordings"),
+        None => String::from("RAM-only (no writable FAT32 storage with required free headroom)"),
+    };
 
     let mut model = AppModel {
         platform: HostPlatform::CranOs,
@@ -265,7 +267,7 @@ pub fn build_app_model(
         wine_prefix_label: String::from("Configured Steam VR container"),
         recording_controls: Some(RecordingControls {
             recording_running: sess.recording_running,
-            storage_detail: format!("Saves to {captures_root}/Pictures/Screenshots & Videos/Recordings"),
+            storage_detail: recording_storage_detail,
             footer_note: String::from(
                 "Bare-metal CranOS records headset eye captures or zero-reencode RTX NVENC HEVC with zero Linux networking.",
             ),

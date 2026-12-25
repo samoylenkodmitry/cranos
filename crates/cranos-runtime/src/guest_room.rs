@@ -25,17 +25,17 @@ pub fn window_place(open: usize, places: usize, alone: bool) -> Result<(), &'sta
 /// Nine of ten Linux programs never take more than this from their start until their end. The common
 /// Linux and the copy of a closed program are not part of it, because the guests share them.
 ///
-/// These numbers come from the lines `[guest-ram]` of two runs of `scripts/test_work_day_boot.py --case day`
-/// in the emulator on 25 December 2026. 23 guests showed a picture:
+/// These numbers come from the lines `[guest-ram]` of four runs of `scripts/test_work_day_boot.py --case day`
+/// in the emulator on 25 December 2026. 42 guests showed a picture:
 ///
 /// | MiB | median | nine of ten below | largest |
 /// | --- | --- | --- | --- |
-/// | until the end | 322 | 1122 | 1154 |
-/// | growth after the first picture | 66 | 282 | 538 |
+/// | until the end | 324 | 1122 | 1154 |
+/// | growth after the first picture | 76 | 336 | 578 |
 const LINUX_MOST: u64 = 1152 << 20;
 
 /// Nine of ten Linux programs take less than this after their first picture.
-pub const LINUX_GROWTH: u64 = 320 << 20;
+pub const LINUX_GROWTH: u64 = 384 << 20;
 
 /// A Linux program can take this much until its first picture.
 pub const LINUX_START: u64 = LINUX_MOST - LINUX_GROWTH;

@@ -15,6 +15,8 @@ end    A guest ends without a word in the middle of its changes. It can lose the
 keep   CranOS keeps the memory of the program. Each line that the program wrote before must be in the file.
 both   A program has a home, and a second guest mounts the same folder. Each must see each closed file of the
        other soon.
+sizes  A program reads its files while Linux in the guest has not sent all their writes. One process writes a log, and
+       another one reads it to the end. Each text must be right.
 full   A program makes files without a save, and another one takes the rest of the disk. Each file must be whole
        when the program heard of no error.
 
@@ -29,7 +31,7 @@ import tempfile
 import time
 
 from fault_disk import FaultDisk
-from linux_guest import live_bytes
+from linux_guest import live_bytes, surfaces
 from test_home_files_boot import must, text, wait
 from test_pooled_vfs_boot import (
     NET_CFG, SCRIPTS, CranosClient, Desktop, build_data_disk, build_image, build_initrd,
@@ -39,7 +41,7 @@ from test_pooled_vfs_boot import (
 
 HOMES, SHARED = "/vol0/homes", "/vol0/shared"
 ROWS = {"log": "log", "save": "save", "files": "ticks", "change": "change", "end": "end", "keep": "ticks",
-        "old": "ticks", "full": "full", "fill": "fill"}
+        "old": "ticks", "sizes": "sizes", "full": "full", "fill": "fill"}
 LINE = 23
 # Linux writes a change to the disk 30 s later. It looks for old changes every 5 s.
 LINUX_LOSS_MS = 35000
@@ -92,9 +94,15 @@ def start(d, name, seen=None, saved=True):
     return surface
 
 
-def close(d, surface, idle):
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-    wait_app_released(d, idle)
+def close(d, surface, idle, *others):
+    # CranOS closes only the window in front.
+    for number in (surface, *others):
+        d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": number})
+        wait("window in front", 10, lambda: d.get("/vm/window")["surface_id"] == number)
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": number})
+        wait("end of the window", 20, lambda: number not in surfaces(d.get("/vm/window")))
+    if idle is not None:
+        wait_app_released(d, idle)
 
 
 def whole(d, folder):
@@ -205,16 +213,25 @@ def both(d, today):
     print(f"  each program sees a file of the other after {longest / 1000:.1f} s at the latest", flush=True)
     for letter in "ab":
         assert text(d, f"{SHARED}/{letter}-0060") == content(f"{letter}-0060")
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": first})
-    close(d, second, idle)
+    close(d, second, idle, first)
+
+
+def sizes(d, today):
+    home, idle = f"{HOMES}/sizes", live_bytes(d)
+    surface = start(d, "sizes")
+    wait("end of the checks", 60, lambda: vfs(d, "stat", f"{home}/sizes-done")["ok"] or (whole(d, home) and False))
+    whole(d, home)
+    print(f"  {text(d, f'{home}/sizes-done').strip()} reads of a growing log", flush=True)
+    close(d, surface, idle)
 
 
 def full(d, today):
-    home, idle = f"{HOMES}/full", live_bytes(d)
+    home = f"{HOMES}/full"
     first = start(d, "fill", seen=f"{HOMES}/fill/big")
     second = start(d, "full", seen=f"{home}/part-0100")
     must(vfs(d, "write", f"{HOMES}/fill/go", "now"))
-    wait("end of the space", 90, lambda: vfs(d, "stat", f"{home}/full-done")["ok"] or (whole(d, home) and False))
+    # The file has its text when the disk has a place for it again.
+    wait("end of the space", 90, lambda: text(d, f"{home}/full-done") or (whole(d, home) and False))
     count, error = text(d, f"{home}/full-done").split(maxsplit=1)
     found = entries(d, home)
     sizes = {name: found.get(name) for name in (f"part-{i:04}" for i in range(1, int(count) + 1))}
@@ -222,8 +239,8 @@ def full(d, today):
     print(f"  the program made {count} files and then heard: {error.strip()}. {len(lost)} files are lost", flush=True)
     whole(d, home)
     must(vfs(d, "unlink", f"{HOMES}/fill/big"))
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": first})
-    close(d, second, idle)
+    # The storage service keeps memory after so many writes, so there is no number to compare.
+    close(d, second, None, first)
     assert not lost, lost[:9]
 
 
@@ -255,15 +272,18 @@ def after_the_cut(tmp, saved, lines):
         found = subprocess.run(["debugfs", "-R", f"cat /homes/save/{name}", part], check=True, capture_output=True, text=True)
         assert found.stdout == content(name), f"{name} is not on the disk, and its save returned: {found.stdout[:60]!r}"
     print(f"  each of the {saved // 4} saved files is on the disk", flush=True)
-    found = subprocess.run(["debugfs", "-R", "cat /homes/old/ticks", part], check=True, capture_output=True, text=True).stdout
-    numbers = [int(line.split()[0]) for line in found.splitlines()]
+    found = subprocess.run(["debugfs", "-R", "cat /homes/old/ticks", part], check=True, capture_output=True).stdout
+    # Linux writes whole pages. A program that goes on with its file can leave zeros in the last page.
+    whole_lines = found.rstrip(b"\0")
+    assert len(found) - len(whole_lines) < 4096, "more than the last page has zeros"
+    numbers = [int(line.split()[0]) for line in whole_lines.splitlines(keepends=True) if line.endswith(b"\n")]
     assert numbers == list(range(1, len(numbers) + 1)), "a line is missing"
     lost = lines - len(numbers)
     print(f"  a program without a save had {lines} lines and lost the last {lost / 1000:.1f} s", flush=True)
     assert lost < LINUX_LOSS_MS
 
 
-CASES = {case.__name__: case for case in (log, files, change, end, keep, both, full)}
+CASES = {case.__name__: case for case in (log, files, change, end, keep, both, sizes, full)}
 
 
 def boot(args, tmp, cases, cut):

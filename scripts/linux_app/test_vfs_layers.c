@@ -29,6 +29,9 @@ static uint64_t host_call(unsigned char *page, size_t len);
 #include "vfs_ro.c"
 #endif
 #include "vfs_folder_host.h"
+#ifdef __linux__
+#include "unsent_files.h"
+#endif
 
 static VfsState g_st;
 static uint8_t g_answer[8192];
@@ -106,6 +109,22 @@ static void write_file(const char *path, const char *text) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     assert(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0);
     assert(geteuid() != 0 || lchown(path, 1000, 1000) == 0);
+}
+
+/* A program reads files while Linux has not sent all their writes. */
+static void read_unsent_files(int cached) {
+    pid_t program = fork();
+    if (program == 0) {
+        int reads = 0;
+        /* Without the write cache Linux can show zeros for a moment at the end of a log. */
+        const char *fault = chdir(in(g_files, "home")) ? "the home" : check_unsent_files(cached ? &reads : NULL);
+        if (fault) fprintf(stderr, "test_vfs_layers: %s: %s\n", fault, strerror(errno));
+        else if (cached) printf("test_vfs_layers: %d reads of a growing log\n", reads);
+        fflush(stdout);
+        _exit(fault != NULL);
+    }
+    int status = 0;
+    assert(waitpid(program, &status, 0) == program && status == 0);
 }
 
 /* Opens the file and reads it once. Returns the length of its text or the error. */
@@ -425,6 +444,8 @@ static void test_write_cache(int own_times) {
     assert(close(fd) == 0);
     SAME(on_disk("/home/movie"), "short end");
 
+    read_unsent_files(1);
+
     /* A folder outside the home has no cache for writes. */
     fd = open(in(g_files, "mounts/docs/letter"), O_WRONLY | O_CREAT, 0644);
     put_text(fd, "letter");
@@ -440,6 +461,12 @@ static void test_write_cache(int own_times) {
     put_text(fd, "at once");
     SAME(on_disk("/home/draft"), "at once");
     assert(close(fd) == 0);
+    for (const char **name = (const char *[]){"hole", "old", "mapped", NULL}; *name; ++name) {
+        char path[64];
+        snprintf(path, sizeof(path), "home/%s", *name);
+        assert(unlink(in(g_files, path)) == 0);
+    }
+    read_unsent_files(0);
     stop();
 }
 

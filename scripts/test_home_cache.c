@@ -10,6 +10,7 @@
 //        appears.
 // end    writes 4000 such lines and then ends the guest at once, as a power cut of the guest does.
 // both   makes files with its own letter and looks for the files of the other program.
+// sizes  reads files while Linux has not sent all their writes. The checks are in linux_app/unsent_files.h.
 // full   makes files of 64 KiB until it hears of an error. Then it tells how many files it closed without one.
 // fill   takes all of the disk when a file "go" appears.
 #include <X11/Xlib.h>
@@ -21,6 +22,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "linux_app/unsent_files.h"
 
 #define HC_SHUTDOWN 0xC4A00003ULL
 
@@ -152,6 +155,17 @@ static void both(void) {
         fail(name);
 }
 
+static void sizes(void) {
+    char text[32];
+    int reads = 0;
+    const char *fault = check_unsent_files(&reads);
+    if (fault)
+        fail(fault);
+    int len = snprintf(text, sizeof(text), "%d\n", reads), file = open("sizes-done", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (file < 0 || write(file, text, len) != len || close(file))
+        fail("sizes-done");
+}
+
 static char block[1 << 20];
 
 // Returns 0 or the first error that the program hears.
@@ -194,7 +208,8 @@ static void fill(void) {
     int file = open("big", O_WRONLY | O_CREAT, 0600);
     while (access("go", F_OK))
         rest(5);
-    while (write(file, block, sizeof(block)) == sizeof(block)) {}
+    // With the write cache only a save or a close tells that the disk is full.
+    while (write(file, block, sizeof(block)) == sizeof(block) && !fsync(file)) {}
     close(file);
 }
 
@@ -205,6 +220,8 @@ static void *start(void *unused) {
         change();
     else if (!strcmp(work, "save"))
         save();
+    else if (!strcmp(work, "sizes"))
+        sizes();
     else if (!strcmp(work, "full"))
         full();
     else if (!strcmp(work, "fill"))

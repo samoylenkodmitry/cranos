@@ -28,17 +28,37 @@ SOURCES = {
 }
 
 
-def prepare(rust, work):
+def fetch_source(rel):
+    curl = ["curl", "--fail", "--silent", "--show-error", "--retry", "1",
+            "--connect-timeout", "10", "--max-time", "30", "--retry-max-time", "30"]
+    try:
+        return subprocess.check_output([
+            *curl, f"https://raw.githubusercontent.com/rust-lang/rust/{PINNED_COMMIT}/{rel}",
+        ])
+    except subprocess.CalledProcessError:
+        # A raw host outage can outlast all retries. Ask GitHub for the same revision.
+        return subprocess.check_output([
+            *curl, "--header", "Accept: application/vnd.github.raw+json",
+            f"https://api.github.com/repos/rust-lang/rust/contents/{rel}?ref={PINNED_COMMIT}",
+        ])
+
+
+def prepare(rust, work, cache=None):
     for rel, digest in SOURCES.items():
-        if rust is None:
-            raw = subprocess.check_output([
-                "curl", "--fail", "--silent", "--show-error", "--retry", "3", "--max-time", "60",
-                f"https://raw.githubusercontent.com/rust-lang/rust/{PINNED_COMMIT}/{rel}",
-            ])
-        else:
+        cached = cache / digest if cache is not None else None
+        if rust is not None:
             raw = (rust / rel).read_bytes()
+        elif cached is not None and cached.is_file():
+            raw = cached.read_bytes()
+        else:
+            raw = fetch_source(rel)
         if hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError(f"Rust source differs from {PINNED_COMMIT}: {rel}")
+        if rust is None and cached is not None and not cached.exists():
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as temp:
+                temp.write(raw)
+            os.replace(temp.name, cached)
         name = Path(rel).name
         text = raw.decode().replace("\r\n", "\n")
 
@@ -424,7 +444,8 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
     return obj, meta, dep_rlibs, root, expanded
 
 
-def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False, crate_name="macros", target_dir=None):
+def build(rust, source, work, dest, *, manifest=None, package=None, features=None,
+          no_default_features=False, crate_name="macros", target_dir=None, fetch_cache=None):
     rustc = ["rustc", f"+{PINNED_TOOLCHAIN}"]
     if f"commit-hash: {PINNED_COMMIT}" not in subprocess.check_output(rustc + ["-vV"], text=True).splitlines():
         raise ValueError("unexpected rustc revision")
@@ -447,7 +468,7 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
              (worker_dir, "/worker")]
     remaps = [f"--remap-path-prefix={path}={name}" for path, name in paths]
     flags = ['--cfg=getrandom_backend="custom"', *remaps]
-    env = dict(os.environ, CRANOS_MACRO_MODULES=str(prepare(rust, worker_dir)),
+    env = dict(os.environ, CRANOS_MACRO_MODULES=str(prepare(rust, worker_dir, fetch_cache)),
                CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
                CARGO_TARGET_DIR=str(target_dir if target_dir is not None else work / "target"))
     env.pop("RUSTFLAGS", None)
@@ -530,6 +551,7 @@ if __name__ == "__main__":
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--rust-dir", type=Path, help="Offline build from pinned Rust sources")
     inputs.add_argument("--fetch", action="store_true", help="Fetch five verified Rust inputs and allow Cargo downloads")
+    parser.add_argument("--fetch-cache", type=Path, help="Keep verified Rust inputs for later --fetch builds")
     source_kind = parser.add_mutually_exclusive_group(required=True)
     source_kind.add_argument("--source", type=Path, help="Standalone single-file proc-macro crate (.rs)")
     source_kind.add_argument("--manifest-path", type=Path, help="Cargo.toml of a proc-macro crate or workspace")
@@ -540,6 +562,8 @@ if __name__ == "__main__":
     parser.add_argument("--target-dir", type=Path, help="Optional shared Cargo target dir for cranos-macro-worker")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.fetch_cache is not None and not args.fetch:
+        parser.error("--fetch-cache requires --fetch")
     if args.manifest_path and not args.package:
         parser.error("--package is required with --manifest-path")
     if args.manifest_path and args.crate_name != "macros":
@@ -558,4 +582,5 @@ if __name__ == "__main__":
             no_default_features=args.no_default_features,
             crate_name=args.crate_name,
             target_dir=args.target_dir.resolve() if args.target_dir else None,
+            fetch_cache=args.fetch_cache,
         )

@@ -67,7 +67,7 @@ impl FileClaim {
             FileMap::Service(generation) => generation,
             FileMap::Later => return Err(LATER),
             FileMap::ReadOnly => {
-                return Err(LEASES.lock().linux.closes().unwrap_or(READ_ONLY));
+                return Err(LEASES.lock().closed.why().unwrap_or(READ_ONLY));
             }
             FileMap::Host => return Err(NEEDS_SERVICE),
         };
@@ -95,10 +95,10 @@ impl FileClaim {
             FileMap::Later => return Err(LATER),
             FileMap::Host | FileMap::ReadOnly => {
                 if !read_later(|| ext4::is_settled(disk, start)).await? {
-                    let linux = LEASES.lock().linux;
+                    let closed = LEASES.lock().closed;
                     return Err(match map {
                         FileMap::Host => NEEDS_SERVICE,
-                        _ => linux.closes().unwrap_or(READ_ONLY),
+                        _ => closed.why().unwrap_or(READ_ONLY),
                     });
                 }
                 let found = read_later(|| ext4::OpenFile::open(path)?.verified_nvme_extents(bytes)).await?.2;

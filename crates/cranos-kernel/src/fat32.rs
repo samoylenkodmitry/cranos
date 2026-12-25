@@ -252,8 +252,8 @@ impl Fat32Volume {
         Ok(free.saturating_mul(self.cluster_bytes as u64))
     }
 
-    async fn free(&self, now: bool) -> Result<u64> {
-        self.free_bytes(&mut Io::new(self, now)?).await
+    async fn free(&self) -> Result<u64> {
+        self.free_bytes(&mut Io::new(self, false)?).await
     }
 
     fn total_bytes(&self) -> u64 {
@@ -1040,7 +1040,8 @@ pub struct Sizes {
     pub esp_free: Option<u64>,
 }
 
-async fn find_sizes(now: bool) -> Sizes {
+/// Counts the free space. The desktop goes on.
+pub async fn sizes_later() -> Sizes {
     let mut data = Vec::new();
     for (i, v) in unsafe { &*(&raw const DATA_VOLUMES) }.iter().enumerate() {
         data.push(WritableVolumeInfo {
@@ -1048,26 +1049,16 @@ async fn find_sizes(now: bool) -> Sizes {
             label: v.label.clone(),
             disk_idx: v.disk_idx,
             part_num: v.part_num,
-            free_bytes: v.free(now).await.unwrap_or(0),
+            free_bytes: v.free().await.unwrap_or(0),
             total_bytes: v.total_bytes(),
             is_esp: false,
         });
     }
     let esp_free = match unsafe { &*(&raw const ESP_VOLUMES) }.first() {
-        Some(esp) => esp.free(now).await.ok(),
+        Some(esp) => esp.free().await.ok(),
         None => None,
     };
     Sizes { data, esp_free }
-}
-
-/// Counts the free space. The caller waits for each table.
-pub fn sizes() -> Sizes {
-    now(async { Ok(find_sizes(true).await) }).unwrap_or_default()
-}
-
-/// See [`sizes`]. The desktop goes on.
-pub async fn sizes_later() -> Sizes {
-    find_sizes(false).await
 }
 
 pub fn esp_total_bytes() -> Option<u64> {

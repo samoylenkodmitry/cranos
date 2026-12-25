@@ -171,7 +171,7 @@ fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a
     // One lock for both facts. A second `lock()` in the same expression would wait for the first one.
     let (linux_sleeps, windows) = {
         let leases = bridge::LEASES.lock();
-        (leases.linux.may_sleep(), leases.closed_by_windows(&part.vol))
+        (leases.closed.is_closed(), leases.closed_by_windows(&part.vol))
     };
     Partition {
         fs: rules::kind_of(&part.fs),

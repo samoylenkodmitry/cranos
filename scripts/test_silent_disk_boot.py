@@ -4,7 +4,10 @@
 known: the disk answers at the power-on and is silent before the storage service starts. The service must
 start without it. The disk answers again after ten seconds, then its volume opens under the running programs.
 start: the disk is silent from the power-on and answers after ten seconds. A Linux can sleep there, so
-CranOS changes nothing and tells why. After the answer it can write without a click.
+CranOS changes nothing and tells why. After the answer it can write without a click, and an open program
+goes on.
+order: the same with the silent disk in front of the disk with the programs. The volumes got other names
+than before, so CranOS changes nothing until the next power-on.
 never: the disk is silent from the power-on and stays so. The files are readable and an eject works.
 
 QEMU stands still when CranOS resets the controller of a silent disk. This comes about 30 s after the
@@ -19,7 +22,9 @@ import threading
 import time
 
 from fault_disk import FaultDisk
-from test_shared_partition_boot import FOLDER, VOLUME, Test, build
+from linux_guest import start_entry, surfaces
+from test_pooled_vfs_boot import wait_present
+from test_shared_partition_boot import FOLDER, LABELS, VOLUME, Test, build
 from test_uefi_vm_boot import build_ext4_with_files
 
 SILENCE = 10
@@ -126,13 +131,28 @@ def from_start(test, disk):
 def start(test, disk):
     from_start(test, disk)
     test.start(FOLDER, works=False)
+    # A temporary program has no home on the disk, but it reads its image there.
+    open_program = start_entry(test.d, LABELS.index(FOLDER))
+    wait_present(test.d, open_program, max_rtt_ms=5000)
     at = test.answer()
     test.wait("writable disk", 30, lambda: test.state() == "ready" and test.vfs("write", "note").get("ok"))
     print(f"  CranOS writes {time.monotonic() - at:.1f} s later", flush=True)
     test.wait("late volume", 10, lambda: test.second_volume("write").get("ok"))
+    test.check(open_program in surfaces(test.d.get("/vm/window")), "the open program ended")
+    wait_present(test.d, open_program, max_rtt_ms=5000)
     for label in (FOLDER, VOLUME):
         test.use(label)
     test.pause("until the end")
+
+
+def order(test, disk):
+    from_start(test, disk)
+    test.answer()
+    test.wait("message", 20, lambda: "answered too late, so CranOS only reads the disks. Restart" in test.text())
+    time.sleep(5)
+    for volume in ("vol0", "vol1"):
+        reply = test.d.post("/storage/vfs", {"action": "write", "path": f"/{volume}/note", "text": "x"})
+        test.check("error" in reply, f"CranOS writes to {volume}, and its name can be wrong")
 
 
 def never(test, disk):
@@ -144,7 +164,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel"):
         parser.add_argument("--" + option, required=True, type=Path)
-    cases = {"known": known, "start": start, "never": never}
+    cases = {"known": known, "start": start, "order": order, "never": never}
     parser.add_argument("--case", choices=cases, help="run only one case")
     parser.add_argument("--old-storage", type=Path, help="an earlier STORAGE.CPO. It opens no volume after its start")
     parser.add_argument("--capture", type=Path)

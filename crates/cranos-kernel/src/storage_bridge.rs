@@ -16,13 +16,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::task::Poll;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
-use cranos_runtime::sleeping_linux::{self, ASLEEP, Linux, OnDisk};
+use cranos_runtime::sleeping_linux::{self, Closed, OnDisk};
 use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
@@ -117,9 +118,11 @@ pub struct Service {
     /// `LEASES` after both.
     opening: SpinMutex<Option<Opening>>,
     /// Opens the volumes of a disk that gave no answer at the start.
-    late: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    late: SpinMutex<Option<Pin<Box<dyn Future<Output = bool> + Send>>>>,
     /// The next look for such a disk.
     late_ns: AtomicU64,
+    /// This start got all volumes only for reading, because a Linux can sleep on a disk.
+    only_reads: AtomicBool,
     user_eject: SpinMutex<Option<PendingEject<crate::net::HttpClient>>>,
     last_eject: SpinMutex<Option<LastEject>>,
 }
@@ -184,6 +187,8 @@ const OPEN: u8 = 1;
 const LATE: u8 = 2;
 /// The time between two looks for a disk that answers again.
 const LATE_NS: u64 = 1_000_000_000;
+/// The same after a fault that can stay, for example a volume that does not mount.
+const LATE_FAULT_NS: u64 = 30_000_000_000;
 
 /// One partition of the storage guest. It has its own view of the disk, so a lost write of this
 /// partition gives an error to its next flush, also when another partition sent a flush before.
@@ -271,6 +276,12 @@ impl StoragePartBlkChannel {
     fn opens(&self, disk: usize) -> bool {
         let opens = |part: &Part| part.state.load(Ordering::Relaxed) == OPENS;
         self.parts.iter().any(|part| opens(part) && part.disk.lock().is_some_and(|of| of.index == disk))
+    }
+
+    fn still_late(&self, slot: usize) {
+        if let Some(part) = self.parts.get(slot) {
+            part.state.store(LATE, Ordering::Relaxed);
+        }
     }
 
     fn opened(&self, slot: usize) {
@@ -396,6 +407,7 @@ impl Service {
             opening: SpinMutex::new(None),
             late: SpinMutex::new(None),
             late_ns: AtomicU64::new(0),
+            only_reads: AtomicBool::new(false),
             user_eject: SpinMutex::new(None),
             last_eject: SpinMutex::new(None),
         }
@@ -537,6 +549,10 @@ fn take_looks(looks: Vec<DiskLook>) {
             continue;
         };
         let writable_backing = crate::block::is_writable(disk_idx);
+        let kinds: Vec<_> = look.parts.iter().filter(|(part, _)| !part.is_esp).map(|(_, probe)| probe.kind()).collect();
+        if guard.answers_too_late(disk_idx, &kinds) {
+            continue;
+        }
         for (p, probe) in look.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
             let fs_kind = probe.kind();
             // The table keeps the name of a known partition. A disk that answers late gets the next names.
@@ -570,16 +586,11 @@ fn disk_name(disk: usize) -> String {
 
 /// Decides if the service may write, after the looks at the disks.
 fn look_for_linux() {
-    let (is_new, linux) = {
+    let (is_new, closed) = {
         let mut leases = LEASES.lock();
-        (leases.look_for_linux(crate::boot_slots::hibernate_location(), crate::block::inside_count()), leases.linux)
+        (leases.look_for_linux(crate::boot_slots::hibernate_location(), crate::block::inside_count()), leases.closed)
     };
-    let text = match linux {
-        Linux::Awake => return,
-        Linux::Asleep => String::from(ASLEEP),
-        Linux::Unknown(disk) => sleeping_linux::unknown(&disk_name(disk)),
-    };
-    if is_new {
+    if let (true, Some(text)) = (is_new, closed.tell(disk_name)) {
         crate::kprintln!("[storage] {text}");
         crate::zygote_bridge::set_notice(text);
     }
@@ -619,7 +630,11 @@ pub(crate) async fn begin_service_session() -> Result<(u64, Vec<LeasedPartitionS
         crate::zygote_bridge::set_notice(text);
     }
     look_for_linux();
-    let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index < crate::block::inside_count());
+    let mut leases = LEASES.lock();
+    let only_reads = leases.closed.is_closed();
+    let (generation, slots) = leases.claim_partitions_for_service(|index| index < crate::block::inside_count());
+    drop(leases);
+    main_service().only_reads.store(only_reads, Ordering::Relaxed);
     main_service().begin(generation, &slots, &silent);
     Ok((generation, slots))
 }
@@ -812,7 +827,7 @@ pub fn volume_id(vol_name: &str) -> Vec<u8> {
 
 /// Why nobody may write to a disk: a Linux sleeps there, or nobody can know.
 pub fn closed_by_linux() -> Option<&'static str> {
-    LEASES.lock().linux.closes()
+    LEASES.lock().closed.why()
 }
 
 /// Returns the registered partition descriptor and current [`cranos_runtime::storage_service::FileMap`]
@@ -848,10 +863,8 @@ pub fn why_read_only(vol: &str) -> String {
         return why;
     }
     let leases = LEASES.lock();
-    match leases.linux {
-        Linux::Awake => {}
-        Linux::Asleep => return String::from(ASLEEP),
-        Linux::Unknown(disk) => return sleeping_linux::unknown(&disk_name(disk)),
+    if let Some(why) = leases.closed.tell(disk_name) {
+        return why;
     }
     if sticks::is_stick(vol) {
         return String::from("CranOS only reads USB sticks.");
@@ -986,52 +999,61 @@ impl Service {
         self.disks.late().any(|(_, late)| late == disk) || self.disks.opens(disk) && self.is_ready() && works()
     }
 
-    /// Starts [`Self::open_late`] when a disk answers again. The desktop loop calls this.
+    /// Looks if a disk answers again. The desktop loop calls this.
     fn poll_late(&'static self) {
         let mut late = self.late.lock();
         if let Some(work) = late.as_mut() {
-            if nvme::poll_for(work, 0).is_ready() {
+            if let Poll::Ready(is_done) = nvme::poll_for(work, 0) {
                 *late = None;
+                let pause = if is_done { LATE_NS } else { LATE_FAULT_NS };
+                self.late_ns.store(crate::cpu::now_nanos().saturating_add(pause), Ordering::Relaxed);
             }
             return;
         }
-        let now = crate::cpu::now_nanos();
-        if !self.is_ready() || self.is_stopping() || self.is_ejecting() || self.eject_received()
-            || now < self.late_ns.load(Ordering::Relaxed)
-        {
+        let is_busy = !self.is_ready() || self.is_stopping() || self.is_ejecting() || self.eject_received();
+        if is_busy || crate::cpu::now_nanos() < self.late_ns.load(Ordering::Relaxed) {
             return;
         }
-        self.late_ns.store(now + LATE_NS, Ordering::Relaxed);
-        let unknown = match LEASES.lock().linux {
-            Linux::Unknown(disk) => Some(disk),
-            _ => None,
-        };
-        let mut disks = unknown.into_iter().chain(self.disks.late().map(|(_, disk)| disk));
+        self.late_ns.store(crate::cpu::now_nanos().saturating_add(LATE_NS), Ordering::Relaxed);
+        let generation = self.generation();
+        let closed = LEASES.lock().closed;
+        if self.only_reads.load(Ordering::Relaxed) && !closed.is_closed() {
+            *late = Some(Box::pin(self.start_again(generation)));
+            return;
+        }
+        let unknown = if let Closed::Unknown(disk) = closed { Some(disk) } else { None };
+        // An older STORAGE.CPO mounts nothing after its start.
+        let opens = self.opens_volumes.load(Ordering::Acquire);
+        let mut disks = unknown.into_iter().chain(self.disks.late().map(|(_, disk)| disk).filter(|_| opens));
         if let Some(disk) = disks.find(|&disk| !nvme::is_silent(disk)) {
-            *late = Some(Box::pin(self.open_late(self.generation(), disk)));
+            *late = Some(Box::pin(self.open_late(generation, disk)));
         }
     }
 
-    /// Opens the volumes of a disk that gave no answer at the start of the service. A disk that is silent
-    /// again changes nothing.
-    async fn open_late(&'static self, generation: u64, disk: usize) {
-        let Some(look) = look_or_silence(disk).await else { return };
+    /// Opens the volumes of a disk that gave no answer at the start of the service. Returns false after a
+    /// fault that can stay. A disk that is silent again changes nothing.
+    async fn open_late(&'static self, generation: u64, disk: usize) -> bool {
+        let Some(look) = look_or_silence(disk).await else { return true };
         if self.generation() != generation {
-            return;
+            return true;
         }
-        let was_open = !LEASES.lock().linux.may_sleep();
         take_looks(vec![look]);
         look_for_linux();
-        if !was_open && !LEASES.lock().linux.may_sleep() {
-            return self.start_again(generation).await;
+        let closed = LEASES.lock().closed;
+        if self.only_reads.load(Ordering::Relaxed) && !closed.is_closed() {
+            // The next turn starts the service again, and it opens all volumes.
+            return true;
         }
-        // An older STORAGE.CPO mounts nothing after its start.
+        let mut is_done = closed != Closed::Unknown(disk);
         if !self.opens_volumes.load(Ordering::Acquire) {
-            return;
+            return is_done;
         }
         let slots: Vec<usize> = self.disks.late().filter(|(_, of)| *of == disk).map(|(slot, _)| slot).collect();
         for slot in slots {
-            let Some((vol, serial)) = LEASES.lock().open_late(generation, slot) else { continue };
+            let Some((vol, serial)) = LEASES.lock().open_late(generation, slot) else {
+                is_done = false;
+                continue;
+            };
             self.disks.open_again(slot);
             let payload = serial.into_bytes();
             let request = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload };
@@ -1040,6 +1062,9 @@ impl Service {
                 Ok(ticket) => wait_for_rpc_async(ticket).await,
                 Err(status) => Err(status),
             };
+            if self.generation() != generation {
+                return true;
+            }
             match reply {
                 Ok(reply) if reply.status == STATUS_OK => {
                     let protects = LEASES.lock().protects_files(generation);
@@ -1047,12 +1072,15 @@ impl Service {
                 }
                 Ok(VfsMessage { status, .. }) | Err(status) => {
                     crate::kprintln!("[storage] the service did not open {vol}: status {status}");
+                    // The guest can still finish the mount after the limit. It gets the same request again.
+                    self.disks.still_late(slot);
+                    is_done = false;
                     continue;
                 }
             }
             while self.opening.lock().is_some() {
                 if self.generation() != generation {
-                    return;
+                    return true;
                 }
                 self.pump();
                 cranos_runtime::checkpoint().await;
@@ -1062,22 +1090,22 @@ impl Service {
         // The launcher can show the programs of this disk.
         crate::disk_look::start();
         crate::program_icons::retry();
+        is_done
     }
 
     /// No Linux sleeps on the disks, but the service got all volumes only for reading. It ends and starts
-    /// again with all rights. It has no changes to save.
-    async fn start_again(&self, generation: u64) {
+    /// again with its usual rights. It has no changes to save, and a program that reads goes on, because
+    /// CranOS reads the disk itself in this time.
+    async fn start_again(&'static self, generation: u64) -> bool {
         crate::kprintln!("[storage] all disks answered. The service starts again and can write.");
-        if let Err(why) = self.eject_later().await {
-            crate::kprintln!("[storage] no new start: {why}");
-            return;
+        if self.eject_later().await.is_err() {
+            return false;
         }
         while self.generation() == generation {
             cranos_runtime::checkpoint().await;
         }
-        let now = crate::cpu::now_nanos();
-        self.back_until_ns.store(now.saturating_add(RESTART_NS), Ordering::Release);
-        self.restart_ns.store(now, Ordering::Release);
+        self.restart_ns.store(crate::cpu::now_nanos(), Ordering::Release);
+        true
     }
 
     /// Opens the volumes of a new service after its answers to the open claims.

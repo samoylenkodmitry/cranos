@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
-use crate::sleeping_linux::{Linux, OnDisk};
+use crate::sleeping_linux::{Closed, OnDisk};
 use crate::unsaved_files::{Time, Unsaved};
 use crate::windows_disk::WindowsDisk;
 
@@ -418,10 +418,12 @@ pub struct StorageLeaseTable {
     last_generation: u64,
     /// The starts of the service that refuse requests for claimed files.
     protectors: Vec<u64>,
-    /// A sleeping Linux closes all partitions for changes.
-    pub linux: Linux,
+    /// Closes all partitions of the computer for changes.
+    pub closed: Closed,
     /// The last look at each disk for a sleeping Linux.
     memory: Vec<Option<OnDisk>>,
+    /// See [`Closed::Renamed`].
+    renamed: Option<usize>,
     /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
     pub windows: Vec<(String, WindowsDisk)>,
 }
@@ -435,7 +437,8 @@ impl StorageLeaseTable {
             last_file: 0,
             last_generation: 0,
             protectors: Vec::new(),
-            linux: Linux::Awake,
+            closed: Closed::No,
+            renamed: None,
             memory: Vec::new(),
             windows: Vec::new(),
         }
@@ -482,8 +485,11 @@ impl StorageLeaseTable {
     /// Decides if a Linux can sleep on one of the first `disks` disks. Returns true when this is new.
     pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize) -> bool {
         self.memory.resize(self.memory.len().max(disks), None);
-        let linux = Linux::new(variable, &self.memory[..disks]);
-        core::mem::replace(&mut self.linux, linux) != linux
+        let closed = match (Closed::new(variable, &self.memory[..disks]), self.renamed) {
+            (Closed::No, Some(disk)) => Closed::Renamed(disk),
+            (closed, _) => closed,
+        };
+        core::mem::replace(&mut self.closed, closed) != closed
     }
 
     /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
@@ -501,7 +507,7 @@ impl StorageLeaseTable {
     /// text for the service. The volume never gets more rights than at the start.
     pub fn open_late(&mut self, generation: u64, slot: usize) -> Option<(String, String)> {
         let at = self.entries.iter().position(|e| e.service_slot == Some(slot))?;
-        let may_write = !self.linux.may_sleep() && self.closed_by_windows(&self.entries[at].desc.vol_name).is_none();
+        let may_write = !self.closed.is_closed() && self.closed_by_windows(&self.entries[at].desc.vol_name).is_none();
         let claimed = self.files.iter().any(|file| self.entries[at].desc.holds(file));
         let entry = &mut self.entries[at];
         let PartitionOwner::StorageService { generation: owner, rw, mounted: false } = &mut entry.owner else {
@@ -520,6 +526,20 @@ impl StorageLeaseTable {
             matches!(entry.owner, PartitionOwner::StorageService { generation: owner, mounted: true, .. } if owner == generation)
         };
         self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
+    }
+
+    /// A disk answers for the first time and has volumes of these kinds. Returns true when a disk behind it
+    /// already got the name of such a volume. The volumes of this disk then stay unknown.
+    pub fn answers_too_late(&mut self, disk: usize, kinds: &[FsKind]) -> bool {
+        let is_known = self.entries.iter().any(|entry| entry.desc.disk_idx == disk);
+        let took_name = |desc: &PartitionDesc| {
+            desc.disk_idx > disk && kinds.contains(&desc.fs_kind) && desc.vol_name.starts_with(desc.fs_kind.vol_prefix())
+        };
+        let is_late = !is_known && self.entries.iter().any(|entry| took_name(&entry.desc));
+        if is_late {
+            self.renamed = Some(disk);
+        }
+        is_late
     }
 
     /// The first name that no volume of this file system has.
@@ -779,7 +799,7 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux.may_sleep() && !by_windows;
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.closed.is_closed() && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

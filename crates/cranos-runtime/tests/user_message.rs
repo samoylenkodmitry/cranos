@@ -494,18 +494,23 @@ fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
 
 #[test]
 fn a_program_names_the_disk_that_gives_no_answer() {
-    use cranos_runtime::{sleeping_linux, user_message::silent_disk};
+    use cranos_runtime::sleeping_linux::{ASLEEP, Closed};
+    use cranos_runtime::user_message::silent_disk;
     for disk in ["Samsung SSD 990 PRO 2TB", "number 2", "A very long name of a disk that nobody can read at once"] {
         let name = disk.split_at(disk.len().min(20)).0;
-        for raw in [silent_disk(disk), format!("error: {}", silent_disk(disk)), sleeping_linux::unknown(disk)] {
+        for raw in [silent_disk(disk), format!("error: {}", silent_disk(disk)), Closed::Unknown(1).tell(|_| disk.into()).unwrap()] {
             let said = app_launch_failure("A program with quite a long name", &raw);
             assert_clean_toast(&said);
             assert!(said.contains("gives no answer") && said.contains(name), "{said}");
         }
     }
-    let said = app_launch_failure("Notes", sleeping_linux::Linux::Unknown(1).closes().unwrap());
+    let said = app_launch_failure("Notes", Closed::Unknown(1).why().unwrap());
     assert_eq!(said, "Notes cannot start: a disk gives no answer. CranOS only reads now.");
-    let said = app_launch_failure("Notes", sleeping_linux::ASLEEP);
+    let late = Closed::Renamed(1).tell(|_| "Samsung SSD 990 PRO 2TB".into()).unwrap();
+    let said = app_launch_failure("A program with quite a long name", &late);
+    assert_clean_toast(&said);
+    assert!(said.ends_with("cannot start: Samsung SSD 990 PRO 2TB answered too late. Restart the computer."), "{said}");
+    let said = app_launch_failure("Notes", ASLEEP);
     assert_clean_toast(&said);
     assert_eq!(said, "Notes cannot start: Linux is asleep on the disk. Start Linux and shut it down.");
 }

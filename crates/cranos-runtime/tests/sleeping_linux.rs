@@ -1,5 +1,5 @@
 use cranos_boot_info::slots::HibernateLocation;
-use cranos_runtime::sleeping_linux::{Linux, OnDisk, look};
+use cranos_runtime::sleeping_linux::{Closed, OnDisk, look};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, StorageLeaseTable};
 use cranos_runtime::windows_disk::WindowsDisk;
 
@@ -26,9 +26,9 @@ fn disk() -> Vec<u8> {
 
 fn asleep(disk: &[u8], variable: Option<&str>) -> bool {
     // A disk without a system comes first.
-    let linux = Linux::new(variable, &[look(variable, &[(0, 512)], |_, _| false), found(disk, variable)]);
-    assert!(!matches!(linux, Linux::Unknown(_)));
-    linux.may_sleep()
+    let closed = Closed::new(variable, &[look(variable, &[(0, 512)], |_, _| false), found(disk, variable)]);
+    assert!(!matches!(closed, Closed::Unknown(_)));
+    closed.is_closed()
 }
 
 fn found(disk: &[u8], variable: Option<&str>) -> Option<OnDisk> {
@@ -83,7 +83,7 @@ fn an_unknown_place_counts_as_a_sleeping_system() {
     for text in [&VARIABLE.replace("0f3e", "0f3f"), &far, &huge, "", "{}", r#"{"uuid":"0f3e","offset":7}"#, r#"{"uuid":"0f3e00010203"#] {
         assert!(asleep(&disk, Some(text)), "{text}");
     }
-    assert_eq!(Linux::new(None, &[]), Linux::Awake);
+    assert_eq!(Closed::new(None, &[]), Closed::No);
 }
 
 #[test]
@@ -91,21 +91,21 @@ fn a_disk_that_never_answered_can_hold_a_sleeping_system() {
     let mut disk = disk();
     assert_eq!(look(None, &[(0, 1 << 20)], |_, _| false), None, "a disk without an answer");
     let (awake, none) = (found(&disk, None), None);
-    assert_eq!(Linux::new(None, &[awake, none]), Linux::Unknown(1));
+    assert_eq!(Closed::new(None, &[awake, none]), Closed::Unknown(1));
     // The place of the variable holds no memory, but another Linux can sleep without a variable.
-    assert_eq!(Linux::new(Some(VARIABLE), &[none, found(&disk, Some(VARIABLE))]), Linux::Unknown(0));
+    assert_eq!(Closed::new(Some(VARIABLE), &[none, found(&disk, Some(VARIABLE))]), Closed::Unknown(0));
     put(&mut disk, SWAP + PAGE - 10, b"S1SUSPEND\0");
-    assert_eq!(Linux::new(None, &[none, found(&disk, None)]), Linux::Asleep);
+    assert_eq!(Closed::new(None, &[none, found(&disk, None)]), Closed::Asleep);
 
     // The table keeps the last look. A disk that is silent now had no sleeping system at the power-on.
     let mut table = StorageLeaseTable::new();
     table.looked_at(0, awake, &[]);
     assert!(table.look_for_linux(None, 2));
-    assert_eq!(table.linux, Linux::Unknown(1));
+    assert_eq!(table.closed, Closed::Unknown(1));
     table.looked_at(1, awake, &[]);
     table.looked_at(0, None, &[]);
     assert!(table.look_for_linux(None, 2) && !table.look_for_linux(None, 2));
-    assert_eq!(table.linux, Linux::Awake);
+    assert_eq!(table.closed, Closed::No);
 }
 
 #[test]
@@ -143,9 +143,9 @@ fn a_sleeping_system_makes_each_partition_read_only() {
             volume_id: Vec::new(),
         }));
     }
-    for linux in [Linux::Asleep, Linux::Unknown(7), Linux::Awake] {
-        table.linux = linux;
-        let asleep = linux != Linux::Awake;
+    for closed in [Closed::Asleep, Closed::Unknown(7), Closed::Renamed(0), Closed::No] {
+        table.closed = closed;
+        let asleep = closed != Closed::No;
         let (generation, slots) = table.claim_partitions_for_service(|_| true);
         assert_eq!(slots.len(), 3);
         for slot in slots {
@@ -161,9 +161,8 @@ fn a_sleeping_system_makes_each_partition_read_only() {
     }
 }
 
-#[test]
-fn a_volume_of_a_silent_disk_opens_later_with_no_more_rights() {
-    let part = |vol: &str, disk_idx, fs_kind| PartitionDesc {
+fn part(vol: &str, disk_idx: usize, fs_kind: FsKind) -> PartitionDesc {
+    PartitionDesc {
         vol_name: vol.into(),
         disk_idx,
         part_num: 1,
@@ -174,7 +173,39 @@ fn a_volume_of_a_silent_disk_opens_later_with_no_more_rights() {
         is_esp: false,
         writable_backing: true,
         volume_id: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn a_disk_that_answers_after_the_names_are_given_keeps_all_disks_closed() {
+    let awake = found(&disk(), None);
+    let mut table = StorageLeaseTable::new();
+    // Disk 1 is silent at the power-on, so the volume of disk 2 gets its name.
+    assert!(!table.answers_too_late(0, &[FsKind::Ntfs]) && table.register_partition(part("ntfs0", 0, FsKind::Ntfs)));
+    assert!(!table.answers_too_late(2, &[FsKind::Ext4]) && table.register_partition(part("vol0", 2, FsKind::Ext4)));
+    // The names of a USB stick have no order.
+    assert!(table.register_partition(part("usb0", 9, FsKind::Exfat)));
+    table.looked_at(0, awake, &[]);
+    table.looked_at(2, awake, &[]);
+    assert!(table.look_for_linux(None, 3));
+    assert_eq!(table.closed, Closed::Unknown(1));
+
+    // The disk has other volumes than the one behind it. No name is wrong.
+    assert!(!table.answers_too_late(1, &[FsKind::Ntfs, FsKind::Exfat]));
+    // `vol0` was its name in each power-on before. A program would find an empty home.
+    assert!(table.answers_too_late(1, &[FsKind::Exfat, FsKind::Ext4]));
+    table.looked_at(1, awake, &[]);
+    assert!(table.look_for_linux(None, 3));
+    assert_eq!(table.closed, Closed::Renamed(1));
+    let (_, slots) = table.claim_partitions_for_service(|disk| disk < 3);
+    assert!(slots.iter().all(|slot| !slot.rw), "a program can write to the wrong volume");
+
+    // A known disk that was silent for some time keeps its names.
+    assert!(!table.answers_too_late(0, &[FsKind::Ntfs, FsKind::Ext4]));
+}
+
+#[test]
+fn a_volume_of_a_silent_disk_opens_later_with_no_more_rights() {
     let mut table = StorageLeaseTable::new();
     for (vol, disk, fs) in [("vol0", 0, FsKind::Ext4), ("vol1", 1, FsKind::Ext4), ("ntfs0", 1, FsKind::Ntfs)] {
         let mut part = part(vol, disk, fs);
@@ -197,7 +228,7 @@ fn a_volume_of_a_silent_disk_opens_later_with_no_more_rights() {
     assert_eq!(table.open_late(generation, 1), Some(("vol1".into(), "p1:vol1:ext4:rw".into())));
     assert_eq!(table.open_late(generation, 2), Some(("ntfs0".into(), "p2:ntfs0:ntfs3:ro".into())));
     // A sleeping Linux closes the volume for changes before the service opens it.
-    table.linux = Linux::Asleep;
+    table.closed = Closed::Asleep;
     assert_eq!(table.open_late(generation, 1), Some(("vol1".into(), "p1:vol1:ext4:ro".into())));
     assert!(table.bounds_check_io(generation, 1, 0, 4096, true).is_err());
     assert!(table.confirm_mounted(generation, "vol1", true));

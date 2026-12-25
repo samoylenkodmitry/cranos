@@ -188,6 +188,12 @@ pub fn record_inference_chunk(tokens: usize, elapsed_us: u64) {
     MEASURED_US_PER_TOKEN.store(next.max(1), Ordering::Release);
 }
 
+/// Returns the maximum uninterrupted Core 0 GPU batch-step budget in nanoseconds (`<= 8 ms`
+/// while the compositor is active, `<= 12 ms` when idle) so desktop `/desktop/pause` stays fluid.
+pub fn gpu_step_budget_ns() -> u64 {
+    chunk_deadline_us().min(12_000).saturating_mul(1_000)
+}
+
 /// Plans bounded prefill/inference tokens for one uninterrupted GPU dispatch chunk.
 pub fn plan_inference_chunk(max_batch_tokens: usize) -> InferenceChunkBudget {
     let plan = plan_prefill_chunk_tokens(

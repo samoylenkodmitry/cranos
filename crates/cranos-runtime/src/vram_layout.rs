@@ -511,6 +511,184 @@ pub fn plan_prefill_chunk_tokens(
     }
 }
 
+/// Execution phase of a resumable multi-layer GPU inference batch that yields Core 0 between
+/// layer windows so desktop frames, Venus clients, thermal checks, and cancellation stay fluid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumableBatchPhase {
+    /// Building or selecting the QMD pipeline slot and uploading non-semaphore parameter patches.
+    PrepareGraph,
+    /// Executing transformer layers `[next_layer..total_layers)` in budget-bounded windows.
+    Layers {
+        /// Index of the next layer to run.
+        next_layer: usize,
+        /// Total layers in the batch.
+        total_layers: usize,
+    },
+    /// Executing the final output-head tail, drafter injection, and logits/argmax readout.
+    Tail,
+    /// Batch completed cleanly.
+    Done,
+}
+
+/// Outcome of aborting an in-flight resumable GPU batch before it reached
+/// [`ResumableBatchPhase::Done`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchAbortOutcome {
+    /// `true` when the batch was committing (`commit == true`) and already executed at least one
+    /// layer, meaning GPU recurrent/KV state must be reset before reusing the context.
+    pub requires_gpu_state_reset: bool,
+    /// Number of layers that had already executed before the abort.
+    pub completed_layers: usize,
+}
+
+/// Pure, host-testable coordinator for step-bounded GPU inference batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumableBatchState {
+    phase: ResumableBatchPhase,
+    total_layers: usize,
+    commit: bool,
+    completed_layers: usize,
+    last_layer_ns: u64,
+    yields: u32,
+}
+
+impl ResumableBatchState {
+    /// Creates a new resumable batch state starting in [`ResumableBatchPhase::PrepareGraph`].
+    pub const fn new(total_layers: usize, commit: bool) -> Self {
+        Self {
+            phase: ResumableBatchPhase::PrepareGraph,
+            total_layers,
+            commit,
+            completed_layers: 0,
+            last_layer_ns: 0,
+            yields: 0,
+        }
+    }
+
+    /// Returns the current phase of the batch.
+    pub const fn phase(&self) -> ResumableBatchPhase {
+        self.phase
+    }
+
+    /// Returns `true` while the batch is in flight and has not reached
+    /// [`ResumableBatchPhase::Done`].
+    pub const fn is_in_flight(&self) -> bool {
+        !matches!(self.phase, ResumableBatchPhase::Done)
+    }
+
+    /// Returns `false` while the batch is in flight so dynamic shared-VRAM slab resizing defers
+    /// until the batch finishes or aborts.
+    pub const fn can_reconcile_vram(&self) -> bool {
+        matches!(self.phase, ResumableBatchPhase::Done)
+    }
+
+    /// Returns how many times this batch yielded back to Core 0 before completing.
+    pub const fn yields(&self) -> u32 {
+        self.yields
+    }
+
+    /// Transitions from `PrepareGraph` to `Layers { next_layer: 0 }` (or `Tail` if
+    /// `total_layers == 0`).
+    pub fn finish_prepare(&mut self) {
+        if matches!(self.phase, ResumableBatchPhase::PrepareGraph) {
+            self.phase = if self.total_layers == 0 {
+                ResumableBatchPhase::Tail
+            } else {
+                ResumableBatchPhase::Layers {
+                    next_layer: 0,
+                    total_layers: self.total_layers,
+                }
+            };
+        }
+    }
+
+    /// Chooses how many consecutive layers (`1..=remaining`) to patch and submit together in one
+    /// semaphore-balanced micro-window so warm fast models avoid extra Copy Engine round-trips
+    /// while cold slow models yield within `step_budget_ns` without leaving unsubmitted
+    /// semaphores across `with_compute` releases.
+    pub fn next_layer_window(&self, step_budget_ns: u64, max_window: usize) -> usize {
+        let ResumableBatchPhase::Layers {
+            next_layer,
+            total_layers,
+        } = self.phase
+        else {
+            return 0;
+        };
+        let rem = total_layers.saturating_sub(next_layer);
+        if rem == 0 {
+            return 0;
+        }
+        let cap = max_window.max(1).min(rem);
+        if step_budget_ns == u64::MAX {
+            return cap;
+        }
+        if self.last_layer_ns == 0 || step_budget_ns == 0 {
+            return 1;
+        }
+        let half_budget = (step_budget_ns / 2).max(1);
+        (half_budget / self.last_layer_ns.max(1)).clamp(1, cap as u64) as usize
+    }
+
+    /// Records completion of `count` consecutive layers taking `window_elapsed_ns` total nanoseconds.
+    pub fn record_layers_done(&mut self, count: usize, window_elapsed_ns: u64) {
+        if let ResumableBatchPhase::Layers {
+            next_layer,
+            total_layers,
+        } = self.phase
+        {
+            let advanced = count.min(total_layers.saturating_sub(next_layer));
+            if advanced > 0 {
+                self.completed_layers = self.completed_layers.saturating_add(advanced);
+                let per_layer = (window_elapsed_ns / advanced as u64).max(1);
+                self.last_layer_ns = if self.last_layer_ns == 0 {
+                    per_layer
+                } else {
+                    (self.last_layer_ns.saturating_mul(3).saturating_add(per_layer)) / 4
+                };
+                let next = next_layer + advanced;
+                self.phase = if next >= total_layers {
+                    ResumableBatchPhase::Tail
+                } else {
+                    ResumableBatchPhase::Layers {
+                        next_layer: next,
+                        total_layers,
+                    }
+                };
+            }
+        }
+    }
+
+    /// Returns `true` when `tick_elapsed_ns` has reached `step_budget_ns` and the batch should
+    /// yield back to Core 0 (incrementing [`Self::yields`]).
+    pub fn should_yield_after_unit(&mut self, tick_elapsed_ns: u64, step_budget_ns: u64) -> bool {
+        if self.is_in_flight() && step_budget_ns != u64::MAX && tick_elapsed_ns >= step_budget_ns {
+            self.yields = self.yields.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions from `Tail` to `Done`.
+    pub fn finish_tail(&mut self) {
+        self.phase = ResumableBatchPhase::Done;
+    }
+
+    /// Aborts the batch and reports whether GPU recurrent/KV state was partially mutated and
+    /// requires a full state reset before further inference.
+    pub fn abort(&mut self) -> BatchAbortOutcome {
+        let requires_gpu_state_reset = self.commit
+            && self.completed_layers > 0
+            && !matches!(self.phase, ResumableBatchPhase::Done);
+        let outcome = BatchAbortOutcome {
+            requires_gpu_state_reset,
+            completed_layers: self.completed_layers,
+        };
+        self.phase = ResumableBatchPhase::Done;
+        outcome
+    }
+}
+
 /// Exact byte budget of one 2D GPU texture including Turing pitch alignment and optional
 /// secondary block-linear (`kind = 0x06`) backing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

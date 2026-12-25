@@ -256,6 +256,7 @@ pub struct SharedCardLeaveJob {
     window: Option<ReadWindow>,
     deadline_ns: u64,
     done: bool,
+    leave_outcome: cranos_runtime::model_arena_reclaim::CardLeavePoll,
     quarantined: bool,
 }
 
@@ -268,8 +269,14 @@ impl SharedCardLeaveJob {
             window: None,
             deadline_ns,
             done: false,
+            leave_outcome: cranos_runtime::model_arena_reclaim::CardLeavePoll::Pending,
             quarantined: false,
         }
+    }
+
+    /// Returns the terminal `CardClose` poll outcome (distinguishing service confirmation from timeout).
+    pub fn leave_outcome(&self) -> cranos_runtime::model_arena_reclaim::CardLeavePoll {
+        self.leave_outcome
     }
 
     /// Returns `true` if IOMMU `ReadWindow` close failed and weights pages were quarantined.
@@ -299,9 +306,11 @@ impl SharedCardLeaveJob {
         if self.done {
             return true;
         }
-        if !gpu_bridge::card_leave_poll(self.deadline_ns) {
+        let outcome = gpu_bridge::card_leave_poll(self.deadline_ns);
+        if !outcome.is_done() {
             return false;
         }
+        self.leave_outcome = outcome;
         if let Some(window) = self.window.take()
             && !crate::iommu::close_gpu_read_window()
         {
@@ -316,7 +325,7 @@ impl SharedCardLeaveJob {
 impl Drop for SharedCardLeaveJob {
     fn drop(&mut self) {
         if !self.done {
-            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
+            self.leave_outcome = gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
             if let Some(window) = self.window.take()
                 && !crate::iommu::close_gpu_read_window()
             {
@@ -472,7 +481,7 @@ impl SharedCardOpenJob {
         match phase {
             OpenCardPhase::Done(res) => res,
             OpenCardPhase::LeavingOnError { mut err, deadline_ns } => {
-                if gpu_bridge::card_leave_poll(deadline_ns) {
+                if gpu_bridge::card_leave_poll(deadline_ns).is_done() {
                     Some(Err(err.take().unwrap_or_else(|| {
                         String::from("shared card open cancelled")
                     })))
@@ -1945,6 +1954,7 @@ impl SharedCardState {
             window,
             deadline_ns,
             done: false,
+            leave_outcome: cranos_runtime::model_arena_reclaim::CardLeavePoll::Pending,
             quarantined: false,
         }
     }

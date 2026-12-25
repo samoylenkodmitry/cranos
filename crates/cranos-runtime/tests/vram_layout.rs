@@ -1,9 +1,10 @@
 use cranos_runtime::vram_layout::{
     ACTIVE_COMPOSITOR_DEADLINE_US, CacheLimit, DEFAULT_PT_VRAM_BYTES, IDLE_COMPOSITOR_DEADLINE_US,
-    PartClass, SHARED_CACHE_HEADROOM_MIB, SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange,
-    TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN, VRAM_REGION_ALIGN, VramAllocError, VramLayout,
-    VramLayoutError, VramLayoutRequest, align_up_checked, divide_parts, plan_prefill_chunk_tokens,
-    resolve_slab_slot_va, responsive_ui_vram_budget, shared_cache_limit_mib, shared_llm_budget_mib,
+    PartClass, ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
+    SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
+    VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
+    align_up_checked, divide_parts, plan_prefill_chunk_tokens, resolve_slab_slot_va,
+    responsive_ui_vram_budget, shared_cache_limit_mib, shared_llm_budget_mib,
 };
 
 fn memory(counts: &[usize], classes: &[PartClass]) -> u64 {
@@ -488,4 +489,97 @@ fn prefill_chunk_planner_enforces_frame_deadline_when_compositor_active_and_full
     let c_zero = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 2.0, 0, true);
     assert_eq!(c_zero.chunk_tokens, 0);
     assert!(!c_zero.yield_after_chunk);
+}
+
+#[test]
+fn resumable_batch_state_bounds_cold_layer_ticks_and_protects_partial_commit_abort() {
+    // 1. Cold 40-layer Q4_K_M prefill (~4 ms/layer) under 8 ms budget yields every ~2 layers
+    //    and defers VRAM reconciliation until completion.
+    let mut cold = ResumableBatchState::new(40, true);
+    assert_eq!(cold.phase(), ResumableBatchPhase::PrepareGraph);
+    assert!(cold.is_in_flight());
+    assert!(!cold.can_reconcile_vram());
+
+    cold.finish_prepare();
+    assert_eq!(
+        cold.phase(),
+        ResumableBatchPhase::Layers {
+            next_layer: 0,
+            total_layers: 40,
+        }
+    );
+    // First layer probes timing conservatively with window=1.
+    assert_eq!(cold.next_layer_window(8_000_000, 8), 1);
+
+    let mut ticks = 0u32;
+    let mut max_tick_ns = 0u64;
+    while cold.is_in_flight() {
+        ticks += 1;
+        let mut tick_ns = 0u64;
+        loop {
+            match cold.phase() {
+                ResumableBatchPhase::PrepareGraph => unreachable!(),
+                ResumableBatchPhase::Layers { .. } => {
+                    let win = cold.next_layer_window(8_000_000, 8);
+                    assert_eq!(win, 1, "slow 4 ms layers must keep window=1 under 8 ms budget");
+                    let dur = win as u64 * 4_000_000;
+                    tick_ns += dur;
+                    cold.record_layers_done(win, dur);
+                    if cold.should_yield_after_unit(tick_ns, 8_000_000) {
+                        break;
+                    }
+                }
+                ResumableBatchPhase::Tail => {
+                    tick_ns += 500_000;
+                    cold.finish_tail();
+                    break;
+                }
+                ResumableBatchPhase::Done => break,
+            }
+        }
+        max_tick_ns = max_tick_ns.max(tick_ns);
+    }
+    assert!(
+        ticks >= 20,
+        "cold 160 ms batch must yield across >=20 Core 0 ticks, got {ticks}"
+    );
+    assert!(
+        max_tick_ns <= 12_000_000,
+        "no tick may stall past 12 ms, got {max_tick_ns} ns"
+    );
+    assert!(cold.yields() >= 19);
+    assert!(cold.can_reconcile_vram());
+
+    // 2. Warm fast layers (~0.25 ms/layer) automatically expand to window=8 and finish in 1 tick.
+    let mut warm = ResumableBatchState::new(40, true);
+    warm.finish_prepare();
+    warm.record_layers_done(1, 250_000);
+    assert_eq!(warm.next_layer_window(8_000_000, 8), 8);
+    // Synchronous mode (`u64::MAX`) patches all remaining layers in a single window.
+    assert_eq!(warm.next_layer_window(u64::MAX, 48), 39);
+
+    // 3. Abort invariants:
+    //    - Commit batch aborted during PrepareGraph (0 layers run): no GPU reset needed.
+    let mut abort_prep = ResumableBatchState::new(40, true);
+    let o_prep = abort_prep.abort();
+    assert!(!o_prep.requires_gpu_state_reset);
+    assert_eq!(o_prep.completed_layers, 0);
+    assert!(abort_prep.can_reconcile_vram());
+
+    //    - Commit batch aborted after Layer 3 mutated recurrent state: MUST reset GPU state.
+    let mut abort_mid = ResumableBatchState::new(40, true);
+    abort_mid.finish_prepare();
+    abort_mid.record_layers_done(3, 9_000_000);
+    let o_mid = abort_mid.abort();
+    assert!(o_mid.requires_gpu_state_reset);
+    assert_eq!(o_mid.completed_layers, 3);
+    assert!(abort_mid.can_reconcile_vram());
+
+    //    - Read-only speculative verify batch (`commit == false`) aborted mid-flight: NO reset!
+    let mut abort_spec = ResumableBatchState::new(40, false);
+    abort_spec.finish_prepare();
+    abort_spec.record_layers_done(12, 24_000_000);
+    let o_spec = abort_spec.abort();
+    assert!(!o_spec.requires_gpu_state_reset);
+    assert_eq!(o_spec.completed_layers, 12);
 }

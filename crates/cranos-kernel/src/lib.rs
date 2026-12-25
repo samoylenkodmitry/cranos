@@ -1001,6 +1001,10 @@ fn model_has_gpu() -> bool {
 fn effective_gpu_status(model_has_gpu: bool, venus_gpu: gpu_status::GpuStatus) -> String {
     if model_has_gpu {
         String::from("Runs on the graphics card")
+    } else if matches!(venus_gpu, gpu_status::GpuStatus::Starting) {
+        String::from("The graphics card starts")
+    } else if matches!(venus_gpu, gpu_status::GpuStatus::Venus(0)) {
+        String::from("Shared graphics card ready")
     } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
         String::from("An app uses the graphics card")
     } else if nvgpu::has_supported_gpu() {
@@ -1072,33 +1076,78 @@ fn init_gpu_and_update_ui(
     ok
 }
 
+fn start_boot_gpu_by_policy(
+    shared: &Rc<std::cell::RefCell<UiShared>>,
+    ui: &mut CranposeHost,
+    hw_fb: &mut fb::Framebuffer,
+    show_cursor: bool,
+) {
+    match gsp_autostart::preferred_startup_mode_sync() {
+        cranos_runtime::gpu_startup_policy::GpuStartupMode::SharedGpuService => {
+            if !gpu_bridge::prewarm_service_if_idle() && !iommu::is_gpu_assigned() {
+                init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, false);
+            }
+        }
+        cranos_runtime::gpu_startup_policy::GpuStartupMode::NativeGsp => {
+            init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, false);
+        }
+        cranos_runtime::gpu_startup_policy::GpuStartupMode::None => {}
+    }
+}
+
 fn ensure_gpu_compute_for_llm(
     shared: &Rc<std::cell::RefCell<UiShared>>,
     ui: &mut CranposeHost,
     hw_fb: &mut fb::Framebuffer,
     show_cursor: bool,
 ) -> bool {
+    use cranos_runtime::gpu_startup_policy::{
+        ModelLoadGpuAction, ModelLoadGpuInputs, SHARED_GPU_SERVICE_READY_TIMEOUT_NS,
+        evaluate_model_load_gpu, select_gpu_startup_mode,
+    };
+
     if model_has_gpu() {
         return true;
     }
     if power::snapshot().is_hypervisor || !nvgpu::has_supported_gpu() {
         return false;
     }
-    // If an idle non-display GPU-service micro-VM is holding the RTX slot, stop it cleanly
-    // before initializing bare-metal GSP compute for LLM inference.
-    if iommu::is_gpu_assigned() {
-        match gpu_bridge::stop_idle_service(false) {
-            Ok(true) => {
-                let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
-                while iommu::is_gpu_assigned() && cpu::now_nanos() < deadline {
-                    let _ = tools::poll_guest();
-                    cpu::busy_wait_us(500);
-                }
+    let image_avail = gsp_autostart::probe_gpu_service_assets_sync();
+    let capabilities = gsp_autostart::host_capabilities(image_avail);
+    vram_arbiter::set_startup_gpu_mode(select_gpu_startup_mode(&capabilities));
+    let inputs = ModelLoadGpuInputs {
+        capabilities,
+        requested_backend: cranos_runtime::boot_profile::PreferredBackend::Auto,
+        compute_already_ready: false,
+        native_gsp_ready: nvgpu::is_ready(),
+        iommu_gpu_assigned: iommu::is_gpu_assigned(),
+        direct_gpu_active: gpu_bridge::is_direct_gpu_active(),
+        shared_service: gsp_autostart::current_shared_service_state(),
+        shared_card_unsupported: nvgpu_card::is_shared_card_unsupported(),
+    };
+    let action = evaluate_model_load_gpu(&inputs);
+    match action {
+        ModelLoadGpuAction::CpuOnly => false,
+        ModelLoadGpuAction::UseExistingCompute => true,
+        ModelLoadGpuAction::AttachSharedCard
+        | ModelLoadGpuAction::StartSharedServiceAndAttach
+        | ModelLoadGpuAction::WaitSharedServiceAndAttach => {
+            if matches!(action, ModelLoadGpuAction::StartSharedServiceAndAttach) {
+                let _ = gpu_bridge::prewarm_service_if_idle();
             }
-            Err(reason) => {
-                // Open programs and closed programs with a place keep the service. The model joins them there.
+            let deadline = cpu::now_nanos().saturating_add(SHARED_GPU_SERVICE_READY_TIMEOUT_NS);
+            while !gpu_bridge::is_card_service_ready()
+                && matches!(gpu_bridge::desktop_status(), gpu_status::GpuStatus::Starting)
+                && cpu::now_nanos() < deadline
+            {
+                cpu::poll_rate();
+                nvme::background::poll();
+                let _ = tools::poll_guest();
+                cpu::busy_wait_us(500);
+            }
+            if gpu_bridge::is_card_service_ready() && !nvgpu_card::is_shared_card_unsupported() {
                 let ready = nvgpu_exec::try_attach_shared_compute();
-                kprintln!("[llm] keeping the graphics service: {reason}. The model shares the card: {ready}");
+                kprintln!("[llm] shared gpu-service compute attached: ready={ready}");
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = ready;
                 s.gpu_status = effective_gpu_status(ready, gpu_bridge::desktop_status());
@@ -1108,10 +1157,42 @@ fn ensure_gpu_compute_for_llm(
                 s.notify();
                 return ready;
             }
-            Ok(false) => {}
+            if !iommu::is_gpu_assigned() {
+                return init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true);
+            }
+            false
+        }
+        ModelLoadGpuAction::InitNativeGsp => {
+            init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true)
+        }
+        ModelLoadGpuAction::StopIdleServiceThenInitNativeGsp => {
+            if iommu::is_gpu_assigned() {
+                match gpu_bridge::stop_idle_service(false) {
+                    Ok(true) => {
+                        let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
+                        while iommu::is_gpu_assigned() && cpu::now_nanos() < deadline {
+                            let _ = tools::poll_guest();
+                            cpu::busy_wait_us(500);
+                        }
+                    }
+                    Err(reason) => {
+                        let ready = nvgpu_exec::try_attach_shared_compute();
+                        kprintln!("[llm] keeping the graphics service: {reason}. The model shares the card: {ready}");
+                        let mut s = shared.borrow_mut();
+                        s.gpu_ready = ready;
+                        s.gpu_status = effective_gpu_status(ready, gpu_bridge::desktop_status());
+                        if !ready {
+                            s.desktop.show_toast(cranos_runtime::user_message::gpu_busy_notice(), cpu::now_nanos());
+                        }
+                        s.notify();
+                        return ready;
+                    }
+                    Ok(false) => {}
+                }
+            }
+            init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true)
         }
     }
-    init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true)
 }
 
 #[cfg(feature = "desktop-demo")]
@@ -2431,10 +2512,9 @@ fn kernel_main(
     let desktop_ms = desktop_ready_ns / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
-    // Only configured boot models initialize bare-metal RTX GSP firmware during
-    // startup; manual desktop boots keep AVX2 WC present live immediately and
-    // automatically activate the RTX GPU on demand when loading a model,
-    // launching a Venus/VR container, or opening the GPU demo.
+    // Configured boot models respect the capability-based GPU startup policy: prewarm the shared
+    // GPU service asynchronously on >= 16 GiB hosts with `gpu-service` assets, or initialize
+    // bare-metal native GSP when low-RAM / Linux-free / explicit native-only mode selects it.
     let mut start_gpu = !power::snapshot().is_hypervisor
         && nvgpu::has_supported_gpu()
         && !nvgpu::is_ready()
@@ -2444,7 +2524,7 @@ fn kernel_main(
         s.gpu_status = effective_gpu_status(model_has_gpu(), gpu_bridge::desktop_status());
     }
     if !startup.pending() && start_gpu {
-        init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+        start_boot_gpu_by_policy(&shared, &mut ui, &mut hw_fb, cursor_moved);
         trace.mark("gpu");
         start_gpu = false;
     }
@@ -6383,6 +6463,7 @@ fn kernel_main(
             force_render = true;
         }
         if gsp_autostart.poll(
+            deferred.as_ref().is_none_or(startup::Startup::core_ready),
             deferred.is_none(),
             gpu_user_unloaded,
             active_model_load.is_active(),
@@ -6900,7 +6981,7 @@ fn kernel_main(
             }
             if start_gpu && !gpu_user_unloaded && !nvgpu::is_ready() {
                 start_gpu = false;
-                init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                start_boot_gpu_by_policy(&shared, &mut ui, &mut hw_fb, cursor_moved);
                 trace.mark("gpu");
                 continue;
             }

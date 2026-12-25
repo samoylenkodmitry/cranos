@@ -16,11 +16,15 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use crate::gpu_bridge;
+use crate::gpu_status::GpuStatus;
+use crate::nvgpu;
 use crate::nvgpu_exec;
 use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
+use cranos_runtime::gpu_startup_policy::GpuStartupMode;
 use cranos_runtime::vram_layout::{UiVramPool, VramAllocHandle, VramAllocation};
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
@@ -69,6 +73,33 @@ static OPT_IN_UI_POOL_MIB: AtomicU32 = AtomicU32::new(0);
 static GOP_BUMP_OFF: AtomicU64 = AtomicU64::new(0);
 static ARENA_UI_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static YIELDS_DURING_LLM: AtomicU64 = AtomicU64::new(0);
+static STARTUP_GPU_MODE: AtomicU8 = AtomicU8::new(GpuStartupMode::None.to_u8());
+
+/// Records the deterministic capability-based GPU startup policy resolved for this boot.
+pub fn set_startup_gpu_mode(mode: GpuStartupMode) {
+    STARTUP_GPU_MODE.store(mode.to_u8(), Ordering::Release);
+}
+
+/// Returns the deterministic capability-based GPU startup policy resolved for this boot.
+pub fn startup_gpu_mode() -> GpuStartupMode {
+    GpuStartupMode::from_u8(STARTUP_GPU_MODE.load(Ordering::Acquire))
+}
+
+/// Returns the live physical GPU owner (`SharedGpuService`, `NativeGsp`, or `None`).
+pub fn active_gpu_owner() -> GpuStartupMode {
+    if nvgpu_exec::is_shared_compute_ready()
+        || matches!(
+            gpu_bridge::desktop_status(),
+            GpuStatus::Starting | GpuStatus::Venus(_) | GpuStatus::Stopping
+        )
+    {
+        GpuStartupMode::SharedGpuService
+    } else if nvgpu_exec::is_compute_ready() || nvgpu::is_ready() {
+        GpuStartupMode::NativeGsp
+    } else {
+        GpuStartupMode::None
+    }
+}
 
 /// Initializes the persistent coalescing free-list [`UiVramPool`] over `[base_phys .. base_phys + capacity)`.
 pub fn init_persistent_ui_pool(base_phys: u64, base_va: u64, capacity: u64) {
@@ -365,6 +396,12 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
 
     // 2. Never hand out transient `gop_scratch` to long-lived allocations (frost & work scratch
     //    overwrite `[gop_scratch_base .. gop_scratch_end)` on every frosted frame).
+    //    Native arena UI allocations require bare-metal native GSP ownership.
+    if !nvgpu_exec::is_compute_ready() {
+        return Err(String::from(
+            "native bare-metal GPU required for UI VRAM arena allocation",
+        ));
+    }
     if mode() == VramPoolMode::LlmLoaded {
         let cap = (opt_in_ui_pool_mib() as u64) << 20;
         let used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
@@ -412,18 +449,22 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
     let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = persistent_pool_stats();
     let layout = nvgpu_ui::active_vram_layout();
     let arena_used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
-    let arena_free_mib = if nvgpu_exec::is_compute_ready() {
+    let arena_free_mib = if nvgpu_exec::is_llm_compute_ready() {
         nvgpu_exec::with_compute(|st| Ok(st.vram_free_mib())).unwrap_or(0)
     } else {
         0
     };
     let (backend, gpu_attached) = live_backend(inference);
+    let startup_policy = startup_gpu_mode().as_str();
+    let gpu_owner = active_gpu_owner().as_str();
     format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
+        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"startup_policy\":\"{}\",\"gpu_owner\":\"{}\",\"llm_compute_busy\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
         gpu_attached,
         backend,
+        startup_policy,
+        gpu_owner,
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
         layout.map_or(0, |l| l.gop_end >> 10),
         gop_va,

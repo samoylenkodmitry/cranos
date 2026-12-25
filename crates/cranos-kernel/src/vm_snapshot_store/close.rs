@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use super::load::{Header, header_len};
 use super::save::{FLUSH_BYTES, Output, PIECE};
-use super::{LOADS, STORE, cancel_prefetch_for, prefetch_is_done, wipe};
+use super::{LOADS, STORE, cancel_prefetch_for, changes_after_fault, prefetch_is_done, wipe};
 use crate::store_key;
 use crate::sync::SpinMutex;
 
@@ -47,7 +47,8 @@ struct Looked {
     damaged: Vec<SnapshotStoreSlot>,
 }
 
-static WORK: SpinMutex<Option<Work>> = SpinMutex::new(None);
+/// The number of its store, and the work.
+static WORK: SpinMutex<Option<(u64, Work)>> = SpinMutex::new(None);
 static LOOKED: SpinMutex<Option<Looked>> = SpinMutex::new(None);
 
 /// Ends the work. The old copies stay.
@@ -60,12 +61,14 @@ fn store_now() -> Option<(u64, u64)> {
     STORE.lock().as_ref().map(|store| (store.number, store.changes))
 }
 
-fn is_due(key: Id) -> bool {
-    let Some((number, changes)) = store_now() else { return false };
-    !LOOKED.lock().as_ref().is_some_and(|looked| {
+/// The number of the store that needs this work.
+fn due(key: Id) -> Option<u64> {
+    let (number, changes) = store_now()?;
+    let is_known = LOOKED.lock().as_ref().is_some_and(|looked| {
         let is_done = looked.open.as_ref().is_some_and(Vec::is_empty);
         (looked.number, looked.key) == (number, key) && (is_done || looked.changes == changes)
-    })
+    });
+    (!is_known).then_some(number)
 }
 
 /// Asks for the copies that stay open. `None`: CranOS does not know them, or the computer has no password.
@@ -110,34 +113,35 @@ pub fn progress() -> Option<(&'static str, String)> {
     })
 }
 
+fn begin() -> Option<(u64, Work)> {
+    let key = store_key::program_key()?;
+    Some((due(key)?, Box::pin(close(key))))
+}
+
 /// Does one short step. Returns false when it has nothing to do. The wipe must not run between two steps, because
 /// the new place of a copy still counts as free. No step runs while a program loads its memory. The program has the
 /// disk for itself, and its place can be free since a moment.
 pub(super) fn step() -> bool {
     let work = WORK.lock().take();
     let pause = !prefetch_is_done() || LOADS.load(Ordering::Acquire) > 0;
-    let mut work = match work {
-        Some(work) => work,
-        None if pause => return false,
-        None => match store_key::program_key() {
-            Some(key) if is_due(key) => Box::pin(close(key)),
-            _ => return false,
-        },
-    };
+    if work.is_none() && pause {
+        return false;
+    }
+    let Some((number, mut work)) = work.or_else(begin) else { return false };
     if pause {
-        *WORK.lock() = Some(work);
+        *WORK.lock() = Some((number, work));
         return true;
     }
     wipe::stop();
     match work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Pending => *WORK.lock() = Some(work),
+        Poll::Pending => *WORK.lock() = Some((number, work)),
         Poll::Ready(Ok(looked)) => {
             *LOOKED.lock() = Some(looked);
             wipe::look_again();
         }
         Poll::Ready(Err(error)) => {
+            let Some(changes) = changes_after_fault(number) else { return true };
             crate::kprintln!("[vm-snapshot-store] a copy from before the password stays as it is: {error}");
-            let Some((number, changes)) = store_now() else { return true };
             if let Some(key) = store_key::program_key() {
                 *LOOKED.lock() = Some(Looked { number, key, changes, open: None, damaged: Vec::new() });
             }
@@ -160,7 +164,7 @@ enum End {
 async fn close(key: Id) -> Result<Looked, String> {
     let mut out = Output::open().await?;
     super::closed::look(out.number).await;
-    let damaged = LOOKED.lock().take().filter(|looked| (looked.number, looked.key) == (out.number, key));
+    let damaged = LOOKED.lock().take().filter(|looked| looked.key == key);
     let mut damaged = damaged.map_or(Vec::new(), |looked| looked.damaged);
     let programs = out.store(|store| {
         let slots = store.index.slots.iter();

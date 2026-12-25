@@ -561,6 +561,31 @@ fn a_bad_source_of_random_numbers_makes_no_key() {
 }
 
 #[test]
+fn a_key_that_reached_no_disk_closes_no_copy() {
+    let (mut files, ..) = with_password();
+    files.retain(|name, _| matches!(name, Name::LockKey | Name::LockCopy));
+    for at in 0..2 {
+        let disk = BootDisk { files: files.clone(), cut: Some((at, Cut::Before)), ..BootDisk::default() };
+        let computer = Computer::start_with(disk).unlock(OLD);
+        assert!(computer.hands.keys.for_save(Kind::Programs).is_err(), "write {at}");
+    }
+}
+
+#[test]
+fn a_fast_result_waits_for_the_word_of_the_lock() {
+    let (files, program, _) = with_password();
+    let mut computer = Computer::start(&files);
+    OLD.chars().for_each(|letter| computer.screen.press(Press::Char(letter), 0, &mut computer.hands));
+    computer.screen.press(Press::Enter, 0, &mut computer.hands);
+    computer.hands.run();
+    assert_eq!(computer.hands.keys.state(), State::Locked);
+    assert!(!computer.opens(&program));
+    computer.screen.work(u32::MAX, 0, &mut computer.hands);
+    computer.hands.run();
+    assert!(computer.opens(&program));
+}
+
+#[test]
 fn a_file_of_another_password_opens_nothing_and_stays() {
     let (files, program, _) = with_password();
     // Somebody gave the lock another password under the same number. The file of the store does not fit.

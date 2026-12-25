@@ -120,10 +120,11 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
 }
 
 /// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
-/// its wrong attempts and the secret for the addresses of opened files. Each one can have a backup.
-const BOOT_VOLUME_SECRETS: [&str; 8] = [
-    "token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", crate::document::SECRET_FILE_NAME,
-    "OPENED.BAK",
+/// its wrong attempts, the keys of the saved memory and the secret for the addresses of opened files. Each one
+/// can have a backup.
+const BOOT_VOLUME_SECRETS: [&str; 10] = [
+    "token", "token.bak", "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "LOCKTRY.BAK", "STORE.KEY", "STORE.BAK",
+    crate::document::SECRET_FILE_NAME, "OPENED.BAK",
 ];
 
 /// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
@@ -151,7 +152,7 @@ pub fn is_restricted_secret_write_path(path: &str) -> bool {
     if parts.len() == 3
         && parts[0].eq_ignore_ascii_case("EFI")
         && parts[1].eq_ignore_ascii_case("cranos")
-        && [wifi_backup_file_name().as_str(), "LOCK.BAK", "LOCKTRY.BAK"].contains(&backup_file_name(parts[2]).as_str())
+        && [wifi_backup_file_name().as_str(), "LOCK.BAK", "LOCKTRY.BAK", "STORE.BAK"].contains(&backup_file_name(parts[2]).as_str())
     {
         return true;
     }

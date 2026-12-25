@@ -62,17 +62,22 @@ pub(crate) fn save_new(path: &str, data: Arc<Vec<u8>>, free: u64) -> Result<u64>
 /// copy-on-write, double-flush, readback-verified path. Does not silently retry; returns the change number
 /// for [`result`] / [`wait_result`].
 pub(crate) fn replace_verified_later(path: &str, data: Arc<Vec<u8>>, limit: usize) -> Result<u64> {
+    push(path, data, limit, ChangeKind::VerifiedReplace)
+}
+
+/// Like [`super::replace_only`] in the background. See [`wait_result`].
+pub(crate) fn replace_only_later(path: &str, data: Arc<Vec<u8>>) -> Result<u64> {
+    push(path, data, MAX_SAFE_WRITE_BYTES, ChangeKind::OnlyReplace)
+}
+
+fn push(path: &str, data: Arc<Vec<u8>>, limit: usize, kind: ChangeKind) -> Result<u64> {
     if data.len() > limit || data.len() > u32::MAX as usize {
         return Err("ESP write exceeds size limit");
     }
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
     let mut queue = queue();
-    queue.push(Change {
-        path: full_path(volume, &rel),
-        data,
-        kind: ChangeKind::VerifiedReplace,
-    })?;
+    queue.push(Change { path: full_path(volume, &rel), data, kind })?;
     Ok(queue.number())
 }
 
@@ -129,6 +134,7 @@ async fn write(change: Change) -> Result<()> {
             volume.write_new(&mut Io::new(volume, false)?, &rel, &change.data, free).await
         }
         ChangeKind::VerifiedReplace => replace(volume, &rel, &change.data).await,
+        ChangeKind::OnlyReplace => volume.replace_only(&mut Io::new(volume, false)?, &rel, &change.data).await,
         ChangeKind::Remove => volume.remove_file(&mut Io::new(volume, false)?, &rel).await,
         ChangeKind::SmallReplace => {
             if replace(volume, &rel, &change.data).await.is_err() {

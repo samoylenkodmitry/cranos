@@ -428,7 +428,7 @@ class Machine(Person):
 
 def health(m):
     value = m.d.get("/health")
-    return {key: value.get(key) for key in ("cpu_c", "gpu_c", "cpu_mhz", "fan_cpu_pct", "fan_gpu_pct", "thermal_tier")}
+    return {key: value.get(key) for key in ("cpu_c", "gpu_c", "cpu_mhz", "cpu_w", "fan_cpu_pct", "fan_gpu_pct", "thermal_tier")}
 
 
 def start_of_day(m):

@@ -17,21 +17,21 @@ fn diagnostics_follows_the_limit_until_the_processor_cools() {
     let hot = advance_thermal_tier(0, 93);
     let cooling = advance_thermal_tier(hot, 91);
     assert_eq!(
-        thermal::cpu_line(91, cooling, 2200, Some(80)),
+        thermal::cpu_line(91, cooling, 2200, None, Some(80)),
         "[WARN] CPU thermal: 91 C @ 2200 MHz, thermal tier 3/3, fan setting 31%"
     );
     let cooler = advance_thermal_tier(cooling, 88);
-    assert_eq!(thermal::cpu_line(88, cooler, 0, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
+    assert_eq!(thermal::cpu_line(88, cooler, 0, None, None), "[OK] CPU thermal: 88 C, thermal tier 2/3");
 }
 
 #[test]
 fn diagnostics_keeps_the_temperature_warning_with_a_lower_limit() {
     let tier = cranos_runtime::power_policy::advance_thermal_tier_for_workload(0, 95, true);
     assert_eq!(
-        thermal::cpu_line(95, tier, 3500, Some(255)),
-        "[WARN] CPU thermal: 95 C @ 3500 MHz, thermal tier 2/3, fan setting 100%"
+        thermal::cpu_line(95, tier, 3500, Some(142), Some(255)),
+        "[WARN] CPU thermal: 95 C @ 3500 MHz, 142 W, thermal tier 2/3, fan setting 100%"
     );
-    assert_eq!(thermal::cpu_line(68, 0, 3500, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
+    assert_eq!(thermal::cpu_line(68, 0, 3500, None, None), "[OK] CPU thermal: 68 C @ 3500 MHz, thermal tier 0/3");
 }
 
 #[test]

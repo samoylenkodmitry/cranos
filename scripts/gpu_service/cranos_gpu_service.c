@@ -58,6 +58,9 @@
 #include "venus_display.h"
 #include "display_link.h"
 #include "worker_user.h"
+#include "gpu_telemetry.h"
+
+static struct gpu_telemetry_state g_telemetry;
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
@@ -1984,6 +1987,22 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (hdr.opcode == CRANOS_GPU_OP_GPU_TELEMETRY) {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            struct cranos_gpu_telemetry_resp telem;
+            size_t out_len = 0;
+            if (!hdr.client_generation && hdr.seq && !hdr.status_or_flags && !hdr.payload_len) {
+                memset(&telem, 0, sizeof(telem));
+                status = gpu_telemetry_query(&g_telemetry, &telem);
+                if (status == CRANOS_GPU_OK) {
+                    out_len = sizeof(telem);
+                }
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq,
+                          out_len ? &telem : NULL, out_len)) break;
+            continue;
+        }
+
         if (hdr.opcode == CRANOS_GPU_OP_DISPLAY_SET_MODE) {
             uint32_t status = CRANOS_GPU_ERR_INVALID;
             size_t out_len = 0;
@@ -2050,6 +2069,9 @@ int main(int argc, char **argv) {
                 if (card_busy(&g_card)) status = CRANOS_GPU_ERR_RENDERER;
                 if (status == CRANOS_GPU_OK && (!nvenc_drain_complete() || !display_drained())) {
                     status = CRANOS_GPU_ERR_RENDERER;
+                }
+                if (status == CRANOS_GPU_OK) {
+                    gpu_telemetry_cleanup(&g_telemetry);
                 }
             }
             if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq, NULL, 0)
@@ -2587,6 +2609,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
         release_pin_entry(&g_pins[i]);
     }
+    gpu_telemetry_cleanup(&g_telemetry);
     card_cleanup(&g_card);
     display_modeset_cleanup(&disp_state);
     free(req_buf);

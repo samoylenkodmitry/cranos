@@ -98,6 +98,7 @@ pub enum Opcode {
     CardGive = 37,
     CardClose = 38,
     CardLost = 39,
+    GpuTelemetry = 40,
 }
 
 impl Opcode {
@@ -142,6 +143,7 @@ impl Opcode {
             37 => Some(Self::CardGive),
             38 => Some(Self::CardClose),
             39 => Some(Self::CardLost),
+            40 => Some(Self::GpuTelemetry),
             _ => None,
         }
     }
@@ -327,6 +329,13 @@ impl Frame {
             },
             payload: Vec::new(),
         }
+    }
+
+    pub fn gpu_telemetry(seq: u64) -> Result<Self, String> {
+        if seq == 0 {
+            return Err(String::from("GPU_TELEMETRY seq must be non-zero"));
+        }
+        Self::new_request(Opcode::GpuTelemetry, 0, seq, Vec::new())
     }
 
     pub fn client_open(client_generation: u32, seq: u64) -> Result<Self, String> {
@@ -923,6 +932,181 @@ impl HelloResp {
             venus_capset_max_ver: read_u32(payload, 4),
             venus_capset_max_size: read_u32(payload, 8),
             nvenc_available: read_u32(payload, 12) != 0,
+        })
+    }
+}
+
+/// Validity bitmask flags matching `CRANOS_GPU_TELEM_*` in `scripts/gpu_service/protocol.h`.
+pub const TELEM_PSTATE: u32 = 1 << 0;
+pub const TELEM_POWER_MW: u32 = 1 << 1;
+pub const TELEM_TEMP_C: u32 = 1 << 2;
+pub const TELEM_VRAM: u32 = 1 << 3;
+pub const TELEM_UTIL: u32 = 1 << 4;
+pub const TELEM_VALID_MASK: u32 =
+    TELEM_PSTATE | TELEM_POWER_MW | TELEM_TEMP_C | TELEM_VRAM | TELEM_UTIL;
+/// Exact wire byte length of [`GpuTelemetry`] (`struct cranos_gpu_telemetry_resp`).
+pub const GPU_TELEMETRY_BYTES: usize = 48;
+
+/// VRAM usage snapshot returned inside [`GpuTelemetry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuVramTelemetry {
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// GPU and memory controller utilization percentages returned inside [`GpuTelemetry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuUtilTelemetry {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+}
+
+/// Decoded `OP_GPU_TELEMETRY` response payload from `cranos_gpu_service`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTelemetry {
+    pub pstate: Option<u32>,
+    pub power_mw: Option<u32>,
+    pub temp_c: Option<u32>,
+    pub util: Option<GpuUtilTelemetry>,
+    pub vram: Option<GpuVramTelemetry>,
+}
+
+impl GpuTelemetry {
+    pub fn encode(self) -> Result<[u8; GPU_TELEMETRY_BYTES], String> {
+        let mut flags = 0u32;
+        let pstate = match self.pstate {
+            Some(ps) if ps <= 15 => {
+                flags |= TELEM_PSTATE;
+                ps
+            }
+            Some(ps) => return Err(format!("GPU_TELEMETRY pstate {ps} exceeds 15")),
+            None => 0,
+        };
+        let power_mw = match self.power_mw {
+            Some(mw) => {
+                flags |= TELEM_POWER_MW;
+                mw
+            }
+            None => 0,
+        };
+        let temp_c = match self.temp_c {
+            Some(tc) if tc <= 255 => {
+                flags |= TELEM_TEMP_C;
+                tc
+            }
+            Some(tc) => return Err(format!("GPU_TELEMETRY temp_c {tc} exceeds 255")),
+            None => 0,
+        };
+        let (gpu_util_pct, mem_util_pct) = match self.util {
+            Some(u) if u.gpu_pct <= 100 && u.mem_pct <= 100 => {
+                flags |= TELEM_UTIL;
+                (u.gpu_pct, u.mem_pct)
+            }
+            Some(u) => {
+                return Err(format!(
+                    "GPU_TELEMETRY util ({}, {}) exceeds 100%",
+                    u.gpu_pct, u.mem_pct
+                ));
+            }
+            None => (0, 0),
+        };
+        let (vram_used_bytes, vram_free_bytes, vram_total_bytes) = match self.vram {
+            Some(v) if v.total_bytes > 0 => {
+                flags |= TELEM_VRAM;
+                (v.used_bytes, v.free_bytes, v.total_bytes)
+            }
+            Some(_) => return Err(String::from("GPU_TELEMETRY vram total_bytes must be > 0")),
+            None => (0, 0, 0),
+        };
+        if flags == 0 {
+            return Err(String::from("GPU_TELEMETRY requires at least one valid metric"));
+        }
+        let mut out = [0u8; GPU_TELEMETRY_BYTES];
+        out[0..4].copy_from_slice(&flags.to_le_bytes());
+        out[4..8].copy_from_slice(&pstate.to_le_bytes());
+        out[8..12].copy_from_slice(&power_mw.to_le_bytes());
+        out[12..16].copy_from_slice(&temp_c.to_le_bytes());
+        out[16..20].copy_from_slice(&gpu_util_pct.to_le_bytes());
+        out[20..24].copy_from_slice(&mem_util_pct.to_le_bytes());
+        out[24..32].copy_from_slice(&vram_used_bytes.to_le_bytes());
+        out[32..40].copy_from_slice(&vram_free_bytes.to_le_bytes());
+        out[40..48].copy_from_slice(&vram_total_bytes.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() != GPU_TELEMETRY_BYTES {
+            return Err(format!(
+                "GPU_TELEMETRY response length {} != {GPU_TELEMETRY_BYTES}",
+                payload.len()
+            ));
+        }
+        let valid_flags = read_u32(payload, 0);
+        if valid_flags == 0 {
+            return Err(String::from("GPU_TELEMETRY response has no valid metrics"));
+        }
+        if (valid_flags & !TELEM_VALID_MASK) != 0 {
+            return Err(format!(
+                "GPU_TELEMETRY response has unknown flag bits {valid_flags:#x}"
+            ));
+        }
+        let pstate = if (valid_flags & TELEM_PSTATE) != 0 {
+            let ps = read_u32(payload, 4);
+            if ps > 15 {
+                return Err(format!("GPU_TELEMETRY pstate {ps} exceeds 15"));
+            }
+            Some(ps)
+        } else {
+            None
+        };
+        let power_mw = if (valid_flags & TELEM_POWER_MW) != 0 {
+            Some(read_u32(payload, 8))
+        } else {
+            None
+        };
+        let temp_c = if (valid_flags & TELEM_TEMP_C) != 0 {
+            let tc = read_u32(payload, 12);
+            if tc > 255 {
+                return Err(format!("GPU_TELEMETRY temp_c {tc} exceeds 255"));
+            }
+            Some(tc)
+        } else {
+            None
+        };
+        let util = if (valid_flags & TELEM_UTIL) != 0 {
+            let gpu_pct = read_u32(payload, 16);
+            let mem_pct = read_u32(payload, 20);
+            if gpu_pct > 100 || mem_pct > 100 {
+                return Err(format!(
+                    "GPU_TELEMETRY util ({gpu_pct}, {mem_pct}) exceeds 100%"
+                ));
+            }
+            Some(GpuUtilTelemetry { gpu_pct, mem_pct })
+        } else {
+            None
+        };
+        let vram = if (valid_flags & TELEM_VRAM) != 0 {
+            let used_bytes = read_u64(payload, 24);
+            let free_bytes = read_u64(payload, 32);
+            let total_bytes = read_u64(payload, 40);
+            if total_bytes == 0 {
+                return Err(String::from("GPU_TELEMETRY vram total_bytes must be > 0"));
+            }
+            Some(GpuVramTelemetry {
+                used_bytes,
+                free_bytes,
+                total_bytes,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            pstate,
+            power_mw,
+            temp_c,
+            util,
+            vram,
         })
     }
 }

@@ -253,7 +253,7 @@ class ServiceImage(NvidiaImage):
                 str(HERE / "cranos_gpu_service.c"),
                 "-o",
                 str(daemon),
-                *libs, *drm_libs, "-lvulkan",
+                *libs, *drm_libs, "-lvulkan", "-ldl",
             ],
             check=True,
         )

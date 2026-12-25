@@ -55,7 +55,8 @@ def sample_windows(client, surfaces):
         points = [window_counters(service, window, window, None)]
 
     end = time.monotonic()
-    return [dict(start=start, end=end, backend=backend, model=health["model"], **p) for p in points]
+    return [dict(start=start, end=end, backend=backend, model=health["model"],
+                 gpu_cooling=inference.get("gpu_cooling"), **p) for p in points]
 
 
 def window_counters(service, window, session, owners):
@@ -142,6 +143,16 @@ def measure(samples, started, events, tokens):
         raise ValueError(f"no simultaneous Venus output and presentation: {delta}")
     if not any(first["end"] < t < last["start"] for t in events):
         raise ValueError("no text arrived between samples")
+    # Never include a gap in telemetry or a counter jump across a change of state.
+    # Each release is inside the reply, so another text chunk follows it.
+    if any(isinstance(s.get("gpu_cooling"), bool) for s in active):
+        hot = [s.get("gpu_cooling") is True for s in active]
+        pairs = [(a, b) for a, b in zip(active, active[1:]) if a.get("gpu_cooling") is True]
+        during = {k: sum(b[k] - a[k] for a, b in pairs if b.get("gpu_cooling") is True)
+                  for k in keys}
+        delta["cooling"] = dict(samples=sum(hot),
+                                resumes=sum(b.get("gpu_cooling") is False for _, b in pairs),
+                                **during)
     return dict(backend=first["backend"], completion_tokens=tokens,
                 first_text_ms=round(1000 * (events[0] - started), 1),
                 reply_s=round(events[-1] - started, 3), samples=len(active),

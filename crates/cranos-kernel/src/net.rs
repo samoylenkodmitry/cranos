@@ -5825,8 +5825,8 @@ pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String
     let (backend, reason) = info.current();
     let reason = reason.map_or_else(|| String::from("null"), |r| format!("\"{r}\""));
     format!(
-        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}}}",
-        info.supports_tools
+        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason},\"gpu_cooling\":{}}}",
+        info.supports_tools, info.gpu_cooling()
     )
 }
 

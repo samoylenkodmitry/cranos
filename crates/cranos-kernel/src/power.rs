@@ -26,8 +26,9 @@ use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    evaluate_cpu_temp_sample, evaluate_workload, is_within_hold, select_fan_curves,
-    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate,
+    evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
+    select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
+    should_reconcile_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -115,6 +116,7 @@ static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
 static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
+static GPU_COOLING: AtomicBool = AtomicBool::new(false);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_CPU: AtomicU8 = AtomicU8::new(0);
@@ -613,8 +615,11 @@ pub fn thermal_tier() -> u8 {
     THERMAL_TIER.load(Ordering::Acquire)
 }
 
-/// Hard thermal safety yield only above genuine emergency limits (CPU >= 97 C or GPU >= 92 C)
-/// so normal quiet operation up to 95 C stays completely unthrottled while preventing shutoffs.
+pub fn is_gpu_cooling() -> bool {
+    GPU_COOLING.load(Ordering::Acquire)
+}
+
+/// Emergency yield for active work at CPU >= 97 C or GPU >= 91 C.
 pub fn thermal_cooldown_ms() -> u64 {
     let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
         LAST_TEMP_C.load(Ordering::Acquire)
@@ -784,22 +789,20 @@ pub fn tick(busy: bool) -> bool {
         0
     };
 
-    // Poll live EC GPU temp on the initial post-boot tick (LAST_GPU_POLL_NS == 0), then
-    // every 2.0 s (every 500 ms when warm >= 80 C).
+    // A cold card can reach the pause threshold within the normal idle poll interval.
     let prev_gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
     if has_ec {
-        let gpu_iv = if prev_gpu_t >= 80 {
-            500_000_000
-        } else {
-            2_000_000_000
-        };
+        let gpu_iv = gpu_poll_interval_ns(prev_gpu_t, busy && crate::nvgpu_llm::is_active());
         let last_gpu = LAST_GPU_POLL_NS.load(Ordering::Relaxed);
         if should_poll_gpu_temp(now, last_gpu, gpu_iv) {
             LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
-            if let Some(gt) = read_clevo_ec_gpu_temp_c() {
+            let sample = read_clevo_ec_gpu_temp_c();
+            let cooling = gpu_cooling(is_gpu_cooling(), sample);
+            if let Some(gt) = sample {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
                 let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
+            GPU_COOLING.store(cooling, Ordering::Release);
         }
     }
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);

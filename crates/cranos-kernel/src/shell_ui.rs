@@ -253,6 +253,7 @@ fn model_activity(s: &UiShared) -> Option<String> {
     }
     match s.phase {
         SessionPhase::Idle => None,
+        _ if s.llm_gpu_cooling => Some(String::from("Waiting for GPU to cool")),
         SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
             Some(format!("Tool {done}/{total}"))
         }

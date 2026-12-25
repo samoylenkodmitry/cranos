@@ -139,6 +139,8 @@ The model can start on the native driver first. The first Venus app then moves t
 
 A normal pause drains the queues and keeps the cache. The default session can rebuild on the CPU after loss of GPU state. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. These rules apply to desktop chat and HTTP requests.
 
+CranOS checks the raw GPU temperature on supported machines at each active power tick (about 200 ms). A reading of 88 °C or more pauses new GPU model batches. A reading of 85 °C or less clears the thermal pause. A missing sample preserves the previous state. A manual pause stays in effect until the user resumes compute. The desktop still accepts input and cancellation. Accelerated windows keep their queues. The menu bar shows the wait during a reply. The health endpoint reports `inference.gpu_cooling` for the attached model. An in-flight batch can still raise the temperature after the last sample.
+
 ### GPU state in a stored container
 
 A portable snapshot contains no live GPU addresses. CranOS can save a container for a later power-on only after every app releases its GPU objects. A running Venus app can exit or stop drawing if it loses those objects. A fresh context cannot restore them.
@@ -150,6 +152,8 @@ The [graphics bridge](https://github.com/samoylenkodmitry/cranos/pull/533) can k
 The [hardware run for point 117](https://github.com/samoylenkodmitry/cranos/issues/415) on an RTX 2070 at `6a55a4c1` covered both launch orders. The 35B model produced 42.7 tokens per second alone and 33.9 beside a drawing browser. The first upload after the driver change delayed the next answer on that build. Points 117 and 127 track the measurements.
 
 The [hardware probe](../scripts/capture_shared_gpu.py) needs one moving Venus app and a loaded model in a disposable chat session. The command `python3 scripts/capture_shared_gpu.py HOST` starts a fresh conversation. It checks for an active GPU backend and samples the window between streamed text chunks. A V2 window reports changes to its commit sequence. The probe also requires completed fences for the matching service client. The original window protocol reports direct Venus imports and presentation counters. A CPU fallback or a change of client invalidates the run.
+
+The probe reports `cooling` when the kernel exposes the thermal hold. Its counters include only adjacent samples that both show a hold during the reply. The `resumes` count covers observed releases before further text. Short pauses between samples can escape detection. A test with no hold gives no evidence about cooling.
 
 The reload test keeps the moving window open after a failed compute request. The tester records the uptime and the window identity before retrying a model load with GPU required. One run replaces the failed session directly. Another run unloads it before the retry. Both paths must return a result without a restart. An unavailable card must produce a load error. A successful retry must pass the same streaming probe on the original window.
 

@@ -38,6 +38,21 @@ TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=1762
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_cooling_counts_only_neighboring_hot_samples_in_the_same_reply(self):
+        def point(t, count, cooling):
+            return dict(start=t, end=t + 0.1, backend="hybrid", identity=(1, 2, 3),
+                        model="test", commits=count, retired=count * 2, gpu_cooling=cooling)
+
+        samples = [point(0, 0, True), point(2, 10, True), point(3, 14, True),
+                   point(4, 20, False), point(6, 40, True), point(7, 50, None),
+                   point(8, 60, True), point(10, 70, False)]
+        result = measure_chat(samples, 0, [1, 5, 9], 6)
+        self.assertEqual(result["cooling"], dict(samples=4, resumes=1, commits=4, retired=8))
+        samples[2].update(commits=10, retired=20)
+        stalled = measure_chat(samples, 0, [1, 5, 9], 6)
+        self.assertEqual(stalled["cooling"]["commits"], 0)
+        self.assertEqual(stalled["cooling"]["retired"], 0)
+
     def test_chat_counts_only_frames_between_content_chunks(self):
         def point(t, n):
             return dict(start=t, end=t + 0.1, backend="gpu", identity=(1, 2, 3), model="test",
@@ -45,6 +60,7 @@ class EvidenceTests(unittest.TestCase):
 
         samples = [point(0, 0), point(2, 10), point(4, 35), point(6, 36)]
         report = measure_chat(samples, 0, [1, 3, 5], 6)
+        self.assertNotIn("cooling", report)
         self.assertEqual(report["frames"], 25)
         self.assertEqual(report["samples"], 2)
         for change in (dict(copies=10), dict(imports=10), dict(presented=10),
@@ -69,6 +85,8 @@ class EvidenceTests(unittest.TestCase):
                 return json.dumps(replies[path]), {}
 
         self.assertEqual(sample_chat(Server())["identity"], (1, 2, 3))
+        with patch.dict(health["inference"], gpu_cooling=True):
+            self.assertTrue(sample_chat(Server())["gpu_cooling"])
         for target, change in ((health, dict(inference=dict(backend="cpu"))),
                                (health, dict(gpu_llm=False)), (service, dict(card_open=False)),
                                (service, dict(card_lost=True)), (window, dict(instance=2))):

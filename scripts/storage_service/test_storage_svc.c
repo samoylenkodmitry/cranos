@@ -21,6 +21,7 @@ static ssize_t read_text(const char *path, const char *name, void *value, size_t
 #define getxattr read_text
 /* The test has no ext4 of its own, so it tells the blocks of a file and the pages of it in memory. */
 #include <stdarg.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <unistd.h>
@@ -30,12 +31,16 @@ static int note_mount(const char *from, const char *to, const char *fs, unsigned
 /* The test decides when a disk has its data. */
 static int wait_for_disk(int fd);
 #define syncfs wait_for_disk
+/* The test gives the answers of the desktop. */
+static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
+#define vmcall2 ask_desktop
 #define ioctl tell_blocks
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
 #include "storage_svc.c"
 #undef mount
 #undef syncfs
+#undef vmcall2
 #undef syscall
 #undef ioctl
 #undef fchown
@@ -960,6 +965,57 @@ static void test_volume_sync(void) {
     assert(eject(&g_parts[0]) == ENOSPC && host(OP_SYNC_UNMOUNT, "") < 0 && g_syncs[1].number == 0);
 }
 
+static struct { uint64_t answer; int questions, console; } desktop = {.console = -1};
+static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx) {
+    assert(nr == HC_STORAGE_SVC_RECV && rbx == 0 && rcx == 0);
+    desktop.questions++;
+    /* The desktop always writes this byte. It must end a read, and a terminal gives it a meaning. */
+    if (desktop.console >= 0) assert(write(desktop.console, "\0", 1) == 1);
+    return desktop.answer;
+}
+
+static uint64_t wait_us(unsigned empty) {
+    uint64_t began = now_ns();
+    wait_for_request(empty);
+    return (now_ns() - began) / 1000;
+}
+
+static void test_rest(void) {
+    /* A desktop without the console: the service asks again after 2 ms, as before. */
+    open_bell("missing");
+    assert(g_bell < 0 && wait_us(512) >= 2000 && desktop.questions == 0);
+    int console = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    assert(console >= 0 && grantpt(console) == 0 && unlockpt(console) == 0);
+    open_bell(ptsname(console));
+    assert(g_bell >= 0);
+    /* The next request often follows at once. */
+    wait_for_request(1);
+    assert(wait_us(64) >= 100 && desktop.questions == 0);
+    /* The byte ends the sleep. The service takes it, so the next sleep needs its own. */
+    desktop.console = console;
+    wait_for_request(512);
+    int left = -1;
+    assert(desktop.questions == 1 && ioctl(g_bell, FIONREAD, &left) == 0 && left == 0);
+    desktop.console = -1;
+    /* A request came in this moment. */
+    desktop.answer = 1;
+    uint64_t shortest = UINT64_MAX;
+    for (int i = 0; i < 50; i++) {
+        uint64_t us = wait_us(512);
+        if (us < shortest) shortest = us;
+    }
+    assert(shortest < 2000 && desktop.questions == 51);
+    /* A desktop that does not know the question. */
+    desktop.answer = UINT64_MAX;
+    assert(wait_us(512) >= 2000 && desktop.questions == 52);
+    /* A console that ends does not stop the service. */
+    desktop.answer = 0;
+    close(console);
+    assert(wait_us(512) >= 2000 && desktop.questions == 53);
+    close(g_bell);
+    g_bell = -1;
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -1052,6 +1108,7 @@ int main(void) {
     test_claims();
     test_late_volume();
     test_volume_sync();
+    test_rest();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
     strcpy(g_parts[0].vol, "vol0");

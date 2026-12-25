@@ -154,7 +154,6 @@ fn service_for(ticket: RpcTicket) -> &'static Service {
 
 /// Advances the requests of the storage guests to their disks.
 pub(crate) fn serve_disks() {
-    crate::own_core::serve_calls();
     for service in &SERVICES {
         service.serve_disks();
     }

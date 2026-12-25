@@ -924,6 +924,7 @@ pub struct V2WindowSnapshot {
     pub local_win_id: u32,
     pub parent_host_id: Option<HostWindowId>,
     pub launch_id: u32,
+    pub is_behind: bool,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
     pub has_frame: bool,
@@ -1092,6 +1093,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     local_win_id: v.local_win_id,
                     parent_host_id: v.parent_host_id,
                     launch_id: v.launch_id,
+                    is_behind: v.is_behind,
                     kind: v.kind,
                     modal_scope: v.modal_scope,
                     has_frame: v.has_frame,
@@ -2616,7 +2618,9 @@ fn sync_v2_windows(
                 }
                 st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
-                newly_mapped.push(sn.host_id);
+                if !sn.is_behind {
+                    newly_mapped.push(sn.host_id);
+                }
                 changed = true;
             }
 
@@ -3395,6 +3399,14 @@ pub fn show_program(binding: Binding, launches: &[u32]) -> bool {
         show_in_guest(binding, launch);
     }
     true
+}
+
+/// The guest continues from its memory, and the person opened this launch in it.
+pub fn continue_with(binding: Binding, launch: u32) {
+    if let Some(w) = windows().find(binding) {
+        w.v2.comes_first(launch);
+    }
+    show_in_guest(binding, launch);
 }
 
 /// Asks a guest to bring one of its programs to the front of the picture that they share.

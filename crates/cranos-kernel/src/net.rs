@@ -2876,6 +2876,12 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/net/routes/policy" {
+            let body = crate::net_route_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/net/routes/policy/selftest" {
+            let body = crate::net_route_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/wifi/status" {
             let mut body = crate::wifi::status_json();
             body.push('\n');

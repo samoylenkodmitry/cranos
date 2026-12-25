@@ -96,6 +96,18 @@ pub const STATUS_EDQUOT: i16 = -122;
 pub const FLAG_IS_DIR: u32 = 1 << 0;
 pub const FLAG_IS_SYMLINK: u32 = 1 << 1;
 pub const FLAG_WRITABLE: u32 = 1 << 2;
+/// Only in the answer for the home of a guest. No other running guest and no other folder of this guest can
+/// change this home. The guest can then keep its writes for a moment, as it does for a disk.
+pub const FLAG_ONE_WRITER: u32 = 1 << 3;
+
+/// Tells if one of two folders holds the other one. Each folder holds itself.
+pub fn folders_meet(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    let holds = |outer: &str, inner: &str| {
+        inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    holds(a, b) || holds(b, a)
+}
 
 /// Access mode for a configured container host mount (`+mount=<alias>=<host_path>:<mode>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

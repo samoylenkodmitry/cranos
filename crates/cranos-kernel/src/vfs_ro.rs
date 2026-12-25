@@ -20,11 +20,11 @@ use cranos_runtime::document::{Change, Document, Step, grant_place};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::unsaved_files::{Time, Unsaved, time};
 use cranos_runtime::vfs_bridge::{
-    ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
+    ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_ONE_WRITER, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
     MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ, OP_RENAME,
     OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
     STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
-    STATUS_OK, ScopedAccess, ScopedVfsTarget,
+    STATUS_OK, ScopedAccess, ScopedVfsTarget, folders_meet,
     ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
@@ -258,6 +258,21 @@ fn paths_of(sessions: &[SessionLease]) -> impl Iterator<Item = GuestPath> + '_ {
     })
 }
 
+/// Tells if this guest has a home that nothing else in a guest can change. The desktop itself can still
+/// change a file there. The guest finds this at the next search for the name of the file.
+fn is_only_writer(sessions: &[SessionLease], id: Binding) -> bool {
+    let home = sessions.iter().find(|s| s.id == id).and_then(|s| s.dir_home.as_ref()?.service_path());
+    let Some((vol, path)) = home else { return false };
+    let mut own = 0;
+    let shared = paths_of(sessions).any(|p| {
+        let same = p.vol == vol && (p.writable || p.id == id) && folders_meet(&p.path, &path);
+        // The home itself is in this list once.
+        own += u32::from(same && p.id == id && p.path == path);
+        same && (p.id != id || p.path != path || own > 1)
+    });
+    !shared
+}
+
 /// Returns `true` when a running guest works with this hidden file.
 pub fn uses_hidden(name: &str) -> bool {
     GRANTS.lock().iter().any(|s| s.documents.iter().any(|d| d.rules.owns(name)))
@@ -455,7 +470,7 @@ enum StorageReplyKind {
     Raw,
     /// A change of the content or of the name of a file. The answer has the time.
     Changed,
-    Stat { writable: bool },
+    Stat { writable: bool, one_writer: bool },
     Read,
 }
 
@@ -544,11 +559,14 @@ impl PendingStorageReply {
                 VfsReply { payload: self.sent.to_le_bytes().to_vec(), ..VfsReply::from_raw(self.op, res) }
             }
             StorageReplyKind::Changed => VfsReply { aux1: self.sent, ..VfsReply::from_raw(self.op, res) },
-            StorageReplyKind::Stat { writable } => match res {
+            StorageReplyKind::Stat { writable, one_writer } => match res {
                 Ok(r) if r.status == STATUS_OK => {
-                    let mut flags = r.arg1 & !FLAG_WRITABLE;
+                    let mut flags = r.arg1 & !(FLAG_WRITABLE | FLAG_ONE_WRITER);
                     if writable {
                         flags |= FLAG_WRITABLE;
+                    }
+                    if writable && one_writer {
+                        flags |= FLAG_ONE_WRITER;
                     }
                     VfsReply {
                         op: OP_STAT,
@@ -770,7 +788,12 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
                 Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
             };
             if let Some(place) = live_service_path(&acc) {
-                return VfsRpcDispatch::StorageService(one_file(place, req, acc.writable, max_pay));
+                let is_home = matches!(&req, Vfs2Request::Stat { path, .. } if path == "/home");
+                let mut forward = one_file(place, req, acc.writable, max_pay);
+                if let StorageReplyKind::Stat { one_writer, .. } = &mut forward.kind {
+                    *one_writer = is_home && is_only_writer(&GRANTS.lock(), id);
+                }
+                return VfsRpcDispatch::StorageService(forward);
             }
             // The list of a virtual folder reads disks too.
             let reads_disk = match req {
@@ -874,7 +897,7 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
     let (arg0, arg1, aux0) = match req {
         Vfs2Request::Stat { .. } => {
             let rw = active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
-            kind = StorageReplyKind::Stat { writable: writable && rw };
+            kind = StorageReplyKind::Stat { writable: writable && rw, one_writer: false };
             (0, 0, 0)
         }
         Vfs2Request::ReadDir { cursor, .. } => (cursor, max_pay as u32, 0),

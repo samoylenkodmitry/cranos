@@ -149,6 +149,7 @@ mod win_agent_host;
 mod workspace_window_policy;
 mod sandbox;
 mod search_index;
+mod secret_vault_policy;
 mod serial;
 mod shader_pack_store;
 mod smp;

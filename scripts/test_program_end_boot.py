@@ -43,18 +43,23 @@ MAKE = """#!/bin/bash
 cd "$HOME" || exit 1
 make() { local n t; mkdir -p "$1"; for ((n = 0; n < $2; n++)); do printf -v t '%04096d' $n; printf %s "$t" >"$1/$n"; done; }
 """
-WRITER = MAKE + f"""
+# A guest ends after its program only when the program had a window.
+WINDOW = """/usr/bin/xcalc -geometry 540x580+10+60 & window=$!
+while [[ ! -e /tmp/cranos-first-present ]]; do sleep .05; done
+"""
+WRITER = MAKE + WINDOW + f"""
 run=1; while [[ -e run$run ]]; do run=$((run + 1)); done
 echo "text $((run - 1))" >state
 make "run$run" {FILES}
 echo "text $run" >state.new && mv state.new state
+kill $window
 """
-RUNNER = MAKE + """
+RUNNER = MAKE + WINDOW + """
 make before 500
 echo yes >ready
 n=0; while :; do make "later$n" 50; n=$((n + 1)); done
 """
-# The marker of an X11 program (xcalc) is enough for the shared container. No program here has a window.
+# The marker of an X11 program (xcalc) is enough for the shared container. These two have no window.
 FIRST = MAKE + f"""# xcalc
 echo $EPOCHREALTIME >first.start
 make first {FILES}

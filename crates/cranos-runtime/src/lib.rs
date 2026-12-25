@@ -156,6 +156,7 @@ pub mod surface;
 pub mod svm_msrpm;
 pub mod svm_xstate;
 pub mod system_config;
+pub mod system_tray;
 pub mod tasks;
 pub mod tcp;
 pub mod text_edit;

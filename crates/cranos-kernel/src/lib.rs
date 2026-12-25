@@ -137,6 +137,7 @@ mod vm_snapshot_store;
 mod zygote_bridge;
 mod sync;
 mod system_config;
+mod system_tray;
 mod system_ui;
 mod crandesk_app;
 mod cranvr_ui;

@@ -5608,11 +5608,7 @@ pub async fn run_installed_with_handoff_mode(
     let disk_path_check = target.disk();
     let needs_storage_image =
         !disk_path_check.is_empty() && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
-    let needs_storage_rw = target.home_dir.is_some()
-        || target
-            .mounts
-            .iter()
-            .any(|m| m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite);
+    let needs_storage_rw = target.writes_to_folders();
     if needs_storage_rw || needs_storage_image {
         let storage_ready = crate::storage_bridge::ensure_service_ready().await;
         if needs_storage_image {

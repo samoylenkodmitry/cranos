@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "card_worker.h"
@@ -102,6 +103,7 @@ struct worker_ctx {
     bool opened;
     uint64_t vram_limit;
     uint64_t vram_used;
+    uint32_t window_chunk_delay_ms;
     uint32_t next_id;
     void *open_cpu;
     uint64_t open_va;
@@ -638,10 +640,16 @@ int main(int argc, char **argv) {
             unsigned long long lim = strtoull(argv[++i], &end, 0);
             if (!end || *end != '\0') return 2;
             ctx.vram_limit = lim;
+        } else if (strcmp(argv[i], "--window-chunk-delay-ms") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            unsigned long long ms = strtoull(argv[++i], &end, 0);
+            if (!end || *end != '\0' || ms > 10000ull) return 2;
+            ctx.window_chunk_delay_ms = (uint32_t)ms;
         } else {
             return 2;
         }
     }
+    if (!ctx.software) ctx.window_chunk_delay_ms = 0;
 
     int kind = 0;
     socklen_t klen = sizeof(kind);
@@ -853,6 +861,13 @@ int main(int argc, char **argv) {
             }
             uint32_t st = CRANOS_GPU_OK;
             if (ctx.software) {
+                if (ctx.window_chunk_delay_ms > 0) {
+                    struct timespec slp = {
+                        .tv_sec = ctx.window_chunk_delay_ms / 1000u,
+                        .tv_nsec = (long)(ctx.window_chunk_delay_ms % 1000u) * 1000000L,
+                    };
+                    nanosleep(&slp, NULL);
+                }
                 slot->window_chunks[slot->window_count++] = (struct window_chunk){
                     .rm_handle = 0,
                     .offset = slot->window_mapped,

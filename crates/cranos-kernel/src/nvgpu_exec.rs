@@ -17,7 +17,7 @@ use crate::mem;
 use crate::nvgpu::{
     self, DEFAULT_VRAM_TOTAL_BYTES, flush_dma_pub, pramin_read, pramin_write, rd32_pub, wr32_pub,
 };
-use crate::nvgpu_card::{GpuSysBuf, SharedCardState};
+use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use cranos_runtime::vram_layout::{DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest};
 
@@ -1090,6 +1090,28 @@ pub fn release_shared_weights_window() {
     }
 }
 
+/// Detaches any installed shared compute backend for non-blocking `CardClose` teardown
+/// (leaving native bare-metal compute untouched). Returns `Some(job)` whenever either a shared
+/// backend was detached or the underlying `CardLink` is not yet closed.
+pub fn begin_teardown_shared() -> Option<SharedCardLeaveJob> {
+    crate::nvgpu_card::set_compute_paused(false);
+    let is_shared = unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(ComputeState::is_shared_card)
+    };
+    if is_shared
+        && let Some(ComputeState { backend: ComputeBackend::Shared(shared), .. }) =
+            unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
+    {
+        return Some(shared.into_leave_job());
+    }
+    if !crate::gpu_bridge::is_card_link_closed() {
+        return Some(SharedCardLeaveJob::start_link_only());
+    }
+    None
+}
+
 /// Tears down only the shared compute backend (leaving native bare-metal compute untouched).
 pub fn teardown_shared() {
     crate::nvgpu_card::set_compute_paused(false);
@@ -1177,6 +1199,115 @@ impl ComputeState {
                 Ok((va, 0))
             }
             ComputeBackend::Shared(s) => s.alloc_vram_slab(size),
+        }
+    }
+
+    /// Returns the already-mapped read-only weights GPU VA if present, without issuing any RPC.
+    #[inline]
+    pub fn weights_window_va(&self, phys: u64, cap: u64) -> Option<u64> {
+        match &self.backend {
+            ComputeBackend::Native(n) => n
+                .arena_ro_map
+                .filter(|&(mp, ml, _)| mp == phys && ml >= cap)
+                .map(|(_, _, va)| va),
+            ComputeBackend::Shared(s) => s.weights_window_va(phys, cap),
+        }
+    }
+
+    /// Starts non-blocking VRAM slab allocation (`Ok(Some(..))` immediately on native,
+    /// `Ok(None)` when an async shared-card `CardTake` was queued; poll with [`poll_vram_slab`]).
+    pub fn start_vram_slab(&mut self, size: u64, align: u64) -> Result<Option<(u64, u32)>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let (va, _) = n.mmu.valloc_vram(size, align, false, false)?;
+                Ok(Some((va, 0)))
+            }
+            ComputeBackend::Shared(s) => {
+                s.start_vram_slab(size)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Polls an in-flight shared [`start_vram_slab`] without blocking Core 0.
+    pub fn poll_vram_slab(&mut self) -> Option<Result<(u64, u32), String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_vram_slab(),
+        }
+    }
+
+    /// Starts non-blocking GPU-visible sysmem allocation (`Ok(Some(..))` immediately on native,
+    /// `Ok(None)` when an async shared-card `CardTake(Shared)` was queued; poll with [`poll_sys_buf`]).
+    pub fn start_sys_buf(&mut self, size: u64, align: u64) -> Result<Option<GpuSysBuf>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let sz = align_up(size.max(1), 0x1000);
+                let (va, pa) = n.mmu.valloc_sysmem(sz, align)?;
+                Ok(Some(GpuSysBuf::from_native(va, pa, sz as usize)))
+            }
+            ComputeBackend::Shared(s) => {
+                s.start_sys_buf(size)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Polls an in-flight shared [`start_sys_buf`] without blocking Core 0.
+    pub fn poll_sys_buf(&mut self) -> Option<Result<GpuSysBuf, String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_sys_buf(),
+        }
+    }
+
+    /// Advances one non-blocking VRAM slab allocation (`waiting` tracks an in-flight shared RPC).
+    /// Returns `Ok(Some((va, card_id)))` once allocated, or `Ok(None)` while awaiting reply.
+    pub fn step_vram_slab(
+        &mut self,
+        waiting: &mut bool,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<(u64, u32)>, String> {
+        if *waiting {
+            let Some(res) = self.poll_vram_slab() else {
+                return Ok(None);
+            };
+            *waiting = false;
+            res.map(Some)
+        } else {
+            match self.start_vram_slab(size, align)? {
+                Some(v) => Ok(Some(v)),
+                None => {
+                    *waiting = true;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Advances one non-blocking GPU-visible sysmem allocation (`waiting` tracks an in-flight RPC).
+    /// Returns `Ok(Some(buf))` once allocated, or `Ok(None)` while awaiting reply.
+    pub fn step_sys_buf(
+        &mut self,
+        waiting: &mut bool,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<GpuSysBuf>, String> {
+        if *waiting {
+            let Some(res) = self.poll_sys_buf() else {
+                return Ok(None);
+            };
+            *waiting = false;
+            res.map(Some)
+        } else {
+            match self.start_sys_buf(size, align)? {
+                Some(buf) => Ok(Some(buf)),
+                None => {
+                    *waiting = true;
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -1326,6 +1457,15 @@ impl ComputeState {
         }
     }
 
+    /// Advances non-blocking close of any active or pending shared-card weights `ReadWindow`.
+    /// Returns `Ok(true)` once closed (immediately on native).
+    pub fn step_close_weights_window(&mut self) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => Ok(true),
+            ComputeBackend::Shared(s) => s.step_close_weights_window(),
+        }
+    }
+
     /// Closes any active or pending shared-card weights `ReadWindow` once upload no longer reads host RAM.
     pub fn close_weights_window(&mut self) {
         if let ComputeBackend::Shared(s) = &mut self.backend {
@@ -1376,6 +1516,20 @@ impl ComputeState {
         match &self.backend {
             ComputeBackend::Native(n) => n.mmu.model_vram_mark != 0 && n.mmu.vram_cur == n.mmu.model_vram_mark,
             ComputeBackend::Shared(s) => s.model_arena_empty(),
+        }
+    }
+
+    /// Advances non-blocking reclamation of model VRAM and sysmem allocations.
+    /// When `keep_weights_window` is `true`, preserves any already-mapped weights `ReadWindow`.
+    pub fn step_reset_model_arena(&mut self, keep_weights_window: bool) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                if n.mmu.model_vram_mark != 0 {
+                    n.mmu.vram_cur = n.mmu.model_vram_mark;
+                }
+                Ok(true)
+            }
+            ComputeBackend::Shared(s) => s.step_reset_model_arena(keep_weights_window),
         }
     }
 

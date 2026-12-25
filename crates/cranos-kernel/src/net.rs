@@ -5387,6 +5387,19 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/containers/mounts" {
+            let container = query_param(path, "container");
+            let (status, body) = crate::container_mount_policy::status_json(container.as_deref());
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/containers/mounts/grant" {
+            let (status, body) = crate::container_mount_policy::grant_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/containers/mounts/revoke" {
+            let (status, body) = crate::container_mount_policy::revoke_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/containers/mounts/check" {
+            let (status, body) = crate::container_mount_policy::check_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/config/containers" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions

@@ -975,6 +975,11 @@ def many_programs(p):
     steps, d = p.steps, p.d
     entries = [e for e in p.catalog() if e["program"].startswith("many")]
     refused = None
+
+    def no_memory():
+        """The panel for a program that did not start, because the memory belongs to the open ones."""
+        return next((text for text in p.labels() if text.startswith("It needs ")), None)
+
     with steps("start more programs than CranOS can run"):
         waiting(p, 0)
         for number, entry in enumerate(entries, 1):
@@ -982,30 +987,33 @@ def many_programs(p):
             p.launcher(entry["label"], f"launcher:container:{p.index(entry)}")
 
             def seen():
-                return bool(p.message()) or p.sessions() - known
+                return bool(p.message()) or no_memory() or p.sessions() - known
             try:
                 wait_for("window or message", seen, 20)
             except AssertionError:
                 steps.picture(f"after click {number}")
                 raise AssertionError(f"the click on program {number} does nothing that a person can see") from None
-            if not p.sessions() - known:
-                time.sleep(1)
+            shown = time.monotonic() - began
+            time.sleep(3)  # The refusal because of the memory comes a moment after the window.
+            if no_memory() or not p.sessions() - known:
                 p.message()
                 steps.picture(f"message for program {number}")
                 refused = entry
                 break
-            steps.note(f"program {number}: window after {time.monotonic() - began:.1f} s")
-            time.sleep(3)
+            steps.note(f"program {number}: window after {shown:.1f} s")
             assert p.sessions() - known, f"program {number} ended at once"
             if number in (1, 3):
                 waiting(p, number)
-        waiting(p, number - 1)
+        waiting(p, number - bool(refused))
+        steps.number("programs at one time", number - bool(refused))
         assert refused, f"all {len(entries)} programs run. Give this case more of them"
-        steps.number("programs at one time", number - 1)
-        assert any("too many programs" in text for text in p.said), p.said
+        steps.note(f"the reason: {no_memory() or p.said}")
+        assert no_memory() or any("too many programs" in text for text in p.said), p.said
     with steps("close one program and start the refused one", needs=["start more programs than CranOS can run"]):
         steps.ready()
-        p.end(d.get("/vm/window")["surface_id"])
+        # A small program can give less memory back than the refused one needs.
+        for _ in range(3 if no_memory() else 1):
+            p.end(d.get("/vm/window")["surface_id"])
         p.start(refused)
 
 

@@ -105,14 +105,17 @@ static CFG_CPU_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static CFG_QMD_PROF: AtomicBool = AtomicBool::new(false);
 static CFG_CACHE_MIB: AtomicUsize = AtomicUsize::new(0);
 
-fn eff_cpu_runner() -> crate::llm_session::SmpRunner {
+pub fn desired_cpu_workers() -> usize {
     let cfg = CFG_CPU_WORKERS.load(Ordering::Relaxed);
-    let n = if cfg == 0 {
+    if cfg == 0 {
         crate::smp::physical_cores().min(crate::smp::online_cores()).max(1)
     } else {
         cfg.min(crate::smp::physical_cores()).max(1)
-    };
-    crate::llm_session::SmpRunner::new(n)
+    }
+}
+
+fn eff_cpu_runner() -> crate::llm_session::SmpRunner {
+    crate::llm_session::SmpRunner::new(desired_cpu_workers())
 }
 
 pub struct Qwen4ConfigSnapshot {

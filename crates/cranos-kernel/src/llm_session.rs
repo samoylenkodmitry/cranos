@@ -355,6 +355,7 @@ pub struct LlmSession {
     inflight_kind: Option<InflightCpuKind>,
     inflight_gpu: Option<InflightGpuKind>,
     cpu_reclaim: Option<CpuApReclaim>,
+    compute_pool_claim: Option<crate::svm_smp::LlmComputePoolClaim>,
     cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
     shared_gpu_faulted: bool,
@@ -515,6 +516,7 @@ impl LlmSession {
             inflight_kind: None,
             inflight_gpu: None,
             cpu_reclaim: None,
+            compute_pool_claim: None,
             cancelling: None,
             bg_gpu_reupload: None,
             shared_gpu_faulted: false,
@@ -1023,9 +1025,43 @@ impl LlmSession {
         }
     }
 
+    fn desired_hybrid_parallel_aps(&self) -> usize {
+        if self.use_cpu_backend()
+            || !self.inference.gpu_attached()
+            || (!crate::nvgpu_qwen4::is_active() && !self.is_moe())
+        {
+            return 0;
+        }
+        let workers = if crate::nvgpu_qwen4::is_active() {
+            crate::nvgpu_qwen4::desired_cpu_workers()
+        } else {
+            self.prefill_runner
+                .worker_count()
+                .max(self.decode_runner.worker_count())
+        };
+        workers.saturating_sub(1)
+    }
+
+    fn ensure_hybrid_compute_claim_ready(&mut self) -> bool {
+        let desired_aps = self.desired_hybrid_parallel_aps();
+        if desired_aps == 0 {
+            self.compute_pool_claim = None;
+            return true;
+        }
+        let claim = self
+            .compute_pool_claim
+            .get_or_insert_with(|| crate::svm_smp::reclaim_idle_pool_aps_nonblocking(desired_aps));
+        if !claim.is_ready_nonblocking() {
+            return false;
+        }
+        claim.refresh_nonblocking();
+        true
+    }
+
     fn reclaim_any_job(&mut self) {
         self.abort_inflight_gpu();
         self.cpu_reclaim = None;
+        self.compute_pool_claim = None;
         self.inflight_kind = None;
         if let Some(team) = self.cpu_team.take()
             && let Some(state) = team.shutdown_and_join()
@@ -1104,6 +1140,7 @@ impl LlmSession {
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         self.retire_cpu_team_nonblocking();
+        self.compute_pool_claim = None;
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
@@ -1955,6 +1992,7 @@ impl LlmSession {
         from_prefill: bool,
     ) -> StepResult {
         self.inflight_gpu = None;
+        self.compute_pool_claim = None;
         crate::nvgpu_llm::detach_active_for_async_unload();
         if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
             self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
@@ -1996,6 +2034,9 @@ impl LlmSession {
         if self.cancelling.is_some() {
             return StepResult::empty();
         }
+        if !self.is_busy() {
+            self.compute_pool_claim = None;
+        }
         if self.is_busy() {
             if crate::nvgpu_exec::is_compute_paused()
                 && !crate::nvgpu_exec::is_shared_compute_lost()
@@ -2003,6 +2044,7 @@ impl LlmSession {
                     || self.bg_gpu_reupload.is_some()
                     || self.can_proactively_attach_gpu())
             {
+                self.compute_pool_claim = None;
                 return StepResult::empty();
             }
             self.advance_bg_gpu_reupload(UploadPriority::Foreground);
@@ -2033,6 +2075,10 @@ impl LlmSession {
             };
         }
         if let Some(kind) = self.inflight_gpu.take() {
+            if !self.ensure_hybrid_compute_claim_ready() {
+                self.inflight_gpu = Some(kind);
+                return StepResult::empty();
+            }
             return self.advance_inflight_gpu(kind, String::new());
         }
         if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
@@ -2045,6 +2091,7 @@ impl LlmSession {
             return StepResult::empty();
         }
         if self.pending_build.is_some() {
+            self.compute_pool_claim = None;
             return StepResult::empty();
         }
         if self.is_busy() && self.reconcile_compute().is_err() {
@@ -2058,6 +2105,7 @@ impl LlmSession {
         // An upload or recovery can attach a GPU during this step. Check again before
         // submitting a batch. A pause keeps the channel, weights and KV cache intact.
         if self.is_busy() && self.inference.gpu_paused() {
+            self.compute_pool_claim = None;
             return StepResult::empty();
         }
         if self.is_busy()
@@ -2081,7 +2129,11 @@ impl LlmSession {
                 if self.cpu_team.is_some() || self.cpu_reclaim.is_some() {
                     self.retire_cpu_team_nonblocking();
                 }
+                if !self.ensure_hybrid_compute_claim_ready() {
+                    return StepResult::empty();
+                }
             } else {
+                self.compute_pool_claim = None;
                 let desired = match self.phase {
                     SessionPhase::Prefilling { .. } => self.prefill_runner.worker_count(),
                     SessionPhase::Generating => self.decode_runner.worker_count(),
@@ -3075,6 +3127,7 @@ impl LlmSession {
 
     fn finish_generation(&mut self) {
         self.retire_cpu_team_nonblocking();
+        self.compute_pool_claim = None;
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();

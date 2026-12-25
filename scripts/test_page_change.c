@@ -10,7 +10,7 @@
 //
 // "bad" in the report is the number of old words. "copies" is the number of slow first writes. It must be
 // more than 100 after a start with kept memory, else the check proves nothing. The file "reports" keeps the
-// line of each check. The argument is the memory in MiB.
+// line of each check. The title of the window shows the last one. The argument is the memory in MiB.
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -156,7 +156,11 @@ static int write_line(const char *name, const char *mode, int checks, int keys) 
     return !fclose(file);
 }
 
-static int report(int checks, int keys) {
+static int report(Display *display, Window window, int checks, int keys) {
+    char title[100];
+    snprintf(title, sizeof(title), checks ? "Check %d: %u copies, %u old words" : "Press F3", checks, copies,
+             old[0] + old[1]);
+    XStoreName(display, window, title);
     return write_line("reports", "a", checks, keys) && write_line("report.part", "w", checks, keys)
         && !rename("report.part", "report");
 }
@@ -190,7 +194,7 @@ int main(int argc, char **argv) {
         XNextEvent(display, &event);
         if (event.type == MapNotify) {
             XSetInputFocus(display, window, RevertToPointerRoot, CurrentTime);
-            if (!report(checks, keys))
+            if (!report(display, window, checks, keys))
                 return 5;
         } else if (event.type == KeyPress) {
             KeySym key = XLookupKeysym(&event.xkey, 0);
@@ -201,7 +205,7 @@ int main(int argc, char **argv) {
             old[0] = old[1] = copies = early = 0;
             pthread_barrier_wait(&begin);
             pthread_barrier_wait(&end);
-            if (!report(++checks, keys))
+            if (!report(display, window, ++checks, keys))
                 return 5;
         }
     }

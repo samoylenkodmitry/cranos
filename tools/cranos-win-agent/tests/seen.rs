@@ -1,4 +1,4 @@
-use cranos_win_agent::seen::{cut, seen_part, whole_size};
+use cranos_win_agent::seen::{cut, is_black, seen_part, whole_size};
 
 const WINDOW: [i32; 4] = [100, 50, 110, 58];
 
@@ -40,6 +40,17 @@ fn a_window_without_a_strip_stays_whole() {
 fn an_old_frame_of_another_place_does_not_count() {
     assert_eq!(seen_part(WINDOW, Some([300, 300, 400, 400])), WINDOW);
     assert_eq!(seen_part(WINDOW, Some([0; 4])), WINDOW);
+}
+
+#[test]
+fn one_pixel_with_a_colour_makes_a_picture() {
+    let mut pixels = [0, 0, 0, 255].repeat(100);
+    assert!(is_black(&pixels));
+    for colour in 396..399 {
+        pixels[colour] = 1;
+        assert!(!is_black(&pixels), "{colour}");
+        pixels[colour] = 0;
+    }
 }
 
 /// The desktop asks for a size of the seen part and gets a picture of this size.

@@ -20,6 +20,15 @@ pub fn seen_part(window: Edges, frame: Option<Edges>) -> Edges {
     if part[0] < part[2] && part[1] < part[3] { part } else { window }
 }
 
+/// Windows can give a black picture of a new window before it has put the window together. The agent waits for
+/// this many turns of the screen at most, because a program can also be black.
+pub const BLACK_TURNS: u32 = 3;
+
+/// A pixel has 4 bytes. The last one has no colour.
+pub fn is_black(pixels: &[u8]) -> bool {
+    pixels.chunks_exact(4).all(|pixel| pixel[..3] == [0; 3])
+}
+
 /// The size of the whole window for a wanted size of its seen part.
 pub fn whole_size(window: Edges, seen: Edges, wanted: (i32, i32)) -> (i32, i32) {
     let strip = |low: usize| (window[low + 2] - window[low]) - (seen[low + 2] - seen[low]);

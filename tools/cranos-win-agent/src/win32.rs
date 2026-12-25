@@ -22,7 +22,7 @@ use cranos_win_agent::proto::{
     WIN_KIND_NORMAL, WindowContinuityProof, encode_changed_frame, fnv1a_64,
     map_motion_to_window_offset, should_refocus_before_key, translate_wheel_event,
 };
-use cranos_win_agent::seen::{Edges, cut, seen_part, whole_size};
+use cranos_win_agent::seen::{BLACK_TURNS, Edges, cut, is_black, seen_part, whole_size};
 
 pub type BOOL = i32;
 pub type DWORD = u32;
@@ -416,6 +416,7 @@ unsafe extern "system" {
         pvAttribute: *mut c_void,
         cbAttribute: DWORD,
     ) -> LONG;
+    fn DwmFlush() -> LONG;
 }
 
 /// The edges of the whole window and of its seen part on the screen.
@@ -1065,6 +1066,11 @@ pub fn capture_and_encode_window(
             ok = PrintWindow(hwnd, mem_dc, 0) != 0;
         }
         let byte_len = (w as usize) * (h as usize) * 4;
+        let mut turns = if last_frame_sig.is_none() { BLACK_TURNS } else { 0 };
+        while ok && turns > 0 && is_black(std::slice::from_raw_parts(bits.cast::<u8>(), byte_len)) && DwmFlush() == 0 {
+            ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
+            turns -= 1;
+        }
         let result = if ok {
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len);
             encode_changed_frame(seen_w, seen_h, cut(pixels, window, seen), last_frame_sig)

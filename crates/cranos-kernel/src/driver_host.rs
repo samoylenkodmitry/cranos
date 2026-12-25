@@ -2997,3 +2997,121 @@ pub fn status_json() -> String {
         receipts_count
     )
 }
+
+/// Read-only status snapshot of mediated USB-UVC cameras discovered behind trusted `xhci`,
+/// matching isolated Ring-3 `usb_interface` drivers, and camera frame lease pool bounds.
+pub fn camera_status_json() -> String {
+    let esc = crate::tools::json_escape;
+    let cameras_raw = xhci::generic_uvc_cameras();
+    let cameras: Vec<String> = cameras_raw
+        .iter()
+        .map(|cam| {
+            let eps: Vec<String> = cam
+                .uvc
+                .endpoints
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"alt_setting\":{},\"mode\":\"{}\",\"max_packet_size\":{}}}",
+                        e.ep_addr,
+                        e.ep_addr,
+                        e.alt_setting,
+                        e.mode.as_str(),
+                        e.max_packet_size
+                    )
+                })
+                .collect();
+            let formats: Vec<String> = cam
+                .uvc
+                .formats
+                .iter()
+                .map(|f| {
+                    let frames: Vec<String> = f
+                        .frames
+                        .iter()
+                        .map(|fr| {
+                            format!(
+                                "{{\"frame_index\":{},\"width\":{},\"height\":{},\"default_interval_100ns\":{},\"max_frame_bytes\":{}}}",
+                                fr.frame_index,
+                                fr.width,
+                                fr.height,
+                                fr.default_interval_100ns,
+                                fr.max_frame_bytes
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{{\"format_index\":{},\"pixel_format\":\"{}\",\"default_frame_index\":{},\"frames\":[{}]}}",
+                        f.format_index,
+                        f.pixel_format.as_str(),
+                        f.default_frame_index,
+                        frames.join(",")
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"speed\":{},\"uvc_version\":\"{}\",\"vc_interface\":{},\"vs_interface\":{},\"clock_hz\":{},\"endpoints\":[{}],\"formats\":[{}]}}",
+                cam.instance_id,
+                cam.vendor_id,
+                cam.product_id,
+                cam.vendor_id,
+                cam.product_id,
+                cam.speed,
+                cam.uvc.version.as_str(),
+                cam.uvc.vc_interface,
+                cam.uvc.vs_interface,
+                cam.uvc.clock_hz,
+                eps.join(","),
+                formats.join(",")
+            )
+        })
+        .collect();
+
+    let (services_running, _, _) = crate::driver_service::status_snapshot();
+    let host = HOST.lock();
+    let drivers: Vec<String> = host
+        .registry
+        .installed_entries()
+        .into_iter()
+        .filter_map(|(cur, prev)| {
+            let DeviceMatch::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+            } = cur.device
+            else {
+                return None;
+            };
+            let matched = cameras_raw.iter().any(|c| {
+                c.vendor_id == vendor_id
+                    && c.product_id == product_id
+                    && (c.uvc.vs_interface == interface || c.uvc.vc_interface == interface)
+            });
+            if !matched {
+                return None;
+            }
+            let prev_rev = prev.map_or_else(|| String::from("null"), |p| format!("{}", p.revision));
+            Some(format!(
+                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"launch_mode\":\"{}\",\"vendor_id\":{},\"product_id\":{},\"interface\":{}}}",
+                esc(&cur.name),
+                cur.revision,
+                prev_rev,
+                cur.launch_mode.as_str(),
+                vendor_id,
+                product_id,
+                interface
+            ))
+        })
+        .collect();
+    drop(host);
+
+    format!(
+        "{{\"ok\":true,\"mediated_ring3_only\":true,\"services_running\":{},\"lease_pool\":{{\"default_slots\":{},\"max_slots\":{},\"max_frame_bytes\":{}}},\"cameras\":[{}],\"drivers\":[{}]}}\n",
+        services_running,
+        cranos_runtime::usb_uvc::UVC_DEFAULT_LEASE_SLOTS,
+        cranos_runtime::usb_uvc::UVC_MAX_LEASE_SLOTS,
+        cranos_runtime::usb_uvc::UVC_MAX_FRAME_BYTES,
+        cameras.join(","),
+        drivers.join(",")
+    )
+}

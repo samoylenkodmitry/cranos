@@ -35,6 +35,10 @@ struct PooledVmEntry {
 unsafe impl Send for PooledVmEntry {}
 unsafe impl Sync for PooledVmEntry {}
 
+/// An idle worker looks at the vCPUs again after this time, also without an alarm. Each event for an
+/// idle worker comes with an interrupt, so this is only a limit for a mistake.
+const MAX_SLEEP_MS: u32 = 100;
+
 struct PoolInner {
     sched: PoolScheduler,
     nasid_synced: bool,
@@ -127,8 +131,6 @@ pub fn shared_pool_capacity_aps() -> usize {
 /// Time that all processors of the pool spent in guests, and time that they were awake without one.
 static GUEST_TICKS: AtomicU64 = AtomicU64::new(0);
 static LOOK_TICKS: AtomicU64 = AtomicU64::new(0);
-/// How often a processor of the pool woke up and found nothing to run.
-static EMPTY_LOOKS: AtomicU64 = AtomicU64::new(0);
 
 /// Adds the ticks since `since` to `total` and returns the time of now.
 fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
@@ -137,7 +139,8 @@ fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
     now
 }
 
-/// Returns JSON telemetry for `/vm/status`.
+/// Returns JSON telemetry for `/vm/status`. `empty_looks` counts how often a processor found nothing to
+/// run and went to sleep.
 pub(crate) fn vcpu_pool_stats_json() -> String {
     let stats = {
         let guard = POOL.lock();
@@ -157,7 +160,7 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
         stats.migrations,
         us(&GUEST_TICKS),
         us(&LOOK_TICKS),
-        EMPTY_LOOKS.load(Ordering::Relaxed),
+        stats.sleeps,
     )
 }
 
@@ -697,9 +700,10 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     }
                     PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
                 };
-                let extra = matches!(dec, PickDecision::Run { .. })
-                    .then(|| inner.sched.sleeping_worker_for_runq())
-                    .flatten();
+                let extra = match dec {
+                    PickDecision::Sleep { .. } => None,
+                    _ => inner.sched.worker_to_wake(),
+                };
                 ((dec, ptrs), extra)
             });
             if let Some(other_apic) = extra_wake {
@@ -708,40 +712,22 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
 
             match pick {
                 (PickDecision::ExitWorker, _) => break,
-                (
-                    PickDecision::Sleep {
-                        earliest_deadline,
-                        need_1ms_poll,
-                    },
-                    _,
-                ) => {
-                    let sleep_ticks = if ap.host_ticks_per_ms > 0 {
-                        let max_ms = if need_1ms_poll { 1 } else { 4 };
-                        if let Some(deadline) = earliest_deadline {
-                            let rem = deadline.saturating_sub(now);
-                            cranos_runtime::vlapic::oneshot_host_lapic_ticks(
-                                rem,
-                                tsc_hz,
-                                ap.host_ticks_per_ms,
-                                max_ms,
-                            )
-                            .unwrap_or_else(|| ap.host_ticks_per_ms.saturating_mul(max_ms).max(1))
-                        } else {
-                            ap.host_ticks_per_ms.saturating_mul(max_ms).max(1)
-                        }
-                    } else {
-                        0
-                    };
-                    if sleep_ticks > 0 {
-                        crate::smp::arm_ap_oneshot_timer_ticks(sleep_ticks);
+                (PickDecision::Sleep { alarm }, _) => {
+                    let rem = alarm.map_or(u64::MAX, |alarm| alarm.saturating_sub(now));
+                    if let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
+                        rem,
+                        tsc_hz,
+                        ap.host_ticks_per_ms,
+                        MAX_SLEEP_MS,
+                    ) {
+                        crate::smp::arm_ap_oneshot_timer_ticks(ticks);
                         ap.host_timer = ApHostTimer::Oneshot {
-                            deadline_tsc: earliest_deadline,
-                            horizon_ms: if need_1ms_poll { 1 } else { 4 },
+                            deadline_tsc: alarm,
+                            horizon_ms: MAX_SLEEP_MS,
                             expired_possible: true,
                         };
                     }
                     count_ticks(&LOOK_TICKS, awake_since);
-                    EMPTY_LOOKS.fetch_add(1, Ordering::Relaxed);
                     crate::smp::enter_deep_idle_sti();
                     awake_since = core::arch::x86_64::_rdtsc();
                 }
@@ -764,13 +750,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     awake_since = count_ticks(&GUEST_TICKS, awake_since);
                     let outcome = match slice_res {
                         VcpuSliceResult::Preempted => YieldOutcome::Preempted,
-                        VcpuSliceResult::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        } => YieldOutcome::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        },
+                        VcpuSliceResult::Halted { deadline_tsc } => YieldOutcome::Halted { deadline_tsc },
                         VcpuSliceResult::Exited => YieldOutcome::Exited,
                     };
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {

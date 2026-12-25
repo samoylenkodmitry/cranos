@@ -48,6 +48,14 @@ static void set_nonblock(int fd) {
 }
 
 int main(void) {
+    // An active guest gets its packets within a millisecond. A quiet one waits for one frame at most.
+    assert(cranos_idle_wait_ms(0) == 1 && cranos_idle_wait_ms(249) == 1);
+    for (uint64_t quiet = 250; quiet < 100000; quiet++) {
+        int wait = cranos_idle_wait_ms(quiet);
+        assert(wait >= cranos_idle_wait_ms(quiet - 1) && wait <= 16);
+    }
+    assert(cranos_idle_wait_ms(UINT64_MAX) == CRANOS_LONGEST_WAIT_MS);
+
     unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(page != MAP_FAILED);

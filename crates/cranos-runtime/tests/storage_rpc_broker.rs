@@ -268,7 +268,7 @@ fn wake_before_yield_latches_in_pool_scheduler_and_resumes_vcpu_once() {
         sched.pick_next(ap0, 100),
         PickDecision::Run { key: VcpuKey { slot: 0, vcpu_id: 0 }, .. }
     ));
-    let _ = sched.yield_vcpu(ap0, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: None, poll_1ms: false });
+    let _ = sched.yield_vcpu(ap0, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: None });
 
     assert!(matches!(
         sched.pick_next(ap0, 200),
@@ -290,7 +290,6 @@ fn wake_before_yield_latches_in_pool_scheduler_and_resumes_vcpu_once() {
         VcpuKey::new(1, 0),
         YieldOutcome::Halted {
             deadline_tsc: None,
-            poll_1ms: false,
         },
     );
     assert!(matches!(

@@ -1438,7 +1438,7 @@ impl BootAutostart {
             cranos_runtime::system_config::BootApp::App(_) => true,
             cranos_runtime::system_config::BootApp::Container(key) => {
                 let mut own = catalog.iter().filter(|e| cranos_runtime::system_config::container_key(e) == *key);
-                own.any(|entry| entry.keep_memory && vm_snapshot_store::has_slot(&session_end::memory_name(entry)))
+                own.any(|entry| entry.keep_memory && vm_snapshot_store::may_have_slot(&session_end::memory_name(entry)))
             }
         };
         for app in core::mem::take(&mut self.pending) {

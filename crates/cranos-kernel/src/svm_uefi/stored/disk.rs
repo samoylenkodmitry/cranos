@@ -84,7 +84,7 @@ fn may_save() -> bool {
 
 /// The disk can have a copy, and its key comes with the password of a person.
 pub(in crate::svm_uefi) fn waits_for_key() -> bool {
-    !store_key::is_settled() && (!crate::vm_snapshot_store::has_answered() || system::disk_mib(WINDOWS).is_some())
+    !store_key::is_settled() && crate::vm_snapshot_store::may_have_slot(WINDOWS)
 }
 
 /// The disk lost the copy, because its key is gone. The copy in the RAM goes there again with the new key.

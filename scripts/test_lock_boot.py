@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import struct
 import tempfile
@@ -207,9 +208,18 @@ def open_after_wait(d, log):
         time.sleep(0.5)
     # The typed letters stay in the field during the wait.
     assert not d.asks_for_city(), "a question shows behind the lock screen"
+    d.get("/desktop/pause")
     d.type("\n")
     d.opened()
     print("PASS a new start gives no new attempt", flush=True)
+    # This computer has one processor, so the desktop core also calculates the key for the saved memory.
+    end = time.monotonic() + 60
+    while not (made := re.findall(r"the password gave a key after (\d+) ms", log.read_text(errors="replace"))):
+        assert time.monotonic() < end, "the password gave no key for the saved memory"
+        time.sleep(0.2)
+    pause = d.get("/desktop/pause")["longest_us"] / 1000
+    assert pause < 100, f"the desktop stood still for {pause:.0f} ms"
+    print(f"PASS one processor makes the key in {made[0]} ms, longest pause {pause:.1f} ms", flush=True)
     end = time.monotonic() + 5
     while not d.asks_for_city():
         assert time.monotonic() < end, "nothing asks for the city"

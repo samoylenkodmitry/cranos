@@ -2912,6 +2912,7 @@ fn a_password_closes_the_memory_of_a_program() {
     for key in ["mine", "sparse"] {
         assert_eq!(key_comes(key), Err(cranos_runtime::user_message::MEMORY_LOCKED.into()));
     }
+    assert!(vm_snapshot_store::may_have_slot("mine") && !vm_snapshot_store::may_have_slot("nothing"));
     // This copy is older than the password. A program without a copy waits for nothing.
     assert_eq!((key_comes("before"), key_comes("nothing")), (Ok(()), Ok(())));
     assert!(matches!(load_system(), Err(Missing::NotNow(_))));
@@ -2930,6 +2931,17 @@ fn a_password_closes_the_memory_of_a_program() {
     // The next close of the older program closes its memory. Its old blocks stay for now.
     save("before", 6).unwrap();
     assert_eq!((readable(6), load("before")), (0, Some(6)));
+}
+
+/// A program that starts with CranOS asks before the first answer of the disk.
+#[test]
+fn a_disk_without_an_answer_can_have_the_memory_of_each_program() {
+    let _lock = boot();
+    save("mine", 1).unwrap();
+    restart();
+    assert!(vm_snapshot_store::may_have_slot("nothing"));
+    idle(20);
+    assert!(vm_snapshot_store::may_have_slot("mine") && !vm_snapshot_store::may_have_slot("nothing"));
 }
 
 #[test]

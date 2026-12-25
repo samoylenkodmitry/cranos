@@ -99,8 +99,8 @@ def without_password(session, reports):
     print(f"  the notes ran and closed in {time.monotonic() - began:.1f} s", flush=True)
     session.expect_texts("with a password", notes=False)
     print("PASS the memory of a program is not readable on the disk with a password", flush=True)
-    key = f"container:{next(key for key in session.on_disk() if NOTES in key)}"
-    session.desktop.post("/config", {"boot_app": key, "boot_on_start": True})
+    session.desktop.post("/config", {"boot_app": f"container:programs/{NOTES}", "boot_on_start": True})
+    assert session.container(NOTES)["boot_on_start"], session.container(NOTES)
     session.restart()
 
 

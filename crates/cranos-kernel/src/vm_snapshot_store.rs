@@ -669,6 +669,11 @@ pub fn has_slot(app_key: &str) -> bool {
     home_seq(app_key).is_some()
 }
 
+/// The disk has a copy of `app_key`, or the store does not know it yet.
+pub fn may_have_slot(app_key: &str) -> bool {
+    !has_answered() || STORE_COMES.load(Ordering::Acquire) || has_slot(app_key)
+}
+
 /// The memory that the persisted copy of `app_key` takes after its way back from the disk.
 pub fn ram_bytes(app_key: &str) -> Option<u64> {
     if !wipe::allows(app_key) {

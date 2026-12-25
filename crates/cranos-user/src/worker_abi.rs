@@ -352,3 +352,48 @@ pub fn drv_svc_reply(frame: &[u8]) -> i64 {
         frame.len() as u64,
     )
 }
+
+/// Sends a raw framed `cranos-abi` service IPC request via `INT 0x81` `SYS_SERVICE_IPC`.
+pub fn service_ipc(req: &[u8], out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_SERVICE_IPC,
+            req.as_ptr() as u64,
+            req.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}
+
+/// Encodes `req`, performs a synchronous `SYS_SERVICE_IPC` round-trip into caller scratch buffers,
+/// and strictly verifies the returned `req_id`, `kind`, and `op`.
+pub fn service_ipc_call(
+    req_id: u64,
+    req: &cranos_runtime::service_ipc::ServiceRequest,
+    tx_scratch: &mut [u8],
+    rx_scratch: &mut [u8],
+) -> core::result::Result<
+    core::result::Result<cranos_runtime::service_ipc::ServiceResponse, i64>,
+    i64,
+> {
+    let req_len = cranos_runtime::service_ipc::encode_request_into(req_id, req, tx_scratch)
+        .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
+    let n = service_ipc(&tx_scratch[..req_len], rx_scratch);
+    if n < 0 {
+        return Err(n);
+    }
+    let Ok(reply_len) = usize::try_from(n) else {
+        return Err(EINVAL);
+    };
+    let Some(reply_slice) = rx_scratch.get(..reply_len) else {
+        return Err(EINVAL);
+    };
+    let (reply_req_id, kind, op, outcome) =
+        cranos_runtime::service_ipc::decode_response_frame(reply_slice)
+            .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
+    if reply_req_id != req_id || kind != req.kind() || op != req.op() {
+        return Err(EINVAL);
+    }
+    Ok(outcome)
+}

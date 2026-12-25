@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 pub mod gaps;
 pub mod mic;
 pub mod mixer;
+pub mod pcm_format;
 pub mod player;
 pub mod retry;
 pub mod spare_core;
@@ -125,6 +126,14 @@ pub struct AudioConfig {
     pub output_sink: OutputSink,
     pub mic_enabled: bool,
     pub mic_source: MicSource,
+    /// Per-sink gain percentage (`0..=100`) applied to local HDA speakers.
+    pub speakers_volume_pct: u8,
+    /// Independent mute flag for local HDA speakers.
+    pub speakers_muted: bool,
+    /// Per-sink gain percentage (`0..=100`) applied to the CranVR headset stream.
+    pub headset_volume_pct: u8,
+    /// Independent mute flag for the CranVR headset stream.
+    pub headset_muted: bool,
 }
 
 impl AudioConfig {
@@ -135,14 +144,57 @@ impl AudioConfig {
             output_sink: OutputSink::Auto,
             mic_enabled: true,
             mic_source: MicSource::Auto,
+            speakers_volume_pct: 100,
+            speakers_muted: false,
+            headset_volume_pct: 100,
+            headset_muted: false,
         }
     }
 
     pub fn validate(&self) -> core::result::Result<(), &'static str> {
-        if self.volume_pct > 100 {
+        if self.volume_pct > 100
+            || self.speakers_volume_pct > 100
+            || self.headset_volume_pct > 100
+        {
             return Err("audio volume_pct must be 0..=100");
         }
         Ok(())
+    }
+
+    /// Effective linear gain (`0..=100`) delivered to local HDA speakers.
+    pub const fn effective_speakers_volume_pct(&self) -> u8 {
+        if self.muted || self.speakers_muted {
+            return 0;
+        }
+        scaled_pct(self.volume_pct, self.speakers_volume_pct)
+    }
+
+    /// Effective linear gain (`0..=100`) delivered to the CranVR headset stream.
+    pub const fn effective_headset_volume_pct(&self) -> u8 {
+        if self.muted || self.headset_muted {
+            return 0;
+        }
+        scaled_pct(self.volume_pct, self.headset_volume_pct)
+    }
+
+    /// Resolves `(send_to_speakers, send_to_headset)` honoring output mode, mute, and per-sink gain.
+    pub const fn sink_route(&self, headset_connected: bool, speakers_work: bool) -> (bool, bool) {
+        let (spk, vr) = self.output_sink.resolve(headset_connected, speakers_work);
+        (
+            spk && self.effective_speakers_volume_pct() > 0,
+            vr && self.effective_headset_volume_pct() > 0,
+        )
+    }
+}
+
+const fn scaled_pct(master: u8, sink: u8) -> u8 {
+    let m = if master > 100 { 100 } else { master } as u16;
+    let s = if sink > 100 { 100 } else { sink } as u16;
+    if m == 0 || s == 0 {
+        0
+    } else {
+        let v = (m * s + 50) / 100;
+        if v == 0 { 1 } else if v > 100 { 100 } else { v as u8 }
     }
 }
 

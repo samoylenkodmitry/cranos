@@ -2938,6 +2938,17 @@ impl NetStack {
         } else if method == "POST" && path_base == "/net/firewall/selftest" {
             let body = crate::container_net_firewall::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/net/discovery/policy" {
+            let body = crate::lan_discovery_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/net/discovery/selftest" {
+            let (ok, body) = crate::lan_discovery_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "GET" && path_base == "/bluetooth/policy/status" {
             let body = crate::bluetooth_device_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

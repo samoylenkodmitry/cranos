@@ -136,6 +136,7 @@ pub mod iommu_domain;
 pub mod kernel_guest;
 pub mod kept_memory;
 pub mod keyboard;
+pub mod lan_discovery_policy;
 pub mod last_save;
 pub mod lifecycle;
 pub mod linux_app;

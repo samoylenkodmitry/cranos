@@ -103,6 +103,7 @@ mod io_qos_scheduler;
 mod iommu;
 mod iso9660;
 mod kvm;
+mod lan_discovery_policy;
 mod llm_agent_sandbox;
 mod llm_runtime_policy;
 mod llm_session;

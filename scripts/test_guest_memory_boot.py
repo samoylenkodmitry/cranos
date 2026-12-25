@@ -110,7 +110,7 @@ def exercise(cranos: Cranos) -> None:
     cranos.start(free)
     text = cranos.until("the message", lambda: cranos.status()["last_error"])
     assert "it needs" in text and not cranos.status()["running"], text
-    cranos.until("the message on the desktop", lambda: "Close another program." in cranos.labels())
+    cranos.until("the message on the desktop", lambda: "Quit another program." in cranos.labels())
     assert cranos.free_mib() >= free, "the refused start kept memory"
     print(f"PASS a guest that is too large does not start: {text}", flush=True)
 

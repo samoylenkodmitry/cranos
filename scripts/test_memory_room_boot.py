@@ -14,7 +14,7 @@ from test_guest_windows_boot import START, run, windows
 # More than the start of all programs until the refusal.
 REST = 150
 GROWS = START.replace("{arguments}", "own").replace("\n", f"""
-(sleep {REST}; head -c 200M /dev/zero | tail -c 200M | sleep 1000) &
+(sleep {REST}; for ((i = 0; i < 200; i++)); do printf '%1048576s' ''; done | tail -c 200M | sleep 1000) &
 """, 1)
 REFUSED = "Grows cannot start"
 

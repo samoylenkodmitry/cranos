@@ -18,14 +18,17 @@ import argparse
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
+from test_lock_boot import KEYS, PASSWORD, key_file
 from test_task_boot import ovmf_paths
 
 
@@ -231,6 +234,184 @@ def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool
                     proc.kill()
 
 
+def qmp_type_text(qmp: QmpClient, text: str) -> None:
+    for ch in text:
+        qcode = KEYS.get(ch, ch.lower())
+        keys = [{"type": "qcode", "data": qcode}]
+        if ch.isupper():
+            keys.insert(0, {"type": "qcode", "data": "shift"})
+        reply = qmp.command("send-key", {"keys": keys, "hold-time": 30})
+        assert "return" in reply, reply
+        time.sleep(0.06)
+
+
+def wait_controls(client: CranosClient, predicate, desc: str, *, timeout: float = 20.0) -> list[dict]:
+    deadline = time.monotonic() + timeout
+    last: list[dict] = []
+    while time.monotonic() < deadline:
+        try:
+            body, _ = client.get("/desktop/controls")
+            last = json.loads(body.decode("utf-8")).get("controls", [])
+            if predicate(last):
+                return last
+        except Exception:
+            client.close()
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for {desc}; last controls={last[:8]}")
+
+
+def fetch_bmp_pixels(client: CranosClient) -> bytes:
+    raw, _ = client.get("/screen.bmp?scale=2", timeout=20.0)
+    assert raw[:2] == b"BM" and len(raw) > 54, f"invalid BMP ({len(raw)} bytes)"
+    off = struct.unpack_from("<I", raw, 10)[0]
+    pixels = raw[off:]
+    assert pixels and any(pixels), "screen.bmp is completely black"
+    return pixels
+
+
+def run_locked_test(efi: Path, cpus: int, memory_mib: int, force_tcg: bool, capture: Path | None) -> None:
+    """Verify password-protected CranOS locks on S3 entry, wakes directly into the lock screen
+    (including across full-screen repaint), and can sleep again from the lock screen."""
+    with tempfile.TemporaryDirectory(prefix="cranos-s3-lock-") as raw_dir:
+        tmp = Path(raw_dir)
+        image = tmp / "esp-locked.img"
+        lock_file = tmp / "LOCK.KEY"
+        lock_file.write_bytes(key_file(PASSWORD))
+        token = secrets.token_hex(16)
+        build_image(
+            str(efi),
+            str(image),
+            None,
+            token=token,
+            no_vnc=True,
+            extra_esp_files=[("LOCK.KEY", str(lock_file))],
+            net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3",
+        )
+        code, template = ovmf_paths()
+        variables = tmp / "vars.fd"
+        shutil.copyfile(template, variables)
+        log = tmp / "serial.log"
+        log.write_text("")
+        qmp_path = tmp / "qmp.sock"
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            http_port = sock.getsockname()[1]
+
+        use_kvm = (not force_tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        accel = ["-enable-kvm", "-cpu", "host"] if use_kvm else ["-cpu", "max"]
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "q35",
+            "-global", "ICH9-LPC.disable_s3=0",
+            *accel,
+            "-m", str(memory_mib),
+            "-smp", str(cpus),
+            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+            "-drive", f"if=pflash,format=raw,file={variables}",
+            "-drive", f"id=esp,if=none,format=raw,file={image}",
+            "-device", "nvme,drive=esp,serial=S3LOCK",
+            "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{http_port}-:8080",
+            "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
+            "-vga", "std",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-monitor", "none",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off",
+        ]
+
+        proc = subprocess.Popen(cmd)
+        client = CranosClient("127.0.0.1", http_port, token=token)
+        qmp: QmpClient | None = None
+        try:
+            qmp = QmpClient(qmp_path, timeout=20.0)
+            health0 = wait_http_json(client, "/health", timeout=45.0)
+            assert health0.get("status") == "ok", health0
+
+            # Starts locked because LOCK.KEY is present; unlock via local QMP keyboard.
+            wait_controls(client, lambda cs: any(c.get("tag") == "lock:password" for c in cs), "initial lock screen")
+            st_init = wait_http_json(client, "/power/sleep/status", timeout=10.0)
+            assert st_init["locked"] is True, st_init
+            qmp_type_text(qmp, PASSWORD + "\n")
+            wait_controls(client, lambda cs: any(c.get("tag") == "dock:launcher" for c in cs), "unlocked desktop")
+            st_open = wait_http_json(client, "/power/sleep/status", timeout=10.0)
+            assert st_open["locked"] is False, st_open
+            unlocked_bmp = fetch_bmp_pixels(client)
+
+            # Dry run must not lock an unlocked desktop.
+            code_dry, raw_dry = client.post_json("/power/sleep", {"dry_run": True})
+            assert code_dry == 200 and json.loads(raw_dry)["ok"], (code_dry, raw_dry)
+            assert wait_http_json(client, "/power/sleep/status", timeout=10.0)["locked"] is False
+
+            # Cycle 1: sleep from unlocked desktop -> must wake locked with lock screen painted first.
+            code_s1, raw_s1 = client.post_json("/power/sleep", {"delay_ms": 200})
+            assert code_s1 == 200 and json.loads(raw_s1)["entering_s3"], (code_s1, raw_s1)
+            client.close()
+            wait_qmp_status(qmp, "suspended", timeout=20.0)
+            time.sleep(0.25)
+            assert "return" in qmp.command("system_wakeup")
+            wait_qmp_status(qmp, "running", timeout=10.0)
+
+            st_wake1 = wait_http_json(client, "/power/sleep/status", timeout=20.0)
+            assert st_wake1["sleep_count"] == 1 and st_wake1["last_woke_via_trampoline"] is True, st_wake1
+            assert st_wake1["locked"] is True, f"password-protected desktop woke unlocked: {st_wake1}"
+
+            wake_bmp = fetch_bmp_pixels(client)
+            assert wake_bmp != unlocked_bmp, "first wake screenshot still matches unlocked desktop"
+            if capture is not None:
+                capture.mkdir(parents=True, exist_ok=True)
+                raw_bmp, _ = client.get("/screen.bmp?scale=2", timeout=20.0)
+                (capture / "s3-wake-locked.bmp").write_bytes(raw_bmp)
+
+            wake_controls = wait_controls(
+                client,
+                lambda cs: any(c.get("tag") == "lock:password" for c in cs),
+                "post-wake lock screen controls",
+            )
+            assert all(c.get("tag", "").startswith("lock:") or not c.get("clickable") for c in wake_controls), wake_controls
+            assert not any(c.get("tag") == "dock:launcher" for c in wake_controls), wake_controls
+
+            # Explicit full-screen repaint while locked must still paint the lock screen, never the desktop.
+            rc_rep, _ = client.post_json("/desktop", {"action": "repaint"})
+            assert rc_rep == 200, rc_rep
+            repaint_bmp = fetch_bmp_pixels(client)
+            assert repaint_bmp != unlocked_bmp, "full-screen repaint revealed unlocked desktop"
+
+            # Cycle 2: sleep while already locked -> wake still locked -> unlock with password.
+            code_s2, raw_s2 = client.post_json("/power/sleep", {"delay_ms": 200})
+            assert code_s2 == 200 and json.loads(raw_s2)["entering_s3"], (code_s2, raw_s2)
+            client.close()
+            wait_qmp_status(qmp, "suspended", timeout=20.0)
+            time.sleep(0.25)
+            assert "return" in qmp.command("system_wakeup")
+            wait_qmp_status(qmp, "running", timeout=10.0)
+
+            st_wake2 = wait_http_json(client, "/power/sleep/status", timeout=20.0)
+            assert st_wake2["sleep_count"] == 2 and st_wake2["locked"] is True, st_wake2
+            wait_controls(client, lambda cs: any(c.get("tag") == "lock:password" for c in cs), "cycle-2 lock screen")
+            qmp_type_text(qmp, PASSWORD + "\n")
+            wait_controls(client, lambda cs: any(c.get("tag") == "dock:launcher" for c in cs), "unlocked after wake")
+            assert wait_http_json(client, "/power/sleep/status", timeout=10.0)["locked"] is False
+            print("PASS password-protected S3 wake-lock, repaint isolation, and locked-state sleep verified", flush=True)
+        except Exception:
+            tail = log.read_text(errors="replace")[-3000:]
+            print("=== CranOS locked S3 serial log tail ===\n" + tail, flush=True)
+            raise
+        finally:
+            client.close()
+            if qmp is not None:
+                try:
+                    qmp.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
@@ -238,8 +419,12 @@ def main() -> int:
     parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
     parser.add_argument("--memory-mib", type=int, default=2048, help="Guest RAM in MiB")
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
+    parser.add_argument("--capture", type=Path, help="Optional directory for post-wake lock screenshot BMP")
+    parser.add_argument("--skip-locked", action="store_true", help="Skip the password-protected S3 wake-lock test")
     args = parser.parse_args()
     run_test(args.efi, args.cycles, args.cpus, args.memory_mib, args.force_tcg)
+    if not args.skip_locked:
+        run_locked_test(args.efi, args.cpus, args.memory_mib, args.force_tcg, args.capture)
     print(f"PASS ACPI S3 deep sleep and fast hardware resume verified across {args.cycles} cycles", flush=True)
     return 0
 

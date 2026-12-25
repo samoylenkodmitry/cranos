@@ -4,16 +4,21 @@
 //! `vr_host.rs` can service 120 Hz tracking, frame timing, and headset console controls without
 //! allocator traffic.
 
+use alloc::collections::VecDeque;
+
 use crate::vr_bus::{
     Codec, MAX_NVENC_EYE_HEIGHT, MAX_NVENC_EYE_WIDTH, unfoveated_eye_width,
 };
 
 /// Supported unfoveated eye render-scale presets (percent of headset unfoveated width).
-pub const SCALE_PRESETS: [u8; 4] = [60, 70, 85, 100];
+pub const SCALE_PRESETS: [u8; 7] = [40, 50, 60, 70, 85, 100, 125];
 /// Supported VR refresh-rate presets in Hz.
-pub const REFRESH_PRESETS: [u32; 3] = [72, 90, 120];
+pub const REFRESH_PRESETS: [u32; 4] = [72, 80, 90, 120];
 /// Supported explicit HEVC/H.264 stream bitrate caps in Mbps (`None` selects transport auto).
-pub const BITRATE_PRESETS_MBPS: [u32; 6] = [40, 60, 80, 100, 120, 150];
+pub const BITRATE_PRESETS_MBPS: [u32; 10] = [40, 50, 60, 80, 100, 120, 150, 200, 250, 300];
+/// Minimum interval between automated recovery IDR requests (500 ms) so queue jitter or client
+/// retries cannot lock NVENC into a keyframe storm.
+pub const DEFAULT_IDR_COOLDOWN_NS: u64 = 500_000_000;
 /// Automatic target bitrate on wired USB CDC-NCM links.
 pub const AUTO_CABLE_BITRATE_MBPS: u32 = 120;
 /// Automatic target bitrate on Wi-Fi / Ethernet links.
@@ -48,9 +53,9 @@ const MAX_ANG_ACCEL_STEP_RAD: f32 = 0.22;
 /// User-selectable headset stream presentation preferences preserved across reconnects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamPreferences {
-    /// Percentage of the headset's unfoveated eye width (`60`, `70`, `85`, or `100`).
+    /// Percentage of the headset's unfoveated eye width (`40`, `50`, `60`, `70`, `85`, `100`, or `125`).
     pub scale_pct: u8,
-    /// Preferred refresh rate in Hz (`72`, `90`, or `120`).
+    /// Preferred refresh rate in Hz (`72`, `80`, `90`, or `120`).
     pub refresh_hz: u32,
     /// Optional explicit bitrate cap in Mbps (`None` = transport-based automatic cap).
     pub bitrate_mbps: Option<u32>,
@@ -79,13 +84,49 @@ impl StreamPreferences {
         }
     }
 
+    /// Snaps an arbitrary scale percentage onto the nearest preset in [`SCALE_PRESETS`].
+    pub const fn snap_scale_pct(pct: u8) -> u8 {
+        if pct <= 45 {
+            40
+        } else if pct <= 55 {
+            50
+        } else if pct <= 65 {
+            60
+        } else if pct <= 77 {
+            70
+        } else if pct <= 92 {
+            85
+        } else if pct <= 112 {
+            100
+        } else {
+            125
+        }
+    }
+
+    /// Snaps an arbitrary bitrate in Mbps onto the nearest preset in [`BITRATE_PRESETS_MBPS`].
+    pub const fn snap_bitrate_mbps(mbps: u32) -> u32 {
+        let mut best = BITRATE_PRESETS_MBPS[0];
+        let mut best_diff = mbps.abs_diff(best);
+        let mut i = 1;
+        while i < BITRATE_PRESETS_MBPS.len() {
+            let cand = BITRATE_PRESETS_MBPS[i];
+            let diff = mbps.abs_diff(cand);
+            if diff < best_diff {
+                best = cand;
+                best_diff = diff;
+            }
+            i += 1;
+        }
+        best
+    }
+
     /// Computes an even, NVENC-valid per-eye width scaled from the headset's unfoveated width.
     pub const fn target_eye_width(&self, native_eye: [u32; 2]) -> u32 {
         let base = unfoveated_eye_width(native_eye);
         let pct = if self.scale_pct < 40 {
             40
-        } else if self.scale_pct > 100 {
-            100
+        } else if self.scale_pct > 125 {
+            125
         } else {
             self.scale_pct
         };
@@ -163,6 +204,234 @@ impl StreamPreferences {
             _ => return Err("unknown stream setting"),
         }
         Ok(*self != prev)
+    }
+}
+
+/// Bounds automated VR eye-stream IDR recovery cadence and coalesces overlapping requests.
+///
+/// Session transitions (connect, game attach, focus regain) arm an immediate mandatory IDR, while
+/// recovery triggers (client loss requests, queue overflow eviction, send backpressure) obey a
+/// cooldown window and ignore stale frame requests once a newer keyframe is already in flight or
+/// confirmed.
+#[derive(Clone, Copy, Debug)]
+pub struct IdrGate {
+    cooldown_ns: u64,
+    pending_mandatory: bool,
+    pending_recovery: bool,
+    last_request_ns: Option<u64>,
+    last_keyframe_sent_ns: Option<u64>,
+    last_keyframe_frame: Option<u32>,
+    confirmed_frame: Option<u32>,
+    idr_requests_issued: u64,
+    idr_requests_suppressed: u64,
+}
+
+impl Default for IdrGate {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDR_COOLDOWN_NS)
+    }
+}
+
+fn wrapped_frame_leq(a: u32, b: u32) -> bool {
+    b.wrapping_sub(a) < 0x8000_0000
+}
+
+impl IdrGate {
+    /// Creates an IDR recovery gate enforcing `cooldown_ns` between automated recovery triggers.
+    pub const fn new(cooldown_ns: u64) -> Self {
+        Self {
+            cooldown_ns,
+            pending_mandatory: false,
+            pending_recovery: false,
+            last_request_ns: None,
+            last_keyframe_sent_ns: None,
+            last_keyframe_frame: None,
+            confirmed_frame: None,
+            idr_requests_issued: 0,
+            idr_requests_suppressed: 0,
+        }
+    }
+
+    /// Resets session state on headset disconnect or game attach/detach.
+    pub fn reset(&mut self) {
+        self.pending_mandatory = false;
+        self.pending_recovery = false;
+        self.last_request_ns = None;
+        self.last_keyframe_sent_ns = None;
+        self.last_keyframe_frame = None;
+        self.confirmed_frame = None;
+    }
+
+    /// Arms an immediate keyframe (connect, attach, focus resume), bypassing recovery cooldowns.
+    pub fn request_mandatory(&mut self, now_ns: u64) {
+        self.pending_mandatory = true;
+        self.pending_recovery = false;
+        self.last_request_ns = Some(now_ns);
+        self.idr_requests_issued = self.idr_requests_issued.saturating_add(1);
+    }
+
+    /// Evaluates an automated recovery IDR trigger (packet loss, queue eviction, or send failure).
+    /// Returns `true` only when a new IDR should be scheduled.
+    pub fn request_recovery(&mut self, now_ns: u64, missing_frame: Option<u32>) -> bool {
+        if self.pending_mandatory || self.pending_recovery {
+            self.idr_requests_suppressed = self.idr_requests_suppressed.saturating_add(1);
+            return false;
+        }
+        if let (Some(req_f), Some(kf_f)) = (missing_frame, self.last_keyframe_frame)
+            && wrapped_frame_leq(req_f, kf_f)
+        {
+            self.idr_requests_suppressed = self.idr_requests_suppressed.saturating_add(1);
+            return false;
+        }
+        if self
+            .last_request_ns
+            .is_some_and(|at| now_ns.saturating_sub(at) < self.cooldown_ns)
+            || self
+                .last_keyframe_sent_ns
+                .is_some_and(|at| now_ns.saturating_sub(at) < self.cooldown_ns)
+        {
+            self.idr_requests_suppressed = self.idr_requests_suppressed.saturating_add(1);
+            return false;
+        }
+        self.pending_recovery = true;
+        self.last_request_ns = Some(now_ns);
+        self.idr_requests_issued = self.idr_requests_issued.saturating_add(1);
+        true
+    }
+
+    /// Clears a pending recovery IDR when a keyframe is already queued for transmission.
+    pub fn note_keyframe_queued(&mut self) {
+        self.pending_mandatory = false;
+        self.pending_recovery = false;
+    }
+
+    /// Consumes a queued bus `RequestIdr` pulse if one is pending for the encoder.
+    pub fn take_bus_request(&mut self) -> bool {
+        let send = self.pending_mandatory || self.pending_recovery;
+        self.pending_mandatory = false;
+        self.pending_recovery = false;
+        send
+    }
+
+    /// Notes that a queued frame was dispatched to the headset transport.
+    pub fn on_frame_sent(&mut self, now_ns: u64, frame: u32, is_key: bool) {
+        if is_key {
+            self.pending_mandatory = false;
+            self.pending_recovery = false;
+            self.last_keyframe_sent_ns = Some(now_ns);
+            self.last_keyframe_frame = Some(frame);
+        }
+    }
+
+    /// Notes that the headset decoded and displayed `frame` (`FrameTiming`).
+    pub fn on_frame_confirmed(&mut self, frame: u32) {
+        let advance = self
+            .confirmed_frame
+            .is_none_or(|prev| wrapped_frame_leq(prev, frame));
+        if advance {
+            self.confirmed_frame = Some(frame);
+        }
+    }
+
+    /// Total non-suppressed IDR requests scheduled since creation.
+    pub const fn idr_requests_issued(&self) -> u64 {
+        self.idr_requests_issued
+    }
+
+    /// Total duplicate/cooldown IDR requests suppressed since creation.
+    pub const fn idr_requests_suppressed(&self) -> u64 {
+        self.idr_requests_suppressed
+    }
+}
+
+struct QueuedEye<T> {
+    is_key: bool,
+    payload: T,
+}
+
+/// Bounded eye-frame buffer that preserves GOP continuity under bursts without IDR storms.
+///
+/// When full, stale frames preceding a queued or incoming keyframe are evicted with zero IDR
+/// recovery cost. If evicting an unreferenced P-frame is unavoidable, recovery requests pass
+/// through [`IdrGate`] to keep IDR cadence strictly bounded.
+pub struct EyeFrameQueue<T> {
+    cap: usize,
+    items: VecDeque<QueuedEye<T>>,
+    overflows: u64,
+    coalesced_with_keyframe: u64,
+}
+
+impl<T> EyeFrameQueue<T> {
+    /// Creates a bounded eye-frame queue with capacity `cap.max(1)`.
+    pub const fn new(cap: usize) -> Self {
+        Self {
+            cap: if cap == 0 { 1 } else { cap },
+            items: VecDeque::new(),
+            overflows: 0,
+            coalesced_with_keyframe: 0,
+        }
+    }
+
+    /// Clears all queued frames without altering overflow counters.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Returns the number of currently buffered frames.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` when no frames are waiting.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Enqueues an encoded eye frame. Returns `true` when an overflow forced a recovery IDR.
+    pub fn push(&mut self, is_key: bool, payload: T, now_ns: u64, gate: &mut IdrGate) -> bool {
+        let mut forced_recovery = false;
+        if is_key {
+            gate.note_keyframe_queued();
+            if self.items.len() >= self.cap {
+                self.items.clear();
+                self.overflows = self.overflows.saturating_add(1);
+                self.coalesced_with_keyframe = self.coalesced_with_keyframe.saturating_add(1);
+            }
+        } else if self.items.len() >= self.cap {
+            self.overflows = self.overflows.saturating_add(1);
+            let later_key = self
+                .items
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, item)| item.is_key)
+                .map(|(idx, _)| idx);
+            if let Some(key_idx) = later_key {
+                self.items.drain(..key_idx);
+                gate.note_keyframe_queued();
+                self.coalesced_with_keyframe = self.coalesced_with_keyframe.saturating_add(1);
+            } else {
+                self.items.pop_front();
+                forced_recovery = gate.request_recovery(now_ns, None);
+            }
+        }
+        self.items.push_back(QueuedEye { is_key, payload });
+        forced_recovery
+    }
+
+    /// Drains all queued frames in FIFO order.
+    pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.items.drain(..).map(|entry| entry.payload)
+    }
+
+    /// Total frames dropped or superseded at capacity.
+    pub const fn overflows(&self) -> u64 {
+        self.overflows
+    }
+
+    /// Overflows resolved cleanly by an incoming or queued keyframe without issuing a new IDR.
+    pub const fn coalesced_with_keyframe(&self) -> u64 {
+        self.coalesced_with_keyframe
     }
 }
 

@@ -4,6 +4,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_boot_info::bad_memory::{self, BadPages, Range};
 use cranos_boot_info::{BootInfo, MemoryKind};
+use cranos_runtime::model_arena_reclaim::{
+    AsyncReclaimTiming, ModelArenaReclaimCoordinator, UnloadTimingBreakdown,
+};
 use cranos_runtime::memory_check::{Area, BLOCK, MIN_BLOCK};
 
 use crate::memory_check;
@@ -292,6 +295,15 @@ static MODEL_WEIGHTS_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic
 /// Set if `quarantine_range` ever rejects an unclosed `ReadWindow`: holds the entire model arena
 /// permanently in use (`MODEL_ARENA_USED = MODEL_ARENA_CAP`, no `place_models`) until reboot.
 static MODEL_ARENA_HELD_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
+static MODEL_ARENA_RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct PendingArenaReclaim {
+    coord: ModelArenaReclaimCoordinator,
+    leave_job: crate::nvgpu_card::SharedCardLeaveJob,
+    started_ns: u64,
+}
+
+static PENDING_ARENA_RECLAIM: SpinMutex<Option<PendingArenaReclaim>> = SpinMutex::new(None);
 static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, GuestFrames, SparseVmId};
 
@@ -486,6 +498,9 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
         return Err("model arena held after failed ReadWindow quarantine; reboot required");
     }
+    if MODEL_ARENA_RELEASE_PENDING.load(Ordering::Acquire) {
+        return Err("previous model arena release still draining on GPU");
+    }
     let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
     let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
     if base == 0 || cap == 0 {
@@ -557,12 +572,96 @@ pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'
     Ok(slice)
 }
 
-/// Releases the active model arena reservation after dropping `LlmSession`.
-/// Never frees physical frames while an IOMMU [`cranos_runtime::iommu_domain::ReadWindow`]
-/// still exposes them: unmaps/tears down the shared compute window first, and permanently
-/// quarantines those frames if the IOMMU fails to confirm close.
-pub fn release_model_arena() {
-    if crate::iommu::active_gpu_read_window().is_some() {
+fn finalize_model_arena_release_now() {
+    MODEL_WEIGHTS_BASE.store(0, Ordering::Release);
+    MODEL_WEIGHTS_BYTES.store(0, Ordering::Release);
+    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
+        MODEL_ARENA_RELEASE_PENDING.store(false, Ordering::Release);
+        crate::kprintln!(
+            "[iommu] keeping model arena permanently in use after failed ReadWindow quarantine"
+        );
+        return;
+    }
+    MODEL_ARENA_USED.store(0, Ordering::Release);
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.place_models();
+    }
+    MODEL_ARENA_RELEASE_PENDING.store(false, Ordering::Release);
+}
+
+/// Returns `true` while an asynchronous GPU-service weights-window teardown is still draining
+/// and keeping the physical Model Arena pinned against guest VM or model reuse.
+pub fn is_model_arena_release_pending() -> bool {
+    MODEL_ARENA_RELEASE_PENDING.load(Ordering::Acquire)
+}
+
+/// Adopts an already-started non-blocking [`crate::nvgpu_card::SharedCardLeaveJob`] so the
+/// physical Model Arena remains pinned until GPU teardown completes off Core 0.
+pub fn adopt_pending_leave_job(mut leave_job: crate::nvgpu_card::SharedCardLeaveJob) {
+    let mut slot = PENDING_ARENA_RECLAIM.lock();
+    if let Some(existing) = slot.as_mut() {
+        existing.leave_job.merge_from(&mut leave_job);
+        leave_job.disarm();
+        return;
+    }
+    let weights_window_open = crate::iommu::active_gpu_read_window().is_some();
+    let arena_used = MODEL_ARENA_USED.load(Ordering::Acquire);
+    let mut coord = ModelArenaReclaimCoordinator::new();
+    coord.begin_release(arena_used, weights_window_open, true, false);
+    *slot = Some(PendingArenaReclaim {
+        coord,
+        leave_job,
+        started_ns: crate::cpu::now_nanos(),
+    });
+    MODEL_ARENA_RELEASE_PENDING.store(true, Ordering::Release);
+}
+
+/// Begins releasing the active Model Arena without stalling Core 0 on shared-GPU unmap RPCs.
+///
+/// When shared compute or `CardLink` is active, detaches the compute worker via asynchronous
+/// `CardClose` and keeps `MODEL_ARENA_USED` and `MODEL_WEIGHTS_*` pinned until
+/// [`poll_pending_model_arena_release`] confirms both GPU unmap and hardware IOMMU window close.
+pub fn begin_release_model_arena() -> UnloadTimingBreakdown {
+    if MODEL_ARENA_RELEASE_PENDING.load(Ordering::Acquire) {
+        return UnloadTimingBreakdown {
+            gpu_drop_us: 0,
+            win_close_us: 0,
+            arena_us: 0,
+            deferred: true,
+        };
+    }
+
+    let t0 = crate::cpu::now_nanos();
+    let weights_window_open = crate::iommu::active_gpu_read_window().is_some();
+    let shared_active = crate::nvgpu_exec::is_shared_compute_ready()
+        || crate::nvgpu_exec::is_shared_compute_lost()
+        || !crate::gpu_bridge::is_card_link_closed();
+
+    if shared_active
+        && let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared()
+    {
+        let t1 = crate::cpu::now_nanos();
+        let arena_used = MODEL_ARENA_USED.load(Ordering::Acquire);
+        let mut coord = ModelArenaReclaimCoordinator::new();
+        coord.begin_release(arena_used, weights_window_open, true, false);
+        *PENDING_ARENA_RECLAIM.lock() = Some(PendingArenaReclaim {
+            coord,
+            leave_job,
+            started_ns: t0,
+        });
+        MODEL_ARENA_RELEASE_PENDING.store(true, Ordering::Release);
+        let t2 = crate::cpu::now_nanos();
+        return UnloadTimingBreakdown {
+            gpu_drop_us: 0,
+            win_close_us: t1.saturating_sub(t0) / 1_000,
+            arena_us: t2.saturating_sub(t1) / 1_000,
+            deferred: true,
+        };
+    }
+
+    if weights_window_open {
         crate::nvgpu_exec::release_shared_weights_window();
         if let Some(w) = crate::iommu::active_gpu_read_window()
             && !crate::iommu::close_gpu_read_window()
@@ -570,17 +669,83 @@ pub fn release_model_arena() {
             quarantine_model_weights(w);
         }
     }
-    MODEL_WEIGHTS_BASE.store(0, Ordering::Release);
-    MODEL_WEIGHTS_BYTES.store(0, Ordering::Release);
-    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
-        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
-        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
-        crate::kprintln!("[iommu] keeping model arena permanently in use after failed ReadWindow quarantine");
+    let t1 = crate::cpu::now_nanos();
+    finalize_model_arena_release_now();
+    let t2 = crate::cpu::now_nanos();
+    UnloadTimingBreakdown {
+        gpu_drop_us: 0,
+        win_close_us: t1.saturating_sub(t0) / 1_000,
+        arena_us: t2.saturating_sub(t1) / 1_000,
+        deferred: false,
+    }
+}
+
+/// Polls any in-flight asynchronous shared-GPU teardown and returns the physical Model Arena
+/// back to the unified frame pool once both GPU unmap and IOMMU close have completed.
+/// Returns `true` on the tick that completes a pending release.
+pub fn poll_pending_model_arena_release() -> bool {
+    if !MODEL_ARENA_RELEASE_PENDING.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(mut pending) = PENDING_ARENA_RECLAIM.lock().take() else {
+        return false;
+    };
+    if !pending.leave_job.poll() {
+        *PENDING_ARENA_RECLAIM.lock() = Some(pending);
+        return false;
+    }
+    let t_unmap_done = crate::cpu::now_nanos();
+    let mut quarantined = pending.leave_job.quarantined();
+    if !quarantined
+        && let Some(w) = crate::iommu::active_gpu_read_window()
+        && !crate::iommu::close_gpu_read_window()
+    {
+        quarantine_model_weights(w);
+        quarantined = true;
+    }
+    let _ = pending.coord.finish_gpu_teardown(!quarantined);
+    let t_arena0 = crate::cpu::now_nanos();
+    finalize_model_arena_release_now();
+    let t_done = crate::cpu::now_nanos();
+    let timing = AsyncReclaimTiming {
+        gpu_unmap_us: t_unmap_done.saturating_sub(pending.started_ns) / 1_000,
+        arena_release_us: t_done.saturating_sub(t_arena0) / 1_000,
+        total_us: t_done.saturating_sub(pending.started_ns) / 1_000,
+        quarantined,
+    };
+    crate::kprintln!(
+        "[llm] async model arena reclaim complete: gpu_unmap_us={} arena_release_us={} total_us={} quarantined={}",
+        timing.gpu_unmap_us,
+        timing.arena_release_us,
+        timing.total_us,
+        timing.quarantined,
+    );
+    true
+}
+
+/// Releases the active model arena reservation after dropping `LlmSession`, cooperatively
+/// draining any asynchronous GPU teardown before returning (used by reboot/warm-handoff paths).
+/// Never frees physical frames while an IOMMU [`cranos_runtime::iommu_domain::ReadWindow`]
+/// still exposes them: unmaps/tears down the shared compute window first, and permanently
+/// quarantines those frames if the IOMMU fails to confirm close.
+pub fn release_model_arena() {
+    let _ = begin_release_model_arena();
+    if !is_model_arena_release_pending() {
         return;
     }
-    MODEL_ARENA_USED.store(0, Ordering::Release);
-    if let Some(pool) = guest_ram().as_mut() {
-        pool.place_models();
+    let mut last_pump = crate::cpu::now_nanos();
+    while is_model_arena_release_pending() {
+        if poll_pending_model_arena_release() {
+            break;
+        }
+        let now = crate::cpu::now_nanos();
+        if now.saturating_sub(last_pump) >= 4_000_000 {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            last_pump = now;
+        }
+        crate::tools::tick_gpu_service_once();
+        core::hint::spin_loop();
     }
 }
 

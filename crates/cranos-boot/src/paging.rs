@@ -38,17 +38,32 @@ fn ensure_table(bs: &BootServices, entry: &mut u64) -> Result<u64, &'static str>
     Ok(next)
 }
 
-fn map_4k(bs: &BootServices, pml4: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
-    let i4 = ((virt >> 39) & 0x1FF) as usize;
-    let i3 = ((virt >> 30) & 0x1FF) as usize;
-    let i2 = ((virt >> 21) & 0x1FF) as usize;
-    let i1 = ((virt >> 12) & 0x1FF) as usize;
+fn map_contiguous_4k(
+    bs: &BootServices,
+    pml4: u64,
+    virt_base: u64,
+    phys_base: u64,
+    pages: u64,
+    flags: u64,
+) -> Result<(), &'static str> {
+    let mut page = 0u64;
+    while page < pages {
+        let virt = virt_base + page * 4096;
+        let phys = phys_base + page * 4096;
+        let i4 = ((virt >> 39) & 0x1FF) as usize;
+        let i3 = ((virt >> 30) & 0x1FF) as usize;
+        let i2 = ((virt >> 21) & 0x1FF) as usize;
+        let i1_start = ((virt >> 12) & 0x1FF) as usize;
 
-    let pdpt = ensure_table(bs, unsafe { &mut table_mut(pml4)[i4] })?;
-    let pd = ensure_table(bs, unsafe { &mut table_mut(pdpt)[i3] })?;
-    let pt = ensure_table(bs, unsafe { &mut table_mut(pd)[i2] })?;
-    unsafe {
-        table_mut(pt)[i1] = (phys & ADDR_MASK) | flags;
+        let pdpt = ensure_table(bs, unsafe { &mut table_mut(pml4)[i4] })?;
+        let pd = ensure_table(bs, unsafe { &mut table_mut(pdpt)[i3] })?;
+        let pt = ensure_table(bs, unsafe { &mut table_mut(pd)[i2] })?;
+        let pt_tbl = unsafe { table_mut(pt) };
+        let chunk = (pages - page).min((512 - i1_start) as u64) as usize;
+        for step in 0..chunk {
+            pt_tbl[i1_start + step] = ((phys + (step as u64) * 4096) & ADDR_MASK) | flags;
+        }
+        page += chunk as u64;
     }
     Ok(())
 }
@@ -104,18 +119,15 @@ pub fn build_page_tables(
         }
     }
 
-    // Map higher-half kernel image at 4 KiB granularity.
-    let kernel_pages = kernel.size / 4096;
-    for p in 0..kernel_pages {
-        let off = p * 4096;
-        map_4k(
-            bs,
-            pml4,
-            kernel.virt_base + off,
-            kernel.phys_base + off,
-            PRESENT | WRITABLE,
-        )?;
-    }
+    // Map higher-half kernel image at 4 KiB granularity (walking PD/PT once per 2 MiB slice).
+    map_contiguous_4k(
+        bs,
+        pml4,
+        kernel.virt_base,
+        kernel.phys_base,
+        kernel.size / 4096,
+        PRESENT | WRITABLE,
+    )?;
 
     // Allocate and map 1 MiB kernel stack below KERNEL_STACK_TOP (leaving a
     // guard page unmapped directly beneath the stack).
@@ -133,15 +145,14 @@ pub fn build_page_tables(
         core::ptr::write_bytes(stack_phys as *mut u8, 0, (KERNEL_STACK_PAGES * 4096) as usize);
     }
     let stack_bottom = KERNEL_STACK_TOP - KERNEL_STACK_PAGES * 4096;
-    for p in 0..KERNEL_STACK_PAGES {
-        map_4k(
-            bs,
-            pml4,
-            stack_bottom + p * 4096,
-            stack_phys + p * 4096,
-            PRESENT | WRITABLE,
-        )?;
-    }
+    map_contiguous_4k(
+        bs,
+        pml4,
+        stack_bottom,
+        stack_phys,
+        KERNEL_STACK_PAGES,
+        PRESENT | WRITABLE,
+    )?;
 
     Ok(BuiltPageTables {
         pml4_phys: pml4,

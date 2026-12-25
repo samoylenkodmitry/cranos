@@ -39,6 +39,7 @@ fn places(line: &str) -> Vec<String> {
         "/boot/arm_b",
         "/boot/promote",
         "/boot/clear_b",
+        "/boot/trace",
         "/boot/warm-handoff/status",
         "/boot/warm-reboot",
         "#!/usr/bin/bash",

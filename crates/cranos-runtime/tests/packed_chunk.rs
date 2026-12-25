@@ -1,4 +1,4 @@
-use cranos_runtime::packed_chunk::{BLOCK, CHUNK, Packer, unpack};
+use cranos_runtime::packed_chunk::{BLOCK, CHUNK, Packer, unpack, unpack_range};
 
 /// Memory of a program: text, empty pages and numbers without a pattern.
 fn memory(seed: u64, empty: usize, noise: usize) -> Vec<u8> {
@@ -36,6 +36,18 @@ fn unpack_all(stored: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut raw = vec![0xa5; CHUNK];
     raw.chunks_mut(BLOCK).enumerate().try_for_each(|(i, block)| unpack(stored, i, block))?;
     Ok(raw)
+}
+
+#[test]
+fn batched_unpack_range_matches_single_block_unpack() {
+    for seed in [1, 3, 5, 9] {
+        let chunk = memory(seed, 35, 35);
+        let stored = pack(&chunk).unwrap_or_else(|| chunk.clone());
+        let mut batched = vec![0x5Au8; CHUNK];
+        unpack_range(&stored, 0, 4, &mut batched[..4 * BLOCK]).unwrap();
+        unpack_range(&stored, 4, 4, &mut batched[4 * BLOCK..]).unwrap();
+        assert_eq!(batched, chunk);
+    }
 }
 
 #[test]

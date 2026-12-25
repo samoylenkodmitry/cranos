@@ -711,6 +711,7 @@ dependencies = [
  "cranpose-core",
  "cranpose-foundation",
  "cranpose-liquid",
+ "cranpose-naga",
  "cranpose-render-common",
  "cranpose-render-pixels",
  "cranpose-render-wgpu",

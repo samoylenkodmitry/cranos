@@ -377,6 +377,21 @@ pub fn plan_store_size(
     Ok(aligned)
 }
 
+/// An existing store grows only when it gets at least this much.
+pub const MIN_GROWTH_BYTES: u64 = 512 << 20;
+
+/// The size for an existing store of `size_bytes`, or `None` when it stays as it is.
+///
+/// An older CranOS or a full disk can leave a small file. A stored Windows needs more than half of 4 GiB,
+/// so a few closed programs then push it out. The file gets the size of a new one, but it takes at most
+/// half of the usable free space.
+pub fn plan_growth(size_bytes: u64, free_bytes: u64, total_bytes: u64, host_ram_bytes: u64) -> Option<u64> {
+    let usable = free_bytes.saturating_sub(free_space_reserve(total_bytes));
+    let wanted = plan_store_size(free_bytes.saturating_add(size_bytes), total_bytes, host_ram_bytes).ok()?;
+    let target = wanted.min(size_bytes.saturating_add(usable / 2)) & !(SLOT_ALIGN - 1);
+    (target >= size_bytes.saturating_add(MIN_GROWTH_BYTES)).then_some(target)
+}
+
 /// Validates an already-existing `/cranos/snapshots.img` entry without ever modifying it.
 ///
 /// Returns the usable 2 MiB-aligned capacity or a clear explanation when the existing file cannot

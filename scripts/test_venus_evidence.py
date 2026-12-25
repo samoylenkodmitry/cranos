@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from capture_model_switch import capture, progress, unload
 from capture_shared_gpu import measure as measure_chat, sample as sample_chat, sample_windows
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
@@ -150,6 +151,83 @@ class EvidenceTests(unittest.TestCase):
         for choice in ([1, 1], [1, 3], [1, 4]):
             with self.subTest(choice=choice), self.assertRaises(ValueError):
                 sample_windows(Server(), choice)
+
+    def test_switch_rejects_replaced_or_stalled_clients(self):
+        point = dict(identity=(1, 2, 3, 4, 5), commits=7, retired=12)
+        next_point = point | dict(commits=10, retired=19)
+        self.assertEqual(progress([point], [next_point]), [dict(commits=3, retired=7)])
+        for change in (dict(identity=(1, 2, 6, 4, 5)), dict(retired=12), dict(commits=6)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                progress([point, point], [next_point, next_point | change])
+
+    @patch("capture_model_switch.time.sleep")
+    @patch("capture_model_switch.venus_windows")
+    def test_unload_measures_through_channel_close(self, windows, sleep):
+        before = dict(identity=(1, 2, 3, 4, 5), commits=4, retired=9)
+        windows.return_value = [before | dict(commits=6, retired=12)]
+
+        class Server:
+            def __init__(self, pause):
+                self.open = True
+                self.pauses = iter([4_056_781, pause])
+
+            def post_json(self, path, body, timeout):
+                self.closing = True
+                return 200, '{"ok":true,"unloaded":true}'
+
+            def get(self, path, timeout):
+                if path == "/desktop/pause":
+                    # A read at acknowledgement would miss the delayed stall.
+                    row = dict(longest_us=0 if self.open and hasattr(self, "closing") else next(self.pauses))
+                elif path == "/gpu/service/status":
+                    row = dict(alive=True, ready=True, stopping=False, card_lost=False, card_open=self.open)
+                    self.open = False
+                elif path == "/health":
+                    row = dict(model="", gpu_llm=False, loading=False)
+                return json.dumps(row), {}
+
+        result, _ = unload(Server(7970), [2], [before], 50_000)
+        self.assertEqual(result["longest_us"], 7970)
+        with self.assertRaisesRegex(ValueError, "4056781"):
+            unload(Server(4_056_781), [2], [before], 50_000)
+
+    @patch("capture_model_switch.run")
+    @patch("capture_model_switch.venus_windows")
+    def test_gpu_switch_rejects_cpu_fallback_on_first_prompt(self, windows, reply):
+        idle = dict(model="", loading=False, gpu_llm=False)
+        running = dict(model="test", loading=False, gpu_llm=True, inference=dict(backend="gpu"))
+        service = dict(ready=True, alive=True, stopping=False, card_open=True, card_lost=False)
+        calls = []
+
+        class Server:
+            health = idle
+
+            def get(self, path, timeout):
+                row = {"/health": self.health, "/gpu/service/status": service,
+                       "/models": dict(models=[dict(index=0), dict(index=1)])}[path]
+                return json.dumps(row), {}
+
+            def post_json(self, path, body, timeout):
+                calls.append((path, body))
+                self.health = running if path == "/models/load" else idle
+                return 200, '{"ok":true,"index":0,"model":"test","unloaded":true}'
+
+        def fallback(client, tokens, surfaces):
+            client.health = running | dict(gpu_llm=False, inference=dict(backend="cpu"))
+
+        server = Server()
+        reply.side_effect = fallback
+        windows.return_value = [dict(identity=(1,), commits=1, retired=1)]
+        point = dict(identity=(1,), commits=3, retired=3)
+        with patch("capture_shared_gpu.venus_windows", return_value=[point]):
+            with self.assertRaisesRegex(ValueError, "active GPU backend"):
+                list(capture(server, [0, 1], [2]))
+        self.assertEqual([path for path, body in calls], ["/models/load", "/models/unload"])
+        self.assertEqual(calls[0][1]["fallback"], "fail")
+        server.health = running
+        with self.assertRaisesRegex(ValueError, "unloaded model"):
+            list(capture(server, [0, 1], [2]))
+        self.assertEqual(len(calls), 2)
 
     def test_qemu_fences_match_context_id_and_reply_even_across_minute_rollover(self):
         lines = [

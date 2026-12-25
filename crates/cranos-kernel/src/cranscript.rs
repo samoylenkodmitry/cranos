@@ -1170,6 +1170,9 @@ pub(crate) trait ScriptHost {
     fn call(&mut self, name: &str, args: Vec<Val>) -> Option<Result<Val, String>>;
     fn method(&mut self, recv: Val, name: &str, args: Vec<Val>) -> Result<Val, String>;
     fn field(&mut self, recv: Val, name: &str) -> Result<Val, String>;
+    fn allow_intrinsic(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1740,6 +1743,9 @@ impl Vm {
         }
 
         // 2. Built-in bare-metal kernel intrinsics
+        if let Some(h) = host.as_deref() {
+            h.allow_intrinsic(name)?;
+        }
         match name {
             "print" | "println" => {
                 let line: Vec<String> = args.iter().map(Val::to_display).collect();
@@ -2364,15 +2370,18 @@ impl Vm {
                 let field = args.get(1).ok_or("expected peak or latest")?.to_display();
                 Ok(crate::tasks::value(&name, &field)?.map_or(Val::Null, |v| Val::Int(v as i64)))
             }
-            "temp_cpu" => Ok(Val::Int(power::snapshot().temp_c.unwrap_or(0) as i64)),
-            "temp_gpu" => Ok(Val::Int(power::snapshot().gpu_temp_c.unwrap_or(0) as i64)),
-            "cpu_mhz" => Ok(Val::Int(power::snapshot().pstate_mhz as i64)),
-            "fan_cpu" => Ok(Val::Int(
-                power::snapshot().fan_duty.map(|d| ((d as u32 * 100) / 255) as i64).unwrap_or(0),
-            )),
-            "fan_gpu" => Ok(Val::Int(
-                power::snapshot().gpu_fan_duty.map(|d| ((d as u32 * 100) / 255) as i64).unwrap_or(0),
-            )),
+            "temp_cpu" => Ok(power::snapshot().temp_c.map_or(Val::Null, |v| Val::Int(v as i64))),
+            "temp_gpu" => Ok(power::snapshot().gpu_temp_c.map_or(Val::Null, |v| Val::Int(v as i64))),
+            "cpu_mhz" => {
+                let mhz = power::snapshot().pstate_mhz;
+                Ok(if mhz == 0 { Val::Null } else { Val::Int(mhz as i64) })
+            }
+            "fan_cpu" => Ok(power::snapshot()
+                .fan_duty
+                .map_or(Val::Null, |d| Val::Int(((d as u32 * 100) / 255) as i64))),
+            "fan_gpu" => Ok(power::snapshot()
+                .gpu_fan_duty
+                .map_or(Val::Null, |d| Val::Int(((d as u32 * 100) / 255) as i64))),
             "rand" => {
                 let max = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(1000).max(1) as u64;
                 Ok(Val::Int((self.next_rand() % max) as i64))

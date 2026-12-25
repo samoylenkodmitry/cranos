@@ -150,6 +150,7 @@ Limits:
 - An SSD can keep old blocks after each overwrite. No system can address them, but a laboratory can perhaps read them.
 - An older CranOS does not know encrypted copies of programs. After a return to an older version the program starts new, and its next close replaces the copy. Its files in the home stay.
 - An update and the installer leave the folder `EFI/cranos` as it is. A new image for a stick replaces the whole partition with all its keys.
+- The keys are in the RAM from the unlock to the power-off, also while the desktop is locked and while the computer sleeps.
 - A person who can change the boot partition can replace CranOS with a program that asks for the password.
 
 The [store test](../crates/cranos-runtime/tests/vm_snapshot_store.rs) searches the disk for readable memory. The [test of the keys](../crates/cranos-runtime/tests/store_keys.rs) cuts the power before, inside and after each write. The [boot test](../scripts/test_password_memory_boot.py) closes two programs, sets, changes and removes a password, starts the computer again after each step and takes the files with the keys away.

@@ -644,6 +644,8 @@ typedef struct {
     /* Somebody else changed the file. The next search for its name gets a new number. Linux only gives this
      * one back. */
     int old;
+    /* The name of this old node is deleted. */
+    int gone;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
 
@@ -981,7 +983,7 @@ static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
     a->mtime = node->mtime;
     a->atime = node->mtime;
     a->ctime = node->mtime;
-    a->nlink = node->kept ? 0u : (node->is_dir ? 2u : 1u);
+    a->nlink = node->kept || node->gone ? 0u : (node->is_dir ? 2u : 1u);
     a->uid = 1000u;
     a->gid = 1000u;
     a->blksize = 4096u;
@@ -994,9 +996,17 @@ static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
 
 static void inode_remove_path(VfsState *st, const char *path) {
     VfsInode *node = inode_find_by_path(st, path);
-    if (node) {
-        inode_free(st, node);
+    if (!node) {
+        return;
     }
+    if (!st->cached || node->nlookup == 0) {
+        inode_free(st, node);
+        return;
+    }
+    /* With its own cache Linux sends the time of a file or a folder again after the delete. */
+    take_from_path_table(st, node);
+    node->old = node->gone = 1;
+    node->wrote = node->dirty = 0;
 }
 
 /* Moves the node of a file or a folder with every node below it. */
@@ -1447,6 +1457,18 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
 
     if (st->cached && in.opcode != FUSE_FORGET && in.opcode != FUSE_BATCH_FORGET && in.opcode != FUSE_RELEASE) {
         const VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (node && node->gone) {
+            struct fuse_setattr_in sa = {0};
+            memcpy(&sa, body, in.opcode == FUSE_SETATTR && body_len >= sizeof(sa) ? sizeof(sa) : 0);
+            /* Nobody can see this time. Linux would give an error to the next syncfs of a program. */
+            int only_time = (sa.valid & FATTR_MTIME) != 0 && (sa.valid & (FATTR_SIZE | FATTR_MODE | FATTR_UID | FATTR_GID)) == 0;
+            struct fuse_attr_out out;
+            memset(&out, 0, sizeof(out));
+            fill_attr_ex(&out.attr, node);
+            write_reply(resp_buf, resp_cap, in.unique, only_time ? 0 : -ENOENT, &out, only_time ? sizeof(out) : 0,
+                        resp_len_out);
+            return;
+        }
         if (node && node->old) {
             /* Linux then searches the name again. */
             write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);

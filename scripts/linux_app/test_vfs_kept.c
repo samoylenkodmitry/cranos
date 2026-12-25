@@ -537,6 +537,30 @@ static void the_home_has_its_own_mount(void) {
     g_st = tree;
 }
 
+/* Linux sends the time of a deleted name again. An error here comes back from the next syncfs. */
+static void a_deleted_name_takes_its_last_time(void) {
+    uint64_t node = create(g_home, "short", "old");
+    release(node);
+    uint64_t empty = folder(g_home, "folder");
+    assert(remove_name(FUSE_UNLINK, g_home, "short") == 0 && remove_name(FUSE_RMDIR, g_home, "folder") == 0);
+    uint64_t other = create(g_home, "short", "new");
+    release(other);
+    uint64_t time = time_of("/home/short");
+    assert(other != node && set_file(node, FATTR_MTIME | FATTR_CTIME, 0, 77) == 0);
+    struct fuse_attr_out out;
+    memcpy(&out, g_answer, sizeof(out));
+    assert(out.attr.nlink == 0 && S_ISREG(out.attr.mode));
+    assert(set_file(empty, FATTR_MTIME | FATTR_CTIME, 0, 77) == 0);
+    assert(set_file(node, FATTR_SIZE, 0, 0) == -ENOENT && set_file(node, FATTR_MODE | FATTR_MTIME, 0, 77) == -ENOENT);
+    assert(time_of("/home/short") == time && strcmp(text_of("/home/short"), "new") == 0);
+    forget(node, 9);
+    forget(empty, 9);
+    assert(inode_find_by_id(&g_st, node) == NULL && inode_find_by_id(&g_st, empty) == NULL);
+    assert(remove_name(FUSE_UNLINK, g_home, "short") == 0);
+    forget(other, 9);
+    assert(inode_find_by_id(&g_st, other) == NULL);
+}
+
 static void check_open_files(void) {
     deleted_file_lives_until_its_last_release();
     replaced_file_lives_and_its_name_never_goes(1);
@@ -561,6 +585,7 @@ int main(void) {
     g_st.cached = 1;
     linux_hears_of_changes_by_others();
     full_disk_gives_an_error_and_no_short_count();
+    a_deleted_name_takes_its_last_time();
     check_open_files();
     assert(count("/home") == 0);
     vfs_state_free(&g_st);

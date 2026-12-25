@@ -11,12 +11,14 @@ without  No program writes to a folder, so the disks stay closed.
 nodisk   The computer has no disk for the service. The desktop works, and CranOS tries one time only.
 fault    A second disk gives an error for each read from the start of the service. The program on the first
          disk opens.
-silent   The second disk gives no answer at all from this moment. The same must hold.
+silent   The second disk gives no answer from this moment for 8 s. The desktop answers all the time, and the
+         program opens after the disk. The emulator itself stands still when a disk is silent for longer.
 restart  A person restarts the computer while the service starts. The volume must be clean after that.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
 import argparse
+from http.client import HTTPException
 from pathlib import Path
 import re
 import shutil
@@ -29,7 +31,7 @@ from fault_disk import FaultDisk
 from linux_guest import start_entry
 from test_home_files_boot import build_guest
 from test_pooled_vfs_boot import NET_CFG, CranosClient, Desktop, build_image, build_initrd, build_storage_initrd, start_qemu, wait_present
-from test_shell_boot import turns_off
+from test_shell_boot import TEARDOWN, turns_off
 from test_uefi_vm_boot import build_ext4_with_files
 
 NOTES = """#!/bin/bash
@@ -42,6 +44,7 @@ READY = re.compile(r"\[storage-service\] ready (\d+) ms after its start, (\d+) m
 PREPARED, STORED = "[linux-base] ready in RAM", "[linux-base] ready from storage"
 SAVED = "[vm-snapshot-store] persisted 'base:@linux'"
 STORE_MIB = 1024
+SILENCE = 8
 # These cases start CranOS a second time. The first boot saves the prepared Linux. Without a store on the
 # disk CranOS starts the service itself, because it makes the store.
 LATER_DAY = ("click", "atonce", "without")
@@ -49,7 +52,8 @@ LAUNCH, FAILED = "[storage-service] launching gen=", "[storage-service] failed: 
 
 
 class Boot:
-    def __init__(self, port, log, capture):
+    def __init__(self, proc, port, log, capture):
+        self.proc = proc
         self.client = CranosClient("127.0.0.1", port)
         self.desktop = Desktop(self.client, capture)
         self.log = log
@@ -85,7 +89,12 @@ def break_disk(disk, case, log):
     """The disk works until the service starts."""
     while not log.exists() or LAUNCH not in log.read_text(errors="replace"):
         time.sleep(0.005)
-    disk.fail.add("read") if case == "fault" else disk.open.clear()
+    if case == "fault":
+        disk.fail.add("read")
+        return
+    disk.open.clear()
+    time.sleep(SILENCE)
+    disk.open.set()
 
 
 def click(boot, check):
@@ -144,11 +153,25 @@ def save_linux(boot, log):
     turns_off(boot.client, log, lambda: boot.desktop.post("/poweroff", {}))
 
 
+def restart(boot):
+    """The emulator ends at a restart, because it runs with `-no-reboot`."""
+    began = time.monotonic()
+    try:
+        boot.desktop.post("/reboot", {})
+    except (OSError, HTTPException):
+        pass
+    boot.proc.wait(40)
+    text = boot.text()
+    assert TEARDOWN in text, text[-1500:]
+    when = "after" if READY.search(text) else "before"
+    print(f"  CranOS restarted {time.monotonic() - began:.1f} s after the request, {when} the service was ready", flush=True)
+
+
 def run_boot(tmp, data, more, disk, copy, work):
     """Start CranOS, do the work and end the emulator. Keep the log."""
     proc, port, log = start_qemu(tmp, tmp / "esp.img", data, cpus=8, volumes=more)
     try:
-        work(Boot(port, log, copy.parent), log)
+        work(Boot(proc, port, log, copy.parent), log)
     finally:
         if disk:
             disk.open.set()
@@ -207,7 +230,7 @@ def main():
                 def work(boot, log):
                     if case == "restart":
                         boot.until("the start of the service", lambda: LAUNCH in boot.text())
-                        turns_off(boot.client, log, lambda: boot.desktop.post("/reboot", {}))
+                        restart(boot)
                     else:
                         exercise(boot, not args.no_check)
                 run_boot(tmp, data, more, disk, args.capture / f"{case}-{run}.log", work)

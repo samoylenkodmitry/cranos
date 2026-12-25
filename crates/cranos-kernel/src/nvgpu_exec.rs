@@ -1571,6 +1571,24 @@ impl ComputeState {
         }
     }
 
+    pub fn vram_total_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_total_mib(),
+        }
+    }
+
+    pub fn vram_budget_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_budget_mib(),
+        }
+    }
+
     pub fn vram_used_mib(&self) -> u64 {
         match &self.backend {
             ComputeBackend::Native(n) => {
@@ -1586,6 +1604,13 @@ impl ComputeState {
                 n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.vram_cur) >> 20
             }
             ComputeBackend::Shared(s) => s.vram_free_mib(),
+        }
+    }
+
+    pub fn vram_solo_free_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(_) => self.vram_free_mib(),
+            ComputeBackend::Shared(s) => s.vram_solo_free_mib(),
         }
     }
 
@@ -2153,6 +2178,13 @@ impl ComputeState {
                 self.wait_compute_sem(target, timeout_ms, label)
             }
             ComputeBackend::Shared(s) => s.submit_qmd_chain_sync(first_qmd_va, target, timeout_ms, label),
+        }
+    }
+
+    pub fn debug_va_summary(&self) -> String {
+        match &self.backend {
+            ComputeBackend::Native(_) => String::from("native"),
+            ComputeBackend::Shared(s) => s.debug_va_summary(),
         }
     }
 

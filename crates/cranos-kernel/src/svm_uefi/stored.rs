@@ -42,6 +42,8 @@ pub(super) struct StoredGuest {
     ram: Vec<(usize, u64)>,
     picture: Vec<(usize, u64)>,
     disks: Vec<Arc<FrozenCowLayer>>,
+    /// What the containers read from the image, since CranOS has this copy in its memory.
+    read: Arc<SpinMutex<ReadBlocks>>,
     network_card: bool,
     /// The connection of the agent, for a guest with the agent of CranOS.
     agent: Option<LocalTcpServer>,
@@ -273,6 +275,7 @@ pub(super) fn keep(
         ram,
         picture,
         disks: disk.take_changes(),
+        read: Arc::default(),
         network_card: exec.pci.has_network_card(),
         agent: guest.agent,
         quiet,
@@ -290,6 +293,10 @@ impl StoredGuest {
     /// The changed blocks of the stored guest, for each disk. A container writes above them.
     pub(super) fn disks(&self) -> &[Arc<FrozenCowLayer>] {
         &self.disks
+    }
+
+    pub(super) fn read_blocks(&self) -> Arc<SpinMutex<ReadBlocks>> {
+        self.read.clone()
     }
 
     fn changed_pages(&self) -> usize {

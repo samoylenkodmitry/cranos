@@ -51,6 +51,7 @@ OP_NVENC_SHUTDOWN = 23
 OP_NVENC_READ_CHUNK = 24
 OP_RENDERER_DRAIN = 25
 OP_DISPLAY_COPY = 26
+OP_GPU_TELEMETRY = 40
 CLIENT_FLAG_RENDERER_DRAIN = 1
 
 OK = 0
@@ -234,7 +235,7 @@ def main():
                 str(HERE / "cranos_gpu_service.c"),
                 "-o",
                 str(exe),
-                *libs, "-lvulkan",
+                *libs, "-lvulkan", "-ldl",
             ],
             check=True,
         )
@@ -532,6 +533,33 @@ def main():
             seq += 1
             assert st == OK and legacy == body
             print("PASS negotiated display inventory and legacy HELLO")
+
+            # 1b. On-demand NVML GPU telemetry: reject invalid arguments, accept OK (48 B) or ERR_UNSUPPORTED.
+            for gen, req_seq, payload in ((10, seq, b""), (0, seq + 1, b"x"), (0, 0, b"")):
+                assert rpc(s_client, OP_GPU_TELEMETRY, gen, req_seq, payload) == (ERR_INVALID, b"")
+            seq += 2
+            for _ in range(2):
+                st, tbody = rpc(s_client, OP_GPU_TELEMETRY, 0, seq)
+                seq += 1
+                if st == OK:
+                    assert len(tbody) == 48, f"unexpected telemetry payload length {len(tbody)}"
+                    flags, pstate, power_mw, temp_c, g_util, m_util, v_used, v_free, v_tot = (
+                        struct.unpack("<IIIIIIQQQ", tbody)
+                    )
+                    assert flags != 0 and (flags & ~0x1F) == 0, f"bad telemetry flags {flags:#x}"
+                    if flags & 1:
+                        assert pstate <= 15, f"pstate out of range: {pstate}"
+                    if flags & 4:
+                        assert temp_c <= 255, f"temp_c out of range: {temp_c}"
+                    if flags & 8:
+                        assert v_tot > 0, f"vram_total_bytes must be > 0: {v_tot}"
+                    if flags & 16:
+                        assert g_util <= 100 and m_util <= 100, f"util out of range: {(g_util, m_util)}"
+                else:
+                    assert st == ERR_UNSUPPORTED and tbody == b"", (
+                        f"unexpected telemetry status={st} len={len(tbody)}"
+                    )
+            print(f"PASS on-demand GPU telemetry probe (status={st})")
 
             # 2. Open two parallel isolated clients (Chrome=10, BeatSaber=20)
             st, body = rpc(s_client, OP_CLIENT_OPEN, 10, seq)

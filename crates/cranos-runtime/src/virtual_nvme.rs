@@ -1091,6 +1091,17 @@ impl Default for FeatureRegs {
     }
 }
 
+/// How the guest gives its requests to the drive. A drive with one request at a time makes the others wait.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Doorbells {
+    /// Signals of the guest for new requests.
+    pub count: u64,
+    /// The open requests at these signals, added up.
+    pub requests: u64,
+    /// The largest number of open requests at one signal.
+    pub most: u16,
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
     namespaces: Vec<NvmeNamespaceSpec>,
@@ -1111,6 +1122,7 @@ pub struct VirtualNvme {
     pending_admin_cqes: VecDeque<(u16, u16, u32, u16)>, // (sq_head, cid, dw0, status)
     features: FeatureRegs,
     interrupting_cqe_posts: u64,
+    doorbells: Doorbells,
     pub irq_pending: bool,
 }
 
@@ -1165,6 +1177,7 @@ impl VirtualNvme {
             pending_admin_cqes: VecDeque::new(),
             features: FeatureRegs::default(),
             interrupting_cqe_posts: 0,
+            doorbells: Doorbells::default(),
             irq_pending: false,
         }
     }
@@ -1206,6 +1219,11 @@ impl VirtualNvme {
     /// completion events across both SQ and CQ head doorbells.
     pub const fn interrupting_cqe_posts(&self) -> u64 {
         self.interrupting_cqe_posts
+    }
+
+    /// The signals of the I/O queues since the start of this guest.
+    pub const fn doorbells(&self) -> Doorbells {
+        self.doorbells
     }
 
     /// Returns `true` when the controller is ready (`CSTS.RDY = 1`), vector 0 is unmasked
@@ -1326,7 +1344,12 @@ impl VirtualNvme {
                             }
                         }
                     } else if self.io_sq[idx].enabled && self.io_sq[idx].size > 0 {
-                        self.io_sq[idx].tail = (val as u16) % self.io_sq[idx].size;
+                        let sq = &mut self.io_sq[idx];
+                        sq.tail = (val as u16) % sq.size;
+                        let open = (sq.tail + sq.size - sq.head) % sq.size;
+                        self.doorbells.count += 1;
+                        self.doorbells.requests += u64::from(open);
+                        self.doorbells.most = self.doorbells.most.max(open);
                         self.process_io(usize::from(self.io_sq[idx].cq_idx), mem, backend);
                     }
                 }
@@ -2232,6 +2255,7 @@ impl VirtualNvme {
             pending_admin_cqes,
             features,
             interrupting_cqe_posts,
+            doorbells: Doorbells::default(),
             irq_pending,
         })
     }
@@ -2628,6 +2652,22 @@ mod tests {
         );
         assert_eq!(d.writes, [10, 20, 11, 21, 12, 22]);
         assert!(!nvme.irq_pending);
+    }
+
+    #[test]
+    fn a_doorbell_counts_the_open_requests_of_its_queue() {
+        let (mut m, mut d, mut nvme) = rig();
+        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
+        for i in 0..4u16 {
+            m.write_gpa(IO_SQ[0] + u64::from(i) * 64, &sqe(0x01, i, 1, 0x10000, u32::from(i), 0));
+        }
+        assert_eq!(nvme.doorbells(), Doorbells::default(), "the admin queue does not count");
+        nvme.write32(0x1008, 3, &mut m, &mut d);
+        // The completion queue is full, so the drive took one request of three.
+        nvme.write32(0x1008, 4, &mut m, &mut d);
+        assert_eq!(nvme.doorbells(), Doorbells { count: 2, requests: 6, most: 3 });
+        nvme.write32(0x100C, 1, &mut m, &mut d);
+        assert_eq!(nvme.doorbells().count, 2, "the guest gave no new request");
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use cranos_runtime::vram_layout::{
-    DEFAULT_PT_VRAM_BYTES, PartClass, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
+    CacheLimit, DEFAULT_PT_VRAM_BYTES, PartClass, SHARED_CACHE_HEADROOM_MIB,
+    SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
     VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
-    align_up_checked, divide_parts,
+    align_up_checked, divide_parts, resolve_slab_slot_va, shared_cache_limit_mib,
+    shared_llm_budget_mib,
 };
 
 fn memory(counts: &[usize], classes: &[PartClass]) -> u64 {
@@ -316,4 +318,51 @@ fn pool_defers_retirement_until_gpu_fence_and_capture_unpin_and_coalesces_over_5
     assert_eq!(pool.pending_retire_bytes(), 0);
     assert_eq!(pool.free_bytes(), cap);
     assert_eq!(pool.free_fragment_count(), 1);
+}
+
+#[test]
+fn shared_llm_budget_expands_solo_and_scales_down_for_venus_clients() {
+    assert_eq!(shared_llm_budget_mib(8192, 0), 6912);
+    assert_eq!(shared_llm_budget_mib(8192, 1), 5632);
+    assert_eq!(shared_llm_budget_mib(8192, 2), 5120);
+    assert_eq!(shared_llm_budget_mib(8192, 5), 5120);
+    // Fallback total when BAR0 size is unavailable matches 8 GiB policy.
+    assert_eq!(shared_llm_budget_mib(0, 0), shared_llm_budget_mib(SHARED_LLM_FALLBACK_TOTAL_MIB, 0));
+    // Smaller 4 GiB card clamps cleanly and never underflows.
+    assert_eq!(shared_llm_budget_mib(4096, 0), 2816);
+    assert_eq!(shared_llm_budget_mib(4096, 2), 1024);
+    assert_eq!(shared_llm_budget_mib(512, 2), 512);
+
+    // Cache limit subtracts fixed base VRAM + headroom and respects a stricter manual cap.
+    assert_eq!(shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, None), 3606);
+    assert_eq!(shared_cache_limit_mib(8192, 1, 3050, SHARED_CACHE_HEADROOM_MIB, None), 2326);
+    assert_eq!(shared_cache_limit_mib(8192, 2, 3050, SHARED_CACHE_HEADROOM_MIB, None), 1814);
+    assert_eq!(shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, Some(1024)), 1024);
+    // Tight VRAM yields 0 MiB (explicit MaxMib(0) eviction, never sentinel "unlimited").
+    assert_eq!(shared_cache_limit_mib(4096, 2, 2000, SHARED_CACHE_HEADROOM_MIB, None), 0);
+    assert_eq!(CacheLimit::from_config_mib(0), CacheLimit::All);
+    assert_eq!(CacheLimit::from_config_mib(512), CacheLimit::MaxMib(512));
+}
+
+#[test]
+fn resolve_slab_slot_va_handles_partial_slab_growth_without_oob() {
+    // Slab 0 allocated 150 slots under Venus pressure, then Slab 1 grew by 200 more slots
+    // after apps closed. A naive `slot / 200` would address slot 150 past the end of Slab 0!
+    let stride = 1_100_000usize;
+    let slabs = [
+        SlabRange { va: 0x26_0000_0000, slot_start: 0, slot_count: 150 },
+        SlabRange { va: 0x26_2000_0000, slot_start: 150, slot_count: 200 },
+    ];
+    assert_eq!(resolve_slab_slot_va(&slabs, stride, 0), Some(0x26_0000_0000));
+    assert_eq!(
+        resolve_slab_slot_va(&slabs, stride, 149),
+        Some(0x26_0000_0000 + 149 * stride as u64)
+    );
+    assert_eq!(resolve_slab_slot_va(&slabs, stride, 150), Some(0x26_2000_0000));
+    assert_eq!(
+        resolve_slab_slot_va(&slabs, stride, 349),
+        Some(0x26_2000_0000 + 199 * stride as u64)
+    );
+    assert_eq!(resolve_slab_slot_va(&slabs, stride, 350), None);
+    assert_eq!(resolve_slab_slot_va(&[], stride, 0), None);
 }

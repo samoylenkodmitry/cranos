@@ -226,9 +226,20 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
             ++switches;
         }
         if (switches == 6) {
-            if (reported_windows)
-                return 0; // The bridge reads the window list from time to time.
-            puts("PASS a program without a window is known to the host");
+            // The bridge reads the window list from time to time.
+            static Window splash;
+            if (reported_windows || !(reported_flags & SURFACE_META_BARE) != !splash)
+                return 0;
+            if (!splash) {
+                puts("PASS a program without a window is known to the host");
+                XSetWindowAttributes own = {.override_redirect = True};
+                splash = XCreateWindow(client, DefaultRootWindow(client), 0, 0, 100, 100, 0, CopyFromParent, InputOutput,
+                                       CopyFromParent, CWOverrideRedirect, &own);
+                XMapWindow(client, splash);
+                XSync(client, False);
+                return 0;
+            }
+            puts("PASS a window without a frame is known to the host");
             return 9ULL << 48 | 1ULL << 24;
         }
         ++switches;

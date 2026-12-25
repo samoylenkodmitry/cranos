@@ -791,7 +791,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=4 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -2595,11 +2595,15 @@ impl VmExecState<'_> {
                     if !is_in && port == 0x3F8 {
                         let is_rep = (self.exit_info1 & (1 << 3)) != 0;
                         let count = if is_rep { self.regs.rcx } else { 1 }.min(4096);
+                        let prev_len = self.serial_out.len();
                         for _ in 0..count {
                             if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) } {
                                 self.uart.write_port(port, b, &mut self.serial_out);
                             }
                             self.regs.rsi = self.regs.rsi.wrapping_add(1);
+                        }
+                        if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
+                            crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
                         }
                         if is_rep {
                             self.regs.rcx = self.regs.rcx.saturating_sub(count);
@@ -2688,7 +2692,11 @@ impl VmExecState<'_> {
                                 _ => self.pic_imr = byte,
                             }
                         } else {
+                            let prev_len = self.serial_out.len();
                             self.uart.write_port(port, byte, &mut self.serial_out);
+                            if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
+                                crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
+                            }
                         }
                     }
                 }
@@ -6430,6 +6438,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     } else {
         (crate::svm_mmio::BlkBacking::File(blk_ro_file), None, None)
     };
+    crate::gpu_bridge::reset_service_serial();
     let res = unsafe {
         run_guest_sliced(
             GuestLaunch {

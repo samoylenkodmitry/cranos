@@ -2245,7 +2245,7 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"cpu_w\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
                 crate::RELEASE,
                 nic_name,
                 up,
@@ -2256,6 +2256,7 @@ impl NetStack {
                 pwr.temp_c.unwrap_or(0),
                 pwr.gpu_temp_c.unwrap_or(0),
                 pwr.pstate_mhz,
+                pwr.cpu_w.map_or(String::from("null"), |watts| format!("{watts}")),
                 pwr.pstate,
                 pwr.boost_enabled,
                 power::thermal_tier(),
@@ -5824,8 +5825,14 @@ pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String
     };
     let (backend, reason) = info.current();
     let reason = reason.map_or_else(|| String::from("null"), |r| format!("\"{r}\""));
+    // CPU clients expect the original model descriptor, including after a GPU fallback.
+    let cooling = match backend {
+        "gpu" | "hybrid" if info.gpu_cooling() => ",\"gpu_cooling\":true",
+        "gpu" | "hybrid" => ",\"gpu_cooling\":false",
+        _ => "",
+    };
     format!(
-        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}}}",
+        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}{cooling}}}",
         info.supports_tools
     )
 }

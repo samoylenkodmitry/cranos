@@ -6406,6 +6406,7 @@ fn kernel_main(
         if let Some(sess) = session.as_mut() {
             sess.poll_background();
         }
+        nvgpu_qwen4::reconcile_shared_vram_budget();
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -6426,7 +6427,7 @@ fn kernel_main(
             input::clear_live_cancel();
         }
         if let Some(sess) = session.as_mut()
-            && sess.is_busy()
+            && sess.can_step()
         {
             sess.set_active_api_conn(active_api.as_ref().map(|a| a.conn_idx));
             if sess.inference().gpu_attached() && nvgpu_exec::is_compute_ready() {
@@ -6705,8 +6706,18 @@ fn kernel_main(
             s.notify();
         }
         let busy_loading = active_model_load.is_active();
-        let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
-        if power::tick(busy_streaming || busy_loading) {
+        let busy_session = session.as_ref().is_some_and(LlmSession::is_busy);
+        let pill_changed = power::tick(busy_session || busy_loading);
+        // Poll the sensor while a reply waits, but give the desktop its normal idle loop.
+        let busy_streaming = session.as_ref().is_some_and(LlmSession::can_step);
+        let cooling = busy_session && session.as_ref().is_some_and(|s| s.inference().gpu_cooling());
+        if shared.borrow().llm_gpu_cooling != cooling {
+            let mut s = shared.borrow_mut();
+            s.llm_gpu_cooling = cooling;
+            s.notify();
+            force_render = true;
+        }
+        if pill_changed {
             let pill = power::format_header_pill();
             let mut s = shared.borrow_mut();
             if s.thermal_pill != pill {

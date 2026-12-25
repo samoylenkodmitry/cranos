@@ -469,6 +469,11 @@ fn vram_size_bytes(bar0: u64) -> u64 {
     }
 }
 
+/// Read-only BAR0 query of total physical GPU VRAM in MiB (safe even when `gpu-service` owns the card).
+pub(crate) fn vram_size_mib(bar0: u64) -> u64 {
+    vram_size_bytes(bar0) >> 20
+}
+
 fn vga_workspace_addr(bar0: u64, fb_size: u64) -> u64 {
     let base = fb_size - 0x10_0000;
     let reg = rd32(bar0, NV_PDISP_VGA_WORKSPACE_BASE);
@@ -2280,6 +2285,11 @@ pub fn probe_report() -> String {
             st.bar2_pde_base
         ));
         out.push_str(&format!("diag={}\n", st.diag_string()));
+    }
+    let svc_lines = crate::gpu_bridge::recent_service_serial_lines();
+    let skip = svc_lines.len().saturating_sub(12);
+    for line in &svc_lines[skip..] {
+        out.push_str(&format!("svc_dmesg={line}\n"));
     }
     out
 }

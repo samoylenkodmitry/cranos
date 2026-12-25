@@ -30,6 +30,7 @@ mod card_test;
 mod chunk_reader;
 mod chunk_writer;
 mod clipboard;
+mod color_management_policy;
 mod launcher;
 mod last_save;
 mod live_window;

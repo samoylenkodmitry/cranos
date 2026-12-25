@@ -28,6 +28,7 @@ pub mod card_queue;
 pub mod clipboard;
 pub mod clock_rate;
 pub mod close_wait;
+pub mod color_management_policy;
 pub mod compiler_differential;
 pub mod compositor;
 pub mod config_backup_policy;

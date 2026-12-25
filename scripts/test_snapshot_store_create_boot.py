@@ -16,6 +16,9 @@ Exercises every contract of #415 point 43 on live KVM with nested AMD SVM:
    small paced pieces once the program is past startup (`activity="running"`, low background rate),
    displays live progress in Diagnostics (`Preparing` -> `Paused` -> `Ready`), and resumes full
    speed to finish cleanly with zero holes when the program closes.
+6. A small store file from an older CranOS: it grows in short pieces while no program starts. A power
+   cut between two pieces keeps the saved program. The next start goes on with the growth. A program
+   that starts meanwhile gets its window. The larger file has no holes.
 """
 import argparse
 import hashlib
@@ -117,7 +120,7 @@ def check_fs_clean(disk: Path, replay_journal: bool = False) -> None:
     assert res.returncode == 0, f"e2fsck failed:\n{res.stdout[-1500:]}\n{res.stderr[-500:]}"
 
 
-def make_data_disk(tmp: Path, name: str, app_img: Path, args, extra_free_mib: int) -> Path:
+def make_data_disk(tmp: Path, name: str, app_img: Path, args, extra_free_mib: int, store: Path | None = None) -> Path:
     """Create a GPT disk with `vol0` having roughly `extra_free_mib` extra free space."""
     extra = tmp / f"extra-{name}"
     if extra.exists():
@@ -136,7 +139,7 @@ def make_data_disk(tmp: Path, name: str, app_img: Path, args, extra_free_mib: in
         args.app_kernel,
         args.storage_kernel,
         extra=extra if extra_free_mib > 0 else None,
-        store=None,
+        store=store,
     )
     if extra_free_mib > 0:
         subprocess.run(
@@ -145,7 +148,7 @@ def make_data_disk(tmp: Path, name: str, app_img: Path, args, extra_free_mib: in
             capture_output=True,
         )
         check_fs_clean(disk)
-    assert not ext4_exists(disk, STORE_PATH), "precondition failed: snapshots.img already present"
+    assert ext4_exists(disk, STORE_PATH) == bool(store), "precondition failed: wrong snapshots.img"
     return disk
 
 
@@ -505,6 +508,78 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
     print(f"PASS Case 5: paced creation + Diagnostics progress verified (inode={ino}, {size >> 20} MiB)", flush=True)
 
 
+def case_small_store(tmp: Path, esp: Path, app_img: Path, args) -> None:
+    print("=== Case 6: A small store of an older CranOS grows and keeps its programs ===", flush=True)
+    old = 256
+    store = tmp / "old-store.img"
+    store.write_bytes(b"\xa5" * (old * MIB))
+    disk = make_data_disk(tmp, "small", app_img, args, extra_free_mib=3072, store=store)
+    ino, size = verify_store_no_holes(disk)
+    assert size == old * MIB, size
+
+    def capacity(run) -> int:
+        return run.snapshots()["store"].get("capacity_mib", 0)
+
+    def is_saved(run) -> bool:
+        state = run.snapshots()
+        return not state["saving"] and any(slot["app_key"].startswith("pvfs/") for slot in state["store"].get("slots", []))
+
+    # Boot 1: the power goes away between two pieces.
+    run = BootRun(tmp, esp, disk, "small-boot1", args.capture, faults=True)
+    try:
+        surface, _ = run.start_app(0)
+        run.close_app(surface)
+        wait_for("the copy of the program on the disk", lambda: is_saved(run), 50, 0.2)
+        assert capacity(run) == old, "the first minute belongs to the programs"
+        run.longest_ms()
+        cut = wait_for("the first pieces", lambda: (now := capacity(run)) > old + 128 and now, 120, 0.05)
+        assert run.longest_ms() < args.limit
+        print(f"  boot1: cuts the power at {cut} MiB", flush=True)
+    finally:
+        run.stop(cut_power=True)
+    check_fs_clean(disk, replay_journal=True)
+    same, between = verify_store_no_holes(disk)
+    assert same == ino and between >= size, (same, between)
+
+    # Boot 2: the growth goes on, also around the start of another program.
+    run = BootRun(tmp, esp, disk, "small-boot2", args.capture)
+    try:
+        wait_for("the store", lambda: run.snapshots()["store"]["mounted"], 60, 0.1)
+        surface, continued = run.start_app(0)
+        assert continued, f"the program did not continue\n{run.text()[-2500:]}"
+        run.close_app(surface)
+        first = max(capacity(run), old)
+        wait_for("the next pieces", lambda: capacity(run) > first, 120, 0.05)
+        run.longest_ms()
+        begin = time.monotonic()
+        surface, _ = run.start_app(1)
+        took = time.monotonic() - begin
+        run.close_app(surface)
+        final = wait_for("the end of the growth", lambda: re.search(r"snapshots.img has (\d+) MiB now", run.text()), 180, 0.2)
+        pause = run.longest_ms()
+        final = int(final.group(1))
+        print(f"  boot2: {final} MiB, a program in the middle started in {took:.2f} s, longest pause {pause:.1f} ms", flush=True)
+        assert pause < args.limit and final > 1024, (pause, final)
+        wait_for("the last save", lambda: is_saved(run), 60, 0.2)
+        assert run.eject().get("ok")
+    finally:
+        run.stop()
+    check_fs_clean(disk)
+    assert verify_store_no_holes(disk) == (ino, final * MIB)
+
+    # Boot 3: the store is large enough.
+    run = BootRun(tmp, esp, disk, "small-boot3", args.capture)
+    try:
+        wait_for("the store", lambda: run.snapshots()["store"]["mounted"], 60, 0.1)
+        surface, continued = run.start_app(0)
+        assert continued, f"the program did not continue\n{run.text()[-2500:]}"
+        time.sleep(70)
+        assert capacity(run) == final and "grows from" not in run.text(), run.text()[-1500:]
+    finally:
+        run.stop()
+    print("PASS Case 6: the small store grew, kept its program after a power cut and stays as it is", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for opt in ("efi", "app-kernel", "storage-kernel"):
@@ -512,7 +587,7 @@ def main():
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--work", type=Path)
     parser.add_argument("--limit", type=float, default=300.0, help="longest allowed desktop pause in ms")
-    parser.add_argument("--case", choices=("fresh", "powercut", "fulldisk", "sleeping", "paced"))
+    parser.add_argument("--case", choices=("fresh", "powercut", "fulldisk", "sleeping", "paced", "small"))
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="cranos-snap-create-", dir=args.work) as directory:
@@ -537,6 +612,7 @@ def main():
             "fulldisk": case_full_disk,
             "sleeping": case_sleeping_linux,
             "paced": case_paced_with_program_and_diagnostics,
+            "small": case_small_store,
         }
         selected = [args.case] if args.case else list(cases)
         for name in selected:

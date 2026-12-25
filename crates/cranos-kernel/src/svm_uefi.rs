@@ -32,6 +32,7 @@ use cranos_runtime::guest_eth::{
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
+use cranos_runtime::guest_room::Need;
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
@@ -131,6 +132,22 @@ static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
+/// CranOS prepares Windows in the background.
+static UEFI_NOBODY_WAITS: AtomicBool = AtomicBool::new(false);
+/// This preparation ends, because a program of a person needs its memory.
+static UEFI_GIVES_MEMORY: AtomicBool = AtomicBool::new(false);
+
+const OTHERS_NEED_MEMORY: &str = "other programs use the memory";
+
+/// Ends a preparation of Windows that nobody waits for. Returns false when none runs. CranOS prepares it
+/// again later.
+pub fn gives_memory() -> bool {
+    let runs = UEFI_NOBODY_WAITS.load(Ordering::Acquire) && crate::win_agent_host::pending_launches().is_empty();
+    if runs {
+        UEFI_GIVES_MEMORY.store(true, Ordering::Release);
+    }
+    runs
+}
 /// How often the guest asked for the time of CranOS since its start, see `win_platform::CLOCK_PAGE`.
 static UEFI_CLOCK_READS: AtomicU64 = AtomicU64::new(0);
 /// The time of the last read.
@@ -817,6 +834,8 @@ impl Drop for RunningFlagGuard {
         UEFI_STOP_REQ.store(false, Ordering::Release);
         UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
         UEFI_STORE_REQ.store(false, Ordering::Release);
+        UEFI_NOBODY_WAITS.store(false, Ordering::Release);
+        UEFI_GIVES_MEMORY.store(false, Ordering::Release);
         UEFI_ACPI_POWER_BUTTON_READY.store(false, Ordering::Release);
         *UEFI_ACTIVE_BACKING.lock() = None;
         crate::win_agent_host::clear_global_state();
@@ -2314,6 +2333,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     if agent_mode && cfg.network == GuestNetwork::NoCard {
         return Err(String::from("the agent of CranOS needs the network card of the guest"));
     }
+    // Without a window the guest would run for nobody.
+    if open_window {
+        live_window::place_for_guest()?;
+    }
 
     let _caps = require_svm_caps()?;
     if UEFI_RUNNING
@@ -2355,6 +2378,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             .begin_overlay(overlay_container, disk.cow_cap_pages());
     }
     let _overlay_guard = TempDiskOverlayGuard(overlay_id);
+    // One stable number for launches with and without a window. The memory, the network and the window
+    // of the guest have one owner, also after a restart of the guest.
+    let session_id = cranos_runtime::lifecycle::allocate_id();
     let ram_layout = GuestRamLayout::new(ram_bytes);
     // The guest can use all its memory later. Then it would stand still in the middle of its work.
     let need = match cfg.role {
@@ -2375,10 +2401,18 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let uses_copy = !matches!(cfg.role, Role::Desktop | Role::Preparation);
     let _copy = uses_copy.then(stored::current).flatten();
     // Nobody waits for a preparation in the background, so other programs keep their copies.
-    if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
-        crate::vm_snapshot_host::make_room("", need).await;
-    }
-    crate::vm_snapshot_host::has_room(need)?;
+    let _room = if cfg.role != Role::Preparation || !crate::win_agent_host::pending_launches().is_empty() {
+        // A container holds the same reserve from its start until its end.
+        let need = Need { start: (need - one_container) as u64, growth: one_container as u64 };
+        let room = crate::guest_room::claim(session_id, need, &[], true).await?;
+        crate::vm_snapshot_host::make_room(&[], room.room).await;
+        Some(room)
+    } else {
+        crate::guest_room::check(Need { start: need as u64, growth: 0 })?;
+        UEFI_NOBODY_WAITS.store(true, Ordering::Release);
+        None
+    };
+    let mut has_memory = false;
     // A new copy comes from a start of its own, also when an early one is there.
     let found = if cfg.role == Role::Preparation { Ok(None) } else { stored::find(&fw_bytes, &disk, ram_bytes, &cfg) };
     let (mut copy, copy_refused) = match found {
@@ -2426,17 +2460,15 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         None
     };
 
-    // Allocate one stable session ID for both headless and windowed launches so the guest
-    // network lease and optional desktop window share one owner and persist across warm resets.
-    let session_id = cranos_runtime::lifecycle::allocate_id();
     let win_title = String::from(
         title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("UEFI / Windows 11"),
     );
+    // Another program can have taken the last place since the first look.
     let mut window_sess = if open_window {
-        live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs).ok()
+        Some(live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs)?)
     } else {
         None
     };
@@ -3117,6 +3149,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 last_error = diag;
                 break;
             }
+        // A program that starts needs this memory. It has no window yet, so the preparation would stand
+        // still below and never see the request.
+        if UEFI_GIVES_MEMORY.load(Ordering::Acquire) {
+            return Err(String::from(OTHERS_NEED_MEMORY));
+        }
         // A program of the person starts on the same processor, so the preparation stands still.
         if cfg.role == Role::Preparation
             && slice_exits == 0
@@ -3145,6 +3182,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
         // queued launches, and Wire ABI v2 window events).
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
+        if !has_memory && (agent_host.is_ready() || frames_presented > 0) {
+            crate::guest_room::started(session_id);
+            has_memory = true;
+        }
         if cfg.role == Role::Preparation {
             let (reads, writes) = disk.stats();
             // With an early copy the programs do not wait for this one.
@@ -3563,7 +3604,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         let takes_memory = matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO);
         if takes_memory && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
             if cfg.role == Role::Preparation {
-                return Err(String::from("other programs use the memory"));
+                return Err(String::from(OTHERS_NEED_MEMORY));
             }
             if memory_question.is_none() {
                 kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);

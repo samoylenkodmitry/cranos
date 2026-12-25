@@ -9,7 +9,7 @@ cold   starts from the disks of the case install. It opens and closes one progra
        turns the computer off.
        After the next power on it starts each installed program once. A start must fork a stored
        container or a kept program. A cold start of Linux is a failure.
-many   starts more programs than CranOS can run at one time. The person must see the reason.
+many   starts many programs. The person must see the reason when CranOS cannot run one more.
 old    starts one program of each --old image two times. Take images that an older CranOS made. A new
        CranOS must start them without a new install. Their homes are on an NTFS disk, as on a computer
        with Windows. A browser also starts with a very small window that its profile saved.
@@ -457,32 +457,16 @@ def installs(p):
 
 
 def restart_with_question(p, entry):
-    """The first question of a program is open. The person restarts, then closes the program by its red button."""
+    """The first question of a program is open. The restart keeps the program, so it waits for nobody."""
     steps, d, boots = p.steps, p.d, p.log.read_text(errors="replace").count(READY)
-    surface = p.start(entry)
+    p.start(entry)
     steps.picture("first question")
     d.press(tag="bar:system")
     d.press(tag="menu:restart")
     d.press(tag="restart:confirm")
     began = time.monotonic()
-
-    def started():
-        return p.log.read_text(errors="replace").count(READY) > boots
-
-    def ended_or_waits():
-        return started() or d.controls(tag="session-end:anyway")
-
-    wait_for("restart or a message about the program", ended_or_waits, 30)
-    if not started():
-        steps.note(f"after {time.monotonic() - began:.0f} s: {[text for text in p.labels() if entry['label'] in text]}")
-        steps.picture("the restart waits")
-        p.front(surface)
-        d.press(tag="window:close", owner="desktop:guest")
-        time.sleep(2)
-        if not started():
-            steps.picture("after the red button")
     try:
-        wait_for("restart after the red button", started, 40, 0.5)
+        wait_for("restart", lambda: p.log.read_text(errors="replace").count(READY) > boots, 40, 0.5)
     except AssertionError:
         waits = [text for text in p.labels() if entry["label"] in text]
         surfaces_left = len(p.sessions())
@@ -490,6 +474,7 @@ def restart_with_question(p, entry):
         for left in p.sessions():
             d.post("/desktop", dict(action="close", app="guest", surface_id=left))
         raise AssertionError(f"no restart, programs: {surfaces_left}, the screen says {waits}") from None
+    steps.number("restart with an open question", round(time.monotonic() - began, 1), "s")
     wait_for("desktop", lambda: d.get("/desktop"), 90, 0.5)
     d.client.post_json("/storage/service/start", {}, timeout=60)
     wait_for("storage service", lambda: d.get("/storage/service")["state"] == "ready", 90)
@@ -974,7 +959,13 @@ def many_programs(p):
     """Start one program after the other. The first click without a window must give a message."""
     steps, d = p.steps, p.d
     entries = [e for e in p.catalog() if e["program"].startswith("many")]
+    assert entries, "the disk has no programs for this case, start it without --keep"
     refused = None
+
+    def no_memory():
+        """The panel for a program that did not start, because the memory belongs to the open ones."""
+        return next((text for text in p.labels() if text.startswith("It needs ")), None)
+
     with steps("start more programs than CranOS can run"):
         waiting(p, 0)
         for number, entry in enumerate(entries, 1):
@@ -982,30 +973,35 @@ def many_programs(p):
             p.launcher(entry["label"], f"launcher:container:{p.index(entry)}")
 
             def seen():
-                return bool(p.message()) or p.sessions() - known
+                return bool(p.message()) or no_memory() or p.sessions() - known
             try:
                 wait_for("window or message", seen, 20)
             except AssertionError:
                 steps.picture(f"after click {number}")
                 raise AssertionError(f"the click on program {number} does nothing that a person can see") from None
-            if not p.sessions() - known:
-                time.sleep(1)
+            shown = time.monotonic() - began
+            time.sleep(6)  # A start waits up to 5 s for memory before the refusal comes.
+            if no_memory() or not p.sessions() - known:
                 p.message()
                 steps.picture(f"message for program {number}")
                 refused = entry
                 break
-            steps.note(f"program {number}: window after {time.monotonic() - began:.1f} s")
-            time.sleep(3)
+            steps.note(f"program {number}: window after {shown:.1f} s")
             assert p.sessions() - known, f"program {number} ended at once"
             if number in (1, 3):
                 waiting(p, number)
-        waiting(p, number - 1)
-        assert refused, f"all {len(entries)} programs run. Give this case more of them"
-        steps.number("programs at one time", number - 1)
-        assert any("too many programs" in text for text in p.said), p.said
+        waiting(p, number - bool(refused))
+        steps.number("programs at one time", number - bool(refused))
+        if refused:
+            steps.note(f"the reason: {no_memory() or p.said}")
+            assert no_memory() or any("too many programs" in text for text in p.said), p.said
     with steps("close one program and start the refused one", needs=["start more programs than CranOS can run"]):
+        if not refused:
+            raise NotRun(f"all {len(entries)} programs run. Use a larger --programs")
         steps.ready()
-        p.end(d.get("/vm/window")["surface_id"])
+        # A small program can give less memory back than the refused one needs.
+        for _ in range(3 if no_memory() else 1):
+            p.end(d.get("/vm/window")["surface_id"])
         p.start(refused)
 
 
@@ -1198,8 +1194,9 @@ def boot(case, args):
         elif case == "many":
             seed = tmp / "room.img"
             subprocess.run(["truncate", "-s", "2G", seed], check=True)
-            files["/cranos/desktop.img"] = test_image(tmp, args.image, many=10)
-            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n" for number in range(1, 11))
+            files["/cranos/desktop.img"] = test_image(tmp, args.image, many=args.programs)
+            catalog = "".join(f"desktop many{number}+ram=512{args.row} Program {number}\n"
+                              for number in range(1, args.programs + 1))
         else:
             subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
             # The hole at the end takes no blocks. It leaves room for the new images on the volume.
@@ -1310,6 +1307,7 @@ def main():
                         help="program for an install after the first stored container, an empty text skips it")
     parser.add_argument("--row", default="", metavar="OPTIONS",
                         help="more options for each program of the case many, such as +web")
+    parser.add_argument("--programs", type=int, default=15, help="number of the programs in the case many")
     parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
     parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
     parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")

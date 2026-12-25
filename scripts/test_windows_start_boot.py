@@ -31,7 +31,9 @@ from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_base_template_boot import build_multi_image_disk, wait_visible_app
 from test_linux_base_boot import COLORS, checkpoint, make_program
+from test_guest_windows_boot import windows
 from test_pooled_vfs_boot import build_initrd, build_storage_initrd
+from test_program_look_boot import becomes, look
 from test_rust_app import Desktop
 from test_task_boot import probe
 from test_uefi_network_boot import NET_CFG, dump_device, packets_of_guest
@@ -337,10 +339,20 @@ def after_power_off(guest: Guest, disk: int) -> None:
 
 
 def with_programs(guest: Guest, disk: int, seconds: int) -> None:
-    """A person opens a program three times. Windows starts only once and nobody sees its screen."""
-    for _ in range(3):
+    """A person opens a program three times. Windows starts only once and nobody sees its screen. The program
+    has the look of the desktop at its start and after each change."""
+    desktop = Desktop(CranosClient("127.0.0.1", guest.port), None)
+    for wanted in (("dark", "light"), ("dark",), ("light", "dark")):
+        look(desktop, wanted[0])
         click(guest, disk, seconds)
         time.sleep(5)
+        [host] = windows(desktop)
+        becomes(desktop, host, "the Windows program", wanted[0], seconds=1)
+        for other in wanted[1:]:
+            look(desktop, other)
+            began = time.monotonic()
+            becomes(desktop, host, "the Windows program", other)
+            say(f"the open Windows program is {other} {time.monotonic() - began:.1f} s after the desktop")
         guest.call("/input", {"type": "key", "code": "F4", "alt": True})
         end = time.monotonic() + 30
         while (state := guest.call("/vm/uefi/status"))["win_agent"]["mapped_windows"]:

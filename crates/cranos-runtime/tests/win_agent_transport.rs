@@ -590,6 +590,8 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
             working_dir: String::from("C:\\Users\\s"),
         },
         AgentFrame::Heartbeat { millis: 12345 },
+        AgentFrame::Look { dark: true },
+        AgentFrame::Look { dark: false },
     ];
     let mut wire_h2g = Vec::new();
     for f in &host_frames {
@@ -644,6 +646,8 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
         gdec.pop().unwrap(),
         Some(guest_proto::HostFrame::Heartbeat { millis: 12345 })
     );
+    assert_eq!(gdec.pop().unwrap(), Some(guest_proto::HostFrame::Look { dark: true }));
+    assert_eq!(gdec.pop().unwrap(), Some(guest_proto::HostFrame::Look { dark: false }));
     assert_eq!(gdec.pop().unwrap(), None);
 
     // 3. Actual guest `proto.rs` encodes Guest->Host frames; host `AgentStreamDecoder` decodes them in 7-byte chunks!

@@ -110,6 +110,7 @@ mod llm_session;
 mod llm_worker;
 mod lock_screen;
 mod maintenance_sched_policy;
+mod measured_boot_policy;
 mod media_session_policy;
 mod mem;
 mod memory_check;

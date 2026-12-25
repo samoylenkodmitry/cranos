@@ -158,6 +158,7 @@ pub mod maintenance_sched_policy;
     feature = "math-shims"
 ))]
 mod math;
+pub mod measured_boot_policy;
 pub mod media_session_policy;
 pub mod memory_check;
 pub mod memory_pressure_policy;

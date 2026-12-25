@@ -31,6 +31,7 @@ use cranos_runtime::host_nvenc::{
 };
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
+use cranos_runtime::service_log::ServiceSerialRing;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{
     CancelHit, CardToken, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
@@ -3674,6 +3675,34 @@ pub fn card_leave_poll(deadline_ns: u64) -> bool {
         release_client_ref();
     }
     true
+}
+
+static SERVICE_SERIAL: SpinMutex<ServiceSerialRing> = SpinMutex::new(ServiceSerialRing::new());
+
+/// Clears the GPU-service serial ring at the start of a fresh micro-VM boot.
+pub fn reset_service_serial() {
+    SERVICE_SERIAL.lock().reset();
+}
+
+/// Feeds raw UART bytes emitted by the running GPU-service micro-VM, echoing critical
+/// kernel alerts (such as `NVRM: Xid` MMU faults) immediately to CranOS's console log.
+pub fn push_service_serial(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut alerts = Vec::new();
+    {
+        let mut ring = SERVICE_SERIAL.lock();
+        ring.push_bytes(bytes, &mut alerts);
+    }
+    for line in alerts {
+        crate::kprintln!("[gpu-service/dmesg] {line}");
+    }
+}
+
+/// Returns recent completed console lines emitted by the GPU-service micro-VM.
+pub fn recent_service_serial_lines() -> Vec<String> {
+    SERVICE_SERIAL.lock().recent_lines()
 }
 
 /// Closes the active compute-worker session, waiting for all shared memory uses to end and

@@ -12,7 +12,7 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 5. A person sets a password. The copy with the key of the firmware leaves the drive, and a copy with a key
    behind the password takes its place.
 6. After the next start the guest goes on behind the password. The person removes the password.
-7. The guest goes on without a password. The firmware has another key now.
+7. The next start has no key for this copy. The firmware has another key now, and CranOS saves a new copy.
 
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
@@ -185,12 +185,14 @@ def exercise(computer: Computer) -> None:
     print("PASS the guest goes on after a power-off with a password", flush=True)
 
     with computer.on() as cranos:
-        goes_on(cranos, last, stored)
+        store_and_save(cranos, 5)
+    assert "this computer has no key for it" in computer.log, "the log does not name the reason"
+    check_drive(computer)
     second = computer.key()
     assert second != key, "the old key is still valid"
     for old in key, second:
         assert old not in computer.esp.read_bytes() and old.hex() not in computer.log.lower(), "a key left the firmware"
-    print("PASS the guest goes on without the password, and the firmware has another key", flush=True)
+    print("PASS after the removal of the password the firmware has another key, and CranOS makes a new copy", flush=True)
 
 
 def main() -> None:

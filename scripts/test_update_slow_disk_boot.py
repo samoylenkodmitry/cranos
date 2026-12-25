@@ -11,6 +11,7 @@ Exercises:
    must never deliver the late reply to the new client, and the status query must observe the
    completed update cleanly.
 3. Power cut after settlement, `fsck.fat` integrity check, and reboot into the promoted Stable bank.
+4. The password of the lock screen and the keys for the saved memory of programs stay as they are.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import tempfile
 import threading
 import time
 
+import boot_partition
 from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
@@ -46,6 +48,10 @@ def run(efi: Path, kernel: Path) -> None:
         digest = sha256(data).hexdigest()
         slot.write_bytes(data)
         meta.write_text(f"tries=1/1\npromoted=0\nsize={len(data)}\nsha256={digest}\n")
+        # CranOS cannot read these files, so it must not change them.
+        keys = {"STORE.KEY": b"key " * 900, "STORE.BAK": b"copy" * 900}
+        for name, content in keys.items():
+            (tmp / name).write_bytes(content)
         build_image(
             str(efi),
             str(image),
@@ -53,6 +59,7 @@ def run(efi: Path, kernel: Path) -> None:
             slot_b=str(slot),
             slot_b_meta=str(meta),
             net_cfg=NETWORK,
+            extra_esp_files=[(name, str(tmp / name)) for name in keys],
         )
 
         disk = FaultDisk(image, tmp / "disk")
@@ -125,6 +132,7 @@ def run(efi: Path, kernel: Path) -> None:
         probe(tmp, disk.uri, virtual_clock=True, exercise=exercise_promote)
         disk.cut_power()
         check_image(image, tmp)
+        assert boot_partition.files(image, *keys) == list(keys.values()), "the update changed the keys"
 
         # 2) Reboot into promoted Stable bank 1, then drop a client mid-write on slow POST /boot/clear_b
         #    and immediately follow up with GET /boot/slots on a fresh connection.
@@ -182,6 +190,7 @@ def run(efi: Path, kernel: Path) -> None:
         probe(tmp, disk.uri, virtual_clock=True, exercise=exercise_stable_and_drop)
         disk.cut_power()
         check_image(image, tmp)
+        assert boot_partition.files(image, *keys) == list(keys.values()), "the update changed the keys"
         print("UPDATE_SLOW_DISK_PASS", flush=True)
 
 

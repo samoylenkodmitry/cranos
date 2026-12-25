@@ -8,7 +8,7 @@
  *    `VMMCALL(HC_SNAPSHOT_READY)`.
  * 2. Live desktop session supervisor (`--live-session -- <cmd...>`):
  *    Runs as root around an unprivileged desktop session (e.g. `setpriv ... session.sh`),
- *    polls `VMMCALL(HC_SNAPSHOT_POLL)` every 8 ms, and on checkpoint (`cmd == 1`) or
+ *    polls `VMMCALL(HC_SNAPSHOT_POLL)` every 32 ms, and on checkpoint (`cmd == 1`) or
  *    hibernate-on-close (`cmd == 2`) cleanly quiesces the session, kills only the
  *    GPU child process (`--type=gpu-process`), signals `wl_headless` (`SIGUSR1`) to drop
  *    Vulkan/Venus state, unbinds `virtio_gpu`, calls `sync()`, and invokes
@@ -49,6 +49,8 @@
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
+/* A close waits for this at most before the copy of the memory begins. Each poll wakes a core. */
+#define LIVE_POLL_US                 32000
 /* With this reason the call says that the guest cannot save. */
 #define SNAP_CANNOT_GRAPHICS         1ULL
 #define SNAP_GOES_ON                 3ULL
@@ -885,7 +887,7 @@ static int run_live_session(int argc, char **argv, int cmd_idx) {
         if (cmd == 1ULL || cmd == 2ULL) {
             run_live_snapshot_cycle(child, cookie, cmd == 2ULL);
         }
-        usleep(8000);
+        usleep(LIVE_POLL_US);
     }
 }
 

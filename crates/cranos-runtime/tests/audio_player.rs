@@ -750,3 +750,102 @@ fn a_step_moves_at_most_one_lead() {
         assert!(before - m.player.mixer.pending() <= LEAD, "{late}");
     }
 }
+
+
+fn stereo_write(m: &mut cranos_runtime::audio::mixer::Mixer, now: u64, src: Source, l: i16, r: i16) {
+    let mut pcm = Vec::with_capacity(PACKET_BYTES);
+    for _ in 0..PERIOD {
+        pcm.extend_from_slice(&l.to_le_bytes());
+        pcm.extend_from_slice(&r.to_le_bytes());
+    }
+    assert_eq!(m.write(now, src, &pcm), Some(PACKET_BYTES));
+}
+
+fn feed_mixed_both(cfg: AudioConfig, l_a: i16, l_b: i16) -> (Vec<[i16; 2]>, Vec<[i16; 2]>) {
+    let route = Route::new(&cfg, true, true);
+    let mut player = Player::new();
+    assert!(player.open(SOURCE) && player.open(OTHER));
+    let mut buffer = vec![[0i16; 2]; PLAYBACK_BYTES / FRAME_BYTES];
+    let mut now = 1_000 * MS;
+    let mut position = None;
+    let mut spk_heard = Vec::new();
+    let mut vr_heard = Vec::new();
+    let mut pkt = [0u8; PACKET_BYTES];
+
+    for p in 0..40 {
+        stereo_write(&mut player.mixer, now, SOURCE, l_a, -l_a);
+        stereo_write(&mut player.mixer, now, OTHER, l_b, -l_b);
+        let action = player.step(now, route, position, &mut buffer);
+        match action {
+            Action::Start => position = Some(0),
+            Action::Stop | Action::Lost => position = None,
+            Action::Keep => {}
+        }
+        loop {
+            let bytes = player.headset_packet(&mut pkt);
+            if bytes == 0 {
+                break;
+            }
+            for f in pkt[..bytes].chunks_exact(FRAME_BYTES) {
+                let s = [
+                    i16::from_le_bytes([f[0], f[1]]),
+                    i16::from_le_bytes([f[2], f[3]]),
+                ];
+                if s != [0, 0] {
+                    vr_heard.push(s);
+                }
+            }
+        }
+        now += 5 * MS;
+        if let Some(pos) = &mut position {
+            for _ in 0..PERIOD {
+                if buffer[*pos] != [0, 0] {
+                    spk_heard.push(buffer[*pos]);
+                }
+                buffer[*pos] = [0, 0];
+                *pos = (*pos + 1) % buffer.len();
+            }
+        }
+        if p == 39 {
+            break;
+        }
+    }
+    (spk_heard, vr_heard)
+}
+
+#[test]
+fn both_route_fans_out_concurrent_sources_and_independent_sink_gains() {
+    // 1. Both unmuted with independent speaker (50%) and headset (100%) levels.
+    let cfg_both = AudioConfig {
+        volume_pct: 100,
+        muted: false,
+        output_sink: OutputSink::Both,
+        speakers_volume_pct: 50,
+        speakers_muted: false,
+        headset_volume_pct: 100,
+        headset_muted: false,
+        ..AudioConfig::default()
+    };
+    let (spk, vr) = feed_mixed_both(cfg_both, 4_000, 6_000);
+    assert!(!spk.is_empty() && !vr.is_empty());
+    assert!(spk.iter().any(|&[l, r]| l == 5_000 && r == -5_000), "{:?}", &spk[..4]);
+    assert!(vr.iter().any(|&[l, r]| l == 10_000 && r == -10_000), "{:?}", &vr[..4]);
+
+    // 2. Both mode with Speakers muted still delivers mixed PCM to Headset only.
+    let cfg_vr_only = AudioConfig {
+        speakers_muted: true,
+        ..cfg_both
+    };
+    let (spk, vr) = feed_mixed_both(cfg_vr_only, 4_000, 6_000);
+    assert!(spk.is_empty());
+    assert!(vr.iter().any(|&[l, r]| l == 10_000 && r == -10_000));
+
+    // 3. Both mode with Headset muted delivers PCM to Speakers only.
+    let cfg_spk_only = AudioConfig {
+        headset_muted: true,
+        ..cfg_both
+    };
+    let (spk, vr) = feed_mixed_both(cfg_spk_only, 4_000, 6_000);
+    assert!(spk.iter().any(|&[l, r]| l == 5_000 && r == -5_000));
+    assert!(vr.is_empty());
+}

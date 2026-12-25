@@ -458,6 +458,10 @@ impl HdaController {
     }
 
     fn stop_stream(&mut self) -> bool {
+        self.stop_dma(false)
+    }
+
+    fn stop_dma(&mut self, cancel_headset_clip: bool) -> bool {
         let sd = self.sd_out_base;
         let ctl = mmio_r32(sd, SD_CTL);
         mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
@@ -471,7 +475,9 @@ impl HdaController {
         }
         mmio_w8(sd, SD_STS, 0x1C);
         stream::RUNNING.store(false, Ordering::Release);
-        crate::vr_runtime::stop_host_pcm();
+        if cancel_headset_clip {
+            crate::vr_runtime::stop_host_pcm();
+        }
         OWNER.store(0, Ordering::Release);
         ASYNC_STOP_NS.store(0, Ordering::Release);
         true
@@ -479,7 +485,7 @@ impl HdaController {
 
     fn reset_and_start_stream(&mut self, total_bytes: usize) -> bool {
         let sd = self.sd_out_base;
-        if !self.stop_stream() {
+        if !self.stop_dma(false) {
             return false;
         }
 
@@ -593,16 +599,15 @@ impl HdaController {
         if !done {
             return Attempt::Failed;
         }
-        self.set_volume(crate::audio::amplifier_config());
         Attempt::Restored
     }
 
     /// Program the output amplifiers of all configured DACs.
     fn set_volume(&mut self, config: cranos_runtime::audio::AudioConfig) {
-        let vol = u32::from(config.volume_pct.min(100));
+        let vol = u32::from(config.effective_speakers_volume_pct());
         for i in 0..self.dac_amps.len() {
             let (nid, nsteps) = self.dac_amps[i];
-            let payload = if config.muted || vol == 0 {
+            let payload = if vol == 0 {
                 0x3B080u32 // Output Left+Right amp mute bit (bit 7)
             } else {
                 0x3B000u32 | (nsteps * vol / 100).min(0x7F)
@@ -943,17 +948,25 @@ pub fn set_hw_volume(config: cranos_runtime::audio::AudioConfig) {
 
 /// Stops local Intel HDA DMA playback without clearing CranVR headset audio state.
 pub fn stop_speakers_only() {
-    if let Some(c) = DEVICE.lock().as_ref().filter(|_| is_usable()) {
-        let ctl = mmio_r32(c.sd_out_base, SD_CTL);
-        mmio_w32(c.sd_out_base, SD_CTL, ctl & !(1 << 1));
-        stream::RUNNING.store(false, Ordering::Release);
+    if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
+        let _ = c.stop_dma(false);
+        unsafe { (c.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
     }
 }
 
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
     if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
-        c.stop_stream();
+        c.stop_dma(true);
+    } else {
+        crate::vr_runtime::stop_host_pcm();
+    }
+}
+
+fn stop_natural() {
+    ASYNC_STOP_NS.store(0, Ordering::Release);
+    if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
+        c.stop_dma(false);
     }
 }
 
@@ -975,6 +988,11 @@ pub fn suspend_for_s3() {
     pci::pci_disable_bus_master(bus, dev, func);
 }
 
+fn finish_restore(c: &mut HdaController) {
+    LOST.store(false, Ordering::Release);
+    c.set_volume(crate::audio::amplifier_config());
+}
+
 /// Restores the Intel HD Audio controller and codec verbs after ACPI S3 resume.
 pub fn resume_after_s3() -> bool {
     if !is_ready() {
@@ -983,7 +1001,7 @@ pub fn resume_after_s3() -> bool {
     if let Some(c) = DEVICE.lock().as_mut() {
         match c.restore() {
             Attempt::Restored => {
-                LOST.store(false, Ordering::Release);
+                finish_restore(c);
                 return true;
             }
             other => {
@@ -1031,7 +1049,7 @@ pub fn poll() {
         c.retry.tried(cpu::now_nanos(), attempt);
         if attempt == Attempt::Restored {
             RESTARTS.fetch_add(1, Ordering::AcqRel);
-            LOST.store(false, Ordering::Release);
+            finish_restore(c);
             kprintln!("[hda] Output restored");
         }
     }
@@ -1039,7 +1057,10 @@ pub fn poll() {
     if stop_at == 0 {
         stream::poll();
     } else if now >= stop_at {
-        stop();
+        stop_natural();
+        stream::poll();
+    } else {
+        stream::poll_headset_only();
     }
 }
 
@@ -1319,14 +1340,33 @@ impl Drop for Output {
     }
 }
 
+fn scale_s16le(src: &[u8], dst: &mut [u8], vol_pct: u8) {
+    if vol_pct >= 100 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    if vol_pct == 0 {
+        dst.fill(0);
+        return;
+    }
+    let vol = i32::from(vol_pct);
+    for (out, inp) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+        let s = i32::from(i16::from_le_bytes([inp[0], inp[1]]));
+        let scaled = ((s * vol) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        out.copy_from_slice(&scaled.to_le_bytes());
+    }
+}
+
 /// Play one clip on the selected outputs. A muted or lost output plays nothing.
 fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
-    let (to_speakers, to_headset) = crate::audio::effective_sinks();
+    let cfg = crate::audio::config();
+    let (to_speakers, to_headset) = cfg.sink_route(crate::vr_runtime::is_connected(), is_usable());
     let now = cpu::now_nanos();
     if to_speakers {
+        let spk_vol = cfg.effective_speakers_volume_pct();
         let mut device = DEVICE.lock();
         let c = device.as_mut().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
-        if !c.stop_stream() {
+        if !c.stop_dma(false) {
             return Err(OutputError::Timeout);
         }
         // The device sees only its own DMA allocation. A zero tail keeps the
@@ -1334,7 +1374,7 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
         unsafe {
             let dst = core::slice::from_raw_parts_mut(c.pcm_phys as *mut u8, PCM_BUF_BYTES);
             let (sound, tail) = dst.split_at_mut_checked(pcm.len()).ok_or(OutputError::Invalid)?;
-            sound.copy_from_slice(pcm);
+            scale_s16le(pcm, sound, spk_vol);
             tail.fill(0);
         }
         if !c.reset_and_start_stream(PCM_BUF_BYTES) {
@@ -1346,7 +1386,15 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
         ASYNC_STOP_NS.store(now + duration + 8_000_000, Ordering::Release);
     }
     if to_headset {
-        crate::vr_runtime::push_host_pcm_s16le(pcm, now);
+        let vr_vol = cfg.effective_headset_volume_pct();
+        if vr_vol >= 100 {
+            crate::vr_runtime::push_host_pcm_s16le(pcm, now);
+        } else if vr_vol > 0 {
+            let mut scaled = Vec::with_capacity(pcm.len());
+            scaled.resize(pcm.len(), 0);
+            scale_s16le(pcm, &mut scaled, vr_vol);
+            crate::vr_runtime::push_host_pcm_s16le(&scaled, now);
+        }
     }
     Ok(())
 }
@@ -1362,12 +1410,15 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
     if samples.len() < 2 || !audible() {
         return false;
     }
-    let gain = f32::from(crate::audio::config().volume_pct.min(100)) / 100.0;
     let count = samples.len().min(PCM_BUF_BYTES / 2) & !1usize;
     let mut pcm = Vec::with_capacity(count * 2);
     for &s in &samples[..count] {
-        let clamped = (s * gain).clamp(-1.0, 1.0);
+        let clamped = s.clamp(-1.0, 1.0);
         pcm.extend_from_slice(&((clamped * 32767.0) as i16).to_le_bytes());
+    }
+    if stream::RUNNING.load(Ordering::Acquire) {
+        let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
+        return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
     }
     clip(&pcm, 0).is_ok()
 }
@@ -1399,8 +1450,12 @@ fn play_event_async(ev: StepEvent) -> bool {
     if !audible() {
         return false;
     }
-    let vol = (f64::from(crate::audio::config().volume_pct.min(100)) / 100.0) * 0.70;
-    clip(&render_events(&[ev], vol).0, 0).is_ok()
+    let (pcm, _) = render_events(&[ev], 0.70);
+    if stream::RUNNING.load(Ordering::Acquire) {
+        let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
+        return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
+    }
+    clip(&pcm, 0).is_ok()
 }
 
 fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static str> {

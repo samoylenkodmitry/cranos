@@ -598,3 +598,58 @@ fn a_known_key_with_a_bad_value_is_an_error() {
     cfg.unknown.push("x".repeat(MAX_BYTES));
     assert_eq!(cfg.encode(), Err("the settings file is full"));
 }
+
+
+#[test]
+fn system_config_roundtrips_expanded_vr_presets_and_per_sink_audio() {
+    let mut cfg = SystemConfig::default();
+    let default_encoded = cfg.encode().unwrap();
+    let default_body = core::str::from_utf8(&default_encoded[12..]).unwrap();
+    assert!(!default_body.contains("speakers_volume_pct"));
+    assert!(!default_body.contains("headset_volume_pct"));
+
+    cfg.vr.stream = StreamPreferences {
+        scale_pct: 125,
+        refresh_hz: 80,
+        bitrate_mbps: Some(250),
+        preferred_codec: Codec::Hevc,
+        predict_poses: true,
+    };
+    cfg.audio.speakers_volume_pct = 75;
+    cfg.audio.speakers_muted = false;
+    cfg.audio.headset_volume_pct = 40;
+    cfg.audio.headset_muted = true;
+    cfg.audio.output_sink = cranos_runtime::audio::OutputSink::Both;
+
+    let enc = cfg.encode().unwrap();
+    let dec = SystemConfig::decode(&enc).unwrap();
+    assert_eq!(dec, cfg);
+
+    cfg.vr.stream.scale_pct = 50;
+    cfg.vr.stream.bitrate_mbps = Some(300);
+    assert_eq!(SystemConfig::decode(&cfg.encode().unwrap()).unwrap(), cfg);
+
+    let mut bad_spk = cfg.clone();
+    bad_spk.audio.speakers_volume_pct = 101;
+    assert_eq!(bad_spk.encode(), Err("audio volume_pct must be 0..=100"));
+    assert_eq!(
+        SystemConfig::decode(&file("audio.speakers_volume_pct=101\n")),
+        Err("audio volume_pct must be 0..=100")
+    );
+    assert_eq!(
+        SystemConfig::decode(&file("audio.speakers_volume_pct=loud\n")),
+        Err("invalid audio.speakers_volume_pct")
+    );
+
+    let mut bad_vr = cfg.clone();
+    bad_vr.audio.headset_volume_pct = 120;
+    assert_eq!(bad_vr.encode(), Err("audio volume_pct must be 0..=100"));
+    assert_eq!(
+        SystemConfig::decode(&file("audio.headset_volume_pct=120\n")),
+        Err("audio volume_pct must be 0..=100")
+    );
+    assert_eq!(
+        SystemConfig::decode(&file("audio.headset_volume_pct=loud\n")),
+        Err("invalid audio.headset_volume_pct")
+    );
+}

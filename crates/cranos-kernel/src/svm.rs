@@ -5608,6 +5608,10 @@ pub async fn run_installed_with_handoff_mode(
     let room = crate::guest_room::claim(id.instance, need, &[copy], !hidden).await?;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
+    } else if target.vrbus {
+        // Auto-started `/mnt/vr_audio --speakers` streams container PCM into the Audio Hub even
+        // when the desktop `+audio` toggle wasn't explicitly added to a VR entry.
+        crate::hda::stream::Guest::open(id)
     } else {
         None
     };

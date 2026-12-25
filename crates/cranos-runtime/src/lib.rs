@@ -129,6 +129,7 @@ pub mod scheduler;
 pub mod sealed;
 pub mod serial_fifo;
 pub mod service;
+pub mod service_ipc;
 pub mod service_log;
 pub mod session_end;
 pub mod silence;

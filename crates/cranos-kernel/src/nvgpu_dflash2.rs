@@ -166,7 +166,7 @@ impl Drop for DFlash2DiskLoader {
     }
 }
 
-/// Incremental GPU uploader for [`NvGpuDFlash2`] (5 layers, stepped 1 layer per pass).
+/// Incremental GPU uploader for [`NvGpuDFlash2`] (5 layers, stepped non-blockingly).
 pub(crate) struct DFlash2UploadJob {
     filename: String,
     model: Option<DFlash2Model<'static>>,
@@ -175,11 +175,16 @@ pub(crate) struct DFlash2UploadJob {
     before_mib: u64,
     max_seq_len: usize,
     win_cap: usize,
+    w_bytes: u64,
     kv_layer_bytes: u64,
     kv_total: u64,
+    scr_bytes: u64,
+    graph_bytes: usize,
     kv_slab_va: u64,
-    w_slab: VramSlab,
-    scr: VramSlab,
+    w_slab: Option<VramSlab>,
+    scr: Option<VramSlab>,
+    graph_sys: Option<GpuSysBuf>,
+    sys: Option<GpuSysBuf>,
     k: DfKernels,
     lm_head: DenseMat,
     logits_va: u64,
@@ -190,6 +195,8 @@ pub(crate) struct DFlash2UploadJob {
     output_norm: u64,
     selector_hidden: DenseMat,
     layers: Vec<DfLayerGpu>,
+    alloc_step: u8,
+    alloc_waiting: bool,
     next_layer: usize,
     kv_zero_off: usize,
     base_uploaded: bool,
@@ -320,10 +327,6 @@ impl DFlash2UploadJob {
         let graph_cap = MAX_BLOCK * ((4 + 2 * n_layers) + (8 + 15 * n_layers));
         let graph_bytes = graph_cap * SLOT_STRIDE;
         let scr_bytes = (2 << 20).max(((1 << 20) + graph_bytes as u64 + 0x1F_FFFF) & !0x1F_FFFF);
-        let w_slab = VramSlab::new(st, w_bytes).ok()?;
-        let (kv_slab_va, _) = st.alloc_vram_mapped(kv_total, 2 << 20).ok()?;
-        let scr = VramSlab::new(st, scr_bytes).ok()?;
-        st.flush_tlb();
         let zero_dm = DenseMat { qs: 0, ds: 0, is_q4: false };
         Some(Self {
             filename,
@@ -333,11 +336,16 @@ impl DFlash2UploadJob {
             before_mib,
             max_seq_len,
             win_cap,
+            w_bytes,
             kv_layer_bytes,
             kv_total,
-            kv_slab_va,
-            w_slab,
-            scr,
+            scr_bytes,
+            graph_bytes,
+            kv_slab_va: 0,
+            w_slab: None,
+            scr: None,
+            graph_sys: None,
+            sys: None,
             k,
             lm_head,
             logits_va,
@@ -348,10 +356,16 @@ impl DFlash2UploadJob {
             output_norm: 0,
             selector_hidden: zero_dm,
             layers: Vec::with_capacity(n_layers),
+            alloc_step: 0,
+            alloc_waiting: false,
             next_layer: 0,
             kv_zero_off: 0,
             base_uploaded: false,
         })
+    }
+
+    pub(crate) fn is_waiting_card_rpc(&self) -> bool {
+        self.alloc_waiting
     }
 
     /// Advances DFlash2 upload by one bounded step. Returns `Some(Ok(df))` on finish,
@@ -364,6 +378,48 @@ impl DFlash2UploadJob {
         budget_ns: u64,
     ) -> Option<Result<NvGpuDFlash2, String>> {
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
+        while self.alloc_step < 5 {
+            match self.alloc_step {
+                0 => {
+                    let sz = (self.w_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                    match st.step_vram_slab(&mut self.alloc_waiting, sz, 2 << 20) {
+                        Ok(Some((va, _))) => self.w_slab = Some(VramSlab::from_base(va, sz)),
+                        Ok(None) => return None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                1 => match st.step_vram_slab(&mut self.alloc_waiting, self.kv_total, 2 << 20) {
+                    Ok(Some((va, _))) => self.kv_slab_va = va,
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e)),
+                },
+                2 => {
+                    let sz = (self.scr_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                    match st.step_vram_slab(&mut self.alloc_waiting, sz, 2 << 20) {
+                        Ok(Some((va, _))) => self.scr = Some(VramSlab::from_base(va, sz)),
+                        Ok(None) => return None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                3 => match st.step_sys_buf(&mut self.alloc_waiting, self.graph_bytes as u64, 4096) {
+                    Ok(Some(buf)) => self.graph_sys = Some(buf),
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e)),
+                },
+                _ => match st.step_sys_buf(&mut self.alloc_waiting, 81920, 4096) {
+                    Ok(Some(buf)) => {
+                        self.sys = Some(buf);
+                        st.flush_tlb();
+                    }
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e)),
+                },
+            }
+            self.alloc_step += 1;
+            if cpu::now_nanos() >= deadline {
+                return None;
+            }
+        }
         if self.kv_zero_off < self.kv_total as usize {
             while self.kv_zero_off < self.kv_total as usize && cpu::now_nanos() < deadline {
                 let take = (self.kv_total as usize - self.kv_zero_off).min(8 << 20);
@@ -376,6 +432,7 @@ impl DFlash2UploadJob {
         }
         if !self.base_uploaded {
             let model = self.model.as_ref().expect("dflash2 model missing");
+            let w_slab = self.w_slab.as_mut().expect("dflash2 w_slab missing");
             let c = &model.config;
             let rope_half = c.rope_dim / 2;
             let rope_elems = self.max_seq_len * rope_half;
@@ -396,13 +453,13 @@ impl DFlash2UploadJob {
                 }
             }
             let res: Result<(), String> = (|| {
-                self.cos_va = upload_f32(st, &mut self.w_slab, &cos_tbl)?;
-                self.sin_va = upload_f32(st, &mut self.w_slab, &sin_tbl)?;
-                self.fc = upload_dense_mat(st, &mut self.w_slab, as_q4(model.fc), self.df_q4, stg)?;
-                self.enc_output_norm = upload_f32(st, &mut self.w_slab, model.enc_output_norm)?;
-                self.output_norm = upload_f32(st, &mut self.w_slab, model.output_norm)?;
+                self.cos_va = upload_f32(st, w_slab, &cos_tbl)?;
+                self.sin_va = upload_f32(st, w_slab, &sin_tbl)?;
+                self.fc = upload_dense_mat(st, w_slab, as_q4(model.fc), self.df_q4, stg)?;
+                self.enc_output_norm = upload_f32(st, w_slab, model.enc_output_norm)?;
+                self.output_norm = upload_f32(st, w_slab, model.output_norm)?;
                 self.selector_hidden =
-                    upload_dense_mat(st, &mut self.w_slab, as_q4(model.selector_hidden), false, stg)?;
+                    upload_dense_mat(st, w_slab, as_q4(model.selector_hidden), false, stg)?;
                 Ok(())
             })();
             if let Err(e) = res {
@@ -415,46 +472,47 @@ impl DFlash2UploadJob {
         if self.next_layer < n_layers {
             let il = self.next_layer;
             let model = self.model.as_ref().expect("dflash2 model missing");
+            let w_slab = self.w_slab.as_mut().expect("dflash2 w_slab missing");
             let l = &model.layers[il];
             let kb = self.kv_slab_va + (il as u64) * 2 * self.kv_layer_bytes;
             let layer: Result<DfLayerGpu, String> = (|| {
                 Ok(DfLayerGpu {
-                    attn_norm: upload_f32(st, &mut self.w_slab, l.attn_norm)?,
-                    attn_conv_base: upload_f32(st, &mut self.w_slab, l.attn_conv_base)?,
+                    attn_norm: upload_f32(st, w_slab, l.attn_norm)?,
+                    attn_conv_base: upload_f32(st, w_slab, l.attn_conv_base)?,
                     attn_conv_proj: upload_dense_mat(
                         st,
-                        &mut self.w_slab,
+                        w_slab,
                         as_q4(l.attn_conv_proj),
                         false,
                         stg,
                     )?,
                     wqkv: upload_dense_group(
                         st,
-                        &mut self.w_slab,
+                        w_slab,
                         &[as_q4(l.wk), as_q4(l.wv), as_q4(l.wq)],
                         self.df_q4,
                         stg,
                     )?,
-                    wo: upload_dense_mat(st, &mut self.w_slab, as_q4(l.wo), self.df_q4, stg)?,
-                    q_norm: upload_f32(st, &mut self.w_slab, l.q_norm)?,
-                    k_norm: upload_f32(st, &mut self.w_slab, l.k_norm)?,
-                    ffn_norm: upload_f32(st, &mut self.w_slab, l.ffn_norm)?,
-                    ffn_conv_base: upload_f32(st, &mut self.w_slab, l.ffn_conv_base)?,
+                    wo: upload_dense_mat(st, w_slab, as_q4(l.wo), self.df_q4, stg)?,
+                    q_norm: upload_f32(st, w_slab, l.q_norm)?,
+                    k_norm: upload_f32(st, w_slab, l.k_norm)?,
+                    ffn_norm: upload_f32(st, w_slab, l.ffn_norm)?,
+                    ffn_conv_base: upload_f32(st, w_slab, l.ffn_conv_base)?,
                     ffn_conv_proj: upload_dense_mat(
                         st,
-                        &mut self.w_slab,
+                        w_slab,
                         as_q4(l.ffn_conv_proj),
                         false,
                         stg,
                     )?,
                     ffn_gu: upload_dense_group(
                         st,
-                        &mut self.w_slab,
+                        w_slab,
                         &[as_q4(l.ffn_gate), as_q4(l.ffn_up)],
                         self.df_q4,
                         stg,
                     )?,
-                    ffn_down: upload_dense_mat(st, &mut self.w_slab, as_q4(l.ffn_down), self.df_q4, stg)?,
+                    ffn_down: upload_dense_mat(st, w_slab, as_q4(l.ffn_down), self.df_q4, stg)?,
                     kc_ring: kb,
                     vc_ring: kb + self.kv_layer_bytes,
                 })
@@ -476,6 +534,18 @@ impl DFlash2UploadJob {
             .model
             .take()
             .ok_or_else(|| String::from("dflash2 model missing in finish"))?;
+        let mut scr = self
+            .scr
+            .take()
+            .ok_or_else(|| String::from("dflash2 scr slab missing in finish"))?;
+        let graph_sys = self
+            .graph_sys
+            .take()
+            .ok_or_else(|| String::from("dflash2 graph_sys missing in finish"))?;
+        let sys = self
+            .sys
+            .take()
+            .ok_or_else(|| String::from("dflash2 sys missing in finish"))?;
         let c = &dm.config;
         let dim = c.embed_dim;
         let ff = c.ff_dim;
@@ -486,23 +556,20 @@ impl DFlash2UploadJob {
         let graph_cap = MAX_BLOCK * (inj_cap + dft_cap);
         let graph_bytes = graph_cap * SLOT_STRIDE;
 
-        let hid_a = self.scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
-        let norm_va = self.scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
-        let conv_va = self.scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
-        let dyn_va = self.scr.alloc((MAX_BLOCK * 512 * 4) as u64, 256)?;
-        let qkv_va = self.scr.alloc((MAX_BLOCK * 2560 * 4) as u64, 256)?;
-        let ffn_gu_va = self.scr.alloc((MAX_BLOCK * 2 * ff * 4) as u64, 256)?;
+        let hid_a = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
+        let norm_va = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
+        let conv_va = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
+        let dyn_va = scr.alloc((MAX_BLOCK * 512 * 4) as u64, 256)?;
+        let qkv_va = scr.alloc((MAX_BLOCK * 2560 * 4) as u64, 256)?;
+        let ffn_gu_va = scr.alloc((MAX_BLOCK * 2 * ff * 4) as u64, 256)?;
         let max_cols = enc_dim.max(ff).max(dim);
-        let act_qs = self.scr.alloc((MAX_BLOCK * max_cols) as u64, 256)?;
-        let act_ds = self.scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
-        let act_dsum = self.scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
-        let part_ids_va = self.scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
+        let act_qs = scr.alloc((MAX_BLOCK * max_cols) as u64, 256)?;
+        let act_ds = scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
+        let act_dsum = scr.alloc(((MAX_BLOCK * max_cols / 32) * 4) as u64, 256)?;
+        let part_ids_va = scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
         let part_vals_va =
-            self.scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
-        let graph_vram_va = self.scr.alloc(graph_bytes as u64, 256)?;
-        let graph_sys = st.alloc_sys_buf(graph_bytes as u64, 4096)?;
-
-        let sys = st.alloc_sys_buf(81920, 4096)?;
+            scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
+        let graph_vram_va = scr.alloc(graph_bytes as u64, 256)?;
         let emb_sys = sys.slice(0, 65536);
         let gates_sys = sys.slice(65536, 8192);
         let cand_ids_sys = sys.slice(73728, 2048);

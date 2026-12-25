@@ -487,14 +487,12 @@ pub(crate) struct VramSlab {
 }
 
 impl VramSlab {
-    pub(crate) fn new(st: &mut ComputeState, bytes: u64) -> Result<Self, String> {
-        let sz = (bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-        let (base, _) = st.alloc_vram_mapped(sz, 2 << 20)?;
-        Ok(Self {
+    pub(crate) fn from_base(base: u64, size: u64) -> Self {
+        Self {
             base,
             cur: base,
-            end: base + sz,
-        })
+            end: base + size,
+        }
     }
 
     pub(crate) fn alloc(&mut self, bytes: u64, align: u64) -> Result<u64, String> {
@@ -1557,6 +1555,16 @@ pub fn unload_active() {
     }
 }
 
+/// Detaches any active hybrid Qwen4 handle without issuing blocking arena-reset RPCs so the
+/// upcoming upload job's non-blocking `ResetArena` step reclaims old slabs while keeping any
+/// freshly mapped shared `ReadWindow`.
+pub(crate) fn clear_active_for_reupload() {
+    ACTIVE_FLAG.store(false, Ordering::Release);
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take();
+    }
+}
+
 pub fn reset_state() {
     if let Some(m) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() } {
         m.token_history.clear();
@@ -2496,9 +2504,45 @@ struct Q4LayerPartial {
     mixer: Option<MixerGpu>,
 }
 
+struct Q4SlabAlloc {
+    step: u8,
+    waiting: bool,
+    w_bytes: u64,
+    state_ssm_bytes: u64,
+    state_conv_bytes: u64,
+    state_ple_bytes: u64,
+    state_total: usize,
+    kv_layer_bytes: u64,
+    kv_total: u64,
+    act_cap: u64,
+    graph_cap: usize,
+    graph_bytes_cap: u64,
+    moe_qmd_bytes: u64,
+    ts_cap: usize,
+    commit_cap: usize,
+    commit_bytes_cap: u64,
+    need_q4_stage: bool,
+    chunk_blocks: usize,
+    arena_gpu_va: u64,
+    w_slab: Option<VramSlab>,
+    state_slab_va: u64,
+    kv_slab_va: u64,
+    act_slab: Option<VramSlab>,
+    all_g_sys: Option<GpuSysBuf>,
+    all_m_sys: Option<GpuSysBuf>,
+    ts_sys: Option<GpuSysBuf>,
+    commit_sys: Option<GpuSysBuf>,
+    sys: Option<GpuSysBuf>,
+    stage_vram_mark: u64,
+    raw_va: u64,
+    q8_qs_va: u64,
+    q8_ds_va: u64,
+}
+
 enum Q4UploadStage {
+    ResetArena,
     UploadKernels { addrs: Vec<u64> },
-    AllocSlabs,
+    AllocSlabs(Box<Q4SlabAlloc>),
     ZeroState { off: usize },
     ZeroKv { off: usize },
     UploadBase,
@@ -2564,6 +2608,8 @@ pub struct Qwen4UploadJob {
     dflash: Option<NvGpuDFlash2>,
     cache: Option<ExpertVramCache>,
     stage: Q4UploadStage,
+    waiting_card_rpc: bool,
+    boosted: bool,
     allocated: bool,
     finished: bool,
 }
@@ -2580,10 +2626,6 @@ impl Qwen4UploadJob {
         } else {
             mem::model_arena_cap_range()
         };
-        nvgpu_exec::with_compute(|st| {
-            st.reset_model_arena();
-            Ok(())
-        })?;
         Ok(Some(Self {
             t0: cpu::now_nanos(),
             cfg,
@@ -2596,17 +2638,26 @@ impl Qwen4UploadJob {
             lgpus: Vec::with_capacity(m.config.n_layers),
             dflash: None,
             cache: None,
-            stage: Q4UploadStage::UploadKernels { addrs: Vec::with_capacity(Q4Kernels::BLOBS.len()) },
-            allocated: true,
+            stage: Q4UploadStage::ResetArena,
+            waiting_card_rpc: false,
+            boosted: false,
+            allocated: false,
             finished: false,
         }))
+    }
+
+    /// True while awaiting an asynchronous GPU-service `CardTake`/`CardGive` RPC reply.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        self.waiting_card_rpc
     }
 
     pub fn progress(&self) -> (usize, usize) {
         let total = self.n_layers + 6;
         let done = match &self.stage {
-            Q4UploadStage::UploadKernels { .. } => 0,
-            Q4UploadStage::AllocSlabs | Q4UploadStage::ZeroState { .. } | Q4UploadStage::ZeroKv { .. } => 1,
+            Q4UploadStage::ResetArena | Q4UploadStage::UploadKernels { .. } => 0,
+            Q4UploadStage::AllocSlabs(_)
+            | Q4UploadStage::ZeroState { .. }
+            | Q4UploadStage::ZeroKv { .. } => 1,
             Q4UploadStage::UploadBase | Q4UploadStage::UploadLmHead { .. } => 2,
             Q4UploadStage::UploadLayer { li, .. } => 2 + *li,
             Q4UploadStage::DFlash2Disk(_) | Q4UploadStage::DFlash2Start | Q4UploadStage::DFlash2Upload(_) => {
@@ -2620,6 +2671,7 @@ impl Qwen4UploadJob {
     }
 
     pub fn step(&mut self, m: &Qwen4ExpModel<'_>, budget_ns: u64) -> Result<UploadStep, String> {
+        self.waiting_card_rpc = false;
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
         // Handle async NVMe streaming of DFlash2 outside `nvgpu_exec::with_compute` so the GPU isn't locked.
         if let Q4UploadStage::DFlash2Disk(loader) = &mut self.stage {
@@ -2631,14 +2683,30 @@ impl Qwen4UploadJob {
         }
 
         let res: Result<Option<NvGpuQwen4>, String> = nvgpu_exec::with_compute(|st| {
+            if self.boosted {
+                st.set_perf_boost(true);
+            }
             loop {
                 match core::mem::replace(&mut self.stage, Q4UploadStage::Done) {
                     Q4UploadStage::Done => return Ok(None),
+                    Q4UploadStage::ResetArena => {
+                        if !st.step_reset_model_arena(true)? {
+                            self.waiting_card_rpc = true;
+                            self.stage = Q4UploadStage::ResetArena;
+                            return Ok(None);
+                        }
+                        st.set_perf_boost(true);
+                        self.boosted = true;
+                        self.stage = Q4UploadStage::UploadKernels {
+                            addrs: Vec::with_capacity(Q4Kernels::BLOBS.len()),
+                        };
+                    }
                     Q4UploadStage::UploadKernels { mut addrs } => {
                         match Q4Kernels::upload_step(st, &mut addrs, deadline)? {
                             Some(q4k) => {
                                 self.q4k = Some(q4k);
-                                self.stage = Q4UploadStage::AllocSlabs;
+                                let alloc = self.prepare_slab_alloc(st, m)?;
+                                self.stage = Q4UploadStage::AllocSlabs(Box::new(alloc));
                             }
                             None => {
                                 self.stage = Q4UploadStage::UploadKernels { addrs };
@@ -2646,10 +2714,18 @@ impl Qwen4UploadJob {
                             }
                         }
                     }
-                    Q4UploadStage::AllocSlabs => {
-                        let slabs = self.alloc_slabs(st, m)?;
-                        self.slabs = Some(slabs);
-                        self.stage = Q4UploadStage::ZeroState { off: 0 };
+                    Q4UploadStage::AllocSlabs(mut alloc) => {
+                        match self.step_alloc_slabs(st, m, &mut alloc, deadline)? {
+                            Some(slabs) => {
+                                self.slabs = Some(slabs);
+                                self.stage = Q4UploadStage::ZeroState { off: 0 };
+                            }
+                            None => {
+                                self.waiting_card_rpc = alloc.waiting;
+                                self.stage = Q4UploadStage::AllocSlabs(alloc);
+                                return Ok(None);
+                            }
+                        }
                     }
                     Q4UploadStage::ZeroState { mut off } => {
                         let slabs = self.slabs.as_ref().expect("q4 slabs missing");
@@ -2943,6 +3019,7 @@ impl Qwen4UploadJob {
                         let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
                         match job.step(st, m, stg, rem) {
                             None => {
+                                self.waiting_card_rpc = job.is_waiting_card_rpc();
                                 self.stage = Q4UploadStage::DFlash2Upload(job);
                                 return Ok(None);
                             }
@@ -2983,6 +3060,7 @@ impl Qwen4UploadJob {
                         let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
                         match cache_job.step(st, m, rem)? {
                             None => {
+                                self.waiting_card_rpc = cache_job.is_waiting_card_rpc();
                                 self.stage = Q4UploadStage::CacheBuild(cache_job);
                                 return Ok(None);
                             }
@@ -3004,6 +3082,8 @@ impl Qwen4UploadJob {
                     }
                     Q4UploadStage::Finish => {
                         let eng = self.finish_engine(st, m)?;
+                        st.set_perf_boost(false);
+                        self.boosted = false;
                         self.stage = Q4UploadStage::Done;
                         return Ok(Some(eng));
                     }
@@ -3034,33 +3114,45 @@ impl Qwen4UploadJob {
         }
     }
 
-    fn alloc_slabs(&mut self, st: &mut ComputeState, m: &Qwen4ExpModel<'_>) -> Result<Q4Slabs, String> {
+    fn prepare_slab_alloc(
+        &mut self,
+        st: &mut ComputeState,
+        m: &Qwen4ExpModel<'_>,
+    ) -> Result<Q4SlabAlloc, String> {
         let dense_q4 = self.cfg.dense_q4;
-        let q4k = self.q4k.expect("q4k uploaded before alloc_slabs");
         let c = &m.config;
-        let dim = c.embed_dim;
         let hc_dim = c.hc_dim;
-        let vocab = c.vocab_size;
         let max_seq = c.max_seq_len;
         let kpool = c.idx_kpool.max(1);
         let max_pools = (max_seq / kpool).max(1);
-        let sel_stride = c.idx_top_k + kpool + 4;
 
         let arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
-            match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap as u64) {
-                Ok(va) => {
-                    kprintln!(
-                        "[nvgpu-qwen4] mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
-                        self.arena_cap >> 20,
-                        self.arena_pa,
-                        va
-                    );
+            if let Some(va) = st.weights_window_va(self.arena_pa, self.arena_cap as u64) {
+                kprintln!(
+                    "[nvgpu-qwen4] using mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
+                    self.arena_cap >> 20,
+                    self.arena_pa,
                     va
+                );
+                va
+            } else if st.is_native() {
+                match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap as u64) {
+                    Ok(va) => {
+                        kprintln!(
+                            "[nvgpu-qwen4] mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
+                            self.arena_cap >> 20,
+                            self.arena_pa,
+                            va
+                        );
+                        va
+                    }
+                    Err(e) => {
+                        kprintln!("[nvgpu-qwen4] host arena map skipped ({}); using staged DMA", e);
+                        0
+                    }
                 }
-                Err(e) => {
-                    kprintln!("[nvgpu-qwen4] host arena map skipped ({}); using staged DMA", e);
-                    0
-                }
+            } else {
+                0
             }
         } else {
             0
@@ -3152,10 +3244,184 @@ impl Qwen4UploadJob {
             st.vram_free_mib()
         );
 
-        let w_slab = VramSlab::new(st, w_bytes)?;
-        let (state_slab_va, _) = st.alloc_vram_mapped(state_total as u64, 2 << 20)?;
-        let (kv_slab_va, _) = st.alloc_vram_mapped(kv_total, 2 << 20)?;
-        let mut act = VramSlab::new(st, act_cap)?;
+        let graph_cap = 1200usize;
+        let graph_bytes_cap = (graph_cap * SLOT_STRIDE) as u64;
+        let moe_qmd_bytes = (c.n_layers * 4 * SLOT_STRIDE) as u64;
+        let ts_cap = graph_cap + c.n_layers * 4;
+        let commit_cap = 80usize;
+        let commit_bytes_cap = (commit_cap * SLOT_STRIDE) as u64;
+        let need_q4_stage = dense_q4 || (self.cfg.dflash_enabled && self.cfg.dflash_q4);
+        let chunk_blocks = ((st.stage_bytes.min(4 << 20)) / 34) & !3;
+
+        Ok(Q4SlabAlloc {
+            step: 0,
+            waiting: false,
+            w_bytes,
+            state_ssm_bytes,
+            state_conv_bytes,
+            state_ple_bytes,
+            state_total,
+            kv_layer_bytes,
+            kv_total,
+            act_cap,
+            graph_cap,
+            graph_bytes_cap,
+            moe_qmd_bytes,
+            ts_cap,
+            commit_cap,
+            commit_bytes_cap,
+            need_q4_stage,
+            chunk_blocks,
+            arena_gpu_va,
+            w_slab: None,
+            state_slab_va: 0,
+            kv_slab_va: 0,
+            act_slab: None,
+            all_g_sys: None,
+            all_m_sys: None,
+            ts_sys: None,
+            commit_sys: None,
+            sys: None,
+            stage_vram_mark: 0,
+            raw_va: 0,
+            q8_qs_va: 0,
+            q8_ds_va: 0,
+        })
+    }
+
+    fn step_alloc_slabs(
+        &mut self,
+        st: &mut ComputeState,
+        m: &Qwen4ExpModel<'_>,
+        a: &mut Q4SlabAlloc,
+        deadline: u64,
+    ) -> Result<Option<Q4Slabs>, String> {
+        let total_steps = if a.need_q4_stage { 12u8 } else { 10u8 };
+        while a.step < total_steps {
+            match a.step {
+                0 => {
+                    let sz = (a.w_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                    let Some((va, _)) = st.step_vram_slab(&mut a.waiting, sz, 2 << 20)? else {
+                        return Ok(None);
+                    };
+                    self.allocated = true;
+                    a.w_slab = Some(VramSlab::from_base(va, sz));
+                }
+                1 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, a.state_total as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.state_slab_va = va;
+                }
+                2 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, a.kv_total, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.kv_slab_va = va;
+                }
+                3 => {
+                    let sz = (a.act_cap + (2 << 20) - 1) & !((2 << 20) - 1);
+                    let Some((va, _)) = st.step_vram_slab(&mut a.waiting, sz, 2 << 20)? else {
+                        return Ok(None);
+                    };
+                    a.act_slab = Some(VramSlab::from_base(va, sz));
+                }
+                4 => {
+                    let Some(buf) = st.step_sys_buf(
+                        &mut a.waiting,
+                        a.graph_bytes_cap * GRAPH_CACHE_SLOTS as u64,
+                        4096,
+                    )? else {
+                        return Ok(None);
+                    };
+                    a.all_g_sys = Some(buf);
+                }
+                5 => {
+                    let Some(buf) = st.step_sys_buf(
+                        &mut a.waiting,
+                        a.moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64,
+                        4096,
+                    )? else {
+                        return Ok(None);
+                    };
+                    a.all_m_sys = Some(buf);
+                }
+                6 => {
+                    let Some(buf) =
+                        st.step_sys_buf(&mut a.waiting, (a.ts_cap * 16) as u64, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.ts_sys = Some(buf);
+                }
+                7 => {
+                    let Some(buf) =
+                        st.step_sys_buf(&mut a.waiting, a.commit_bytes_cap, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.commit_sys = Some(buf);
+                }
+                8 => {
+                    let Some(buf) = st.step_sys_buf(&mut a.waiting, 294_912, 4096)? else {
+                        return Ok(None);
+                    };
+                    a.sys = Some(buf);
+                    a.stage_vram_mark = st.vram_cursor();
+                }
+                9 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 34) as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.raw_va = va;
+                }
+                10 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 32) as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.q8_qs_va = va;
+                }
+                _ => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 2) as u64, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.q8_ds_va = va;
+                }
+            }
+            a.step += 1;
+            if cpu::now_nanos() >= deadline {
+                return Ok(None);
+            }
+        }
+
+        let dense_q4 = self.cfg.dense_q4;
+        let q4k = self.q4k.expect("q4k uploaded before alloc_slabs");
+        let c = &m.config;
+        let dim = c.embed_dim;
+        let hc_dim = c.hc_dim;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+        let sel_stride = c.idx_top_k + kpool + 4;
+
+        let w_slab = a.w_slab.take().expect("q4 w_slab missing");
+        let mut act = a.act_slab.take().expect("q4 act_slab missing");
+        let all_g_sys = a.all_g_sys.take().expect("q4 all_g_sys missing");
+        let all_m_sys = a.all_m_sys.take().expect("q4 all_m_sys missing");
+        let ts_sys = a.ts_sys.take().expect("q4 ts_sys missing");
+        let commit_sys = a.commit_sys.take().expect("q4 commit_sys missing");
+        let sys = a.sys.take().expect("q4 sys missing");
 
         let res_hc = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
         let hc_xn = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
@@ -3198,20 +3464,15 @@ impl Qwen4UploadJob {
         let tap_va = act.alloc((MAX_BATCH * 5 * dim * 4) as u64, 256)?;
         let logits = act.alloc((MAX_BATCH * vocab * 4) as u64, 256)?;
 
-        let graph_cap = 1200usize;
-        let graph_bytes_cap = (graph_cap * SLOT_STRIDE) as u64;
-        let moe_qmd_bytes = (c.n_layers * 4 * SLOT_STRIDE) as u64;
-        let all_g_sys = st.alloc_sys_buf(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 4096)?;
-        let all_g_vram_va = act.alloc(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 256)?;
-        let all_m_sys = st.alloc_sys_buf(moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64, 4096)?;
+        let all_g_vram_va = act.alloc(a.graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 256)?;
         let mut graphs = Vec::with_capacity(GRAPH_CACHE_SLOTS);
         for s in 0..GRAPH_CACHE_SLOTS {
-            let goff = (graph_bytes_cap as usize) * s;
-            let moff = (moe_qmd_bytes as usize) * s;
+            let goff = (a.graph_bytes_cap as usize) * s;
+            let moff = (a.moe_qmd_bytes as usize) * s;
             graphs.push(CachedGraph {
                 vram_va: all_g_vram_va + goff as u64,
-                sys: all_g_sys.slice(goff, graph_bytes_cap as usize),
-                moe_sys: all_m_sys.slice(moff, moe_qmd_bytes as usize),
+                sys: all_g_sys.slice(goff, a.graph_bytes_cap as usize),
+                moe_sys: all_m_sys.slice(moff, a.moe_qmd_bytes as usize),
                 btok: 0,
                 commit: false,
                 head: HeadMode::None,
@@ -3229,15 +3490,8 @@ impl Qwen4UploadJob {
                 moe_names: Vec::new(),
             });
         }
-        let ts_cap = graph_cap + c.n_layers * 4;
-        let ts_sys = st.alloc_sys_buf((ts_cap * 16) as u64, 4096)?;
+        let commit_vram_va = act.alloc(a.commit_bytes_cap, 256)?;
 
-        let commit_cap = 80usize;
-        let commit_bytes_cap = (commit_cap * SLOT_STRIDE) as u64;
-        let commit_sys = st.alloc_sys_buf(commit_bytes_cap, 4096)?;
-        let commit_vram_va = act.alloc(commit_bytes_cap, 256)?;
-
-        let sys = st.alloc_sys_buf(294_912, 4096)?;
         let emb_sys = sys.slice(0, 65_536);
         let ple_sys = sys.slice(65_536, 65_536);
         let cur_sys = sys.slice(131_072, 65_536);
@@ -3255,43 +3509,32 @@ impl Qwen4UploadJob {
         let argmax_sys_va = argmax_sys.gpu_va();
         let exp_desc_sys_va = exp_desc_sys.gpu_va();
 
-        let stage_vram_mark = st.vram_cursor();
-        let need_q4_stage = dense_q4 || (self.cfg.dflash_enabled && self.cfg.dflash_q4);
-        let chunk_blocks = ((st.stage_bytes.min(4 << 20)) / 34) & !3;
-        let (raw_va, _) = st.alloc_vram_mapped((chunk_blocks * 34) as u64, 2 << 20)?;
-        let (q8_qs_va, q8_ds_va) = if need_q4_stage {
-            let (q, _) = st.alloc_vram_mapped((chunk_blocks * 32) as u64, 2 << 20)?;
-            let (d, _) = st.alloc_vram_mapped((chunk_blocks * 2) as u64, 4096)?;
-            (q, d)
-        } else {
-            (0, 0)
-        };
         st.flush_tlb();
 
         let stg = UploadStage {
-            raw_va,
-            q8_qs_va,
-            q8_ds_va,
-            chunk_blocks,
+            raw_va: a.raw_va,
+            q8_qs_va: a.q8_qs_va,
+            q8_ds_va: a.q8_ds_va,
+            chunk_blocks: a.chunk_blocks,
             repack_q4_prog: q4k.repack_q4,
             arena_pa: self.arena_pa,
             arena_cap: self.arena_cap as u64,
-            arena_gpu_va,
+            arena_gpu_va: a.arena_gpu_va,
             row_f32: Vec::with_capacity(hc_dim),
             q8_buf: Vec::new(),
         };
 
-        let conv_base = state_slab_va + state_ssm_bytes;
-        let ple_hist = conv_base + state_conv_bytes;
-        let idx_acc_base = ple_hist + state_ple_bytes;
+        let conv_base = a.state_slab_va + a.state_ssm_bytes;
+        let ple_hist = conv_base + a.state_conv_bytes;
+        let idx_acc_base = ple_hist + a.state_ple_bytes;
 
-        Ok(Q4Slabs {
+        Ok(Some(Q4Slabs {
             w_slab,
-            state_slab_va,
-            state_total,
-            kv_slab_va,
-            kv_total,
-            kv_layer_bytes,
+            state_slab_va: a.state_slab_va,
+            state_total: a.state_total,
+            kv_slab_va: a.kv_slab_va,
+            kv_total: a.kv_total,
+            kv_layer_bytes: a.kv_layer_bytes,
             conv_base,
             idx_acc_base,
             gdn_save_qkvz_base,
@@ -3302,7 +3545,7 @@ impl Qwen4UploadJob {
             gdn_ba_stride,
             idx_save_k_base,
             idx_k_stride,
-            stage_vram_mark,
+            stage_vram_mark: a.stage_vram_mark,
             stg: Some(stg),
             a: ActAddrs {
                 res_hc,
@@ -3358,11 +3601,11 @@ impl Qwen4UploadJob {
             },
             graphs,
             ts_sys,
-            ts_cap,
+            ts_cap: a.ts_cap,
             commit_sys,
             commit_vram_va,
-            commit_cap,
-            graph_cap,
+            commit_cap: a.commit_cap,
+            graph_cap: a.graph_cap,
             emb_sys,
             ple_sys,
             cur_sys,
@@ -3371,7 +3614,7 @@ impl Qwen4UploadJob {
             top_w_sys,
             argmax_sys,
             exp_desc_sys,
-        })
+        }))
     }
 
     fn finish_engine(&mut self, st: &mut ComputeState, m: &Qwen4ExpModel<'_>) -> Result<NvGpuQwen4, String> {
@@ -3469,6 +3712,9 @@ impl Qwen4UploadJob {
 
 impl Drop for Qwen4UploadJob {
     fn drop(&mut self) {
+        if self.boosted && !self.finished {
+            nvgpu_exec::set_compute_boost(false);
+        }
         // Drop any DFlash2 disk streamer before clearing GPU state.
         self.stage = Q4UploadStage::Done;
         if self.allocated && !self.finished {
@@ -3482,7 +3728,7 @@ impl Drop for Qwen4UploadJob {
 }
 
 pub fn begin_upload(m: &Qwen4ExpModel<'_>) -> Result<Option<Qwen4UploadJob>, String> {
-    unload_active();
+    clear_active_for_reupload();
     if !nvgpu_exec::is_llm_compute_ready() {
         return Ok(None);
     }

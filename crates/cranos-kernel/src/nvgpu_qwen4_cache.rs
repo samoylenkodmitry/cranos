@@ -144,7 +144,15 @@ pub struct ExpertVramCache {
 }
 
 enum CacheBuildPhase {
-    AllocShared { bi: usize, allocated: usize, total_slots: usize, total_bytes: u64 },
+    AllocShared {
+        bi: usize,
+        allocated: usize,
+        total_slots: usize,
+        total_bytes: u64,
+        waiting: bool,
+        pending_chunk_slots: usize,
+        pending_slab_bytes: u64,
+    },
     Prewarm { bi: usize, si: usize, eid: usize, li: usize, pending_sem: Option<u32> },
     WaitTail { sem: u32 },
     Done,
@@ -253,6 +261,9 @@ impl ExpertCacheBuildJob {
                     allocated: 0,
                     total_slots: 0,
                     total_bytes: 0,
+                    waiting: false,
+                    pending_chunk_slots: 0,
+                    pending_slab_bytes: 0,
                 };
             } else {
                 let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
@@ -346,6 +357,11 @@ impl ExpertCacheBuildJob {
         })
     }
 
+    /// True while awaiting an asynchronous shared-card `CardTake` for a cache slab.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        matches!(self.phase, CacheBuildPhase::AllocShared { waiting: true, .. })
+    }
+
     /// Advances slab allocation or non-blocking CE pre-warming within `budget_ns`.
     /// Returns `Ok(Some(cache))` once all slots are resident and CE DMA has completed.
     pub fn step(
@@ -363,6 +379,9 @@ impl ExpertCacheBuildJob {
                     mut allocated,
                     mut total_slots,
                     mut total_bytes,
+                    waiting,
+                    pending_chunk_slots,
+                    pending_slab_bytes,
                 } => {
                     let cache = self.cache.as_mut().expect("cache missing in AllocShared");
                     if bi >= cache.buckets.len() {
@@ -379,24 +398,50 @@ impl ExpertCacheBuildJob {
                     }
                     let want = self.slot_counts.get(bi).copied().unwrap_or(0);
                     let b = &mut cache.buckets[bi];
-                    if want == 0 {
+                    if !waiting && want == 0 {
                         self.phase = CacheBuildPhase::AllocShared {
                             bi: bi + 1,
                             allocated: 0,
                             total_slots,
                             total_bytes,
+                            waiting: false,
+                            pending_chunk_slots: 0,
+                            pending_slab_bytes: 0,
                         };
                         continue;
                     }
-                    let per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
-                    if allocated == 0 {
-                        b.slots_per_slab = per_slab;
-                        b.max_slots = want;
-                    }
-                    let chunk_slots = (want - allocated).min(per_slab);
-                    let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
-                    let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-                    match st.alloc_vram_slab(slab_bytes, 2 << 20) {
+                    let (chunk_slots, slab_bytes, alloc_res) = if waiting {
+                        let Some(res) = st.poll_vram_slab() else {
+                            return Ok(None);
+                        };
+                        (pending_chunk_slots, pending_slab_bytes, res)
+                    } else {
+                        let per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
+                        if allocated == 0 {
+                            b.slots_per_slab = per_slab;
+                            b.max_slots = want;
+                        }
+                        let chunk_slots = (want - allocated).min(per_slab);
+                        let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
+                        let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                        match st.start_vram_slab(slab_bytes, 2 << 20) {
+                            Ok(Some(res)) => (chunk_slots, slab_bytes, Ok(res)),
+                            Ok(None) => {
+                                self.phase = CacheBuildPhase::AllocShared {
+                                    bi,
+                                    allocated,
+                                    total_slots,
+                                    total_bytes,
+                                    waiting: true,
+                                    pending_chunk_slots: chunk_slots,
+                                    pending_slab_bytes: slab_bytes,
+                                };
+                                return Ok(None);
+                            }
+                            Err(e) => (chunk_slots, slab_bytes, Err(e)),
+                        }
+                    };
+                    match alloc_res {
                         Ok((va, card_id)) => {
                             if b.slabs.is_empty() {
                                 b.base_va = va;
@@ -424,7 +469,10 @@ impl ExpertCacheBuildJob {
                                 allocated = 0;
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if st.is_lost() {
+                                return Err(e);
+                            }
                             b.slots = vec![
                                 SlotEntry {
                                     layer: u8::MAX,
@@ -445,6 +493,9 @@ impl ExpertCacheBuildJob {
                         allocated,
                         total_slots,
                         total_bytes,
+                        waiting: false,
+                        pending_chunk_slots: 0,
+                        pending_slab_bytes: 0,
                     };
                     if cpu::now_nanos() >= deadline {
                         return Ok(None);

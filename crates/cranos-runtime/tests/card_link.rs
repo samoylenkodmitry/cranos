@@ -2,7 +2,8 @@
 use std::sync::atomic::AtomicU32;
 
 use cranos_runtime::card_link::{
-    CardAnswer, CardError, CardLink, CardMemory, MOST_SHARED, MemoryKind, OPEN_BYTES, OpenCard, PageOp, error_at,
+    CardAnswer, CardError, CardLink, CardMemory, MOST_SHARED, MemoryKind, OPEN_BYTES, OpenCard,
+    PageOp, WINDOW_CHUNK_BYTES, error_at, window_give_timeout_ms, window_timeout_ms,
 };
 use cranos_runtime::card_queue::{CardQueue, QUEUE_BYTES, QueueError};
 use cranos_runtime::gpu_protocol::{Frame, FrameHeader, Opcode, ServiceBackingRegions, WireStatus};
@@ -439,6 +440,81 @@ fn window_memory_requires_2m_alignment_and_releases_cleanly() {
     let give_frame = service.next(Opcode::CardGive);
     assert_eq!(give_frame.payload, words(&[42]));
     service.say(Opcode::CardGive, give_frame.header.seq, WireStatus::Ok, Vec::new()).unwrap();
+    assert!(matches!(service.link.answer(), Some(Ok(CardAnswer::Given))));
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+}
+
+#[test]
+fn window_timeouts_scale_with_chunk_count_and_clamp() {
+    let mut prev_take = 0;
+    let mut prev_give = 0;
+    for bytes in [
+        0u64,
+        4 << 20,
+        WINDOW_CHUNK_BYTES,
+        (2560 << 20), // ~2.5 GiB (10 chunks)
+        (25 << 30),   // 25 GiB (100 chunks, Qwen4 35B Q2_K)
+        (35 << 30),   // 35 GiB (140 chunks, Qwen4 35B Q4_K_M)
+        (64 << 30),   // max 64 GiB
+    ] {
+        let take_ms = window_timeout_ms(bytes);
+        let give_ms = window_give_timeout_ms(bytes);
+        assert!(take_ms >= prev_take, "take timeout must not decrease for {bytes}");
+        assert!(give_ms >= prev_give, "give timeout must not decrease for {bytes}");
+        assert!((6_000..=60_000).contains(&take_ms), "take_ms={take_ms}");
+        assert!((3_000..=30_000).contains(&give_ms), "give_ms={give_ms}");
+        prev_take = take_ms;
+        prev_give = give_ms;
+    }
+    // 25 GiB (100 chunks) must comfortably clear observed 7.21 s map and multi-chunk unmap times.
+    assert!(window_timeout_ms(25 << 30) >= 35_000);
+    assert!(window_give_timeout_ms(25 << 30) >= 20_000);
+    assert_eq!(window_timeout_ms(64 << 30), 60_000);
+    assert_eq!(window_give_timeout_ms(64 << 30), 30_000);
+}
+
+#[test]
+fn large_window_lost_worker_and_timeout_recover_to_fresh_open() {
+    let big_win = 25u64 << 30;
+
+    // 1. Mid-window worker crash delivers CardLost + late WorkerDead reply, holds pins until Close,
+    //    then allows a fresh CardOpen and 25 GiB ReadWindow take.
+    let mut service = Service::new();
+    let card = service.opened();
+    service.link.take(MemoryKind::Window, big_win).unwrap();
+    let win_seq = service.next(Opcode::CardTake).header.seq;
+    service.lost();
+    assert!(service.link.is_lost());
+    assert_eq!(service.link.answer().and_then(Result::err), Some(CardError::Lost));
+    assert_eq!(service.link.open(), Err(CardError::Busy), "cannot reopen before CardClose");
+    service.say(Opcode::CardTake, win_seq, WireStatus::WorkerDead, Vec::new()).unwrap();
+    assert!(service.link.answer().is_none(), "single loss surfaced");
+    assert!(card.memory.is_free());
+    assert_eq!(service.reserved, [0]);
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+
+    // 2. Host timeout mid-window transitions to Lost and closes cleanly even when no late reply
+    //    arrives before CardClose, unblocking a fresh open.
+    let _card2 = service.opened();
+    service.link.take(MemoryKind::Window, big_win).unwrap();
+    let _timed_seq = service.next(Opcode::CardTake).header.seq;
+    service.link.timed_out();
+    assert!(service.link.is_lost() && !service.link.is_open());
+    assert_eq!(service.link.answer().and_then(Result::err), Some(CardError::Lost));
+    service.link.leave();
+    service.reply(Opcode::CardClose, Vec::new()).unwrap();
+    assert!(service.link.is_closed() && service.reserved.is_empty());
+
+    let _card3 = service.opened();
+    let win = service.taken(MemoryKind::Window, big_win, words(&[99, 0x30_0000_0000]));
+    assert_eq!((win.id, win.address, win.bytes), (99, 0x30_0000_0000, big_win));
+    service.link.give(win.id).unwrap();
+    let gseq = service.next(Opcode::CardGive).header.seq;
+    service.say(Opcode::CardGive, gseq, WireStatus::Ok, Vec::new()).unwrap();
     assert!(matches!(service.link.answer(), Some(Ok(CardAnswer::Given))));
     service.link.leave();
     service.reply(Opcode::CardClose, Vec::new()).unwrap();

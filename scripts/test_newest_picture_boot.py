@@ -20,11 +20,12 @@ def exercise(client, log_path, capture):
     failed = []
 
     def shown(name):
-        """The number of the color in the middle of the window."""
+        """The number of the color of the window beside the pointer."""
         bmp = d.screen(name, settle=0)
-        x, y = d.center(d.control(window_id=host, tag="guest:view"))
+        view = d.control(window_id=host, tag="guest:view")
+        x, y = round(view["x"] + view["w"] / 4), round(view["y"] + view["h"] / 4)
         start, (width, height) = struct.unpack_from("<I", bmp, 10)[0], struct.unpack_from("<ii", bmp, 18)
-        at = start + ((width * 3 + 3) & ~3) * (height - 1 - round(y) if height > 0 else round(y)) + 3 * round(x)
+        at = start + ((width * 3 + 3) & ~3) * (height - 1 - y if height > 0 else y) + 3 * x
         color = bmp[at + 2], bmp[at + 1], bmp[at]
         return COLORS.index(color) if color in COLORS else color
 

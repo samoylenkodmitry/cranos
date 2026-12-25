@@ -179,6 +179,7 @@ mod crangram_app;
 mod cranvr_ui;
 mod vr_spatial_workspace;
 mod vr_stream_policy;
+mod time_sync_policy;
 mod tls;
 mod tasks;
 mod interactive;

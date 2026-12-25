@@ -155,6 +155,7 @@ mod process;
 mod program_icons;
 mod work_state;
 mod worker;
+mod dev_acceptance;
 mod dev_loop;
 mod disk_look;
 mod tools_look;

@@ -25,6 +25,7 @@ pub mod desktop_look;
 pub mod disk_look;
 pub mod disk_space;
 pub mod dock;
+pub mod dev_acceptance;
 pub mod dev_loop;
 pub mod document;
 pub mod driver_sdk;

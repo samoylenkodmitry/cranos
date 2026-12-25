@@ -1,0 +1,1991 @@
+#![forbid(unsafe_code)]
+//! Multi-monitor virtual workspace management, deterministic window tiling/snapping,
+//! security-ordered compositor z-stack, fullscreen direct-scanout eligibility, monitor hotplug
+//! rescue/restoration, and CRC32-authenticated persistent app layout memory (`CRNWSP01`).
+//!
+//! Pure `no_std + alloc` with `#![forbid(unsafe_code)]` and zero heap allocation on the
+//! steady-state z-order evaluation hot path (`compute_z_order_into`).
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::block_volume::crc32_ieee;
+
+/// Binary magic header for the CRC32-authenticated per-app workspace layout store.
+pub const WORKSPACE_LAYOUT_MAGIC: &[u8; 8] = b"CRNWSP01";
+/// Current wire format version for `CRNWSP01` layout persistence.
+pub const WORKSPACE_LAYOUT_VERSION: u32 = 1;
+/// Minimum legal virtual workspace index (`1..=9`).
+pub const MIN_WORKSPACE_INDEX: u8 = 1;
+/// Maximum legal virtual workspace index (`1..=9`).
+pub const MAX_WORKSPACE_INDEX: u8 = 9;
+/// Maximum simultaneously attached logical monitors.
+pub const MAX_MONITORS: usize = 8;
+/// Maximum tracked live windows across all monitors and workspaces.
+pub const MAX_WINDOWS: usize = 256;
+/// Maximum remembered per-app window layout records persisted in `CRNWSP01`.
+pub const MAX_REMEMBERED_APPS: usize = 128;
+/// Maximum wire byte size of an encoded `CRNWSP01` blob.
+pub const MAX_LAYOUT_STORE_BYTES: usize = 64 * 1024;
+/// Global minimum logical window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: u32 = 200;
+/// Global minimum logical window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: u32 = 120;
+/// Minimum visible titlebar grab height guaranteed inside the safe work area.
+pub const TITLEBAR_VISIBLE_MIN_PX: u32 = 36;
+/// Minimum valid monitor DPI scale percentage (`50%`).
+pub const MIN_DPI_SCALE_PCT: u16 = 50;
+/// Maximum valid monitor DPI scale percentage (`400%`).
+pub const MAX_DPI_SCALE_PCT: u16 = 400;
+
+const PIP_MIN_WIDTH: u32 = 240;
+const PIP_MAX_WIDTH: u32 = 640;
+const PIP_MIN_HEIGHT: u32 = 135;
+const PIP_MAX_HEIGHT: u32 = 360;
+const PIP_MARGIN_PX: u32 = 16;
+
+/// Non-zero unique identifier for a logical display output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonitorId(pub u32);
+
+impl MonitorId {
+    /// Creates a validated non-zero monitor identifier.
+    pub fn new(id: u32) -> Result<Self, WorkspacePolicyError> {
+        if id == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("monitor_id"));
+        }
+        Ok(Self(id))
+    }
+
+    /// Returns the raw numeric monitor identifier.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Non-zero unique identifier for a managed desktop window or overlay surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WindowId(pub u64);
+
+impl WindowId {
+    /// Creates a validated non-zero window identifier.
+    pub fn new(id: u64) -> Result<Self, WorkspacePolicyError> {
+        if id == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("window_id"));
+        }
+        Ok(Self(id))
+    }
+
+    /// Returns the raw numeric window identifier.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Validated virtual workspace index (`1..=9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkspaceId(u8);
+
+impl WorkspaceId {
+    /// Workspace 1 (default initial workspace).
+    pub const ONE: Self = Self(1);
+
+    /// Creates a validated workspace identifier in `1..=9`.
+    pub fn new(index: u8) -> Result<Self, WorkspacePolicyError> {
+        if !(MIN_WORKSPACE_INDEX..=MAX_WORKSPACE_INDEX).contains(&index) {
+            return Err(WorkspacePolicyError::InvalidWorkspace(index));
+        }
+        Ok(Self(index))
+    }
+
+    /// Returns the 1-based workspace number (`1..=9`).
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+}
+
+/// Stable non-zero 64-bit hash identifying an application across sessions (app-agnostic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppKeyHash(pub u64);
+
+impl AppKeyHash {
+    /// Creates a validated non-zero application key hash.
+    pub fn new(hash: u64) -> Result<Self, WorkspacePolicyError> {
+        if hash == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("app_key_hash"));
+        }
+        Ok(Self(hash))
+    }
+
+    /// Computes a deterministic non-zero FNV-1a 64-bit hash from an app identifier string.
+    pub fn from_app_id(app_id: &str) -> Self {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in app_id.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h == 0 {
+            h = 1;
+        }
+        Self(h)
+    }
+
+    /// Returns the raw 64-bit hash value.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Axis-aligned rectangle in virtual desktop logical pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalRect {
+    /// Left logical coordinate (may be negative for monitors positioned left of primary).
+    pub x: i32,
+    /// Top logical coordinate.
+    pub y: i32,
+    /// Width in logical pixels.
+    pub width: u32,
+    /// Height in logical pixels.
+    pub height: u32,
+}
+
+impl LogicalRect {
+    /// Constructs a logical rectangle.
+    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Exclusive right coordinate widened to `i64` to prevent overflow.
+    pub const fn right(self) -> i64 {
+        (self.x as i64) + (self.width as i64)
+    }
+
+    /// Exclusive bottom coordinate widened to `i64` to prevent overflow.
+    pub const fn bottom(self) -> i64 {
+        (self.y as i64) + (self.height as i64)
+    }
+
+    /// Returns `true` when `inner` lies completely inside `self` (both non-empty).
+    pub const fn contains_rect(self, inner: Self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && inner.width > 0
+            && inner.height > 0
+            && (inner.x as i64) >= (self.x as i64)
+            && (inner.y as i64) >= (self.y as i64)
+            && inner.right() <= self.right()
+            && inner.bottom() <= self.bottom()
+    }
+
+    /// Returns `true` when `self` completely covers `target`.
+    pub const fn covers(self, target: Self) -> bool {
+        self.contains_rect(target)
+    }
+
+    /// Returns `true` when `self` and `other` share at least one logical pixel.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && other.width > 0
+            && other.height > 0
+            && (self.x as i64) < other.right()
+            && (other.x as i64) < self.right()
+            && (self.y as i64) < other.bottom()
+            && (other.y as i64) < self.bottom()
+    }
+}
+
+/// Reserved chrome insets on a monitor that tiled, snapped, and maximized windows must never cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkAreaInsets {
+    /// Top system status bar height in logical pixels.
+    pub top_system_bar: u32,
+    /// Bottom dock height in logical pixels.
+    pub bottom_dock: u32,
+    /// Left edge reserved panel inset in logical pixels.
+    pub left_inset: u32,
+    /// Right edge reserved panel inset in logical pixels.
+    pub right_inset: u32,
+}
+
+impl Default for WorkAreaInsets {
+    fn default() -> Self {
+        Self {
+            top_system_bar: 32,
+            bottom_dock: 72,
+            left_inset: 0,
+            right_inset: 0,
+        }
+    }
+}
+
+/// Logical geometry, DPI scale, and safe work-area insets of one display output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorWorkArea {
+    /// Unique non-zero monitor identifier.
+    pub id: MonitorId,
+    /// Full logical bounds of this monitor in the virtual desktop coordinate space.
+    pub bounds: LogicalRect,
+    /// DPI scale percentage (`50..=400`, e.g., `100` for 1080p, `150` or `200` for 4K HiDPI).
+    pub scale_pct: u16,
+    /// Reserved system bar and dock insets.
+    pub insets: WorkAreaInsets,
+    /// Whether this monitor is the primary desktop output.
+    pub is_primary: bool,
+}
+
+impl MonitorWorkArea {
+    /// Computes the safe work area remaining inside system bar, dock, and side insets.
+    pub fn safe_work_area(&self) -> Result<LogicalRect, WorkspacePolicyError> {
+        if !(MIN_DPI_SCALE_PCT..=MAX_DPI_SCALE_PCT).contains(&self.scale_pct) {
+            return Err(WorkspacePolicyError::InvalidMonitorGeometry(
+                "scale_pct must be within 50..=400",
+            ));
+        }
+        let horiz = self
+            .insets
+            .left_inset
+            .checked_add(self.insets.right_inset)
+            .ok_or(WorkspacePolicyError::InvalidMonitorGeometry(
+                "horizontal inset overflow",
+            ))?;
+        let vert = self
+            .insets
+            .top_system_bar
+            .checked_add(self.insets.bottom_dock)
+            .ok_or(WorkspacePolicyError::InvalidMonitorGeometry(
+                "vertical inset overflow",
+            ))?;
+        let width = self.bounds.width.checked_sub(horiz).ok_or(
+            WorkspacePolicyError::InvalidMonitorGeometry("horizontal insets exceed monitor width"),
+        )?;
+        let height = self.bounds.height.checked_sub(vert).ok_or(
+            WorkspacePolicyError::InvalidMonitorGeometry("vertical insets exceed monitor height"),
+        )?;
+        if width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT {
+            return Err(WorkspacePolicyError::InvalidMonitorGeometry(
+                "safe work area smaller than minimum window size",
+            ));
+        }
+        let x = self
+            .bounds
+            .x
+            .checked_add(self.insets.left_inset as i32)
+            .ok_or(WorkspacePolicyError::InvalidMonitorGeometry(
+                "safe work area x overflow",
+            ))?;
+        let y = self
+            .bounds
+            .y
+            .checked_add(self.insets.top_system_bar as i32)
+            .ok_or(WorkspacePolicyError::InvalidMonitorGeometry(
+                "safe work area y overflow",
+            ))?;
+        Ok(LogicalRect::new(x, y, width, height))
+    }
+}
+
+/// Security-ordered compositor z-stack layer (strictly monotonic from bottom to top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum WindowLayer {
+    /// Wallpaper / background canvas.
+    Background = 0,
+    /// Desktop widget pinned below normal application windows.
+    BottomWidget = 1,
+    /// Standard application window.
+    NormalWindow = 2,
+    /// Floating utility or picture-in-picture window pinned above normal windows.
+    AlwaysOnTop = 3,
+    /// System chrome (top status bar, dock, notification overlay).
+    SystemChrome = 4,
+    /// Transient context or dropdown popup menu.
+    PopupMenu = 5,
+    /// Dedicated fullscreen OSD / compositor overlay (e.g., volume/brightness HUD).
+    FullscreenOverlay = 6,
+    /// Security lock screen cover; unconditionally dominates every other surface when active.
+    LockScreenCover = 7,
+}
+
+impl WindowLayer {
+    /// Canonical lowercase layer label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::BottomWidget => "bottom_widget",
+            Self::NormalWindow => "normal_window",
+            Self::AlwaysOnTop => "always_on_top",
+            Self::SystemChrome => "system_chrome",
+            Self::PopupMenu => "popup_menu",
+            Self::FullscreenOverlay => "fullscreen_overlay",
+            Self::LockScreenCover => "lock_screen_cover",
+        }
+    }
+
+    /// Returns `true` if this layer is sticky across virtual workspace switches.
+    pub const fn is_workspace_sticky(self) -> bool {
+        matches!(
+            self,
+            Self::Background
+                | Self::BottomWidget
+                | Self::SystemChrome
+                | Self::FullscreenOverlay
+                | Self::LockScreenCover
+        )
+    }
+
+    /// Returns `true` if a visible surface in this layer occludes unredirected fullscreen scanout.
+    pub const fn occludes_direct_scanout(self) -> bool {
+        matches!(
+            self,
+            Self::AlwaysOnTop
+                | Self::SystemChrome
+                | Self::PopupMenu
+                | Self::FullscreenOverlay
+                | Self::LockScreenCover
+        )
+    }
+}
+
+/// Deterministic window tiling, snapping, fullscreen, and floating placement zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SnapZone {
+    /// Free-floating clamped window geometry.
+    Floating = 0,
+    /// Left 50% vertical tile inside safe work-area insets.
+    LeftHalf = 1,
+    /// Right 50% vertical tile inside safe work-area insets.
+    RightHalf = 2,
+    /// Top-left quadrant inside safe work-area insets.
+    TopLeft = 3,
+    /// Top-right quadrant inside safe work-area insets.
+    TopRight = 4,
+    /// Bottom-left quadrant inside safe work-area insets.
+    BottomLeft = 5,
+    /// Bottom-right quadrant inside safe work-area insets.
+    BottomRight = 6,
+    /// Maximized inside safe work-area insets (never overlaps bar or dock).
+    Maximized = 7,
+    /// Full monitor bounds (eligible for unredirected direct scanout when opaque & unoccluded).
+    Fullscreen = 8,
+    /// Compact picture-in-picture overlay anchored in the bottom-right corner of the work area.
+    PictureInPicture = 9,
+}
+
+impl SnapZone {
+    /// Decodes a snap zone discriminant from its wire byte.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Floating),
+            1 => Some(Self::LeftHalf),
+            2 => Some(Self::RightHalf),
+            3 => Some(Self::TopLeft),
+            4 => Some(Self::TopRight),
+            5 => Some(Self::BottomLeft),
+            6 => Some(Self::BottomRight),
+            7 => Some(Self::Maximized),
+            8 => Some(Self::Fullscreen),
+            9 => Some(Self::PictureInPicture),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase snap zone label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::LeftHalf => "left_half",
+            Self::RightHalf => "right_half",
+            Self::TopLeft => "top_left",
+            Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+            Self::Maximized => "maximized",
+            Self::Fullscreen => "fullscreen",
+            Self::PictureInPicture => "picture_in_picture",
+        }
+    }
+}
+
+/// Reason why unredirected fullscreen direct scanout was denied for a monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectScanoutDenied {
+    /// Security lock screen is active: direct scanout is unconditionally forbidden.
+    LockScreenActive,
+    /// No visible, focused fullscreen window exists on the active workspace of this monitor.
+    NoFocusedFullscreenWindow,
+    /// The focused fullscreen window is translucent and requires compositor blending/glass.
+    SurfaceNotOpaque,
+    /// The fullscreen window geometry does not cover the full monitor bounds.
+    DoesNotCoverMonitor,
+    /// An active higher-priority overlay layer (`SystemChrome`, `PopupMenu`, `FullscreenOverlay`,
+    /// or `LockScreenCover`) is visible above the fullscreen surface.
+    OccludedByLayer(WindowLayer),
+}
+
+/// Compositor direct-scanout / zero-backdrop-blur eligibility decision for a monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectScanoutDecision {
+    /// Monitor may scan out the opaque fullscreen surface directly with zero glass blur overhead.
+    Eligible {
+        /// Target monitor identifier.
+        monitor_id: MonitorId,
+        /// Qualifying fullscreen window identifier.
+        window_id: WindowId,
+        /// Always `true`: backdrop glass blur is bypassed.
+        bypass_backdrop_blur: bool,
+    },
+    /// Monitor must stay on the normal composited Liquid Glass pipeline.
+    Denied(DirectScanoutDenied),
+}
+
+/// Request specification for opening a managed window or overlay surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSpec {
+    /// Unique non-zero window identifier.
+    pub window_id: WindowId,
+    /// App-agnostic identifier hash used for persistent layout memory.
+    pub app_key_hash: AppKeyHash,
+    /// Requested target monitor (`None` selects the primary monitor).
+    pub monitor_id: Option<MonitorId>,
+    /// Requested virtual workspace (`None` selects the target monitor's active workspace).
+    pub workspace_id: Option<WorkspaceId>,
+    /// Security z-order layer.
+    pub layer: WindowLayer,
+    /// Initial snap or tiling zone.
+    pub snap_zone: SnapZone,
+    /// Requested floating geometry (clamped into the monitor work area).
+    pub floating_rect: LogicalRect,
+    /// Minimum logical `(width, height)` clamp.
+    pub min_size: (u32, u32),
+    /// Optional maximum logical `(width, height)` clamp.
+    pub max_size: Option<(u32, u32)>,
+    /// Whether the surface is fully opaque (required for fullscreen direct scanout).
+    pub opaque: bool,
+    /// Whether this window can receive keyboard focus.
+    pub focusable: bool,
+    /// When `true`, consults remembered `CRNWSP01` layout memory before falling back to request defaults.
+    pub use_remembered_layout: bool,
+}
+
+/// Live resolved placement state of a managed window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlacement {
+    /// Unique window identifier.
+    pub window_id: WindowId,
+    /// Owning application key hash.
+    pub app_key_hash: AppKeyHash,
+    /// Current hosting monitor.
+    pub monitor_id: MonitorId,
+    /// Original preferred monitor remembered across hotplug unplug/reconnect events.
+    pub preferred_monitor_id: MonitorId,
+    /// Assigned virtual workspace (`1..=9`).
+    pub workspace_id: WorkspaceId,
+    /// Security z-order layer.
+    pub layer: WindowLayer,
+    /// Active tiling/snapping zone.
+    pub snap_zone: SnapZone,
+    /// Resolved logical bounds currently displayed on screen.
+    pub rect: LogicalRect,
+    /// Last non-tiled floating bounds preserved for un-snapping and persistence.
+    pub floating_rect: LogicalRect,
+    /// Minimum logical `(width, height)`.
+    pub min_size: (u32, u32),
+    /// Optional maximum logical `(width, height)`.
+    pub max_size: Option<(u32, u32)>,
+    /// Whether the window surface is fully opaque.
+    pub opaque: bool,
+    /// Whether the window can receive keyboard focus.
+    pub focusable: bool,
+    /// Whether the window is currently minimized.
+    pub minimized: bool,
+    /// Whether the window is visible (non-hidden).
+    pub visible: bool,
+    /// Monotonic MRU focus epoch (higher = more recently focused).
+    pub focus_epoch: u64,
+}
+
+/// Single entry written into a caller-supplied slice by [`WorkspaceWindowPolicy::compute_z_order_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZOrderEntry {
+    /// Window identifier.
+    pub window_id: WindowId,
+    /// Hosting monitor identifier.
+    pub monitor_id: MonitorId,
+    /// Window's workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Security z-order layer.
+    pub layer: WindowLayer,
+    /// Resolved on-screen bounds.
+    pub rect: LogicalRect,
+    /// Whether this window currently holds focus on its monitor/workspace.
+    pub focused: bool,
+    /// `true` only when this surface qualifies for unredirected fullscreen direct scanout.
+    pub direct_scanout: bool,
+}
+
+impl Default for ZOrderEntry {
+    fn default() -> Self {
+        Self {
+            window_id: WindowId(0),
+            monitor_id: MonitorId(0),
+            workspace_id: WorkspaceId::ONE,
+            layer: WindowLayer::Background,
+            rect: LogicalRect::new(0, 0, 0, 0),
+            focused: false,
+            direct_scanout: false,
+        }
+    }
+}
+
+/// Report emitted when a monitor is attached or reconnected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorAttachReport {
+    /// Attached or reconnected monitor identifier.
+    pub monitor_id: MonitorId,
+    /// Number of previously rescued windows automatically restored to this monitor.
+    pub restored_windows: usize,
+}
+
+/// Report emitted when a monitor is unplugged and its windows are rescued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotplugMigrationReport {
+    /// Removed monitor identifier.
+    pub unplugged_monitor: MonitorId,
+    /// Surviving monitor that received rescued windows.
+    pub target_monitor: MonitorId,
+    /// Number of live windows migrated and clamped onto `target_monitor`.
+    pub rescued_windows: usize,
+}
+
+/// Remembered per-app placement record persisted inside `CRNWSP01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RememberedAppLayout {
+    /// Application identifier hash.
+    pub app_key_hash: AppKeyHash,
+    /// Preferred monitor identifier.
+    pub preferred_monitor_id: MonitorId,
+    /// Remembered virtual workspace (`1..=9`).
+    pub workspace_id: WorkspaceId,
+    /// Remembered snap/tiling zone.
+    pub snap_zone: SnapZone,
+    /// Remembered floating rectangle.
+    pub floating_rect: LogicalRect,
+    /// Monotonic update sequence for LRU eviction when exceeding [`MAX_REMEMBERED_APPS`].
+    pub last_updated_seq: u64,
+}
+
+/// Bounded CRC32-authenticated persistent store of per-app layouts (`CRNWSP01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppLayoutStore {
+    generation: u64,
+    next_seq: u64,
+    entries: BTreeMap<AppKeyHash, RememberedAppLayout>,
+}
+
+impl Default for AppLayoutStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppLayoutStore {
+    /// Creates an empty `CRNWSP01` layout store.
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            next_seq: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the monotonic mutation generation.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the number of remembered app layout entries (`<= MAX_REMEMBERED_APPS`).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no app layouts are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up the remembered layout for `app_key_hash`.
+    pub fn lookup(&self, app_key_hash: AppKeyHash) -> Option<RememberedAppLayout> {
+        self.entries.get(&app_key_hash).copied()
+    }
+
+    /// Records or updates the remembered placement for an application, evicting the oldest entry
+    /// if the bounded table is full.
+    pub fn remember(
+        &mut self,
+        app_key_hash: AppKeyHash,
+        preferred_monitor_id: MonitorId,
+        workspace_id: WorkspaceId,
+        snap_zone: SnapZone,
+        floating_rect: LogicalRect,
+    ) {
+        if !self.entries.contains_key(&app_key_hash)
+            && self.entries.len() >= MAX_REMEMBERED_APPS
+            && let Some(oldest_key) = self
+                .entries
+                .values()
+                .min_by_key(|e| e.last_updated_seq)
+                .map(|e| e.app_key_hash)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(
+            app_key_hash,
+            RememberedAppLayout {
+                app_key_hash,
+                preferred_monitor_id,
+                workspace_id,
+                snap_zone,
+                floating_rect,
+                last_updated_seq: seq,
+            },
+        );
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Encodes the store into a CRC32-authenticated `CRNWSP01` binary blob.
+    pub fn encode(&self) -> Result<Vec<u8>, WorkspacePolicyError> {
+        const ENTRY_BYTES: usize = 8 + 4 + 1 + 1 + 4 + 4 + 4 + 4 + 8;
+        let mut out = Vec::with_capacity(28 + self.entries.len() * ENTRY_BYTES);
+        out.extend_from_slice(WORKSPACE_LAYOUT_MAGIC);
+        out.extend_from_slice(&WORKSPACE_LAYOUT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for entry in self.entries.values() {
+            out.extend_from_slice(&entry.app_key_hash.0.to_le_bytes());
+            out.extend_from_slice(&entry.preferred_monitor_id.0.to_le_bytes());
+            out.push(entry.workspace_id.index());
+            out.push(entry.snap_zone as u8);
+            out.extend_from_slice(&entry.floating_rect.x.to_le_bytes());
+            out.extend_from_slice(&entry.floating_rect.y.to_le_bytes());
+            out.extend_from_slice(&entry.floating_rect.width.to_le_bytes());
+            out.extend_from_slice(&entry.floating_rect.height.to_le_bytes());
+            out.extend_from_slice(&entry.last_updated_seq.to_le_bytes());
+        }
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        if out.len() > MAX_LAYOUT_STORE_BYTES {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "encoded store exceeds MAX_LAYOUT_STORE_BYTES",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Decodes and verifies a `CRNWSP01` binary blob, failing closed on any tamper or corruption.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WorkspacePolicyError> {
+        const HEADER_BYTES: usize = 24;
+        const ENTRY_BYTES: usize = 38;
+        if bytes.len() < HEADER_BYTES + 4 || bytes.len() > MAX_LAYOUT_STORE_BYTES {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "invalid CRNWSP01 blob length",
+            ));
+        }
+        let payload = &bytes[..bytes.len() - 4];
+        let stored_crc = read_u32_le(bytes, bytes.len() - 4)
+            .ok_or(WorkspacePolicyError::CorruptLayoutStore("missing CRC32"))?;
+        if crc32_ieee(payload) != stored_crc {
+            return Err(WorkspacePolicyError::CorruptLayoutStore("CRC32 mismatch"));
+        }
+        if &payload[0..8] != WORKSPACE_LAYOUT_MAGIC {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "invalid CRNWSP01 magic",
+            ));
+        }
+        let version = read_u32_le(payload, 8).ok_or(WorkspacePolicyError::CorruptLayoutStore(
+            "truncated version",
+        ))?;
+        if version != WORKSPACE_LAYOUT_VERSION {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "unsupported CRNWSP01 version",
+            ));
+        }
+        let generation = read_u64_le(payload, 12).ok_or(
+            WorkspacePolicyError::CorruptLayoutStore("truncated generation"),
+        )?;
+        let count = read_u32_le(payload, 20)
+            .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated count"))?
+            as usize;
+        if count > MAX_REMEMBERED_APPS {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "entry count exceeds MAX_REMEMBERED_APPS",
+            ));
+        }
+        let expected_len = HEADER_BYTES + count * ENTRY_BYTES;
+        if payload.len() != expected_len {
+            return Err(WorkspacePolicyError::CorruptLayoutStore(
+                "payload length does not match entry count",
+            ));
+        }
+
+        let mut entries = BTreeMap::new();
+        let mut max_seq = 0u64;
+        for idx in 0..count {
+            let off = HEADER_BYTES + idx * ENTRY_BYTES;
+            let app_key_hash = AppKeyHash::new(
+                read_u64_le(payload, off)
+                    .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated hash"))?,
+            )?;
+            let preferred_monitor_id = MonitorId::new(read_u32_le(payload, off + 8).ok_or(
+                WorkspacePolicyError::CorruptLayoutStore("truncated monitor_id"),
+            )?)?;
+            let workspace_id = WorkspaceId::new(payload[off + 12])?;
+            let snap_zone = SnapZone::from_u8(payload[off + 13]).ok_or(
+                WorkspacePolicyError::CorruptLayoutStore("invalid snap_zone"),
+            )?;
+            let x = read_i32_le(payload, off + 14)
+                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated x"))?;
+            let y = read_i32_le(payload, off + 18)
+                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated y"))?;
+            let width = read_u32_le(payload, off + 22)
+                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated width"))?;
+            let height = read_u32_le(payload, off + 26)
+                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated height"))?;
+            let last_updated_seq = read_u64_le(payload, off + 30)
+                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated seq"))?;
+            max_seq = max_seq.max(last_updated_seq);
+            entries.insert(
+                app_key_hash,
+                RememberedAppLayout {
+                    app_key_hash,
+                    preferred_monitor_id,
+                    workspace_id,
+                    snap_zone,
+                    floating_rect: LogicalRect::new(x, y, width, height),
+                    last_updated_seq,
+                },
+            );
+        }
+
+        Ok(Self {
+            generation,
+            next_seq: max_seq.saturating_add(1),
+            entries,
+        })
+    }
+
+    /// Decodes a `CRNWSP01` blob or falls back cleanly to an empty default store if corrupt.
+    /// Returns `(store, true)` on valid decode and `(AppLayoutStore::new(), false)` on corruption.
+    pub fn decode_or_default(bytes: &[u8]) -> (Self, bool) {
+        match Self::decode(bytes) {
+            Ok(store) => (store, true),
+            Err(_) => (Self::new(), false),
+        }
+    }
+}
+
+/// Fail-closed error returned by [`WorkspaceWindowPolicy`] and [`AppLayoutStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspacePolicyError {
+    /// A zero or reserved identifier was supplied.
+    InvalidIdentifier(&'static str),
+    /// Workspace index fell outside `1..=9`.
+    InvalidWorkspace(u8),
+    /// Monitor bounds, insets, or DPI scale violated invariants.
+    InvalidMonitorGeometry(&'static str),
+    /// Referenced monitor is not currently attached.
+    UnknownMonitor(MonitorId),
+    /// Attached monitor limit reached.
+    MaxMonitorsReached {
+        /// Configured cap ([`MAX_MONITORS`]).
+        limit: usize,
+    },
+    /// Cannot unplug the final remaining display output.
+    CannotRemoveLastMonitor,
+    /// Referenced window does not exist.
+    UnknownWindow(WindowId),
+    /// Window identifier is already registered.
+    DuplicateWindow(WindowId),
+    /// Tracked window limit reached.
+    MaxWindowsReached {
+        /// Configured cap ([`MAX_WINDOWS`]).
+        limit: usize,
+    },
+    /// Raising or focusing a non-lock-screen surface is blocked while the lock screen is active.
+    BlockedByLockScreen,
+    /// Caller-supplied zero-allocation z-order buffer was too small for visible surfaces.
+    OutputBufferTooSmall {
+        /// Visible surfaces requiring slots.
+        needed: usize,
+        /// Provided slice length.
+        available: usize,
+    },
+    /// Corrupt, truncated, or tampered `CRNWSP01` layout persistence blob.
+    CorruptLayoutStore(&'static str),
+}
+
+impl fmt::Display for WorkspacePolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Read-only diagnostic summary produced by [`WorkspaceWindowPolicy::summary`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspacePolicySummary {
+    /// Number of currently attached monitors.
+    pub monitor_count: usize,
+    /// Primary monitor identifier, if at least one monitor is attached.
+    pub primary_monitor_id: Option<MonitorId>,
+    /// Total live managed windows across all monitors and workspaces.
+    pub window_count: usize,
+    /// Whether the security lock screen cover is currently active.
+    pub lock_screen_active: bool,
+    /// Count of monitors currently eligible for unredirected fullscreen direct scanout.
+    pub direct_scanout_monitors: usize,
+    /// Cumulative windows rescued across monitor unplug events.
+    pub total_hotplug_rescues: u64,
+    /// Cumulative rescued windows automatically restored on monitor reconnect.
+    pub total_hotplug_restores: u64,
+    /// Count of per-app layouts persisted in `CRNWSP01`.
+    pub remembered_app_layouts: usize,
+}
+
+/// Built-in deterministic selftest report returned by [`run_selftest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSelftestReport {
+    /// `true` when every policy invariant check passed.
+    pub ok: bool,
+    /// Number of independent verification checks passed.
+    pub checks_passed: u32,
+    /// Verified dual-monitor tiling + work-area inset preservation.
+    pub tiling_insets_verified: bool,
+    /// Verified lock-screen z-order dominance and direct-scanout security denial.
+    pub z_order_security_verified: bool,
+    /// Verified monitor unplug rescue (zero off-screen windows) and reconnect restoration.
+    pub hotplug_rescue_verified: bool,
+    /// Verified per-workspace MRU focus promotion and workspace switch restoration.
+    pub mru_focus_verified: bool,
+    /// Verified `CRNWSP01` encode/decode and bit-flip tamper fallback.
+    pub layout_codec_verified: bool,
+    /// Optional failure reason when `ok == false`.
+    pub error: Option<String>,
+}
+
+impl WorkspaceSelftestReport {
+    /// Renders this report as a compact JSON object (without trailing newline).
+    pub fn to_json_object(&self) -> String {
+        let err_json = match &self.error {
+            Some(e) => format!("\"{}\"", json_escape_simple(e)),
+            None => String::from("null"),
+        };
+        format!(
+            "{{\"ok\":{},\"checks_passed\":{},\"tiling_insets_verified\":{},\"z_order_security_verified\":{},\"hotplug_rescue_verified\":{},\"mru_focus_verified\":{},\"layout_codec_verified\":{},\"error\":{}}}",
+            self.ok,
+            self.checks_passed,
+            self.tiling_insets_verified,
+            self.z_order_security_verified,
+            self.hotplug_rescue_verified,
+            self.mru_focus_verified,
+            self.layout_codec_verified,
+            err_json,
+        )
+    }
+}
+
+struct MonitorState {
+    area: MonitorWorkArea,
+    active_workspace: WorkspaceId,
+}
+
+/// Deterministic multi-monitor workspace, tiling/snapping, security z-order, direct-scanout,
+/// hotplug-rescue, and persistent layout policy engine.
+pub struct WorkspaceWindowPolicy {
+    monitors: BTreeMap<MonitorId, MonitorState>,
+    windows: BTreeMap<WindowId, WindowPlacement>,
+    layout_store: AppLayoutStore,
+    lock_screen_active: bool,
+    next_focus_epoch: u64,
+    total_hotplug_rescues: u64,
+    total_hotplug_restores: u64,
+}
+
+impl Default for WorkspaceWindowPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspaceWindowPolicy {
+    /// Creates an empty workspace & window policy engine.
+    pub const fn new() -> Self {
+        Self {
+            monitors: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            layout_store: AppLayoutStore::new(),
+            lock_screen_active: false,
+            next_focus_epoch: 1,
+            total_hotplug_rescues: 0,
+            total_hotplug_restores: 0,
+        }
+    }
+
+    /// Loads a persisted `CRNWSP01` layout store (falling back cleanly to empty if corrupt).
+    pub fn load_layout_store_bytes(&mut self, bytes: &[u8]) -> bool {
+        let (store, valid) = AppLayoutStore::decode_or_default(bytes);
+        self.layout_store = store;
+        valid
+    }
+
+    /// Returns a read-only reference to the per-app `CRNWSP01` layout store.
+    pub const fn layout_store(&self) -> &AppLayoutStore {
+        &self.layout_store
+    }
+
+    /// Returns `true` when the security lock screen cover is active.
+    pub const fn is_lock_screen_active(&self) -> bool {
+        self.lock_screen_active
+    }
+
+    /// Activates or deactivates the security lock screen cover.
+    pub fn set_lock_screen_active(&mut self, active: bool) {
+        self.lock_screen_active = active;
+    }
+
+    /// Returns the primary monitor identifier, if any monitor is attached.
+    pub fn primary_monitor_id(&self) -> Option<MonitorId> {
+        self.monitors
+            .values()
+            .find(|m| m.area.is_primary)
+            .or_else(|| self.monitors.values().next())
+            .map(|m| m.area.id)
+    }
+
+    /// Returns the work-area metadata for `monitor_id`, if attached.
+    pub fn monitor(&self, monitor_id: MonitorId) -> Option<MonitorWorkArea> {
+        self.monitors.get(&monitor_id).map(|m| m.area)
+    }
+
+    /// Returns the currently active virtual workspace on `monitor_id`.
+    pub fn active_workspace(
+        &self,
+        monitor_id: MonitorId,
+    ) -> Result<WorkspaceId, WorkspacePolicyError> {
+        self.monitors
+            .get(&monitor_id)
+            .map(|m| m.active_workspace)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))
+    }
+
+    /// Attaches a new monitor or reconnects/updates an existing monitor, automatically restoring
+    /// any live windows previously rescued from `area.id` back onto it.
+    pub fn add_or_reconnect_monitor(
+        &mut self,
+        mut area: MonitorWorkArea,
+    ) -> Result<MonitorAttachReport, WorkspacePolicyError> {
+        if area.id.0 == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("monitor_id"));
+        }
+        let _ = area.safe_work_area()?;
+
+        let updating = self.monitors.contains_key(&area.id);
+        if !updating && self.monitors.len() >= MAX_MONITORS {
+            return Err(WorkspacePolicyError::MaxMonitorsReached {
+                limit: MAX_MONITORS,
+            });
+        }
+        if self.monitors.is_empty() {
+            area.is_primary = true;
+        } else if area.is_primary {
+            for mon in self.monitors.values_mut() {
+                if mon.area.id != area.id {
+                    mon.area.is_primary = false;
+                }
+            }
+        }
+
+        let active_workspace = self
+            .monitors
+            .get(&area.id)
+            .map_or(WorkspaceId::ONE, |m| m.active_workspace);
+        self.monitors.insert(
+            area.id,
+            MonitorState {
+                area,
+                active_workspace,
+            },
+        );
+
+        let mut restored_windows = 0usize;
+        for win in self.windows.values_mut() {
+            if win.preferred_monitor_id == area.id && win.monitor_id != area.id {
+                win.monitor_id = area.id;
+                win.rect = compute_snap_rect(
+                    &area,
+                    win.snap_zone,
+                    win.floating_rect,
+                    win.min_size,
+                    win.max_size,
+                )?;
+                restored_windows += 1;
+            } else if win.monitor_id == area.id {
+                // Re-clamp existing windows if monitor resolution or insets changed.
+                win.rect = compute_snap_rect(
+                    &area,
+                    win.snap_zone,
+                    win.floating_rect,
+                    win.min_size,
+                    win.max_size,
+                )?;
+            }
+        }
+        self.total_hotplug_restores = self
+            .total_hotplug_restores
+            .saturating_add(restored_windows as u64);
+
+        Ok(MonitorAttachReport {
+            monitor_id: area.id,
+            restored_windows,
+        })
+    }
+
+    /// Unplugs `monitor_id`, rescuing every hosted window onto the primary surviving monitor,
+    /// clamping all window geometries into its safe work area, and preserving each window's
+    /// `preferred_monitor_id` for automatic restoration on reconnect.
+    pub fn unplug_monitor(
+        &mut self,
+        monitor_id: MonitorId,
+    ) -> Result<HotplugMigrationReport, WorkspacePolicyError> {
+        if !self.monitors.contains_key(&monitor_id) {
+            return Err(WorkspacePolicyError::UnknownMonitor(monitor_id));
+        }
+        if self.monitors.len() <= 1 {
+            return Err(WorkspacePolicyError::CannotRemoveLastMonitor);
+        }
+        self.monitors.remove(&monitor_id);
+
+        // Ensure a valid primary surviving monitor exists.
+        let survivor_id = self
+            .monitors
+            .values()
+            .find(|m| m.area.is_primary)
+            .or_else(|| self.monitors.values().next())
+            .map(|m| m.area.id)
+            .ok_or(WorkspacePolicyError::CannotRemoveLastMonitor)?;
+        if let Some(mon) = self.monitors.get_mut(&survivor_id) {
+            mon.area.is_primary = true;
+        }
+        let survivor_area = self.monitors[&survivor_id].area;
+
+        let mut rescued_windows = 0usize;
+        for win in self.windows.values_mut() {
+            if win.monitor_id == monitor_id {
+                win.monitor_id = survivor_id;
+                win.rect = compute_snap_rect(
+                    &survivor_area,
+                    win.snap_zone,
+                    win.floating_rect,
+                    win.min_size,
+                    win.max_size,
+                )?;
+                rescued_windows += 1;
+            }
+        }
+        self.total_hotplug_rescues = self
+            .total_hotplug_rescues
+            .saturating_add(rescued_windows as u64);
+
+        Ok(HotplugMigrationReport {
+            unplugged_monitor: monitor_id,
+            target_monitor: survivor_id,
+            rescued_windows,
+        })
+    }
+
+    /// Opens a managed window, optionally restoring remembered `CRNWSP01` monitor/workspace/snap
+    /// placement, clamping geometry into the monitor's safe work area, and updating MRU focus.
+    pub fn open_window(
+        &mut self,
+        spec: WindowSpec,
+    ) -> Result<WindowPlacement, WorkspacePolicyError> {
+        if spec.window_id.0 == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("window_id"));
+        }
+        if spec.app_key_hash.0 == 0 {
+            return Err(WorkspacePolicyError::InvalidIdentifier("app_key_hash"));
+        }
+        if self.windows.contains_key(&spec.window_id) {
+            return Err(WorkspacePolicyError::DuplicateWindow(spec.window_id));
+        }
+        if self.windows.len() >= MAX_WINDOWS {
+            return Err(WorkspacePolicyError::MaxWindowsReached { limit: MAX_WINDOWS });
+        }
+        let primary_id = self
+            .primary_monitor_id()
+            .ok_or(WorkspacePolicyError::UnknownMonitor(
+                spec.monitor_id.unwrap_or(MonitorId(1)),
+            ))?;
+
+        let remembered = if spec.use_remembered_layout {
+            self.layout_store.lookup(spec.app_key_hash)
+        } else {
+            None
+        };
+
+        let preferred_monitor_id = remembered
+            .map(|r| r.preferred_monitor_id)
+            .or(spec.monitor_id)
+            .unwrap_or(primary_id);
+        let monitor_id = if self.monitors.contains_key(&preferred_monitor_id) {
+            preferred_monitor_id
+        } else if let Some(req_mon) = spec.monitor_id {
+            if self.monitors.contains_key(&req_mon) {
+                req_mon
+            } else {
+                primary_id
+            }
+        } else {
+            primary_id
+        };
+
+        let monitor_state = self
+            .monitors
+            .get(&monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
+        let area = monitor_state.area;
+        let workspace_id = remembered
+            .map(|r| r.workspace_id)
+            .or(spec.workspace_id)
+            .unwrap_or(monitor_state.active_workspace);
+        let snap_zone = remembered.map_or(spec.snap_zone, |r| r.snap_zone);
+        let floating_rect = remembered.map_or(spec.floating_rect, |r| r.floating_rect);
+
+        let rect = compute_snap_rect(
+            &area,
+            snap_zone,
+            floating_rect,
+            spec.min_size,
+            spec.max_size,
+        )?;
+        let clamped_floating = if snap_zone == SnapZone::Floating {
+            rect
+        } else {
+            compute_snap_rect(
+                &area,
+                SnapZone::Floating,
+                floating_rect,
+                spec.min_size,
+                spec.max_size,
+            )?
+        };
+
+        let focus_epoch = if spec.focusable
+            && (!self.lock_screen_active || spec.layer == WindowLayer::LockScreenCover)
+        {
+            self.alloc_focus_epoch()
+        } else {
+            0
+        };
+
+        let placement = WindowPlacement {
+            window_id: spec.window_id,
+            app_key_hash: spec.app_key_hash,
+            monitor_id,
+            preferred_monitor_id,
+            workspace_id,
+            layer: spec.layer,
+            snap_zone,
+            rect,
+            floating_rect: clamped_floating,
+            min_size: spec.min_size,
+            max_size: spec.max_size,
+            opaque: spec.opaque,
+            focusable: spec.focusable,
+            minimized: false,
+            visible: true,
+            focus_epoch,
+        };
+        self.windows.insert(spec.window_id, placement);
+
+        if spec.layer == WindowLayer::NormalWindow || spec.layer == WindowLayer::AlwaysOnTop {
+            self.layout_store.remember(
+                placement.app_key_hash,
+                placement.preferred_monitor_id,
+                placement.workspace_id,
+                placement.snap_zone,
+                placement.floating_rect,
+            );
+        }
+        Ok(placement)
+    }
+
+    /// Returns the live placement of `window_id`, if present.
+    pub fn window(&self, window_id: WindowId) -> Option<WindowPlacement> {
+        self.windows.get(&window_id).copied()
+    }
+
+    /// Focuses and raises `window_id` within its security layer; rejects raising non-lock-screen
+    /// windows while the lock screen is active.
+    pub fn focus_window(
+        &mut self,
+        window_id: WindowId,
+    ) -> Result<WindowPlacement, WorkspacePolicyError> {
+        let layer = self
+            .windows
+            .get(&window_id)
+            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?
+            .layer;
+        if self.lock_screen_active && layer != WindowLayer::LockScreenCover {
+            return Err(WorkspacePolicyError::BlockedByLockScreen);
+        }
+        let epoch = self.alloc_focus_epoch();
+        let win = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        win.minimized = false;
+        win.visible = true;
+        if win.focusable {
+            win.focus_epoch = epoch;
+        }
+        Ok(*win)
+    }
+
+    /// Minimizes or restores `window_id`; minimizing automatically falls focus back to the
+    /// previous MRU window on that monitor/workspace.
+    pub fn set_minimized(
+        &mut self,
+        window_id: WindowId,
+        minimized: bool,
+    ) -> Result<Option<WindowId>, WorkspacePolicyError> {
+        let (monitor_id, workspace_id, layer) = {
+            let win = self
+                .windows
+                .get(&window_id)
+                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+            (win.monitor_id, win.workspace_id, win.layer)
+        };
+        if !minimized && self.lock_screen_active && layer != WindowLayer::LockScreenCover {
+            return Err(WorkspacePolicyError::BlockedByLockScreen);
+        }
+        let epoch = if minimized {
+            None
+        } else {
+            Some(self.alloc_focus_epoch())
+        };
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.minimized = minimized;
+            if let Some(e) = epoch
+                && win.focusable
+            {
+                win.focus_epoch = e;
+            }
+        }
+        Ok(self.focused_window_on(monitor_id, workspace_id))
+    }
+
+    /// Closes `window_id`, persisting its layout and returning the automatically promoted MRU
+    /// focused window on that monitor/workspace (if any).
+    pub fn close_window(
+        &mut self,
+        window_id: WindowId,
+    ) -> Result<Option<WindowId>, WorkspacePolicyError> {
+        let win = self
+            .windows
+            .remove(&window_id)
+            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        if win.layer == WindowLayer::NormalWindow || win.layer == WindowLayer::AlwaysOnTop {
+            self.layout_store.remember(
+                win.app_key_hash,
+                win.preferred_monitor_id,
+                win.workspace_id,
+                win.snap_zone,
+                win.floating_rect,
+            );
+        }
+        Ok(self.focused_window_on(win.monitor_id, win.workspace_id))
+    }
+
+    /// Snaps or moves `window_id` into `snap_zone` (with optional updated floating bounds),
+    /// clamping strictly into its hosting monitor's safe work area and persisting the layout.
+    pub fn set_window_snap(
+        &mut self,
+        window_id: WindowId,
+        snap_zone: SnapZone,
+        floating_override: Option<LogicalRect>,
+    ) -> Result<WindowPlacement, WorkspacePolicyError> {
+        let (monitor_id, cur_floating, min_size, max_size) = {
+            let win = self
+                .windows
+                .get(&window_id)
+                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+            (
+                win.monitor_id,
+                win.floating_rect,
+                win.min_size,
+                win.max_size,
+            )
+        };
+        let area = self
+            .monitors
+            .get(&monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?
+            .area;
+        let next_floating = floating_override.unwrap_or(cur_floating);
+        let rect = compute_snap_rect(&area, snap_zone, next_floating, min_size, max_size)?;
+        let clamped_floating = if snap_zone == SnapZone::Floating {
+            rect
+        } else {
+            compute_snap_rect(&area, SnapZone::Floating, next_floating, min_size, max_size)?
+        };
+
+        let win = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        win.snap_zone = snap_zone;
+        win.rect = rect;
+        win.floating_rect = clamped_floating;
+        let updated = *win;
+
+        if updated.layer == WindowLayer::NormalWindow || updated.layer == WindowLayer::AlwaysOnTop {
+            self.layout_store.remember(
+                updated.app_key_hash,
+                updated.preferred_monitor_id,
+                updated.workspace_id,
+                updated.snap_zone,
+                updated.floating_rect,
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Moves `window_id` to `target_monitor` and `target_workspace`, updating its preferred monitor
+    /// and clamping its bounds cleanly into the destination monitor's work area.
+    pub fn move_window_to(
+        &mut self,
+        window_id: WindowId,
+        target_monitor: MonitorId,
+        target_workspace: WorkspaceId,
+    ) -> Result<WindowPlacement, WorkspacePolicyError> {
+        let area = self
+            .monitors
+            .get(&target_monitor)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(target_monitor))?
+            .area;
+        let (snap_zone, floating_rect, min_size, max_size) = {
+            let win = self
+                .windows
+                .get(&window_id)
+                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+            (win.snap_zone, win.floating_rect, win.min_size, win.max_size)
+        };
+        let rect = compute_snap_rect(&area, snap_zone, floating_rect, min_size, max_size)?;
+        let clamped_floating = if snap_zone == SnapZone::Floating {
+            rect
+        } else {
+            compute_snap_rect(&area, SnapZone::Floating, floating_rect, min_size, max_size)?
+        };
+        let epoch = self.alloc_focus_epoch();
+        let win = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        win.monitor_id = target_monitor;
+        win.preferred_monitor_id = target_monitor;
+        win.workspace_id = target_workspace;
+        win.rect = rect;
+        win.floating_rect = clamped_floating;
+        if win.focusable && (!self.lock_screen_active || win.layer == WindowLayer::LockScreenCover)
+        {
+            win.focus_epoch = epoch;
+        }
+        let updated = *win;
+        if updated.layer == WindowLayer::NormalWindow || updated.layer == WindowLayer::AlwaysOnTop {
+            self.layout_store.remember(
+                updated.app_key_hash,
+                updated.preferred_monitor_id,
+                updated.workspace_id,
+                updated.snap_zone,
+                updated.floating_rect,
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Switches `monitor_id` to virtual workspace `workspace_id`, returning the deterministically
+    /// restored MRU focused window on that workspace (if any).
+    pub fn switch_workspace(
+        &mut self,
+        monitor_id: MonitorId,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WindowId>, WorkspacePolicyError> {
+        let mon = self
+            .monitors
+            .get_mut(&monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
+        mon.active_workspace = workspace_id;
+        Ok(self.focused_window_on(monitor_id, workspace_id))
+    }
+
+    /// Returns the MRU focused window on `(monitor_id, workspace_id)`.
+    ///
+    /// When the lock screen is active, focus resolves exclusively to a visible `LockScreenCover`
+    /// surface (never a regular or fullscreen application window).
+    pub fn focused_window_on(
+        &self,
+        monitor_id: MonitorId,
+        workspace_id: WorkspaceId,
+    ) -> Option<WindowId> {
+        if self.lock_screen_active {
+            return self
+                .windows
+                .values()
+                .filter(|w| {
+                    w.monitor_id == monitor_id
+                        && w.visible
+                        && !w.minimized
+                        && w.layer == WindowLayer::LockScreenCover
+                })
+                .max_by_key(|w| (w.focus_epoch, w.window_id))
+                .map(|w| w.window_id);
+        }
+        self.windows
+            .values()
+            .filter(|w| {
+                w.monitor_id == monitor_id
+                    && w.visible
+                    && !w.minimized
+                    && w.focusable
+                    && (w.workspace_id == workspace_id || w.layer.is_workspace_sticky())
+                    && w.layer != WindowLayer::Background
+                    && w.layer != WindowLayer::BottomWidget
+                    && w.layer != WindowLayer::SystemChrome
+                    && w.layer != WindowLayer::LockScreenCover
+            })
+            .max_by_key(|w| (w.focus_epoch, w.layer, w.window_id))
+            .map(|w| w.window_id)
+    }
+
+    /// Evaluates whether `monitor_id` qualifies for unredirected fullscreen direct scanout
+    /// (bypassing Liquid Glass backdrop blur for zero overhead).
+    pub fn direct_scanout_decision(
+        &self,
+        monitor_id: MonitorId,
+    ) -> Result<DirectScanoutDecision, WorkspacePolicyError> {
+        let mon = self
+            .monitors
+            .get(&monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
+        if self.lock_screen_active {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::LockScreenActive,
+            ));
+        }
+
+        let Some(focused_id) = self.focused_window_on(monitor_id, mon.active_workspace) else {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::NoFocusedFullscreenWindow,
+            ));
+        };
+        let Some(win) = self.windows.get(&focused_id) else {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::NoFocusedFullscreenWindow,
+            ));
+        };
+        if win.snap_zone != SnapZone::Fullscreen {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::NoFocusedFullscreenWindow,
+            ));
+        }
+        if !win.opaque {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::SurfaceNotOpaque,
+            ));
+        }
+        if !win.rect.covers(mon.area.bounds) {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::DoesNotCoverMonitor,
+            ));
+        }
+
+        // Deny direct scanout if any visible overlay surface sits above the fullscreen window.
+        if let Some(occluder) = self
+            .windows
+            .values()
+            .filter(|other| {
+                other.window_id != win.window_id
+                    && self.is_visible_on_monitor(other, monitor_id, mon.active_workspace)
+                    && other.layer.occludes_direct_scanout()
+            })
+            .max_by_key(|other| other.layer)
+        {
+            return Ok(DirectScanoutDecision::Denied(
+                DirectScanoutDenied::OccludedByLayer(occluder.layer),
+            ));
+        }
+
+        Ok(DirectScanoutDecision::Eligible {
+            monitor_id,
+            window_id: win.window_id,
+            bypass_backdrop_blur: true,
+        })
+    }
+
+    /// Computes the deterministic bottom-to-top visible z-order stack for `monitor_id` directly
+    /// into caller-supplied slice `out` with **zero heap allocations**.
+    pub fn compute_z_order_into(
+        &self,
+        monitor_id: MonitorId,
+        out: &mut [ZOrderEntry],
+    ) -> Result<usize, WorkspacePolicyError> {
+        let mon = self
+            .monitors
+            .get(&monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
+        let active_ws = mon.active_workspace;
+        let focused_id = self.focused_window_on(monitor_id, active_ws);
+        let scanout_win = match self.direct_scanout_decision(monitor_id)? {
+            DirectScanoutDecision::Eligible { window_id, .. } => Some(window_id),
+            DirectScanoutDecision::Denied(_) => None,
+        };
+
+        let mut needed = 0usize;
+        for win in self.windows.values() {
+            if !self.is_visible_on_monitor(win, monitor_id, active_ws) {
+                continue;
+            }
+            if needed < out.len() {
+                out[needed] = ZOrderEntry {
+                    window_id: win.window_id,
+                    monitor_id: win.monitor_id,
+                    workspace_id: win.workspace_id,
+                    layer: win.layer,
+                    rect: win.rect,
+                    focused: focused_id == Some(win.window_id),
+                    direct_scanout: scanout_win == Some(win.window_id),
+                };
+            }
+            needed += 1;
+        }
+        if needed > out.len() {
+            return Err(WorkspacePolicyError::OutputBufferTooSmall {
+                needed,
+                available: out.len(),
+            });
+        }
+
+        // Strict monotonic security-layer ordering (LockScreenCover always highest), breaking ties
+        // within a layer by MRU focus epoch and stable window_id. Uses allocation-free sort.
+        let slice = &mut out[..needed];
+        slice.sort_unstable_by_key(|entry| {
+            let epoch = self
+                .windows
+                .get(&entry.window_id)
+                .map_or(0, |w| w.focus_epoch);
+            (entry.layer, epoch, entry.window_id)
+        });
+        Ok(needed)
+    }
+
+    /// Returns a read-only summary snapshot of monitors, windows, lock state, and scanout status.
+    pub fn summary(&self) -> WorkspacePolicySummary {
+        let mut direct_scanout_monitors = 0usize;
+        for &mon_id in self.monitors.keys() {
+            if matches!(
+                self.direct_scanout_decision(mon_id),
+                Ok(DirectScanoutDecision::Eligible { .. })
+            ) {
+                direct_scanout_monitors += 1;
+            }
+        }
+        WorkspacePolicySummary {
+            monitor_count: self.monitors.len(),
+            primary_monitor_id: self.primary_monitor_id(),
+            window_count: self.windows.len(),
+            lock_screen_active: self.lock_screen_active,
+            direct_scanout_monitors,
+            total_hotplug_rescues: self.total_hotplug_rescues,
+            total_hotplug_restores: self.total_hotplug_restores,
+            remembered_app_layouts: self.layout_store.len(),
+        }
+    }
+
+    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
+    pub fn status_json(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&WorkspaceSelftestReport>,
+    ) -> String {
+        let s = self.summary();
+        let primary_str = match s.primary_monitor_id {
+            Some(id) => format!("{}", id.0),
+            None => String::from("null"),
+        };
+        let selftest_json = match last_selftest {
+            Some(r) => r.to_json_object(),
+            None => String::from("null"),
+        };
+        let mut out = format!(
+            "{{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":{},\"monitor_count\":{},\"primary_monitor_id\":{},\"window_count\":{},\"lock_screen_active\":{},\"direct_scanout_monitors\":{},\"total_hotplug_rescues\":{},\"total_hotplug_restores\":{},\"remembered_app_layouts\":{},\"selftest_runs\":{},\"monitors\":[",
+            WORKSPACE_LAYOUT_VERSION,
+            s.monitor_count,
+            primary_str,
+            s.window_count,
+            s.lock_screen_active,
+            s.direct_scanout_monitors,
+            s.total_hotplug_rescues,
+            s.total_hotplug_restores,
+            s.remembered_app_layouts,
+            selftest_runs,
+        );
+        for (idx, mon) in self.monitors.values().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let scanout_eligible = matches!(
+                self.direct_scanout_decision(mon.area.id),
+                Ok(DirectScanoutDecision::Eligible { .. })
+            );
+            out.push_str(&format!(
+                "{{\"monitor_id\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"scale_pct\":{},\"primary\":{},\"active_workspace\":{},\"direct_scanout_eligible\":{}}}",
+                mon.area.id.0,
+                mon.area.bounds.x,
+                mon.area.bounds.y,
+                mon.area.bounds.width,
+                mon.area.bounds.height,
+                mon.area.scale_pct,
+                mon.area.is_primary,
+                mon.active_workspace.index(),
+                scanout_eligible,
+            ));
+        }
+        out.push_str(&format!("],\"last_selftest\":{}}}\n", selftest_json));
+        out
+    }
+
+    fn alloc_focus_epoch(&mut self) -> u64 {
+        let e = self.next_focus_epoch;
+        self.next_focus_epoch = self.next_focus_epoch.saturating_add(1);
+        e
+    }
+
+    fn is_visible_on_monitor(
+        &self,
+        win: &WindowPlacement,
+        monitor_id: MonitorId,
+        active_workspace: WorkspaceId,
+    ) -> bool {
+        if win.monitor_id != monitor_id || !win.visible || win.minimized {
+            return false;
+        }
+        if win.layer == WindowLayer::LockScreenCover {
+            return self.lock_screen_active;
+        }
+        win.workspace_id == active_workspace || win.layer.is_workspace_sticky()
+    }
+}
+
+/// Computes deterministic clamped bounds for a window in `snap_zone` on `monitor`.
+///
+/// All tiled, snapped, maximized, picture-in-picture, and floating placements stay strictly within
+/// `monitor.safe_work_area()` (never covering the top system bar or bottom dock); only
+/// [`SnapZone::Fullscreen`] spans `monitor.bounds`.
+pub fn compute_snap_rect(
+    monitor: &MonitorWorkArea,
+    snap_zone: SnapZone,
+    floating_rect: LogicalRect,
+    min_size: (u32, u32),
+    max_size: Option<(u32, u32)>,
+) -> Result<LogicalRect, WorkspacePolicyError> {
+    let safe = monitor.safe_work_area()?;
+    let half_w = safe.width / 2;
+    let rem_w = safe.width - half_w;
+    let half_h = safe.height / 2;
+    let rem_h = safe.height - half_h;
+
+    let rect = match snap_zone {
+        SnapZone::Fullscreen => monitor.bounds,
+        SnapZone::Maximized => safe,
+        SnapZone::LeftHalf => LogicalRect::new(safe.x, safe.y, half_w, safe.height),
+        SnapZone::RightHalf => LogicalRect::new(safe.x + half_w as i32, safe.y, rem_w, safe.height),
+        SnapZone::TopLeft => LogicalRect::new(safe.x, safe.y, half_w, half_h),
+        SnapZone::TopRight => LogicalRect::new(safe.x + half_w as i32, safe.y, rem_w, half_h),
+        SnapZone::BottomLeft => LogicalRect::new(safe.x, safe.y + half_h as i32, half_w, rem_h),
+        SnapZone::BottomRight => {
+            LogicalRect::new(safe.x + half_w as i32, safe.y + half_h as i32, rem_w, rem_h)
+        }
+        SnapZone::PictureInPicture => {
+            let eff_min_w = min_size.0.max(PIP_MIN_WIDTH).min(safe.width);
+            let w = (safe.width / 4)
+                .clamp(eff_min_w, PIP_MAX_WIDTH.min(safe.width))
+                .min(safe.width);
+            let eff_min_h = min_size.1.max(PIP_MIN_HEIGHT).min(safe.height);
+            let h = ((w * 9) / 16)
+                .clamp(eff_min_h, PIP_MAX_HEIGHT.min(safe.height))
+                .min(safe.height);
+            let margin_x = PIP_MARGIN_PX.min(safe.width.saturating_sub(w));
+            let margin_y = PIP_MARGIN_PX.min(safe.height.saturating_sub(h));
+            let x = safe.x + (safe.width - w - margin_x) as i32;
+            let y = safe.y + (safe.height - h - margin_y) as i32;
+            LogicalRect::new(x, y, w, h)
+        }
+        SnapZone::Floating => {
+            let eff_min_w = min_size.0.max(MIN_WINDOW_WIDTH).min(safe.width);
+            let eff_min_h = min_size.1.max(MIN_WINDOW_HEIGHT).min(safe.height);
+            let eff_max_w = max_size
+                .map_or(safe.width, |(mw, _)| mw.max(eff_min_w))
+                .min(safe.width);
+            let eff_max_h = max_size
+                .map_or(safe.height, |(_, mh)| mh.max(eff_min_h))
+                .min(safe.height);
+            let w = floating_rect.width.clamp(eff_min_w, eff_max_w);
+            let h = floating_rect.height.clamp(eff_min_h, eff_max_h);
+            let max_x = safe.x + (safe.width - w) as i32;
+            let max_y = safe.y + (safe.height - h) as i32;
+            let x = floating_rect.x.clamp(safe.x, max_x);
+            let y = floating_rect.y.clamp(safe.y, max_y);
+            LogicalRect::new(x, y, w, h)
+        }
+    };
+    Ok(rect)
+}
+
+/// Runs a deterministic in-memory self-test exercising dual-monitor tiling/insets, z-order
+/// lock-screen dominance, fullscreen direct scanout, hotplug rescue/restore, MRU focus, and
+/// `CRNWSP01` CRC tamper fallback.
+pub fn run_selftest() -> WorkspaceSelftestReport {
+    match run_selftest_inner() {
+        Ok(report) => report,
+        Err(err) => WorkspaceSelftestReport {
+            ok: false,
+            checks_passed: 0,
+            tiling_insets_verified: false,
+            z_order_security_verified: false,
+            hotplug_rescue_verified: false,
+            mru_focus_verified: false,
+            layout_codec_verified: false,
+            error: Some(err),
+        },
+    }
+}
+
+fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
+    let mut policy = WorkspaceWindowPolicy::new();
+    let edp = MonitorWorkArea {
+        id: MonitorId(1),
+        bounds: LogicalRect::new(0, 0, 1920, 1080),
+        scale_pct: 100,
+        insets: WorkAreaInsets::default(),
+        is_primary: true,
+    };
+    let hdmi4k = MonitorWorkArea {
+        id: MonitorId(2),
+        bounds: LogicalRect::new(1920, 0, 3840, 2160),
+        scale_pct: 150,
+        insets: WorkAreaInsets::default(),
+        is_primary: false,
+    };
+    policy
+        .add_or_reconnect_monitor(edp)
+        .map_err(|e| format!("{e}"))?;
+    policy
+        .add_or_reconnect_monitor(hdmi4k)
+        .map_err(|e| format!("{e}"))?;
+
+    // 1. Tiling respects safe work-area insets (never covers system bar or dock).
+    let edp_safe = edp.safe_work_area().map_err(|e| format!("{e}"))?;
+    let w1 = policy
+        .open_window(WindowSpec {
+            window_id: WindowId(1),
+            app_key_hash: AppKeyHash::from_app_id("browser"),
+            monitor_id: Some(edp.id),
+            workspace_id: Some(WorkspaceId::ONE),
+            layer: WindowLayer::NormalWindow,
+            snap_zone: SnapZone::LeftHalf,
+            floating_rect: LogicalRect::new(100, 100, 800, 600),
+            min_size: (320, 240),
+            max_size: None,
+            opaque: true,
+            focusable: true,
+            use_remembered_layout: false,
+        })
+        .map_err(|e| format!("{e}"))?;
+    if !edp_safe.contains_rect(w1.rect) || w1.rect.y != 32 {
+        return Err(String::from("left half tile violated work-area insets"));
+    }
+
+    // 2. Fullscreen direct scanout + lock-screen z-order dominance.
+    let w_game = policy
+        .open_window(WindowSpec {
+            window_id: WindowId(2),
+            app_key_hash: AppKeyHash::from_app_id("fullscreen-game"),
+            monitor_id: Some(hdmi4k.id),
+            workspace_id: Some(WorkspaceId::ONE),
+            layer: WindowLayer::NormalWindow,
+            snap_zone: SnapZone::Fullscreen,
+            floating_rect: LogicalRect::new(2000, 100, 1280, 720),
+            min_size: (640, 480),
+            max_size: None,
+            opaque: true,
+            focusable: true,
+            use_remembered_layout: false,
+        })
+        .map_err(|e| format!("{e}"))?;
+    if !matches!(
+        policy.direct_scanout_decision(hdmi4k.id),
+        Ok(DirectScanoutDecision::Eligible {
+            window_id,
+            bypass_backdrop_blur: true,
+            ..
+        }) if window_id == w_game.window_id
+    ) {
+        return Err(String::from(
+            "opaque fullscreen did not qualify for direct scanout",
+        ));
+    }
+    let _lock = policy
+        .open_window(WindowSpec {
+            window_id: WindowId(3),
+            app_key_hash: AppKeyHash::from_app_id("lock-screen"),
+            monitor_id: Some(hdmi4k.id),
+            workspace_id: Some(WorkspaceId::ONE),
+            layer: WindowLayer::LockScreenCover,
+            snap_zone: SnapZone::Fullscreen,
+            floating_rect: hdmi4k.bounds,
+            min_size: (320, 240),
+            max_size: None,
+            opaque: true,
+            focusable: true,
+            use_remembered_layout: false,
+        })
+        .map_err(|e| format!("{e}"))?;
+    policy.set_lock_screen_active(true);
+    if !matches!(
+        policy.direct_scanout_decision(hdmi4k.id),
+        Ok(DirectScanoutDecision::Denied(
+            DirectScanoutDenied::LockScreenActive
+        ))
+    ) {
+        return Err(String::from("lock screen failed to deny direct scanout"));
+    }
+    let mut zbuf = [ZOrderEntry::default(); 8];
+    let zlen = policy
+        .compute_z_order_into(hdmi4k.id, &mut zbuf)
+        .map_err(|e| format!("{e}"))?;
+    if zlen < 2 || zbuf[zlen - 1].layer != WindowLayer::LockScreenCover {
+        return Err(String::from("lock screen not strictly topmost in z-order"));
+    }
+    policy.set_lock_screen_active(false);
+
+    // 3. Hotplug unplug rescues w_game onto primary eDP and reconnect restores it to 4K HDMI.
+    let mig = policy
+        .unplug_monitor(hdmi4k.id)
+        .map_err(|e| format!("{e}"))?;
+    if mig.rescued_windows < 1
+        || policy.window(w_game.window_id).map(|w| w.monitor_id) != Some(edp.id)
+    {
+        return Err(String::from(
+            "unplug did not rescue window onto primary monitor",
+        ));
+    }
+    let attach = policy
+        .add_or_reconnect_monitor(hdmi4k)
+        .map_err(|e| format!("{e}"))?;
+    if attach.restored_windows < 1
+        || policy.window(w_game.window_id).map(|w| w.monitor_id) != Some(hdmi4k.id)
+    {
+        return Err(String::from("reconnect did not restore rescued window"));
+    }
+
+    // 4. MRU focus fallback on close.
+    let w_top = policy
+        .open_window(WindowSpec {
+            window_id: WindowId(4),
+            app_key_hash: AppKeyHash::from_app_id("editor"),
+            monitor_id: Some(edp.id),
+            workspace_id: Some(WorkspaceId::ONE),
+            layer: WindowLayer::NormalWindow,
+            snap_zone: SnapZone::RightHalf,
+            floating_rect: LogicalRect::new(200, 120, 800, 600),
+            min_size: (320, 240),
+            max_size: None,
+            opaque: true,
+            focusable: true,
+            use_remembered_layout: false,
+        })
+        .map_err(|e| format!("{e}"))?;
+    let promoted = policy
+        .close_window(w_top.window_id)
+        .map_err(|e| format!("{e}"))?;
+    if promoted != Some(w1.window_id) {
+        return Err(String::from(
+            "MRU focus did not fall back to previous window",
+        ));
+    }
+
+    // 5. CRNWSP01 encode/decode + CRC bit-flip fallback.
+    let blob = policy.layout_store().encode().map_err(|e| format!("{e}"))?;
+    let (decoded, ok_valid) = AppLayoutStore::decode_or_default(&blob);
+    if !ok_valid || decoded.is_empty() {
+        return Err(String::from("CRNWSP01 valid roundtrip failed"));
+    }
+    let mut bad = blob;
+    bad[10] ^= 0xFF;
+    let (fallback, ok_corrupt) = AppLayoutStore::decode_or_default(&bad);
+    if ok_corrupt || !fallback.is_empty() {
+        return Err(String::from(
+            "CRNWSP01 corrupt blob did not fall back cleanly",
+        ));
+    }
+
+    Ok(WorkspaceSelftestReport {
+        ok: true,
+        checks_passed: 5,
+        tiling_insets_verified: true,
+        z_order_security_verified: true,
+        hotplug_rescue_verified: true,
+        mru_focus_verified: true,
+        layout_codec_verified: true,
+        error: None,
+    })
+}
+
+fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn json_escape_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}

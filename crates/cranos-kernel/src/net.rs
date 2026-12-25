@@ -5106,6 +5106,12 @@ impl NetStack {
         } else if method == "POST" && path_base == "/desktop/pacer/selftest" {
             let body = crate::frame_pacer::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/desktop/workspace/policy" {
+            let body = crate::workspace_window_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/workspace/selftest" {
+            let body = crate::workspace_window_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

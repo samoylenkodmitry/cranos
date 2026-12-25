@@ -215,6 +215,7 @@ pub mod wgsl_pipeline;
 pub mod wifi;
 pub mod win_agent_proto;
 pub mod win_lifecycle;
+pub mod workspace_window_policy;
 pub mod win_platform;
 pub mod win_snapshot;
 pub mod windows_disk;

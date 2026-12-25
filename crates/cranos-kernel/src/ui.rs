@@ -150,7 +150,8 @@ pub enum UiAction {
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
     /// Shows a guest in the common window. A dock click on the guest in front hides the window.
-    ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
+    /// `launch`: the program in a shared guest. `dock`: a second click hides the window.
+    ShowGuest { binding: cranos_runtime::surface::Binding, launch: Option<u32>, dock: bool },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
     /// Ends a closed program that keeps the graphics card. The text is the key of its memory.

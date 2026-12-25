@@ -311,7 +311,8 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc, uint64_t now_ms) {
     }
 }
 
-static void x11_sync_surface_meta(Display *d, Window root, unsigned *last_wins) {
+// `front` is the launch of the program in front, or 0.
+static void x11_sync_surface_meta(Display *d, Window root, unsigned front, unsigned *last_wins, unsigned *last_front) {
     Window r_ret = None, p_ret = None, *children = NULL;
     unsigned nchildren = 0;
     if (!XQueryTree(d, root, &r_ret, &p_ret, &children, &nchildren))
@@ -324,9 +325,10 @@ static void x11_sync_surface_meta(Display *d, Window root, unsigned *last_wins) 
     }
     if (children)
         XFree(children);
-    if (active_wins != *last_wins) {
+    if (active_wins != *last_wins || front != *last_front) {
         *last_wins = active_wins;
-        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS, (uint64_t)active_wins, 0);
+        *last_front = front;
+        (void)call(HC_SURFACE_META, SURFACE_META_ASKS | SURFACE_META_LAYOUTS, (uint64_t)active_wins, front);
     }
 }
 #endif
@@ -879,7 +881,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 #ifndef CRANOS_X11_TEST
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);
-    unsigned last_meta_wins = UINT_MAX;
+    unsigned last_meta_wins = UINT_MAX, last_front = 0;
     unsigned meta_ticks = 0;
     uint64_t inbox_ms = 0;
 #endif
@@ -938,7 +940,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         if (cranos_is_due(&inbox_ms, now_ms, 100))
             (void)cranos_inbox_poll(call);
         if ((++meta_ticks % 20u) == 1u) {
-            x11_sync_surface_meta(d, root, &last_meta_wins);
+            x11_sync_surface_meta(d, root, front.launch, &last_meta_wins, &last_front);
             if (!first_frame)
                 tell_windows(last_meta_wins != 0);
         }
@@ -1090,6 +1092,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                         close(cfd);
                     }
                 }
+                break;
+            case CRANOS_EV_SHOW:
+                front_show(&front, b, a);
                 break;
             case 9:
                 if (!a)

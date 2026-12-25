@@ -750,7 +750,9 @@ fn focus_running_binding(
         s.actions.push(crate::ui::UiAction::FocusV2Window(window));
         s.notify();
     } else {
-        let _ = live_window::focus_live_surface(binding);
+        let program = catalog_index.and_then(|index| live_window::catalog().get(index).cloned());
+        let launches = program.map(|entry| crate::zygote_bridge::launches_of(binding, entry.program()));
+        let _ = live_window::show_program(binding, &launches.unwrap_or_default());
         let mut s = shared.borrow_mut();
         s.desktop.open_or_focus(AppId::Guest);
         s.notify();

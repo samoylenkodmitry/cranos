@@ -3454,6 +3454,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                     id,
                                     regs.rbx,
                                     regs.rcx as u32,
+                                    regs.rdx as u32,
                                 );
                                 0
                             } else {

@@ -253,8 +253,10 @@ class Person:
     def start(self, entry):
         """Start a program from the launcher. Return its surface after the first picture.
 
-        A second program of the same container comes into the window of the first one."""
+        A second program of the same container comes into the window of the first one. A program that came back
+        with its container only comes to the front."""
         known, frames = self.sessions(), self.d.get("/vm/window").get("frames") or 0
+        runs = entry["label"] in self.running()
         at = len(self.log.read_text(errors="replace"))
         self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
         began = time.monotonic()
@@ -268,8 +270,8 @@ class Person:
             state = self.d.get("/vm/window")
             if state.get("surface_id") in surfaces(state) - known:
                 return state["surface_id"] if state["presented"] else None
-            shared = any("," in text and entry["label"] in text.split(", ") for text in self.labels())
-            return state["surface_id"] if shared and state["frames"] > frames else None
+            in_front = self.d.control(tag="bar:app")["label"] == entry["label"]
+            return state["surface_id"] if in_front and (runs or state["frames"] > frames) else None
 
         surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.05)
         self.start_log = self.log.read_text(errors="replace")[at:]  # From the click to the first picture.
@@ -277,6 +279,11 @@ class Person:
         time.sleep(6)
         self.steps.picture(entry["label"])
         return surface
+
+    def running(self):
+        """The names of the programs in shared containers."""
+        return {app["label"] for group in self.d.get("/zygote/status")["groups"] for app in group["apps"]
+                if app["state"] == "running"}
 
     def front(self, surface=None):
         """Show the window of the Linux programs with one session. The default is the last one."""
@@ -712,18 +719,27 @@ def day(p, record):
     with steps("quit the browser with its own key", needs=again):
         steps.ready()
         p.show_page()
-        surface = d.get("/vm/window")["surface_id"]
+        surface, others = d.get("/vm/window")["surface_id"], p.running() - {browser["label"]}
         p.with_ctrl("q")
         began = time.monotonic()
         time.sleep(3)
         steps.picture("after Ctrl and Q")
-        if surface in p.sessions():
+
+        def ended():
+            return browser["label"] not in p.running() if others else surface not in p.sessions()
+
+        if not ended():
             # Firefox asks when it has more than one tab. The button to quit has the focus.
             steps.note("the browser asks before it quits")
             p.key("Enter")
             began = time.monotonic()
-        wait_for("end of the window", lambda: surface not in p.sessions(), 30)
-        steps.number("the window went away after", round(time.monotonic() - began, 1), "s")
+        wait_for("end of the browser", ended, 30)
+        steps.number("the browser ended after", round(time.monotonic() - began, 1), "s")
+        if others:
+            # The other programs of the container go on. One of them gets the window and the keys.
+            assert p.running() == others and surface in p.sessions(), p.running()
+            wait_for("another program in front", lambda: d.control(tag="bar:app")["label"] in others, 10)
+            steps.picture("the program that stays")
         told = [text for text in p.labels() if "ended without a warning" in text]
         assert not told, told
     with steps("start the other programs again", needs=again):

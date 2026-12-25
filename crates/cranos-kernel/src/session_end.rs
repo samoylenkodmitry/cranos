@@ -110,7 +110,8 @@ pub fn show(panel: u64) {
 pub fn take_show() -> Option<UiAction> {
     let id = SHOW.lock().take()?;
     let (binding, window) = window_of(id)?;
-    Some(window.map_or(UiAction::ShowGuest { binding, dock: false }, UiAction::FocusV2Window))
+    let launch = QUITS.lock().iter().find(|quit| quit.id == id).and_then(|quit| quit.one_of).map(|(_, launch)| launch);
+    Some(window.map_or(UiAction::ShowGuest { binding, launch, dock: false }, UiAction::FocusV2Window))
 }
 
 /// The guest of a program and the window for its question. A program without own windows has none.

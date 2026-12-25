@@ -235,7 +235,7 @@ def main():
                         exercise(boot, not args.no_check)
                 run_boot(tmp, data, more, disk, args.capture / f"{case}-{run}.log", work)
                 if case == "restart":
-                    state = subprocess.run(["dumpe2fs", "-h", f"{data}?offset=1048576"], capture_output=True, text=True).stdout
+                    state = subprocess.run(["debugfs", "-R", "stats -h", f"{data}?offset=1048576"], capture_output=True, text=True).stdout
                     assert "needs_recovery" not in state and re.search(r"state:\s+clean\b", state), state
                 print(f"PASS {case}", flush=True)
 

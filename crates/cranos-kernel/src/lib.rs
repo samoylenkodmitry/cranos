@@ -1431,7 +1431,21 @@ impl BootAutostart {
         }
         let mut still_pending = Vec::new();
         let mut triggered_render = false;
+        // The saved memory of a program needs the password first. A container without one starts behind the lock.
+        let locked = store_key::state() == store_key::State::Locked;
+        let waits = |app: &cranos_runtime::system_config::BootApp| match app {
+            cranos_runtime::system_config::BootApp::Builtin(_) => false,
+            cranos_runtime::system_config::BootApp::App(_) => true,
+            cranos_runtime::system_config::BootApp::Container(key) => {
+                let mut own = catalog.iter().filter(|e| cranos_runtime::system_config::container_key(e) == *key);
+                own.any(|entry| entry.keep_memory && vm_snapshot_store::has_slot(&session_end::memory_name(entry)))
+            }
+        };
         for app in core::mem::take(&mut self.pending) {
+            if locked && waits(&app) {
+                still_pending.push(app);
+                continue;
+            }
             match app {
                 cranos_runtime::system_config::BootApp::Builtin(b) => {
                     let Some(id) = desktop::AppId::from_builtin_boot_app(b) else {

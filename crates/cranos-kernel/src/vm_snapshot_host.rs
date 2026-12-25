@@ -610,6 +610,10 @@ fn take_memory(patience_ns: u64) -> bool {
             return true;
         }
     }
+    // The stored Windows comes back from the disk too.
+    if crate::svm_uefi::stored::forget_saved() {
+        return true;
+    }
     let list = SNAPSHOTS.lock();
     // A guest uses the blocks of its copy. The removal of this copy frees nothing.
     let unused = |snap: &&Arc<LiveVmSnapshot>| {

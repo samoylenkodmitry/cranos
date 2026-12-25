@@ -3136,6 +3136,7 @@ impl VmExecState<'_> {
                                 id,
                                 self.regs.rbx,
                                 self.regs.rcx as u32,
+                                self.regs.rdx as u32,
                             );
                             0
                         } else {

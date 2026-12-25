@@ -724,7 +724,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
         windows.push(command.checked(is_front(id)).into());
     }
     for guest in crate::live_window::common_guests() {
-        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         let command = Command::new(guest.label, act(shared, show));
         windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }

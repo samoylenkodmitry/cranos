@@ -494,8 +494,9 @@ impl ZygoteGroupTable {
 
     /// The guest continues with these programs. A launch that waits for the guest gets a number after them.
     /// A launch without a file ends here when its program runs already. `prepared`: nothing of a person is in
-    /// the programs, so the ones that nobody asked for end.
-    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64, prepared: bool) {
+    /// the programs, so the ones that nobody asked for end. Returns the program that the person started last,
+    /// when it runs already. It can be behind another one.
+    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64, prepared: bool) -> Option<u32> {
         let mut next = saved.next_app_id;
         let mut apps: Vec<ZygoteAppRecord> = saved
             .apps
@@ -513,6 +514,7 @@ impl ZygoteGroupTable {
             .collect();
         let old = apps.len();
         let mut asked = Vec::new();
+        let mut shown = None;
         // The number of each waiting launch before and after.
         let mut numbers = Vec::new();
         for mut command in core::mem::take(&mut self.queue) {
@@ -520,8 +522,9 @@ impl ZygoteGroupTable {
                 ZygoteCommand::Spawn { app_id, program, open_file, .. } => {
                     let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else { continue };
                     let mut record = self.apps.swap_remove(at);
-                    let running = apps[..old].iter_mut().find(|app| app.program == *program && open_file.is_empty());
-                    if let Some(running) = running {
+                    let running = apps[..old].iter_mut().find(|app| app.program == *program);
+                    shown = running.as_ref().map(|running| running.app_id);
+                    if let Some(running) = running.filter(|_| open_file.is_empty()) {
                         asked.push(running.app_id);
                         numbers.push((*app_id, running.app_id));
                         running.catalog_index = record.catalog_index;
@@ -551,6 +554,7 @@ impl ZygoteGroupTable {
         self.apps = apps;
         self.next_app_id = next;
         self.mark_ready(saved.capabilities);
+        shown
     }
 
     pub fn mark_ready(&mut self, capabilities: u32) {

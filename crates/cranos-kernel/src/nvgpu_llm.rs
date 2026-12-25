@@ -12,7 +12,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_llm::{Model, ParallelRunner};
 
@@ -95,6 +95,7 @@ struct NvGpuLlm {
 }
 
 static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_DENSE_YIELD_NS: AtomicU64 = AtomicU64::new(0);
 static mut ACTIVE_LLM: Option<NvGpuLlm> = None;
 
 pub fn is_active() -> bool {
@@ -547,11 +548,13 @@ impl DenseUploadJob {
                         let need_mib =
                             ((self.w_bytes + self.kv_total_bytes as u64 + self.act_bytes) >> 20)
                                 + 32;
+                        let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
                         if need_mib > st.vram_free_mib() {
                             return Err(format!(
-                                "model needs ~{} MiB VRAM, only {} MiB free",
+                                "model needs ~{} MiB VRAM, only {} MiB free (ui_reserve={}MiB)",
                                 need_mib,
-                                st.vram_free_mib()
+                                st.vram_free_mib(),
+                                ui_budget.ui_reserve_mib()
                             ));
                         }
                         st.set_perf_boost(true);
@@ -559,7 +562,7 @@ impl DenseUploadJob {
                         self.chunk_blocks =
                             (st.stage_bytes.min(REPACK_CHUNK_MAX_BYTES) / 34).max(1);
                         kprintln!(
-                            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={} weights={}MiB) to RTX 2070 GDDR6...",
+                            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={} weights={}MiB kv={}MiB ui_reserve={}MiB kv_budget={}MiB) to RTX 2070 GDDR6...",
                             c.name,
                             self.n_layers,
                             c.embed_dim,
@@ -568,7 +571,10 @@ impl DenseUploadJob {
                             c.n_kv_heads,
                             c.vocab_size,
                             c.max_seq_len,
-                            self.w_bytes >> 20
+                            self.w_bytes >> 20,
+                            self.kv_total_bytes >> 20,
+                            ui_budget.ui_reserve_mib(),
+                            ui_budget.kv_budget_mib()
                         );
                         self.stage = DenseStage::MapArena;
                     }
@@ -1207,6 +1213,18 @@ pub fn forward_token(
     out_logits: Option<&mut [f32]>,
     runner: &dyn ParallelRunner,
 ) -> Result<Option<u32>, String> {
+    forward_token_inner(model, token, pos, compute_logits, out_logits, runner, true)
+}
+
+fn forward_token_inner(
+    model: &Model<'_>,
+    token: u32,
+    pos: usize,
+    compute_logits: bool,
+    out_logits: Option<&mut [f32]>,
+    runner: &dyn ParallelRunner,
+    yield_if_due: bool,
+) -> Result<Option<u32>, String> {
     if crate::nvgpu_qwen4::is_active()
         && let Some(q4) = model.qwen4exp()
     {
@@ -1234,7 +1252,8 @@ pub fn forward_token(
         llm.graph_sys.flush(off, 4);
     }
 
-    nvgpu_exec::with_compute(|st| {
+    let t0 = cpu::now_nanos();
+    let res = nvgpu_exec::with_compute(|st| {
         let (sem_va, target) = st.next_compute_sem();
         let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
         let argmax_off = llm.argmax_slot * SLOT_STRIDE;
@@ -1276,5 +1295,81 @@ pub fn forward_token(
             st.download_bytes_from_vram(llm.logits_va, dst_bytes)?;
         }
         Ok(Some(greedy))
-    })
+    });
+    let now = cpu::now_nanos();
+    crate::vram_arbiter::record_inference_chunk(1, now.saturating_sub(t0) / 1_000);
+    if yield_if_due {
+        let deadline_ns = crate::vram_arbiter::chunk_deadline_us().saturating_mul(1_000);
+        let last_yield = LAST_DENSE_YIELD_NS.load(Ordering::Relaxed);
+        if now.saturating_sub(last_yield) >= deadline_ns {
+            LAST_DENSE_YIELD_NS.store(now, Ordering::Relaxed);
+            crate::vram_arbiter::cooperative_chunk_yield(nvgpu_exec::is_shared_compute_ready());
+        }
+    }
+    res
+}
+
+/// Prefills `tokens` starting at `pos0` in frame-deadline-bounded chunks on either the active
+/// Qwen4-MoE or dense Q8_0 GPU engine, yielding back to Core 0 at every chunk boundary for input,
+/// thermal sampling, and early cancellation or thermal pause.
+#[allow(dead_code)]
+pub fn forward_prefill_chunked(
+    model: &Model<'_>,
+    tokens: &[u32],
+    pos0: usize,
+    compute_last_logits: bool,
+    mut out_logits: Option<&mut [f32]>,
+    runner: &dyn ParallelRunner,
+) -> Result<(usize, Option<u32>), String> {
+    if crate::nvgpu_qwen4::is_active()
+        && let Some(q4) = model.qwen4exp()
+    {
+        let mut greedy = [0u32; 8];
+        let done = crate::nvgpu_qwen4::forward_prefill_chunked(
+            q4,
+            tokens,
+            pos0,
+            compute_last_logits,
+            tokens.len(),
+            out_logits,
+            &mut greedy,
+            runner,
+        )?;
+        let tok = (done == tokens.len() && compute_last_logits).then_some(greedy[0]);
+        return Ok((done, tok));
+    }
+
+    let mut off = 0usize;
+    let mut last_greedy = None;
+    while off < tokens.len() {
+        let rem = tokens.len() - off;
+        let plan = crate::vram_arbiter::plan_inference_chunk(rem.min(8));
+        let chunk_len = plan.chunk_tokens.clamp(1, rem.min(8));
+        for step in 0..chunk_len {
+            let idx = off + step;
+            let is_final = idx + 1 == tokens.len();
+            let need_logits = is_final && compute_last_logits;
+            let dst = if need_logits { out_logits.take() } else { None };
+            last_greedy = forward_token_inner(
+                model,
+                tokens[idx],
+                pos0 + idx,
+                need_logits,
+                dst,
+                runner,
+                false,
+            )?;
+        }
+        off += chunk_len;
+        if off < tokens.len() || plan.yield_after_chunk {
+            LAST_DENSE_YIELD_NS.store(cpu::now_nanos(), Ordering::Relaxed);
+            crate::vram_arbiter::cooperative_chunk_yield(nvgpu_exec::is_shared_compute_ready());
+        }
+        if off < tokens.len()
+            && (crate::input::live_cancel_requested() || crate::power::is_gpu_cooling())
+        {
+            break;
+        }
+    }
+    Ok((off, last_greedy))
 }

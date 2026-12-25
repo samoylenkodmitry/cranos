@@ -751,8 +751,8 @@ fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Resu
     Ok(())
 }
 
-/// Returns `(gpu_va, size_bytes)` of the free upper slice inside `GOP_VRAM_RESERVE`
-/// (`~8.09 MiB` at `1920x1080`, `0 MiB` taken from the LLM model arena).
+/// Returns `(gpu_va, size_bytes)` of the transient per-frame scratch region sized by
+/// [`VramLayout`] (`0 MiB` taken from the LLM model arena).
 #[allow(dead_code)]
 pub fn gop_scratch_region() -> Option<(u64, u64)> {
     if !is_ready() {

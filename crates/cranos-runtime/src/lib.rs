@@ -7,6 +7,7 @@ pub mod ap_service;
 pub mod app_model;
 pub mod application;
 pub mod audio;
+pub mod audio_router;
 pub mod backdrop_effect;
 pub mod bar1_console;
 pub mod battery;

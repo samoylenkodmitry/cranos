@@ -32,7 +32,7 @@ static int note_mount(const char *from, const char *to, const char *fs, unsigned
 static int wait_for_disk(int fd);
 #define syncfs wait_for_disk
 /* The test counts the waits for one file and tells the kind of the volume. */
-struct statfs;
+#include <sys/statfs.h>
 static int wait_for_file(int fd);
 static int write_content(int fd, off_t from, off_t bytes, unsigned flags);
 static int tell_volume(int fd, struct statfs *volume);

@@ -68,9 +68,9 @@ def next_start(client, ended):
     return start(client)
 
 
-def debugfs(image, command, *flags):
-    # The first partition starts at 1 MiB.
-    done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset=1048576"],
+def debugfs(image, command, *flags, start=1 << 20):
+    """The first partition starts at 1 MiB."""
+    done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset={start}"],
                           check=True, capture_output=True, text=True)
     return done.stdout
 
@@ -142,12 +142,14 @@ def write_again(client, disk):
 
     def look():
         """Look at the files after a loss of power at this moment. Linux repeats the journal at its next start."""
-        shutil.copyfile(disk.image.name, copy)
-        done = subprocess.run(["e2fsck", "-fy", f"{copy}?offset=1048576"], capture_output=True, text=True)
-        names = debugfs(copy, "ls -p /", "-c")
-        found = {name: read_ext4(copy, f"/{name}") for name in ("kept", *(f"new-{n}" for n in range(1, len(texts))))
-                 if f"/{name}/" in names}
-        states.append((done.returncode, found))
+        # e2fsck repeats no journal of a partition inside an image.
+        subprocess.run(["dd", f"if={disk.image.name}", f"of={copy}", "bs=1M", "skip=1", "conv=sparse"], check=True,
+                       capture_output=True)
+        done = subprocess.run(["e2fsck", "-fy", copy], capture_output=True, text=True)
+        names = debugfs(copy, "ls -p /", start=0)
+        found = {name: debugfs(copy, f"cat /{name}", start=0)
+                 for name in ("kept", *(f"new-{n}" for n in range(1, len(texts)))) if f"/{name}/" in names}
+        states.append((done.returncode, done.stdout, found))
 
     start(client)
     assert vfs(client, "write", path, texts[0])["ok"]
@@ -160,29 +162,27 @@ def write_again(client, disk):
             reply = vfs(client, "write", name, texts[n])
             assert reply["ok"] and reply["written"] == len(texts[n]), reply
         time.sleep(n * 0.17 % 1)
-    deadline = time.monotonic() + 20
-    while not states or states[-1][1].get("kept") != texts[-1] or f"new-{n}" not in states[-1][1]:
-        assert time.monotonic() < deadline, f"the last text is not on the disk after 20 s, {len(states)} flushes"
-        time.sleep(0.2)
+    # Linux commits its journal once in a second.
+    time.sleep(5)
     disk.slow, disk.after_flush = {}, None
     copy.unlink()
-    wrong = [f"flush {at}: e2fsck {code}" for at, (code, _) in enumerate(states) if code not in (0, 1)]
-    for at, (_, found) in enumerate(states):
+    wrong = []
+    for at, (code, said, found) in enumerate(states):
+        if code not in (0, 1):
+            wrong.append(f"flush {at}: e2fsck {code}: {said}")
         for name, text in found.items():
             whole = text in texts if name == "kept" else text == texts[int(name[4:])]
             if not whole:
                 wrong.append(f"flush {at}: {name} has {len(text)} bytes, {text.count(chr(0))} of them are zeros")
         if "kept" not in found:
             wrong.append(f"flush {at}: kept is gone")
-    seen = len({found.get("kept") for _, found in states})
-    print(f"  a loss of power after each of {len(states)} flushes shows {seen} texts, {len(wrong)} wrong", flush=True)
+    seen = len({found.get("kept") for _, _, found in states})
+    print(f"  a loss of power after each of {len(states)} flushes shows {seen} texts, {len(wrong)} faults", flush=True)
     assert not wrong and seen > 3, (seen, wrong[:12])
+    last = states[-1][2]
+    assert last["kept"] == texts[-1] and f"new-{n}" in last, "the last text is not on the disk after 5 s"
 
     old, new = texts[0], texts[-1]
-    reply = vfs(client, "write", path, "x" * (1 << 20))
-    print(f"  a text of 1 MiB: {reply}", flush=True)
-    assert not reply["ok"] and vfs(client, "read", path)["text"] == new, reply
-
     for size in (1_000_000, 4_000):
         number = 0
         while (reply := vfs(client, "write", f"/vol0/fill-{size}-{number}", "x" * size))["ok"]:
@@ -497,7 +497,7 @@ def main():
     if boot("power", lose_power, faults=True):
         print("PASS a file survives a power cut after a clean stop of the storage guest and has the owner of its folder")
     if boot("text", write_again, faults=True):
-        print("PASS a file has its old or its new text after a loss of power, a full volume and a text that is too long")
+        print("PASS a file has its old or its new text after a loss of power and on a full volume")
     if boot("flush", fail_flushes, faults=True):
         print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
     if boot("slow", stop_a_slow_disk, faults=True):

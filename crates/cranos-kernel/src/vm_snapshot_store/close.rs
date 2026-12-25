@@ -89,12 +89,30 @@ pub(super) fn mark() -> Option<u64> {
 /// The number of copies that a person with the disk can read, although the computer has a password. `None`: CranOS
 /// does not know it yet.
 pub fn open_copies() -> Option<usize> {
-    let is_known = !is_due(store_key::program_key()?);
-    ask(|_, open| open.len()).filter(|_| is_known)
+    ask(|_, open| open.len())
+}
+
+/// The state of this work for Settings, one word and a sentence. `None`: the computer has no password or no store.
+pub fn progress() -> Option<(&'static str, String)> {
+    store_key::program_key()?;
+    store_now()?;
+    Some(match open_copies() {
+        None => ("Working", "CranOS encrypts the memory that it saved before the password.".into()),
+        Some(0) if wipe::is_due() => ("Working", "CranOS overwrites the old places of this memory.".into()),
+        Some(0) => ("Encrypted", "The memory of all closed programs is encrypted.".into()),
+        Some(open) => (
+            "Not encrypted",
+            format!(
+                "Programs with memory that is not encrypted: {open}. CranOS has no free place for a new copy, or it \
+                 cannot read the old one. Start and close such a program, or quit it."
+            ),
+        ),
+    })
 }
 
 /// Does one short step. Returns false when it has nothing to do. The wipe must not run between two steps, because
-/// the new place of a copy still counts as free.
+/// the new place of a copy still counts as free. No step runs while a program loads its memory. The program has the
+/// disk for itself, and its place can be free since a moment.
 pub(super) fn step() -> bool {
     let work = WORK.lock().take();
     let pause = !prefetch_is_done() || LOADS.load(Ordering::Acquire) > 0;
@@ -206,17 +224,11 @@ async fn move_copy(out: &mut Output, slot: &SnapshotStoreSlot, start: Vec<u8>) -
     let about = encode_manifest(&old.manifest)?;
     let (_, places, byte_len) = sealed::places(about.len(), old.chunks.iter().map(|chunk| chunk.1));
     let is_there = |out: &Output| out.store(|store| store.index.slots.contains(slot));
-    // A program that starts now can read its memory at a place that is free since a moment.
-    wait_for_loads().await;
-    if !is_there(out)? {
-        return Ok(End::Gone);
-    }
     let place = out.change_index(|store| store.index.place_beside(store.capacity, byte_len, name)).await?;
     let Some(place) = place else { return Ok(End::Stays) };
     let mut blocks = Vec::with_capacity(places.len());
     let mut unsafe_bytes = 0;
     for (number, (&(from, len, sha256), &to)) in old.chunks.iter().zip(&places).enumerate() {
-        wait_for_loads().await;
         // The program can use up its copy at any time.
         if !is_there(out)? {
             return Ok(End::Gone);
@@ -255,10 +267,4 @@ async fn move_copy(out: &mut Output, slot: &SnapshotStoreSlot, start: Vec<u8>) -
         true => End::Closed,
         false => End::Gone,
     })
-}
-
-async fn wait_for_loads() {
-    while LOADS.load(Ordering::Acquire) > 0 {
-        checkpoint().await;
-    }
 }

@@ -161,6 +161,7 @@ pub mod s3_device_policy;
 pub mod saved_apps;
 pub mod scheduler;
 pub mod sealed;
+pub mod secret_vault_policy;
 pub mod serial_fifo;
 pub mod service;
 pub mod service_ipc;

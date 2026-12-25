@@ -3743,6 +3743,12 @@ impl NetStack {
         } else if method == "POST" && path_base == "/toolchain/differential/selftest" {
             let body = crate::compiler_differential::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/security/vault/policy" {
+            let body = crate::secret_vault_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/security/vault/selftest" {
+            let body = crate::secret_vault_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers" {
             let body = crate::driver_host::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

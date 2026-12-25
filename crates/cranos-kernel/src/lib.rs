@@ -141,6 +141,7 @@ mod svm_uefi;
 mod win_agent_host;
 mod sandbox;
 mod search_index;
+mod secret_vault_policy;
 mod serial;
 mod shader_pack_store;
 mod smp;

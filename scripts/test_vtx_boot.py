@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Boot CranOS under QEMU Q35 + OVMF and verify Intel VT-x / EPT probing and 64-bit guest execution.
+
+Verifies:
+1. `GET /vm/virt/status` reports structured CPU vendor, active virtualization backend, AMD-V SVM
+   capabilities, and Intel VT-x / EPT capability flags without `#GP` faults.
+2. `POST /vm/vtx_probe`:
+   - When Intel VT-x + EPT are exposed (e.g. Intel KVM host with `-enable-kvm -cpu host,+vmx`),
+     executes the isolated 64-bit guest probe (`CPUID`, `"VTX_OK"` to COM1 `0x3F8`, `VMCALL(1, 42)`,
+     `HLT`) and asserts HTTP 200 with `ok == True`, `io_out == "VTX_OK"`, `vmcall_arg == 42`,
+     `cpuid_exits >= 1`, and `halted == True`.
+   - When Intel VT-x is unavailable (AMD host, TCG, or KVM without nested VMX), asserts clean HTTP
+     501 fallback (`supported == False`, `ok == False`, `"Intel VT-x unavailable:"` in `error`)
+     with zero kernel faults (`GET /health` remains `"status": "ok"`).
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+from cranos_ctl import CranosClient
+from make_usb_image import build_image
+from test_task_boot import ovmf_paths
+
+
+def wait_http_json(client: CranosClient, path: str, *, timeout: float = 45.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            body, _ = client.get(path)
+            return json.loads(body.decode("utf-8"))
+        except Exception as err:
+            last_err = err
+            client.close()
+            time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for GET {path}: {last_err}")
+
+
+def host_has_intel_kvm_vmx() -> bool:
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return False
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(errors="replace")
+    except OSError:
+        return False
+    return ("GenuineIntel" in cpuinfo) and (" vmx" in cpuinfo or "\tvmx" in cpuinfo)
+
+
+def run_test(
+    efi: Path,
+    cpus: int,
+    memory_mib: int,
+    force_tcg: bool,
+    require_vtx: bool,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="cranos-vtx-boot-") as raw_dir:
+        tmp = Path(raw_dir)
+        image = tmp / "esp.img"
+        build_image(str(efi), str(image), None)
+        code, template = ovmf_paths()
+        variables = tmp / "vars.fd"
+        shutil.copyfile(template, variables)
+        log = tmp / "serial.log"
+        log.write_text("")
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            http_port = sock.getsockname()[1]
+
+        use_kvm = (not force_tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        if use_kvm and host_has_intel_kvm_vmx():
+            accel = ["-enable-kvm", "-cpu", "host,+vmx"]
+        elif use_kvm:
+            accel = ["-enable-kvm", "-cpu", "host"]
+        else:
+            accel = ["-cpu", "max"]
+
+        cmd = [
+            "qemu-system-x86_64",
+            "-machine", "q35",
+            *accel,
+            "-m", str(memory_mib),
+            "-smp", str(cpus),
+            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+            "-drive", f"if=pflash,format=raw,file={variables}",
+            "-drive", f"id=esp,if=none,format=raw,file={image}",
+            "-device", "nvme,drive=esp,serial=VTXTEST",
+            "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{http_port}-:8080",
+            "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0",
+            "-vga", "std",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-monitor", "none",
+        ]
+
+        proc = subprocess.Popen(cmd)
+        client = CranosClient("127.0.0.1", http_port)
+        try:
+            health0 = wait_http_json(client, "/health", timeout=60.0)
+            assert health0.get("status") == "ok", health0
+
+            virt = wait_http_json(client, "/vm/virt/status", timeout=15.0)
+            print("Virtualization status:", json.dumps(virt), flush=True)
+            for key in ("cpu_vendor", "active_backend", "hardware_virt_ready", "svm", "vtx"):
+                assert key in virt, f"missing {key!r} in /vm/virt/status: {virt}"
+            vtx_supported = bool(virt["vtx"]["supported"])
+            if require_vtx:
+                assert vtx_supported, f"--require-vtx set but VT-x unavailable: {virt}"
+
+            http_code, raw_probe = client.post_json("/vm/vtx_probe", {})
+            probe = json.loads(raw_probe)
+            print(f"POST /vm/vtx_probe -> HTTP {http_code}: {json.dumps(probe)}", flush=True)
+
+            if vtx_supported:
+                assert http_code == 200, (http_code, probe)
+                assert probe["supported"] is True, probe
+                assert probe["ok"] is True, probe
+                assert probe["halted"] is True, probe
+                assert probe["cpuid_exits"] >= 1, probe
+                assert probe["io_out"] == "VTX_OK", probe
+                assert probe["vmcall_arg"] == 42, probe
+                assert probe["exits"] >= 8, probe
+                assert probe["vm_error"] is None, probe
+                assert probe["error"] is None, probe
+                print(
+                    f"PASS Intel VT-x/EPT live 64-bit guest probe: exits={probe['exits']} "
+                    f"cpuid_exits={probe['cpuid_exits']} io_out={probe['io_out']!r} "
+                    f"vmcall_arg={probe['vmcall_arg']}",
+                    flush=True,
+                )
+            else:
+                assert http_code == 501, (http_code, probe)
+                assert probe["supported"] is False, probe
+                assert probe["ok"] is False, probe
+                assert probe["exits"] == 0, probe
+                assert isinstance(probe["error"], str) and probe["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), probe
+                print(
+                    f"PASS Intel VT-x non-VMX graceful fallback (HTTP 501): {probe['error']}",
+                    flush=True,
+                )
+
+            # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
+            health1 = wait_http_json(client, "/health", timeout=15.0)
+            assert health1.get("status") == "ok", health1
+        except Exception:
+            tail = log.read_text(errors="replace")[-3000:]
+            print("=== CranOS serial log tail ===\n" + tail, flush=True)
+            raise
+        finally:
+            client.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
+    parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
+    parser.add_argument("--memory-mib", type=int, default=2048, help="Guest RAM in MiB")
+    parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
+    parser.add_argument(
+        "--require-vtx",
+        action="store_true",
+        help="Fail if Intel VT-x/EPT is not exposed inside the QEMU guest",
+    )
+    args = parser.parse_args()
+    run_test(args.efi, args.cpus, args.memory_mib, args.force_tcg, args.require_vtx)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,6 +25,7 @@ pub mod desktop_look;
 pub mod disk_look;
 pub mod disk_space;
 pub mod dock;
+pub mod dev_acceptance;
 pub mod dev_loop;
 pub mod document;
 pub mod driver_sdk;
@@ -164,6 +165,8 @@ pub mod text_edit;
 pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
+#[forbid(unsafe_code)]
+pub mod toolchain_bootstrap;
 pub mod touchpad;
 pub mod unix_clock;
 pub mod unsaved_files;

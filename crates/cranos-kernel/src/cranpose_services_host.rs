@@ -218,17 +218,30 @@ impl ContentSink for CranosCaptureSink {
             "image/jpeg" | "image/jpg" => "image/jpeg",
             "image/webp" => "image/webp",
             "video/mp4" => "video/mp4",
+            "video/x-matroska" => "video/x-matroska",
             "" | "image/png" => "image/png",
             _ => "application/octet-stream",
         };
+        let is_video = mime_static == "video/mp4"
+            || mime_static == "video/x-matroska"
+            || ext.eq_ignore_ascii_case("mp4")
+            || ext.eq_ignore_ascii_case("mkv");
+        let kind = if is_video {
+            "video"
+        } else if prefix == "cranshot" {
+            "cutout"
+        } else {
+            "screenshot"
+        };
+        let verb = if is_video { "Saved recording" } else { "Saved cut" };
         Box::pin(async move {
             vr_captures::save_capture(
                 if prefix.is_empty() { "cranshot" } else { &prefix },
-                if ext.is_empty() { "png" } else { &ext },
+                if ext.is_empty() { if is_video { "mp4" } else { "png" } } else { &ext },
                 mime_static,
-                "screenshot",
+                kind,
                 bytes,
-                Then::Toast("Saved cut"),
+                Then::Toast(verb),
             )
             .map(|_| ())
             .map_err(ContentError::Io)

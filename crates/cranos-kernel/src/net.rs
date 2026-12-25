@@ -2579,6 +2579,12 @@ impl NetStack {
         } else if method == "GET" && path_base == "/build/bootstrap/status" {
             let body = crate::toolchain_bootstrap::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/build/ddc/status" {
+            let body = crate::ddc_bootstrap::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/build/ddc/selftest" {
+            let body = crate::ddc_bootstrap::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if matches!(
             (method, path_base),
             (

@@ -27,6 +27,7 @@ pub mod close_wait;
 pub mod compositor;
 pub mod container_mount_policy;
 pub mod cow_snapshot_pool;
+pub mod ddc_bootstrap;
 pub mod desktop_look;
 pub mod display_topology;
 pub mod disk_look;

@@ -11,17 +11,23 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 use cranos_runtime::{
     audio::{
-        FRAME_BYTES, PACKET_BYTES,
+        FRAME_BYTES, PACKET_BYTES, RATE,
         gaps::{Causes, Gap, KEPT},
-        mixer::{ActiveSource, Source},
+        mixer::{ActiveSource, CHUNK_FRAMES, Source},
         player::{Action, Frame, Player, Route},
         spare_core::{Counts, SpareCore},
     },
     surface::Binding,
 };
 
+const PACKET_NS: u64 = (PACKET_BYTES / FRAME_BYTES) as u64 * 1_000_000_000 / RATE as u64;
+/// Reserved synthetic [`Source::Process`] ID for VR game PCM received over the VR bus.
+pub(crate) const VR_GAME_SOURCE_ID: u64 = u64::MAX;
+/// Reserved synthetic [`Source::Process`] ID for mixed system chimes when streams are active.
+pub(crate) const CHIME_SOURCE_ID: u64 = u64::MAX - 1;
+
 pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
-// Lock order: the player, then the device or the audio settings.
+// Lock order: the player, then the device or the audio settings. Never hold PLAYER across VR_RUNTIME.
 static PLAYER: SpinMutex<Player> = SpinMutex::new(Player::new());
 static SPARE: SpareCore = SpareCore::new();
 
@@ -144,18 +150,136 @@ pub fn spare_core_looks(woke_up: bool) {
 }
 
 pub(super) fn poll() {
-    let Some(mut player) = PLAYER.try_lock() else {
-        return;
+    let batch = {
+        let Some(mut player) = PLAYER.try_lock() else {
+            return;
+        };
+        service(&mut player, crate::audio::route(), crate::cpu::now_nanos(), true);
+        drain_headset_batch(&mut player)
     };
-    service(&mut player, crate::audio::route(), crate::cpu::now_nanos(), true);
+    flush_headset_batch(&batch, crate::cpu::now_nanos());
+}
+
+/// Advances only the headset branch of the mixer while a synchronous HDA clip holds the speaker DMA.
+pub(super) fn poll_headset_only() {
+    let route = crate::audio::route();
+    if !route.headset {
+        return;
+    }
+    let headset_route = Route {
+        speakers: false,
+        ..route
+    };
+    let batch = {
+        let Some(mut player) = PLAYER.try_lock() else {
+            return;
+        };
+        player.step(crate::cpu::now_nanos(), headset_route, None, &mut []);
+        drain_headset_batch(&mut player)
+    };
+    flush_headset_batch(&batch, crate::cpu::now_nanos());
+}
+
+/// Routes VR game 48 kHz S16LE stereo PCM through the unified Audio Hub so Speakers, Headset,
+/// and Both modes fan out and mix concurrently with container/native streams and gain settings.
+pub(crate) fn submit_vr_audio(now_ns: u64, pcm: &[u8]) {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) {
+        return;
+    }
+    let max_chunk = CHUNK_FRAMES * FRAME_BYTES;
+    let route = crate::audio::route();
+    let batch = {
+        let mut player = PLAYER.lock();
+        let owner = Source::Process(VR_GAME_SOURCE_ID);
+        for chunk in pcm.chunks(max_chunk) {
+            if player.mixer.write_or_drop(now_ns, owner, chunk).is_none() && player.open(owner) {
+                let _ = player.mixer.write_or_drop(now_ns, owner, chunk);
+            }
+        }
+        service(&mut player, route, now_ns, false);
+        drain_headset_batch(&mut player)
+    };
+    flush_headset_batch(&batch, now_ns);
+}
+
+/// Releases the synthetic VR game audio source when the VR application detaches.
+pub(crate) fn release_vr_audio() {
+    PLAYER.lock().close(Source::Process(VR_GAME_SOURCE_ID));
+}
+
+/// Mixes a short system chime into the running stream instead of interrupting active DMA.
+pub(super) fn submit_chime(pcm: &[u8]) -> bool {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) {
+        return false;
+    }
+    let now_ns = crate::cpu::now_nanos();
+    let max_chunk = CHUNK_FRAMES * FRAME_BYTES;
+    let route = crate::audio::route();
+    let batch = {
+        let mut player = PLAYER.lock();
+        let owner = Source::Process(CHIME_SOURCE_ID);
+        player.mixer.close(owner);
+        if !player.open(owner) {
+            return false;
+        }
+        for chunk in pcm.chunks(max_chunk) {
+            if player.mixer.write(now_ns, owner, chunk).is_none() {
+                return false;
+            }
+        }
+        service(&mut player, route, now_ns, false);
+        drain_headset_batch(&mut player)
+    };
+    flush_headset_batch(&batch, now_ns);
+    true
+}
+
+pub(crate) fn set_source_gain(owner: Source, gain_pct: u8, muted: bool) -> bool {
+    PLAYER.lock().mixer.set_source_gain(owner, gain_pct, muted)
+}
+
+pub(crate) fn set_container_gain(surface: u64, gain_pct: u8, muted: bool) -> bool {
+    let mut player = PLAYER.lock();
+    let owners: Vec<Source> = player
+        .mixer
+        .active_sources()
+        .into_iter()
+        .filter_map(|s| match s.owner {
+            Source::Guest(b) if b.surface == surface => Some(s.owner),
+            _ => None,
+        })
+        .collect();
+    if owners.is_empty() {
+        return false;
+    }
+    for owner in owners {
+        let _ = player.mixer.set_source_gain(owner, gain_pct, muted);
+    }
+    true
+}
+
+fn drain_headset_batch(player: &mut Player) -> Vec<(usize, [u8; PACKET_BYTES])> {
+    let mut batch = Vec::new();
     let mut packet = [0u8; PACKET_BYTES];
-    let now = crate::cpu::now_nanos();
     loop {
         let len = player.headset_packet(&mut packet);
         if len == 0 {
             break;
         }
-        crate::vr_runtime::push_mixed_audio_s16le(&packet[..len], now);
+        batch.push((len, packet));
+    }
+    batch
+}
+
+fn flush_headset_batch(batch: &[(usize, [u8; PACKET_BYTES])], now_ns: u64) {
+    if batch.is_empty() {
+        return;
+    }
+    let count = batch.len();
+    let start_ns = now_ns.saturating_sub((count.saturating_sub(1) as u64) * PACKET_NS);
+    for (idx, (len, packet)) in batch.iter().enumerate() {
+        let ts = start_ns + (idx as u64) * PACKET_NS;
+        crate::vr_runtime::push_mixed_audio_s16le(&packet[..*len], ts);
     }
 }
 

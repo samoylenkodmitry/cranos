@@ -33,17 +33,18 @@ const fn frames(nanos: u64) -> u64 {
 pub struct Route {
     pub speakers: bool,
     pub headset: bool,
-    pub volume_pct: u8,
+    pub speakers_volume_pct: u8,
+    pub headset_volume_pct: u8,
 }
 
 impl Route {
     pub const fn new(config: &AudioConfig, headset_connected: bool, speakers_work: bool) -> Self {
-        let audible = !config.muted && config.volume_pct != 0;
-        let (speakers, headset) = config.output_sink.resolve(headset_connected, speakers_work);
+        let (speakers, headset) = config.sink_route(headset_connected, speakers_work);
         Self {
-            speakers: speakers && audible,
-            headset: headset && audible,
-            volume_pct: config.volume_pct,
+            speakers,
+            headset,
+            speakers_volume_pct: config.effective_speakers_volume_pct(),
+            headset_volume_pct: config.effective_headset_volume_pct(),
         }
     }
 }
@@ -271,12 +272,37 @@ impl Player {
     }
 
     fn render(&mut self, frames: &mut [Frame], route: Route) {
-        self.peak = self.peak.max(self.mixer.render_scaled(frames, route.volume_pct, false));
-        if route.headset {
-            let extra = (self.headset.len() + frames.len()).saturating_sub(QUEUE_FRAMES);
-            self.headset.drain(..extra.min(self.headset.len()));
-            self.headset.extend(frames.iter());
+        if route.speakers && route.headset {
+            for chunk in frames.chunks_mut(PACKET_FRAMES) {
+                let mut vr_buf = [[0; 2]; PACKET_FRAMES];
+                let vr_slice = &mut vr_buf[..chunk.len()];
+                self.peak = self.peak.max(self.mixer.render_routes(
+                    Some((chunk, route.speakers_volume_pct)),
+                    Some((vr_slice, route.headset_volume_pct)),
+                ));
+                self.push_headset_frames(vr_slice);
+            }
+        } else if route.speakers {
+            self.peak = self.peak.max(
+                self.mixer
+                    .render_scaled(frames, route.speakers_volume_pct, false),
+            );
+        } else if route.headset {
+            for chunk in frames.chunks_mut(PACKET_FRAMES) {
+                let vr_slice = &mut chunk[..];
+                self.peak = self.peak.max(
+                    self.mixer
+                        .render_scaled(vr_slice, route.headset_volume_pct, false),
+                );
+                self.push_headset_frames(vr_slice);
+            }
         }
+    }
+
+    fn push_headset_frames(&mut self, frames: &[Frame]) {
+        let extra = (self.headset.len() + frames.len()).saturating_sub(QUEUE_FRAMES);
+        self.headset.drain(..extra.min(self.headset.len()));
+        self.headset.extend(frames.iter());
     }
 
     /// Take the next packet for the headset.

@@ -32,6 +32,7 @@ mod local_time;
 mod compose_rt;
 mod container_mount_policy;
 mod core_tls;
+mod cow_snapshot_pool;
 mod cpu;
 mod cranpose_host;
 pub mod cranpose_services_host;

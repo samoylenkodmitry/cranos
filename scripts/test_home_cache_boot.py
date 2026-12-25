@@ -268,7 +268,7 @@ CASES = {case.__name__: case for case in (log, files, change, end, keep, both, f
 def boot(args, tmp, cases, cut):
     build_initrd(tmp / "CRANOSBL.CPO")
     build_storage_initrd(tmp / "STORAGE.CPO")
-    build_guest(tmp / "cache.img")
+    build_guest(tmp / "guest.img")
     fresh = "#keep-memory=off\n"
     rows = [f"{'' if case == 'keep' else fresh}guest {case}+home=dir:{HOMES}/{case} {case.title()}\n"
             for case in ROWS]
@@ -276,16 +276,13 @@ def boot(args, tmp, cases, cut):
     (tmp / "LINUX.CFG").write_text("".join(rows))
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
         (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
-    build_data_disk(tmp / "cache.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
+    build_data_disk(tmp / "guest.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
     disk = FaultDisk(tmp / "data.img", tmp / "disk") if cut else None
     process, port, log = start_qemu(tmp, tmp / "esp.img", disk.uri if disk else tmp / "data.img", cpus=args.cpus)
     saved = None
     try:
         d = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(d)
-        # A program cannot start before the service has mounted every partition.
-        wait("mount of the disks", 30, lambda: all(
-            part["owner"] != "storage_mounting" for part in d.get("/storage/service")["partitions"]))
         vfs(d, "mkdir", HOMES)
         for name in ROWS:
             must(vfs(d, "mkdir", f"{HOMES}/{name}"))

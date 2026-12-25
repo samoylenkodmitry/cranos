@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use cranos_runtime::audio::{Loopback, PACKET_BYTES};
+use cranos_runtime::audio::{FRAME_BYTES, Loopback, PACKET_BYTES};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
+use cranos_runtime::vr_presentation::{DEFAULT_IDR_COOLDOWN_NS, EyeFrameQueue, IdrGate};
 use cranvr_proto::media::FrameMeta;
 use cranvr_proto::message::{
     Audio, ClientCaps, Focus, GameScreen, Haptics, InputHold, MAX_AUDIO_BYTES, Microphone,
@@ -61,6 +62,8 @@ pub struct VrOutboundBatch {
 pub struct VrRuntimeSummary {
     pub game_runs: bool,
     pub eye_queue_overflows: u64,
+    pub idr_requests_issued: u64,
+    pub idr_requests_suppressed: u64,
     pub host_audio_skipped_frames: u64,
     pub game_audio_queue_overflows: u64,
     pub game_name: Option<String>,
@@ -101,7 +104,7 @@ struct VrRuntimeState {
     focus: Focus,
     tracking_offer: Features,
     mic_pcm: VecDeque<Microphone>,
-    keyframe_requested_eye: bool,
+    eye_idr_gate: IdrGate,
 
     tracking_samples: u64,
     eye_frames_submitted: u64,
@@ -109,7 +112,7 @@ struct VrRuntimeState {
 
     last_eye_config: Option<(Codec, Vec<u8>)>,
     pending_eye_config: Option<(Codec, Vec<u8>)>,
-    pending_eye_frames: VecDeque<SubmittedEyeFrame>,
+    pending_eye_frames: EyeFrameQueue<SubmittedEyeFrame>,
     pending_haptics: VecDeque<Haptics>,
     pending_audio: VecDeque<Audio>,
 
@@ -120,7 +123,6 @@ struct VrRuntimeState {
 
     game_runs: bool,
     game_runs_dirty: bool,
-    eye_queue_overflows: u64,
     game_name: Option<String>,
     game_owner: Option<Binding>,
     game_screen: Option<GameScreen>,
@@ -149,13 +151,13 @@ impl VrRuntimeState {
             focus: Focus::Focused,
             tracking_offer: Features::NONE,
             mic_pcm: VecDeque::new(),
-            keyframe_requested_eye: false,
+            eye_idr_gate: IdrGate::new(DEFAULT_IDR_COOLDOWN_NS),
             tracking_samples: 0,
             eye_frames_submitted: 0,
             mic_packets_received: 0,
             last_eye_config: None,
             pending_eye_config: None,
-            pending_eye_frames: VecDeque::new(),
+            pending_eye_frames: EyeFrameQueue::new(MAX_PENDING_EYE_FRAMES),
             pending_haptics: VecDeque::new(),
             pending_audio: VecDeque::new(),
             audio_seq: 0,
@@ -164,7 +166,6 @@ impl VrRuntimeState {
             game_audio_queue_overflows: 0,
             game_runs: false,
             game_runs_dirty: false,
-            eye_queue_overflows: 0,
             game_name: None,
             game_owner: None,
             game_screen: None,
@@ -297,7 +298,9 @@ pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     st.host_audio.stop();
     st.last_eye_config = None;
     st.pending_eye_config = None;
-    st.keyframe_requested_eye = true;
+    st.pending_eye_frames.clear();
+    st.eye_idr_gate.reset();
+    st.eye_idr_gate.request_mandatory(crate::cpu::now_nanos());
     st.game_runs_dirty = true;
     st.game_screen_dirty = true;
     st.tracking_wish_dirty = true;
@@ -328,6 +331,7 @@ pub fn on_session_disconnected() {
         st.last_eye_config = None;
         st.pending_eye_config = None;
         st.pending_eye_frames.clear();
+        st.eye_idr_gate.reset();
         st.pending_haptics.clear();
         st.pending_audio.clear();
         st.last_game_audio_ns = 0;
@@ -389,16 +393,32 @@ pub fn push_microphone(mic: Microphone) {
     st.mic_packets_received = st.mic_packets_received.wrapping_add(1);
 }
 
+/// Arms a cooldown-gated recovery keyframe request for `stream 0`, ignoring duplicate/stale requests.
+pub fn request_eye_recovery_at(now_ns: u64, missing_frame: Option<u32>) -> bool {
+    state().eye_idr_gate.request_recovery(now_ns, missing_frame)
+}
+
+/// Arms an immediate keyframe on session resume/focus/recording start without recovery cooldown.
+pub fn request_mandatory_eye_keyframe() {
+    state()
+        .eye_idr_gate
+        .request_mandatory(crate::cpu::now_nanos());
+}
+
+/// Records headset confirmation (`FrameTiming`) for eye frame `frame`.
+pub fn confirm_eye_frame(frame: u32) {
+    state().eye_idr_gate.on_frame_confirmed(frame);
+}
+
 pub fn request_eye_keyframe() {
-    state().keyframe_requested_eye = true;
+    let _ = request_eye_recovery_at(crate::cpu::now_nanos(), None);
 }
 
 /// Captures host VR state and latest headset inputs for `gpu_bridge::pump_vr_bus` without
 /// holding `VR_RUNTIME` across any other lock.
 pub fn snapshot_for_bus() -> VrBusHostSnapshot {
     let mut st = state();
-    let request_idr = st.keyframe_requested_eye;
-    st.keyframe_requested_eye = false;
+    let request_idr = st.eye_idr_gate.take_bus_request();
     let mic_chunks = st.mic_pcm.drain(..).map(|m| m.pcm).collect();
     VrBusHostSnapshot {
         connected: st.connected,
@@ -433,6 +453,17 @@ pub fn take_outbound(now_ns: u64) -> VrOutboundBatch {
         st.audio_seq = sequence;
     }
 
+    let mut eye_frames = Vec::with_capacity(st.pending_eye_frames.len());
+    let VrRuntimeState {
+        pending_eye_frames,
+        eye_idr_gate,
+        ..
+    } = &mut *st;
+    for eye in pending_eye_frames.drain() {
+        eye_idr_gate.on_frame_sent(now_ns, eye.meta.frame, eye.meta.key);
+        eye_frames.push(eye);
+    }
+
     let mut batch = VrOutboundBatch {
         eye_stream_update: if st.eye_stream_update_dirty {
             st.eye_stream_update_dirty = false;
@@ -441,7 +472,7 @@ pub fn take_outbound(now_ns: u64) -> VrOutboundBatch {
             None
         },
         eye_config: st.pending_eye_config.take(),
-        eye_frames: st.pending_eye_frames.drain(..).collect(),
+        eye_frames,
         haptics: st.pending_haptics.drain(..).collect(),
         audio,
         ..VrOutboundBatch::default()
@@ -469,7 +500,9 @@ pub fn summary() -> VrRuntimeSummary {
     let st = state();
     VrRuntimeSummary {
         game_runs: st.game_runs,
-        eye_queue_overflows: st.eye_queue_overflows,
+        eye_queue_overflows: st.pending_eye_frames.overflows(),
+        idr_requests_issued: st.eye_idr_gate.idr_requests_issued(),
+        idr_requests_suppressed: st.eye_idr_gate.idr_requests_suppressed(),
         host_audio_skipped_frames: st.host_audio.skipped_frames,
         game_audio_queue_overflows: st.game_audio_queue_overflows,
         game_name: st.game_name.clone(),
@@ -542,7 +575,7 @@ pub fn on_game_attached(
     st.game_owner = owner;
     st.last_eye_config = None;
     st.pending_eye_config = None;
-    st.keyframe_requested_eye = true;
+    st.eye_idr_gate.request_mandatory(crate::cpu::now_nanos());
     if let Some(base) = st.base_stream_params.clone() {
         let mut updated = base.clone();
         updated.eye_size = [eye_w, eye_h];
@@ -557,38 +590,42 @@ pub fn on_game_attached(
 
 /// Detaches the active VR application while keeping the persistent Quest 3 session alive.
 pub fn on_game_detached() {
-    let mut st = state();
-    if st.game_runs {
-        st.game_runs = false;
-        st.game_runs_dirty = true;
-        VR_GAME_RUNS.store(false, Ordering::Release);
-    }
-    st.game_name = None;
-    st.game_owner = None;
-    st.last_eye_config = None;
-    st.pending_eye_config = None;
-    st.pending_eye_frames.clear();
-    st.pending_haptics.clear();
-    st.pending_audio.clear();
-    st.last_game_audio_ns = 0;
-    if st.game_screen.is_some() {
-        st.game_screen = None;
-        st.game_screen_dirty = true;
-    }
-    if st.tracking_wish != Features::NONE {
-        st.tracking_wish = Features::NONE;
-        st.tracking_wish_dirty = true;
-    }
-    if st.mic_wanted {
-        st.mic_wanted = false;
-        st.mic_wanted_dirty = true;
-    }
-    if let Some(base) = st.base_stream_params.clone()
-        && st.active_stream_params.as_ref() != Some(&base)
     {
-        st.active_stream_params = Some(base);
-        st.eye_stream_update_dirty = true;
+        let mut st = state();
+        if st.game_runs {
+            st.game_runs = false;
+            st.game_runs_dirty = true;
+            VR_GAME_RUNS.store(false, Ordering::Release);
+        }
+        st.game_name = None;
+        st.game_owner = None;
+        st.last_eye_config = None;
+        st.pending_eye_config = None;
+        st.pending_eye_frames.clear();
+        st.eye_idr_gate.reset();
+        st.pending_haptics.clear();
+        st.pending_audio.clear();
+        st.last_game_audio_ns = 0;
+        if st.game_screen.is_some() {
+            st.game_screen = None;
+            st.game_screen_dirty = true;
+        }
+        if st.tracking_wish != Features::NONE {
+            st.tracking_wish = Features::NONE;
+            st.tracking_wish_dirty = true;
+        }
+        if st.mic_wanted {
+            st.mic_wanted = false;
+            st.mic_wanted_dirty = true;
+        }
+        if let Some(base) = st.base_stream_params.clone()
+            && st.active_stream_params.as_ref() != Some(&base)
+        {
+            st.active_stream_params = Some(base);
+            st.eye_stream_update_dirty = true;
+        }
     }
+    crate::hda::stream::release_vr_audio();
 }
 
 /// Submits new Annex-B decoder parameter sets for `stream 0` when they differ from the last sent
@@ -618,14 +655,21 @@ pub fn submit_eye_frame(mut meta: FrameMeta, bitstream: Vec<u8>) {
         return;
     }
     meta.frame = st.eye_frames_submitted as u32;
-    if st.pending_eye_frames.len() >= MAX_PENDING_EYE_FRAMES {
-        st.pending_eye_frames.pop_front();
-        st.eye_queue_overflows = st.eye_queue_overflows.saturating_add(1);
-        st.keyframe_requested_eye = true;
-    }
-    st.pending_eye_frames
-        .push_back(SubmittedEyeFrame { meta, bitstream });
-    st.eye_frames_submitted = st.eye_frames_submitted.wrapping_add(1);
+    let is_key = meta.key;
+    let now_ns = crate::cpu::now_nanos();
+    let VrRuntimeState {
+        pending_eye_frames,
+        eye_idr_gate,
+        eye_frames_submitted,
+        ..
+    } = &mut *st;
+    let _ = pending_eye_frames.push(
+        is_key,
+        SubmittedEyeFrame { meta, bitstream },
+        now_ns,
+        eye_idr_gate,
+    );
+    *eye_frames_submitted = eye_frames_submitted.wrapping_add(1);
 }
 
 pub fn submit_haptics(haptics: Haptics) {
@@ -662,47 +706,18 @@ pub fn push_mixed_audio_s16le(pcm: &[u8], now_ns: u64) {
     });
 }
 
-/// Submits one 48 kHz stereo S16Le PCM audio chunk from an attached VR game.
+/// Routes one 48 kHz stereo S16LE PCM chunk from an attached VR game through CranOS's unified
+/// Audio Hub (`hda::stream`) so Speakers, Headset, Both, and per-sink volumes apply identically.
 pub fn submit_game_audio_pcm(pcm: Vec<u8>, now_ns: u64) {
-    if pcm.is_empty() || pcm.len() > MAX_AUDIO_BYTES {
+    if pcm.is_empty() || pcm.len() > MAX_AUDIO_BYTES || !pcm.len().is_multiple_of(FRAME_BYTES) {
         return;
     }
-    let cfg = crate::audio::config();
-    if cfg.muted || cfg.volume_pct == 0 {
-        return;
+    {
+        let mut st = state();
+        st.last_game_audio_ns = now_ns;
+        st.host_audio.stop();
     }
-    let (_, to_headset) = cfg.output_sink.resolve(is_connected(), crate::hda::is_ready());
-    if !to_headset {
-        return;
-    }
-    let mut pcm = pcm;
-    if cfg.volume_pct < 100 {
-        let vol = i32::from(cfg.volume_pct);
-        for chunk in pcm.chunks_exact_mut(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
-            let scaled = ((s * vol) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let b = scaled.to_le_bytes();
-            chunk[0] = b[0];
-            chunk[1] = b[1];
-        }
-    }
-    let mut st = state();
-    if !st.connected {
-        return;
-    }
-    st.last_game_audio_ns = now_ns;
-    st.host_audio.stop();
-    if st.pending_audio.len() >= MAX_PENDING_AUDIO {
-        st.pending_audio.pop_front();
-        st.game_audio_queue_overflows = st.game_audio_queue_overflows.saturating_add(1);
-    }
-    st.audio_seq = st.audio_seq.wrapping_add(1);
-    let sequence = st.audio_seq;
-    st.pending_audio.push_back(Audio {
-        sequence,
-        host_time: now_ns,
-        pcm,
-    });
+    crate::hda::stream::submit_vr_audio(now_ns, &pcm);
 }
 
 pub fn set_game_screen(screen: Option<GameScreen>) {

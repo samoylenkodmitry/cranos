@@ -1410,6 +1410,8 @@ fn sound_page(props: &SystemViewProps, shared: &Shared) {
     SectionTitle("Output".into());
     let (audio, sh) = (props.audio.clone(), Rc::clone(shared));
     let mute = set(|cfg| cfg.muted = !cfg.muted);
+    let spk_mute = set(|cfg| cfg.speakers_muted = !cfg.speakers_muted);
+    let vr_mute = set(|cfg| cfg.headset_muted = !cfg.headset_muted);
     Group(move || {
         let rows = Rows::default();
         let cfg = audio.cfg;
@@ -1427,19 +1429,52 @@ fn sound_page(props: &SystemViewProps, shared: &Shared) {
             });
             PopUp(&sh2, "sound:output", "Output device", sinks.into());
         });
-        let sh2 = Rc::clone(&sh);
-        rows.row("Output volume", "", move || {
-            let sh = Rc::clone(&sh2);
-            Box(Modifier::empty().width(240.0), BoxSpec::default(), move || {
-                let sh = Rc::clone(&sh);
-                Slider("sound:volume".into(), "Output volume".into(), f32::from(cfg.volume_pct) / 100.0, true, move |value| {
-                    let next = AudioConfig { volume_pct: libm::roundf(value * 100.0) as u8, muted: false, ..cfg };
-                    act(&sh, UiAction::SetAudioConfig(next))();
+        let level_row = |label: &'static str,
+                         key: &'static str,
+                         width: f32,
+                         pct: u8,
+                         update: fn(&mut AudioConfig, u8)| {
+            let sh = Rc::clone(&sh);
+            rows.row(label, "", move || {
+                let sh2 = Rc::clone(&sh);
+                Box(Modifier::empty().width(width), BoxSpec::default(), move || {
+                    let sh3 = Rc::clone(&sh2);
+                    Slider(key.into(), label.into(), f32::from(pct) / 100.0, true, move |value| {
+                        let mut next = cfg;
+                        update(&mut next, libm::roundf(value * 100.0) as u8);
+                        act(&sh3, UiAction::SetAudioConfig(next))();
+                    });
                 });
+                hint(&format!("{pct} %"));
             });
-            hint(&format!("{} %", cfg.volume_pct));
+        };
+        level_row("Output volume", "sound:volume", 240.0, cfg.volume_pct, |next, v| {
+            next.volume_pct = v;
+            next.muted = false;
         });
         rows.switch("sound:mute", "Mute", "", cfg.muted, act(&sh, mute.clone()));
+        level_row(
+            "Speakers level",
+            "sound:speakers_volume",
+            200.0,
+            cfg.speakers_volume_pct,
+            |next, v| {
+                next.speakers_volume_pct = v;
+                next.speakers_muted = false;
+            },
+        );
+        rows.switch("sound:speakers_mute", "Mute speakers", "", cfg.speakers_muted, act(&sh, spk_mute.clone()));
+        level_row(
+            "Headset level",
+            "sound:headset_volume",
+            200.0,
+            cfg.headset_volume_pct,
+            |next, v| {
+                next.headset_volume_pct = v;
+                next.headset_muted = false;
+            },
+        );
+        rows.switch("sound:headset_mute", "Mute headset", "", cfg.headset_muted, act(&sh, vr_mute.clone()));
         let sh2 = Rc::clone(&sh);
         rows.row("Test sound", "", move || button(&sh2, "sound:test", "Play", ButtonKind::Normal, UiAction::PlayAudioTestChime));
     });

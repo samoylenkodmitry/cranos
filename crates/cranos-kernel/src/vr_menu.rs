@@ -11,9 +11,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use std::net::Ipv4Addr;
 
+use cranos_runtime::audio::{AudioConfig, OutputSink};
 use cranos_runtime::system_config::VrConfig;
 use cranos_runtime::vr_bus::Codec as BusCodec;
-use cranos_runtime::vr_presentation::StreamPreferences;
+use cranos_runtime::vr_presentation::{REFRESH_PRESETS, StreamPreferences};
+use cranvr_common::audio::AudioOutput;
 use cranvr_common::codec::StreamCodec;
 use cranvr_common::menu::{Button, Buttons, Item, Page, Style};
 use cranvr_host_core::app_model::{
@@ -37,6 +39,7 @@ const MAX_VR_SETTINGS_BYTES: usize = 64 * 1024;
 pub struct SessionMenuView<'a> {
     pub connected: bool,
     pub is_cable: bool,
+    pub codec: Option<StreamCodec>,
     pub headset_name: Option<&'a str>,
     pub link_kbps: Option<u32>,
     pub desktop_enabled: Option<bool>,
@@ -88,26 +91,17 @@ pub fn save_vr_settings(settings: &AppSettings) -> Result<(), String> {
 
 /// Maps `AppSettings` stream preferences into CranOS's bare-metal `StreamPreferences`.
 pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamPreferences) {
-    prefs.refresh_hz = match settings.fps {
-        72 => 72,
-        80 => 80,
-        90 => 90,
-        _ => 120,
-    };
-    let pct = (settings.game_scale * 100.0 + 0.5) as u8;
-    prefs.scale_pct = if pct <= 65 {
-        60
-    } else if pct <= 77 {
-        70
-    } else if pct <= 92 {
-        85
+    prefs.refresh_hz = if REFRESH_PRESETS.contains(&settings.fps) {
+        settings.fps
     } else {
-        100
+        120
     };
+    let pct = (settings.game_scale * 100.0 + 0.5).clamp(0.0, 255.0) as u8;
+    prefs.scale_pct = StreamPreferences::snap_scale_pct(pct);
     prefs.bitrate_mbps = if settings.mbps == 0 {
         None
     } else {
-        Some(settings.mbps.clamp(40, 300))
+        Some(StreamPreferences::snap_bitrate_mbps(settings.mbps))
     };
     match settings.stream_codec {
         StreamCodec::Hevc | StreamCodec::Eac => {
@@ -116,6 +110,36 @@ pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamP
         StreamCodec::Auto => {}
     }
     prefs.predict_poses = settings.predict_poses;
+}
+
+/// Syncs CranOS system audio routing/mute state back into CranVR menu [`AppSettings`].
+pub fn sync_audio_config_to_settings(audio: &AudioConfig, settings: &mut AppSettings) {
+    settings.audio_output = if audio.muted || (audio.speakers_muted && audio.headset_muted) {
+        AudioOutput::Muted
+    } else {
+        match audio.output_sink {
+            OutputSink::Headset => AudioOutput::HeadsetOnly,
+            OutputSink::Speakers => AudioOutput::MacOnly,
+            OutputSink::Both => {
+                if audio.speakers_muted {
+                    AudioOutput::HeadsetOnly
+                } else if audio.headset_muted {
+                    AudioOutput::MacOnly
+                } else {
+                    AudioOutput::Both
+                }
+            }
+            OutputSink::Auto => {
+                if audio.speakers_muted && !audio.headset_muted {
+                    AudioOutput::HeadsetOnly
+                } else if audio.headset_muted && !audio.speakers_muted {
+                    AudioOutput::MacOnly
+                } else {
+                    settings.audio_output
+                }
+            }
+        }
+    };
 }
 
 /// Maps CranOS's `StreamPreferences` back into `AppSettings` (e.g. after `/vr/stream` HTTP updates).
@@ -220,7 +244,7 @@ pub fn build_app_model(
         headset: sess.connected.then(|| HeadsetInfo {
             path: Some(StreamPath::of(sess.is_cable)),
             link_kbps: sess.link_kbps,
-            codec: Some(StreamCodec::Hevc),
+            codec: sess.codec.or(Some(StreamCodec::Hevc)),
         }),
         game: if rt.game_runs {
             rt.game_name.clone().or_else(|| Some(String::from("VR Game")))
@@ -332,6 +356,7 @@ pub fn build_menu_json(
 }
 
 /// Builds a [`LinkSnapshot`] from live session state for [`crate::vr_bench::RecommendBench`].
+#[expect(clippy::too_many_arguments)]
 pub fn build_link_snapshot(
     connected: bool,
     is_cable: bool,
@@ -340,6 +365,8 @@ pub fn build_link_snapshot(
     eye_size: Option<[u32; 2]>,
     stream_fps: Option<f32>,
     decode_ms: Option<f32>,
+    sent_mbps: Option<f64>,
+    mbps_active: Option<u64>,
     mbps_set: Option<u64>,
 ) -> LinkSnapshot {
     LinkSnapshot {
@@ -355,8 +382,8 @@ pub fn build_link_snapshot(
         network_ms: None,
         decode_ms: decode_ms.map(f64::from),
         loss_pct: None,
-        sent_mbps: None,
-        mbps_active: None,
+        sent_mbps,
+        mbps_active,
         mbps_set,
     }
 }

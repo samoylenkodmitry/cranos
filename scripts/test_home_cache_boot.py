@@ -82,13 +82,13 @@ def requests(d):
 
 
 def start(d, name, seen=None):
-    """Start the program of a case. Wait for its window or for its first file. A temporary start has another home."""
+    """Start the program of a case. Wait for its first file and its window. A temporary start has another home."""
     index = next(i for i, e in enumerate(d.get("/config")["catalog"]) if e["program"] == name)
     surface = start_entry(d, index, saved=True)
     if seen:
         wait(f"start of {name}", 40, lambda: vfs(d, "stat", seen)["ok"])
-    else:
-        wait_present(d, surface, max_rtt_ms=5000)
+    # The desktop refuses the start of a second program while the first one gets its window.
+    wait_present(d, surface, max_rtt_ms=5000)
     return surface
 
 

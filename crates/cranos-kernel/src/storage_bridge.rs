@@ -19,6 +19,7 @@ use core::pin::Pin;
 use core::task::Poll;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use cranos_runtime::guest_bell::GuestBell;
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
@@ -114,6 +115,8 @@ pub struct Service {
     pub(crate) disks: StoragePartBlkChannel,
     broker: SpinMutex<StorageRpcBroker>,
     rpc: RpcMailbox,
+    /// Wakes a service that sleeps until its next request.
+    bell: GuestBell,
     /// The volumes of a service that still gets the open claims. Lock this before `broker`. Lock
     /// `LEASES` after both.
     opening: SpinMutex<Option<Opening>>,
@@ -404,6 +407,7 @@ impl Service {
             disks: StoragePartBlkChannel::new(),
             broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
             rpc: RpcMailbox::new(),
+            bell: GuestBell::new(),
             opening: SpinMutex::new(None),
             late: SpinMutex::new(None),
             late_ns: AtomicU64::new(0),
@@ -457,9 +461,26 @@ impl Service {
         self.polling.store(polling, Ordering::SeqCst);
     }
 
+    /// The service has no request and wants to sleep. Returns false when one came in this moment.
+    pub(crate) fn may_sleep(&self) -> bool {
+        self.bell.sleep(|| self.rpc.pending())
+    }
+
+    /// The service sleeps and a request is here.
     #[inline]
-    pub(crate) fn has_pending_rpc(&self) -> bool {
-        self.rpc.pending()
+    pub(crate) fn must_ring(&self) -> bool {
+        self.bell.must_ring(self.rpc.pending())
+    }
+
+    /// Wakes the service for a request with a byte on its console.
+    pub(crate) fn ring(&self, write: impl FnOnce() -> bool) -> bool {
+        self.bell.ring(self.rpc.pending(), write)
+    }
+
+    /// A processor of the guest does not halt with this request.
+    #[inline]
+    pub(crate) fn keeps_awake(&self) -> bool {
+        self.bell.keeps_awake(self.rpc.pending())
     }
 
     #[inline]
@@ -655,6 +676,7 @@ impl Service {
         self.eject_received.store(false, Ordering::Release);
         self.slow.store(false, Ordering::Release);
         self.disks.open(generation, slots, silent);
+        self.bell.reset();
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
         UI_CHANGED.store(true, Ordering::Release);

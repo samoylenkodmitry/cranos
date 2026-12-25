@@ -28,6 +28,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -142,6 +143,7 @@ struct volume_sync {
 };
 static struct volume_sync g_syncs[MAX_PARTS];
 
+#ifndef vmcall2
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
     __asm__ volatile(
@@ -151,6 +153,7 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "memory", "cc");
     return ret;
 }
+#endif
 
 #ifdef STORAGE_TEST_FAULTS
 #include <signal.h>
@@ -1310,6 +1313,52 @@ static int handle_rpc(uint8_t *buf) {
     return 0;
 }
 
+/* The desktop writes a byte to this console when a sleeping service gets a request. */
+static int g_bell = -1;
+
+static void open_bell(const char *console) {
+    int fd = open(console, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    struct termios mode;
+    /* A desktop of an earlier version has no such console. */
+    if (fd < 0) return;
+    if (tcgetattr(fd, &mode) == 0) {
+        cfmakeraw(&mode);
+        if (tcsetattr(fd, TCSANOW, &mode) == 0) {
+            g_bell = fd;
+            return;
+        }
+    }
+    close(fd);
+}
+
+/* Waits after `empty` questions without a request. The next request often follows at once, so the
+ * service first asks again soon. */
+static void wait_for_request(unsigned empty) {
+    if (empty < 64) {
+        __asm__ volatile("pause");
+        return;
+    }
+    struct timespec pause = {0, 100000};
+    if (empty >= 512) {
+        uint64_t came = g_bell < 0 ? UINT64_MAX : vmcall2(HC_STORAGE_SVC_RECV, 0, 0);
+        if (came == 1) return;
+        /* Linux runs its own work meanwhile, for example a save of a journal. */
+        char byte[16];
+        if (came == 0 && read(g_bell, byte, sizeof(byte)) > 0) return;
+        pause.tv_nsec = 2000000;
+    }
+    nanosleep(&pause, NULL);
+}
+
+#ifdef STORAGE_TEST_CRASH_ASLEEP
+#include <signal.h>
+
+static void crash_now(int sig) {
+    (void)sig;
+    vmcall2(HC_SHUTDOWN, 1, 0);
+}
+#endif
+
 int main(void) {
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
@@ -1343,27 +1392,24 @@ int main(void) {
     /* Linux can still move a page later. The hypercall then raises a normal page fault. */
     memset(buf, 0, VFS_BUF_BYTES);
 
-    unsigned idle_spins = 0;
+    open_bell("/dev/hvc0");
+#ifdef STORAGE_TEST_CRASH_ASLEEP
+    signal(SIGALRM, crash_now);
+    alarm(STORAGE_TEST_CRASH_ASLEEP);
+#endif
+    unsigned empty = 0;
     for (;;) {
         uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
         if (got == 0) {
             if (work_on_sums()) continue;
-            idle_spins++;
-            if (idle_spins < 64) {
-                __asm__ volatile("pause");
-            } else if (idle_spins < 512) {
-                struct timespec ts = {0, 100000}; /* 100 us hot-burst sleep */
-                nanosleep(&ts, NULL);
-            } else {
-                struct timespec ts = {0, 2000000}; /* 2 ms low-overhead idle sleep */
-                nanosleep(&ts, NULL);
-            }
+            if (empty < 512) empty++;
+            wait_for_request(empty);
             continue;
         }
         if (got == UINT64_MAX) {
             break;
         }
-        idle_spins = 0;
+        empty = 0;
 #ifdef STORAGE_TEST_EXIT_AFTER
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;

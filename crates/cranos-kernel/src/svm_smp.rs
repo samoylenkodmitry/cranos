@@ -2038,6 +2038,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         || crate::gpu_bridge::has_service_hypercall_wake());
                 let hinted = cranos_runtime::ap_service::look_at_devices(&shared.vcpu0_dev_irq_hint, eventinj_free, || {
                     gpu_ctrl_needs_poll
+                        || shared.storage_service.is_some_and(Service::must_ring)
                         || shared.venus_grant.is_some_and(crate::gpu_bridge::has_guest_work_for_grant)
                         || shared.vcpu0_pit_runs.load(Ordering::Acquire)
                 });
@@ -2195,7 +2196,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))
                                     || shared.storage_service.is_some_and(|service| {
-                                        service.is_stopping() || service.has_pending_rpc()
+                                        service.is_stopping() || service.keeps_awake()
                                     })
                                     || shared.venus_grant.is_some_and(
                                         crate::gpu_bridge::has_guest_work_for_grant,
@@ -4328,7 +4329,8 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_SVC_DONE.store(false, Ordering::Release);
         }
     }
-    let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
+    // The console of a storage guest gets a byte only after a wake, so nobody looks at it each millisecond.
+    let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl() && args.storage_service.is_none();
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let cow_bitmap = args.npt.as_ref().and_then(NptTable::cow_bitmap);
     let tsc_hz = crate::cpu::tsc_hz();

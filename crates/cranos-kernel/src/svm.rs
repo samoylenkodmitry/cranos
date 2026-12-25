@@ -501,6 +501,9 @@ pub(crate) unsafe fn handle_storage_svc_recv(
     gva: u64,
     cap: usize,
 ) -> Result<u64, CopyError> {
+    if cap == 0 {
+        return Ok(u64::from(!service.may_sleep()));
+    }
     if !(HEADER_BYTES..=MAX_VFS_BULK_BUF_BYTES).contains(&cap) {
         return Err(CopyError::Address);
     }
@@ -8041,7 +8044,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     let mp_tables = cranos_runtime::mp_table::build_mp_tables(vcpu_count, leaf1.0, leaf1.3 | (1 << 9))?;
 
     let mut command_line = format!(
-        "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on rdinit=/init x2apic_phys tsc_early_khz={} virtio_mmio.device=4K@0xd0007000:3",
+        "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on rdinit=/init x2apic_phys tsc_early_khz={} virtio_mmio.device=4K@0xd0007000:3 virtio_mmio.device=4K@0xd0005000:3",
         crate::cpu::tsc_hz() / 1000
     );
     for s in &slots {

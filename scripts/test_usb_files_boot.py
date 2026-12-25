@@ -128,7 +128,7 @@ def digest(path):
     return whole.hexdigest()
 
 
-def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
+def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=(), memory_mib=4096):
     """Runs CranOS with one disk inside. `sticks` are images at the ports 1, 2 and so on. `files` go to
     the boot disk."""
     subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
@@ -153,7 +153,8 @@ def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
         exercise(Person(desktop, Sticks(sock, sock.makefile("r")), tmp / "serial.log"))
 
     try:
-        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices)
+        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices,
+              memory_mib=memory_mib)
     finally:
         log = (tmp / "serial.log").read_bytes()
         (args.capture / f"{name}.log").write_bytes(log)
@@ -582,7 +583,8 @@ def program_case(tmp, args, images):
         p.eject(again, "Camera")
         print(f"  a service without work takes {with_it - load(20):.2f} processors in the emulator", flush=True)
 
-    boot(tmp, args, disk, exercise, name="program",
+    # Each program holds a reserve, so 4 GiB are not enough for two of them.
+    boot(tmp, args, disk, exercise, name="program", memory_mib=8192,
          files=[(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO")])
 
 

@@ -14,7 +14,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
-use cranos_runtime::card_link::{CardAnswer, CardError, CardMemory, MemoryKind, OpenCard, error_at};
+use cranos_runtime::card_link::{
+    CardAnswer, CardError, CardMemory, MemoryKind, OpenCard, error_at, window_give_timeout_ms,
+    window_timeout_ms,
+};
 use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
@@ -37,10 +40,9 @@ const STAGE_TOTAL_BYTES: u64 = 4 << 20;
 const SCRATCH_QMD_OFF: usize = (STAGE_TOTAL_BYTES as usize) - 0x1000;
 const STAGE_USABLE_BYTES: usize = SCRATCH_QMD_OFF;
 const SHARED_VRAM_BUDGET_MIB: u64 = 5120;
-const CARD_OPEN_TIMEOUT_MS: u64 = 1_500;
-const CARD_RPC_TIMEOUT_MS: u64 = 1_000;
-const CARD_WINDOW_TIMEOUT_MS: u64 = 4_000;
-const CARD_LEAVE_TIMEOUT_MS: u64 = 1_500;
+const CARD_OPEN_TIMEOUT_MS: u64 = 2_500;
+const CARD_RPC_TIMEOUT_MS: u64 = 2_000;
+const CARD_LEAVE_TIMEOUT_MS: u64 = 5_000;
 
 /// GPU-visible coherent sysmem buffer abstracting native contiguous RAM vs discontiguous
 /// GPU-service [`SharedMemory`]. Every shared access enters [`SharedMemory::enter`].
@@ -235,6 +237,76 @@ pub fn set_compute_paused(paused: bool) {
     COMPUTE_PAUSED.store(paused, Ordering::Release);
 }
 
+enum PendingGive {
+    Window {
+        window: ReadWindow,
+        deadline_ns: u64,
+    },
+    Vram {
+        id: u32,
+        deadline_ns: u64,
+    },
+    Sys {
+        id: u32,
+        deadline_ns: u64,
+    },
+}
+
+/// Non-blocking teardown handle for a detached [`SharedCardState`].
+///
+/// Drops every shared-memory handle immediately so `CardLink::leave()` can send `CardClose`,
+/// then polls [`gpu_bridge::card_leave_poll`] before closing any active IOMMU [`ReadWindow`].
+pub struct SharedCardLeaveJob {
+    window: Option<ReadWindow>,
+    deadline_ns: u64,
+    done: bool,
+}
+
+impl SharedCardLeaveJob {
+    /// Starts a non-blocking `CardClose` poll for an already-detached `CardLink` (no IOMMU window).
+    pub fn start_link_only() -> Self {
+        gpu_bridge::card_leave_start();
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_LEAVE_TIMEOUT_MS * 1_000_000);
+        Self {
+            window: None,
+            deadline_ns,
+            done: false,
+        }
+    }
+
+    /// Advances non-blocking `CardClose` teardown; returns `true` once closed (or timed out)
+    /// and any associated IOMMU weights window has been closed or quarantined.
+    pub fn poll(&mut self) -> bool {
+        if self.done {
+            return true;
+        }
+        if !gpu_bridge::card_leave_poll(self.deadline_ns) {
+            return false;
+        }
+        if let Some(window) = self.window.take()
+            && !crate::iommu::close_gpu_read_window()
+        {
+            crate::mem::quarantine_model_weights(window);
+        }
+        self.done = true;
+        true
+    }
+}
+
+impl Drop for SharedCardLeaveJob {
+    fn drop(&mut self) {
+        if !self.done {
+            gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
+            if let Some(window) = self.window.take()
+                && !crate::iommu::close_gpu_read_window()
+            {
+                crate::mem::quarantine_model_weights(window);
+            }
+            self.done = true;
+        }
+    }
+}
+
 pub struct SharedCardState {
     open: OpenCard,
     bar0: u64,
@@ -252,6 +324,9 @@ pub struct SharedCardState {
     sys_allocs: Vec<CardMemory>,
     weights_window: Option<(u32, ReadWindow, u64)>,
     pending_window: Option<(ReadWindow, u64)>,
+    pending_vram_take: Option<u64>,
+    pending_sys_take: Option<(u64, u64)>,
+    pending_give: Option<PendingGive>,
     last_copy_sem: u32,
     last_compute_sem: u32,
     planned_compute_sem: u32,
@@ -660,6 +735,9 @@ impl SharedCardOpenJob {
                     sys_allocs: Vec::new(),
                     weights_window: None,
                     pending_window: None,
+                    pending_vram_take: None,
+                    pending_sys_take: None,
+                    pending_give: None,
                     last_copy_sem: 0,
                     last_compute_sem: 0,
                     planned_compute_sem: 0,
@@ -972,6 +1050,131 @@ impl SharedCardState {
         Ok((va, id))
     }
 
+    /// True while any asynchronous `CardTake` or `CardGive` RPC is awaiting a GPU-service reply.
+    #[inline]
+    pub fn has_pending_card_rpc(&self) -> bool {
+        self.pending_window.is_some()
+            || self.pending_vram_take.is_some()
+            || self.pending_sys_take.is_some()
+            || self.pending_give.is_some()
+    }
+
+    /// Returns the already-mapped shared weights [`ReadWindow`] GPU VA without issuing any RPC.
+    #[inline]
+    pub fn weights_window_va(&self, phys: u64, cap: u64) -> Option<u64> {
+        self.weights_window
+            .filter(|(_, w, _)| w.hpa() == phys && w.bytes() == cap)
+            .map(|(_, _, va)| va)
+    }
+
+    /// Starts an asynchronous `CardTake(Card)` VRAM slab allocation without blocking Core 0.
+    pub fn start_vram_slab(&mut self, size: u64) -> Result<(), String> {
+        if self.has_pending_card_rpc() {
+            return Err(String::from("another shared card RPC is already in flight"));
+        }
+        let sz = ((size.max(1)) + 0xFFF) & !0xFFF;
+        gpu_bridge::card_take_start(MemoryKind::Card, sz).map_err(|e| {
+            if e == CardError::Lost {
+                self.lost = true;
+            }
+            format!("shared card_take VRAM ({sz} B) start failed: {e:?}")
+        })?;
+        self.pending_vram_take =
+            Some(cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000));
+        Ok(())
+    }
+
+    /// Polls an in-flight [`start_vram_slab`] without blocking Core 0.
+    pub fn poll_vram_slab(&mut self) -> Option<Result<(u64, u32), String>> {
+        let deadline_ns = self.pending_vram_take?;
+        let ans = gpu_bridge::card_poll_answer(deadline_ns)?;
+        self.pending_vram_take = None;
+        match ans {
+            Ok(CardAnswer::Taken(mem)) => {
+                let va = mem.address;
+                let id = mem.id;
+                self.vram_bytes_used = self.vram_bytes_used.saturating_add(mem.bytes);
+                self.vram_allocs.push(mem);
+                Some(Ok((va, id)))
+            }
+            Ok(_) => {
+                self.lost = true;
+                Some(Err(String::from("shared card_take VRAM unexpected reply")))
+            }
+            Err(err) => {
+                if err == CardError::Lost {
+                    self.lost = true;
+                }
+                Some(Err(format!("shared card_take VRAM failed: {err:?}")))
+            }
+        }
+    }
+
+    /// Starts an asynchronous `CardTake(Shared)` sysmem allocation without blocking Core 0.
+    pub fn start_sys_buf(&mut self, size: u64) -> Result<(), String> {
+        if self.has_pending_card_rpc() {
+            return Err(String::from("another shared card RPC is already in flight"));
+        }
+        let sz = ((size.max(1)) + 0xFFF) & !0xFFF;
+        gpu_bridge::card_take_start(MemoryKind::Shared, sz).map_err(|e| {
+            if e == CardError::Lost {
+                self.lost = true;
+            }
+            format!("shared card_take RAM ({sz} B) start failed: {e:?}")
+        })?;
+        self.pending_sys_take =
+            Some((sz, cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000)));
+        Ok(())
+    }
+
+    /// Polls an in-flight [`start_sys_buf`] without blocking Core 0.
+    pub fn poll_sys_buf(&mut self) -> Option<Result<GpuSysBuf, String>> {
+        let (sz, deadline_ns) = self.pending_sys_take?;
+        let ans = gpu_bridge::card_poll_answer(deadline_ns)?;
+        self.pending_sys_take = None;
+        match ans {
+            Ok(CardAnswer::Taken(mem)) => {
+                let Some(shared) = mem.shared.clone() else {
+                    self.lost = true;
+                    return Some(Err(String::from("card_take Shared returned no SharedMemory")));
+                };
+                let buf = GpuSysBuf::from_shared(mem.address, shared, 0, sz as usize);
+                if let Err(err) = buf.zero(0, sz as usize) {
+                    self.sys_allocs.push(mem);
+                    return Some(Err(err));
+                }
+                self.sys_allocs.push(mem);
+                Some(Ok(buf))
+            }
+            Ok(_) => {
+                self.lost = true;
+                Some(Err(String::from("shared card_take RAM unexpected reply")))
+            }
+            Err(err) => {
+                if err == CardError::Lost {
+                    self.lost = true;
+                }
+                Some(Err(format!("shared card_take RAM ({sz} B) failed: {err:?}")))
+            }
+        }
+    }
+
+    fn is_gpu_idle(&mut self) -> Result<bool, String> {
+        if self.is_lost() {
+            self.lost = true;
+            return Err(String::from("compute worker lost"));
+        }
+        let c_idle = self.compute_q.in_flight().map_err(|e| {
+            self.lost = true;
+            format!("compute queue lost: {e:?}")
+        })? == 0;
+        let d_idle = self.copy_q.in_flight().map_err(|e| {
+            self.lost = true;
+            format!("copy queue lost: {e:?}")
+        })? == 0;
+        Ok(c_idle && d_idle)
+    }
+
     /// Returns one VRAM slab to the compute worker after draining all copy and compute fences.
     /// Keeps the allocation entry intact if drain or `CardGive` fails so teardown releases it safely.
     pub fn give_vram_slab(&mut self, card_id: u32) -> Result<(), String> {
@@ -1017,17 +1220,14 @@ impl SharedCardState {
         self.vram_allocs.is_empty()
             && self.sys_allocs.is_empty()
             && self.weights_window.is_none()
-            && self.pending_window.is_none()
+            && !self.has_pending_card_rpc()
     }
 
     /// Starts non-blocking IOMMU + `CardTake(Window)` mapping for the read-only model weights
     /// range. Returns `Ok(Some(va))` if already mapped, or `Ok(None)` when an async RPC was
     /// started (poll via [`poll_model_arena_ro`]).
     pub fn start_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<Option<u64>, String> {
-        if let Some((_, win, va)) = self.weights_window
-            && win.hpa() == phys
-            && win.bytes() == cap
-        {
+        if let Some(va) = self.weights_window_va(phys, cap) {
             return Ok(Some(va));
         }
         if let Some((win, _)) = self.pending_window {
@@ -1035,6 +1235,9 @@ impl SharedCardState {
                 return Ok(None);
             }
             return Err(String::from("another shared weights window map is in flight"));
+        }
+        if self.has_pending_card_rpc() {
+            return Err(String::from("another shared card RPC is in flight"));
         }
         self.close_weights_window()?;
         let expected = crate::mem::model_weights_window()
@@ -1056,7 +1259,8 @@ impl SharedCardState {
             }
             return Err(format!("shared weights window map start failed: {err:?}"));
         }
-        let deadline_ns = cpu::now_nanos().saturating_add(CARD_WINDOW_TIMEOUT_MS * 1_000_000);
+        let timeout_ms = window_timeout_ms(expected.bytes());
+        let deadline_ns = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
         self.pending_window = Some((expected, deadline_ns));
         Ok(None)
     }
@@ -1117,36 +1321,71 @@ impl SharedCardState {
         self.close_weights_window()
     }
 
-    fn close_weights_window(&mut self) -> Result<(), String> {
+    /// Advances non-blocking teardown of any active or pending shared weights [`ReadWindow`].
+    /// Returns `Ok(true)` once closed, `Ok(false)` while waiting for GPU fences or `CardGive`.
+    pub fn step_close_weights_window(&mut self) -> Result<bool, String> {
         if self.pending_window.is_some() {
-            let mut last_pump = cpu::now_nanos();
-            loop {
-                if self.poll_model_arena_ro().is_some() {
-                    break;
-                }
-                let now = cpu::now_nanos();
-                if now.saturating_sub(last_pump) >= 4_000_000 {
-                    crate::fb::pump_live_without_net();
-                    crate::input::poll_serial();
-                    last_pump = now;
-                }
-                crate::tools::tick_gpu_service_once();
-                core::hint::spin_loop();
+            if self.poll_model_arena_ro().is_none() {
+                return Ok(false);
             }
         }
+        if let Some(PendingGive::Window { window, deadline_ns }) = self.pending_give {
+            let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                return Ok(false);
+            };
+            self.pending_give = None;
+            match ans {
+                Ok(CardAnswer::Given) => {
+                    self.weights_window = None;
+                    if !crate::iommu::close_gpu_read_window() {
+                        crate::mem::quarantine_model_weights(window);
+                    }
+                    return Ok(true);
+                }
+                Ok(_) => {
+                    self.lost = true;
+                    return Err(String::from("shared weights window give unexpected reply"));
+                }
+                Err(err) => {
+                    self.lost = true;
+                    return Err(format!("shared weights window give failed: {err:?}"));
+                }
+            }
+        }
+        if self.pending_give.is_some() {
+            return Err(String::from("another shared card_give is already in flight"));
+        }
         let Some((id, window, _)) = self.weights_window else {
-            return Ok(());
+            return Ok(true);
         };
-        self.drain_idle(2_000)?;
-        if let Err(err) = gpu_bridge::card_give(id, CARD_RPC_TIMEOUT_MS) {
+        if !self.is_gpu_idle()? {
+            return Ok(false);
+        }
+        if let Err(err) = gpu_bridge::card_give_start(id) {
             self.lost = true;
-            return Err(format!("shared weights window give failed: {err:?}"));
+            return Err(format!("shared weights window give start failed: {err:?}"));
         }
-        self.weights_window = None;
-        if !crate::iommu::close_gpu_read_window() {
-            crate::mem::quarantine_model_weights(window);
+        let timeout_ms = window_give_timeout_ms(window.bytes());
+        let deadline_ns = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
+        self.pending_give = Some(PendingGive::Window { window, deadline_ns });
+        Ok(false)
+    }
+
+    fn close_weights_window(&mut self) -> Result<(), String> {
+        let mut last_pump = cpu::now_nanos();
+        loop {
+            if self.step_close_weights_window()? {
+                return Ok(());
+            }
+            let now = cpu::now_nanos();
+            if now.saturating_sub(last_pump) >= 4_000_000 {
+                crate::fb::pump_live_without_net();
+                crate::input::poll_serial();
+                last_pump = now;
+            }
+            crate::tools::tick_gpu_service_once();
+            core::hint::spin_loop();
         }
-        Ok(())
     }
 
     pub fn vram_cursor(&self) -> u64 {
@@ -1199,32 +1438,116 @@ impl SharedCardState {
         }
     }
 
-    pub fn reset_model_arena(&mut self) {
-        if self.drain_idle(2_000).is_err() {
-            // Do not call CardGive on un-drained memory; keep handles until teardown -> CardClose.
-            return;
+    /// Advances non-blocking reclamation of model VRAM and sysmem allocations.
+    /// When `keep_weights_window` is `true`, preserves any already-mapped weights [`ReadWindow`]
+    /// so upload jobs do not discard and re-map the window prepared by `MappingWeightsWindow`.
+    pub fn step_reset_model_arena(&mut self, keep_weights_window: bool) -> Result<bool, String> {
+        if self.vram_allocs.is_empty()
+            && self.sys_allocs.is_empty()
+            && self.pending_give.is_none()
+            && (keep_weights_window
+                || (self.weights_window.is_none() && self.pending_window.is_none()))
+        {
+            self.code_cur = self.code_base_mark;
+            self.planned_compute_sem = self.last_compute_sem;
+            return Ok(true);
         }
-        if self.close_weights_window().is_err() {
-            return;
+        if !keep_weights_window
+            && (self.weights_window.is_some()
+                || self.pending_window.is_some()
+                || matches!(self.pending_give, Some(PendingGive::Window { .. })))
+            && !self.step_close_weights_window()?
+        {
+            return Ok(false);
         }
-        while let Some(id) = self.vram_allocs.last().map(|m| m.id) {
-            if gpu_bridge::card_give(id, CARD_RPC_TIMEOUT_MS).is_err() {
+        if let Some(pg) = &self.pending_give {
+            let deadline_ns = match *pg {
+                PendingGive::Window { deadline_ns, .. }
+                | PendingGive::Vram { deadline_ns, .. }
+                | PendingGive::Sys { deadline_ns, .. } => deadline_ns,
+            };
+            let Some(ans) = gpu_bridge::card_poll_answer(deadline_ns) else {
+                return Ok(false);
+            };
+            let finished = self.pending_give.take().expect("pending_give checked");
+            match ans {
+                Ok(CardAnswer::Given) => match finished {
+                    PendingGive::Window { window, .. } => {
+                        self.weights_window = None;
+                        if !crate::iommu::close_gpu_read_window() {
+                            crate::mem::quarantine_model_weights(window);
+                        }
+                    }
+                    PendingGive::Vram { id, .. } => {
+                        if let Some(pos) = self.vram_allocs.iter().position(|m| m.id == id) {
+                            let mem = self.vram_allocs.remove(pos);
+                            self.vram_bytes_used = self.vram_bytes_used.saturating_sub(mem.bytes);
+                        }
+                    }
+                    PendingGive::Sys { id, .. } => {
+                        if let Some(pos) = self.sys_allocs.iter().position(|m| m.id == id) {
+                            let _ = self.sys_allocs.remove(pos);
+                        }
+                    }
+                },
+                Ok(_) => {
+                    self.lost = true;
+                    return Err(String::from("shared card_give unexpected reply"));
+                }
+                Err(err) => {
+                    self.lost = true;
+                    return Err(format!("shared card_give failed: {err:?}"));
+                }
+            }
+        }
+        if self.vram_allocs.is_empty() && self.sys_allocs.is_empty() {
+            self.code_cur = self.code_base_mark;
+            self.planned_compute_sem = self.last_compute_sem;
+            return Ok(true);
+        }
+        if !self.is_gpu_idle()? {
+            return Ok(false);
+        }
+        if let Some(id) = self.vram_allocs.last().map(|m| m.id) {
+            if let Err(err) = gpu_bridge::card_give_start(id) {
                 self.lost = true;
-                return;
+                return Err(format!("shared card_give VRAM ({id}) start failed: {err:?}"));
             }
-            if let Some(mem) = self.vram_allocs.pop() {
-                self.vram_bytes_used = self.vram_bytes_used.saturating_sub(mem.bytes);
-            }
+            let deadline_ns = cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000);
+            self.pending_give = Some(PendingGive::Vram { id, deadline_ns });
+            return Ok(false);
         }
-        while let Some(id) = self.sys_allocs.last().map(|m| m.id) {
-            if gpu_bridge::card_give(id, CARD_RPC_TIMEOUT_MS).is_err() {
+        if let Some(id) = self.sys_allocs.last().map(|m| m.id) {
+            if let Err(err) = gpu_bridge::card_give_start(id) {
                 self.lost = true;
-                return;
+                return Err(format!("shared card_give RAM ({id}) start failed: {err:?}"));
             }
-            let _ = self.sys_allocs.pop();
+            let deadline_ns = cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000);
+            self.pending_give = Some(PendingGive::Sys { id, deadline_ns });
+            return Ok(false);
         }
         self.code_cur = self.code_base_mark;
         self.planned_compute_sem = self.last_compute_sem;
+        Ok(true)
+    }
+
+    pub fn reset_model_arena(&mut self) {
+        let mut last_pump = cpu::now_nanos();
+        loop {
+            match self.step_reset_model_arena(false) {
+                Ok(true) | Err(_) => return,
+                Ok(false) => {
+                    let now = cpu::now_nanos();
+                    if now.saturating_sub(last_pump) >= 4_000_000 {
+                        crate::fb::pump_live_without_net();
+                        crate::input::poll_serial();
+                        last_pump = now;
+                    }
+                    crate::tools::tick_gpu_service_once();
+                    core::hint::spin_loop();
+                }
+            }
+        }
     }
 
     pub fn vram_used_mib(&self) -> u64 {
@@ -1499,13 +1822,14 @@ impl SharedCardState {
         Ok(())
     }
 
-    /// Tears down all allocations, drops every [`SharedMemory`] handle, and closes `CardLink`.
-    /// Closes any active weights [`ReadWindow`] ONLY after `card_leave` finishes reaping the
-    /// worker, quarantining the weights pages if the IOMMU fails to confirm removal.
-    pub fn teardown(mut self) {
-        let _ = self.drain_idle(500);
+    /// Detaches all shared-memory handles immediately and starts non-blocking `CardClose`
+    /// teardown so Core 0 never blocks waiting for worker reap after a lost worker.
+    pub fn into_leave_job(mut self) -> SharedCardLeaveJob {
         let active_window = self.weights_window.take().map(|(_, w, _)| w);
         let pending_window = self.pending_window.take().map(|(w, _)| w);
+        self.pending_vram_take = None;
+        self.pending_sys_take = None;
+        self.pending_give = None;
         self.vram_allocs.clear();
         self.sys_allocs.clear();
         drop(self.stage_buf);
@@ -1516,11 +1840,31 @@ impl SharedCardState {
         drop(self.compute_q);
         drop(self.copy_q);
         drop(self.open);
-        gpu_bridge::card_leave(CARD_LEAVE_TIMEOUT_MS);
-        if let Some(window) = active_window.or(pending_window)
-            && !crate::iommu::close_gpu_read_window()
-        {
-            crate::mem::quarantine_model_weights(window);
+        gpu_bridge::card_leave_start();
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_LEAVE_TIMEOUT_MS * 1_000_000);
+        SharedCardLeaveJob {
+            window: active_window.or(pending_window),
+            deadline_ns,
+            done: false,
+        }
+    }
+
+    /// Tears down all allocations, drops every [`SharedMemory`] handle, and closes `CardLink`.
+    /// Closes any active weights [`ReadWindow`] ONLY after `card_leave` finishes reaping the
+    /// worker, quarantining the weights pages if the IOMMU fails to confirm removal.
+    pub fn teardown(mut self) {
+        let _ = self.drain_idle(500);
+        let mut job = self.into_leave_job();
+        let mut last_pump = cpu::now_nanos();
+        while !job.poll() {
+            let now = cpu::now_nanos();
+            if now.saturating_sub(last_pump) >= 4_000_000 {
+                crate::fb::pump_live_without_net();
+                crate::input::poll_serial();
+                last_pump = now;
+            }
+            crate::tools::tick_gpu_service_once();
+            core::hint::spin_loop();
         }
     }
 }
@@ -1593,11 +1937,11 @@ pub fn run_card_link_smoke() -> Result<String, String> {
     let vram_va = vram.address;
     let shared_va = shared.address;
     let window_res = if software {
-        match gpu_bridge::card_take(MemoryKind::Window, 4 << 20, CARD_WINDOW_TIMEOUT_MS) {
+        match gpu_bridge::card_take(MemoryKind::Window, 4 << 20, window_timeout_ms(4 << 20)) {
             Ok(win) => {
                 let win_id = win.id;
                 let win_va = win.address;
-                gpu_bridge::card_give(win_id, CARD_RPC_TIMEOUT_MS)
+                gpu_bridge::card_give(win_id, window_give_timeout_ms(4 << 20))
                     .map(|()| Some((win_id, win_va)))
                     .map_err(|e| format!("card_give(window) failed: {e:?}"))
             }

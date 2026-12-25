@@ -35,7 +35,7 @@ use crate::mem;
 use crate::model_stream::DiskModelStreamer;
 use crate::net::{self, HttpClient};
 use crate::nvgpu::{self, GspInitJob};
-use crate::nvgpu_card::SharedCardOpenJob;
+use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::power;
 use crate::read_later::Look;
@@ -108,6 +108,11 @@ unsafe fn launch_parse_with_ap(
         unsafe { smp::start_dedicated_aps(&[(handle, parse_ap_entry, ptr)]) };
         ParseApPhase::Running { handle, payload }
     } else {
+        kprintln!(
+            "[llm] warn: ParseApJob running synchronously on BSP (physical_cores={}, avail_dedicated_aps={})",
+            smp::physical_cores(),
+            smp::available_dedicated_aps(),
+        );
         let res = unsafe { LlmSession::parse_from_phys(phys_addr, size, max_seq_len) };
         ParseApPhase::Done(Some(res))
     }
@@ -195,6 +200,82 @@ impl Drop for ParseApJob {
     }
 }
 
+enum PostCloseAction {
+    OpenAndStream {
+        idx: usize,
+        model: DiscoveredModel,
+    },
+    ReopenAndUpload {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+    },
+}
+
+#[derive(Default)]
+struct LoadProfile {
+    started_ns: u64,
+    max_pass_us: u64,
+    max_stage: &'static str,
+    gpu_init_us: u64,
+    card_open_us: u64,
+    stream_us: u64,
+    parse_us: u64,
+    zkv_us: u64,
+    map_win_us: u64,
+    upload_us: u64,
+}
+
+impl LoadProfile {
+    fn new(now_ns: u64) -> Self {
+        Self {
+            started_ns: now_ns,
+            max_stage: "none",
+            ..Self::default()
+        }
+    }
+
+    fn record(&mut self, stage: &'static str, dt_ns: u64) {
+        let us = dt_ns / 1_000;
+        if us > self.max_pass_us {
+            self.max_pass_us = us;
+            self.max_stage = stage;
+        }
+        match stage {
+            "init_gsp" | "stop_idle_gpu" => self.gpu_init_us += us,
+            "open_card" | "close_lost_card" | "reopen_card" => self.card_open_us += us,
+            "stream_disk" => self.stream_us += us,
+            "parse" => self.parse_us += us,
+            "zero_kv" => self.zkv_us += us,
+            "map_window" => self.map_win_us += us,
+            "upload_gpu" => self.upload_us += us,
+            _ => {}
+        }
+    }
+
+    fn log(&self, label: &str, outcome: &str) {
+        let wall_ms = cpu::now_nanos().saturating_sub(self.started_ns) / 1_000_000;
+        kprintln!(
+            "[llm-load-profile] model='{}' outcome={} wall_ms={} max_pass_us={} max_stage={} gpu_init_ms={} card_ms={} stream_ms={} parse_ms={} zkv_ms={} map_ms={} upload_ms={}",
+            label,
+            outcome,
+            wall_ms,
+            self.max_pass_us,
+            self.max_stage,
+            self.gpu_init_us / 1_000,
+            self.card_open_us / 1_000,
+            self.stream_us / 1_000,
+            self.parse_us / 1_000,
+            self.zkv_us / 1_000,
+            self.map_win_us / 1_000,
+            self.upload_us / 1_000,
+        );
+    }
+}
+
 enum LoadStage {
     Discovering {
         look: Look<Vec<DiscoveredModel>>,
@@ -209,6 +290,10 @@ enum LoadStage {
         idx: usize,
         model: DiscoveredModel,
         job: GspInitJob,
+    },
+    ClosingLostCard {
+        leave_job: SharedCardLeaveJob,
+        after: PostCloseAction,
     },
     OpeningSharedCard {
         idx: usize,
@@ -238,6 +323,15 @@ enum LoadStage {
         parse_ms: u64,
         load_ms: u64,
     },
+    ReopeningSharedCard {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        job: SharedCardOpenJob,
+        parse_ms: u64,
+        load_ms: u64,
+    },
     UploadingGpu {
         idx: usize,
         model_meta: DiscoveredModel,
@@ -259,11 +353,32 @@ enum LoadStage {
     Empty,
 }
 
+impl LoadStage {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Discovering { .. } => "discover",
+            Self::StoppingIdleGpuService { .. } => "stop_idle_gpu",
+            Self::InitializingGsp { .. } => "init_gsp",
+            Self::ClosingLostCard { .. } => "close_lost_card",
+            Self::OpeningSharedCard { .. } => "open_card",
+            Self::StreamingDisk { .. } => "stream_disk",
+            Self::ParsingModel { .. } => "parse",
+            Self::ZeroingKv { .. } => "zero_kv",
+            Self::ReopeningSharedCard { .. } => "reopen_card",
+            Self::MappingWeightsWindow { .. } => "map_window",
+            Self::UploadingGpu { .. } => "upload_gpu",
+            Self::Empty => "empty",
+        }
+    }
+}
+
 struct LoadTask {
     max_seq_len: usize,
     profile: BootProfile,
     http_client: Option<HttpClient>,
     arena_acquired: bool,
+    shared_card_retried: bool,
+    load_prof: LoadProfile,
     stage: LoadStage,
 }
 
@@ -287,17 +402,14 @@ impl ActiveModelLoad {
 
     /// True when the active stage can make immediate progress on Core 0 without sleeping for an AP.
     pub fn wants_immediate_poll(&self) -> bool {
-        matches!(
-            self.task.as_ref().map(|t| &t.stage),
-            Some(
-                LoadStage::StreamingDisk { .. }
-                    | LoadStage::ZeroingKv { .. }
-                    | LoadStage::UploadingGpu { .. }
-            )
-        ) || matches!(
-            self.task.as_ref().map(|t| &t.stage),
-            Some(LoadStage::OpeningSharedCard { job, .. }) if job.wants_immediate_poll()
-        )
+        match self.task.as_ref().map(|t| &t.stage) {
+            Some(LoadStage::StreamingDisk { .. } | LoadStage::ZeroingKv { .. }) => true,
+            Some(LoadStage::UploadingGpu { job, .. }) => !job.is_waiting_card_rpc(),
+            Some(LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. }) => {
+                job.wants_immediate_poll()
+            }
+            _ => false,
+        }
     }
 
     /// Starts a non-blocking model-list rescan (`UiAction::RescanModels`).
@@ -366,6 +478,8 @@ impl ActiveModelLoad {
                 profile,
                 http_client,
                 arena_acquired: false,
+                shared_card_retried: false,
+                load_prof: LoadProfile::new(cpu::now_nanos()),
                 stage: LoadStage::Discovering { look, selector },
             });
             return;
@@ -437,6 +551,7 @@ impl ActiveModelLoad {
         // Drop the active stage BEFORE releasing the model arena so DiskModelStreamer,
         // ParseApJob, GpuUploadJob, Model, and InferenceState never access freed RAM.
         let closing_window = matches!(task.stage, LoadStage::MappingWeightsWindow { .. });
+        task.load_prof.log(reason, "cancel");
         task.stage = LoadStage::Empty;
         if closing_window || task.arena_acquired {
             let _ = crate::nvgpu_exec::with_compute(|st| {
@@ -499,6 +614,8 @@ impl ActiveModelLoad {
         let Some(mut task) = self.task.take() else {
             return redraw;
         };
+        let stage_label = task.stage.label();
+        let pass_t0 = cpu::now_nanos();
         let stage = core::mem::replace(&mut task.stage, LoadStage::Empty);
         match stage {
             LoadStage::Empty => {}
@@ -613,6 +730,73 @@ impl ActiveModelLoad {
                 } else {
                     task.stage = LoadStage::InitializingGsp { idx, model, job };
                     self.task = Some(task);
+                }
+            }
+            LoadStage::ClosingLostCard {
+                mut leave_job,
+                after,
+            } => {
+                if !leave_job.poll() {
+                    task.stage = LoadStage::ClosingLostCard { leave_job, after };
+                    self.task = Some(task);
+                } else {
+                    redraw = true;
+                    match after {
+                        PostCloseAction::OpenAndStream { idx, model } => {
+                            if !crate::nvgpu_exec::is_compute_ready()
+                                && crate::gpu_bridge::is_card_service_ready()
+                                && !crate::nvgpu_card::is_shared_card_unsupported()
+                                && crate::gpu_bridge::is_card_link_closed()
+                            {
+                                task.stage = LoadStage::OpeningSharedCard {
+                                    idx,
+                                    model,
+                                    job: SharedCardOpenJob::start(),
+                                };
+                                self.task = Some(task);
+                            } else {
+                                self.enter_disk_stream(idx, model, task, shared, session);
+                            }
+                        }
+                        PostCloseAction::ReopenAndUpload {
+                            idx,
+                            model_meta,
+                            model,
+                            state,
+                            parse_ms,
+                            load_ms,
+                        } => {
+                            if !crate::nvgpu_exec::is_compute_ready()
+                                && crate::gpu_bridge::is_card_service_ready()
+                                && !crate::nvgpu_card::is_shared_card_unsupported()
+                                && crate::gpu_bridge::is_card_link_closed()
+                            {
+                                {
+                                    let mut s = shared.borrow_mut();
+                                    if let Some(lp) = s.loading_progress.as_mut() {
+                                        lp.stage =
+                                            String::from("Reconnecting shared graphics card...");
+                                    }
+                                    s.notify();
+                                }
+                                task.stage = LoadStage::ReopeningSharedCard {
+                                    idx,
+                                    model_meta,
+                                    model,
+                                    state,
+                                    job: SharedCardOpenJob::start(),
+                                    parse_ms,
+                                    load_ms,
+                                };
+                                self.task = Some(task);
+                            } else {
+                                self.start_gpu_upload_job(
+                                    idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                                    session,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             LoadStage::OpeningSharedCard {
@@ -824,6 +1008,48 @@ impl ActiveModelLoad {
                     redraw = true;
                 }
             }
+            LoadStage::ReopeningSharedCard {
+                idx,
+                model_meta,
+                model,
+                state,
+                mut job,
+                parse_ms,
+                load_ms,
+            } => {
+                if let Some(res) = job.poll(FOREGROUND_STEP_BUDGET_NS) {
+                    let ready = match res {
+                        Ok(shared_card) => crate::nvgpu_exec::install_shared_compute(shared_card),
+                        Err(err) => {
+                            kprintln!("[nvgpu-card] shared compute reopen skipped: {}", err);
+                            false
+                        }
+                    };
+                    kprintln!("[llm] shared graphics card reopen complete: ready={ready}");
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.gpu_ready = ready;
+                        s.gpu_status =
+                            crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
+                        s.notify();
+                    }
+                    self.enter_gpu_upload(
+                        idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
+                    );
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::ReopeningSharedCard {
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        job,
+                        parse_ms,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                }
+            }
             LoadStage::MappingWeightsWindow {
                 idx,
                 model_meta,
@@ -833,9 +1059,29 @@ impl ActiveModelLoad {
                 load_ms,
             } => {
                 if !crate::nvgpu_exec::is_shared_compute_ready() {
-                    self.start_gpu_upload_job(
-                        idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
-                    );
+                    if !task.shared_card_retried
+                        && crate::nvgpu_exec::is_shared_compute_lost()
+                        && let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared()
+                    {
+                        task.shared_card_retried = true;
+                        task.stage = LoadStage::ClosingLostCard {
+                            leave_job,
+                            after: PostCloseAction::ReopenAndUpload {
+                                idx,
+                                model_meta,
+                                model,
+                                state,
+                                parse_ms,
+                                load_ms,
+                            },
+                        };
+                        self.task = Some(task);
+                    } else {
+                        self.start_gpu_upload_job(
+                            idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                            session,
+                        );
+                    }
                     redraw = true;
                 } else {
                     match crate::nvgpu_exec::with_compute(|st| Ok(st.poll_model_arena_ro())) {
@@ -856,6 +1102,33 @@ impl ActiveModelLoad {
                                     "[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload",
                                     err
                                 );
+                                if !task.shared_card_retried
+                                    && crate::nvgpu_exec::is_shared_compute_lost()
+                                    && let Some(leave_job) =
+                                        crate::nvgpu_exec::begin_teardown_shared()
+                                {
+                                    task.shared_card_retried = true;
+                                    task.stage = LoadStage::ClosingLostCard {
+                                        leave_job,
+                                        after: PostCloseAction::ReopenAndUpload {
+                                            idx,
+                                            model_meta,
+                                            model,
+                                            state,
+                                            parse_ms,
+                                            load_ms,
+                                        },
+                                    };
+                                    self.task = Some(task);
+                                    redraw = true;
+                                    if let Some(t) = self.task.as_mut() {
+                                        t.load_prof.record(
+                                            stage_label,
+                                            cpu::now_nanos().saturating_sub(pass_t0),
+                                        );
+                                    }
+                                    return redraw;
+                                }
                             }
                             self.start_gpu_upload_job(
                                 idx, model_meta, model, state, parse_ms, load_ms, task, shared,
@@ -930,6 +1203,11 @@ impl ActiveModelLoad {
             },
         }
 
+        if let Some(t) = self.task.as_mut() {
+            t.load_prof
+                .record(stage_label, cpu::now_nanos().saturating_sub(pass_t0));
+        }
+
         redraw
     }
 
@@ -970,6 +1248,8 @@ impl ActiveModelLoad {
             profile,
             http_client,
             arena_acquired: false,
+            shared_card_retried: false,
+            load_prof: LoadProfile::new(cpu::now_nanos()),
             stage: LoadStage::Empty,
         };
 
@@ -1013,6 +1293,18 @@ impl ActiveModelLoad {
                                 s.notify();
                             }
                             let mut task = task;
+                            if crate::nvgpu_exec::is_shared_compute_lost()
+                                || !crate::gpu_bridge::is_card_link_closed()
+                            {
+                                if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
+                                    task.stage = LoadStage::ClosingLostCard {
+                                        leave_job,
+                                        after: PostCloseAction::OpenAndStream { idx, model },
+                                    };
+                                    self.task = Some(task);
+                                    return;
+                                }
+                            }
                             task.stage = LoadStage::OpeningSharedCard {
                                 idx,
                                 model,
@@ -1150,6 +1442,26 @@ impl ActiveModelLoad {
         session: &mut Option<LlmSession>,
     ) {
         if task.profile.backend != PreferredBackend::Cpu
+            && !task.shared_card_retried
+            && crate::nvgpu_exec::is_shared_compute_lost()
+            && let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared()
+        {
+            task.shared_card_retried = true;
+            task.stage = LoadStage::ClosingLostCard {
+                leave_job,
+                after: PostCloseAction::ReopenAndUpload {
+                    idx,
+                    model_meta,
+                    model,
+                    state,
+                    parse_ms,
+                    load_ms,
+                },
+            };
+            self.task = Some(task);
+            return;
+        }
+        if task.profile.backend != PreferredBackend::Cpu
             && crate::nvgpu_exec::is_shared_compute_ready()
             && let Some(win) = mem::model_weights_window()
         {
@@ -1248,6 +1560,7 @@ impl ActiveModelLoad {
     ) {
         match LlmSession::from_parts(model, state, parse_ms, task.profile, compute) {
             Ok(sess) => {
+                task.load_prof.log(sess.model_name(), "ok");
                 net::set_model_loading(false);
                 kprintln!(
                     "[MODEL_LOADED] name='{}' size_mib={} load_ms={} parse_ms={}",
@@ -1310,6 +1623,7 @@ impl ActiveModelLoad {
         err: &str,
         prefix_activation: bool,
     ) {
+        task.load_prof.log(model_path, "err");
         task.stage = LoadStage::Empty;
         if task.arena_acquired {
             mem::release_model_arena();

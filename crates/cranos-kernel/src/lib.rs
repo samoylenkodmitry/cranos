@@ -8,6 +8,7 @@ mod ahci;
 mod app_catalog_policy;
 mod app_installer;
 mod app_registry;
+mod app_watchdog_policy;
 mod audio;
 mod audio_router_status;
 mod battery;

@@ -69,9 +69,15 @@ A disk counts as silent when it owes an answer for 2 s. The start of the storage
 
 A Linux in hibernation can have its memory on one disk and its files on another one. CranOS looks for this memory on each disk. A look counts until the power goes off, because no Linux falls asleep while CranOS runs. After the power-on a disk without any answer can still hold such a memory, so the service opens all volumes only for reading. The message gives this reason. CranOS still writes into the fixed blocks of its own files, the store of saved memory and the homes in image files, while the journal of their volume is empty. A Linux that sleeps with this volume open for writing leaves its journal open, and then nobody writes there. A Linux can also empty the journal before it sleeps. Then the place of each file is on the disk, so these blocks still belong to CranOS. When the disk answers and no Linux sleeps there, the service ends and starts again with its usual rights.
 
-The names of the volumes follow the order of the disks that answer at the power-on. A silent disk in front of a named one would have taken an earlier name. So a program can now find another disk behind the name of its home. In this case all volumes stay open only for reading until the next power-on, and the message asks for it.
+A look counts only when each of its reads got an answer. A failed read of the partition table or of the start of a partition leaves the disk unknown. CranOS then looks again and opens the readable partitions until that time.
 
-The [test of a silent disk](../scripts/test_silent_disk_boot.py) has a disk that is silent before the service starts, one that is silent from the power-on, one in front of the disk with the programs and one that never answers. It needs nested AMD SVM.
+CranOS cannot look at a disk whose controller, namespace or SATA port did not start. It cannot start one after the power-on either, so all volumes stay open only for reading until the next power-on. The message names the place of the disk on the PCI bus. The kernel log has the reason. CranOS wakes a SATA connection that saves power before it judges the port. An empty namespace, an empty SATA port and an optical drive are no disks. CranOS has no driver for a SATA controller in RAID mode, so it sees no disk there.
+
+The names of the volumes follow the order of the disks that answer at the power-on. A silent disk in front of a named one would have taken an earlier name. The same is true for a partition without an answer. So a program can now find another volume behind the name of its home. In this case all volumes stay open only for reading until the next power-on, and the message asks for it.
+
+The first look after the power-on gives each ext4 volume its number. The reader in the kernel takes its volumes from this look and makes no scan of its own, so `vol0` is the same volume for the kernel and for the service. The kernel reads no ext4 volume of a disk that answers later. The service does.
+
+The [test of a silent disk](../scripts/test_silent_disk_boot.py) has a disk that is silent before the service starts, one that is silent from the power-on, one in front of the disk with the programs and one that never answers. Two other disks do not start. It needs nested AMD SVM.
 
 A disk can also stop its answers after its volume is open. The service then waits for this disk as long as the driver does, and requests to other volumes can wait with it.
 

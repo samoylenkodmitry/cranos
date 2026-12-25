@@ -10,7 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
-use crate::sleeping_linux::{Closed, OnDisk};
+use crate::disk_look::{DiskPartition, Look};
+use crate::sleeping_linux::{Closed, OnDisk, Place};
 use crate::unsaved_files::{Time, Unsaved};
 use crate::windows_disk::WindowsDisk;
 
@@ -96,13 +97,14 @@ impl FsKind {
 /// The first bytes of a partition at the places where file systems keep their names.
 pub struct FsProbe {
     pub off_0: [u8; 512],
-    pub off_1024: [u8; 128],
+    /// The whole superblock of an ext4 volume.
+    pub off_1024: [u8; 1024],
     pub off_32768: [u8; 16],
     pub off_65536: [u8; 128],
 }
 
 impl FsProbe {
-    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 128], off_32768: [0; 16], off_65536: [0; 128] };
+    pub const EMPTY: Self = Self { off_0: [0; 512], off_1024: [0; 1024], off_32768: [0; 16], off_65536: [0; 128] };
 
     pub fn kind(&self) -> FsKind {
         detect_fs_from_probe(&self.off_0, &self.off_1024, &self.off_32768, &self.off_65536)
@@ -127,7 +129,7 @@ impl FsProbe {
 
 /// Identifies the filesystem on a partition from its standard superblock windows:
 /// - `off_0`: bytes `[0..512]` (boot sector / XFS superblock / NTFS / exFAT / FAT BPB)
-/// - `off_1024`: bytes `[1024..1152]` (ext2/3/4 magic at `+56`, F2FS magic at `+0`)
+/// - `off_1024`: bytes `[1024..2048]` (ext2/3/4 magic at `+56`, F2FS magic at `+0`)
 /// - `off_32768`: bytes `[32768..32776]` (ISO-9660 PVD `"\x01CD001"`)
 /// - `off_65536`: bytes `[65536..65616]` (Btrfs magic `"_BHRfS_M"` at `+64`)
 pub fn detect_fs_from_probe(
@@ -407,6 +409,14 @@ pub fn parts_from_bytes(partition: &PartitionDesc, bytes: u64, reply: &[u8]) -> 
     (done == bytes && done != 0).then_some(extents)
 }
 
+/// An ext4 volume with the name `vol<number>`.
+pub struct Ext4Part {
+    pub number: usize,
+    pub disk: usize,
+    pub part: DiskPartition,
+    pub superblock: [u8; 1024],
+}
+
 /// Single-owner partition lease table preventing dual-mount corruption between CranOS,
 /// legacy `CRANVOL1` volumes, and the isolated multi-FS `storage-service` VM.
 #[derive(Default)]
@@ -482,14 +492,53 @@ impl StorageLeaseTable {
         open
     }
 
-    /// Decides if a Linux can sleep on one of the first `disks` disks. Returns true when this is new.
-    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize) -> bool {
+    /// Decides if a Linux can sleep on one of the first `disks` disks, or on one that did not start. Returns true
+    /// when this is new.
+    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize, not_started: Option<Place>) -> bool {
         self.memory.resize(self.memory.len().max(disks), None);
-        let closed = match (Closed::new(variable, &self.memory[..disks]), self.renamed) {
+        let closed = match (Closed::new(variable, &self.memory[..disks], not_started), self.renamed) {
             (Closed::No, Some(disk)) => Closed::Renamed(disk),
             (closed, _) => closed,
         };
         core::mem::replace(&mut self.closed, closed) != closed
+    }
+
+    /// The first one of these disks without a whole look since the power-on.
+    pub fn unknown_disk(&self, disks: usize) -> Option<usize> {
+        (0..disks).find(|&disk| self.memory.get(disk).is_none_or(Option::is_none))
+    }
+
+    /// Gives the new volumes of a disk their names after a look. Returns the ext4 volumes with the numbers in their
+    /// names, so the reader of the kernel and the service mean the same volume.
+    pub fn name_volumes(&mut self, disk: usize, found: &Look, sector_size: usize, is_writable: bool) -> Vec<Ext4Part> {
+        let named = found.parts.iter().filter(|(part, _)| !part.is_esp);
+        let kinds: Vec<_> = named.map(|(part, probe)| (part.part_num, probe.kind())).collect();
+        if self.answers_too_late(disk, &kinds) {
+            return Vec::new();
+        }
+        let mut ext4 = Vec::new();
+        for (part, probe) in found.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
+            let fs_kind = probe.kind();
+            // The table keeps the name of a known partition. A disk that answers late gets the next names.
+            let vol_name = if part.is_esp { String::from("esp0") } else { self.free_name(fs_kind) };
+            let number = vol_name.strip_prefix(FsKind::Ext4.vol_prefix()).and_then(|number| number.parse().ok());
+            let is_new = self.register_partition(PartitionDesc {
+                vol_name,
+                disk_idx: disk,
+                part_num: part.part_num,
+                byte_start: part.byte_start,
+                byte_len: part.byte_len,
+                sector_size,
+                fs_kind,
+                is_esp: part.is_esp,
+                writable_backing: is_writable,
+                volume_id: probe.volume_id().to_vec(),
+            });
+            if let (true, Some(number)) = (is_new, number) {
+                ext4.push(Ext4Part { number, disk, part: *part, superblock: probe.off_1024 });
+            }
+        }
+        ext4
     }
 
     /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
@@ -528,14 +577,23 @@ impl StorageLeaseTable {
         self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
     }
 
-    /// A disk answers for the first time and has volumes of these kinds. Returns true when a disk behind it
-    /// already got the name of such a volume. The volumes of this disk then stay unknown.
-    pub fn answers_too_late(&mut self, disk: usize, kinds: &[FsKind]) -> bool {
-        let is_known = self.entries.iter().any(|entry| entry.desc.disk_idx == disk);
-        let took_name = |desc: &PartitionDesc| {
-            desc.disk_idx > disk && kinds.contains(&desc.fs_kind) && desc.vol_name.starts_with(desc.fs_kind.vol_prefix())
+    /// A new look at a disk found these partitions: their numbers and their file systems. Returns true when no look
+    /// before could read one of them and a volume behind it already got its name. The new volumes of this disk then
+    /// stay unknown.
+    pub fn answers_too_late(&mut self, disk: usize, parts: &[(usize, FsKind)]) -> bool {
+        // A partition that comes after a whole look is a new one, so it takes the next name.
+        let was_read = self.memory.get(disk).is_some_and(Option::is_some);
+        let took_name = |desc: &PartitionDesc, part: usize, kind: FsKind| {
+            (desc.disk_idx, desc.part_num) > (disk, part)
+                && desc.fs_kind == kind
+                && desc.vol_name.starts_with(kind.vol_prefix())
         };
-        let is_late = !is_known && self.entries.iter().any(|entry| took_name(&entry.desc));
+        let is_late = !was_read
+            && parts.iter().any(|&(part, kind)| {
+                let is_known = |desc: &PartitionDesc| (desc.disk_idx, desc.part_num) == (disk, part);
+                self.entries.iter().all(|entry| !is_known(&entry.desc))
+                    && self.entries.iter().any(|entry| took_name(&entry.desc, part, kind))
+            });
         if is_late {
             self.renamed = Some(disk);
         }

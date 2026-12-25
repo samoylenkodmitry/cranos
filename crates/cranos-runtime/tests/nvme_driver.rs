@@ -2194,3 +2194,18 @@ fn no_two_commands_have_the_same_number() {
     background::poll();
     assert!(is_piece(&oldest.poll().unwrap().unwrap(), 1));
 }
+
+#[test]
+fn only_a_namespace_that_cannot_be_read_counts_as_a_disk_that_did_not_start() {
+    let mut reply = [0; 4096];
+    let ok = Ok(0);
+    // Many drives name more namespaces than they have.
+    assert_eq!(controller::namespace(ok, &reply), Ok(None));
+    assert_eq!(controller::namespace(Err(queue::NO_NAMESPACE), &reply), Ok(None));
+    assert_eq!(controller::namespace(Err("NVMe command timeout"), &reply), Err("NVMe command timeout"));
+    reply[0] = 100;
+    reply[130] = 12;
+    assert_eq!(controller::namespace(ok, &reply), Ok(Some((4096, 100))));
+    reply[130] = 13;
+    assert!(controller::namespace(ok, &reply).is_err(), "nobody can look at sectors of 8 KiB");
+}

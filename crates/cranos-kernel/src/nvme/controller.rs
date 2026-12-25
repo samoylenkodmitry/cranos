@@ -1,5 +1,5 @@
 //! One controller: its registers, its DMA memory and the hardware steps of its recovery.
-use super::queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+use super::queue::{NO_NAMESPACE, NvmeCmd, NvmeQueue, Q_DEPTH};
 use super::bulk::{self, Bulk};
 use super::{background, cpu, kprintln, log, pci_read32, pci_write32, rd32, wr32, wr64};
 use cranos_runtime::nvme_recovery::{
@@ -110,6 +110,16 @@ pub(super) fn geometry(reply: &[u8]) -> Option<(usize, u64)> {
     let format = (reply[26] & 0x0F) as usize;
     let shift = reply[128 + format * 4 + 2];
     (sectors != 0 && (9..=12).contains(&shift)).then(|| (1usize << shift, sectors))
+}
+
+/// Reads the answer to an Identify Namespace command at the power-on. `None`: no namespace has this number.
+pub(super) fn namespace(answer: Result<u32>, reply: &[u8]) -> Result<Option<(usize, u64)>> {
+    match answer {
+        Err(NO_NAMESPACE) => Ok(None),
+        Err(why) => Err(why),
+        Ok(_) if reply[..8] == [0; 8] => Ok(None),
+        Ok(_) => geometry(reply).map(Some).ok_or("a namespace has a sector size without support"),
+    }
 }
 
 impl NvmeController {

@@ -42,6 +42,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         let disk = between(stripped, "The disk ", " answered too late").unwrap_or_default();
         let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");
         format!("{name} cannot start: {disk} answered too late. Restart the computer.")
+    } else if stripped.contains(" did not start, and a Linux") {
+        format!("{name} cannot start: a disk did not start. Restart the computer or remove the disk.")
     } else if stripped.contains(" gave no answer yet") {
         let disk = between(stripped, "The disk ", " gave no answer yet").unwrap_or_default();
         let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");

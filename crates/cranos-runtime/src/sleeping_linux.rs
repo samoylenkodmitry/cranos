@@ -2,6 +2,7 @@
 //! open file systems. A change on the disk would destroy them after the system wakes up.
 use alloc::format;
 use alloc::string::String;
+use core::fmt;
 
 /// The person reads this text.
 pub const ASLEEP: &str = "Linux is asleep on this disk. Start it and shut it down, then CranOS can write here.";
@@ -9,6 +10,8 @@ pub const ASLEEP: &str = "Linux is asleep on this disk. Start it and shut it dow
 const NO_ANSWER_YET: &str = " gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.";
 const ANSWERED_LATE: &str = " answered too late, so CranOS only reads the disks. Restart the computer.";
 const NO_LOOK: &str = "A disk gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.";
+const NOT_STARTED: &str = " did not start, and a Linux can sleep there. CranOS only reads the disks. Restart the computer or remove the disk.";
+const NO_START: &str = "A disk did not start, and a Linux can sleep there. CranOS only reads the disks. Restart the computer or remove the disk.";
 const TOO_LATE: &str = "A disk answered too late, so CranOS only reads the disks. Restart the computer.";
 
 const PAGE: usize = 4096;
@@ -98,6 +101,21 @@ pub fn look(
     Some(found)
 }
 
+/// The place of a disk without a name, because CranOS could not start it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub pci: (u8, u8, u8),
+    pub sata_port: Option<u8>,
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (bus, device, function) = self.pci;
+        write!(to, "at PCI {bus:02x}:{device:02x}.{function}")?;
+        self.sata_port.map_or(Ok(()), |port| write!(to, ", SATA port {port}"))
+    }
+}
+
 /// Why nobody may write to a disk of the computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Closed {
@@ -105,6 +123,8 @@ pub enum Closed {
     No,
     /// A Linux sleeps on a disk.
     Asleep,
+    /// The disk at this place did not start at the power-on, so CranOS cannot read it before the next one.
+    NotStarted(Place),
     /// The disk with this number never answered since the power-on. The memory of a sleeping system can be
     /// there and its files on another disk, so nobody may write to any disk.
     Unknown(usize),
@@ -115,11 +135,13 @@ pub enum Closed {
 
 impl Closed {
     /// `disks` has the last look at each disk. No system falls asleep while CranOS runs, so a look counts
-    /// until the next start of CranOS.
-    pub fn new(variable: Option<&str>, disks: &[Option<OnDisk>]) -> Self {
+    /// until the next start of CranOS. `not_started` is a disk without a number.
+    pub fn new(variable: Option<&str>, disks: &[Option<OnDisk>], not_started: Option<Place>) -> Self {
         let known = || disks.iter().flatten();
         if known().any(|disk| disk.is_asleep) {
             Self::Asleep
+        } else if let Some(place) = not_started {
+            Self::NotStarted(place)
         } else if let Some(disk) = disks.iter().position(Option::is_none) {
             Self::Unknown(disk)
         } else if variable.is_some() && !known().any(|disk| disk.is_old) {
@@ -138,6 +160,7 @@ impl Closed {
         match self {
             Self::No => None,
             Self::Asleep => Some(ASLEEP),
+            Self::NotStarted(_) => Some(NO_START),
             Self::Unknown(_) => Some(NO_LOOK),
             Self::Renamed(_) => Some(TOO_LATE),
         }
@@ -146,6 +169,7 @@ impl Closed {
     /// The reason for a person. `name` gives the name of a disk.
     pub fn tell(self, name: impl Fn(usize) -> String) -> Option<String> {
         Some(match self {
+            Self::NotStarted(place) => format!("The disk {place}{NOT_STARTED}"),
             Self::Unknown(disk) => format!("The disk {}{NO_ANSWER_YET}", name(disk)),
             Self::Renamed(disk) => format!("The disk {}{ANSWERED_LATE}", name(disk)),
             _ => String::from(self.why()?),

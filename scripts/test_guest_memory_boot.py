@@ -110,7 +110,7 @@ def exercise(cranos: Cranos) -> None:
     cranos.start(free)
     text = cranos.until("the message", lambda: cranos.status()["last_error"])
     assert "it needs" in text and not cranos.status()["running"], text
-    cranos.until("the message on the desktop", lambda: "Quit another program." in cranos.labels())
+    cranos.until("the message on the desktop", lambda: "Quit a program that you do not use" in cranos.labels())
     assert cranos.free_mib() >= free, "the refused start kept memory"
     print(f"PASS a guest that is too large does not start: {text}", flush=True)
 
@@ -176,10 +176,11 @@ def linux_program(cranos: Cranos, capture: Path) -> None:
     start_and_starve(cranos, free)
 
     def refusal() -> str | None:
-        return next((one["label"] for one in desktop.controls() if "Notes cannot start: it needs" in one["label"]), None)
+        labels = [one["label"] for one in desktop.controls()]
+        return next((one for one in labels if one.startswith("It needs ")), None) if "Notes cannot start" in labels else None
 
     text = start_entry(desktop, 0, wait=lambda: cranos.until("the message for the program", refusal, 20))
-    assert "512 MB of memory" in text and "MB is free" in text, text
+    assert re.match(r"It needs \d+ MB more memory\. Quit a program", text), text
     print(f"PASS a Linux program without memory does not start: {text}", flush=True)
     cranos.call("/vm/uefi/stop", {})
     # CranOS uses a part of the memory for its own work after the message.

@@ -409,7 +409,7 @@ def run(args: argparse.Namespace) -> None:
             build_ext4_with_files(data, files)
             (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
-                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4, keep_variables=True,
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus, keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
                       extra_devices=[*dump_device(tmp / "heads.pcap"),
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
@@ -443,6 +443,7 @@ def main() -> None:
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
+    args.add_argument("--cpus", type=int, default=4, help="with 4 only one processor is free to pack the memory for the disk")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()

@@ -371,6 +371,7 @@ async fn write(source: Source) -> Result<(), String> {
         stored.push(packed.len);
         DONE_MIB.fetch_add(1, Ordering::Relaxed);
     }
+    let measured = now_nanos();
     let (offsets, byte_len) = head.places(&stored)?;
     if offsets.len() != memory.chunks() {
         return Err("snapshot chunk count mismatch".to_string());
@@ -461,10 +462,11 @@ async fn write(source: Source) -> Result<(), String> {
     }
     named?;
     crate::kprintln!(
-        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us, {} requests at one time",
+        "[vm-snapshot-store] persisted '{key}' ({} MiB for {} chunks, vcpus={vcpus}, home_seq={home_seq}) in {} us, {} ms of it for the size, {} requests at one time",
         byte_len >> 20,
         blocks.len(),
         now_nanos().saturating_sub(began) / 1_000,
+        measured.saturating_sub(began) / 1_000_000,
         writer.most(),
     );
     Ok(())

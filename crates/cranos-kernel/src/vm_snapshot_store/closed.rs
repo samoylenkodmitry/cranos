@@ -33,8 +33,14 @@ fn open_store<T>(number: u64, act: impl FnOnce(&mut StoreBacking) -> T) -> Optio
 
 /// The number of the main key of a copy. `None`: the copy lies open, or the disk does not give its start.
 async fn key_id(number: u64, slot: &SnapshotStoreSlot) -> Option<Id> {
-    let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX))?.ok()?;
-    sealed::key_id(&run(job).await.1.ok()?)
+    // After a fault one more read shows if the disk has it. The start of a program does the same.
+    for _ in 0..2 {
+        let job = open_store(number, |store| store.read(slot.offset, sealed::PREFIX))?.ok()?;
+        if let Ok(head) = run(job).await.1 {
+            return sealed::key_id(&head);
+        }
+    }
+    None
 }
 
 /// Finds the copies without a key before the first change of the store. The copies of a person stay, see

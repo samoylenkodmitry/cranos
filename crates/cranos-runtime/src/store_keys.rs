@@ -369,6 +369,8 @@ pub struct Keys {
     password: Option<Key>,
     coming: Option<Coming>,
     problem: Option<&'static str>,
+    /// A first password failed after its door reached the disk. No copy has these keys.
+    unused: Vec<Id>,
     attempts: u64,
 }
 
@@ -390,6 +392,7 @@ impl Keys {
             password: None,
             coming: None,
             problem: None,
+            unused: Vec::new(),
             attempts: 0,
         }
     }
@@ -831,6 +834,7 @@ impl Keys {
             }
         }
         self.write_table(wide, out)?;
+        self.unused.extend(fresh.iter().map(|main| main.key.id));
         if let Some(board) = &self.board {
             // After a power cut here the computer has neither a password nor this key.
             out.retire(&board.id)?;
@@ -856,7 +860,7 @@ impl Keys {
         if out.write(Name::LockCopy, &lock_file(&self.protection)).is_ok()
             && let Some(table) = &self.table
         {
-            let new = table.tidy(self.lock(), |id| self.knows(id));
+            let new = table.tidy(self.lock(), |id| self.knows(id) || self.unused.contains(id));
             if !new.is_same(table) {
                 let _ = self.write_table(new, out);
             }

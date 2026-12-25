@@ -61,6 +61,8 @@ struct Disk {
     broken: Vec<u64>,
     /// Such a read ends with a reset of the controller.
     broken_resets: bool,
+    /// Only one read of these places fails. So many come before it.
+    broken_once: Option<usize>,
     open_error: Option<&'static str>,
     opens: usize,
     writes: usize,
@@ -138,6 +140,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     resets: 0,
     broken: Vec::new(),
     broken_resets: false,
+    broken_once: None,
     open_error: None,
     opens: 0,
     writes: 0,
@@ -518,9 +521,16 @@ mod nvme {
             disk.end_command();
             let mut data = Vec::new();
             for &(at, len) in ranges {
-                if disk.broken.iter().any(|place| (at..at + len as u64).contains(place)) {
+                let is_broken = disk.broken.iter().any(|place| (at..at + len as u64).contains(place));
+                if is_broken && disk.broken_once.is_none_or(|before| before == 0) {
                     disk.resets += disk.broken_resets as usize;
+                    if disk.broken_once.is_some() {
+                        disk.broken.clear();
+                    }
                     return Err("the NVMe controller is in recovery");
+                }
+                if let Some(before) = disk.broken_once.as_mut().filter(|_| is_broken) {
+                    *before -= 1;
                 }
                 if len >= super::MIB / 2 {
                     disk.read_bytes += len;
@@ -1250,7 +1260,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
-    disk.broken_resets = false;
+    (disk.broken_resets, disk.broken_once) = (false, None);
     (disk.unreadable, disk.read_ns, disk.read_bytes, disk.silent) = (0, 0, 0, false);
     (disk.drive_free, disk.on_their_way, disk.most) = (0, 0, 0);
     smp::FREE_CORE.store(false, Ordering::Relaxed);
@@ -3752,6 +3762,25 @@ fn a_password_from_before_brings_the_programs_back() {
             assert_eq!((load("mine"), load("other"), load("new")), (Some(9), Some(8), Some(7)), "{present}");
             assert!(present.is_empty() || (readable(9), readable(8), readable(7)) == (0, 0, 0));
             start_again(present);
+        }
+    }
+}
+
+#[test]
+fn one_failed_read_does_not_hide_a_copy_without_a_key() {
+    let _lock = boot();
+    old_password("");
+    let both = without_key();
+    for before in 0.. {
+        start_computer();
+        disk().broken = vec![START + slot("mine").offset];
+        disk().broken_once = Some(before);
+        idle(30);
+        while pass() {}
+        assert_eq!(without_key(), both, "{before}");
+        if !disk().broken.is_empty() {
+            assert!(before > 0, "nobody read the copy");
+            break;
         }
     }
 }

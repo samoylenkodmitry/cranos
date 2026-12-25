@@ -644,6 +644,29 @@ fn a_full_disk_changes_nothing() {
     }
 }
 
+/// Each try with a first password makes a new key. No copy ever has the key of a failed one.
+#[test]
+fn a_failed_first_password_leaves_no_door() {
+    let sizes = |files: &Files| [Name::StoreKey, Name::StoreCopy].map(|name| files[&name].len());
+    let mut computer = Computer::start(&Files::default());
+    computer.change("", NEW);
+    let wanted = sizes(&computer.files());
+    for at in 0..4 {
+        let mut computer = Computer::start(&Files::default());
+        for _ in 0..2 {
+            computer.hands.disk.cut = Some((computer.hands.disk.writes.len() + at, Cut::Before));
+            computer.change("", OLD);
+            assert!(computer.screen.is_shown(), "write {at}");
+            (computer.hands.disk.cut, computer.hands.disk.off) = (None, false);
+            computer.screen.cancel();
+        }
+        computer.change("", NEW);
+        assert_eq!(sizes(&computer.files()), wanted, "write {at}");
+        let program = computer.save(Kind::Programs);
+        assert!(Computer::start_and_unlock(&computer.files(), NEW).opens(&program), "write {at}");
+    }
+}
+
 #[test]
 fn a_change_waits_for_the_keys() {
     let (files, program, _) = with_password();

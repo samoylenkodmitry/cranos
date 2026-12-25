@@ -169,6 +169,7 @@ mod usb_serial;
 mod triage_look;
 mod driver_host;
 mod driver_service;
+mod gpu_driver_sdk;
 mod toolchain;
 mod toolchain_bootstrap;
 mod tools;

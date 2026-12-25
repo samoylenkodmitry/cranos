@@ -46,6 +46,8 @@ pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
 pub mod generated_app;
+#[forbid(unsafe_code)]
+pub mod gpu_driver_sdk;
 pub mod gpu_hal_arch;
 pub mod gpu_protocol;
 pub mod gpu_service;

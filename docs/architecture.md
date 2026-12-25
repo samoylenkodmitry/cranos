@@ -130,7 +130,11 @@ flowchart TD
 
 The native driver (`nvgpu.rs`, GSP-RM 570.144) runs supported GGUF models on the RTX 2070. CranOS already reserves separate desktop surfaces and uses the native GPU between inference batches. A Venus app currently needs the Linux graphics service. The service owns the card through AMD-Vi and runs the NVIDIA driver for Vulkan and NVENC. Its display path uses KMS. A PCI function reset on this Turing laptop can blank the panel until the next power-on. CranOS keeps that driver alive while it owns the display.
 
-The two drivers still take turns. The current service cannot run the native inference kernels. The default model session rebuilds on the CPU if it loses its GPU cache. It can return to an available native engine with a free model arena. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. The [session code](../crates/cranos-kernel/src/llm_session.rs) applies these rules to desktop chat and HTTP requests.
+The [compute worker](../scripts/gpu_service/cranos_compute_worker.c) gives CranOS its own address space under the service driver. The [host](../crates/cranos-kernel/src/nvgpu_card.rs) submits the model kernels through private compute and copy queues. Each Venus client keeps its own graphics context. The IOMMU grants the worker read access to the weight ranges. CranOS must keep those pages reserved until the IOMMU confirms removal of the mapping.
+
+The model can start on the native driver first. The first Venus app then moves the card to the service. CranOS uploads the model again through the shared driver. The [session](../crates/cranos-kernel/src/llm_session.rs) starts that work in the background and raises its priority when a prompt arrives. A model loaded after the app can use the service directly. Both orders keep inference in CranOS.
+
+A normal pause drains the queues and keeps the cache. The default session can rebuild on the CPU after loss of GPU state. A model that requires a GPU reports an error if it loses acceleration. A CPU-only session stays on the CPU. These rules apply to desktop chat and HTTP requests.
 
 ### GPU state in a stored container
 
@@ -138,11 +142,13 @@ A portable snapshot contains no live GPU addresses. CranOS can save a container 
 
 The [graphics bridge](https://github.com/samoylenkodmitry/cranos/pull/533) can keep a worker and its Vulkan objects in the running graphics service after all commands and fences finish. CranOS can then associate the saved memory of one app with that worker. A single-use token identifies the exact copy and worker. The token expires when the worker exits or the service restarts. [Kernel integration](https://github.com/samoylenkodmitry/cranos/pull/547) tracks this same-session restore. The shared Linux and Windows base snapshots must remain independent of any worker.
 
-### Next step for shared compute
+### Shared GPU verification
 
-The [hardware test for point 117](https://github.com/samoylenkodmitry/cranos/issues/415) must run one existing model kernel through a private channel of the service driver while a Venus window draws. The driver must allocate an isolated GPU address space. Shared command buffers and completion records should allow CranOS to submit a chain and observe its fence without a round trip per kernel. The driver may map only the required weight ranges read-only. The service must never receive the whole host model arena.
+The [hardware run for point 117](https://github.com/samoylenkodmitry/cranos/issues/415) on an RTX 2070 at `6a55a4c1` covered both launch orders. The 35B model produced 42.7 tokens per second alone and 33.9 beside a drawing browser. The first upload after the driver change delayed the next answer on that build. Points 117 and 127 track the measurements.
 
-The test must compare results with CPU inference. It must measure submission latency and frame intervals with each client alone and both together. The full test must cover both launch orders, memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.
+The [hardware probe](../scripts/capture_shared_gpu.py) needs one moving Venus app and a loaded model in a disposable chat session. The command `python3 scripts/capture_shared_gpu.py HOST` starts a fresh conversation. It checks for an active GPU backend and samples the window between streamed text chunks. A V2 window reports changes to its commit sequence. The probe also requires completed fences for the matching service client. The original window protocol reports direct Venus imports and presentation counters. A CPU fallback or a change of client invalidates the run.
+
+The full test must also compare model results with CPU inference and measure frame intervals with each client alone and both together. It must cover memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.
 
 ## 5. Containers and app sessions
 

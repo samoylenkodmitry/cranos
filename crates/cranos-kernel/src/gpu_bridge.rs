@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut, Range};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::bar1_console::{ConsoleGeometry, grantable_bar1_excluding_console};
 use cranos_runtime::card_link::{
@@ -250,6 +250,7 @@ static SERVICE_HC_WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAITING_FENCES_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_ACTIVE_CLIENTS_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_VENUS_CLIENT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SERVICE_GEN_HINT: AtomicU64 = AtomicU64::new(0);
 static GUEST_VENUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
     [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
@@ -325,6 +326,7 @@ fn sync_atomic_hints(state: &ServiceState) {
             store_bool_if_changed(&SERVICE_TX_HINT, false, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, false, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_ACTIVE_CLIENTS_HINT, false, Ordering::Release);
+            SERVICE_VENUS_CLIENT_COUNT.store(0, Ordering::Release);
         }
         ServiceState::Active(svc) => {
             let ready = svc.service_vm_alive
@@ -398,8 +400,14 @@ fn sync_atomic_hints(state: &ServiceState) {
             );
             store_bool_if_changed(&SERVICE_TX_HINT, has_tx, Ordering::SeqCst);
             store_bool_if_changed(&SERVICE_STOPPING_HINT, svc.stopping, Ordering::SeqCst);
-            // A parked client asks for nothing.
+            // A parked client asks for nothing, though its renderer worker still retains VRAM.
             let parked = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
+            let venus_clients = if svc.service_vm_alive && !svc.stopping {
+                svc.bridge.as_ref().map_or(0, VenusBridge::active_client_count)
+            } else {
+                0
+            };
+            SERVICE_VENUS_CLIENT_COUNT.store(venus_clients, Ordering::Release);
             store_bool_if_changed(
                 &SERVICE_ACTIVE_CLIENTS_HINT,
                 svc.service_vm_alive && !svc.stopping && svc.refcount > parked,
@@ -1617,6 +1625,13 @@ pub fn free_client_places() -> usize {
 #[inline]
 pub fn has_active_clients() -> bool {
     SERVICE_ACTIVE_CLIENTS_HINT.load(Ordering::Acquire)
+}
+
+/// Lock-free count of currently open Venus graphics clients (including parked renderer workers
+/// that still hold VRAM, excluding the LLM compute worker itself).
+#[inline]
+pub fn active_venus_client_count() -> usize {
+    SERVICE_VENUS_CLIENT_COUNT.load(Ordering::Acquire)
 }
 
 /// The dedicated GPU VM reads this port on VM exits, including timer wakes

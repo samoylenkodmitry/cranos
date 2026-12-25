@@ -469,6 +469,11 @@ fn vram_size_bytes(bar0: u64) -> u64 {
     }
 }
 
+/// Read-only BAR0 query of total physical GPU VRAM in MiB (safe even when `gpu-service` owns the card).
+pub(crate) fn vram_size_mib(bar0: u64) -> u64 {
+    vram_size_bytes(bar0) >> 20
+}
+
 fn vga_workspace_addr(bar0: u64, fb_size: u64) -> u64 {
     let base = fb_size - 0x10_0000;
     let reg = rd32(bar0, NV_PDISP_VGA_WORKSPACE_BASE);

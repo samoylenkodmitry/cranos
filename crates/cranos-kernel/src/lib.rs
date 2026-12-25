@@ -6394,6 +6394,7 @@ fn kernel_main(
         if let Some(sess) = session.as_mut() {
             sess.poll_background();
         }
+        nvgpu_qwen4::reconcile_shared_vram_budget();
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {

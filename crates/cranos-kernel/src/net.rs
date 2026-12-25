@@ -5653,6 +5653,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/time" {
             let body = format!("{}\n", crate::local_time::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/time/sync/policy" {
+            let body = crate::time_sync_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/time/sync/selftest" {
+            let (ok, body) = crate::time_sync_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "POST" && path_base == "/config" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::SystemConfig {

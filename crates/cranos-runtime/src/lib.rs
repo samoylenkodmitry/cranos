@@ -201,6 +201,7 @@ pub mod system_tray;
 pub mod tasks;
 pub mod tcp;
 pub mod text_edit;
+pub mod time_sync_policy;
 pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;

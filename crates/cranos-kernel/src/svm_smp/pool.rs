@@ -13,7 +13,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::vcpu_sched::{
-    InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
+    DEFAULT_COMPUTE_POOL_FLOOR, InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision,
+    PoolScheduler, YieldOutcome,
 };
 
 use crate::mem;
@@ -70,6 +71,7 @@ impl PoolInner {
         POOL_ACTIVE_WORKERS.store(active, Ordering::Release);
         POOL_TOTAL_WORKERS.store(total, Ordering::Release);
         POOL_DRAINING_WORKERS.store(total.saturating_sub(active), Ordering::Release);
+        POOL_REGISTERED_VCPUS.store(self.total_registered_vcpus(), Ordering::Release);
     }
 
     fn total_registered_vcpus(&self) -> usize {
@@ -86,6 +88,7 @@ static POOL_NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static POOL_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_TOTAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_DRAINING_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static POOL_REGISTERED_VCPUS: AtomicUsize = AtomicUsize::new(0);
 static POOL_WORKER_DRAINING: [AtomicBool; MAX_POOL_APS] =
     [const { AtomicBool::new(false) }; MAX_POOL_APS];
 static POOL_WORKER_APICS: [AtomicU32; MAX_POOL_APS] =
@@ -99,6 +102,9 @@ fn with_pool<R>(f: impl FnOnce(&mut PoolInner) -> R) -> R {
         if caps.nasid >= 2 {
             inner.sched.set_nasid(caps.nasid);
         }
+        // 250 ms bucket -> 250..500 ms sliding peak hysteresis window.
+        let win_tsc = (crate::cpu::tsc_hz() / 4).max(1);
+        inner.sched.set_demand_window_tsc(win_tsc);
         inner.nasid_synced = true;
     }
     f(inner)
@@ -151,8 +157,10 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
     let mhz = (crate::cpu::tsc_hz() / 1_000_000).max(1);
     let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / mhz;
     format!(
-        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"guest_us\":{},\"look_us\":{},\"empty_looks\":{}}}",
+        "{{\"active_workers\":{},\"busy_workers\":{},\"idle_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"guest_us\":{},\"look_us\":{},\"empty_looks\":{}}}",
         stats.active_workers,
+        stats.busy_workers,
+        stats.idle_workers,
         stats.pooled_vms,
         stats.runnable_vcpus,
         stats.preemptions,
@@ -179,14 +187,143 @@ impl Drop for DedicatedApClaim {
         if self.reserved == 0 {
             return;
         }
+        let avail = crate::smp::available_dedicated_aps();
         let need_regrow = with_pool(|inner| {
             inner.sched.release_dedicated_demand(self.reserved);
-            inner.total_registered_vcpus() > inner.sched.active_worker_count()
+            inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
         });
         self.reserved = 0;
         if need_regrow {
             let _ = ensure_pool_workers_for_demand();
         }
+    }
+}
+
+/// Non-blocking RAII claim requesting idle excess `vcpu_pool` APs back for `smp::parallel_run`
+/// during active hybrid/CPU LLM inference bursts.
+///
+/// Only idle (`current.is_none()`) workers above live/recent guest demand are drained, so moving
+/// guest windows and `storage-service` are never preempted or starved. Dropping this guard (on
+/// prompt completion, cancellation, pause, error, or session drop) releases `compute_demand` and
+/// restores warm pool workers cleanly.
+pub struct LlmComputePoolClaim {
+    reserved: usize,
+    wait_deadline_ns: u64,
+    last_nudge_ns: u64,
+    last_refresh_ns: u64,
+}
+
+impl LlmComputePoolClaim {
+    /// Non-blockingly reaps any newly exited idle pool workers and returns `true` once either
+    /// draining finished, desired free APs are available, or the short cooperative grace window
+    /// (`<= 5 ms`) elapsed. Never blocks Core 0.
+    pub fn is_ready_nonblocking(&mut self) -> bool {
+        let _ = reap_drained_workers_inner(false);
+        if self.wait_deadline_ns == 0 {
+            return true;
+        }
+        if POOL_DRAINING_WORKERS.load(Ordering::Acquire) == 0
+            || crate::smp::available_dedicated_aps() >= self.reserved
+        {
+            self.wait_deadline_ns = 0;
+            return true;
+        }
+        let now = crate::cpu::now_nanos();
+        if now >= self.wait_deadline_ns {
+            self.wait_deadline_ns = 0;
+            return true;
+        }
+        if now.saturating_sub(self.last_nudge_ns) >= 1_000_000 {
+            wake_draining_workers();
+            self.last_nudge_ns = now;
+        }
+        false
+    }
+
+    /// Opportunistically reaps finished draining workers and reclaims any newly idle excess
+    /// workers between async inference checkpoints without blocking Core 0.
+    pub fn refresh_nonblocking(&mut self) {
+        let _ = reap_drained_workers_inner(false);
+        if self.reserved == 0 || crate::smp::available_dedicated_aps() >= self.reserved {
+            return;
+        }
+        let now = crate::cpu::now_nanos();
+        if now.saturating_sub(self.last_refresh_ns) < 50_000_000 {
+            return;
+        }
+        self.last_refresh_ns = now;
+        let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let avail = crate::smp::available_dedicated_aps();
+        let drain_count = with_pool(|inner| {
+            let _ = inner.sched.observe_demand(now_tsc);
+            inner.sched.additional_idle_drain_for_compute(
+                inner.total_registered_vcpus(),
+                avail,
+                DEFAULT_COMPUTE_POOL_FLOOR,
+            )
+        });
+        if drain_count > 0 {
+            request_drain_idle_workers_nonblocking(drain_count);
+        }
+    }
+}
+
+impl Drop for LlmComputePoolClaim {
+    fn drop(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let avail = crate::smp::available_dedicated_aps();
+        let need_regrow = with_pool(|inner| {
+            inner.sched.release_compute_demand(self.reserved);
+            inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
+        });
+        self.reserved = 0;
+        if need_regrow {
+            let _ = ensure_pool_workers_for_demand();
+        }
+    }
+}
+
+/// Non-blockingly reserves `desired_free_aps` parallel-compute demand and initiates idle-only
+/// draining of excess `vcpu_pool` workers above live/recent guest demand.
+pub fn reclaim_idle_pool_aps_nonblocking(desired_free_aps: usize) -> LlmComputePoolClaim {
+    let now = crate::cpu::now_nanos();
+    if desired_free_aps == 0 {
+        return LlmComputePoolClaim {
+            reserved: 0,
+            wait_deadline_ns: 0,
+            last_nudge_ns: now,
+            last_refresh_ns: now,
+        };
+    }
+    let _ = reap_drained_workers_inner(false);
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let avail = crate::smp::available_dedicated_aps();
+    let drain_count = with_pool(|inner| {
+        let _ = inner.sched.observe_demand(now_tsc);
+        inner.sched.reserve_compute_demand(desired_free_aps);
+        inner.sched.additional_idle_drain_for_compute(
+            inner.total_registered_vcpus(),
+            avail,
+            DEFAULT_COMPUTE_POOL_FLOOR,
+        )
+    });
+    if drain_count > 0 {
+        request_drain_idle_workers_nonblocking(drain_count);
+    }
+    let wait_deadline_ns = if POOL_DRAINING_WORKERS.load(Ordering::Acquire) > 0
+        && crate::smp::available_dedicated_aps() < desired_free_aps
+    {
+        now.saturating_add(5_000_000)
+    } else {
+        0
+    };
+    LlmComputePoolClaim {
+        reserved: desired_free_aps,
+        wait_deadline_ns,
+        last_nudge_ns: now,
+        last_refresh_ns: now,
     }
 }
 
@@ -319,12 +456,17 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     Ok(POOL_ACTIVE_WORKERS.load(Ordering::Acquire))
 }
 
-/// Non-blockingly reaps any draining pool AP workers whose physical thread has finished exiting.
-///
-/// If a new VM attached while excess workers were draining, immediately scales back up once
-/// their handles are returned to [`crate::smp`].
+/// Non-blockingly reaps any draining pool AP workers whose physical thread has finished exiting,
+/// and regrows pool workers if active guest demand rose above the current active worker count.
 pub(super) fn reap_drained_workers() -> usize {
-    reap_drained_workers_inner(true)
+    let reaped = reap_drained_workers_inner(true);
+    if POOL_RUNNABLE.load(Ordering::Relaxed) > 0
+        && POOL_ACTIVE_WORKERS.load(Ordering::Acquire)
+            < POOL_REGISTERED_VCPUS.load(Ordering::Acquire)
+    {
+        let _ = ensure_pool_workers_for_demand();
+    }
+    reaped
 }
 
 fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
@@ -349,6 +491,7 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
     for &(_, h) in &finished {
         crate::smp::release_dedicated_ap_handle(h);
     }
+    let avail = crate::smp::available_dedicated_aps();
     let need_regrow = with_pool(|inner| {
         for &(ap_idx, _) in &finished {
             POOL_WORKER_DRAINING[ap_idx].store(false, Ordering::Release);
@@ -358,7 +501,7 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
         }
         inner.publish_workers();
         inner.publish_demand();
-        allow_regrow && inner.total_registered_vcpus() > inner.sched.active_worker_count()
+        allow_regrow && inner.sched.pool_grow_count(inner.total_registered_vcpus(), avail) > 0
     });
     if need_regrow {
         let _ = ensure_pool_workers_for_demand();
@@ -366,11 +509,13 @@ fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
     finished.len()
 }
 
-/// Marks `count` excess workers draining (preferring idle workers), IPIs them, and reaps any
-/// that exit immediately without blocking BSP on another live VM's in-flight AP I/O slice.
-fn request_drain_workers_nonblocking(count: usize) {
-    let wake_apics: Vec<u32> = with_pool(|inner| {
-        let reqs = inner.sched.request_drain_workers(count);
+fn request_drain_workers_inner(count: usize, idle_only: bool) {
+    let (wake_apics, alarm_wake): (Vec<u32>, Option<u32>) = with_pool(|inner| {
+        let reqs = if idle_only {
+            inner.sched.request_drain_idle_workers(count)
+        } else {
+            inner.sched.request_drain_workers(count)
+        };
         let mut apics = Vec::with_capacity(reqs.len());
         for (ap_idx, apic_id) in reqs {
             POOL_WORKER_DRAINING[ap_idx].store(true, Ordering::Release);
@@ -378,12 +523,25 @@ fn request_drain_workers_nonblocking(count: usize) {
         }
         inner.publish_workers();
         inner.publish_demand();
-        apics
+        (apics, inner.sched.worker_to_wake())
     });
-    for apic_id in wake_apics {
+    for &apic_id in &wake_apics {
+        crate::smp::wake_ap(apic_id);
+    }
+    if let Some(apic_id) = alarm_wake
+        && !wake_apics.contains(&apic_id)
+    {
         crate::smp::wake_ap(apic_id);
     }
     let _ = reap_drained_workers_inner(false);
+}
+
+fn request_drain_workers_nonblocking(count: usize) {
+    request_drain_workers_inner(count, false);
+}
+
+fn request_drain_idle_workers_nonblocking(count: usize) {
+    request_drain_workers_inner(count, true);
 }
 
 fn wake_draining_workers() {
@@ -459,6 +617,7 @@ pub(super) fn attach_pooled_vm_with_states(
             inner.vms[slot_idx] = None;
             return Err(String::from("failed to register VM in vCPU pool scheduler"));
         };
+        inner.publish_workers();
         inner.publish_demand();
         Ok(wakes)
     })?;
@@ -577,6 +736,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     let (drain_excess, no_vms_left) = with_pool(|inner| {
         let _ = inner.sched.unregister_vm(slot_idx);
         inner.vms[slot_idx] = None;
+        inner.publish_workers();
         inner.publish_demand();
         let desired = inner.total_registered_vcpus().min(MAX_POOL_APS);
         (

@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
+use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
 
 const NPT_PRESENT: u64 = 1 << 0;
 const NPT_WRITABLE: u64 = 1 << 1;
@@ -170,6 +171,10 @@ pub struct NptTable {
     cow_shared: Option<Arc<DemandRamBitmap>>,
     demand_faults: u64,
     cow_faults: u64,
+    /// For a container that copies pages and not whole pieces.
+    small: Option<PageCopies>,
+    /// The pieces of memory that the copies took.
+    copy_frames: u64,
 }
 
 impl NptTable {
@@ -218,6 +223,8 @@ impl NptTable {
             cow_shared: None,
             demand_faults: 0,
             cow_faults: 0,
+            small: None,
+            copy_frames: 0,
         };
         let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
@@ -279,6 +286,8 @@ impl NptTable {
             cow_shared: Some(cow_shared),
             demand_faults: 0,
             cow_faults: 0,
+            small: None,
+            copy_frames: 0,
         };
         let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
@@ -351,6 +360,8 @@ impl NptTable {
             cow_shared: None,
             demand_faults: 0,
             cow_faults: 0,
+            small: None,
+            copy_frames: 0,
         };
         let mut pool = Vec::new();
         // Pre-allocate PD pages for every 1 GiB region overlapping guest RAM so lazy 2 MiB
@@ -474,6 +485,83 @@ impl NptTable {
         self.ram.total_bytes() as usize
     }
 
+    /// Lets a container copy small groups of pages, see [`cranos_runtime::page_copies`]. Only for a guest with
+    /// one processor whose loop owns this table: the copy of a page is not safe beside a running processor. No
+    /// caller may take the pieces of such a guest away or store them.
+    pub fn with_small_copies(mut self) -> Self {
+        self.small = Some(PageCopies::default());
+        self
+    }
+
+    /// The memory that the copies of this container took.
+    pub fn copied_bytes(&self) -> u64 {
+        self.copy_frames * PAGE_2M
+    }
+
+    /// Makes the pages around `gpa` private. The piece of `gpa` is shared at least in part.
+    fn copy_pages(
+        &mut self,
+        gpa: u64,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+        mut flush_tlb: impl FnMut(),
+    ) -> Result<bool, String> {
+        const NO_MEMORY: &str = "out of physical 2 MiB frames for CoW write fault";
+        let (Some(offset), Some(small)) = (self.ram.gpa_to_offset(gpa, 1), self.small.as_mut()) else {
+            return Ok(false);
+        };
+        let (piece, page) = (offset >> 21, (offset >> 12) % PAGES);
+        let table = self.mem_table.clone();
+        let place = |page| table.page_hpa(piece, page);
+        let copy_page = |page: usize, to: u64| -> Result<(), String> {
+            let from = place(page).ok_or("internal NPT error: a shared page has no place")?;
+            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_4K as usize) };
+            Ok(())
+        };
+        let mut took_frame = false;
+        let counted = || alloc_frame().inspect(|_| took_frame = true);
+        match small.step(piece, page) {
+            // The processor used an old entry of its TLB.
+            Step::Nothing => {
+                flush_tlb();
+                Ok(true)
+            }
+            Step::Join => {
+                let to = counted().ok_or_else(|| String::from(NO_MEMORY))?;
+                self.copy_frames += 1;
+                for page in 0..PAGES {
+                    copy_page(page, to + page as u64 * PAGE_4K)?;
+                }
+                small.joined(piece, place);
+                self.commit_cow_frame(gpa, to, flush_tlb)
+            }
+            Step::Copy(pages) => {
+                let start = gpa & !(PAGE_2M - 1);
+                let mut pool = Vec::new();
+                // The steps that can fail come first.
+                let pd = self.ensure_pd_pa(start, &mut pool)?;
+                self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, &mut pool)?;
+                let small = self.small.as_mut().ok_or("internal NPT error: no table of the copies")?;
+                let has_place = small.reserve(pages.len(), counted);
+                self.copy_frames += u64::from(took_frame);
+                if !has_place || !(table.is_split(piece) || table.split_chunk(piece)) {
+                    return Err(String::from(NO_MEMORY));
+                }
+                for page in pages {
+                    let small = self.small.as_mut().ok_or("internal NPT error: no table of the copies")?;
+                    let to = small.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
+                    copy_page(page, to)?;
+                    let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                    self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, &mut pool)?;
+                    table.set_page_hpa(piece, page, to);
+                }
+                fence(Ordering::SeqCst);
+                flush_tlb();
+                self.cow_faults += 1;
+                Ok(true)
+            }
+        }
+    }
+
     /// Installs an already-copied private 2 MiB frame `dst_hpa` for the CoW chunk containing
     /// `gpa`. Returns `Ok(true)` when this caller won the CoW transition, or `Ok(false)` when
     /// another vCPU already upgraded or reclaimed the chunk (caller must free `dst_hpa`).
@@ -522,6 +610,9 @@ impl NptTable {
         alloc_frame: impl FnOnce() -> Option<u64>,
         flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
+        if self.small.is_some() && self.is_cow_gpa(gpa) {
+            return self.copy_pages(gpa, alloc_frame, flush_tlb);
+        }
         let Some(src_hpa) = self.cow_source_hpa(gpa) else {
             return Ok(false);
         };
@@ -530,6 +621,7 @@ impl NptTable {
         if !dst_hpa.is_multiple_of(PAGE_2M) {
             return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
         }
+        self.copy_frames += 1;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_hpa as *const u8,
@@ -741,7 +833,19 @@ impl NptTable {
                 .as_ref()
                 .is_some_and(|cbm| cbm.is_chunk_mapped(chunk))
             {
-                let _ = self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                if self.small.is_none() {
+                    let _ = self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                    continue;
+                }
+                let begin = start_off.max(chunk << 21) >> 12;
+                let end = (start_off + len - 1).min((chunk << 21) + PAGE_2M as usize - 1) >> 12;
+                for page in begin..=end {
+                    let page_gpa = chunk_gpa + (page % PAGES) as u64 * PAGE_4K;
+                    let private = self.small.as_ref().is_some_and(|small| small.is_private(chunk, page % PAGES));
+                    if !private && self.is_cow_gpa(page_gpa) {
+                        let _ = self.copy_pages(page_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                    }
+                }
             }
         }
         Ok(())

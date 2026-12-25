@@ -1,35 +1,33 @@
 //! Zero-hash-table per-expert LFU-LRU VRAM slot cache across all 40 Qwen4-35B-A3B layers.
 //!
-//! Groups layers by `(gate_ty, up_ty, down_ty)` into contiguous zero-waste buckets inside a
-//! single 2 MiB-aligned VRAM slab. Supports native zero-repack `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, and
+//! Groups layers by `(gate_ty, up_ty, down_ty)` into contiguous zero-waste buckets inside
+//! 2 MiB-aligned VRAM slabs. Supports native zero-repack `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, and
 //! raw `Q8_0` routed experts. Cold experts promote asynchronously over `TURING_DMA_COPY_A (0xC5B5)`
 //! straight from the read-only mapped RAM Model Arena with zero CPU `memcpy` and zero stalls.
+//!
+//! All bucket/slab/slot eviction, shrink, and regrowth state lives in
+//! [`cranos_runtime::expert_cache::ExpertCacheDirectory`] so host integration tests verify the
+//! exact production code path.
 
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_llm::{GgmlType, Qwen4ExpModel};
+use cranos_runtime::expert_cache::{
+    CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertSlabBackend,
+    INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS, SHARED_CACHE_SLAB_BYTES,
+};
 use cranos_runtime::vram_layout::{
-    CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, SlabRange, divide_parts,
-    resolve_slab_slot_va,
+    CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, divide_parts,
 };
 
 use crate::cpu;
 use crate::kprintln;
 use crate::nvgpu_exec::ComputeState;
 
-pub const MAX_LAYERS: usize = 40;
-pub const MAX_EXPERTS: usize = 256;
-pub const INVALID_SLOT: i16 = -1;
-/// Chunk size used in shared-card mode so VRAM pressure can return cold 256 MiB slabs via `CardGive`.
-const SHARED_SLAB_BYTES: u64 = 256 << 20;
-
-#[derive(Clone, Copy)]
-pub struct CacheSlab {
-    pub card_id: u32,
-    pub slot_start: usize,
-}
+pub const MAX_LAYERS: usize = MAX_CACHE_LAYERS;
+pub const MAX_EXPERTS: usize = MAX_CACHE_EXPERTS;
 
 #[inline]
 pub fn is_gpu_expert_ty(ty: GgmlType) -> bool {
@@ -50,59 +48,15 @@ fn align16(v: usize) -> usize {
 }
 
 #[derive(Clone, Copy)]
-pub struct SlotEntry {
-    pub layer: u8,
-    pub eid: u16,
-    /// `0` = resident and safe for compute; non-zero = pending CE DMA semaphore target.
-    pub ready_sem: u32,
-    pub last_step: u32,
-}
-
-pub struct CacheBucket {
-    pub g_ty: GgmlType,
-    pub u_ty: GgmlType,
-    pub d_ty: GgmlType,
-    pub g_bytes: usize,
-    pub u_bytes: usize,
-    pub d_bytes: usize,
-    pub u_off: usize,
-    pub d_off: usize,
-    pub stride: usize,
-    pub base_va: u64,
-    pub slots_per_slab: usize,
-    pub max_slots: usize,
-    pub slabs: Vec<CacheSlab>,
-    pub slab_ranges: Vec<SlabRange>,
-    pub slots: Vec<SlotEntry>,
-    /// The slots in use. A limit leaves the slots behind them empty. See [`ExpertVramCache::set_limit`].
-    pub in_use: usize,
-    pub clock_hand: usize,
-    pub layers: Vec<usize>,
-}
-
-impl CacheBucket {
-    fn push_slab(&mut self, va: u64, card_id: u32, slot_start: usize, slot_count: usize) {
-        if self.slabs.is_empty() {
-            self.base_va = va;
-        }
-        self.slabs.push(CacheSlab { card_id, slot_start });
-        self.slab_ranges.push(SlabRange { va, slot_start, slot_count });
-    }
-
-    fn pop_slab(&mut self) -> Option<CacheSlab> {
-        self.slab_ranges.pop();
-        let popped = self.slabs.pop();
-        if self.slabs.is_empty() {
-            self.base_va = 0;
-        }
-        popped
-    }
-
-    #[inline]
-    pub fn slot_va(&self, si: usize) -> u64 {
-        resolve_slab_slot_va(&self.slab_ranges, self.stride, si)
-            .expect("expert cache slot index out of slab range")
-    }
+struct BucketQuantMeta {
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    g_bytes: usize,
+    u_bytes: usize,
+    d_bytes: usize,
+    u_off: usize,
+    d_off: usize,
 }
 
 pub struct ExpertCacheStats {
@@ -133,28 +87,17 @@ impl ExpertCacheStats {
 }
 
 pub struct ExpertVramCache {
-    pub buckets: Vec<CacheBucket>,
-    /// `layer_bucket[il]` = bucket index, or `u8::MAX` if layer has an unsupported quant type.
-    pub layer_bucket: [u8; MAX_LAYERS],
-    /// Flat L1-resident table: `slot_of[il][eid]` in `0..bucket.slots.len()` or `INVALID_SLOT`.
-    pub slot_of: [[i16; MAX_EXPERTS]; MAX_LAYERS],
-    /// Aging LFU hit counter per `(layer, eid)`. Halved every 256 steps.
-    pub freq: [[u16; MAX_EXPERTS]; MAX_LAYERS],
-    /// Per-layer physical-RAM base mapped into GPU 48-bit VA (`0` if unmapped).
-    pub ram_gate_va: [u64; MAX_LAYERS],
-    pub ram_up_va: [u64; MAX_LAYERS],
-    pub ram_down_va: [u64; MAX_LAYERS],
-    pub step: u32,
+    dir: ExpertCacheDirectory,
+    meta: Vec<BucketQuantMeta>,
+    ram_gate_va: [u64; MAX_LAYERS],
+    ram_up_va: [u64; MAX_LAYERS],
+    ram_down_va: [u64; MAX_LAYERS],
     pub stats: ExpertCacheStats,
-    /// Minimum `freq` before promoting a cold expert (2 avoids thrashing on one-off tokens).
     pub promote_min_freq: u16,
-    /// Maximum async CE promotions queued per layer per step (paces PCIe vs DDR4).
     pub max_promote_per_layer: usize,
-    /// Maximum uncompleted CE promotion batches in flight simultaneously (`<= 0.26 ms` queue depth).
     pub max_inflight_ce: usize,
     inflight_sems: [u32; 8],
     inflight_len: usize,
-    /// Last submitted CE promotion semaphore (for flush on shutdown/reset).
     pub last_ce_sem: u32,
 }
 
@@ -168,8 +111,16 @@ enum CacheBuildPhase {
         pending_chunk_slots: usize,
         pending_slab_bytes: u64,
     },
-    Prewarm { bi: usize, si: usize, eid: usize, li: usize, pending_sem: Option<u32> },
-    WaitTail { sem: u32 },
+    Prewarm {
+        bi: usize,
+        si: usize,
+        eid: usize,
+        li: usize,
+        pending_sem: Option<u32>,
+    },
+    WaitTail {
+        sem: u32,
+    },
     Done,
 }
 
@@ -194,7 +145,8 @@ impl ExpertCacheBuildJob {
     ) -> Result<Self, String> {
         let n_layers = model.layers.len().min(MAX_LAYERS);
         let mut layer_bucket = [u8::MAX; MAX_LAYERS];
-        let mut buckets: Vec<CacheBucket> = Vec::new();
+        let mut buckets: Vec<CacheBucketState> = Vec::new();
+        let mut meta: Vec<BucketQuantMeta> = Vec::new();
         let mut supported_layers = 0usize;
 
         for il in 0..n_layers {
@@ -213,8 +165,13 @@ impl ExpertCacheBuildJob {
             let gb = l.ffn_gate_exps.expert_bytes;
             let ub = l.ffn_up_exps.expert_bytes;
             let db = l.ffn_down_exps.expert_bytes;
-            if let Some(bi) = buckets.iter().position(|b| {
-                b.g_ty == gt && b.u_ty == ut && b.d_ty == dt && b.g_bytes == gb && b.u_bytes == ub && b.d_bytes == db
+            if let Some(bi) = meta.iter().position(|m| {
+                m.g_ty == gt
+                    && m.u_ty == ut
+                    && m.d_ty == dt
+                    && m.g_bytes == gb
+                    && m.u_bytes == ub
+                    && m.d_bytes == db
             }) {
                 buckets[bi].layers.push(il);
                 layer_bucket[il] = bi as u8;
@@ -223,7 +180,7 @@ impl ExpertCacheBuildJob {
                 let u_off = align16(gb);
                 let d_off = u_off + align16(ub);
                 let stride = align16(d_off + db);
-                buckets.push(CacheBucket {
+                meta.push(BucketQuantMeta {
                     g_ty: gt,
                     u_ty: ut,
                     d_ty: dt,
@@ -232,17 +189,8 @@ impl ExpertCacheBuildJob {
                     d_bytes: db,
                     u_off,
                     d_off,
-                    stride,
-                    base_va: 0,
-                    slots_per_slab: 0,
-                    max_slots: 0,
-                    slabs: Vec::new(),
-                    slab_ranges: Vec::new(),
-                    slots: Vec::new(),
-                    in_use: 0,
-                    clock_hand: 0,
-                    layers: vec![il],
                 });
+                buckets.push(CacheBucketState::new(stride, vec![il]));
                 layer_bucket[il] = bi as u8;
             }
         }
@@ -273,7 +221,10 @@ impl ExpertCacheBuildJob {
         if supported_layers > 0 && solo_budget_bytes >= (8 << 20) {
             let classes: Vec<PartClass> = buckets
                 .iter()
-                .map(|b| PartClass { parts: b.layers.len() * model.config.n_experts, part_bytes: b.stride })
+                .map(|b| PartClass {
+                    parts: b.layers.len() * model.config.n_experts,
+                    part_bytes: b.stride,
+                })
                 .collect();
             let solo_slot_counts = divide_parts(solo_budget_bytes, &classes);
             slot_counts = if budget_bytes >= (8 << 20) {
@@ -283,7 +234,7 @@ impl ExpertCacheBuildJob {
             };
             if st.is_shared_card() {
                 for (bi, b) in buckets.iter_mut().enumerate() {
-                    b.slots_per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
+                    b.slots_per_slab = ((SHARED_CACHE_SLAB_BYTES as usize) / b.stride).max(1);
                     b.max_slots = solo_slot_counts[bi];
                 }
                 phase = CacheBuildPhase::AllocShared {
@@ -296,7 +247,11 @@ impl ExpertCacheBuildJob {
                     pending_slab_bytes: 0,
                 };
             } else {
-                let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
+                let used: u64 = slot_counts
+                    .iter()
+                    .zip(&buckets)
+                    .map(|(&n, b)| n as u64 * b.stride as u64)
+                    .sum();
                 if used > 0 {
                     let slab_bytes = (used + (2 << 20) - 1) & !((2 << 20) - 1);
                     let actual_alloc = slab_bytes.min(free_mib << 20);
@@ -313,15 +268,7 @@ impl ExpertCacheBuildJob {
                         if cnt > 0 {
                             b.push_slab(cur_va, 0, 0, cnt);
                         }
-                        b.slots = vec![
-                            SlotEntry {
-                                layer: u8::MAX,
-                                eid: 0,
-                                ready_sem: 0,
-                                last_step: 0,
-                            };
-                            cnt
-                        ];
+                        b.slots = vec![CacheSlotEntry::EMPTY; cnt];
                         b.in_use = cnt;
                         cur_va += (cnt as u64) * (b.stride as u64);
                         total_slots += cnt;
@@ -336,7 +283,8 @@ impl ExpertCacheBuildJob {
         let mut ram_down_va = [0u64; MAX_LAYERS];
         let resolve = |slice: &[u8]| -> u64 {
             let p = slice.as_ptr() as u64;
-            if arena_gpu_va != 0 && p >= arena_pa && p + (slice.len() as u64) <= arena_pa + arena_len {
+            if arena_gpu_va != 0 && p >= arena_pa && p + (slice.len() as u64) <= arena_pa + arena_len
+            {
                 arena_gpu_va + (p - arena_pa)
             } else {
                 0
@@ -350,14 +298,11 @@ impl ExpertCacheBuildJob {
         }
 
         let cache = ExpertVramCache {
-            buckets,
-            layer_bucket,
-            slot_of: [[INVALID_SLOT; MAX_EXPERTS]; MAX_LAYERS],
-            freq: [[0u16; MAX_EXPERTS]; MAX_LAYERS],
+            dir: ExpertCacheDirectory::new(buckets, layer_bucket),
+            meta,
             ram_gate_va,
             ram_up_va,
             ram_down_va,
-            step: 1,
             stats: ExpertCacheStats {
                 hits: 0,
                 misses: 0,
@@ -410,7 +355,7 @@ impl ExpertCacheBuildJob {
                     pending_slab_bytes,
                 } => {
                     let cache = self.cache.as_mut().expect("cache missing in AllocShared");
-                    if bi >= cache.buckets.len() {
+                    if bi >= cache.dir.buckets.len() {
                         cache.stats.total_slots = total_slots;
                         cache.stats.total_mib = total_bytes >> 20;
                         self.phase = CacheBuildPhase::Prewarm {
@@ -423,7 +368,7 @@ impl ExpertCacheBuildJob {
                         continue;
                     }
                     let want = self.slot_counts.get(bi).copied().unwrap_or(0);
-                    let b = &mut cache.buckets[bi];
+                    let b = &mut cache.dir.buckets[bi];
                     if !waiting && want == 0 {
                         self.phase = CacheBuildPhase::AllocShared {
                             bi: bi + 1,
@@ -469,15 +414,7 @@ impl ExpertCacheBuildJob {
                             allocated += chunk_slots;
                             total_bytes += slab_bytes;
                             if allocated >= want {
-                                b.slots = vec![
-                                    SlotEntry {
-                                        layer: u8::MAX,
-                                        eid: 0,
-                                        ready_sem: 0,
-                                        last_step: 0,
-                                    };
-                                    allocated
-                                ];
+                                b.slots = vec![CacheSlotEntry::EMPTY; allocated];
                                 b.in_use = allocated;
                                 total_slots += allocated;
                                 bi += 1;
@@ -488,15 +425,7 @@ impl ExpertCacheBuildJob {
                             if st.is_lost() {
                                 return Err(e);
                             }
-                            b.slots = vec![
-                                SlotEntry {
-                                    layer: u8::MAX,
-                                    eid: 0,
-                                    ready_sem: 0,
-                                    last_step: 0,
-                                };
-                                allocated
-                            ];
+                            b.slots = vec![CacheSlotEntry::EMPTY; allocated];
                             b.in_use = allocated;
                             total_slots += allocated;
                             bi += 1;
@@ -533,7 +462,7 @@ impl ExpertCacheBuildJob {
                         pending_sem = None;
                     }
                     let cache = self.cache.as_mut().expect("cache missing in Prewarm");
-                    if bi >= cache.buckets.len() {
+                    if bi >= cache.dir.buckets.len() {
                         if !self.init_copies.is_empty() {
                             let sem = st.dma_copy_batch_async(&self.init_copies)?;
                             cache.last_ce_sem = sem;
@@ -545,45 +474,56 @@ impl ExpertCacheBuildJob {
                         self.phase = CacheBuildPhase::Done;
                         return Ok(self.cache.take());
                     }
-                    let n_slots = cache.buckets[bi].slots.len();
-                    let n_lay = cache.buckets[bi].layers.len();
+                    let n_slots = cache.dir.buckets[bi].slots.len();
+                    let n_lay = cache.dir.buckets[bi].layers.len();
                     if n_slots == 0 || n_lay == 0 || si >= n_slots || eid >= self.n_exp {
                         bi += 1;
                         si = 0;
                         eid = 0;
                         li = 0;
-                        self.phase = CacheBuildPhase::Prewarm { bi, si, eid, li, pending_sem: None };
+                        self.phase = CacheBuildPhase::Prewarm {
+                            bi,
+                            si,
+                            eid,
+                            li,
+                            pending_sem: None,
+                        };
                         continue;
                     }
-                    let gb = cache.buckets[bi].g_bytes;
-                    let ub = cache.buckets[bi].u_bytes;
-                    let db = cache.buckets[bi].d_bytes;
-                    let u_off = cache.buckets[bi].u_off;
-                    let d_off = cache.buckets[bi].d_off;
+                    let m = cache.meta[bi];
                     let mut submitted_async = false;
                     while si < n_slots && eid < self.n_exp {
-                        let il = cache.buckets[bi].layers[li];
-                        let dst = cache.buckets[bi].slot_va(si);
+                        let il = cache.dir.buckets[bi].layers[li];
+                        let dst = cache.dir.buckets[bi].slot_va(si);
                         let sg = cache.ram_gate_va[il];
                         let su = cache.ram_up_va[il];
                         let sd = cache.ram_down_va[il];
                         if sg != 0 && su != 0 && sd != 0 {
-                            self.init_copies.push((dst, sg + (eid as u64) * (gb as u64), gb));
-                            self.init_copies.push((dst + u_off as u64, su + (eid as u64) * (ub as u64), ub));
-                            self.init_copies.push((dst + d_off as u64, sd + (eid as u64) * (db as u64), db));
+                            self.init_copies
+                                .push((dst, sg + (eid as u64) * (m.g_bytes as u64), m.g_bytes));
+                            self.init_copies.push((
+                                dst + m.u_off as u64,
+                                su + (eid as u64) * (m.u_bytes as u64),
+                                m.u_bytes,
+                            ));
+                            self.init_copies.push((
+                                dst + m.d_off as u64,
+                                sd + (eid as u64) * (m.d_bytes as u64),
+                                m.d_bytes,
+                            ));
                         } else {
                             let l = &model.layers[il];
                             st.upload_bytes_to_vram(dst, l.ffn_gate_exps.expert_slice(eid))?;
-                            st.upload_bytes_to_vram(dst + u_off as u64, l.ffn_up_exps.expert_slice(eid))?;
-                            st.upload_bytes_to_vram(dst + d_off as u64, l.ffn_down_exps.expert_slice(eid))?;
+                            st.upload_bytes_to_vram(
+                                dst + m.u_off as u64,
+                                l.ffn_up_exps.expert_slice(eid),
+                            )?;
+                            st.upload_bytes_to_vram(
+                                dst + m.d_off as u64,
+                                l.ffn_down_exps.expert_slice(eid),
+                            )?;
                         }
-                        cache.buckets[bi].slots[si] = SlotEntry {
-                            layer: il as u8,
-                            eid: eid as u16,
-                            ready_sem: 0,
-                            last_step: 0,
-                        };
-                        cache.slot_of[il][eid] = si as i16;
+                        cache.dir.bind_prewarmed(bi, si, il, eid);
                         si += 1;
                         li += 1;
                         if li >= n_lay {
@@ -602,7 +542,13 @@ impl ExpertCacheBuildJob {
                             break;
                         }
                     }
-                    self.phase = CacheBuildPhase::Prewarm { bi, si, eid, li, pending_sem };
+                    self.phase = CacheBuildPhase::Prewarm {
+                        bi,
+                        si,
+                        eid,
+                        li,
+                        pending_sem,
+                    };
                     if submitted_async || cpu::now_nanos() >= deadline {
                         return Ok(None);
                     }
@@ -610,7 +556,9 @@ impl ExpertCacheBuildJob {
                 CacheBuildPhase::WaitTail { sem } => {
                     if !st.poll_copy_sem(sem) {
                         if st.is_lost() {
-                            return Err(String::from("compute worker lost during q4_cache_warm_tail"));
+                            return Err(String::from(
+                                "compute worker lost during q4_cache_warm_tail",
+                            ));
                         }
                         return Ok(None);
                     }
@@ -624,12 +572,12 @@ impl ExpertCacheBuildJob {
 
     fn log_summary(&self) {
         if let Some(cache) = self.cache.as_ref() {
-            for (bi, b) in cache.buckets.iter().enumerate() {
+            for (bi, (b, m)) in cache.dir.buckets.iter().zip(&cache.meta).enumerate() {
                 kprintln!(
                     "[q4-cache] bucket[{bi}] {:?}/{:?}/{:?}: {} layers, {} slots ({} MiB, {} KiB/exp)",
-                    b.g_ty,
-                    b.u_ty,
-                    b.d_ty,
+                    m.g_ty,
+                    m.u_ty,
+                    m.d_ty,
                     b.layers.len(),
                     b.slots.len(),
                     ((b.slots.len() as u64) * (b.stride as u64)) >> 20,
@@ -642,16 +590,13 @@ impl ExpertCacheBuildJob {
 
 impl ExpertVramCache {
     #[inline]
+    pub fn has_layer(&self, il: usize) -> bool {
+        il < MAX_LAYERS && self.dir.layer_bucket[il] != u8::MAX
+    }
+
+    #[inline]
     pub fn begin_step(&mut self) {
-        self.step = self.step.wrapping_add(1).max(1);
-        if (self.step & 0xFF) == 0 {
-            // TinyLFU periodic frequency halving keeps cache nimble on topic/domain switches.
-            for row in &mut self.freq {
-                for f in row.iter_mut() {
-                    *f >>= 1;
-                }
-            }
-        }
+        self.dir.begin_step();
     }
 
     /// Looks up `(layer, eid)`. Updates LFU frequency and `last_step`.
@@ -664,33 +609,25 @@ impl ExpertVramCache {
         eid: usize,
         hit_weight: u16,
     ) -> Option<(u64, u64, u64)> {
-        let f = &mut self.freq[layer][eid];
-        *f = f.saturating_add(hit_weight.max(1));
-        let bi = self.layer_bucket[layer];
-        if bi == u8::MAX {
-            self.stats.misses += 1;
-            return None;
-        }
-        let si = self.slot_of[layer][eid];
-        if si < 0 {
-            self.stats.misses += 1;
-            return None;
-        }
-        let b = &mut self.buckets[bi as usize];
-        let ent = &mut b.slots[si as usize];
-        if ent.ready_sem != 0 {
-            if st.poll_copy_sem(ent.ready_sem) {
-                ent.ready_sem = 0;
-            } else {
+        match self
+            .dir
+            .lookup_va(layer, eid, hit_weight, |sem| st.poll_copy_sem(sem))
+        {
+            CacheLookup::Hit { bucket, base_va } => {
+                self.stats.hits += 1;
+                let m = self.meta[bucket];
+                Some((base_va, base_va + m.u_off as u64, base_va + m.d_off as u64))
+            }
+            CacheLookup::Miss => {
+                self.stats.misses += 1;
+                None
+            }
+            CacheLookup::InFlightMiss => {
                 self.stats.misses += 1;
                 self.stats.inflight_misses += 1;
-                return None;
+                None
             }
         }
-        ent.last_step = self.step;
-        self.stats.hits += 1;
-        let base = b.slot_va(si as usize);
-        Some((base, base + b.u_off as u64, base + b.d_off as u64))
     }
 
     /// Paced zero-copy async CE DMA promotion of up to `max_promote_per_layer` hot missed experts.
@@ -702,7 +639,7 @@ impl ExpertVramCache {
         miss_eids: &[usize],
         b_tok: usize,
     ) {
-        let bi = self.layer_bucket[layer];
+        let bi = self.dir.layer_bucket[layer];
         if bi == u8::MAX || self.max_promote_per_layer == 0 || miss_eids.is_empty() {
             return;
         }
@@ -712,12 +649,12 @@ impl ExpertVramCache {
         if sg == 0 || su == 0 || sd == 0 {
             return;
         }
-        let n_slots = self.buckets[bi as usize].in_use;
+        let bi_u = bi as usize;
+        let n_slots = self.dir.buckets[bi_u].in_use;
         if n_slots == 0 {
             return;
         }
-        let cur_step = self.step;
-        // Prune finished async CE promotion batches so copy_ch stays shallow (< 0.3 ms tail).
+        let cur_step = self.dir.step;
         let mut keep = 0usize;
         for i in 0..self.inflight_len {
             let s = self.inflight_sems[i];
@@ -742,9 +679,9 @@ impl ExpertVramCache {
         order[..n_cand].copy_from_slice(&miss_eids[..n_cand]);
         for i in 0..n_cand.min(cold_cap) {
             let mut best = i;
-            let mut bf = self.freq[layer][order[i]];
+            let mut bf = self.dir.freq[layer][order[i]];
             for j in (i + 1)..n_cand {
-                let fj = self.freq[layer][order[j]];
+                let fj = self.dir.freq[layer][order[j]];
                 if fj > bf {
                     bf = fj;
                     best = j;
@@ -752,22 +689,22 @@ impl ExpertVramCache {
             }
             order.swap(i, best);
         }
+        let m = self.meta[bi_u];
         let mut promoted = 0usize;
         let mut warm_promoted = 0usize;
         for &eid in &order[..n_cand] {
             if promoted >= cold_cap || self.inflight_len >= max_if_cold {
                 break;
             }
-            if self.slot_of[layer][eid] >= 0 {
-                continue; // already in-flight
+            if self.dir.slot_of[layer][eid] >= 0 {
+                continue;
             }
-            let cand_f = self.freq[layer][eid];
-            // Pick lowest-frequency victim from a bounded 16-slot clock probe (O(1)!).
-            let b = &mut self.buckets[bi as usize];
+            let cand_f = self.dir.freq[layer][eid];
+            let b = &mut self.dir.buckets[bi_u];
             let probe = n_slots.min(16);
             let mut best_si: Option<usize> = None;
             let mut best_f = u16::MAX;
-            let mut hand = b.clock_hand;
+            let mut hand = b.clock_hand % n_slots;
             for _ in 0..probe {
                 let ent = &mut b.slots[hand];
                 if ent.ready_sem != 0 && st.poll_copy_sem(ent.ready_sem) {
@@ -777,7 +714,7 @@ impl ExpertVramCache {
                     let vf = if ent.layer == u8::MAX {
                         0
                     } else {
-                        self.freq[ent.layer as usize][ent.eid as usize]
+                        self.dir.freq[ent.layer as usize][ent.eid as usize]
                     };
                     if vf < best_f {
                         best_f = vf;
@@ -806,16 +743,21 @@ impl ExpertVramCache {
             }
             let old = b.slots[vsi];
             if old.layer != u8::MAX {
-                self.slot_of[old.layer as usize][old.eid as usize] = INVALID_SLOT;
+                self.dir.slot_of[old.layer as usize][old.eid as usize] = INVALID_CACHE_SLOT;
             }
             let dst = b.slot_va(vsi);
-            let gb = b.g_bytes;
-            let ub = b.u_bytes;
-            let db = b.d_bytes;
             let copies = [
-                (dst, sg + (eid as u64) * (gb as u64), gb),
-                (dst + b.u_off as u64, su + (eid as u64) * (ub as u64), ub),
-                (dst + b.d_off as u64, sd + (eid as u64) * (db as u64), db),
+                (dst, sg + (eid as u64) * (m.g_bytes as u64), m.g_bytes),
+                (
+                    dst + m.u_off as u64,
+                    su + (eid as u64) * (m.u_bytes as u64),
+                    m.u_bytes,
+                ),
+                (
+                    dst + m.d_off as u64,
+                    sd + (eid as u64) * (m.d_bytes as u64),
+                    m.d_bytes,
+                ),
             ];
             let Ok(sem) = st.dma_copy_batch_async(&copies) else {
                 b.slots[vsi].layer = u8::MAX;
@@ -826,13 +768,13 @@ impl ExpertVramCache {
                 self.inflight_sems[self.inflight_len] = sem;
                 self.inflight_len += 1;
             }
-            b.slots[vsi] = SlotEntry {
+            b.slots[vsi] = CacheSlotEntry {
                 layer: layer as u8,
                 eid: eid as u16,
                 ready_sem: sem,
                 last_step: cur_step,
             };
-            self.slot_of[layer][eid] = vsi as i16;
+            self.dir.slot_of[layer][eid] = vsi as i16;
             self.stats.promotions += 1;
             promoted += 1;
             if !is_cold_victim {
@@ -842,9 +784,12 @@ impl ExpertVramCache {
     }
 
     pub fn flush_pending(&mut self, st: &mut ComputeState) {
-        if self.last_ce_sem != 0 {
-            let _ = st.wait_copy_sem(self.last_ce_sem, 2000, "q4_cache_flush");
-            for b in &mut self.buckets {
+        if self.last_ce_sem != 0
+            && st
+                .wait_copy_sem(self.last_ce_sem, 2000, "q4_cache_flush")
+                .is_ok()
+        {
+            for b in &mut self.dir.buckets {
                 for ent in &mut b.slots {
                     ent.ready_sem = 0;
                 }
@@ -859,30 +804,9 @@ impl ExpertVramCache {
     /// [`Self::set_limit_reclaim`] to also return unused 256 MiB slabs via `CardGive` after
     /// copy and compute fences complete.
     pub fn set_limit(&mut self, limit: CacheLimit) {
-        let classes: Vec<PartClass> =
-            self.buckets.iter().map(|b| PartClass { parts: b.slots.len(), part_bytes: b.stride }).collect();
-        let counts = match limit {
-            CacheLimit::All => classes.iter().map(|class| class.parts).collect(),
-            CacheLimit::MaxMib(0) => vec![0; classes.len()],
-            CacheLimit::MaxMib(mib) => divide_parts(mib.saturating_mul(1 << 20), &classes),
-        };
-        let mut bytes = 0u64;
-        for (b, count) in self.buckets.iter_mut().zip(counts) {
-            bytes += count as u64 * b.stride as u64;
-            for ent in &mut b.slots[count.min(b.in_use)..] {
-                if ent.layer != u8::MAX {
-                    self.slot_of[ent.layer as usize][ent.eid as usize] = INVALID_SLOT;
-                    // A copy into the slot can still run. The next expert waits for it.
-                    ent.layer = u8::MAX;
-                }
-            }
-            if count < b.in_use {
-                b.clock_hand = 0;
-            }
-            b.in_use = count;
-        }
-        self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
-        self.stats.total_mib = bytes >> 20;
+        let (total_slots, total_mib) = self.dir.set_limit_in_place(limit);
+        self.stats.total_slots = total_slots;
+        self.stats.total_mib = total_mib;
     }
 
     /// Adjusts the expert cache limit and, on a shared card, drains copy & compute fences before
@@ -892,85 +816,62 @@ impl ExpertVramCache {
             self.set_limit(limit);
             return;
         }
-        let classes: Vec<PartClass> = self
-            .buckets
-            .iter()
-            .map(|b| PartClass { parts: b.max_slots, part_bytes: b.stride })
-            .collect();
-        let target_counts = match limit {
-            CacheLimit::All => classes.iter().map(|class| class.parts).collect(),
-            CacheLimit::MaxMib(0) => vec![0; classes.len()],
-            CacheLimit::MaxMib(mib) => divide_parts(mib.saturating_mul(1 << 20), &classes),
+        struct ComputeSlabBackend<'a> {
+            st: &'a mut ComputeState,
+            last_ce_sem: &'a mut u32,
+            inflight_len: &'a mut usize,
+        }
+        impl ExpertSlabBackend for ComputeSlabBackend<'_> {
+            fn flush_and_drain(&mut self, dir: &mut ExpertCacheDirectory) -> bool {
+                if *self.last_ce_sem != 0
+                    && self
+                        .st
+                        .wait_copy_sem(*self.last_ce_sem, 2000, "q4_cache_flush")
+                        .is_ok()
+                {
+                    for b in &mut dir.buckets {
+                        for ent in &mut b.slots {
+                            ent.ready_sem = 0;
+                        }
+                    }
+                    *self.last_ce_sem = 0;
+                    *self.inflight_len = 0;
+                }
+                if let Err(err) = self.st.drain_idle(2_000) {
+                    kprintln!(
+                        "[q4-cache] drain before reclaim failed ({err}); holding slabs until teardown"
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+
+            fn give_slab(&mut self, card_id: u32) -> bool {
+                match self.st.give_vram_slab(card_id) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        kprintln!(
+                            "[q4-cache] CardGive slab {} failed ({err}); holding remaining slabs",
+                            card_id
+                        );
+                        false
+                    }
+                }
+            }
+
+            fn alloc_slab(&mut self, slab_bytes: u64) -> Option<(u64, u32)> {
+                self.st.alloc_vram_slab(slab_bytes, 2 << 20).ok()
+            }
+        }
+        let mut backend = ComputeSlabBackend {
+            st,
+            last_ce_sem: &mut self.last_ce_sem,
+            inflight_len: &mut self.inflight_len,
         };
-        // First evict any slots beyond the new target count so no future lookup touches them.
-        let mut need_reclaim = false;
-        for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
-            let keep = want.min(b.slots.len());
-            for ent in &mut b.slots[keep.min(b.in_use)..] {
-                if ent.layer != u8::MAX {
-                    self.slot_of[ent.layer as usize][ent.eid as usize] = INVALID_SLOT;
-                    ent.layer = u8::MAX;
-                }
-            }
-            if keep < b.in_use {
-                b.clock_hand = 0;
-            }
-            b.in_use = keep;
-            if b.slabs.iter().any(|s| s.slot_start >= keep) {
-                need_reclaim = true;
-            }
-        }
-        if need_reclaim {
-            // Wait for every copy and compute fence BEFORE returning VRAM slabs to the worker!
-            self.flush_pending(st);
-            if let Err(err) = st.drain_idle(2_000) {
-                kprintln!("[q4-cache] drain before reclaim failed ({err}); holding slabs until teardown");
-                let bytes: u64 = self.buckets.iter().map(|b| (b.in_use as u64) * (b.stride as u64)).sum();
-                self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
-                self.stats.total_mib = bytes >> 20;
-                return;
-            }
-            'reclaim: for b in &mut self.buckets {
-                while let Some(last) = b.slabs.last().copied() {
-                    if last.slot_start < b.in_use {
-                        break;
-                    }
-                    if let Err(err) = st.give_vram_slab(last.card_id) {
-                        kprintln!("[q4-cache] CardGive slab {} failed ({err}); holding remaining slabs", last.card_id);
-                        break 'reclaim;
-                    }
-                    let _ = b.pop_slab();
-                    b.slots.truncate(last.slot_start);
-                }
-            }
-        }
-        // Grow back slabs via CardTake if the limit rose above currently allocated slots.
-        for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
-            let per_slab = b.slots_per_slab.max(1);
-            while b.slots.len() < want {
-                let start = b.slots.len();
-                let chunk_slots = (want - start).min(per_slab);
-                let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
-                let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-                let Ok((va, card_id)) = st.alloc_vram_slab(slab_bytes, 2 << 20) else {
-                    break;
-                };
-                b.push_slab(va, card_id, start, chunk_slots);
-                b.slots.resize(
-                    start + chunk_slots,
-                    SlotEntry {
-                        layer: u8::MAX,
-                        eid: 0,
-                        ready_sem: 0,
-                        last_step: 0,
-                    },
-                );
-            }
-            b.in_use = want.min(b.slots.len());
-        }
-        let bytes: u64 = self.buckets.iter().map(|b| (b.in_use as u64) * (b.stride as u64)).sum();
-        self.stats.total_slots = self.buckets.iter().map(|b| b.in_use).sum();
-        self.stats.total_mib = bytes >> 20;
+        let (total_slots, total_mib) = self.dir.set_limit_reclaim(limit, &mut backend);
+        self.stats.total_slots = total_slots;
+        self.stats.total_mib = total_mib;
     }
 
     pub fn set_tuning(&mut self, min_freq: u16, max_promote: usize, max_inflight: usize) {

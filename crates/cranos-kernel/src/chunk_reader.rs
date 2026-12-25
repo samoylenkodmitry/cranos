@@ -20,8 +20,10 @@ use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 
 pub const CHUNK: usize = PAGE_2M as usize;
-/// A processor checks so many bytes in one piece of work.
-const CHECKED: usize = BLOCK;
+/// A processor checks or decrypts up to 1 MiB per spare-work hop (<1 ms) to slash queue/box churn.
+const WORK_BATCH: usize = 4 * BLOCK;
+/// Four 256 KiB packed blocks (1 MiB) unpacked per work hop cleanly match `WORK_BATCH`.
+const UNPACK_BATCH_BLOCKS: usize = 4;
 /// So many chunks wait for a processor at one time. More of them would only fill the RAM.
 const WAITING: usize = 32;
 
@@ -111,7 +113,7 @@ impl Memory {
             return None;
         }
         let Chunk { frame, hash, len, .. } = &self.chunks[chunk];
-        let end = (*len).min(at + CHECKED);
+        let end = (*len).min(at + WORK_BATCH);
         if packed.is_empty() {
             // SAFETY: all bytes of the frame are there, and nobody writes to it before the end of the load.
             check.add(unsafe { core::slice::from_raw_parts((*frame as *const u8).add(at), end - at) });
@@ -136,15 +138,21 @@ impl Memory {
         if self.is_useless() {
             return None;
         }
-        let end = self.chunks[chunk].len.min(at + BLOCK);
-        let bytes = if packed.is_empty() {
-            // SAFETY: only this work writes into the frame, and nobody reads it before the end of the load.
-            unsafe { &mut self.chunks[chunk].block(at / BLOCK)[..end - at] }
-        } else {
-            &mut packed[at..end]
-        };
-        if let Some(key) = &self.key {
-            key.crypt(chunk as u64, at, bytes);
+        let end = self.chunks[chunk].len.min(at + WORK_BATCH);
+        if packed.is_empty() {
+            let first_block = at / BLOCK;
+            let blocks = (end - at).div_ceil(BLOCK);
+            for b in 0..blocks {
+                let block_at = (first_block + b) * BLOCK;
+                let block_len = (end - block_at).min(BLOCK);
+                // SAFETY: only this work writes into this block of the frame before load completion.
+                let bytes = unsafe { &mut self.chunks[chunk].block(first_block + b)[..block_len] };
+                if let Some(key) = &self.key {
+                    key.crypt(chunk as u64, block_at, bytes);
+                }
+            }
+        } else if let Some(key) = &self.key {
+            key.crypt(chunk as u64, at, &mut packed[at..end]);
         }
         if end < self.chunks[chunk].len {
             return Some(Work::new(move || self.decrypt(chunk, packed, end)));
@@ -165,14 +173,21 @@ impl Memory {
         if self.is_useless() {
             return None;
         }
-        // SAFETY: only this work writes into the frame, and nobody reads it before the end of the load.
-        let raw = unsafe { self.chunks[chunk].block(number) };
-        if packed_chunk::unpack(&packed, number, raw).is_err() {
+        let total_blocks = CHUNK / BLOCK;
+        let count = UNPACK_BATCH_BLOCKS.min(total_blocks - number);
+        // SAFETY: only this work writes into blocks `number..number + count` of this frame.
+        let raw = unsafe {
+            core::slice::from_raw_parts_mut(
+                (self.chunks[chunk].frame as *mut u8).add(number * BLOCK),
+                count * BLOCK,
+            )
+        };
+        if packed_chunk::unpack_range(&packed, number, count, raw).is_err() {
             self.wrong.store(true, Ordering::Release);
-        } else if (number + 1) * BLOCK == CHUNK {
+        } else if number + count == total_blocks {
             self.checked.fetch_add(1, Ordering::Release);
         } else {
-            return Some(Work::new(move || self.unpack(chunk, packed, number + 1)));
+            return Some(Work::new(move || self.unpack(chunk, packed, number + count)));
         }
         None
     }

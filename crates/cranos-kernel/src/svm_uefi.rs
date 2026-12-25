@@ -489,6 +489,7 @@ struct UefiStatus {
     start_us: u64,
     /// Pieces of 2 MiB that this container copied before its first write to them.
     memory_copies: u64,
+    memory_copied_bytes: u64,
     shutdown_reason: String,
     last_error: String,
     last_exit_code: u64,
@@ -592,6 +593,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     stop_error: String::new(),
     start_us: 0,
     memory_copies: 0,
+    memory_copied_bytes: 0,
     shutdown_reason: String::new(),
     last_error: String::new(),
     last_exit_code: 0,
@@ -735,6 +737,7 @@ pub fn status_json() -> String {
         obj.insert(String::from("stop_error"), serde_json::json!(st.stop_error));
         obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
         obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
+        obj.insert(String::from("memory_copied_mib"), serde_json::json!(st.memory_copied_bytes >> 20));
         obj.insert(
             String::from("last_pre_code_hex"),
             serde_json::json!(st.last_pre_code_hex),
@@ -2099,6 +2102,7 @@ struct UefiScalarSnap {
     warm_resets: u32,
     last_reset_source: Option<WarmResetSource>,
     memory_copies: u64,
+    memory_copied_bytes: u64,
     last_exit_code: u64,
     last_rip: u64,
     net_lease_active: bool,
@@ -2174,6 +2178,7 @@ impl UefiDebugView<'_> {
             st.last_reset_source.push_str(src.as_str());
         }
         st.memory_copies = snap.memory_copies;
+        st.memory_copied_bytes = snap.memory_copied_bytes;
         st.last_exit_code = snap.last_exit_code;
         st.last_rip = snap.last_rip;
     }
@@ -2574,6 +2579,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let mut last_error = String::new();
     let mut last_exit_code = 0u64;
     let mut last_rip = 0xFFF0u64;
+    // The last places in the memory of devices that the guest used. A driver that waits forever shows its
+    // device here.
+    let (mut device_places, mut device_uses) = ([0u64; 8], 0usize);
     let mut slice_start_ns = start_ns;
     let mut cow_budget_configured = false;
     let mut memory_question = None;
@@ -3277,8 +3285,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 Next::StandsStill => {
                     shutdown_reason = String::from(windows_base::STANDS_STILL);
                     kprintln!(
-                        "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}",
-                        hlt_ctrl.is_halted()
+                        "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}, {device_uses} uses of devices, the last ones at {device_places:x?}, interrupt in work: {:x?}, interrupts that wait: {lapic_irr:x?}",
+                        hlt_ctrl.is_halted(),
+                        exec.lapic.highest_isr()
                     );
                     break;
                 }
@@ -3396,6 +3405,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 ) {
                     FbBlitOutcome::Presented => {
                         frames_presented = frames_presented.saturating_add(1);
+                        crate::boot_trace::maybe_record_first_app_pixel(sess.0.surface);
                     }
                     FbBlitOutcome::Unchanged => {
                         fb_blits_skipped = fb_blits_skipped.saturating_add(1);
@@ -3568,6 +3578,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     warm_resets: warm_resets.count(),
                     last_reset_source: warm_resets.last_source(),
                     memory_copies: npt.cow_fault_count(),
+                    memory_copied_bytes: npt.copied_bytes(),
                     last_exit_code,
                     last_rip,
                     net_lease_active: net_lease.is_some(),
@@ -4464,6 +4475,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     shutdown_reason = String::from("npf_exec_fault");
                     break;
                 } else {
+                    device_places[device_uses % device_places.len()] = gpa;
+                    device_uses += 1;
                     // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
                     let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
                     let cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
@@ -5150,6 +5163,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
                 memory_copies: npt.cow_fault_count(),
+                memory_copied_bytes: npt.copied_bytes(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
@@ -5318,6 +5332,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
                 memory_copies: npt.cow_fault_count(),
+                memory_copied_bytes: npt.copied_bytes(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),

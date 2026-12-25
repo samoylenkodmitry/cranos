@@ -3813,6 +3813,17 @@ impl NetStack {
         } else if method == "POST" && path_base == "/security/capabilities/selftest" {
             let body = crate::capability_broker::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/security/attestation/status" {
+            let body = crate::measured_boot_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/security/attestation/selftest" {
+            match crate::measured_boot_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/packages/tx/policy" {
             let body = crate::package_update_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

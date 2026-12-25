@@ -11,6 +11,9 @@ front. It comes back from the kept memory of the container. Each program writes 
    second click in the dock hides the window.
 6. A program ends between two keys. The keys go to the other program.
 7. The container comes back from its kept memory with the program in front that the person starts.
+
+Each run makes its own disk, so the container starts with the tools of this CranOS. A container that an older CranOS
+kept in its memory still runs the older tools. On such a disk end each program of the container first, then test.
 """
 import argparse
 from pathlib import Path

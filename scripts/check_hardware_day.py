@@ -5,6 +5,8 @@ prepare        The machine runs Linux. The script looks for foreign work, copies
                folder and writes stage.sh and restore.sh there. A person runs stage.sh with sudo. It saves
                each old file before it replaces it.
 check          A person started CranOS. The script installs its test programs, uses them and measures.
+               A container from the kept memory of an older CranOS holds its older tools. Before a check of
+               the keyboard or of a click in a shared container a person quits each program of it once.
 after-restart  A person restarted CranOS, or turned the computer off and on. The script starts the programs
                again and names the source of each container.
 restore        The machine runs Linux again. The script adds the created containers to restore.sh. A person

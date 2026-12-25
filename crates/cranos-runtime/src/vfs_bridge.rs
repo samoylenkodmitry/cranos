@@ -62,6 +62,9 @@ pub const OP_CLAIM_FILE: u16 = 19;
 pub const OP_REPLACE: u16 = 20;
 /// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
 pub const REPLACE_KEEP_OLD: u32 = 1;
+/// Only the desktop sends this request. All changes of the volume from before the first request with the
+/// number in `arg0` come to the disk. The answer is [`STATUS_EAGAIN`] until the disk has them.
+pub const OP_SYNC_VOLUME: u16 = 21;
 /// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
 /// program from kept memory can come back with an older bridge.
 pub const STAT_CAN_SAVE: u64 = 1;

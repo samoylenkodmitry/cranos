@@ -258,8 +258,16 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     {
         *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
     }
+    let ended = match &event {
+        ZygoteEvent::Exited { app_id, .. } | ZygoteEvent::Error { app_id, .. } => slot.table.app_label(*app_id),
+        ZygoteEvent::Spawned { .. } => None,
+    };
+    let (ended, hidden) = (ended.map(String::from), slot.hidden);
     let _ = slot.table.apply_event(&event);
     drop(guard);
+    if let Some(program) = ended {
+        crate::last_save::program_ended(binding, &program, hidden);
+    }
     CHANGED.store(true, Ordering::Relaxed);
     match event {
         ZygoteEvent::Spawned {

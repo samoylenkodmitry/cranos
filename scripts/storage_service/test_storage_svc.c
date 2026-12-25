@@ -26,11 +26,15 @@ static ssize_t read_text(const char *path, const char *name, void *value, size_t
 static int tell_blocks(int fd, unsigned long request, void *map);
 static long tell_pages(int fd, ...);
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data);
+/* The test decides when a disk has its data. */
+static int wait_for_disk(int fd);
+#define syncfs wait_for_disk
 #define ioctl tell_blocks
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
 #include "storage_svc.c"
 #undef mount
+#undef syncfs
 #undef syscall
 #undef ioctl
 #undef fchown
@@ -816,6 +820,94 @@ static void test_claims(void) {
     printf("PASS a file of the desktop keeps its blocks\n");
 }
 
+static struct { int calls, started, closed, error; } disk;
+static int wait_for_disk(int fd) {
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && S_ISDIR(st.st_mode));
+    __atomic_add_fetch(&disk.calls, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&disk.started, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&disk.closed, __ATOMIC_SEQ_CST)) usleep(100);
+    errno = disk.error;
+    return disk.error ? -1 : 0;
+}
+
+static int syncs(const char *volume, uint64_t number) {
+    size_t len = strlen(volume);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_SYNC_VOLUME);
+    wr_u64(buf + 8, number);
+    wr_u32(buf + 20, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, volume, len);
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
+/* The desktop asks until the disk has everything. */
+static int synced(const char *volume, uint64_t number) {
+    int status;
+    while ((status = syncs(volume, number)) == -EAGAIN) usleep(100);
+    return status;
+}
+static void starts(const char *volume, uint64_t number) {
+    disk.started = 0;
+    disk.closed = 1;
+    assert(syncs(volume, number) == -EAGAIN);
+    while (!__atomic_load_n(&disk.started, __ATOMIC_SEQ_CST)) usleep(100);
+}
+static void opens(int error) {
+    disk.error = error;
+    __atomic_store_n(&disk.closed, 0, __ATOMIC_SEQ_CST);
+}
+
+/* A program ended. The disk gets its files while the other programs work on. */
+static void test_volume_sync(void) {
+    const char *names[] = {"vol0", "vol1"};
+    memset(g_parts, 0, sizeof(g_parts));
+    g_part_count = 2;
+    assert(mkdir("parts/vol1", 0755) == 0 || errno == EEXIST);
+    for (int i = 0; i < 2; i++) {
+        struct mounted_part *part = &g_parts[i];
+        strcpy(part->vol, names[i]);
+        strcpy(part->fs, "ext4");
+        snprintf(part->mp, sizeof(part->mp), "parts/%s", names[i]);
+        char *root = realpath(part->mp, NULL);
+        assert(root && snprintf(part->root, sizeof(part->root), "%s", root) < (int)sizeof(part->root));
+        free(root);
+        part->rw = 1;
+    }
+    /* A closed program keeps its memory. The end of another one leaves its mark there. */
+    assert(mark(MARK_WATCH, HOME, 7, 5) == 0 && mark(MARK_KEEP, HOME, 7, 0) == 0);
+    disk.calls = 0;
+
+    starts("/vol0", 1);
+    assert(syncs("/vol0", 1) == -EAGAIN && disk.calls == 1);
+    /* The slow disk stops no request, and another disk is ready first. */
+    assert(host(OP_CREATE, "/vol0/other") == 0 && writes("/vol0/other", 0, 0) == 0);
+    assert(host(OP_READ, "/vol0/other") == 0 && host(OP_UNLINK, "/vol0/other") == 0);
+    opens(0);
+    assert(synced("/vol1", 2) == 0 && synced("/vol0", 1) == 0 && disk.calls == 2 && asks(7));
+
+    /* The desktop stopped its wait for number 3. Its thread can miss the change before number 4. */
+    starts("/vol0", 3);
+    assert(syncs("/vol0", 4) == -EAGAIN && disk.calls == 3);
+    opens(0);
+    assert(synced("/vol0", 4) == 0 && disk.calls == 4 && asks(7));
+
+    /* Linux tells an error once. The program and a later eject both hear of it. */
+    starts("/vol0", 5);
+    opens(ENOSPC);
+    assert(synced("/vol0", 5) == -ENOSPC && g_parts[0].failed == ENOSPC);
+    disk.error = 0;
+    assert(synced("/vol0", 6) == 0);
+    assert(syncs("/vol0", 0) == -EINVAL && syncs("/vol9", 8) == -ENOENT && syncs("/", 8) == -ENOENT);
+
+    /* An eject waits for the thread and says which volume has an old file. The folders are not mounted, so
+     * both fail. */
+    starts("/vol1", 9);
+    opens(0);
+    assert(eject(&g_parts[0]) == ENOSPC && host(OP_SYNC_UNMOUNT, "") < 0 && g_syncs[1].number == 0);
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -906,6 +998,7 @@ int main(void) {
     test_sums("ext4");
     test_sums("ntfs3");
     test_claims();
+    test_volume_sync();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
     strcpy(g_parts[0].vol, "vol0");

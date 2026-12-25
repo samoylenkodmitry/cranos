@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +66,7 @@
 #define OP_HOME_MARK    18U
 #define OP_CLAIM_FILE   19U
 #define OP_REPLACE      20U
+#define OP_SYNC_VOLUME  21U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -88,6 +90,7 @@
 #define HOME_SUM_FEATURE "home-sum-v1"
 #define FILE_CLAIM_FEATURE "file-claim-v1"
 #define REPLACE_FEATURE "replace-v1"
+#define VOLUME_SYNC_FEATURE "volume-sync-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
@@ -111,11 +114,26 @@ struct mounted_part {
     /* Only ext4 tells whether another system mounted the volume. Other marks need the sum over the home. */
     int stamped;
     struct mount_stamp stamp;
+    /* The disk refused changes, so a file can be old. An errno. */
+    int failed;
 };
 
 static struct mounted_part g_parts[MAX_PARTS];
 static int g_part_count = 0;
 static struct marks g_marks;
+
+/* A thread that brings the changes of one volume to the disk. A slow disk can need seconds, and the
+ * requests of the programs go on in this time. */
+struct volume_sync {
+    pthread_t thread;
+    /* The number from the request that started the thread. 0 means that there is no thread. */
+    uint64_t number;
+    int fd;
+    int rw;
+    int error;
+    int done;
+};
+static struct volume_sync g_syncs[MAX_PARTS];
 
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
@@ -508,11 +526,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
      * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
-     * another system used the volume, a file of the desktop keeps its blocks and a new file can replace a
-     * document in one step. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+     * another system used the volume, a file of the desktop keeps its blocks, a new file can replace a
+     * document in one step and a volume gets its changes to the disk at the end of a program. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE);
+                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -623,21 +641,42 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     closedir(d);
 }
 
-/* Writes everything to the disk of one volume and unmounts it. Returns 0 or the first error. */
-static int eject(const struct mounted_part *part) {
-    int error = 0;
-    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+/* Brings all changes of the volume with this open folder to the disk. Returns 0 or an errno. */
+static int write_changes(int fd, int rw) {
     /* sync() reports no error. syncfs() also reports a write that failed earlier. */
-    if (fd < 0 || syncfs(fd) != 0) error = errno;
+    if (syncfs(fd) != 0) return errno;
     struct statvfs sv;
     /* Linux makes a file system read-only when its journal cannot reach the disk. */
-    if (error == 0 && part->rw && fstatvfs(fd, &sv) == 0 && (sv.f_flag & ST_RDONLY)) error = EROFS;
+    return rw && fstatvfs(fd, &sv) == 0 && (sv.f_flag & ST_RDONLY) ? EROFS : 0;
+}
+
+/* Writes everything to the disk of one volume and unmounts it. Returns 0 or the first error. */
+static int eject(const struct mounted_part *part) {
+    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int error = fd >= 0 ? write_changes(fd, part->rw) : errno;
+    if (error == 0) error = part->failed;
     if (fd >= 0) close(fd);
     if (umount2(part->mp, 0) != 0) {
         if (error == 0) error = errno;
         umount2(part->mp, MNT_DETACH);
     }
     return error;
+}
+
+static void *sync_volume(void *arg) {
+    struct volume_sync *sync = arg;
+    sync->error = write_changes(sync->fd, sync->rw);
+    __atomic_store_n(&sync->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Returns 0 or an errno. Linux tells an error of the disk once, so an eject later gets it from the part. */
+static int end_sync(int part) {
+    struct volume_sync *sync = &g_syncs[part];
+    close(sync->fd);
+    sync->number = 0;
+    if (sync->error != 0) g_parts[part].failed = sync->error;
+    return sync->error;
 }
 
 /* Returns 0 or the first error. `failed` gets the names of the volumes with an error. */
@@ -648,6 +687,12 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
     if (g_part_count == 0) return 0;
     finish_sums(0, EJECT_SUM_NS);
     sum_end(&g_sum);
+    /* The open folder of a sync keeps its volume mounted. */
+    for (int i = 0; i < g_part_count; i++) {
+        if (g_syncs[i].number == 0) continue;
+        pthread_join(g_syncs[i].thread, NULL);
+        (void)end_sync(i);
+    }
     for (int i = g_part_count - 1; i >= 0; i--) {
         int error = eject(&g_parts[i]);
         if (error == 0) continue;
@@ -721,7 +766,7 @@ static unsigned drop_place(const char *path, uint64_t number, int renamed, uint1
 static int only_reads(uint16_t op) {
     switch (op) {
     case OP_STAT: case OP_READDIR: case OP_READ: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
-    case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT:
+    case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT: case OP_SYNC_VOLUME:
         return 1;
     default:
         return 0;
@@ -819,6 +864,32 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     }
     if (status != 0) (void)forget_mark(&g_marks, number);
     return status;
+}
+
+/* Brings all changes from before the first request with this `number` to the disk. The desktop asks again
+ * until the answer is not -EAGAIN. */
+static int handle_sync(const struct place *p, uint64_t number) {
+    char folder[PATH_MAX];
+    if (number == 0) return -EINVAL;
+    int part = realpath(p->name, folder) ? part_of(folder) : -1;
+    if (part < 0) return -ENOENT;
+    struct volume_sync *sync = &g_syncs[part];
+    if (sync->number != 0) {
+        if (!__atomic_load_n(&sync->done, __ATOMIC_ACQUIRE)) return -EAGAIN;
+        /* The desktop left an older thread. It can have started before the newest change. */
+        int same = sync->number == number;
+        pthread_join(sync->thread, NULL);
+        int error = end_sync(part);
+        if (same) return -error;
+    }
+    sync->fd = open(g_parts[part].mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sync->fd < 0) return -errno;
+    sync->number = number;
+    sync->rw = g_parts[part].rw;
+    sync->done = 0;
+    if (pthread_create(&sync->thread, NULL, sync_volume, sync) == 0) return -EAGAIN;
+    (void)sync_volume(sync);
+    return -end_sync(part);
 }
 
 /* The answer to a request on a file that the desktop uses, or 0. */
@@ -1095,6 +1166,12 @@ static int handle_rpc(uint8_t *buf) {
         uint32_t size = status > 0 ? (uint32_t)status * (uint32_t)sizeof(g_claim_parts[0]) : 0;
         memcpy(pay, g_claim_parts, size);
         write_reply_hdr(buf, op, (int16_t)(status < 0 ? status : 0), 0, 0, size, 0, 0);
+        return 0;
+    }
+    case OP_SYNC_VOLUME: {
+        int status = find_place(pay, len, 0, &from);
+        if (status == 0) status = handle_sync(&from, rd_u64(buf + 8));
+        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
         return 0;
     }
     case OP_SYNC_UNMOUNT: {

@@ -71,7 +71,7 @@ class Computer:
     def key(self) -> bytes:
         """The secret part of the variable. A mark of 8 bytes and an ID of 16 bytes stand before it."""
         # The firmware keeps the bytes of an old variable until it cleans its chip. The state is in the header.
-        head = VALID_HEAD + b".{56}" + KEY_NAME + b".{24}(.{32})"
+        head = re.escape(VALID_HEAD) + b".{56}" + re.escape(KEY_NAME) + b".{24}(.{32})"
         found = re.findall(head, self.variables.read_bytes(), re.DOTALL)
         assert len(found) == 1, f"the firmware holds the variable {len(found)} times"
         return found[0]

@@ -130,6 +130,7 @@ mod old_memory;
 mod open_wait;
 mod own_core;
 mod openai;
+mod package_update_policy;
 mod pal;
 mod pass_time;
 mod pci;

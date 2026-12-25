@@ -3854,6 +3854,12 @@ impl NetStack {
         } else if method == "POST" && path_base == "/system/app-watchdog/selftest" {
             let body = crate::app_watchdog_policy::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/toolchain/proc-macro/policy" {
+            let body = crate::proc_macro_sandbox::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/toolchain/proc-macro/selftest" {
+            let body = crate::proc_macro_sandbox::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers" {
             let body = crate::driver_host::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

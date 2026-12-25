@@ -154,6 +154,7 @@ mod persist;
 mod power;
 mod prepare;
 mod print_spool_policy;
+mod proc_macro_sandbox;
 mod ps2;
 mod remote_access_policy;
 mod resource_quota;

@@ -998,7 +998,7 @@ impl LlmSession {
         self.inference.compute = next;
         if next == Compute::Gpu {
             self.gpu_greedy_tok = None;
-            crate::nvgpu_llm::reset_state();
+            crate::nvgpu_llm::request_reset_state();
             if !self.kv_tokens.is_empty() {
                 self.pending_gpu_kv_rebuild = true;
             }
@@ -1117,7 +1117,7 @@ impl LlmSession {
         self.phase = SessionPhase::Idle;
         self.state_mut().reset();
         if self.inference.gpu_attached() {
-            crate::nvgpu_llm::reset_state();
+            crate::nvgpu_llm::request_reset_state();
         }
         self.kv_tokens.clear();
         if let Some(rc) = &mut self.routecrack {
@@ -1251,15 +1251,17 @@ impl LlmSession {
         );
         let total_prompt_tokens = full_tokens.len();
 
+        let mut state_cleared = false;
         if req.clear {
             self.state_mut().reset();
             if self.inference.gpu_attached() {
-                crate::nvgpu_llm::reset_state();
+                crate::nvgpu_llm::request_reset_state();
             }
             self.kv_tokens.clear();
             if let Some(rc) = &mut self.routecrack {
                 rc.clear();
             }
+            state_cleared = true;
         }
 
         // Exact token-ID longest common prefix (always leave >= 1 token to produce next logits).
@@ -1308,13 +1310,15 @@ impl LlmSession {
             );
             (lcp, delta)
         } else {
-            self.state_mut().reset();
-            if self.inference.gpu_attached() {
-                crate::nvgpu_llm::reset_state();
-            }
-            self.kv_tokens.clear();
-            if let Some(rc) = &mut self.routecrack {
-                rc.clear();
+            if !state_cleared {
+                self.state_mut().reset();
+                if self.inference.gpu_attached() {
+                    crate::nvgpu_llm::request_reset_state();
+                }
+                self.kv_tokens.clear();
+                if let Some(rc) = &mut self.routecrack {
+                    rc.clear();
+                }
             }
             let keep = full_tokens.len().min(max_ctx.saturating_sub(1));
             let slice = if full_tokens.len() > keep {
@@ -1450,7 +1454,7 @@ impl LlmSession {
         if !reused_kv {
             self.state_mut().reset();
             if self.inference.gpu_attached() {
-                crate::nvgpu_llm::reset_state();
+                crate::nvgpu_llm::request_reset_state();
             }
             self.kv_tokens.clear();
             if let Some(rc) = &mut self.routecrack {
@@ -1917,7 +1921,7 @@ impl LlmSession {
         }
         self.gpu_greedy_tok = None;
         if self.inference.gpu_attached() {
-            crate::nvgpu_llm::reset_state();
+            crate::nvgpu_llm::request_reset_state();
         }
         if self.kv_tokens.is_empty() {
             self.state_mut().reset();
@@ -2055,6 +2059,22 @@ impl LlmSession {
         // submitting a batch. A pause keeps the channel, weights and KV cache intact.
         if self.is_busy() && self.inference.gpu_paused() {
             return StepResult::empty();
+        }
+        if self.is_busy()
+            && self.inference.gpu_attached()
+            && crate::nvgpu_qwen4::has_pending_reset()
+        {
+            match crate::nvgpu_qwen4::step_reset_state(crate::vram_arbiter::gpu_step_budget_ns()) {
+                Ok(true) => {}
+                Ok(false) => return StepResult::empty(),
+                Err(e) => {
+                    kprintln!("[nvgpu-qwen4] chunked reset_state error: {}", e);
+                    if crate::nvgpu_exec::is_shared_compute_lost() {
+                        let from_prefill = matches!(self.phase, SessionPhase::Prefilling { .. });
+                        return self.recover_lost_shared_gpu(String::new(), None, from_prefill);
+                    }
+                }
+            }
         }
         if self.is_busy() {
             if !self.use_cpu_backend() {

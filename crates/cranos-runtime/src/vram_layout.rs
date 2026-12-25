@@ -689,6 +689,172 @@ impl ResumableBatchState {
     }
 }
 
+/// Default VRAM byte chunk zeroed per cooperative Core 0 step during GPU state reset (`4 MiB`).
+/// Matches a single staging DMA transfer so each chunk completes in ~1-2 ms without stalling UI.
+pub const GPU_STATE_RESET_CHUNK_BYTES: usize = 4 << 20;
+
+/// Phase of a resumable, frame-budgeted GPU state reset (flushing cache promotions + zeroing
+/// primary recurrent state and optional companion drafter KV ring).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuStateResetPhase {
+    /// Flush any pending async cache promotion transfers before zeroing state slabs.
+    FlushPending,
+    /// Zeroing the primary model state slab (`off..total`).
+    ZeroPrimary { off: usize, total: usize },
+    /// Zeroing the companion drafter KV slab (`off..total`).
+    ZeroDrafter { off: usize, total: usize },
+    /// Reset finished cleanly.
+    Done,
+}
+
+/// One bounded VRAM zero slice emitted by [`GpuStateResetState::next_zero_slice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramZeroSlice {
+    /// `true` for the companion drafter KV slab, `false` for the primary state slab.
+    pub is_drafter: bool,
+    /// Byte offset into the target VRAM slab.
+    pub offset: usize,
+    /// Byte length to zero in this chunk (`1..=chunk_bytes`).
+    pub len: usize,
+}
+
+/// Pure, host-testable coordinator for chunked GPU state resets across Core 0 frame budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuStateResetState {
+    phase: GpuStateResetPhase,
+    primary_bytes: usize,
+    drafter_bytes: usize,
+    chunk_bytes: usize,
+    yields: u32,
+}
+
+impl GpuStateResetState {
+    /// Creates a new chunked GPU state reset starting in [`GpuStateResetPhase::FlushPending`].
+    pub const fn new(primary_bytes: usize, drafter_bytes: usize, chunk_bytes: usize) -> Self {
+        let chunk = if chunk_bytes == 0 {
+            GPU_STATE_RESET_CHUNK_BYTES
+        } else {
+            chunk_bytes
+        };
+        Self {
+            phase: GpuStateResetPhase::FlushPending,
+            primary_bytes,
+            drafter_bytes,
+            chunk_bytes: chunk,
+            yields: 0,
+        }
+    }
+
+    /// Returns the current reset phase.
+    pub const fn phase(&self) -> GpuStateResetPhase {
+        self.phase
+    }
+
+    /// Returns `true` once all slabs have been zeroed.
+    pub const fn is_done(&self) -> bool {
+        matches!(self.phase, GpuStateResetPhase::Done)
+    }
+
+    /// Returns how many times this reset yielded back to Core 0 before completing.
+    pub const fn yields(&self) -> u32 {
+        self.yields
+    }
+
+    /// Transitions from [`GpuStateResetPhase::FlushPending`] to the first non-empty zeroing phase
+    /// (or directly to [`GpuStateResetPhase::Done`] when both slabs are empty).
+    pub fn finish_flush(&mut self) {
+        if matches!(self.phase, GpuStateResetPhase::FlushPending) {
+            self.phase = if self.primary_bytes > 0 {
+                GpuStateResetPhase::ZeroPrimary {
+                    off: 0,
+                    total: self.primary_bytes,
+                }
+            } else if self.drafter_bytes > 0 {
+                GpuStateResetPhase::ZeroDrafter {
+                    off: 0,
+                    total: self.drafter_bytes,
+                }
+            } else {
+                GpuStateResetPhase::Done
+            };
+        }
+    }
+
+    /// Returns the next bounded VRAM zero slice (`<= chunk_bytes`), or `None` if flushing or done.
+    pub const fn next_zero_slice(&self) -> Option<VramZeroSlice> {
+        match self.phase {
+            GpuStateResetPhase::ZeroPrimary { off, total } if off < total => {
+                let rem = total - off;
+                let len = if rem < self.chunk_bytes {
+                    rem
+                } else {
+                    self.chunk_bytes
+                };
+                Some(VramZeroSlice {
+                    is_drafter: false,
+                    offset: off,
+                    len,
+                })
+            }
+            GpuStateResetPhase::ZeroDrafter { off, total } if off < total => {
+                let rem = total - off;
+                let len = if rem < self.chunk_bytes {
+                    rem
+                } else {
+                    self.chunk_bytes
+                };
+                Some(VramZeroSlice {
+                    is_drafter: true,
+                    offset: off,
+                    len,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Advances the active zeroing phase by `bytes`, transitioning to `ZeroDrafter` or `Done`.
+    pub fn advance_zero(&mut self, bytes: usize) {
+        match self.phase {
+            GpuStateResetPhase::ZeroPrimary { off, total } => {
+                let next = off.saturating_add(bytes).min(total);
+                if next >= total {
+                    self.phase = if self.drafter_bytes > 0 {
+                        GpuStateResetPhase::ZeroDrafter {
+                            off: 0,
+                            total: self.drafter_bytes,
+                        }
+                    } else {
+                        GpuStateResetPhase::Done
+                    };
+                } else {
+                    self.phase = GpuStateResetPhase::ZeroPrimary { off: next, total };
+                }
+            }
+            GpuStateResetPhase::ZeroDrafter { off, total } => {
+                let next = off.saturating_add(bytes).min(total);
+                self.phase = if next >= total {
+                    GpuStateResetPhase::Done
+                } else {
+                    GpuStateResetPhase::ZeroDrafter { off: next, total }
+                };
+            }
+            GpuStateResetPhase::FlushPending | GpuStateResetPhase::Done => {}
+        }
+    }
+
+    /// Returns `true` when `tick_elapsed_ns` has reached `step_budget_ns` while more reset work
+    /// remains (incrementing [`Self::yields`]).
+    pub fn should_yield_after_chunk(&mut self, tick_elapsed_ns: u64, step_budget_ns: u64) -> bool {
+        if !self.is_done() && step_budget_ns != u64::MAX && tick_elapsed_ns >= step_budget_ns {
+            self.yields = self.yields.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Exact byte budget of one 2D GPU texture including Turing pitch alignment and optional
 /// secondary block-linear (`kind = 0x06`) backing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

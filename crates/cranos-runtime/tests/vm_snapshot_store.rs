@@ -3134,8 +3134,8 @@ fn a_damaged_closed_copy_does_not_continue() {
     let chunk = |n: u64| entry.byte_len - n * 2 * MIB as u64 + 77;
     let flip = |at: u64| {
         let mut disk = disk();
-        disk.data[(place + at) as usize] ^= 1;
-        disk.flushed = disk.data.clone();
+        disk.edit((place + at) as usize, 1)[0] ^= 1;
+        disk.flush();
     };
     for at in [17, 90, 300, chunk(3), chunk(2), chunk(1)] {
         flip(at);

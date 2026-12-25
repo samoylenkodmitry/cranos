@@ -165,6 +165,7 @@ mod triage_look;
 mod driver_host;
 mod driver_service;
 mod toolchain;
+mod toolchain_bootstrap;
 mod tools;
 mod shell_ui;
 mod ui;
@@ -2325,6 +2326,7 @@ fn kernel_main(
         native::restore();
         driver_host::restore();
         dev_loop::restore();
+        toolchain_bootstrap::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");

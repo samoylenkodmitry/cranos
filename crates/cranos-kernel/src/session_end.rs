@@ -11,6 +11,7 @@ use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
     Area, Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
 };
+use cranos_runtime::silence::Why;
 use cranos_runtime::surface::Binding;
 
 use crate::cpu::now_nanos;
@@ -45,6 +46,8 @@ const INSTALL: u64 = 1 << 63;
 const ONE_OF: u64 = 1 << 62;
 /// This bit and the time of its close: a program that waits with its graphics card.
 const KEPT: u64 = 1 << 61;
+/// This bit and the number of the surface: the panel about a program that does not answer.
+const SILENT: u64 = 1 << 60;
 /// The number of the panel for the whole session. No surface has it.
 pub const SESSION: u64 = 0;
 
@@ -90,7 +93,8 @@ pub fn panels() -> Vec<(u64, View)> {
     let session = STATE.lock().view(now).map(|view| (SESSION, view));
     let quits = QUITS.lock();
     let quits = quits.iter().filter_map(|quit| Some((quit.id, quit.end.view(now)?)));
-    session.into_iter().chain(quits).collect()
+    let silent = live_window::silent_programs().into_iter().map(|(surface, view)| (SILENT | surface, view));
+    session.into_iter().chain(quits).chain(silent).collect()
 }
 
 /// Brings the next program of a panel to the front that waits for the person.
@@ -145,6 +149,8 @@ struct Quit {
     end: SessionEnd,
     /// The entry of the catalog that starts after the end.
     relaunch: Option<usize>,
+    /// The person knows that the program does not answer.
+    force: bool,
 }
 
 /// Ends one program in the ordinary way. It can show a question and stay. CranOS deletes its kept
@@ -188,7 +194,7 @@ fn end_program(id: u64, one_of: Option<(Binding, u32)>, relaunch: Option<usize>)
     }
     let mut end = SessionEnd::new();
     if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
-        quits.push(Quit { id, one_of, end, relaunch });
+        quits.push(Quit { id, one_of, end, relaunch, force: false });
         if one_of.is_none() && id != WINDOWS {
             FRESH.lock().push(id);
         }
@@ -268,6 +274,9 @@ pub fn poll_quits() {
             None => running.iter().filter(|p| p.id == quit.id).cloned().collect(),
         };
         let mut next = quit.end.update(now_nanos(), program, Disks::Clean);
+        if core::mem::take(&mut quit.force) {
+            quit.end.anyway(now_nanos());
+        }
         let ended = next.contains(&Step::Finish(Goal::Quit));
         next.retain(|step| *step != Step::Finish(Goal::Quit));
         match quit.one_of {
@@ -372,6 +381,10 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
 
 /// `panel`: a number from [`panels`].
 pub fn cancel(panel: u64) {
+    if panel & (SILENT | ONE_OF) == SILENT {
+        live_window::decide_silent(panel & !SILENT);
+        return;
+    }
     if panel != SESSION {
         QUITS.lock().retain(|quit| quit.id != panel);
         stays(panel);
@@ -383,10 +396,23 @@ pub fn cancel(panel: u64) {
 }
 
 pub fn anyway(panel: u64) {
+    if panel & (SILENT | ONE_OF) == SILENT {
+        end_silent(panel & !SILENT);
+        return;
+    }
     if panel == SESSION {
         STATE.lock().anyway(now_nanos());
     } else if let Some(quit) = QUITS.lock().iter_mut().find(|quit| quit.id == panel) {
         quit.end.anyway(now_nanos());
+    }
+}
+
+/// Ends a program that does not answer. Its kept memory goes too, so the next start is fresh.
+fn end_silent(surface: u64) {
+    let Some((why, app)) = live_window::decide_silent(surface) else { return };
+    end_program(surface, None, app.filter(|_| why == Why::Start));
+    if let Some(quit) = QUITS.lock().iter_mut().find(|quit| quit.id == surface) {
+        quit.force = true;
     }
 }
 

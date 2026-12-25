@@ -3,7 +3,7 @@ use cranos_runtime::focus_contract::{
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, compute_dock_layout, purge_v2_session_windows,
+    capture_focused_owner_chain, compute_dock_layout, is_last_window, purge_v2_session_windows, put_windows_away,
     resolve_blocking_modal, resolve_global_bar_app_label, resolve_v2_focus_after_sync,
     topmost_v2_window, window_group, window_of_session,
 };
@@ -959,4 +959,50 @@ fn a_hidden_window_never_gets_the_focus() {
     assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog.clone()], HostWindowId(1000)), HostWindowId(1002));
     dialog.hidden = true;
     assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog], HostWindowId(1000)), HostWindowId(1000));
+}
+
+#[test]
+fn the_last_ordinary_window_closes_the_program() {
+    let window = |id, guest, parent, kind| v2_win_scoped(id, guest, 1, parent, kind, ModalScope::None, "Notes", "");
+    let mut windows = vec![
+        window(1, 7, None, WindowKind::Normal),
+        window(2, 7, None, WindowKind::Normal),
+        window(3, 7, Some(1), WindowKind::Dialog),
+        window(4, 7, None, WindowKind::Tooltip),
+        window(5, 8, None, WindowKind::Normal),
+    ];
+    let last = |windows: &[V2WindowEntry]| -> Vec<u64> {
+        windows.iter().map(|w| w.host_id).filter(|id| is_last_window(windows, *id)).map(|id| id.0).collect()
+    };
+    assert_eq!(last(&windows), [5]);
+    // A window in the dock is still a window of the program.
+    windows[1].hidden = true;
+    assert_eq!(last(&windows), [5]);
+    // The dialog and the tooltip do not hold the program open. Their own close does not close it.
+    windows.remove(1);
+    assert_eq!(last(&windows), [1, 5]);
+    assert!(!is_last_window(&windows, HostWindowId(2)));
+    // Another program in the same guest goes on, so this window gets a request.
+    windows.push(v2_win_scoped(6, 7, 2, None, WindowKind::Normal, ModalScope::None, "Mail", ""));
+    assert_eq!(last(&windows), [5]);
+}
+
+#[test]
+fn the_windows_of_a_closed_program_come_back_at_their_places() {
+    // A window: its number, its guest and its place.
+    let (mut windows, mut away) = (vec![(1, 7, 10), (2, 8, 20), (3, 7, 30)], Vec::new());
+    let mut step = |shown: &[i32], closed: &[i32]| {
+        let back = put_windows_away(&mut windows, &mut away, |w| shown.contains(&w.0), |w| closed.contains(&w.1));
+        (back, windows.clone(), away.clone())
+    };
+    assert_eq!(step(&[1, 2, 3], &[]), (0, vec![(1, 7, 10), (2, 8, 20), (3, 7, 30)], vec![]));
+    // A person closes guest 7. It still saves.
+    let closed = (0, vec![(2, 8, 20)], vec![(1, 7, 10), (3, 7, 30)]);
+    assert_eq!(step(&[2], &[7]), closed);
+    assert_eq!(step(&[2], &[7]), closed);
+    // It cannot save and asks. The program has closed window 1 itself.
+    assert_eq!(step(&[2, 3], &[]), (1, vec![(2, 8, 20), (3, 7, 30)], vec![]));
+    // It closes again and ends. Guest 8 closes one of its windows in the ordinary way.
+    assert_eq!(step(&[2], &[7]), (0, vec![(2, 8, 20)], vec![(3, 7, 30)]));
+    assert_eq!(step(&[], &[]), (0, vec![], vec![]));
 }

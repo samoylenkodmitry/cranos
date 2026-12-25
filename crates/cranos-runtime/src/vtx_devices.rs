@@ -688,6 +688,14 @@ impl VtxDeviceBus {
         self.lapic.next_timer_deadline().is_some() || self.pit.runs()
     }
 
+    /// Drives an external virtual device's IOAPIC GSI line (`0..24`), latching any resulting
+    /// unmasked delivery into the virtual Local APIC IRR.
+    pub fn set_ioapic_irq(&mut self, gsi: u8, high: bool) {
+        if let Some(delivery) = self.ioapic.set_irq(gsi, high) {
+            self.deliver_ioapic(delivery);
+        }
+    }
+
     /// Captures a serializable [`VtxDeviceBusSnapshot`] of all virtual devices on this bus.
     pub fn capture_snapshot(&self) -> VtxDeviceBusSnapshot {
         let now = self.now_tsc();

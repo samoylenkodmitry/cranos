@@ -180,11 +180,11 @@ def linux_program(cranos: Cranos, capture: Path) -> None:
         return next((one for one in labels if one.startswith("It needs ")), None) if "Notes cannot start" in labels else None
 
     text = start_entry(desktop, 0, wait=lambda: cranos.until("the message for the program", refusal, 20))
-    assert re.match(r"It needs \d+ MB more memory\. Quit a program", text), text
+    assert re.match(r"It needs [\d.]+ [MG]B more memory\. Quit a program", text), text
     print(f"PASS a Linux program without memory does not start: {text}", flush=True)
     cranos.call("/vm/uefi/stop", {})
     # CranOS uses a part of the memory for its own work after the message.
-    cranos.until("the free memory", lambda: cranos.free_mib() >= 1024)
+    cranos.until("the free memory", lambda: cranos.free_mib() >= 1400)
     surface = start_entry(desktop, 0)
     wait_present(desktop, surface, max_rtt_ms=5000)
     print("PASS the program starts when the memory is free", flush=True)

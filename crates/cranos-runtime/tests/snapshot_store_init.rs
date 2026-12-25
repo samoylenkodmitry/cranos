@@ -6,7 +6,7 @@ use cranos_runtime::snapshot_store_init::{
     MIN_AUTO_CAP_BYTES, MIN_FREE_RESERVE_BYTES, MIN_STORE_BYTES, PACED_STEP_PAUSE_NS,
     PACED_SYNC_INTERVAL_BYTES, PACED_WRITE_CHUNK_BYTES, SLOT_ALIGN, START_PAUSE_NS,
     STARTUP_QUIET_NS, SYNC_INTERVAL_BYTES, StoreInitError, StoreInitPhase, WRITE_CHUNK_BYTES,
-    format_size_human, free_space_reserve, next_chunk_step, plan_store_size,
+    format_size_human, free_space_reserve, next_chunk_step, plan_growth, plan_store_size,
     validate_existing_store,
 };
 
@@ -222,4 +222,20 @@ fn phase_details_report_progress_and_paused_state_clearly() {
     let ready = StoreInitPhase::Ready { capacity_bytes: 2 * GIB };
     assert_eq!(ready.percent(), None);
     assert_eq!(ready.detail(), "2 GB on disk");
+}
+
+#[test]
+fn an_old_store_gets_the_size_of_a_new_one() {
+    // The computer with 4 GiB from an older CranOS: a stored Windows alone needs 2.4 GiB.
+    let grown = plan_growth(4 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB);
+    assert_eq!(grown, Some(8 * GIB));
+    assert_eq!(plan_growth(8 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None);
+    assert_eq!(plan_growth(16 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None, "a person made it larger");
+    assert_eq!(plan_growth(8 * GIB - 256 * MIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None, "not worth it");
+
+    // Half of the free space, and the result does not grow again at the next start.
+    let grown = plan_growth(GIB, 7 * GIB, 100 * GIB, 64 * GIB).unwrap();
+    assert_eq!(grown, 3 * GIB);
+    assert_eq!(plan_growth(grown, 7 * GIB - (grown - GIB), 100 * GIB, 64 * GIB), None);
+    assert_eq!(plan_growth(GIB, GIB, 100 * GIB, 64 * GIB), None, "a full disk");
 }

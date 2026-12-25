@@ -3,7 +3,8 @@
 //! Creates `/vol0/cranos/snapshots.img` on first use through `storage-service` using real zero
 //! writes in 512 KiB chunks (never `OP_FALLOCATE`, which leaves unwritten ext4 extents), periodic
 //! `OP_FSYNC`, atomic `OP_RENAME` with `RENAME_NOREPLACE`, and parent-directory `OP_FSYNC`.
-//! Existing files are never modified; power cuts or full disks leave no torn store behind.
+//! It never changes an existing file. [`super::grow`] enlarges a small one. Power cuts or full disks
+//! leave no torn store behind.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -52,6 +53,7 @@ pub(super) fn reset() {
     NOTIFIED.store(false, Ordering::Release);
     UI_CHANGED.store(true, Ordering::Release);
     LAST_UI_MIB.store(u64::MAX, Ordering::Release);
+    super::grow::reset();
 }
 
 /// Returns true once whenever visible creation state or progress changed for Diagnostics/Storage.
@@ -349,7 +351,7 @@ async fn unlink_temp_best_effort() {
     .await;
 }
 
-fn map_write_status(status: i16) -> StoreInitError {
+pub(super) fn map_write_status(status: i16) -> StoreInitError {
     match status {
         STATUS_ENOSPC => StoreInitError::DiskFull,
         STATUS_EROFS => StoreInitError::ReadOnly {
@@ -357,6 +359,29 @@ fn map_write_status(status: i16) -> StoreInitError {
         },
         other => StoreInitError::IoFailed { status: other },
     }
+}
+
+/// The free space for programs and the size of the volume.
+pub(super) async fn disk_space() -> Result<(u64, u64), StoreInitError> {
+    let vol_root = format!("/{STORE_VOL}");
+    let statfs_rep = crate::storage_bridge::execute_vfs2_rpc_async(
+        STORE_VOL,
+        false,
+        OP_STATFS,
+        0,
+        0,
+        0,
+        0,
+        vol_root.as_bytes().to_vec(),
+    )
+    .await
+    .map_err(|status| StoreInitError::IoFailed { status })?;
+    if statfs_rep.status != STATUS_OK {
+        return Err(StoreInitError::IoFailed { status: statfs_rep.status });
+    }
+    let statfs = VfsStatFs::from_le_bytes(&statfs_rep.payload)
+        .ok_or(StoreInitError::IoFailed { status: -5 })?;
+    Ok((statfs.bavail.saturating_mul(statfs.bsize), statfs.blocks.saturating_mul(statfs.bsize)))
 }
 
 async fn create_store_file() -> Result<u64, StoreInitError> {
@@ -419,26 +444,7 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
     unlink_temp_best_effort().await;
 
     // 5. Measure real available free space on `vol0` before creating any directory or file.
-    let vol_root = format!("/{STORE_VOL}");
-    let statfs_rep = crate::storage_bridge::execute_vfs2_rpc_async(
-        STORE_VOL,
-        false,
-        OP_STATFS,
-        0,
-        0,
-        0,
-        0,
-        vol_root.as_bytes().to_vec(),
-    )
-    .await
-    .map_err(|status| StoreInitError::IoFailed { status })?;
-    if statfs_rep.status != STATUS_OK {
-        return Err(StoreInitError::IoFailed { status: statfs_rep.status });
-    }
-    let statfs = VfsStatFs::from_le_bytes(&statfs_rep.payload)
-        .ok_or(StoreInitError::IoFailed { status: -5 })?;
-    let total_bytes = statfs.blocks.saturating_mul(statfs.bsize);
-    let free_bytes = statfs.bavail.saturating_mul(statfs.bsize);
+    let (free_bytes, total_bytes) = disk_space().await?;
     let host_ram_bytes = crate::mem::stats().total_bytes as u64;
     let target_bytes = plan_store_size(free_bytes, total_bytes, host_ram_bytes)?;
 
@@ -566,7 +572,7 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
 }
 
 #[cfg(not(test))]
-fn guest_samples() -> Vec<GuestSample> {
+pub(super) fn guest_samples() -> Vec<GuestSample> {
     crate::live_window::running()
         .into_iter()
         .map(|g| GuestSample { id: (g.id.surface, g.id.instance), open: g.open })
@@ -574,8 +580,8 @@ fn guest_samples() -> Vec<GuestSample> {
 }
 
 #[cfg(test)]
-fn guest_samples() -> Vec<GuestSample> {
-    Vec::new()
+pub(super) fn guest_samples() -> Vec<GuestSample> {
+    crate::guest_samples()
 }
 
 #[cfg(not(test))]
@@ -589,12 +595,12 @@ fn other_guest_running() -> bool {
 }
 
 #[cfg(not(test))]
-fn file_transfer_busy() -> bool {
+pub(super) fn file_transfer_busy() -> bool {
     crate::file_ops::is_busy()
 }
 
 #[cfg(test)]
-fn file_transfer_busy() -> bool {
+pub(super) fn file_transfer_busy() -> bool {
     false
 }
 

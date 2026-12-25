@@ -120,6 +120,13 @@ pub(in crate::svm_uefi) fn save() {
     }
 }
 
+/// The store has more room now. The memory of closed programs can have pushed the copy out before.
+pub(in crate::svm_uefi) fn save_again() {
+    if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
+        copy.saved.store(false, Ordering::Relaxed);
+    }
+}
+
 /// The save reads the copy now.
 pub(super) fn is_saving() -> bool {
     save::time_left_ns(WINDOWS).is_some()

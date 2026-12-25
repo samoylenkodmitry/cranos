@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use crate::guest_memory::SLOTS;
 use crate::mp_table::MAX_VM_VCPUS;
 
-/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS = 6`).
+/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS`).
 pub const MAX_POOL_SLOTS: usize = SLOTS - 2;
 /// Maximum physical AP worker threads managed by the shared pool.
 pub const MAX_POOL_APS: usize = 32;

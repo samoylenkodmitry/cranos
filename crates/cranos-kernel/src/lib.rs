@@ -22,6 +22,7 @@ mod card_test;
 mod chunk_reader;
 mod clipboard;
 mod launcher;
+mod last_save;
 mod live_window;
 mod keyboard;
 mod local_time;
@@ -67,6 +68,7 @@ mod idt;
 mod i2c_hid;
 mod input;
 mod guest_requests;
+mod guest_room;
 mod intents;
 mod links;
 mod documents;
@@ -6365,6 +6367,11 @@ fn kernel_main(
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
                 UiAction::CloseEnded(panel) => ended_programs::close(panel),
+                UiAction::QuitClosed(name) => session_end::delete_memory(&name),
+                UiAction::OpenAgain(panel) if ended_programs::shows_programs(panel) => {
+                    ended_programs::close(panel);
+                    open_containers(&mut ui, &shared);
+                }
                 UiAction::OpenAgain(panel) => {
                     if let Err(why) = ended_programs::open_again(panel) {
                         zygote_bridge::set_notice(why);
@@ -6614,7 +6621,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared);
+        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared) | last_save::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

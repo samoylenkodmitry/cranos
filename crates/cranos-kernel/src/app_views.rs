@@ -22,6 +22,7 @@ use crate::desktop::{AppId, EDITOR_TEMPLATES, EditorUiState, InputTarget, KiwixU
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::SessionPhase;
 use crate::ui::{ChatMessage, ModelLoadProgress, SystemSummary, UiAction, UiShared};
+use crate::vm_snapshot_host::ClosedProgram;
 use crate::ui_kit::{NetworkHelp, PopUp, Shared, act, choice, edit, type_into};
 
 /// Characters of an article that one page shows.
@@ -661,6 +662,8 @@ fn model_rows(state: &Rc<ModelsState>, shared: &Shared) {
 pub struct Session {
     /// Position of its container in the catalog.
     pub index: usize,
+    /// All programs in it. "Quit" ends each of them.
+    pub name: String,
     pub surface: u64,
     /// Its home stays on the disk.
     pub saved: bool,
@@ -693,6 +696,8 @@ pub struct ContainersState {
     /// Names of the whole catalog.
     pub names: Vec<String>,
     pub sessions: Vec<Session>,
+    /// Closed programs that hold memory, because no disk has a place for it.
+    pub closed: Vec<ClosedProgram>,
     pub containers: Vec<Container>,
 }
 
@@ -736,6 +741,9 @@ pub fn ContainersView(state: ContainersState, scroll: ScrollState, shared: Share
         if !state.sessions.is_empty() {
             sessions(&state, &shared);
         }
+        if !state.closed.is_empty() {
+            closed(&state, &shared);
+        }
         if !state.free {
             Note("Close a container before you start another one.".into(), palette().label_secondary);
         }
@@ -757,17 +765,41 @@ fn sessions(state: &Rc<ContainersState>, shared: &Shared) {
             if row > 0 {
                 Separator(0.0);
             }
-            let name = st.names.get(session.index).map_or("Linux", String::as_str);
+            let name = session.name.as_str();
             let kind = if session.saved { "Saved" } else { "Temporary" };
             let (sh, session) = (Rc::clone(&sh), session.clone());
             let icon = crate::program_icons::icon(Some(session.index), name);
             ProgramRow(icon, name.into(), format!("{kind}, session {}", session.surface), move || {
                 let resume = act(&sh, UiAction::SelectGuest(session.from, session.surface));
+                let quit = act(&sh, UiAction::QuitGuest(session.surface));
+                PushButton(format!("guest:quit:{}", session.surface), "Quit".into(), ButtonKind::Normal, true, quit);
                 let tag = format!("guest:resume:{}", session.surface);
                 PushButton(tag, "Show".into(), ButtonKind::Primary, true, resume);
             });
         }
     });
+}
+
+fn closed(state: &Rc<ContainersState>, shared: &Shared) {
+    SectionTitle("Closed, but in the Memory".into());
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
+    Group(move || {
+        for (row, program) in st.closed.iter().enumerate() {
+            if row > 0 {
+                Separator(0.0);
+            }
+            let (sh, key) = (Rc::clone(&sh), program.key.clone());
+            let icon = crate::program_icons::icon(None, &program.label);
+            ProgramRow(icon, program.label.clone(), bytes_text(program.bytes), move || {
+                let quit = act(&sh, UiAction::QuitClosed(key.clone()));
+                PushButton(format!("guest:quit-closed:{row}"), "Quit".into(), ButtonKind::Normal, true, quit);
+            });
+        }
+    });
+    Note(
+        "No disk has a place for the memory of these programs. Quit gives it back. The program then starts new.".into(),
+        palette().label_secondary,
+    );
 }
 
 fn catalog(state: &Rc<ContainersState>, shared: &Shared) {

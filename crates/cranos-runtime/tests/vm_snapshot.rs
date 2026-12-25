@@ -631,17 +631,19 @@ fn a_copy_can_grow_without_the_place_of_another_program() {
 #[test]
 fn a_copy_on_the_disk_leaves_the_ram_first() {
     use cranos_runtime::vm_snapshot::{MemoryNeed::*, memory_of_closed_programs as choose};
-    assert_eq!(choose(&[], 100), Nothing);
+    assert_eq!(choose(&[], Some(100)), Nothing);
     // The oldest copy on the disk loses nothing.
-    assert_eq!(choose(&[None, Some(7), Some(0), Some(0)], 100), Take(2));
+    assert_eq!(choose(&[None, Some(7), Some(0), Some(0)], Some(100)), Take(2));
+    assert_eq!(choose(&[None, Some(0)], None), Take(1));
     // A short wait saves the only copy, also when another program has no place on the disk.
-    assert_eq!(choose(&[Some(100), Some(200)], 100), Wait);
-    assert_eq!(choose(&[None, Some(50)], 100), Wait);
-    // Nothing helps. The oldest program starts new.
-    assert_eq!(choose(&[Some(101), Some(200)], 100), Take(0));
-    assert_eq!(choose(&[None, None], 100), Take(0));
-    // A running guest cannot wait.
-    assert_eq!(choose(&[Some(1)], 0), Take(0));
+    assert_eq!(choose(&[Some(100), Some(200)], Some(100)), Wait);
+    assert_eq!(choose(&[None, Some(50)], Some(100)), Wait);
+    // A new program takes nothing from a closed one that would start new.
+    assert_eq!(choose(&[Some(101), Some(200)], Some(100)), Nothing);
+    assert_eq!(choose(&[None, None], Some(100)), Nothing);
+    // A running guest cannot wait. The oldest program starts new.
+    assert_eq!(choose(&[Some(1)], None), Take(0));
+    assert_eq!(choose(&[], None), Nothing);
 }
 
 fn rules(rows: &[(&str, bool)]) -> cranos_runtime::kept_memory::Rules {

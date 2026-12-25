@@ -574,6 +574,9 @@ impl DesktopState {
 
     pub fn show_toast_for(&mut self, msg: String, now_ns: u64, time_ns: u64) {
         self.notices.list.add_own(&msg, now_ns, crate::lock_screen::covers_desktop());
+        if crate::ended_programs::refused(&msg) {
+            return;
+        }
         self.toast_text = msg;
         self.toast_until_ns = now_ns.saturating_add(time_ns);
     }

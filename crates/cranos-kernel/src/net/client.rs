@@ -187,6 +187,7 @@ impl NetStack {
                 if slot.result.is_none()
                     && let Some(res) = parse_dns_a_record(slot.txid, dns_p)
                 {
+                    crate::boot_trace::record_dns_resolved();
                     slot.result = Some(res);
                 }
             }

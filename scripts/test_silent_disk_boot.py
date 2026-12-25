@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""A second disk gives no answer. The programs and files of the first disk must work, and nobody waits.
+
+known: the disk answers at the power-on and is silent before the storage service starts. The service must
+start without it. The disk answers again after ten seconds, then its volume opens under the running programs.
+start: the disk is silent from the power-on and answers after ten seconds. A Linux can sleep there, so
+CranOS changes nothing and tells why. After the answer it can write without a click.
+never: the disk is silent from the power-on and stays so. The files are readable and an eject works.
+
+QEMU stands still when CranOS resets the controller of a silent disk. This comes about 30 s after the
+first lost command, so each case ends its silence or its checks before. The host needs KVM with nested
+AMD SVM.
+"""
+import argparse
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+from fault_disk import FaultDisk
+from test_shared_partition_boot import FOLDER, VOLUME, Test, build
+from test_uefi_vm_boot import build_ext4_with_files
+
+SILENCE = 10
+# The start of the service with working disks takes about one second. The look at a silent disk takes two.
+READY = 8
+# The desktop waits for no disk after the power-on. Other work of the emulator needs some of this time.
+PAUSE_MS = 500
+LAUNCH = "[storage-service] launching"
+UNKNOWN = "gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers."
+
+
+class Silent(Test):
+    def silence(self, disk):
+        self.second, self.since = disk, time.monotonic()
+        disk.open.clear()
+
+    def answer(self):
+        """The disk works again, ten seconds after its last answer or later."""
+        time.sleep(max(0, self.since + SILENCE - time.monotonic()))
+        self.second.open.set()
+        print(f"  the disk answers after {time.monotonic() - self.since:.1f} s", flush=True)
+        return time.monotonic()
+
+    def took(self, what, limit, work):
+        began = time.monotonic()
+        found = work()
+        spent = time.monotonic() - began
+        print(f"  {what}: {spent:.1f} s", flush=True)
+        self.check(spent < limit, f"{what} took {spent:.1f} s")
+        return found
+
+    def state(self):
+        return self.d.get("/storage/service")["state"]
+
+    def pause(self, when):
+        reply = self.d.get("/desktop/pause")
+        print(f"  longest pause {when}: {reply['longest_us'] / 1000:.0f} ms", flush=True)
+        self.check(reply["longest_us"] < PAUSE_MS * 1000, f"the desktop stood still {when}: {reply}")
+
+    def second_volume(self, action):
+        return self.d.post("/storage/vfs", {"action": action, "path": "/vol1/other/note", "text": "x"})
+
+    def service(self):
+        """Start the service and ask for the settings in this time, as a test or a tool does."""
+        self.d.get("/desktop/pause")
+        self.d.post("/storage/service/start", {})
+        time.sleep(1)
+        self.took("the settings of a computer with a silent disk", 4, lambda: self.d.get("/config"))
+        self.took("the start of the service", READY,
+                  lambda: self.wait("service", 60, lambda: self.state() == "ready"))
+        self.pause("at the start of the service")
+
+
+def known(test, disk):
+    test.stores = True
+    test.boot(volumes=[disk.uri])
+    if test.state() != "stopped":
+        test.eject()
+    starts = test.text().count(LAUNCH)
+    test.silence(disk)
+    test.service()
+    test.check(test.vfs("write", "note").get("ok"), "the first disk is not writable")
+    test.check("error" in test.took("a write to the silent disk", 1, lambda: test.second_volume("write")),
+               "a write to the silent disk works")
+    folder = test.start(FOLDER)
+    test.check("gives no answer. Its volumes open as soon as it answers." in test.text(), "no message")
+    at = test.answer()
+    if test.old_storage:
+        time.sleep(5)
+        test.check("error" in test.second_volume("write"), "an older service opened the late volume")
+        return test.close(folder)
+    test.wait("late volume", 20, lambda: "vol1 is open, its disk answers again" in test.text())
+    print(f"  its volume opens {time.monotonic() - at:.1f} s later", flush=True)
+    for action in ("write", "read"):
+        reply = test.second_volume(action)
+        test.check(reply.get("ok"), f"{action} on the late volume: {reply}")
+    test.pause("in the rest of the silence")
+    test.check(test.text().count(LAUNCH) == starts + 1, "the service started again under a program")
+    test.close(folder)
+    test.use(FOLDER, continues=True)
+
+
+def from_start(test, disk):
+    test.stores = False
+    log = test.tmp / "serial.log"
+    log.unlink(missing_ok=True)
+
+    def wait_for_loader():
+        # The firmware reads each disk before.
+        while not log.exists() or "[cranos-boot]" not in log.read_text(errors="replace"):
+            time.sleep(0.005)
+        test.silence(disk)
+
+    threading.Thread(target=wait_for_loader, daemon=True).start()
+    test.boot(volumes=[disk.uri])
+    print(f"  the network answers {time.monotonic() - test.since:.1f} s after the last answer of the disk", flush=True)
+    test.service()
+    test.check(UNKNOWN in test.text(), "no message")
+    test.check("Linux is asleep" not in test.text(), "CranOS says that a Linux sleeps")
+    test.check("error" in test.vfs("write", "note"), "CranOS writes, and a Linux can sleep on the silent disk")
+    test.check(test.vfs("stat", "cranos").get("ok"), "the first disk is not readable")
+
+
+def start(test, disk):
+    from_start(test, disk)
+    test.start(FOLDER, works=False)
+    at = test.answer()
+    test.wait("writable disk", 30, lambda: test.state() == "ready" and test.vfs("write", "note").get("ok"))
+    print(f"  CranOS writes {time.monotonic() - at:.1f} s later", flush=True)
+    test.wait("late volume", 10, lambda: test.second_volume("write").get("ok"))
+    for label in (FOLDER, VOLUME):
+        test.use(label)
+    test.pause("until the end")
+
+
+def never(test, disk):
+    from_start(test, disk)
+    test.check(test.took("the eject", 5, test.eject).get("ok"), "no eject with a silent disk")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option in ("efi", "app-kernel", "storage-kernel"):
+        parser.add_argument("--" + option, required=True, type=Path)
+    cases = {"known": known, "start": start, "never": never}
+    parser.add_argument("--case", choices=cases, help="run only one case")
+    parser.add_argument("--old-storage", type=Path, help="an earlier STORAGE.CPO. It opens no volume after its start")
+    parser.add_argument("--capture", type=Path)
+    parser.add_argument("--work", type=Path, help="folder for the temporary disks")
+    args = parser.parse_args()
+    args.without_store = False
+    faults = []
+    for name in [args.case] if args.case else cases:
+        print(f"case {name}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="cranos-silent-disk-", dir=args.work) as directory:
+            tmp = Path(directory)
+            build(tmp, args)
+            build_ext4_with_files(tmp / "second.img", {"cranos_root/other/file": tmp / "LINUX.CFG"})
+            disk = FaultDisk(tmp / "second.img", tmp / "second")
+            test = Silent(tmp, args.capture and args.capture / name, True, False)
+            test.old_storage = args.old_storage
+            try:
+                cases[name](test, disk)
+                if name != "never":
+                    test.check(test.eject().get("ok"), "no eject")
+            except AssertionError as fault:
+                test.check(False, f"{fault}"[:1500])
+            finally:
+                disk.open.set()
+                if test.qemu.poll() is None:
+                    test.lose_power()
+                disk.close()
+            faults += [f"{name}: {fault}" for fault in test.faults]
+    assert not faults, "\n" + "\n".join(faults)
+    print("PASS a silent disk stops neither the desktop nor the other disks")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

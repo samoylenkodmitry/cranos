@@ -152,13 +152,13 @@ def lock_and_open(d):
     d.opened()
     # The window is at its old place.
     assert d.controls(tag="lock:change") == before
-    for name in "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT":
+    for name in "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "STORE.KEY", "STORE.BAK":
         for path in f"/esp/read?path=/esp/EFI/cranos/{name}", f"/fs?path=/esp/EFI/cranos/{name}":
             try:
                 text = d.client.get(path)[0]
             except HTTPError:
                 continue
-            assert b"CRN" not in text, (path, text)
+            assert b"CRN" not in text and b"CRANKEY" not in text, (path, text)
     # A message of the desktop stays behind the lock screen. It can hold private text.
     message = dict(action="snap", app="system", zone="left")
     d.post("/desktop", message)
@@ -313,10 +313,10 @@ def main():
         args.capture.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(16)
 
-    def boot(tmp, image, token, exercise):
+    def boot(tmp, image, token, exercise, cpus=2):
         # The socket of the last run is in the way.
         qmp = tmp / f"lock-{secrets.token_hex(4)}.qmp"
-        probe(tmp, image, virtual_clock=True, fast_forward_idle=False, no_vnc=True,
+        probe(tmp, image, cpus=cpus, virtual_clock=True, fast_forward_idle=False, no_vnc=True,
               extra_devices=("-device", "qemu-xhci,id=xhci", "-device", "usb-mouse,bus=xhci.0",
                              "-qmp", f"unix:{qmp},server=on,wait=off"),
               exercise=lambda port: exercise(Person(CranosClient("127.0.0.1", port, token=token), args.capture, qmp)))
@@ -337,7 +337,7 @@ def main():
         image = image_with(tmp, "own", token)
         boot(tmp, image, token, lambda d: (set_password(d), lock_and_open(d)))
         boot(tmp, image, token, guess)
-        boot(tmp, image, token, lambda d: open_after_wait(d, tmp / "serial.log"))
+        boot(tmp, image, token, lambda d: open_after_wait(d, tmp / "serial.log"), cpus=1)
         good = key_file(PASSWORD)
         broken = bytearray(good)
         broken[20] ^= 1

@@ -141,6 +141,8 @@ def unlock(computer: Computer) -> None:
     while computer.person.client.post_json("/input", dict(type="mouse", x=5, y=5))[0] == 423:
         assert time.monotonic() < end, "the password does not open the desktop"
         time.sleep(0.2)
+    # The desktop opens a moment before the key is there. A start by hand does not wait for it.
+    computer.wait_for_log("the password gave a key after", 30)
 
 
 def exercise(computer: Computer) -> None:

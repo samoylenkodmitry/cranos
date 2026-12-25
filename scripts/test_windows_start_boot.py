@@ -222,7 +222,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     reply = guest.call("/vm/uefi/launch_app", {
         "exe": PROGRAM, "label": "Editor", "disk": f"disk:{disk}", "network": "agent"})
     assert reply.get("ok"), reply
-    stored, told = 0.0, 0.0
+    stored, told, steps = 0.0, 0.0, {}
     while True:
         state = guest.call("/vm/uefi/status")
         agent, now = state["win_agent"], time.monotonic() - guest.begin
@@ -230,6 +230,10 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
             stored = stored or now
         else:
             assert state["windows"] in ("nothing", "prepares"), state["windows"]
+        if state["started_from"] == "copy":
+            for step in ("connected", "launches_sent", "launches_succeeded", "mapped_windows", "frames_decoded"):
+                if agent[step]:
+                    steps.setdefault(step, now)
         if state["started_from"] == "copy" and agent["mapped_windows"] and agent["frames_decoded"]:
             break
         assert not agent["launches_failed"], f"Windows did not start the program: {agent['last_launch_error']!r}"
@@ -247,6 +251,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
         f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
+    say("steps after the click: " + ", ".join(f"{step} {at:.2f} s" for step, at in steps.items()))
     if state["elapsed_ms"]:
         rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
         say(f"the processor of Windows worked {100 - rests:.0f} % of {state['elapsed_ms'] / 1000:.1f} s, "

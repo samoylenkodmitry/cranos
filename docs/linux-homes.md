@@ -75,6 +75,16 @@ A folder home shows the changes as normal files in Files. Overlayfs needs two ma
 
 A copy of a home folder on another computer has only the changes. It needs the same image there.
 
+### Way back to an older CranOS
+
+This part is only for a return to a CranOS from before this layer (#582). Such a version gives the folder of the home to Wine without the image.
+
+- **Home that Wine filled itself**: The program starts. The files and the registry of the person stay.
+- **Home that was first used with the layer**: Each file of the person stays, but the program does not start. The home holds only the changes, and it has the version of Wine from the image. Wine then believes that its folder is complete. The program starts again after a return to a version with the layer.
+- **Way out by hand**: Close the program. Choose Show Hidden Files in Files. Delete `prefix/.update-timestamp` and the folder `prefix/dosdevices` in this home. Wine fills the rest itself in the next start. The files and the registry of the person stay.
+- **Files of the image**: The home does not show the files that only the image has.
+- **Name of a deleted file of the image**: A program cannot save a file with this name, because the link of the mark is there. A person can delete the link in Files. The file of the image then comes back in a version with the layer.
+
 The [host test](../scripts/linux_app/test_vfs_layers.c) mounts the overlay of Linux on the folder service. The [boot test](../scripts/test_prepared_home_boot.py) runs the same steps in a guest. With `--wine` it starts Wine Notepad in a new home, in a home that Wine filled itself and after an update of the image.
 
 ## Single-vCPU X11 startup

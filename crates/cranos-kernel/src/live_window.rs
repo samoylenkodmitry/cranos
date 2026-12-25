@@ -21,7 +21,7 @@ use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CLOSE, CTL, Channel, FOCUS, MOTION, RESIZE, SHOW, WHEEL};
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, CroppedFrame, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_HAS_FRAME, MetaResultV2, PLACE,
@@ -348,7 +348,7 @@ pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
             activate_v2_dock_task(host_id);
             false
         }
-        None => focus_surface(id.surface),
+        None => show_program(id, &[launch_id]),
     }
 }
 
@@ -647,6 +647,9 @@ struct Window {
     inbox_supported: bool,
     live_grants_supported: bool,
     active_windows: u32,
+    /// The program in front of the picture that the programs of the guest share, see
+    /// [`crate::zygote_bridge::launches_of`]. 0: the guest does not tell it.
+    front_launch: u32,
     pending_move_drag: bool,
     meta_dirty: bool,
     shared_title: Option<String>,
@@ -1254,8 +1257,10 @@ pub struct CommonGuest {
     pub label: String,
     /// Entry of the Linux catalog.
     pub entry: Option<usize>,
-    /// The common window shows this guest.
+    /// The common window shows this guest with this program in front, or nobody knows which one is in front.
     pub shown: bool,
+    /// A second click in the dock hides the window. CranOS must know that this program is in front.
+    pub hides: bool,
 }
 
 /// Programs that use the common window, the guest in front last. A guest leaves the list when a
@@ -1266,26 +1271,34 @@ pub fn common_guests() -> Vec<CommonGuest> {
         let slot = windows();
         let shown = slot.shown_guest().map(|w| w.channel.id);
         slot.commons()
-            .map(|w| CommonGuest {
-                binding: w.channel.id,
-                launch: None,
-                label: w.label(&catalog),
-                entry: w.app,
-                shown: shown == Some(w.channel.id),
+            .map(|w| {
+                let guest = CommonGuest {
+                    binding: w.channel.id,
+                    launch: None,
+                    label: w.label(&catalog),
+                    entry: w.app,
+                    shown: shown == Some(w.channel.id),
+                    hides: true,
+                };
+                (guest, w.front_launch)
             })
             .collect()
     };
     let mut programs = Vec::new();
-    for guest in guests {
+    for (guest, front) in guests {
         let members = crate::zygote_bridge::programs_of(&catalog, guest.binding);
         if members.is_empty() {
             programs.push(guest);
             continue;
         }
+        let front = members.iter().map(|member| member.0).find(|&launch| launch == front);
+        let hides = front.is_some() || members.len() == 1;
         programs.extend(members.into_iter().map(|(launch, label, entry)| CommonGuest {
             launch: Some(launch),
             label,
             entry,
+            shown: guest.shown && front.is_none_or(|front| front == launch),
+            hides,
             ..guest.clone()
         }));
     }
@@ -1296,12 +1309,15 @@ pub fn common_guests() -> Vec<CommonGuest> {
 /// containers.
 pub fn common_window_name() -> Option<String> {
     let catalog = catalog();
-    let (binding, label) = {
+    let (binding, label, front) = {
         let slot = windows();
         let shown = slot.shown_guest()?;
-        (shown.channel.id, shown.label(&catalog))
+        (shown.channel.id, shown.label(&catalog), shown.front_launch)
     };
     let programs = crate::zygote_bridge::programs_of(&catalog, binding);
+    if let Some(program) = programs.iter().find(|program| program.0 == front) {
+        return Some(program.1.clone());
+    }
     let names: Vec<String> = programs.into_iter().map(|program| program.1).collect();
     Some(if names.is_empty() { label } else { names.join(", ") })
 }
@@ -2951,13 +2967,18 @@ fn GuestPicture(hid: HostWindowId, bitmap: Option<ImageBitmap>) {
     );
 }
 
-/// Updates the number of windows and the interactive move requests from `wl_headless` / `x11`.
-pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
+/// Updates the number of windows, the program in front and the interactive move requests from `wl_headless` /
+/// `x11`.
+pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_launch: u32) {
     let mut slot = windows();
     if let Some(w) = slot.find(id) {
         let wins = active_windows.max(1);
         if w.active_windows != wins {
             w.active_windows = wins;
+            w.meta_dirty = true;
+        }
+        if w.front_launch != front_launch {
+            w.front_launch = front_launch;
             w.meta_dirty = true;
         }
         if (flags & SURFACE_META_START_MOVE) != 0 {
@@ -3358,6 +3379,34 @@ pub fn focus_surface(target_surface: u64) -> bool {
     true
 }
 
+/// Brings a program that runs to the front: its own window, or its window in the picture that the programs of
+/// a guest share. `launches` has the numbers of the program in a shared guest, see
+/// [`crate::zygote_bridge::launches_of`]. The last one with a window wins. Each control for a running program
+/// calls this function.
+pub fn show_program(binding: Binding, launches: &[u32]) -> bool {
+    if !focus_live_surface(binding) {
+        return false;
+    }
+    for &launch in launches {
+        if let Some(window) = front_window(binding, Some(launch)) {
+            let _ = activate_v2_dock_task(window);
+            continue;
+        }
+        show_in_guest(binding, launch);
+    }
+    true
+}
+
+/// Asks a guest to bring one of its programs to the front of the picture that they share.
+pub fn show_in_guest(binding: Binding, launch: u32) {
+    // The process is not known before the program starts. Its first window comes to the front itself.
+    let Some(process) = crate::zygote_bridge::process_of(binding, launch) else { return };
+    if let Some(w) = windows().find(binding) {
+        w.channel.push(binding, SHOW, process, launch, cpu::now_nanos());
+    }
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
 /// Shows the guest of this surface. See [`focus_live_surface`].
 pub fn focus_session(surface: u64) -> bool {
     let binding = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
@@ -3715,6 +3764,7 @@ impl Lease {
             inbox_supported: false,
             live_grants_supported: false,
             active_windows: 1,
+            front_launch: 0,
             pending_move_drag: false,
             meta_dirty: false,
             shared_title,

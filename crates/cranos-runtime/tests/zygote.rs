@@ -345,7 +345,7 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     // The person opens a program of the copy. The guest gets no command.
     let mut table = fresh();
     assert_eq!(launch(&mut table, "two", ""), 1);
-    table.continue_from(&saved, 9, false);
+    assert_eq!(table.continue_from(&saved, 9, false), Some(2), "it can be behind the other one");
     assert!(table.ready && !table.has_pending_commands());
     assert_eq!(table.active_app_count(), 2);
     assert!(table.apps().iter().all(|app| app.surface_id == 9));
@@ -364,12 +364,21 @@ fn a_shared_guest_continues_with_its_programs_and_starts_the_new_ones() {
     assert_eq!(launch(&mut table, "three", ""), 1);
     assert_eq!(launch(&mut table, "one", "/grants/a.txt"), 2);
     assert_eq!(launch(&mut table, "one", ""), 3);
-    table.continue_from(&saved, 9, false);
+    assert_eq!(table.continue_from(&saved, 9, false), Some(1));
     let spawned = spawns(&mut table);
     assert_eq!(spawned, [(3, "three".into(), String::new()), (4, "one".into(), "/grants/a.txt".into())]);
     assert_eq!(table.active_app_count(), 4);
 
     // An order for a waiting launch follows it to its new number. It never reaches a program of the copy.
+    let mut table = fresh();
+    launch(&mut table, "one", "");
+    launch(&mut table, "three", "");
+    assert_eq!(table.clone().continue_from(&saved, 9, false), None, "a new program comes to the front itself");
+
+    let mut table = fresh();
+    launch(&mut table, "one", "/grants/a.txt");
+    assert_eq!(table.continue_from(&saved, 9, false), Some(1), "it opens the file in its old window");
+
     let mut table = fresh();
     launch(&mut table, "three", "");
     table.enqueue_kill(1).unwrap();

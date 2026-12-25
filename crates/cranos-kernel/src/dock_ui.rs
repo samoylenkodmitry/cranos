@@ -85,7 +85,7 @@ impl Program {
             Self::Builtin(id) => UiAction::open(*id),
             Self::Installer => UiAction::OpenAppInstaller,
             Self::Linux { index, .. } => UiAction::OpenOrResumeContainer(*index),
-            Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, dock: false },
+            Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false },
         }
     }
 }
@@ -259,7 +259,7 @@ fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Pr
     };
     let click = plan.guests_of(program).last().map_or_else(
         || program.open(),
-        |guest| UiAction::ShowGuest { binding: guest.binding, dock: true },
+        |guest| UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: true },
     );
     DockItem {
         tag: format!("dock:{}", program.name()),
@@ -553,7 +553,7 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
     let guests = program.as_ref().map_or_else(Vec::new, |program| plan.guests_of(program));
     let common = d.windows[AppId::Guest.index()];
     for guest in &guests {
-        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         items.push(
             Command::new(guest.label.clone(), act(shared, show))
                 .tag(format!("item:{}", guest_tag(guest)))

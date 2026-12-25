@@ -186,8 +186,11 @@ pub(crate) fn continue_from(binding: Binding, saved: &SavedGroup, prepared: bool
     let mut groups = GROUPS.lock();
     let group = groups.iter_mut().find(|g| g.binding == binding)?;
     let before = group.table.clone();
-    group.table.continue_from(saved, binding.surface, prepared);
+    let shown = group.table.continue_from(saved, binding.surface, prepared);
     drop(groups);
+    if let Some(launch) = shown {
+        crate::live_window::show_in_guest(binding, launch);
+    }
     CHANGED.store(true, Ordering::Relaxed);
     Some(before)
 }
@@ -292,6 +295,24 @@ pub fn is_member_running(entry: &Entry) -> bool {
             && entry.image() == g.table.image
             && g.table.is_running(entry.program())
     })
+}
+
+/// The launches of a program that runs in the shared guest `binding`, the oldest one last. A file for a running
+/// program starts its command once more, and this process has no window of its own.
+pub fn launches_of(binding: Binding, program: &str) -> Vec<u32> {
+    let guard = GROUPS.lock();
+    let Some(group) = guard.iter().find(|g| g.binding == binding) else { return Vec::new() };
+    let own = group.table.active_apps().filter(|app| app.program == program).map(|app| app.app_id);
+    let mut launches: Vec<u32> = own.collect();
+    launches.sort_unstable_by(|a, b| b.cmp(a));
+    launches
+}
+
+/// The first process of a launch in the shared guest `binding`.
+pub fn process_of(binding: Binding, launch: u32) -> Option<u32> {
+    let guard = GROUPS.lock();
+    let group = guard.iter().find(|g| g.binding == binding)?;
+    group.table.active_apps().find(|app| app.app_id == launch).map(|app| app.guest_pid).filter(|&pid| pid != 0)
 }
 
 /// Returns the host of the saved home of `entry`, also while it starts, and if the program of

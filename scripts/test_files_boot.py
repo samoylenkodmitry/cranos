@@ -164,7 +164,7 @@ def exercise(port, screen_port, capture):
     d.screen("files-key-menu")
     left = min(c["x"] for tag, c in shown().items() if tag.startswith("files:always:"))
     top = min(c["y"] for tag, c in shown().items() if tag.startswith("files:always:"))
-    assert abs(left - ring["x"]) < 60 and 0 < top - ring["y"] < 200, (ring, left, top)
+    assert abs(left - ring[1]) < 60 and 0 < top - ring[2] < 200, (ring, left, top)
     key("Escape")
     wait(lambda: not any(tag.startswith("files:always:") for tag in shown()), "Escape does not close the menu")
     # A click after the key opens the menu at the pointer again.

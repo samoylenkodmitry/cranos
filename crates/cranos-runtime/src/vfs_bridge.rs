@@ -100,13 +100,25 @@ pub const FLAG_WRITABLE: u32 = 1 << 2;
 /// change this home. The guest can then keep its writes for a moment, as it does for a disk.
 pub const FLAG_ONE_WRITER: u32 = 1 << 3;
 
-/// Tells if one of two folders holds the other one. Each folder holds itself.
-pub fn folders_meet(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+/// A place on a volume that a running guest can use.
+#[derive(Clone, Copy, Debug)]
+pub struct UsedPlace<'a> {
+    pub vol: &'a str,
+    pub path: &'a str,
+    pub writable: bool,
+    /// The guest of the home has this place too, in another folder.
+    pub own: bool,
+}
+
+/// Tells if a guest is the only one that can change its home. `others` has the places of all running guests
+/// without the home itself. A second folder of the same guest does not see writes that wait in the first one.
+pub fn has_one_writer<'a>(vol: &str, home: &str, others: impl IntoIterator<Item = UsedPlace<'a>>) -> bool {
     let holds = |outer: &str, inner: &str| {
-        inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        inner.strip_prefix(outer.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    holds(a, b) || holds(b, a)
+    !others.into_iter().any(|place| {
+        place.vol == vol && (place.writable || place.own) && (holds(place.path, home) || holds(home, place.path))
+    })
 }
 
 /// Access mode for a configured container host mount (`+mount=<alias>=<host_path>:<mode>`).

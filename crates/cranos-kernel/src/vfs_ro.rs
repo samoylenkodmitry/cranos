@@ -24,7 +24,7 @@ use cranos_runtime::vfs_bridge::{
     MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ, OP_RENAME,
     OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
     STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
-    STATUS_OK, ScopedAccess, ScopedVfsTarget, folders_meet,
+    STATUS_OK, ScopedAccess, ScopedVfsTarget, UsedPlace, has_one_writer,
     ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
@@ -263,14 +263,19 @@ fn paths_of(sessions: &[SessionLease]) -> impl Iterator<Item = GuestPath> + '_ {
 fn is_only_writer(sessions: &[SessionLease], id: Binding) -> bool {
     let home = sessions.iter().find(|s| s.id == id).and_then(|s| s.dir_home.as_ref()?.service_path());
     let Some((vol, path)) = home else { return false };
-    let mut own = 0;
-    let shared = paths_of(sessions).any(|p| {
-        let same = p.vol == vol && (p.writable || p.id == id) && folders_meet(&p.path, &path);
-        // The home itself is in this list once.
-        own += u32::from(same && p.id == id && p.path == path);
-        same && (p.id != id || p.path != path || own > 1)
-    });
-    !shared
+    let mut others = Vec::new();
+    for session in sessions {
+        let own = session.id == id;
+        // The home is the first place of its guest.
+        let places = paths_of(core::slice::from_ref(session)).skip(usize::from(own));
+        others.extend(places.map(|place| (own, place)));
+    }
+    let others = others.iter();
+    has_one_writer(
+        &vol,
+        &path,
+        others.map(|(own, p)| UsedPlace { vol: &p.vol, path: &p.path, writable: p.writable, own: *own }),
+    )
 }
 
 /// Returns `true` when a running guest works with this hidden file.

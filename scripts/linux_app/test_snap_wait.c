@@ -13,6 +13,9 @@ static pid_t late_waitpid(pid_t pid, int *status, int options) {
 }
 #define waitpid(pid, status, options) late_waitpid(pid, status, options)
 #define main cranos_snap_wait_main
+#define CRANOS_MEMINFO_PATH "/tmp/meminfo"
+#define CRANOS_STAT_REFRESH_PATH "/tmp/none/stat_refresh"
+#define FILES_WAIT_MS 100
 #include "cranos_snap_wait.c"
 #undef main
 #undef waitpid
@@ -261,6 +264,18 @@ static int tests(void) {
     run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 1 << 30);
     check_card_stayed();
     assert(!g_seen->copied && !g_seen->shown && g_seen->reason == SNAP_CANNOT_GRAPHICS);
+    /* A disk does not take the last writes. The program keeps them and goes on. */
+    put("/tmp/meminfo", "MemTotal: 1024 kB\nDirty: 0 kB\nWriteback: 4 kB\nWritebackTmp: 0 kB\n");
+    assert(unsent_kib() == 4);
+    run(0, 1, 2, NEW_DESKTOP);
+    assert(g_seen->went_on && !g_seen->copied && g_seen->reason == SNAP_CANNOT_GRAPHICS);
+    assert(g_seen->attached && has_text("/sys/bus/virtio/drivers/virtio_gpu/bind"));
+    run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 0);
+    check_card_stayed();
+    assert(!g_seen->copied && g_seen->reason == SNAP_CANNOT_GRAPHICS);
+    put("/tmp/meminfo", "MemTotal: 1024 kB\nDirty: 0 kB\nWriteback: 0 kB\nWritebackTmp: 0 kB\n");
+    run(0, 1, 2, NEW_DESKTOP);
+    assert(g_seen->copied && !g_seen->reason);
     puts("test_snap_wait: a program goes on when CranOS cannot keep its memory");
     puts("test_snap_wait: a program that holds the card stops and wakes with it");
     return 0;

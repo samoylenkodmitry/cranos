@@ -3,8 +3,8 @@ use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
     MountMode, OP_FALLOCATE, OP_FSYNC, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
     STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
-    STAT_CAN_SAVE, STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
-    VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,
+    STAT_CAN_SAVE, STATUS_OK, ScopedVfsTarget, ServicePath, UsedPlace, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
+    VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply, has_one_writer,
     join_host_subpath, map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
     resolve_scoped_path, resolve_scoped_rename, sanitize_grant_display_name, unpack_readdir_page,
 };
@@ -569,4 +569,22 @@ fn a_shared_boot_volume_keeps_the_http_token() {
     assert_eq!(map_guest_vfs_path("/esp0/EFI/cranos/token"), Err(STATUS_EACCES));
     let path = ContainerMount { alias: "t".into(), host_path: "/esp/EFI/cranos/token".into(), mode: MountMode::ReadOnly };
     assert!(path.validate().is_err());
+}
+
+#[test]
+fn a_home_has_one_writer_until_something_else_can_change_it() {
+    let one = |vol, path, writable, own| has_one_writer("vol0:", "/homes/a", [UsedPlace { vol, path, writable, own }]);
+    assert!(has_one_writer("vol0:", "/homes/a", []));
+    // Another place, or the same path on another volume.
+    assert!(one("vol0:", "/homes/ab", true, false) && one("vol0:", "/homes", false, false));
+    assert!(one("vol1:", "/homes/a", true, false) && one("vol0:", "/documents", true, true));
+    // Another guest can change the home, a file in it or the folder above it.
+    for path in ["/homes/a", "/homes/a/", "/homes/a/letter.txt", "/homes", "/"] {
+        assert!(!one("vol0:", path, true, false), "{path}");
+        // A second folder of the same guest does not see the writes of the first one.
+        assert!(!one("vol0:", path, false, true), "{path}");
+    }
+    let far = UsedPlace { vol: "vol0:", path: "/documents", writable: true, own: true };
+    let near = UsedPlace { vol: "vol0:", path: "/homes/a/x", writable: true, own: false };
+    assert!(!has_one_writer("vol0:", "/homes/a", [far, near]));
 }

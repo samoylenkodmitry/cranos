@@ -1367,6 +1367,14 @@ int main(void) {
     mount("sysfs", "/sys", "sysfs", 0, "");
     mount("devtmpfs", "/dev", "devtmpfs", 0, "");
 
+    /* An app guest keeps a write for 1.5 s at the longest. Linux looks at old writes each 5 s. With 30 s for
+     * the age here, a power cut could take more than the 35 s of a normal Linux. */
+    int age = open("/proc/sys/vm/dirty_expire_centisecs", O_WRONLY | O_CLOEXEC);
+    if (age >= 0) {
+        if (write(age, "2800\n", 5) != 5) perror("[storage-svc] dirty_expire_centisecs");
+        close(age);
+    }
+
     char report[2048];
     mount_all_leased_partitions(report, sizeof(report));
 

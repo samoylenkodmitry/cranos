@@ -37,6 +37,7 @@ mod container_mount_policy;
 mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;
+mod cpu_topology_policy;
 mod cranpose_host;
 mod cranpose_platform;
 pub mod cranpose_services_host;

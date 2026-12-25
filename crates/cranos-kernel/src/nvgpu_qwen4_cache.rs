@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use cranos_llm::{GgmlType, Qwen4ExpModel};
 use cranos_runtime::vram_layout::{PartClass, divide_parts};
 
+use crate::cpu;
 use crate::kprintln;
 use crate::nvgpu_exec::ComputeState;
 
@@ -142,10 +143,25 @@ pub struct ExpertVramCache {
     pub last_ce_sem: u32,
 }
 
-impl ExpertVramCache {
-    /// Allocates all remaining free VRAM (minus `headroom_mib`) as typed zero-waste expert buckets,
-    /// maps the host GGUF RAM arena read-only for zero-copy CE DMA, and pre-warms initial slots.
-    pub fn build(
+enum CacheBuildPhase {
+    AllocShared { bi: usize, allocated: usize, total_slots: usize, total_bytes: u64 },
+    Prewarm { bi: usize, si: usize, eid: usize, li: usize, pending_sem: Option<u32> },
+    WaitTail { sem: u32 },
+    Done,
+}
+
+/// Incremental builder for [`ExpertVramCache`]: allocates shared-card slabs one step at a time
+/// and pre-warms cached expert slots with non-blocking async Copy Engine DMA batches.
+pub struct ExpertCacheBuildJob {
+    cache: Option<ExpertVramCache>,
+    slot_counts: Vec<usize>,
+    n_exp: usize,
+    init_copies: Vec<(u64, u64, usize)>,
+    phase: CacheBuildPhase,
+}
+
+impl ExpertCacheBuildJob {
+    pub fn start(
         st: &mut ComputeState,
         model: &Qwen4ExpModel<'_>,
         headroom_mib: u64,
@@ -216,53 +232,28 @@ impl ExpertVramCache {
         let budget_bytes = free_mib.saturating_sub(eff_headroom) << 20;
         let mut total_slots = 0usize;
         let mut total_bytes = 0u64;
+        let mut slot_counts = Vec::new();
+        let mut phase = CacheBuildPhase::Prewarm {
+            bi: 0,
+            si: 0,
+            eid: 0,
+            li: 0,
+            pending_sem: None,
+        };
 
         if supported_layers > 0 && budget_bytes >= (8 << 20) {
             let classes: Vec<PartClass> = buckets
                 .iter()
                 .map(|b| PartClass { parts: b.layers.len() * model.config.n_experts, part_bytes: b.stride })
                 .collect();
-            let slot_counts = divide_parts(budget_bytes, &classes);
+            slot_counts = divide_parts(budget_bytes, &classes);
             if st.is_shared_card() {
-                for (bi, b) in buckets.iter_mut().enumerate() {
-                    let want = slot_counts[bi];
-                    if want == 0 {
-                        continue;
-                    }
-                    let per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
-                    b.slots_per_slab = per_slab;
-                    b.max_slots = want;
-                    let mut allocated = 0usize;
-                    while allocated < want {
-                        let chunk_slots = (want - allocated).min(per_slab);
-                        let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
-                        let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-                        let Ok((va, card_id)) = st.alloc_vram_slab(slab_bytes, 2 << 20) else {
-                            break;
-                        };
-                        if b.slabs.is_empty() {
-                            b.base_va = va;
-                        }
-                        b.slabs.push(CacheSlab {
-                            va,
-                            card_id,
-                            slot_start: allocated,
-                        });
-                        allocated += chunk_slots;
-                        total_bytes += slab_bytes;
-                    }
-                    b.slots = vec![
-                        SlotEntry {
-                            layer: u8::MAX,
-                            eid: 0,
-                            ready_sem: 0,
-                            last_step: 0,
-                        };
-                        allocated
-                    ];
-                    b.in_use = allocated;
-                    total_slots += allocated;
-                }
+                phase = CacheBuildPhase::AllocShared {
+                    bi: 0,
+                    allocated: 0,
+                    total_slots: 0,
+                    total_bytes: 0,
+                };
             } else {
                 let used: u64 = slot_counts.iter().zip(&buckets).map(|(&n, b)| n as u64 * b.stride as u64).sum();
                 if used > 0 {
@@ -303,7 +294,6 @@ impl ExpertVramCache {
             }
         }
 
-        // Resolve direct GPU VAs into the mapped RAM Model Arena for zero-copy CE promotion.
         let mut ram_gate_va = [0u64; MAX_LAYERS];
         let mut ram_up_va = [0u64; MAX_LAYERS];
         let mut ram_down_va = [0u64; MAX_LAYERS];
@@ -322,7 +312,7 @@ impl ExpertVramCache {
             ram_down_va[il] = resolve(l.ffn_down_exps.data);
         }
 
-        let mut cache = Self {
+        let cache = ExpertVramCache {
             buckets,
             layer_bucket,
             slot_of: [[INVALID_SLOT; MAX_EXPERTS]; MAX_LAYERS],
@@ -347,81 +337,244 @@ impl ExpertVramCache {
             last_ce_sem: 0,
         };
 
-        // Pre-warm evenly across all supported layers using fast async CE DMA batches!
-        let mut init_copies: Vec<(u64, u64, usize)> = Vec::with_capacity(64);
-        let n_exp = model.config.n_experts.min(MAX_EXPERTS);
-        for bi in 0..cache.buckets.len() {
-            let n_slots = cache.buckets[bi].slots.len();
-            let n_lay = cache.buckets[bi].layers.len();
-            if n_slots == 0 || n_lay == 0 {
-                continue;
-            }
-            let gb = cache.buckets[bi].g_bytes;
-            let ub = cache.buckets[bi].u_bytes;
-            let db = cache.buckets[bi].d_bytes;
-            let u_off = cache.buckets[bi].u_off;
-            let d_off = cache.buckets[bi].d_off;
-            let mut si = 0usize;
-            for eid in 0..n_exp {
-                if si >= n_slots {
-                    break;
-                }
-                for li in 0..n_lay {
-                    if si >= n_slots {
-                        break;
-                    }
-                    let il = cache.buckets[bi].layers[li];
-                    let dst = cache.buckets[bi].slot_va(si);
-                    let sg = cache.ram_gate_va[il];
-                    let su = cache.ram_up_va[il];
-                    let sd = cache.ram_down_va[il];
-                    if sg != 0 && su != 0 && sd != 0 {
-                        init_copies.push((dst, sg + (eid as u64) * (gb as u64), gb));
-                        init_copies.push((dst + u_off as u64, su + (eid as u64) * (ub as u64), ub));
-                        init_copies.push((dst + d_off as u64, sd + (eid as u64) * (db as u64), db));
-                        if init_copies.len() >= 48 {
-                            let sem = st.dma_copy_batch_async(&init_copies)?;
-                            cache.last_ce_sem = sem;
-                            init_copies.clear();
-                            st.wait_copy_sem(sem, 4000, "q4_cache_warm")?;
-                        }
-                    } else {
-                        let l = &model.layers[il];
-                        st.upload_bytes_to_vram(dst, l.ffn_gate_exps.expert_slice(eid))?;
-                        st.upload_bytes_to_vram(dst + u_off as u64, l.ffn_up_exps.expert_slice(eid))?;
-                        st.upload_bytes_to_vram(dst + d_off as u64, l.ffn_down_exps.expert_slice(eid))?;
-                    }
-                    cache.buckets[bi].slots[si] = SlotEntry {
-                        layer: il as u8,
-                        eid: eid as u16,
-                        ready_sem: 0,
-                        last_step: 0,
-                    };
-                    cache.slot_of[il][eid] = si as i16;
-                    si += 1;
-                }
-            }
-        }
-        if !init_copies.is_empty() {
-            let sem = st.dma_copy_batch_async(&init_copies)?;
-            cache.last_ce_sem = sem;
-            st.wait_copy_sem(sem, 4000, "q4_cache_warm_tail")?;
-        }
-        for (bi, b) in cache.buckets.iter().enumerate() {
-            kprintln!(
-                "[q4-cache] bucket[{bi}] {:?}/{:?}/{:?}: {} layers, {} slots ({} MiB, {} KiB/exp)",
-                b.g_ty,
-                b.u_ty,
-                b.d_ty,
-                b.layers.len(),
-                b.slots.len(),
-                ((b.slots.len() as u64) * (b.stride as u64)) >> 20,
-                b.stride >> 10
-            );
-        }
-        Ok(cache)
+        Ok(Self {
+            cache: Some(cache),
+            slot_counts,
+            n_exp: model.config.n_experts.min(MAX_EXPERTS),
+            init_copies: Vec::with_capacity(64),
+            phase,
+        })
     }
 
+    /// Advances slab allocation or non-blocking CE pre-warming within `budget_ns`.
+    /// Returns `Ok(Some(cache))` once all slots are resident and CE DMA has completed.
+    pub fn step(
+        &mut self,
+        st: &mut ComputeState,
+        model: &Qwen4ExpModel<'_>,
+        budget_ns: u64,
+    ) -> Result<Option<ExpertVramCache>, String> {
+        let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
+        loop {
+            match self.phase {
+                CacheBuildPhase::Done => return Ok(self.cache.take()),
+                CacheBuildPhase::AllocShared {
+                    mut bi,
+                    mut allocated,
+                    mut total_slots,
+                    mut total_bytes,
+                } => {
+                    let cache = self.cache.as_mut().expect("cache missing in AllocShared");
+                    if bi >= cache.buckets.len() {
+                        cache.stats.total_slots = total_slots;
+                        cache.stats.total_mib = total_bytes >> 20;
+                        self.phase = CacheBuildPhase::Prewarm {
+                            bi: 0,
+                            si: 0,
+                            eid: 0,
+                            li: 0,
+                            pending_sem: None,
+                        };
+                        continue;
+                    }
+                    let want = self.slot_counts.get(bi).copied().unwrap_or(0);
+                    let b = &mut cache.buckets[bi];
+                    if want == 0 {
+                        self.phase = CacheBuildPhase::AllocShared {
+                            bi: bi + 1,
+                            allocated: 0,
+                            total_slots,
+                            total_bytes,
+                        };
+                        continue;
+                    }
+                    let per_slab = ((SHARED_SLAB_BYTES as usize) / b.stride).max(1);
+                    if allocated == 0 {
+                        b.slots_per_slab = per_slab;
+                        b.max_slots = want;
+                    }
+                    let chunk_slots = (want - allocated).min(per_slab);
+                    let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
+                    let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                    match st.alloc_vram_slab(slab_bytes, 2 << 20) {
+                        Ok((va, card_id)) => {
+                            if b.slabs.is_empty() {
+                                b.base_va = va;
+                            }
+                            b.slabs.push(CacheSlab {
+                                va,
+                                card_id,
+                                slot_start: allocated,
+                            });
+                            allocated += chunk_slots;
+                            total_bytes += slab_bytes;
+                            if allocated >= want {
+                                b.slots = vec![
+                                    SlotEntry {
+                                        layer: u8::MAX,
+                                        eid: 0,
+                                        ready_sem: 0,
+                                        last_step: 0,
+                                    };
+                                    allocated
+                                ];
+                                b.in_use = allocated;
+                                total_slots += allocated;
+                                bi += 1;
+                                allocated = 0;
+                            }
+                        }
+                        Err(_) => {
+                            b.slots = vec![
+                                SlotEntry {
+                                    layer: u8::MAX,
+                                    eid: 0,
+                                    ready_sem: 0,
+                                    last_step: 0,
+                                };
+                                allocated
+                            ];
+                            b.in_use = allocated;
+                            total_slots += allocated;
+                            bi += 1;
+                            allocated = 0;
+                        }
+                    }
+                    self.phase = CacheBuildPhase::AllocShared {
+                        bi,
+                        allocated,
+                        total_slots,
+                        total_bytes,
+                    };
+                    if cpu::now_nanos() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                CacheBuildPhase::Prewarm {
+                    mut bi,
+                    mut si,
+                    mut eid,
+                    mut li,
+                    mut pending_sem,
+                } => {
+                    if let Some(sem) = pending_sem {
+                        if !st.poll_copy_sem(sem) {
+                            if st.is_lost() {
+                                return Err(String::from("compute worker lost during q4_cache_warm"));
+                            }
+                            return Ok(None);
+                        }
+                        pending_sem = None;
+                    }
+                    let cache = self.cache.as_mut().expect("cache missing in Prewarm");
+                    if bi >= cache.buckets.len() {
+                        if !self.init_copies.is_empty() {
+                            let sem = st.dma_copy_batch_async(&self.init_copies)?;
+                            cache.last_ce_sem = sem;
+                            self.init_copies.clear();
+                            self.phase = CacheBuildPhase::WaitTail { sem };
+                            return Ok(None);
+                        }
+                        self.log_summary();
+                        self.phase = CacheBuildPhase::Done;
+                        return Ok(self.cache.take());
+                    }
+                    let n_slots = cache.buckets[bi].slots.len();
+                    let n_lay = cache.buckets[bi].layers.len();
+                    if n_slots == 0 || n_lay == 0 || si >= n_slots || eid >= self.n_exp {
+                        bi += 1;
+                        si = 0;
+                        eid = 0;
+                        li = 0;
+                        self.phase = CacheBuildPhase::Prewarm { bi, si, eid, li, pending_sem: None };
+                        continue;
+                    }
+                    let gb = cache.buckets[bi].g_bytes;
+                    let ub = cache.buckets[bi].u_bytes;
+                    let db = cache.buckets[bi].d_bytes;
+                    let u_off = cache.buckets[bi].u_off;
+                    let d_off = cache.buckets[bi].d_off;
+                    let mut submitted_async = false;
+                    while si < n_slots && eid < self.n_exp {
+                        let il = cache.buckets[bi].layers[li];
+                        let dst = cache.buckets[bi].slot_va(si);
+                        let sg = cache.ram_gate_va[il];
+                        let su = cache.ram_up_va[il];
+                        let sd = cache.ram_down_va[il];
+                        if sg != 0 && su != 0 && sd != 0 {
+                            self.init_copies.push((dst, sg + (eid as u64) * (gb as u64), gb));
+                            self.init_copies.push((dst + u_off as u64, su + (eid as u64) * (ub as u64), ub));
+                            self.init_copies.push((dst + d_off as u64, sd + (eid as u64) * (db as u64), db));
+                        } else {
+                            let l = &model.layers[il];
+                            st.upload_bytes_to_vram(dst, l.ffn_gate_exps.expert_slice(eid))?;
+                            st.upload_bytes_to_vram(dst + u_off as u64, l.ffn_up_exps.expert_slice(eid))?;
+                            st.upload_bytes_to_vram(dst + d_off as u64, l.ffn_down_exps.expert_slice(eid))?;
+                        }
+                        cache.buckets[bi].slots[si] = SlotEntry {
+                            layer: il as u8,
+                            eid: eid as u16,
+                            ready_sem: 0,
+                            last_step: 0,
+                        };
+                        cache.slot_of[il][eid] = si as i16;
+                        si += 1;
+                        li += 1;
+                        if li >= n_lay {
+                            li = 0;
+                            eid += 1;
+                        }
+                        if self.init_copies.len() >= 48 {
+                            let sem = st.dma_copy_batch_async(&self.init_copies)?;
+                            cache.last_ce_sem = sem;
+                            self.init_copies.clear();
+                            pending_sem = Some(sem);
+                            submitted_async = true;
+                            break;
+                        }
+                        if cpu::now_nanos() >= deadline {
+                            break;
+                        }
+                    }
+                    self.phase = CacheBuildPhase::Prewarm { bi, si, eid, li, pending_sem };
+                    if submitted_async || cpu::now_nanos() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                CacheBuildPhase::WaitTail { sem } => {
+                    if !st.poll_copy_sem(sem) {
+                        if st.is_lost() {
+                            return Err(String::from("compute worker lost during q4_cache_warm_tail"));
+                        }
+                        return Ok(None);
+                    }
+                    self.log_summary();
+                    self.phase = CacheBuildPhase::Done;
+                    return Ok(self.cache.take());
+                }
+            }
+        }
+    }
+
+    fn log_summary(&self) {
+        if let Some(cache) = self.cache.as_ref() {
+            for (bi, b) in cache.buckets.iter().enumerate() {
+                kprintln!(
+                    "[q4-cache] bucket[{bi}] {:?}/{:?}/{:?}: {} layers, {} slots ({} MiB, {} KiB/exp)",
+                    b.g_ty,
+                    b.u_ty,
+                    b.d_ty,
+                    b.layers.len(),
+                    b.slots.len(),
+                    ((b.slots.len() as u64) * (b.stride as u64)) >> 20,
+                    b.stride >> 10
+                );
+            }
+        }
+    }
+}
+
+impl ExpertVramCache {
     #[inline]
     pub fn begin_step(&mut self) {
         self.step = self.step.wrapping_add(1).max(1);

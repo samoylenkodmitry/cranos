@@ -11,12 +11,13 @@ use cranos_llm::{
 use crate::cpu;
 use crate::kprintln;
 use crate::llm_worker::{CpuJobOp, LlmCpuJob};
+use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
 use crate::tools::{self, ToolContext};
 
 mod compute;
 mod prompt;
-use compute::Compute;
+pub(crate) use compute::Compute;
 use prompt::Prompt;
 
 pub struct SmpRunner {
@@ -248,8 +249,42 @@ impl InferenceInfo {
     }
 }
 
-fn upload_model(model: &Model<'_>) -> Compute {
-    match crate::nvgpu_llm::try_load_model(model) {
+/// Parsed GGUF model plus optional non-dense state built off Core 0 before GPU weight upload.
+pub struct ParsedModel {
+    pub model: Box<Model<'static>>,
+    pub state: Option<Box<InferenceState>>,
+    pub dense_kv_elements: usize,
+    pub parse_ms: u64,
+}
+
+/// Initial GPU upload decision returned by [`begin_gpu_upload_for_model`].
+pub enum InitialGpuUpload {
+    Immediate(Compute),
+    Job(GpuUploadJob),
+}
+
+pub(crate) fn begin_gpu_upload_for_model(
+    model: &Model<'_>,
+    profile: cranos_runtime::boot_profile::BootProfile,
+) -> InitialGpuUpload {
+    if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
+        return InitialGpuUpload::Immediate(Compute::CpuOnly);
+    }
+    if !(crate::nvgpu_exec::is_llm_compute_ready() || crate::nvgpu_exec::try_attach_shared_compute()) {
+        return InitialGpuUpload::Immediate(Compute::Unavailable);
+    }
+    match crate::nvgpu_llm::begin_upload(model) {
+        Ok(Some(job)) => InitialGpuUpload::Job(job),
+        Ok(None) => InitialGpuUpload::Immediate(Compute::Unsupported),
+        Err(err) => {
+            kprintln!("[nvgpu-llm] upload start failed: {}", err);
+            InitialGpuUpload::Immediate(Compute::UploadFailed)
+        }
+    }
+}
+
+pub(crate) fn compute_from_upload_result(res: Result<bool, String>) -> Compute {
+    match res {
         Ok(true) => Compute::Gpu,
         Ok(false) => Compute::Unsupported,
         Err(err) => {
@@ -257,6 +292,10 @@ fn upload_model(model: &Model<'_>) -> Compute {
             Compute::UploadFailed
         }
     }
+}
+
+fn upload_model(model: &Model<'_>) -> Compute {
+    compute_from_upload_result(crate::nvgpu_llm::try_load_model(model))
 }
 
 pub struct LlmSession {
@@ -313,33 +352,45 @@ pub struct LlmSession {
 }
 
 impl LlmSession {
-    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    /// Parses a GGUF buffer already resident in physical RAM. Safe to run on a dedicated AP core
+    /// because it performs only read-only parsing and heap allocation without touching kernel globals.
     ///
     /// # Safety
     /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
-    pub unsafe fn load_from_phys_with_profile(
+    pub unsafe fn parse_from_phys(
         phys_addr: u64,
         size: u64,
         max_seq_len: usize,
-        profile: cranos_runtime::boot_profile::BootProfile,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<ParsedModel, &'static str> {
         let t0 = cpu::now_nanos();
         let bytes: &'static [u8] =
             unsafe { core::slice::from_raw_parts(phys_addr as *const u8, size as usize) };
         let model = Model::load(bytes, max_seq_len)?;
-        let mut state = model.new_state_with_dense_kv(|elements| {
-            // The desktop owns a single active session. It drops the preceding
-            // session before reusing the arena for a new model.
-            let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
-            kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
-            Ok(cache)
-        })?;
+        let dense_kv_elements = model.dense_kv_elements()?;
+        // Non-dense models (Qwen4Exp, Inkling2) build their heap state completely off Core 0.
+        let state = if dense_kv_elements == 0 {
+            Some(Box::new(model.new_state()))
+        } else {
+            None
+        };
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+        Ok(ParsedModel {
+            model: Box::new(model),
+            state,
+            dense_kv_elements,
+            parse_ms,
+        })
+    }
 
-        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%
-        // AVX2 FMA (~140 W) pushes a laptop chassis past 95 C PROCHOT within seconds.
-        // Keeping 1 CCD (8 physical cores) active with 32-token batched prefill holds full
-        // P0 (3500 MHz) clocks while the second CCD stays parked in MWAIT C1.
+    /// Completes session activation from a previously parsed model, initialized state, and GPU
+    /// upload outcome without blocking Core 0 on weight upload or synchronous CPU parity passes.
+    pub fn from_parts(
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        profile: cranos_runtime::boot_profile::BootProfile,
+        compute: Compute,
+    ) -> Result<Self, &'static str> {
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
         let prefill_workers = if model.config.is_moe && all_phys > 8 {
             8
@@ -359,21 +410,16 @@ impl LlmSession {
             None
         };
 
-        let compute = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
-            Compute::CpuOnly
-        } else if crate::nvgpu_exec::is_llm_compute_ready()
-            || crate::nvgpu_exec::try_attach_shared_compute()
-        {
-            upload_model(&model)
-        } else {
-            Compute::Unavailable
-        };
         let inference = InferenceInfo {
             supports_tools: model.tokenizer.supports_any_tools(),
             compute,
         };
         let gpu_active = inference.gpu_attached();
-        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, compute.cpu_reason())?;
+        cranos_runtime::boot_profile::enforce_fallback_policy(
+            profile,
+            gpu_active,
+            compute.cpu_reason(),
+        )?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -382,70 +428,6 @@ impl LlmSession {
         } else {
             decode_workers
         };
-
-        // Run a fast BOS (+ 2nd token on recurrent qwen4exp) logit parity check right after GPU upload.
-        if gpu_active {
-            let bos = model
-                .tokenizer
-                .bos_id
-                .or(model.tokenizer.im_start_id)
-                .unwrap_or(1);
-            let test_toks: &[u32] = if model.qwen4exp().is_some() {
-                &[bos, 8678] // <|im_start|>, "system" — exercises DeltaNet state, PLE bigram, QSA KV!
-            } else {
-                &[bos]
-            };
-            let cpu_runner = SmpRunner::new(decode_workers);
-            let mut gpu_logits = alloc::vec![0f32; model.config.vocab_size];
-            for (ti, &tok) in test_toks.iter().enumerate() {
-                let tg = cpu::now_nanos();
-                match crate::nvgpu_llm::forward_token(
-                    &model,
-                    tok,
-                    ti,
-                    true,
-                    Some(&mut gpu_logits),
-                    &cpu_runner,
-                ) {
-                    Ok(Some(g_top)) => {
-                        let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
-                        let tc = cpu::now_nanos();
-                        if model.forward_token(tok, &mut state, &cpu_runner, true).is_ok() {
-                            let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
-                            let mut max_diff = 0.0f32;
-                            let mut c_top = 0usize;
-                            let mut c_best = f32::NEG_INFINITY;
-                            for (i, (&cl, &gl)) in
-                                state.logits.iter().zip(gpu_logits.iter()).enumerate()
-                            {
-                                let d = (cl - gl).abs();
-                                if d > max_diff {
-                                    max_diff = d;
-                                }
-                                if cl > c_best {
-                                    c_best = cl;
-                                    c_top = i;
-                                }
-                            }
-                            kprintln!(
-                                "[nvgpu-llm] parity pos={} tok={}: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
-                                ti, tok, max_diff, c_top, g_top, c_ms, g_ms
-                            );
-                        }
-                    }
-                    Ok(None) => {
-                        kprintln!("[nvgpu-llm] parity skipped pos={}", ti);
-                    }
-                    Err(e) => {
-                        kprintln!("[nvgpu-llm] parity failed pos={}: {}", ti, e);
-                        break;
-                    }
-                }
-            }
-            state.reset();
-            crate::nvgpu_llm::reset_state();
-            crate::nvgpu_qwen4::reset_prof();
-        }
 
         kprintln!(
             "[llm] Loaded {} ({}) in {}ms: {}P/{}L dim={} ffn={} experts={}/{} heads={}/{} ctx={} bytes/tok={}MiB prefill={}c decode={}c rc2={} tools={} gpu={}",
@@ -469,9 +451,10 @@ impl LlmSession {
             gpu_active,
         );
 
+        let max_seq_len = model.config.max_seq_len;
         Ok(Self {
-            model: Box::new(model),
-            state: Some(Box::new(state)),
+            model,
+            state: Some(state),
             inflight: None,
             cancelling: None,
             waiting_busy_cores: false,
@@ -521,6 +504,41 @@ impl LlmSession {
             metrics: PerfMetrics::default(),
             parse_ms,
         })
+    }
+
+    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    ///
+    /// # Safety
+    /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
+    pub unsafe fn load_from_phys_with_profile(
+        phys_addr: u64,
+        size: u64,
+        max_seq_len: usize,
+        profile: cranos_runtime::boot_profile::BootProfile,
+    ) -> Result<Self, &'static str> {
+        let parsed = unsafe { Self::parse_from_phys(phys_addr, size, max_seq_len)? };
+        let state = match parsed.state {
+            Some(st) => st,
+            None => Box::new(parsed.model.new_state_with_dense_kv(|elements| {
+                let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
+                kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
+                Ok(cache)
+            })?),
+        };
+        let compute = match begin_gpu_upload_for_model(&parsed.model, profile) {
+            InitialGpuUpload::Immediate(c) => c,
+            InitialGpuUpload::Job(mut job) => {
+                let outcome = loop {
+                    match job.step(&parsed.model, 50_000_000) {
+                        Ok(UploadStep::Pending { .. }) => crate::fb::pump_live_mid_inference(),
+                        Ok(UploadStep::Done(ok)) => break Ok(ok),
+                        Err(e) => break Err(e),
+                    }
+                };
+                compute_from_upload_result(outcome)
+            }
+        };
+        Self::from_parts(parsed.model, state, parsed.parse_ms, profile, compute)
     }
 
     pub fn model_name(&self) -> &str {

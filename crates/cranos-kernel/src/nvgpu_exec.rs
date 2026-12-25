@@ -1266,6 +1266,13 @@ impl ComputeState {
         Ok(va)
     }
 
+    /// Closes any active shared-card weights `ReadWindow` once upload no longer reads host RAM.
+    pub fn close_weights_window(&mut self) {
+        if let ComputeBackend::Shared(s) = &mut self.backend {
+            let _ = s.ensure_weights_window_closed();
+        }
+    }
+
     pub fn flush_tlb(&self) {
         if let ComputeBackend::Native(n) = &self.backend {
             n.mmu.flush_tlb();

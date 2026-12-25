@@ -77,6 +77,8 @@ mod llm_worker;
 mod lock_screen;
 mod mem;
 mod memory_check;
+mod model_loader;
+mod model_stream;
 mod net;
 mod net_tasks;
 mod npt;
@@ -199,7 +201,7 @@ use crate::cranpose_host::{
 use crate::input::{InputEvent, KeyCode};
 use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
 use crate::ui::{
-    ChatMessage, CranosApp, ModelLoadProgress, SystemSummary, UiAction, UiHandle, UiShared,
+    ChatMessage, CranosApp, SystemSummary, UiAction, UiHandle, UiShared,
 };
 
 /// The version of the workspace without its last part, for the pages and the API.
@@ -1519,293 +1521,6 @@ impl BootAutostart {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_discovered_model(
-    idx: usize,
-    max_seq_len: usize,
-    profile: cranos_runtime::boot_profile::BootProfile,
-    shared: &Rc<std::cell::RefCell<UiShared>>,
-    session: &mut Option<LlmSession>,
-    ui: &mut CranposeHost,
-    hw_fb: &mut fb::Framebuffer,
-    show_cursor: bool,
-) {
-    let Some(model) = shared.borrow().discovered_models.get(idx).cloned() else {
-        return;
-    };
-
-    if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
-        let _ = ensure_gpu_compute_for_llm(shared, ui, hw_fb, show_cursor);
-    }
-
-    // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
-    if session.is_some() {
-        *session = None;
-        mem::release_model_arena();
-        net::set_active_model(None);
-        net::record_model_unloaded();
-        vram_arbiter::set_llm_loaded(false);
-        let mut s = shared.borrow_mut();
-        apply_session_summary(&mut s.sys, None);
-        s.active_model_idx = None;
-        s.messages.clear();
-        s.perf = PerfMetrics::default();
-        s.phase = SessionPhase::Idle;
-    }
-
-    let title = if model.title.is_empty() {
-        model.filename.clone()
-    } else {
-        model.title.clone()
-    };
-
-    let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
-        Ok(p) => p,
-        Err(err) => {
-            net::cancel_pending_api_prompt(err);
-            net::set_queued_prompt_pending(false);
-            net::record_boot_recovery(err, false);
-            kprintln!("[llm] Model arena error for {}: {}", model.path, err);
-            let mut s = shared.borrow_mut();
-            s.queued_prompt.cancel();
-            s.load_error = Some(String::from(err));
-            s.loading_progress = None;
-            s.notify();
-            return;
-        }
-    };
-
-    {
-        let mut s = shared.borrow_mut();
-        s.queued_prompt.cancel();
-        net::set_queued_prompt_pending(false);
-        s.load_error = None;
-        s.loading_progress = Some(ModelLoadProgress {
-            title: title.clone(),
-            path: model.display_path(),
-            done_bytes: 0,
-            total_bytes: model.size_bytes,
-            mb_per_sec: 0,
-            stage: String::from("Streaming model via block DMA (Esc to cancel)"),
-        });
-        s.notify();
-    }
-    render_cranpose_frame(ui, hw_fb, show_cursor);
-
-    kprintln!(
-        "[llm] Streaming {} ({} MiB) -> arena {:#x}...",
-        model.display_path(),
-        model.size_bytes / (1024 * 1024),
-        arena_phys
-    );
-
-    power::tick(true);
-    let t_start = cpu::now_nanos();
-    let mut last_pump_ns = 0u64;
-    let mut last_ui_ns = t_start;
-    input::clear_live_cancel();
-    net::set_model_loading(true);
-    let load_res = ext4::load_model_to_phys(&model, arena_phys, &mut |done, total| {
-        let now = cpu::now_nanos();
-        if now.saturating_sub(last_pump_ns) >= 4_000_000 || done == total {
-            last_pump_ns = now;
-            fb::pump_live_mid_inference();
-            for _ in 0..4 {
-                if !net::poll_nonblocking_progress() {
-                    break;
-                }
-            }
-            input::poll_serial();
-            if input::take_live_cancel() {
-                return Err("Model load cancelled");
-            }
-            let chat_focused = {
-                let s = shared.borrow();
-                s.desktop.is_visible(desktop::AppId::Chat)
-                    && s.desktop.is_focused(desktop::AppId::Chat)
-                    && s.desktop.active_input == desktop::InputTarget::ChatDraft
-            };
-            if chat_focused {
-                for _ in 0..64 {
-                    let Some(ev) = input::pop_if(|e| {
-                        matches!(
-                            e,
-                            InputEvent::KeyDown {
-                                key: KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace,
-                                ctrl: false,
-                                alt: false,
-                                ..
-                            } | InputEvent::KeyDown {
-                                key: KeyCode::Char(_),
-                                ctrl: false,
-                                alt: false,
-                                ..
-                            } | InputEvent::KeyUp {
-                                key: KeyCode::Escape
-                                    | KeyCode::Enter
-                                    | KeyCode::Backspace
-                                    | KeyCode::Char(_),
-                            }
-                        )
-                    }) else {
-                        break;
-                    };
-                    match ev {
-                        InputEvent::KeyDown { key: KeyCode::Escape, .. } => {
-                            return Err("Model load cancelled");
-                        }
-                        InputEvent::KeyDown { key: KeyCode::Enter, ctrl: false, alt: false, .. } => {
-                            let mut s = shared.borrow_mut();
-                            let draft = core::mem::take(&mut s.draft);
-                            let trimmed = draft.trim();
-                            if !trimmed.is_empty() {
-                                match s.queued_prompt.enqueue(trimmed) {
-                                    Ok(()) => {
-                                        net::set_queued_prompt_pending(true);
-                                        kprintln!(
-                                            "[llm] Queued prompt during model load ({} bytes)",
-                                            trimmed.len()
-                                        );
-                                        s.messages.push(ChatMessage {
-                                            is_user: true,
-                                            text: String::from(trimmed),
-                                            meta: String::new(),
-                                        });
-                                        s.messages.push(ChatMessage {
-                                            is_user: false,
-                                            text: String::from(
-                                                "Prompt queued while model is loading (press Esc to cancel load).",
-                                            ),
-                                            meta: String::from("queued"),
-                                        });
-                                        s.request_scroll_to_bottom(true);
-                                        s.notify();
-                                    }
-                                    Err(reason) => {
-                                        // Preserve the user's unsent draft when one prompt is already queued.
-                                        s.draft = draft;
-                                        kprintln!("[llm] Rejected extra queued prompt: {}", reason);
-                                    }
-                                }
-                            }
-                        }
-                        InputEvent::KeyDown { key: KeyCode::Backspace, .. } => {
-                            let mut s = shared.borrow_mut();
-                            if s.draft.pop().is_some() {
-                                s.notify();
-                            }
-                        }
-                        InputEvent::KeyDown { key: KeyCode::Char(c), ctrl: false, alt: false, .. }
-                            if !c.is_control() =>
-                        {
-                            let mut s = shared.borrow_mut();
-                            if s.draft.len() < 4096 {
-                                s.draft.push(c);
-                                s.notify();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let now = cpu::now_nanos();
-        if now.saturating_sub(last_ui_ns) >= 50_000_000 || done == total {
-            last_ui_ns = now;
-            let elapsed_ms = (now.saturating_sub(t_start) / 1_000_000).max(1);
-            let mb_per_sec = (done.saturating_mul(1000)) / (elapsed_ms.saturating_mul(1024 * 1024));
-            {
-                let mut s = shared.borrow_mut();
-                if let Some(lp) = s.loading_progress.as_mut() {
-                    lp.done_bytes = done;
-                    lp.total_bytes = total;
-                    lp.mb_per_sec = mb_per_sec;
-                }
-                s.thermal_pill = power::format_header_pill();
-                s.notify();
-            }
-            render_cranpose_frame(ui, hw_fb, show_cursor);
-        }
-        Ok(())
-    });
-    net::set_model_loading(false);
-
-    if let Err(err) = load_res {
-        mem::release_model_arena();
-        let cancelled = err == "Model load cancelled";
-        net::cancel_pending_api_prompt(err);
-        net::set_queued_prompt_pending(false);
-        net::record_boot_recovery(err, cancelled);
-        kprintln!("[llm] Model stream stopped for {}: {}", model.path, err);
-        let mut s = shared.borrow_mut();
-        s.queued_prompt.cancel();
-        s.load_error = Some(String::from(err));
-        s.loading_progress = None;
-        s.notify();
-        return;
-    }
-
-    let load_ms = cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
-    {
-        let mut s = shared.borrow_mut();
-        if let Some(lp) = s.loading_progress.as_mut() {
-            lp.done_bytes = model.size_bytes;
-            lp.stage = String::from("Parsing GGUF weights and KV buffers...");
-        }
-        s.notify();
-    }
-    render_cranpose_frame(ui, hw_fb, show_cursor);
-
-    match unsafe {
-        LlmSession::load_from_phys_with_profile(arena_phys, model.size_bytes, max_seq_len, profile)
-    } {
-        Ok(sess) => {
-            kprintln!(
-                "[MODEL_LOADED] name='{}' size_mib={} load_ms={} parse_ms={}",
-                sess.model_name(),
-                sess.model_size_mib(),
-                load_ms,
-                sess.parse_ms
-            );
-            let queued = {
-                let mut s = shared.borrow_mut();
-                activate_session(&mut s, &sess, Some(idx), profile);
-                if profile.open_chat {
-                    show_chat(&mut s);
-                }
-                let prompt = s.queued_prompt.take_ready();
-                net::set_queued_prompt_pending(false);
-                prompt
-            };
-            *session = Some(sess);
-            if let Some(prompt) = queued {
-                let (max_tok, preserved_draft) = {
-                    let mut s = shared.borrow_mut();
-                    (s.max_gen_tokens, core::mem::take(&mut s.draft))
-                };
-                start_prompt(shared, session, prompt, false, false, max_tok);
-                if !preserved_draft.is_empty() {
-                    let mut s = shared.borrow_mut();
-                    s.draft = preserved_draft;
-                    s.notify();
-                }
-            }
-        }
-        Err(err) => {
-            mem::release_model_arena();
-            net::cancel_pending_api_prompt(err);
-            net::set_queued_prompt_pending(false);
-            net::record_boot_recovery(err, false);
-            kprintln!("[llm] GGUF activation failed for {}: {}", model.path, err);
-            let mut s = shared.borrow_mut();
-            s.queued_prompt.cancel();
-            s.load_error = Some(format!("GGUF activation failed: {}", err));
-            s.loading_progress = None;
-            s.notify();
-        }
-    }
-}
-
 struct ActiveApiStream {
     conn_idx: usize,
     req_id: String,
@@ -1985,37 +1700,61 @@ fn start_prompt(
         if force_tools && s.sys.has_tools {
             s.tools_enabled = true;
         }
+        if session.is_none() {
+            if s.loading_progress.is_some() {
+                match s.queued_prompt.enqueue(&prompt_trimmed) {
+                    Ok(()) => {
+                        net::set_queued_prompt_pending(true);
+                        kprintln!(
+                            "[llm] Queued prompt during model load ({} bytes)",
+                            prompt_trimmed.len()
+                        );
+                        s.draft.clear();
+                        s.messages.push(ChatMessage {
+                            is_user: true,
+                            text: prompt_trimmed.clone(),
+                            meta: String::new(),
+                        });
+                        s.messages.push(ChatMessage {
+                            is_user: false,
+                            text: String::from(
+                                "Prompt queued while model is loading (press Esc to cancel load).",
+                            ),
+                            meta: String::from("queued"),
+                        });
+                        s.request_scroll_to_bottom(true);
+                        s.notify();
+                    }
+                    Err(reason) => {
+                        // Preserve the user's unsent draft when one prompt is already queued.
+                        kprintln!("[llm] Rejected extra queued prompt: {}", reason);
+                    }
+                }
+                return;
+            }
+            s.draft.clear();
+            s.messages.push(ChatMessage {
+                is_user: true,
+                text: prompt_trimmed.clone(),
+                meta: String::new(),
+            });
+            s.messages.push(ChatMessage {
+                is_user: false,
+                text: String::from(
+                    "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
+                ),
+                meta: String::from("offline"),
+            });
+            s.request_scroll_to_bottom(true);
+            s.notify();
+            return;
+        }
         s.draft.clear();
         s.messages.push(ChatMessage {
             is_user: true,
             text: prompt_trimmed.clone(),
             meta: String::new(),
         });
-        if session.is_none() {
-            if s.loading_progress.is_some() {
-                if s.queued_prompt.enqueue(&prompt_trimmed).is_ok() {
-                    net::set_queued_prompt_pending(true);
-                }
-                s.messages.push(ChatMessage {
-                    is_user: false,
-                    text: String::from(
-                        "Prompt queued while model is loading (press Esc to cancel load).",
-                    ),
-                    meta: String::from("queued"),
-                });
-            } else {
-                s.messages.push(ChatMessage {
-                    is_user: false,
-                    text: String::from(
-                        "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
-                    ),
-                    meta: String::from("offline"),
-                });
-            }
-            s.request_scroll_to_bottom(true);
-            s.notify();
-            return;
-        }
         s.messages.push(ChatMessage {
             is_user: false,
             text: String::new(),
@@ -2729,7 +2468,16 @@ fn kernel_main(
             }
         }
         Ok(BootModelPlan::Discovered { index, profile }) => {
-            load_discovered_model(index, load_ctx, profile, &shared, &mut session, &mut ui, &mut hw_fb, cursor_moved);
+            model_loader::ActiveModelLoad::run_boot_to_completion(
+                index,
+                load_ctx,
+                profile,
+                &shared,
+                &mut session,
+                &mut ui,
+                &mut hw_fb,
+                cursor_moved,
+            );
             shared.borrow().load_error.clone()
         }
         Err(err) => Some(String::from(err)),
@@ -2778,6 +2526,7 @@ fn kernel_main(
     let mut last_stream_render_ns = cpu::now_nanos();
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
+    let mut active_model_load = model_loader::ActiveModelLoad::new();
     // The panel of a restart on the screen.
     let (mut end_panels, mut ended_panels) = (Vec::new(), Vec::new());
     let mut last_ram_rev = cranscript::ram_files_rev();
@@ -3139,69 +2888,15 @@ fn kernel_main(
                             finish_active_api(api, sess);
                         }
                     }
-                    if !shared.borrow().models_scanned {
-                        let refreshed = ext4::discover_models();
-                        let mut s = shared.borrow_mut();
-                        s.discovered_models = refreshed;
-                        s.models_scanned = true;
-                        s.notify();
-                    }
-                    let chosen_idx = {
-                        let s = shared.borrow();
-                        if let Ok(idx) = selector.trim().parse::<usize>()
-                            && idx < s.discovered_models.len()
-                        {
-                            Some(idx)
-                        } else {
-                            let needle = selector.trim().to_ascii_lowercase();
-                            s.discovered_models.iter().position(|m| {
-                                m.title.to_ascii_lowercase().contains(&needle)
-                                    || m.filename.to_ascii_lowercase().contains(&needle)
-                                    || m.path.to_ascii_lowercase().contains(&needle)
-                            })
-                        }
-                    };
-                    if let Some(idx) = chosen_idx {
-                        if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
-                            let _ = ensure_gpu_compute_for_llm(&shared, &mut ui, &mut hw_fb, cursor_moved);
-                        }
-                        let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
-                        load_discovered_model(
-                            idx,
-                            load_ctx,
-                            profile,
-                            &shared,
-                            &mut session,
-                            &mut ui,
-                            &mut hw_fb,
-                            cursor_moved,
-                        );
-                        if let Some(sess) = session.as_ref() {
-                            let body = format!(
-                                "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{},\"inference\":{}}}\n",
-                                idx,
-                                tools::json_escape(sess.model_name()),
-                                sess.model_size_mib(),
-                                sess.parse_ms,
-                                net::inference_json(Some(sess.inference()))
-                            );
-                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
-                        } else {
-                            let err = shared
-                                .borrow()
-                                .load_error
-                                .clone()
-                                .unwrap_or_else(|| String::from("model load failed"));
-                            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", tools::json_escape(&err));
-                            net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
-                        }
-                    } else {
-                        let body = format!(
-                            "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
-                            tools::json_escape(&selector)
-                        );
-                        net::finish_http_response(conn_idx, "404 Not Found", "application/json", body.as_bytes());
-                    }
+                    let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
+                    active_model_load.start_http(
+                        conn_idx,
+                        selector,
+                        load_ctx,
+                        profile,
+                        &shared,
+                        &mut session,
+                    );
                 }
                 net::PendingHttpAction::DemoMode {
                     conn_idx,
@@ -3295,6 +2990,7 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {
+                    active_model_load.cancel(&shared, "Model load cancelled");
                     if let Some(mut sess) = session.take() {
                         sess.stop();
                         if let Some(api) = active_api.take() {
@@ -4265,7 +3961,8 @@ fn kernel_main(
             let active_watchdog_secs = hw_watchdog::active_timeout_secs();
             if active_watchdog_secs > 0 {
                 watchdog_activity_ns = watchdog_activity_ns.max(net::last_remote_activity_ns());
-                if session.as_ref().is_some_and(LlmSession::is_busy) {
+                if session.as_ref().is_some_and(LlmSession::is_busy) || active_model_load.is_active()
+                {
                     watchdog_activity_ns = now_net;
                 }
                 let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
@@ -4969,7 +4666,9 @@ fn kernel_main(
                         }
                         KeyCode::Escape if in_chooser => {
                             let mut s = shared.borrow_mut();
-                            if s.sys.has_model {
+                            if s.loading_progress.is_some() {
+                                s.actions.push(UiAction::StopGeneration);
+                            } else if s.sys.has_model {
                                 s.actions.push(UiAction::CloseModelChooser);
                             }
                         }
@@ -5270,6 +4969,7 @@ fn kernel_main(
                 }
                 UiAction::StopGeneration => {
                     input::clear_live_cancel();
+                    let _ = active_model_load.cancel(&shared, "Model load cancelled");
                     if let Some(sess) = session.as_mut() {
                         sess.stop();
                         if let Some(api) = active_api.take() {
@@ -5364,12 +5064,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::RescanModels => {
-                    let refreshed = ext4::discover_models();
-                    let mut s = shared.borrow_mut();
-                    s.discovered_models = refreshed;
-                    s.models_scanned = true;
-                    s.load_error = None;
-                    s.notify();
+                    active_model_load.start_rescan();
                 }
                 #[cfg(feature = "desktop-demo")]
                 UiAction::OpenDemo { tab, gpu } => {
@@ -5436,18 +5131,16 @@ fn kernel_main(
                         }
                     }
                     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
-                    load_discovered_model(
+                    active_model_load.start_ui(
                         idx,
                         load_ctx,
                         cranos_runtime::boot_profile::BootProfile::new(),
                         &shared,
                         &mut session,
-                        &mut ui,
-                        &mut hw_fb,
-                        cursor_moved,
                     );
                 }
                 UiAction::UnloadModel => {
+                    active_model_load.cancel(&shared, "Model load cancelled");
                     if let Some(mut sess) = session.take() {
                         sess.stop();
                         if let Some(api) = active_api.take() {
@@ -6677,8 +6370,11 @@ fn kernel_main(
             }
         }
 
-        // 3. Cooperative bare-metal LLM inference step across physical P-cores
+        // 3. Cooperative bare-metal model loading and LLM inference step across physical P-cores
         let mut force_render = input_triggered_render;
+        if active_model_load.poll(&shared, &mut session) {
+            force_render = true;
+        }
         if let Some(sess) = session.as_mut() {
             sess.poll_background();
         }
@@ -6698,7 +6394,7 @@ fn kernel_main(
                 sess.stop();
                 active_api = None;
             }
-        } else {
+        } else if !active_model_load.is_active() {
             input::clear_live_cancel();
         }
         if let Some(sess) = session.as_mut()
@@ -6973,8 +6669,9 @@ fn kernel_main(
             }
             s.notify();
         }
+        let busy_loading = active_model_load.is_active();
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
-        if power::tick(busy_streaming) {
+        if power::tick(busy_streaming || busy_loading) {
             let pill = power::format_header_pill();
             let mut s = shared.borrow_mut();
             if s.thermal_pill != pill {
@@ -7228,6 +6925,7 @@ fn kernel_main(
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
             kprintln!("[cranos] Clean teardown and {how}...");
             interactive::checkpoint();
+            active_model_load.cancel(&shared, "System shutting down");
             if session.take().is_some() {
                 mem::release_model_arena();
             }
@@ -7270,6 +6968,7 @@ fn kernel_main(
             }
         } else if !guest_busy
             && !checks_password
+            && !active_model_load.wants_immediate_poll()
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()
@@ -7278,7 +6977,7 @@ fn kernel_main(
             && !spare_work::is_busy()
             && !nvme::background::ready_before_idle()
         {
-            if !offbsp_llm_inflight {
+            if !offbsp_llm_inflight && !busy_loading {
                 memory_check::turn();
                 memory_check::tell(&shared);
             }

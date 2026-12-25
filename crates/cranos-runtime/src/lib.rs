@@ -88,6 +88,7 @@ pub mod keyboard;
 pub mod lifecycle;
 pub mod linux_app;
 pub mod linux_base;
+pub mod model_load;
 pub mod llm_worker;
 pub mod lock;
 #[cfg(all(

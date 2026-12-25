@@ -49,6 +49,11 @@ pub fn saved(guest: Binding, vol: &str, path: &str, began: Time) {
     FILES.lock().saved(guest, vol, path, began);
 }
 
+/// The disk has all changes of the volume from before this time.
+pub fn volume_saved(vol: &str, began_ns: u64) {
+    FILES.lock().volume_saved(vol, time(began_ns));
+}
+
 /// A disk with open changes lost its service.
 pub fn look_for_losses() {
     LOOK_NS.store(now_nanos() + LOOK_AFTER_NS, Ordering::Release);

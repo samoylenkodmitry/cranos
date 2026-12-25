@@ -1,0 +1,131 @@
+//! Brings the files of a program to the disk when it ends. The rules are in the runtime.
+
+use alloc::{format, string::String, vec::Vec};
+
+use cranos_runtime::last_save::{LastSaves, Outcome, Refusal, Saved, Service};
+use cranos_runtime::storage_rpc::RpcTicket;
+use cranos_runtime::surface::Binding;
+use cranos_runtime::unsaved_files::end_of;
+use cranos_runtime::vfs_bridge::{STATUS_EAGAIN, STATUS_OK};
+
+use crate::cpu::now_nanos;
+use crate::shell_ui::Shared;
+use crate::sync::SpinMutex;
+use crate::{disk_space, live_window, storage_bridge, unsaved_files, zygote_bridge};
+
+/// The desktop core holds this lock while it takes the lock of the storage requests. The holder of that
+/// lock never takes this one.
+static SAVES: SpinMutex<LastSaves<RpcTicket>> = SpinMutex::new(LastSaves::new());
+
+struct Disks;
+
+impl Service for Disks {
+    type Ticket = RpcTicket;
+
+    fn ask(&mut self, vol: &str, number: u64) -> Result<RpcTicket, Refusal> {
+        storage_bridge::sync_volume(vol, number)
+    }
+
+    fn answer(&mut self, ticket: RpcTicket) -> Option<Result<bool, i16>> {
+        Some(match storage_bridge::poll_vfs2_rpc(ticket)? {
+            Ok(reply) if reply.status == STATUS_OK => Ok(true),
+            Ok(reply) if reply.status != STATUS_EAGAIN => Err(reply.status),
+            // Without an answer the service can also be gone. The next question finds that out.
+            _ => Ok(false),
+        })
+    }
+
+    fn leave(&mut self, ticket: RpcTicket) {
+        storage_bridge::leave_rpc(ticket);
+    }
+
+    fn lost_before(&mut self, vol: &str) -> u64 {
+        storage_bridge::last_crash(vol).map_or(0, end_of)
+    }
+}
+
+/// The service has a request of this guest that changes the volume. Every core can call it.
+pub fn changed(guest: Binding, vol: &str) {
+    let mut saves = SAVES.lock();
+    saves.changed(guest, vol, now_nanos());
+}
+
+/// One program of a shared guest ended. Every core can call it.
+pub fn launch_ended(guest: Binding, launch: u32) {
+    let Some(program) = zygote_bridge::app_label_for_launch(guest, launch) else { return };
+    let hidden = live_window::is_hidden(guest.surface);
+    let mut saves = SAVES.lock();
+    saves.program_ended(guest, &program, hidden, now_nanos());
+}
+
+/// The guest ended, also after an error or a stop by CranOS. It sends no more requests.
+pub fn guest_ended(guest: Binding) {
+    let hidden = live_window::is_hidden(guest.surface);
+    let mut programs: Vec<String> = Vec::new();
+    // A shared guest without an end of its programs crashed.
+    for (_, name, _) in zygote_bridge::programs_of(&live_window::catalog(), guest) {
+        programs.push(name);
+    }
+    if programs.is_empty() {
+        programs.push(disk_space::name_of(guest));
+    }
+    let mut saves = SAVES.lock();
+    saves.guest_ended(guest, &programs, hidden, now_nanos());
+}
+
+/// True until the disk has the files of an ended program.
+pub fn is_saving(program: &str) -> bool {
+    SAVES.lock().is_saving(program)
+}
+
+/// The names of the ended programs with files on their way to the disk.
+pub fn programs() -> Vec<String> {
+    SAVES.lock().programs().into_iter().map(String::from).collect()
+}
+
+/// Returns `true` when the desktop shows something new.
+pub fn poll(shared: &Shared) -> bool {
+    let mut saves = SAVES.lock();
+    if !saves.is_busy() {
+        return false;
+    }
+    let done = saves.poll(now_nanos(), &mut Disks);
+    drop(saves);
+    for saved in &done {
+        report(shared, saved);
+    }
+    if !done.is_empty() {
+        shared.borrow_mut().notify();
+    }
+    !done.is_empty()
+}
+
+fn report(shared: &Shared, saved: &Saved) {
+    let Saved { program, vol, hidden, took_ns, began_ns, outcome } = saved;
+    let ms = took_ns / 1_000_000;
+    let (title, text): (String, fn(&str) -> String) = match outcome {
+        Outcome::Saved => {
+            unsaved_files::volume_saved(vol, *began_ns);
+            crate::kprintln!("[last-save] '{program}': {vol} has its files after {ms} ms");
+            return;
+        }
+        Outcome::Crashed | Outcome::Unknown => {
+            let why = if *outcome == Outcome::Crashed { "the storage service ended" } else { "STORAGE.CPO is too old" };
+            crate::kprintln!("[last-save] '{program}': no proof that {vol} has its files, because {why}");
+            return;
+        }
+        Outcome::Refused(status) => {
+            crate::kprintln!("[last-save] '{program}': {vol} refused changes with status {status}");
+            let text = |disk: &str| format!("{disk} did not take the last changes. Files can be missing.");
+            (format!("{program} could not save"), text)
+        }
+        Outcome::Late => {
+            crate::kprintln!("[last-save] '{program}': {vol} still writes after {ms} ms");
+            let text = |disk: &str| format!("{disk} is slow and does not have the last changes yet. Keep the power on.");
+            (format!("{program} still saves"), text)
+        }
+    };
+    if !hidden {
+        disk_space::tell(shared, vol, title, text);
+    }
+}

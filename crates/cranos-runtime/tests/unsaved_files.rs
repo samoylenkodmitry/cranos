@@ -1,5 +1,5 @@
 use cranos_runtime::surface::Binding;
-use cranos_runtime::unsaved_files::{EXT4_NAMES_AFTER, Loss, Time, Unsaved, UnsavedFiles, WRITTEN_AFTER, time};
+use cranos_runtime::unsaved_files::{EXT4_NAMES_AFTER, Loss, Time, Unsaved, UnsavedFiles, WRITTEN_AFTER, end_of, time};
 
 const EDITOR: Binding = Binding { instance: 1, surface: 2 };
 const BROWSER: Binding = Binding { instance: 3, surface: 4 };
@@ -16,6 +16,7 @@ fn names(losses: &[Loss]) -> Vec<(Binding, &str, bool)> {
 #[test]
 fn a_change_is_lost_only_near_a_crash() {
     assert_eq!((time(0), time(99_999_999), time(100_000_000)), (1, 1, 2));
+    assert!(end_of(time(99_999_999)) == 100_000_000 && end_of(time(100_000_000)) == 200_000_000);
     let old = Unsaved::at(100);
     assert!(!old.lost_at(99) && old.lost_at(100) && old.lost_at(99 + WRITTEN_AFTER));
     assert!(!old.lost_at(100 + WRITTEN_AFTER), "Linux wrote it by itself");
@@ -46,6 +47,14 @@ fn a_saved_file_gives_no_message() {
     // A save of the folder does not save its files.
     files.saved(EDITOR, "vol0", "/home", 41);
     assert_eq!(names(&lost(&mut files, 41)), [(EDITOR, "/home/note", false)]);
+
+    // At the end of any program the whole volume comes to the disk.
+    files.changed(EDITOR, "vol0", "/home/note", 45);
+    files.moved(BROWSER, "vol0", "/a", "/b", 45, EXT4_NAMES_AFTER);
+    files.changed(EDITOR, "vol0", "/home/late", 46);
+    files.changed(EDITOR, "vol1", "/other", 45);
+    files.volume_saved("vol0", 46);
+    assert_eq!(names(&files.take_lost(|_| Some(46))), [(EDITOR, "/home/late", true)], "vol1 had no sync");
 
     // A deleted file needs no message.
     files.changed(EDITOR, "vol0", "/home/tmp/a", 50);

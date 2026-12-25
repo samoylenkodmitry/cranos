@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::sleeping_linux::{self, ASLEEP};
@@ -30,8 +31,8 @@ use cranos_runtime::storage_service::{
 use cranos_runtime::unsaved_files::{self, Unsaved};
 use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
-    OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE,
-    OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
+    OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
+    OP_TRUNCATE, OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
     unpack_readdir_page,
 };
 use cranos_runtime::windows_disk::WindowsDisk;
@@ -70,6 +71,7 @@ const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 const HOME_MARK_FEATURE: &str = "home-mark-v1";
 const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
+const VOLUME_SYNC_FEATURE: &str = "volume-sync-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
@@ -83,6 +85,7 @@ pub struct Service {
     marks_homes: AtomicBool,
     sums_homes: AtomicBool,
     can_replace: AtomicBool,
+    syncs_volumes: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
@@ -312,6 +315,7 @@ impl Service {
             marks_homes: AtomicBool::new(false),
             sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
+            syncs_volumes: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -811,6 +815,26 @@ pub fn can_replace() -> bool {
     main_service().can_replace.load(Ordering::Acquire)
 }
 
+/// Asks the service to bring all changes of the volume to the disk. The same number asks for the answer.
+pub fn sync_volume(vol: &str, number: u64) -> Result<RpcTicket, Refusal> {
+    let service = service_for_volume(vol).filter(|service| service.generation() != 0);
+    let Some(service) = service else {
+        return Err(match direct_read(vol) {
+            Direct::Now => Refusal::Unmounted,
+            Direct::Later => Refusal::Later,
+            Direct::Never => Refusal::Unknown,
+        });
+    };
+    if !service.is_ready() {
+        return Err(Refusal::Later);
+    }
+    if !service.syncs_volumes.load(Ordering::Acquire) {
+        return Err(Refusal::Unknown);
+    }
+    let payload = format!("/{vol}").into_bytes();
+    submit_vfs2_rpc(vol, false, OP_SYNC_VOLUME, number, 0, 0, 0, payload).map_err(|_| Refusal::Later)
+}
+
 /// Counts the hypercalls that the storage program repeats after a page fault.
 pub(crate) fn note_page_fault(fault: PageFault) {
     static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -855,6 +879,7 @@ impl Service {
         self.marks_homes.store(marks, Ordering::Release);
         self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
+        self.syncs_volumes.store(text.lines().any(|line| line.trim() == VOLUME_SYNC_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
         let mut opening = self.opening.lock();
         let now = crate::cpu::now_nanos();
@@ -2069,7 +2094,7 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"file_requests\":{},\"partitions\":[{}]}}",
+        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"file_requests\":{},\"saving\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
         // The side that a request of the storage guest waits for.
@@ -2082,6 +2107,8 @@ pub(crate) fn status_json() -> String {
         },
         guests_stay_in_folder(),
         crate::svm_smp::direct_vfs::counts_json(),
+        // Ended programs with files on their way to the disk.
+        serde_json::to_string(&crate::last_save::programs()).unwrap_or_default(),
         parts_json
     )
 }

@@ -177,10 +177,13 @@ pub fn is_app_running(index: usize) -> bool {
     windows().items.iter().any(|w| w.app == Some(index))
 }
 
-/// Returns `true` when the program of catalog entry `index` runs, alone or in a shared guest.
+/// Returns `true` when the program of catalog entry `index` runs, alone or in a shared guest. The mark of
+/// a closed program stays until the disk has its files.
 pub fn is_program_running(index: usize) -> bool {
     is_app_running(index)
-        || catalog().get(index).is_some_and(crate::zygote_bridge::is_member_running)
+        || catalog().get(index).is_some_and(|entry| {
+            crate::zygote_bridge::is_member_running(entry) || crate::last_save::is_saving(&entry.label)
+        })
 }
 
 /// Returns `true` when a guest uses catalog entry `index`, alone or for all applications of its home.

@@ -18,6 +18,7 @@ mod boot_trace;
 mod brightness;
 mod buttons;
 mod startup;
+mod build_graph;
 mod build_job;
 mod build_service;
 mod card_test;

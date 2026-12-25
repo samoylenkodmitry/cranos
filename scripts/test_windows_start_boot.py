@@ -255,10 +255,20 @@ def stored(guest: Guest) -> dict:
 
 
 def close_program(guest: Guest) -> None:
+    def focused() -> list[bool]:
+        return [window["focused"] for window in guest.call("/vm/window").get("v2_windows", [])]
+
+    # A key goes to the window with the focus. The desktop gives it the focus in the next picture.
+    end = time.monotonic() + 10
+    while not any(focused()):
+        assert time.monotonic() < end, "the window of the program has no focus"
+        time.sleep(0.02)
+    before = guest.call("/vm/uefi/status")["win_agent"]["events_sent"]
     guest.call("/input", {"type": "key", "code": "F4", "alt": True})
     end = time.monotonic() + 30
-    while guest.call("/vm/uefi/status")["win_agent"]["mapped_windows"]:
-        assert time.monotonic() < end, "the program did not close"
+    while (agent := guest.call("/vm/uefi/status")["win_agent"])["mapped_windows"]:
+        assert time.monotonic() < end, (
+            f"the program did not close, it got {agent['events_sent'] - before} events, focus: {focused()}")
         time.sleep(0.2)
     wait_ended(guest, 120)
 

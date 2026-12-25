@@ -41,6 +41,8 @@ MIB = 1 << 20
 FILES = 2000
 # The last save of 2000 files needs about 30 flushes on a slow disk, so this is some seconds in all.
 SLOW_FLUSH = 0.25
+# One flush takes longer than a start. A save cannot end before a start that does not wait for it.
+HELD_FLUSH = 5
 # The script writes files without the start of another program, so the guest does nothing else.
 MAKE = """#!/bin/bash
 cd "$HOME" || exit 1
@@ -226,14 +228,20 @@ def shared(run):
 def slow(run):
     must(vfs(run.d, "read", "/vol0/homes/writer/state"))
     surface = start_entry(run.d, 0, saved=True)
-    run.disk.slow = {"flush": SLOW_FLUSH}
+    run.disk.slow = {"flush": HELD_FLUSH}
     wait("end of the program", 90, lambda: not run.is_open(surface))
     faults = [] if "Writer" in run.saving() else ["CranOS does not say that the program still saves"]
     began = time.monotonic()
     again = start_entry(run.d, 0, saved=True)
-    print(f"  the program started again after {time.monotonic() - began:.2f} s", flush=True)
-    if "Writer" not in run.saving() and faults == []:
+    started = time.monotonic() - began
+    waited = "Writer" not in run.saving()
+    run.disk.slow = {"flush": SLOW_FLUSH}
+    print(f"  the program started again after {started:.2f} s", flush=True)
+    if waited and faults == []:
         faults.append("the new start waited for the last save")
+    wait("end of the first save", 60, lambda: run.time("Writer") is not None and "Writer" not in run.saving() or
+         not run.is_open(again))
+    print(f"  the first save took {run.time('Writer')} ms", flush=True)
     wait("end of the program", 90, lambda: not run.is_open(again))
     # CranOS stops the service before a restart in the same way.
     began = time.monotonic()

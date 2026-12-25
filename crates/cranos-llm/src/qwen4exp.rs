@@ -1148,13 +1148,16 @@ impl<'a> Qwen4ExpModel<'a> {
             });
             let gates_ro = scratch.gates.as_ptr() as usize;
             if k >= 4 {
-                runner.run_parallel(&|wid, _total| {
-                    if wid < k {
+                runner.run_parallel(&|wid, total| {
+                    let step = total.max(1);
+                    let mut slot = wid;
+                    while slot < k {
                         let g_full = unsafe {
-                            core::slice::from_raw_parts((gates_ro as *const f32).add(wid * ff), ff)
+                            core::slice::from_raw_parts((gates_ro as *const f32).add(slot * ff), ff)
                         };
-                        let sq = unsafe { &mut *(slot_qs_addr as *mut QuantInput).add(wid) };
+                        let sq = unsafe { &mut *(slot_qs_addr as *mut QuantInput).add(slot) };
                         prepare_quant(g_full, sq, &[down_exps.ty]);
+                        slot += step;
                     }
                 });
             } else {
@@ -1192,6 +1195,7 @@ impl<'a> Qwen4ExpModel<'a> {
         } else {
             // One expert per worker: single SMP barrier for gate + up + SwiGLU + down!
             runner.run_parallel(&|wid, total| {
+                let step = total.max(1);
                 let mut slot = wid;
                 while slot < k {
                     let eid = top_idx[slot];
@@ -1249,7 +1253,7 @@ impl<'a> Qwen4ExpModel<'a> {
                         o_dst,
                         caps,
                     );
-                    slot += total;
+                    slot += step;
                 }
             });
         }
@@ -1362,14 +1366,17 @@ impl<'a> Qwen4ExpModel<'a> {
         // Quantize all B input rows once into preallocated buffers.
         let x_qs_addr = scratch.x_qs.as_mut_ptr() as usize;
         if b_tok >= 2 && workers >= 2 {
-            runner.run_parallel(&|wid, _total| {
-                if wid < b_tok {
-                    let q = unsafe { &mut *(x_qs_addr as *mut QuantInput).add(wid) };
+            runner.run_parallel(&|wid, total| {
+                let step = total.max(1);
+                let mut t = wid;
+                while t < b_tok {
+                    let q = unsafe { &mut *(x_qs_addr as *mut QuantInput).add(t) };
                     prepare_quant(
-                        &cur_batch[wid * embed..(wid + 1) * embed],
+                        &cur_batch[t * embed..(t + 1) * embed],
                         q,
                         &[gate_exps.ty, up_exps.ty],
                     );
+                    t += step;
                 }
             });
         } else {
@@ -1387,8 +1394,9 @@ impl<'a> Qwen4ExpModel<'a> {
         let out_addr = out.as_mut_ptr() as usize;
 
         // Pass 1: gate + up + silu*mul across disjoint cache-line-aligned ff stripes (16-row L1 tiles).
-        let ff_chunk = ((ff.div_ceil(workers) + 15) & !15).max(16);
-        runner.run_parallel(&|wid, _total| {
+        runner.run_parallel(&|wid, total| {
+            let n_w = total.max(1);
+            let ff_chunk = ((ff.div_ceil(n_w) + 15) & !15).max(16);
             let s0 = wid * ff_chunk;
             if s0 >= ff {
                 return;
@@ -1438,18 +1446,20 @@ impl<'a> Qwen4ExpModel<'a> {
 
         // Pass 2: quantize all active SwiGLU intermediates (<= 64 * 512 f32s) in parallel.
         runner.run_parallel(&|wid, total| {
+            let step = total.max(1);
             let mut pi = wid;
             while pi < n_pairs {
                 let g_full = unsafe { core::slice::from_raw_parts((mid_addr as *const f32).add(pi * ff), ff) };
                 let sq = unsafe { &mut *(msq_addr as *mut QuantInput).add(pi) };
                 prepare_quant(g_full, sq, &[down_exps.ty]);
-                pi += total;
+                pi += step;
             }
         });
 
         // Pass 3: down projection directly into disjoint out[t * embed + s0..s1] stripes (32-row L1 tiles).
-        let emb_chunk = ((embed.div_ceil(workers) + 15) & !15).max(16);
-        runner.run_parallel(&|wid, _total| {
+        runner.run_parallel(&|wid, total| {
+            let n_w = total.max(1);
+            let emb_chunk = ((embed.div_ceil(n_w) + 15) & !15).max(16);
             let s0 = wid * emb_chunk;
             if s0 >= embed {
                 return;

@@ -147,7 +147,7 @@ static void large_write(void) {
     memset(text, 7, MIB);
     long before = service_sleeps();
     need(before > 0, "file service");
-    need(write(file, text, MIB) == MIB, "write");
+    need(write(file, text, MIB) == MIB && !fsync(file), "write");
     long requests = service_sleeps() - before;
     fprintf(stderr, "%ld requests for 1 MiB; ", requests);
     need(requests < MIB / 4096 / 4, "size of a request");

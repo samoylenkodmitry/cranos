@@ -3820,11 +3820,14 @@ pub fn card_leave_start() {
     }
 }
 
-/// Advances non-blocking `CardClose` teardown; returns `true` once closed (or past `deadline_ns`)
-/// and releases the GPU-service reference held by the compute link.
-pub fn card_leave_poll(deadline_ns: u64) -> bool {
+/// Advances non-blocking `CardClose` teardown; returns [`CardLeavePoll::Confirmed`] once the
+/// GPU service confirms worker close (or exits/idles), [`CardLeavePoll::TimedOut`] if
+/// `deadline_ns` expires before confirmation, or [`CardLeavePoll::Pending`] while still draining.
+/// Releases the GPU-service reference once teardown reaches a terminal state.
+pub fn card_leave_poll(deadline_ns: u64) -> cranos_runtime::model_arena_reclaim::CardLeavePoll {
+    use cranos_runtime::model_arena_reclaim::CardLeavePoll;
     let mut wake_now = false;
-    let done = {
+    let confirmed = {
         let mut guard = lock_state();
         match &mut *guard {
             ServiceState::Active(svc) => {
@@ -3845,9 +3848,13 @@ pub fn card_leave_poll(deadline_ns: u64) -> bool {
     if wake_now {
         notify_service_tx_ready();
     }
-    if !done && crate::cpu::now_nanos() < deadline_ns {
-        return false;
-    }
+    let outcome = if confirmed {
+        CardLeavePoll::Confirmed
+    } else if crate::cpu::now_nanos() >= deadline_ns {
+        CardLeavePoll::TimedOut
+    } else {
+        return CardLeavePoll::Pending;
+    };
     let release_ref = {
         let mut guard = lock_state();
         if let ServiceState::Active(svc) = &mut *guard
@@ -3862,7 +3869,7 @@ pub fn card_leave_poll(deadline_ns: u64) -> bool {
     if release_ref {
         release_client_ref();
     }
-    true
+    outcome
 }
 
 static SERVICE_SERIAL: SpinMutex<ServiceSerialRing> = SpinMutex::new(ServiceSerialRing::new());
@@ -3895,14 +3902,15 @@ pub fn recent_service_serial_lines() -> Vec<String> {
 
 /// Closes the active compute-worker session, waiting for all shared memory uses to end and
 /// `CardClose` to complete before releasing the GPU-service reference.
-pub fn card_leave(timeout_ms: u64) {
+pub fn card_leave(timeout_ms: u64) -> cranos_runtime::model_arena_reclaim::CardLeavePoll {
     card_leave_start();
     let now0 = crate::cpu::now_nanos();
     let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
     let mut last_pump = now0;
     loop {
-        if card_leave_poll(deadline) {
-            break;
+        let outcome = card_leave_poll(deadline);
+        if outcome.is_done() {
+            return outcome;
         }
         let now = crate::cpu::now_nanos();
         if now.saturating_sub(last_pump) >= 4_000_000 {

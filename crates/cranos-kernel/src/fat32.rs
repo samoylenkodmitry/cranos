@@ -1360,3 +1360,32 @@ pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<
     let note = change(async { vol.replace(&mut Io::new(vol, true)?, &rel, data).await })?;
     Ok(format!("wrote {} bytes to ESP '{rel}' with readback verified{note}", data.len()))
 }
+
+/// Durably removes a single file on a mounted FAT32 volume if present.
+/// Succeeds silently when the file is already absent.
+pub(crate) fn remove_file_sync(path: &str) -> Result<()> {
+    let (vol, rel) = resolve_esp(path)?;
+    change(async { vol.remove_file(&mut Io::new(vol, true)?, &rel).await })
+}
+
+/// Durably replaces or creates a file (creating missing parent folders) without creating a `.BAK`
+/// sibling, using crash-safe copy-on-write cluster allocation and readback verification.
+pub(crate) fn write_blob_file(path: &str, data: &[u8], limit: usize) -> Result<()> {
+    if data.len() > limit || data.len() > u32::MAX as usize {
+        return Err("ESP write exceeds size limit");
+    }
+    let (vol, rel) = resolve_esp(path)?;
+    change(async {
+        let mut io = Io::new(vol, true)?;
+        let (folder, name) = split_name(&rel)?;
+        let mut cluster = vol.root_cluster;
+        for part in folder.split('/').filter(|part| !part.is_empty()) {
+            if part == "." || part == ".." {
+                return Err("invalid directory component");
+            }
+            cluster = vol.ensure_subdir(&mut io, cluster, part).await?;
+        }
+        vol.update_or_create_in_dir(&mut io, cluster, name, data).await?;
+        vol.verify(&mut io, &rel, data).await
+    })
+}

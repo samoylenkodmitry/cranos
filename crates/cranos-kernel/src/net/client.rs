@@ -23,6 +23,9 @@ const MAX_CLIENT_DNS: usize = 16;
 const MAX_CLIENT_SNTP: usize = 4;
 const MAX_CLIENT_TCP: usize = 16;
 const MAX_CLIENT_TCP_RX_BYTES: usize = 512 * 1024;
+const MAX_CLIENT_TCP_TX_QUEUE: usize = 64 * 1024;
+const TCP_TX_RTO_NS: u64 = 350_000_000;
+const TCP_TX_MAX_RETRIES: u8 = 8;
 const MAX_CLIENT_TCP_OOO_SEGS: usize = 32;
 const MAX_CLIENT_TCP_OOO_WINDOW: usize = 131_072;
 
@@ -649,11 +652,32 @@ pub async fn sntp_query_async(
     }
 }
 
+#[derive(Clone, Copy)]
+struct InflightTx {
+    seg_seq: u32,
+    seg_end: u32,
+    len: usize,
+    flags: u8,
+    next_rto_ns: u64,
+    retries: u8,
+}
+
+/// Non-blocking TCP operation outcome for cooperative callers.
+pub enum TcpNonblockErr {
+    WouldBlock,
+    TimedOut,
+    Closed,
+    Io(&'static str),
+}
+
 /// Non-blocking outbound bare-metal TCP stream driven cooperatively across desktop frames.
 pub struct AsyncTcpStream {
     id: u64,
     timeout_ms: u64,
     closed: bool,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+    inflight: Option<InflightTx>,
 }
 
 impl AsyncTcpStream {
@@ -711,6 +735,9 @@ impl AsyncTcpStream {
             id,
             timeout_ms,
             closed: false,
+            tx_buf: Vec::new(),
+            tx_pos: 0,
+            inflight: None,
         };
         let t0 = cpu::now_nanos();
         let dl = t0.saturating_add(timeout_ms.clamp(500, 15_000) * 1_000_000);
@@ -893,6 +920,150 @@ impl AsyncTcpStream {
             }
             checkpoint().await;
         }
+    }
+
+    /// Advances queued outbound TCP segments and handles RTO retransmissions without blocking.
+    /// Returns `Ok(true)` once all queued bytes have been acknowledged by the peer.
+    pub fn poll_tx(&mut self) -> Result<bool, TcpNonblockErr> {
+        if self.closed {
+            return Err(TcpNonblockErr::Closed);
+        }
+        loop {
+            let mut guard = NET_STATE.lock();
+            let st = guard.as_mut().ok_or(TcpNonblockErr::Io("NIC missing"))?;
+            let Some(pos) = st.client.tcp.iter().position(|s| s.id == self.id) else {
+                return Err(TcpNonblockErr::Closed);
+            };
+            let iface = st.client.tcp[pos].tuple.iface;
+            if !st
+                .router
+                .interface(iface)
+                .is_some_and(|i| i.is_routable())
+            {
+                return Err(TcpNonblockErr::Io("network interface link down"));
+            }
+            if let Some(mut inflight) = self.inflight {
+                let slot = &st.client.tcp[pos];
+                if slot.highest_ack.wrapping_sub(inflight.seg_end) < 0x8000_0000 {
+                    self.tx_pos += inflight.len;
+                    if self.tx_pos >= self.tx_buf.len() {
+                        self.tx_buf.clear();
+                        self.tx_pos = 0;
+                    }
+                    self.inflight = None;
+                    continue;
+                }
+                if slot.peer_closed {
+                    return Err(TcpNonblockErr::Closed);
+                }
+                let now = cpu::now_nanos();
+                if now >= inflight.next_rto_ns {
+                    if inflight.retries >= TCP_TX_MAX_RETRIES {
+                        return Err(TcpNonblockErr::TimedOut);
+                    }
+                    let tuple = slot.tuple;
+                    let pseq = slot.peer_seq;
+                    let end = self.tx_pos + inflight.len;
+                    st.send_tcp_on(
+                        tuple,
+                        inflight.seg_seq,
+                        pseq,
+                        inflight.flags,
+                        &self.tx_buf[self.tx_pos..end],
+                    );
+                    inflight.retries += 1;
+                    inflight.next_rto_ns = now.saturating_add(TCP_TX_RTO_NS);
+                    self.inflight = Some(inflight);
+                }
+                return Ok(false);
+            }
+            if self.tx_pos >= self.tx_buf.len() {
+                return Ok(true);
+            }
+            if st.client.tcp[pos].peer_closed {
+                return Err(TcpNonblockErr::Closed);
+            }
+            let (tuple, seg_seq, seg_end, take, flags, pseq) = {
+                let slot = &mut st.client.tcp[pos];
+                let take = (self.tx_buf.len() - self.tx_pos).min(slot.peer_mss);
+                let seg_seq = slot.our_seq;
+                let seg_end = seg_seq.wrapping_add(take as u32);
+                let flags = if self.tx_pos + take >= self.tx_buf.len() {
+                    TCP_ACK | TCP_PSH
+                } else {
+                    TCP_ACK
+                };
+                slot.our_seq = seg_end;
+                (slot.tuple, seg_seq, seg_end, take, flags, slot.peer_seq)
+            };
+            st.send_tcp_on(
+                tuple,
+                seg_seq,
+                pseq,
+                flags,
+                &self.tx_buf[self.tx_pos..self.tx_pos + take],
+            );
+            self.inflight = Some(InflightTx {
+                seg_seq,
+                seg_end,
+                len: take,
+                flags,
+                next_rto_ns: cpu::now_nanos().saturating_add(TCP_TX_RTO_NS),
+                retries: 0,
+            });
+            return Ok(false);
+        }
+    }
+
+    /// Buffers outbound bytes up to the bounded send queue and immediately sends the next segment.
+    pub fn try_write_nonblocking(&mut self, data: &[u8]) -> Result<usize, TcpNonblockErr> {
+        let _ = self.poll_tx()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let pending = self.tx_buf.len().saturating_sub(self.tx_pos);
+        let avail = MAX_CLIENT_TCP_TX_QUEUE.saturating_sub(pending);
+        if avail == 0 {
+            return Err(TcpNonblockErr::WouldBlock);
+        }
+        if self.tx_pos >= 16_384 {
+            self.tx_buf.drain(..self.tx_pos);
+            self.tx_pos = 0;
+        }
+        let accept = data.len().min(avail);
+        self.tx_buf.extend_from_slice(&data[..accept]);
+        let _ = self.poll_tx()?;
+        Ok(accept)
+    }
+
+    /// Reads already-buffered bytes without blocking. Returns `Ok(None)` when no data is ready
+    /// and `Ok(Some(0))` on clean EOF.
+    pub fn try_read_nonblocking(&mut self, out: &mut [u8]) -> Result<Option<usize>, &'static str> {
+        let _ = self.poll_tx();
+        if out.is_empty() || self.closed {
+            return Ok(Some(0));
+        }
+        let mut guard = NET_STATE.lock();
+        let st = guard.as_mut().ok_or("NIC missing")?;
+        let Some(pos) = st.client.tcp.iter().position(|s| s.id == self.id) else {
+            return Ok(Some(0));
+        };
+        let got = st.client.tcp[pos].take_rx(out);
+        if got > 0 {
+            return Ok(Some(got));
+        }
+        if st.client.tcp[pos].peer_closed {
+            return Ok(Some(0));
+        }
+        let iface = st.client.tcp[pos].tuple.iface;
+        if !st
+            .router
+            .interface(iface)
+            .is_some_and(|i| i.is_routable())
+        {
+            return Err("network interface link down");
+        }
+        Ok(None)
     }
 
     pub fn close(&mut self) {

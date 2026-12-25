@@ -3235,7 +3235,7 @@ fn start_with_shared_home(
             }
             .await;
             if let Err(reason) = result {
-                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                crate::ended_programs::log_error(binding, &target.label, &reason);
                 lease.ended(programs, &reason);
             }
         })
@@ -3328,7 +3328,7 @@ fn start_entry(
                 ephemeral,
             );
             if let Err(reason) = run.await {
-                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                crate::ended_programs::log_error(lease.0, &target.label, &reason);
                 if builder.is_some() {
                     lease.failed(&cranos_runtime::user_message::app_launch_failure(&target.label, &reason));
                 } else {
@@ -3463,7 +3463,7 @@ pub fn prepare_guest(
             crate::svm::run_installed_with_handoff(host.as_ref().unwrap_or(&target), binding, None).await
         };
         if let Err(reason) = result.await {
-            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            crate::ended_programs::log_error(binding, &target.label, &reason);
             if !crate::live_window::is_hidden(surface) {
                 lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
             }
@@ -3587,7 +3587,7 @@ fn start_guest_as(
             ephemeral,
         );
         if let Err(reason) = run.await {
-            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+            crate::ended_programs::log_error(lease.0, &target.label, &reason);
             lease.ended(alloc::vec![(target.label.clone(), Some(target.clone()))], &reason);
         }
     }));

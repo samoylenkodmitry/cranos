@@ -641,6 +641,16 @@ pub fn has_slot(app_key: &str) -> bool {
     home_seq(app_key).is_some()
 }
 
+/// The memory that the persisted copy of `app_key` takes after its way back from the disk.
+pub fn ram_bytes(app_key: &str) -> Option<u64> {
+    if !wipe::allows(app_key) {
+        return None;
+    }
+    let mut guard = STORE.lock();
+    let slots = &ensure_store_open(&mut guard)?.index.slots;
+    Some(slots.iter().find(|s| s.app_key == app_key)?.chunk_count as u64 * cranos_runtime::npt_plan::PAGE_2M)
+}
+
 /// Returns what the persisted slot of `app_key` knows about its home.
 pub fn home_seq(app_key: &str) -> Option<u64> {
     if !wipe::allows(app_key) {

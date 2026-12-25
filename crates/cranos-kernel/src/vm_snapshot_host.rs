@@ -471,7 +471,7 @@ fn tell(text: String) {
 }
 
 /// A start of another program waits this long for the disk copy of a closed one.
-const SAVE_WAIT_NS: u64 = 5_000_000_000;
+pub const SAVE_WAIT_NS: u64 = 5_000_000_000;
 /// Running guests take this much memory in a few passes of the main loop at most.
 const RESERVE: usize = 128 << 20;
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
@@ -485,10 +485,13 @@ pub fn is_prepared(slot: &str) -> bool {
     }
 }
 
-/// A guest can get this memory at once, because the disk has the same copies.
-pub fn spare_bytes() -> u64 {
+/// A guest can get this memory at once, because the disk has the same copies. The copies of the slots
+/// `own` belong to the guest and stay.
+pub fn spare_bytes(own: &[&str]) -> u64 {
     let list = SNAPSHOTS.lock();
-    let spare = |snap: &&Arc<LiveVmSnapshot>| Arc::strong_count(snap) == 1 && save::is_saved(snap.store_key());
+    let spare = |snap: &&Arc<LiveVmSnapshot>| {
+        Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key()) && save::is_saved(snap.store_key())
+    };
     list.iter().filter(spare).map(|snap| snap.chunk_frames.len() as u64 * PAGE_2M).sum()
 }
 
@@ -535,19 +538,34 @@ pub fn step() -> bool {
     crate::gpu_bridge::parking::step();
     // A running guest takes memory when it uses it. It would end without a free block.
     if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
-        let _ = take_memory(0);
+        let _ = take_memory(None);
     }
     save::step()
 }
 
-/// Frees up to `need` bytes for a guest that starts now. `own` belongs to the starting program and stays.
-pub async fn make_room(own: &str, need: usize) {
-    let _own = get_snapshot(own);
+/// Frees up to `need` bytes for a guest that starts now. The copies of the slots `own` belong to it and
+/// stay. A copy without its place on a disk stays too.
+pub async fn make_room(own: &[&str], need: usize) {
+    let _own: Vec<_> = own.iter().map(|slot| get_snapshot(&cache_name(slot))).collect();
     let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
     while mem::free_guest_ram_bytes() < need
-        && take_memory(limit.saturating_sub(crate::cpu::now_nanos()))
+        && take_memory(Some(limit.saturating_sub(crate::cpu::now_nanos())))
     {
         cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Returns true when the copy of a closed program is on the disk after this time.
+pub fn saves_within(ns: u64) -> bool {
+    let list = SNAPSHOTS.lock();
+    list.iter().any(|snap| save::time_left_ns(snap.store_key()).is_some_and(|left| left <= ns))
+}
+
+/// The memory for the way of these copies from the disk into the RAM.
+pub fn bytes_on_disk(slot: &str) -> u64 {
+    match get_snapshot(&cache_name(slot)) {
+        Some(_) => 0,
+        None => crate::vm_snapshot_store::ram_bytes(slot).unwrap_or(0),
     }
 }
 
@@ -580,9 +598,9 @@ pub fn tell_lost_card(slot: &str) {
 /// A guest with less memory would stop in the middle of its work, so it does not start. The caller asks
 /// this when the copy of the guest is in the RAM. The free memory then belongs to the guest alone.
 pub fn has_room(need: usize) -> Result<(), String> {
-    match mem::free_guest_ram_bytes() {
-        free if free < need => Err(cranos_runtime::user_message::not_enough_memory(need as u64, free as u64)),
-        _ => Ok(()),
+    match need.saturating_sub(mem::free_guest_ram_bytes()) {
+        0 => Ok(()),
+        missing => Err(cranos_runtime::user_message::memory_is_missing(missing as u64)),
     }
 }
 
@@ -591,8 +609,9 @@ pub fn has_room_for_linux(mem_mib: usize) -> Result<(), String> {
     has_room(mem_mib.min(512) << 20)
 }
 
-/// Takes one copy out of the RAM or waits for the disk. Returns false when no copy is there.
-fn take_memory(patience_ns: u64) -> bool {
+/// Takes one copy out of the RAM or waits for the disk. Returns false when no copy can leave. See
+/// [`memory_of_closed_programs`].
+fn take_memory(patience_ns: Option<u64>) -> bool {
     // A persisted system can leave RAM before a saved or unsaved program.
     // Keep the last usable copy when the disk is absent or a save failed.
     let key = cranos_runtime::linux_base::KEY;

@@ -27,6 +27,7 @@ use cranos_runtime::guest_kernel;
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::guest_room;
 use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
@@ -5579,6 +5580,17 @@ pub async fn run_installed_with_handoff_mode(
         return Err("Linux applications need the host preemption timer".into());
     }
     crate::cpu::final_rate().await;
+    crate::vm_snapshot_store::opened().await;
+    let app_key = crate::session_end::memory_name(target);
+    let hidden = crate::live_window::is_hidden(id.surface);
+    // The guest continues with its own copy or with a clone of the common system. A copy on the disk
+    // needs its place in the memory first.
+    let goes_on = !ephemeral && target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key);
+    let copy = if goes_on { app_key.as_str() } else { cranos_runtime::linux_base::KEY };
+    let start = guest_room::LINUX_START + crate::vm_snapshot_host::bytes_on_disk(copy);
+    let need = guest_room::Need { start, ..guest_room::Need::LINUX };
+    // A refusal comes here, before this start changes anything.
+    let room = crate::guest_room::claim(id.instance, need, &[copy], !hidden).await?;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
     } else {
@@ -5617,8 +5629,7 @@ pub async fn run_installed_with_handoff_mode(
             let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path).await;
         }
     }
-    let app_key = crate::session_end::memory_name(target);
-    if !crate::live_window::is_hidden(id.surface) {
+    if !hidden {
         crate::prepare::make_way(target, &app_key).await;
     }
     let mut home_folder = None;
@@ -5792,7 +5803,7 @@ pub async fn run_installed_with_handoff_mode(
         && target.keep_memory
         && (!is_zygote || is_group && requested_vcpus >= 2);
     let keep_snap = if allow_app_snap { format!("app:{app_key}") } else { String::new() };
-    crate::vm_snapshot_host::make_room(&keep_snap, guest_mem_mib.min(2048) << 20).await;
+    crate::vm_snapshot_host::make_room(&[copy], room.room).await;
     // A kept program continues with the size that it has, unless the person chose another one.
     let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);
     let (size, before) = (kept((guest_mem_mib, requested_vcpus)), kept(prior));

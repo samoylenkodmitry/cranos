@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::guest_room::LINUX_START;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
@@ -259,6 +260,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
         *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
     }
     let _ = slot.table.apply_event(&event);
+    crate::guest_room::set_programs(binding.instance, slot.table.active_app_count());
     drop(guard);
     CHANGED.store(true, Ordering::Relaxed);
     match event {
@@ -483,6 +485,10 @@ pub fn enqueue_spawn_entry_on_binding(
             slot.table.group
         ));
     }
+    // The first program came with the guest, and a running one only opens a file.
+    if slot.table.active_app_count() > 0 && !slot.table.is_running(entry.program()) {
+        crate::guest_room::check(LINUX_START)?;
+    }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;
     let app_id = slot
@@ -502,6 +508,7 @@ pub fn enqueue_spawn_entry_on_binding(
             wine_args,
         )
         .map_err(String::from)?;
+    crate::guest_room::set_programs(binding.instance, slot.table.active_app_count());
     drop(guard);
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);

@@ -1929,20 +1929,21 @@ pub enum MemoryNeed {
     Take(usize),
     /// A copy is on the disk soon.
     Wait,
-    /// No copy is in the RAM.
+    /// No copy can leave the RAM.
     Nothing,
 }
 
 /// `copies` has the time until each copy is on the disk, the oldest copy first. A copy on the disk has
-/// zero. A copy without a place on a disk has none. Its program starts new after it leaves the RAM.
-pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: u64) -> MemoryNeed {
+/// zero. A copy without a place on a disk has none, and it stays for a new guest. Its program would
+/// start new. Without `patience_ns` a running guest needs the memory at once, or it ends.
+pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: Option<u64>) -> MemoryNeed {
     if let Some(saved) = copies.iter().position(|left| *left == Some(0)) {
         return MemoryNeed::Take(saved);
     }
-    match copies {
-        [] => MemoryNeed::Nothing,
-        _ if copies.iter().flatten().any(|left| *left <= patience_ns) => MemoryNeed::Wait,
-        _ => MemoryNeed::Take(0),
+    match patience_ns {
+        Some(patience) if copies.iter().flatten().any(|left| *left <= patience) => MemoryNeed::Wait,
+        None if !copies.is_empty() => MemoryNeed::Take(0),
+        _ => MemoryNeed::Nothing,
     }
 }
 

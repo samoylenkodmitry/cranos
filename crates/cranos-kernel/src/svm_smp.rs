@@ -102,7 +102,7 @@ struct VcpuDmaPages {
 }
 
 /// Maximum concurrent multi-vCPU Linux application VMs running simultaneously across the
-/// shared preemptive AP vCPU pool (matching `APP_SLOTS = 6`).
+/// shared preemptive AP vCPU pool (matching `APP_SLOTS`).
 pub const MAX_SMP_APP_SLOTS: usize = cranos_runtime::vcpu_sched::MAX_POOL_SLOTS;
 
 /// Independent SMP VM slot ownership so the shared GPU-service micro-VM and up to
@@ -4619,6 +4619,7 @@ pub(crate) async fn run_smp_guest<'a>(
                 && crate::live_window::has_shown(id, None)
             {
                 mem::guest_shows_picture(vm_id);
+                crate::guest_room::started(id.instance);
                 shown = true;
             }
             cranos_runtime::checkpoint().await;

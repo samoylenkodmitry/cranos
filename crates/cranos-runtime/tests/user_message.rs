@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, network_refresh_failure,
     stick_not_opened, windows_vm_failure,
 };
 
@@ -429,14 +429,15 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
-fn a_program_without_memory_does_not_start_and_names_both_sizes() {
-    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
-    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
-    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
-    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
-    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
+    let text = app_launch_failure("Windows 11", &memory_is_missing(4120 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB more memory. Close another program.");
+    let linux = app_launch_failure("Notes", &memory_is_missing(62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 62 MB more memory. Close another program.");
+    let near = app_launch_failure(&"x".repeat(90), &memory_is_missing(1));
     assert_clean_toast(&near);
-    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
+    assert!(near.contains("it needs 1 MB more memory"), "{near:?}");
+    assert!(memory_is_missing(1 << 30).ends_with("1.0 GB more memory"));
 }
 
 #[test]

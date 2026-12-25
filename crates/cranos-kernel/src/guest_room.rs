@@ -1,0 +1,72 @@
+//! The memory for the start of a guest. See [`cranos_runtime::guest_room`].
+
+use alloc::string::String;
+
+use cranos_runtime::guest_room::{Memory, Need, Reserves};
+use cranos_runtime::user_message::memory_is_missing;
+
+use crate::cpu::now_nanos;
+use crate::sync::SpinMutex;
+use crate::{mem, prepare, vm_snapshot_host as copies};
+
+static RESERVES: SpinMutex<Reserves> = SpinMutex::new(Reserves::new());
+
+/// The reserve of a guest. It ends with the guest.
+pub struct Lease {
+    id: u64,
+    /// The free memory that this start needs. The reserves of the other guests are part of it.
+    pub room: usize,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        RESERVES.lock().release(self.id);
+    }
+}
+
+fn memory(own: &[&str]) -> Memory {
+    Memory { free: mem::free_guest_ram_bytes() as u64, saved_copies: copies::spare_bytes(own) }
+}
+
+/// Takes the memory for a guest with this instance, or explains to a person why it does not start. A
+/// refusal ends no program and changes nothing. `own` names the copies that the guest uses. With
+/// `waits` a person wants the guest: work in the background gives its memory, and a copy of a closed
+/// program gets the time for its way to the disk.
+pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lease, String> {
+    let limit = now_nanos() + copies::SAVE_WAIT_NS;
+    loop {
+        let missing = {
+            let mut reserves = RESERVES.lock();
+            let room = (need.start + reserves.held()) as usize;
+            match reserves.claim(id, need, memory(own)) {
+                Ok(()) => return Ok(Lease { id, room }),
+                Err(missing) => missing,
+            }
+        };
+        let time_left = limit.saturating_sub(now_nanos());
+        if !waits || !(prepare::gives_memory() || crate::svm_uefi::gives_memory() || time_left > 0 && copies::saves_within(time_left)) {
+            crate::kprintln!("[guest-room] refused: {} MiB are missing, {} MiB are free", missing >> 20, mem::free_guest_ram_bytes() >> 20);
+            return Err(memory_is_missing(missing));
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// The guest with this instance has the memory for its start.
+pub fn started(id: u64) {
+    RESERVES.lock().started(id);
+}
+
+/// Refuses a guest that no person waits for, or one more program in a running guest, under the same
+/// rule. It holds no reserve.
+pub fn check(start: u64) -> Result<(), String> {
+    match RESERVES.lock().missing(start, memory(&[])) {
+        0 => Ok(()),
+        missing => Err(memory_is_missing(missing)),
+    }
+}
+
+/// So many programs run in the shared guest with this instance.
+pub fn set_programs(id: u64, programs: usize) {
+    RESERVES.lock().set_programs(id, programs);
+}

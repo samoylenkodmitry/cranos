@@ -66,6 +66,7 @@ mod idt;
 mod i2c_hid;
 mod input;
 mod guest_requests;
+mod guest_room;
 mod intents;
 mod links;
 mod documents;

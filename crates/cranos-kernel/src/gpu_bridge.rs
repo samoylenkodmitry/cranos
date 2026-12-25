@@ -56,7 +56,7 @@ pub const VENUS_SHM_BYTES: u64 = 4096 << 20;
 /// Per-client blob allocation quota (4 GiB, covering both VRAM and host-visible blobs).
 pub const VENUS_CLIENT_QUOTA_BYTES: u64 = 4096 << 20;
 /// Maximum parallel Venus app guests served by one GPU-service micro-VM.
-pub const MAX_VENUS_CLIENTS: usize = 4;
+pub const MAX_VENUS_CLIENTS: usize = 8;
 
 /// Per-guest Venus + opt-in side-channel flags passed to VM execution loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

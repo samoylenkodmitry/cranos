@@ -132,15 +132,14 @@ pub fn stick_not_opened(raw_reason: &str) -> &'static str {
     }
 }
 
-/// The reason when CranOS starts nothing, because the program would have too little memory later. It has
-/// both sizes. [`app_launch_failure`] keeps this text for the person.
-pub fn not_enough_memory(need: u64, free: u64) -> String {
-    let size = |mib: u64, round: u64| match mib {
-        0..1024 => format!("{mib} MB"),
-        _ => format!("{}.{} GB", (mib + round) * 10 / 1024 / 10, (mib + round) * 10 / 1024 % 10),
-    };
-    // The larger number never looks like the smaller one.
-    format!("{MEMORY_NEED}{} of memory and {} is free", size(need.div_ceil(1 << 20), 102), size(free >> 20, 0))
+/// The reason when CranOS starts nothing, because a program would have too little memory later. It has
+/// the size that is missing. [`app_launch_failure`] keeps this text for the person.
+pub fn memory_is_missing(bytes: u64) -> String {
+    // The person never closes too little because of the rounding.
+    match bytes.div_ceil(1 << 20) {
+        mib @ 0..1024 => format!("{MEMORY_NEED}{mib} MB more memory"),
+        mib => format!("{MEMORY_NEED}{}.{} GB more memory", (mib + 102) * 10 / 1024 / 10, (mib + 102) * 10 / 1024 % 10),
+    }
 }
 
 const MEMORY_NEED: &str = "it needs ";

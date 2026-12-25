@@ -1263,6 +1263,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                     crate::live_window::V2Windows(rev.get(), Rc::clone(&s_ws));
                     crate::tasks::TaskWindows(crate::tasks::view_revision(), front);
+                    crate::compose_rt::ComposeWindows(crate::compose_rt::view_revision(), front);
                     crate::interactive::Windows(crate::interactive::revision(), front);
                     crate::native::Windows(crate::native::revision(), front);
                     crate::embedded_apps::mount_all();

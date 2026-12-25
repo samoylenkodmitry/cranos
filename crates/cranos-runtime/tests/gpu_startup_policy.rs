@@ -380,6 +380,20 @@ fn model_load_never_tears_down_running_or_idle_gpu_service_when_shared_compute_a
         ModelLoadGpuAction::StopIdleServiceThenInitNativeGsp
     );
 
+    // After a transient compute-worker fault is cleared (shared_card_unsupported stays false),
+    // the next model load MUST attach a fresh shared compute worker even while active or kept
+    // Venus clients remain registered on the GPU service (never trying to stop_idle_service!).
+    let post_fault_with_kept_clients = ModelLoadGpuInputs {
+        iommu_gpu_assigned: true,
+        shared_service: SharedServiceState::Ready,
+        shared_card_unsupported: false,
+        ..idle_shared
+    };
+    assert_eq!(
+        evaluate_model_load_gpu(&post_fault_with_kept_clients),
+        ModelLoadGpuAction::AttachSharedCard
+    );
+
     // CPU-only request, already-ready compute, direct-GPU lease, hypervisor, and unavailable service fallback.
     assert_eq!(
         evaluate_model_load_gpu(&ModelLoadGpuInputs {

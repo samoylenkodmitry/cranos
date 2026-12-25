@@ -155,6 +155,7 @@ pub fn click(index: usize, entry: &Entry) -> Option<u64> {
     if !shown {
         return None;
     }
+    crate::boot_trace::maybe_record_first_app_pixel(job.surface);
     crate::kprintln!("[prepare] a person opened '{}'", entry.label);
     note_opened(entry);
     Some(job.surface)

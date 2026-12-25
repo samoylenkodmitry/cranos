@@ -33,14 +33,22 @@ def sample_windows(client, surfaces):
     if (not service["ready"] or not service["alive"] or not service["card_open"]
             or service["card_lost"] or service["stopping"]):
         raise ValueError("the graphics service needs a live compute channel")
-    window = get("/vm/window")
+    points = venus_windows(client, service, surfaces)
+    end = time.monotonic()
+    return [dict(start=start, end=end, backend=backend, model=health["model"],
+                 gpu_cooling=inference.get("gpu_cooling"), **p) for p in points]
+
+
+def venus_windows(client, service, surfaces):
+    """Read presentation counters even when the model's compute channel is closed."""
+    window = json.loads(client.get("/vm/window", timeout=5)[0])
     if not window["active"]:
         raise ValueError("start a Venus window")
 
     if surfaces:
         if len(set(surfaces)) != len(surfaces):
             raise ValueError("choose distinct session surfaces")
-        managed = get("/desktop")["managed_windows"]
+        managed = json.loads(client.get("/desktop", timeout=5)[0])["managed_windows"]
         points = []
         for surface in surfaces:
             session, = [s for s in window["sessions"] if s["surface_id"] == surface]
@@ -54,9 +62,7 @@ def sample_windows(client, surfaces):
     else:
         points = [window_counters(service, window, window, None)]
 
-    end = time.monotonic()
-    return [dict(start=start, end=end, backend=backend, model=health["model"],
-                 gpu_cooling=inference.get("gpu_cooling"), **p) for p in points]
+    return points
 
 
 def window_counters(service, window, session, owners):

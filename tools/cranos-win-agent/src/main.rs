@@ -23,6 +23,7 @@ fn main() {
     use std::time::{Duration, Instant};
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
+    use cranos_win_agent::reconnect::pause_before_connect;
     use cranos_win_agent::{clock, look};
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
@@ -200,6 +201,7 @@ fn main() {
             continue;
         };
         backoff_ms = 250;
+        let connected = Instant::now();
         let _ = stream.set_nodelay(true);
         let _ = stream.set_nonblocking(true);
         logger.log(&format!("connected to gateway {addr}"));
@@ -695,6 +697,6 @@ fn main() {
             release_modifier_keys(&mod_rel);
         }
         logger.log("gateway connection closed; reconnecting");
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(pause_before_connect(connected.elapsed()));
     }
 }

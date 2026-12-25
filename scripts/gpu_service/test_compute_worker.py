@@ -208,6 +208,8 @@ def test_worker_direct(worker_exe: Path):
         t0 = time.monotonic()
         st, _, _, _, wid, wva = worker_rpc(sock, WORKER_WINDOW_BEGIN, 0, win_total)
         assert st == OK and wid > 0 and wva % WINDOW_ALIGN == 0
+        # ReadWindow must stay in its disjoint [512 GiB, 1 TiB) VA partition away from RW VRAM.
+        assert 0x80_0000_0000 <= wva < (1 << 40), f"window VA out of disjoint partition: {wva:#x}"
         for chunk_bytes in (256 << 20, 44 << 20):
             cfd = make_rw_memfd(4096)
             try:
@@ -218,6 +220,12 @@ def test_worker_direct(worker_exe: Path):
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert elapsed_ms >= 50.0, f"expected >= 50 ms delay across 2 chunks, got {elapsed_ms:.1f} ms"
         st, *_ = worker_rpc(sock, WORKER_GIVE, 0, wid)
+        assert st == OK
+        # Subsequent RW VRAM take after ReadWindow give must stay strictly below 0x80_0000_0000.
+        st, _, _, _, vid, vva = worker_rpc(sock, WORKER_TAKE, KIND_VRAM, 4 << 20)
+        assert st == OK and vid > 0
+        assert 0x20_0000_0000 <= vva < 0x80_0000_0000, f"RW VRAM VA crossed into window partition: {vva:#x}"
+        st, *_ = worker_rpc(sock, WORKER_GIVE, 0, vid)
         assert st == OK
         st, *_ = worker_rpc(sock, WORKER_CLOSE)
         assert st == OK

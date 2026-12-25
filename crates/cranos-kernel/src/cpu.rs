@@ -682,6 +682,12 @@ pub fn clock_text() -> (bool, alloc::string::String) {
     (good, clock_rate::text(rate.source, first, rate.timer_hz, tsc_hz(), runs))
 }
 
+/// Name of the active initial TSC clock calibration source.
+pub fn clock_source_name() -> &'static str {
+    let source = RATE.lock().source;
+    if source.is_empty() { "TSC" } else { source }
+}
+
 /// The rates for `GET /health`.
 pub fn clock_json() -> alloc::string::String {
     let rate = RATE.lock();

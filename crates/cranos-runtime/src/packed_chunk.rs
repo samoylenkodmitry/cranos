@@ -65,24 +65,49 @@ fn is_empty(raw: &[u8]) -> bool {
         && words.chunks(64).all(|words| words.iter().fold(0, |all, word| all | word) == 0)
 }
 
-/// Unpacks the block `number` into `raw`. A chunk with the length [`CHUNK`] is not packed.
-pub fn unpack(stored: &[u8], number: usize, raw: &mut [u8]) -> Result<(), &'static str> {
+/// Unpacks `count` consecutive blocks starting at `first_block` into `raw` (`raw.len() == count * BLOCK`)
+/// in one pass over the length table. A chunk with the length [`CHUNK`] is not packed.
+pub fn unpack_range(
+    stored: &[u8],
+    first_block: usize,
+    count: usize,
+    raw: &mut [u8],
+) -> Result<(), &'static str> {
+    let want_end = first_block
+        .checked_add(count)
+        .filter(|&end| end <= BLOCKS && raw.len() == count * BLOCK)
+        .ok_or("packed block range invalid")?;
     if stored.len() == CHUNK {
-        raw.copy_from_slice(&stored[number * BLOCK..][..BLOCK]);
+        raw.copy_from_slice(&stored[first_block * BLOCK..][..count * BLOCK]);
         return Ok(());
     }
     let table = stored.get(..TABLE).ok_or("packed chunk without its table")?;
-    let len = |block: usize| u32::from_le_bytes(core::array::from_fn(|i| table[block * 4 + i])) as usize;
-    let start = (0..number).try_fold(TABLE, |sum, block| sum.checked_add(len(block)));
-    let block = start.and_then(|start| stored.get(start..start.checked_add(len(number))?));
-    let block = block.ok_or("packed block outside of its chunk")?;
-    match block.len() {
-        0 => raw.fill(0),
-        BLOCK => raw.copy_from_slice(block),
-        _ => match lz4_flex::block::decompress_into(block, raw) {
-            Ok(BLOCK) => {}
-            _ => return Err("damaged packed block"),
-        },
+    let mut lens = [0usize; BLOCKS];
+    for (slot, chunk) in lens.iter_mut().zip(table.chunks_exact(4)) {
+        *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+    }
+    let mut pos = lens[..first_block]
+        .iter()
+        .try_fold(TABLE, |sum, &len| sum.checked_add(len))
+        .ok_or("packed block outside of its chunk")?;
+    for (block_idx, dst) in (first_block..want_end).zip(raw.chunks_exact_mut(BLOCK)) {
+        let len = lens[block_idx];
+        let end = pos.checked_add(len).ok_or("packed block outside of its chunk")?;
+        let block = stored.get(pos..end).ok_or("packed block outside of its chunk")?;
+        match len {
+            0 => dst.fill(0),
+            BLOCK => dst.copy_from_slice(block),
+            _ => match lz4_flex::block::decompress_into(block, dst) {
+                Ok(BLOCK) => {}
+                _ => return Err("damaged packed block"),
+            },
+        }
+        pos = end;
     }
     Ok(())
+}
+
+/// Unpacks the block `number` into `raw`. A chunk with the length [`CHUNK`] is not packed.
+pub fn unpack(stored: &[u8], number: usize, raw: &mut [u8]) -> Result<(), &'static str> {
+    unpack_range(stored, number, 1, raw)
 }

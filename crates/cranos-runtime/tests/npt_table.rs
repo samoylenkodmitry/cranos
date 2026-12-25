@@ -629,3 +629,160 @@ fn cow_snapshot_host_dma_write_privatizes_chunk_without_mutating_shared_frame() 
     assert_eq!(pool.release_all_sparse(snap_vm), 2);
     assert_eq!(pool.sparse_bytes(), 0);
 }
+
+/// The entry of the last table for `gpa`, and the place of its byte.
+fn leaf_of(root_pa: u64, gpa: u64) -> (u64, u64) {
+    let mut table = root_pa;
+    for shift in [39, 30, 21, 12] {
+        let entry = unsafe { *(table as *const u64).add((gpa >> shift) as usize & 511) };
+        assert_eq!(entry & 1, 1, "{gpa:#x} has no entry");
+        let base = entry & 0x000F_FFFF_FFFF_F000;
+        if shift == 12 || (shift == 21 && entry & (1 << 7) != 0) {
+            let size = 1u64 << shift;
+            return (entry, (base & !(size - 1)) + gpa % size);
+        }
+        table = base;
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use cranos_runtime::page_copies::PageCopies;
+
+    const PIECES: usize = 4;
+    const PAGE: usize = PAGE_4K as usize;
+    let bytes = 16 * FRAME_2M;
+    let layout = Layout::from_size_align(bytes, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc(layout) };
+    assert!(!raw.is_null());
+    let mut pool = FramePool::new(raw as u64, bytes);
+    let (stored_vm, container) = (SparseVmId(200), SparseVmId(201));
+    let stored: Vec<_> = (0..PIECES).map(|piece| (piece, pool.alloc_sparse_frame(stored_vm, 0).unwrap())).collect();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % below
+    };
+    let mut model = vec![0u8; PIECES * FRAME_2M];
+    for byte in model.iter_mut() {
+        *byte = random(256) as u8;
+    }
+    for &(piece, place) in &stored {
+        let from = &model[piece * FRAME_2M..][..FRAME_2M];
+        unsafe { std::slice::from_raw_parts_mut(place as *mut u8, FRAME_2M) }.copy_from_slice(from);
+    }
+    let before = model.clone();
+
+    let mut npt = npt::NptTable::new_guest_ram_cow_snapshot(PIECES * FRAME_2M, &stored).unwrap().with_small_copies();
+    let mem = npt.mem_table();
+    let mut flushes = 0;
+    for round in 0..3000 {
+        // Piece 0 gets many writes, piece 3 gets none.
+        let piece = [0, 0, 0, 0, 1, 2][random(6)];
+        let at = piece * FRAME_2M + random(if piece == 0 { FRAME_2M } else { 40 * PAGE });
+        let len = (1 + random(2 * PAGE)).min((piece + 1) * FRAME_2M - at);
+        let new: Vec<u8> = (0..len).map(|_| random(256) as u8).collect();
+        if round % 2 == 0 {
+            // CranOS writes, for example the data of a disk.
+            npt.ensure_ram_range_writable_with(at as u64, len, || pool.alloc_sparse_frame(container, 0), || flushes += 1)
+                .unwrap();
+            assert!(unsafe { mem.write_bytes(at as u64, &new) });
+        } else {
+            // The processor of the guest writes. It stops at each page without the right to write.
+            for (offset, byte) in new.iter().enumerate() {
+                let gpa = (at + offset) as u64;
+                let (mut entry, mut place) = leaf_of(npt.root_pa(), gpa);
+                if entry & 2 == 0 {
+                    assert!(npt.is_cow_gpa(gpa));
+                    let done = npt.fault_cow_write_with(gpa, || pool.alloc_sparse_frame(container, 0), || flushes += 1);
+                    assert_eq!(done, Ok(true));
+                    (entry, place) = leaf_of(npt.root_pa(), gpa);
+                }
+                assert_eq!(entry & 2, 2);
+                unsafe { *(place as *mut u8) = *byte };
+            }
+        }
+        model[at..at + len].copy_from_slice(&new);
+    }
+
+    // CranOS and the guest see the same bytes at the same place, and the stored guest did not change.
+    let mut seen = vec![0; model.len()];
+    assert!(unsafe { mem.read_bytes(0, &mut seen) });
+    assert!(seen == model);
+    for page in 0..model.len() / PAGE {
+        let (_, place) = leaf_of(npt.root_pa(), (page * PAGE) as u64);
+        assert_eq!(mem.page_hpa(page / 512, page % 512), Some(place), "page {page}");
+        assert!(unsafe { std::slice::from_raw_parts(place as *const u8, PAGE) } == &model[page * PAGE..][..PAGE]);
+    }
+    for &(piece, place) in &stored {
+        let now = unsafe { std::slice::from_raw_parts(place as *const u8, FRAME_2M) };
+        assert!(now == &before[piece * FRAME_2M..][..FRAME_2M], "piece {piece}");
+    }
+    // Piece 0 is whole again, 1 and 2 share most of their pages, 3 is the piece of the stored guest.
+    assert!(!mem.is_split(0) && !npt.is_cow_gpa(0));
+    assert!(mem.is_split(1) && mem.is_split(2) && npt.is_cow_gpa(PAGE_2M));
+    assert_eq!(mem.chunk_hpa(3), Some(stored[3].1));
+    assert_eq!(npt.copied_bytes(), 2 * PAGE_2M);
+    assert_eq!(flushes, npt.cow_fault_count());
+
+    // Without memory nothing changes, also when the places of 4 KiB are used up.
+    let free = |npt: &mut npt::NptTable, gpa: u64| npt.fault_cow_write_with(gpa, || None, || {});
+    let mut failed = None;
+    for page in (0..100).map(|group| 3 * PAGE_2M + (group * PageCopies::GROUP) as u64 * PAGE_4K) {
+        let copies = npt.cow_fault_count();
+        if free(&mut npt, page).is_err() {
+            assert_eq!((npt.cow_fault_count(), leaf_of(npt.root_pa(), page).0 & 2), (copies, 0));
+            failed = Some(page);
+            break;
+        }
+    }
+    let failed = failed.expect("the memory never ended");
+    assert!(npt.is_cow_gpa(failed));
+    assert!(unsafe { mem.read_bytes(0, &mut seen) } && seen == model);
+    assert_eq!(npt.fault_cow_write_with(failed, || pool.alloc_sparse_frame(container, 0), || {}), Ok(true));
+    assert!(unsafe { mem.read_bytes(0, &mut seen) } && seen == model);
+
+    drop(npt);
+    assert_eq!(pool.release_all_sparse(container), 3);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}
+
+/// A program that fills its memory stops ten times for three quarters of a piece. Pages that lie alone take little memory.
+#[test]
+fn a_copy_grows_only_behind_private_pages() {
+    use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
+
+    let mut copies = PageCopies::default();
+    assert!(copies.reserve(PAGES, || Some(PAGE_2M)));
+    let mut write = |piece: usize, page: usize| {
+        let step = copies.step(piece, page);
+        if let Step::Copy(pages) = &step {
+            for page in pages.clone() {
+                assert!(copies.take(piece, page).is_some());
+            }
+        }
+        step
+    };
+    // One page after another.
+    let mut steps = Vec::new();
+    for page in 0..PAGES {
+        match write(0, page) {
+            Step::Nothing => {}
+            Step::Join => break,
+            step => steps.push(step),
+        }
+    }
+    let wanted = [0..4, 4..8, 8..16, 16..32, 32..64, 64..128, 128..192, 192..256, 256..320, 320..384];
+    assert_eq!(steps, wanted.map(Step::Copy));
+    // Pages with a place between them, the last page of a piece, and a private page in the way.
+    assert_eq!([40, 81, 511].map(|page| write(1, page)), [40..44, 80..84, 508..512].map(Step::Copy));
+    assert_eq!(write(1, 72), Step::Copy(72..76));
+    assert_eq!(write(1, 76), Step::Copy(76..80));
+    assert_eq!(write(1, 64), Step::Copy(64..68));
+    assert_eq!(write(1, 68), Step::Copy(68..72));
+    assert_eq!(write(1, 84), Step::Copy(84..104));
+}

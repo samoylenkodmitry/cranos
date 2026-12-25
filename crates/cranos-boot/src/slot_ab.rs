@@ -130,7 +130,7 @@ impl File {
 
     fn read(&self, mut dst: &mut [u8]) -> Option<()> {
         while !dst.is_empty() {
-            let limit = dst.len().min(4 * 1024 * 1024);
+            let limit = dst.len().min(16 * 1024 * 1024);
             let mut n = limit;
             let status = unsafe { ((*self.0).read)(self.0, &mut n, dst.as_mut_ptr().cast()) };
             if status != EFI_SUCCESS || n == 0 || n > limit {

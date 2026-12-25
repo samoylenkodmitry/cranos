@@ -49,6 +49,7 @@ pub mod focus_contract;
 pub mod window_protocol_v2;
 pub mod windows_container;
 pub mod work_state;
+pub mod frame_pacer;
 pub mod frame_pool;
 pub mod futex;
 pub mod generated_app;

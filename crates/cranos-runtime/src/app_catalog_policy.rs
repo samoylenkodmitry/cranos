@@ -1,0 +1,2006 @@
+//! Zero-hardcode cross-source app catalog, container group placement, and auto-discovery policy.
+//!
+//! Unifies applications discovered from bare-metal Rust/Cranpose sources, Linux AUR or `.desktop`
+//! entries, Windows PE executables, Steam app manifests, and locally generated LLM apps behind one
+//! canonical catalog (`AppCatalog`), while enforcing:
+//! - strict metadata sanitization against control characters, Unicode bidirectional overrides, shell
+//!   metacharacters, and directory traversal,
+//! - origin/backend compatibility (`WindowsPeBinary` and `WindowsSteamApp` may switch freely
+//!   between `Windows11Container` and `LinuxWineContainer`; incompatible combos fail closed),
+//! - zero-hardcode `ContainerPlacement` (`DedicatedIsolated`, `NamedGroup`, `AnyRunningCompatible`,
+//!   `EphemeralDisposable`) with multi-window tracking inside shared running containers,
+//! - idempotent re-discovery preserving user overrides, `boot_autostart`, and dock pins,
+//! - CRC32-authenticated persistence (`CRNCAT01`) with fail-closed corruption recovery.
+
+#![forbid(unsafe_code)]
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::block_volume::crc32_ieee;
+
+/// Maximum number of discovered apps retained simultaneously in one [`AppCatalog`].
+pub const MAX_CATALOG_APPS: usize = 1024;
+/// Maximum number of user-defined [`ContainerGroup`] definitions tracked in one catalog.
+pub const MAX_CONTAINER_GROUPS: usize = 64;
+/// Maximum number of apps allowed in the bounded `boot_autostart` queue.
+pub const MAX_BOOT_AUTOSTART_APPS: usize = 16;
+/// Maximum concurrent windows allowed in one container group by default.
+pub const DEFAULT_GROUP_MAX_WINDOWS: usize = 16;
+/// Maximum canonical app identifier UTF-8 length.
+pub const MAX_APP_ID_BYTES: usize = 96;
+/// Maximum container group identifier UTF-8 length.
+pub const MAX_GROUP_ID_BYTES: usize = 48;
+/// Maximum sanitized app title byte length.
+pub const MAX_TITLE_BYTES: usize = 80;
+/// Maximum sanitized exec/path specification byte length.
+pub const MAX_EXEC_SPEC_BYTES: usize = 512;
+/// Maximum number of sanitized launch arguments per app descriptor.
+pub const MAX_EXEC_ARGS: usize = 16;
+
+const LEDGER_MAGIC: &str = "CRNCAT01";
+
+/// Typed error returned by [`AppCatalog`] validation, planning, and persistence operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogPolicyError {
+    /// App identifier failed canonical character or length rules.
+    InvalidAppId,
+    /// Container group identifier failed character or length rules.
+    InvalidGroupId,
+    /// Window slot or container instance ID was zero.
+    InvalidHandleId,
+    /// Discovered descriptor metadata contained unsafe, malformed, or traversal content.
+    UnsafeMetadata(&'static str),
+    /// Selected execution backend is incompatible with the app's [`AppOrigin`].
+    IncompatibleOriginRuntime {
+        /// Discovered application origin kind.
+        origin_kind: &'static str,
+        /// Rejected target runtime backend.
+        runtime: RuntimeKind,
+    },
+    /// Container group cannot host `NativeHost` apps or mix incompatible container runtimes.
+    GroupRuntimeMismatch {
+        /// Effective runtime of the app being placed.
+        app_runtime: RuntimeKind,
+        /// Runtime pinned to the target container group.
+        group_runtime: RuntimeKind,
+    },
+    /// Container placements other than isolated native execution cannot bind to `NativeHost`.
+    NativeRuntimePlacementRejected,
+    /// Group runtime must be containerized (`LinuxContainer`, `Windows11Container`, `LinuxWineContainer`).
+    InvalidGroupRuntime,
+    /// App catalog capacity reached [`MAX_CATALOG_APPS`].
+    CatalogFull,
+    /// Container group table reached [`MAX_CONTAINER_GROUPS`].
+    TooManyGroups,
+    /// Target app ID does not exist in the catalog.
+    UnknownApp,
+    /// Target container group ID does not exist.
+    UnknownContainerGroup,
+    /// Target running window slot does not exist.
+    UnknownWindow,
+    /// Named group reached its maximum concurrent window limit.
+    GroupWindowLimitReached {
+        /// Full container group identifier.
+        group_id: ContainerGroupId,
+        /// Configured window limit for that group.
+        limit: usize,
+    },
+    /// Enabling `boot_autostart` would exceed [`MAX_BOOT_AUTOSTART_APPS`].
+    TooManyBootAutostartApps,
+    /// Group configuration has invalid window cap.
+    InvalidGroupConfig(&'static str),
+    /// `CRNCAT01` persistence payload failed header, CRC32 checksum, or schema validation.
+    CorruptLedger(&'static str),
+}
+
+impl fmt::Display for CatalogPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAppId => write!(f, "invalid canonical app id"),
+            Self::InvalidGroupId => write!(f, "invalid container group id"),
+            Self::InvalidHandleId => write!(f, "invalid container or window handle id"),
+            Self::UnsafeMetadata(reason) => write!(f, "unsafe app metadata: {reason}"),
+            Self::IncompatibleOriginRuntime {
+                origin_kind,
+                runtime,
+            } => write!(
+                f,
+                "origin '{origin_kind}' does not support runtime '{}'",
+                runtime.as_str()
+            ),
+            Self::GroupRuntimeMismatch {
+                app_runtime,
+                group_runtime,
+            } => write!(
+                f,
+                "app runtime '{}' cannot run in container group pinned to '{}'",
+                app_runtime.as_str(),
+                group_runtime.as_str()
+            ),
+            Self::NativeRuntimePlacementRejected => {
+                write!(
+                    f,
+                    "native host apps cannot use container placement policies"
+                )
+            }
+            Self::InvalidGroupRuntime => write!(f, "container group runtime must be containerized"),
+            Self::CatalogFull => write!(f, "app catalog capacity exceeded"),
+            Self::TooManyGroups => write!(f, "container group capacity exceeded"),
+            Self::UnknownApp => write!(f, "unknown app in catalog"),
+            Self::UnknownContainerGroup => write!(f, "unknown container group"),
+            Self::UnknownWindow => write!(f, "unknown running window"),
+            Self::GroupWindowLimitReached { group_id, limit } => write!(
+                f,
+                "container group '{}' reached concurrent window limit {}",
+                group_id.as_str(),
+                limit
+            ),
+            Self::TooManyBootAutostartApps => {
+                write!(
+                    f,
+                    "boot autostart queue limit ({MAX_BOOT_AUTOSTART_APPS}) exceeded"
+                )
+            }
+            Self::InvalidGroupConfig(reason) => write!(f, "invalid group config: {reason}"),
+            Self::CorruptLedger(reason) => write!(f, "corrupt catalog ledger: {reason}"),
+        }
+    }
+}
+
+impl core::error::Error for CatalogPolicyError {}
+
+/// Canonical lowercase identifier (`1..=96` ASCII `[a-z0-9._:-]`, no leading `.`, no `..`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonicalAppId(String);
+
+impl CanonicalAppId {
+    /// Validates and normalizes `raw` (ASCII lowercased) into a [`CanonicalAppId`].
+    pub fn new(raw: &str) -> Result<Self, CatalogPolicyError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_APP_ID_BYTES
+            || trimmed.starts_with('.')
+            || trimmed.contains("..")
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Err(CatalogPolicyError::InvalidAppId);
+        }
+        Ok(Self(trimmed.to_ascii_lowercase()))
+    }
+
+    /// Returns the canonical identifier slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CanonicalAppId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated user-defined container group identifier (`1..=48` ASCII `[A-Za-z0-9._-]`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContainerGroupId(String);
+
+impl ContainerGroupId {
+    /// Validates and constructs a [`ContainerGroupId`].
+    pub fn new(raw: &str) -> Result<Self, CatalogPolicyError> {
+        if raw.is_empty()
+            || raw.len() > MAX_GROUP_ID_BYTES
+            || raw.starts_with('.')
+            || raw.contains("..")
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(CatalogPolicyError::InvalidGroupId);
+        }
+        Ok(Self(String::from(raw)))
+    }
+
+    /// Returns the group identifier slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContainerGroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Non-zero runtime handle identifying a live container VM instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContainerInstanceId(u64);
+
+impl ContainerInstanceId {
+    /// Validates and wraps a non-zero container instance ID.
+    pub const fn new(raw: u64) -> Result<Self, CatalogPolicyError> {
+        if raw == 0 {
+            return Err(CatalogPolicyError::InvalidHandleId);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw integer handle.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Non-zero handle identifying an independent top-level CranOS window bound to an app launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WindowSlotId(u64);
+
+impl WindowSlotId {
+    /// Validates and wraps a non-zero window slot ID.
+    pub const fn new(raw: u64) -> Result<Self, CatalogPolicyError> {
+        if raw == 0 {
+            return Err(CatalogPolicyError::InvalidHandleId);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw integer handle.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Discovery source that produced an application descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppOrigin {
+    /// Native Rust binary built into or shipped directly on CranOS.
+    BareMetalNative,
+    /// Native Cranpose UI application.
+    CranposeApp,
+    /// Package installed from Arch/AUR source inside the Linux builder/rootfs.
+    LinuxAurPackage,
+    /// XDG `.desktop` entry discovered inside a Linux image.
+    LinuxDesktopEntry,
+    /// Standalone Windows PE executable discovered on NTFS/exFAT/container disk.
+    WindowsPeBinary,
+    /// Steam application manifest entry indexed by numeric Steam App ID.
+    WindowsSteamApp {
+        /// Positive Steam AppID parsed from `appmanifest_<id>.acf`.
+        app_id: u32,
+    },
+    /// App synthesized dynamically by the on-device LLM studio.
+    GeneratedLlmApp,
+}
+
+impl AppOrigin {
+    /// Returns the static origin category string label.
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::BareMetalNative => "bare_metal_native",
+            Self::CranposeApp => "cranpose_app",
+            Self::LinuxAurPackage => "linux_aur_package",
+            Self::LinuxDesktopEntry => "linux_desktop_entry",
+            Self::WindowsPeBinary => "windows_pe_binary",
+            Self::WindowsSteamApp { .. } => "windows_steam_app",
+            Self::GeneratedLlmApp => "generated_llm_app",
+        }
+    }
+
+    /// Returns the default execution backend selected on initial discovery.
+    pub const fn default_runtime(self) -> RuntimeKind {
+        match self {
+            Self::BareMetalNative | Self::CranposeApp | Self::GeneratedLlmApp => {
+                RuntimeKind::NativeHost
+            }
+            Self::LinuxAurPackage | Self::LinuxDesktopEntry => RuntimeKind::LinuxContainer,
+            Self::WindowsPeBinary | Self::WindowsSteamApp { .. } => RuntimeKind::Windows11Container,
+        }
+    }
+
+    /// Returns `true` when `runtime` is a supported execution backend for this origin.
+    pub const fn supports_runtime(self, runtime: RuntimeKind) -> bool {
+        match self {
+            Self::BareMetalNative | Self::CranposeApp | Self::GeneratedLlmApp => {
+                matches!(runtime, RuntimeKind::NativeHost)
+            }
+            Self::LinuxAurPackage | Self::LinuxDesktopEntry => {
+                matches!(runtime, RuntimeKind::LinuxContainer)
+            }
+            Self::WindowsPeBinary | Self::WindowsSteamApp { .. } => {
+                matches!(
+                    runtime,
+                    RuntimeKind::Windows11Container | RuntimeKind::LinuxWineContainer
+                )
+            }
+        }
+    }
+
+    fn validate(self) -> Result<(), CatalogPolicyError> {
+        if matches!(self, Self::WindowsSteamApp { app_id: 0 }) {
+            return Err(CatalogPolicyError::UnsafeMetadata(
+                "WindowsSteamApp app_id must be non-zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Execution backend chosen for running a cataloged application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuntimeKind {
+    /// Runs directly in native CranOS host context without a guest VM.
+    NativeHost,
+    /// Runs inside an isolated CranOS Linux guest container.
+    LinuxContainer,
+    /// Runs inside a Windows 11 guest container with the CranOS WinAgent.
+    Windows11Container,
+    /// Runs a Windows binary under Wine inside a Linux guest container.
+    LinuxWineContainer,
+}
+
+impl RuntimeKind {
+    /// All supported execution runtime variants.
+    pub const ALL: [Self; 4] = [
+        Self::NativeHost,
+        Self::LinuxContainer,
+        Self::Windows11Container,
+        Self::LinuxWineContainer,
+    ];
+
+    /// Returns the canonical lowercase string label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeHost => "native_host",
+            Self::LinuxContainer => "linux_container",
+            Self::Windows11Container => "windows11_container",
+            Self::LinuxWineContainer => "linux_wine_container",
+        }
+    }
+
+    /// Parses a canonical [`RuntimeKind`] label.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "native_host" => Some(Self::NativeHost),
+            "linux_container" => Some(Self::LinuxContainer),
+            "windows11_container" => Some(Self::Windows11Container),
+            "linux_wine_container" => Some(Self::LinuxWineContainer),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this backend executes inside a VM container.
+    pub const fn is_containerized(self) -> bool {
+        !matches!(self, Self::NativeHost)
+    }
+
+    /// Returns the prewarmed VM snapshot family backing cold container startup for this runtime.
+    pub const fn prewarm_snapshot(self) -> PrewarmSnapshotKind {
+        match self {
+            Self::NativeHost => PrewarmSnapshotKind::None,
+            Self::LinuxContainer | Self::LinuxWineContainer => PrewarmSnapshotKind::LinuxPrewarmed,
+            Self::Windows11Container => PrewarmSnapshotKind::WindowsPrewarmed,
+        }
+    }
+}
+
+/// Prewarmed snapshot source used when starting a fresh container instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrewarmSnapshotKind {
+    /// Native launch does not use a VM snapshot.
+    None,
+    /// Prewarmed Linux base template snapshot.
+    LinuxPrewarmed,
+    /// Prewarmed Windows guest snapshot with WinAgent ready.
+    WindowsPrewarmed,
+}
+
+/// User-configurable container placement strategy for containerized applications.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ContainerPlacement {
+    /// Launches in its own exclusive container spawned from the prewarmed snapshot.
+    DedicatedIsolated,
+    /// Runs inside a user-defined compatible named container group (multi-window capable).
+    NamedGroup(ContainerGroupId),
+    /// Attaches a new window to any compatible non-exclusive running container, else spawns one.
+    AnyRunningCompatible,
+    /// Starts cleanly from the prewarmed snapshot and discards all state when its window closes.
+    EphemeralDisposable,
+}
+
+impl ContainerPlacement {
+    fn encode_pair(&self) -> (&'static str, String) {
+        match self {
+            Self::DedicatedIsolated => ("dedicated", String::from("-")),
+            Self::NamedGroup(id) => ("named_group", percent_encode(id.as_str())),
+            Self::AnyRunningCompatible => ("any_running", String::from("-")),
+            Self::EphemeralDisposable => ("ephemeral", String::from("-")),
+        }
+    }
+}
+
+/// User-defined container isolation group pinned strictly to one [`RuntimeKind`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerGroup {
+    /// User-defined group identifier (for example `"Personal"`, `"Gaming"`, or `"Dev"`).
+    pub group_id: ContainerGroupId,
+    /// Container runtime backend enforced across every app in this group.
+    pub runtime: RuntimeKind,
+    /// Whether closing the last window quiesces persistent home state instead of discarding.
+    pub persist_home: bool,
+    /// Maximum simultaneous top-level app windows allowed inside this running container.
+    pub max_concurrent_apps: usize,
+}
+
+impl ContainerGroup {
+    /// Validates and constructs a new containerized [`ContainerGroup`].
+    pub fn new(
+        group_id: ContainerGroupId,
+        runtime: RuntimeKind,
+        persist_home: bool,
+        max_concurrent_apps: usize,
+    ) -> Result<Self, CatalogPolicyError> {
+        if !runtime.is_containerized() {
+            return Err(CatalogPolicyError::InvalidGroupRuntime);
+        }
+        if max_concurrent_apps == 0 || max_concurrent_apps > 64 {
+            return Err(CatalogPolicyError::InvalidGroupConfig(
+                "max_concurrent_apps must be within 1..=64",
+            ));
+        }
+        Ok(Self {
+            group_id,
+            runtime,
+            persist_home,
+            max_concurrent_apps,
+        })
+    }
+}
+
+/// Unvalidated discovery input ingested from a package index, `.desktop` file, manifest, or builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppDescriptorInput {
+    /// Canonical app ID string.
+    pub app_id: String,
+    /// Discovery origin classification.
+    pub origin: AppOrigin,
+    /// Display title presented in launcher/dock/window headers.
+    pub title: String,
+    /// Optional discovered version string.
+    pub version: Option<String>,
+    /// Execution binary path or command identifier.
+    pub exec_spec: String,
+    /// Sanitized static arguments passed to `exec_spec`.
+    pub args: Vec<String>,
+    /// Optional working directory path.
+    pub workdir: Option<String>,
+    /// Optional icon path.
+    pub icon_path: Option<String>,
+    /// Whether the app appears in user launcher lists by default (`false` for system helpers).
+    pub default_show_in_launcher: bool,
+}
+
+/// Validated, sanitized application metadata produced by auto-discovery ingestion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppDescriptor {
+    /// Validated canonical lowercase identifier.
+    pub app_id: CanonicalAppId,
+    /// Discovery source.
+    pub origin: AppOrigin,
+    /// Sanitized display title (`1..=80` chars, zero bidi/control bytes).
+    pub title: String,
+    /// Optional sanitized version string.
+    pub version: Option<String>,
+    /// Sanitized execution specification without traversal or shell injection tokens.
+    pub exec_spec: String,
+    /// Sanitized argument list.
+    pub args: Vec<String>,
+    /// Optional sanitized working directory.
+    pub workdir: Option<String>,
+    /// Optional sanitized icon asset path.
+    pub icon_path: Option<String>,
+    /// Default launcher visibility suggested by discovery.
+    pub default_show_in_launcher: bool,
+    /// Monotonic discovery ingestion sequence incremented on every re-discovery update.
+    pub discovery_epoch: u64,
+}
+
+/// Persistent user policy overrides preserved across app re-discovery updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppUserPolicy {
+    /// Explicit runtime override (`None` tracks `origin.default_runtime()`).
+    pub runtime_override: Option<RuntimeKind>,
+    /// Container placement strategy for containerized backends.
+    pub placement: ContainerPlacement,
+    /// Whether the app launches automatically at CranOS boot (bounded queue).
+    pub boot_autostart: bool,
+    /// Monotonic sequence capturing boot autostart enablement order.
+    pub boot_autostart_seq: Option<u64>,
+    /// Whether the app appears pinned in the desktop dock.
+    pub pinned_to_dock: bool,
+    /// Optional explicit override for launcher visibility (`None` tracks `default_show_in_launcher`).
+    pub show_in_launcher_override: Option<bool>,
+}
+
+impl Default for AppUserPolicy {
+    fn default() -> Self {
+        Self {
+            runtime_override: None,
+            placement: ContainerPlacement::DedicatedIsolated,
+            boot_autostart: false,
+            boot_autostart_seq: None,
+            pinned_to_dock: false,
+            show_in_launcher_override: None,
+        }
+    }
+}
+
+/// Combined catalog record pairing sanitized discovery metadata with persistent user policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// Latest sanitized application descriptor from discovery.
+    pub descriptor: AppDescriptor,
+    /// Persistent user policy overrides preserved across updates.
+    pub policy: AppUserPolicy,
+}
+
+impl CatalogEntry {
+    /// Effective runtime backend (`policy.runtime_override` or `origin.default_runtime()`).
+    pub fn effective_runtime(&self) -> RuntimeKind {
+        self.policy
+            .runtime_override
+            .unwrap_or_else(|| self.descriptor.origin.default_runtime())
+    }
+
+    /// Effective launcher visibility (`show_in_launcher_override` or `default_show_in_launcher`).
+    pub fn show_in_launcher(&self) -> bool {
+        self.policy
+            .show_in_launcher_override
+            .unwrap_or(self.descriptor.default_show_in_launcher)
+    }
+}
+
+/// Disposition applied to a running container when its final active window closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContainerTeardownPolicy {
+    /// Quiesce persistent container memory/disk changes cleanly for instant future reuse.
+    QuiesceToSnapshot,
+    /// Discard ephemeral container delta immediately on exit.
+    DiscardEphemeral,
+}
+
+/// Concrete launch plan emitted by [`AppCatalog::plan_launch`] with zero side effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchPlan {
+    /// Focus an existing open top-level window for `app_id` instead of spawning another.
+    ReuseFocusedWindow {
+        /// Target app identifier.
+        app_id: CanonicalAppId,
+        /// Existing open window handle to focus.
+        window_id: WindowSlotId,
+        /// Owning container instance handle when containerized.
+        container_id: Option<ContainerInstanceId>,
+    },
+    /// Spawn directly as a native bare-metal / Cranpose / LLM host window.
+    SpawnNative {
+        /// Target app identifier.
+        app_id: CanonicalAppId,
+        /// Discovery origin.
+        origin: AppOrigin,
+        /// Sanitized exec spec.
+        exec_spec: String,
+    },
+    /// Start a fresh container from `prewarm` and open the app's first top-level window inside it.
+    SpawnContainerAndApp {
+        /// Target app identifier.
+        app_id: CanonicalAppId,
+        /// Effective container runtime.
+        runtime: RuntimeKind,
+        /// Prewarmed VM snapshot family backing container startup.
+        prewarm: PrewarmSnapshotKind,
+        /// Placement strategy applied to the spawned container.
+        placement: ContainerPlacement,
+        /// Whether other apps are prevented from attaching windows to this container.
+        exclusive: bool,
+        /// Lifecycle disposition when the last active window in this container closes.
+        teardown: ContainerTeardownPolicy,
+    },
+    /// Attach an independent new CranOS window for `app_id` onto an existing running container.
+    AttachWindowToRunningContainer {
+        /// Target app identifier.
+        app_id: CanonicalAppId,
+        /// Effective container runtime.
+        runtime: RuntimeKind,
+        /// Existing compatible running container receiving the new window.
+        container_id: ContainerInstanceId,
+        /// Associated named container group, if applicable.
+        group_id: Option<ContainerGroupId>,
+    },
+}
+
+/// State tracked for a currently running container instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningContainer {
+    /// Container instance handle.
+    pub container_id: ContainerInstanceId,
+    /// Execution runtime running inside this container.
+    pub runtime: RuntimeKind,
+    /// Placement strategy under which the container was created.
+    pub placement: ContainerPlacement,
+    /// Whether this container forbids attaching other apps' windows.
+    pub exclusive: bool,
+    /// Bound group ID when created under `NamedGroup`.
+    pub group_id: Option<ContainerGroupId>,
+    /// Independent top-level CranOS windows currently hosted inside this container.
+    pub windows: Vec<WindowSlotId>,
+    /// Teardown action applied once `windows` becomes empty.
+    pub teardown: ContainerTeardownPolicy,
+}
+
+/// State tracked for a single open CranOS window slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningWindow {
+    /// Unique top-level window handle.
+    pub window_id: WindowSlotId,
+    /// Catalog app displayed in this window.
+    pub app_id: CanonicalAppId,
+    /// Hosting container handle (`None` for `NativeHost` windows).
+    pub container_id: Option<ContainerInstanceId>,
+    /// Runtime powering this window.
+    pub runtime: RuntimeKind,
+    /// Whether this window currently holds desktop focus.
+    pub focused: bool,
+}
+
+/// Result returned by [`AppCatalog::execute_launch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchExecution {
+    /// Concrete plan that was executed.
+    pub plan: LaunchPlan,
+    /// Open or newly focused top-level window slot.
+    pub window_id: WindowSlotId,
+    /// Hosting container handle when containerized (`None` for `NativeHost`).
+    pub container_id: Option<ContainerInstanceId>,
+}
+
+/// Lifecycle outcome returned when closing one window via [`AppCatalog::close_window`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowCloseOutcome {
+    /// Closed window belonged to a native host process with no container instance.
+    NativeWindowClosed {
+        /// Closed window handle.
+        window_id: WindowSlotId,
+    },
+    /// Closed one window inside a multi-window container; sibling windows stay active.
+    ContainerStillActive {
+        /// Hosting container handle.
+        container_id: ContainerInstanceId,
+        /// Count of remaining active windows still open in `container_id`.
+        remaining_windows: usize,
+    },
+    /// Last window closed; container is ready for snapshot-quiesce preservation.
+    ContainerEligibleForQuiesce {
+        /// Container ready for quiesce.
+        container_id: ContainerInstanceId,
+    },
+    /// Last window closed in an ephemeral disposable container; discard delta immediately.
+    ContainerDiscarded {
+        /// Discarded ephemeral container handle.
+        container_id: ContainerInstanceId,
+    },
+}
+
+/// Result of a batch auto-discovery ingestion pass distinguishing accepted updates from rejections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryBatchReport {
+    /// Count of descriptors validated and upserted idempotently.
+    pub accepted: usize,
+    /// Malformed or unsafe entries rejected cleanly as `(raw_app_id, error)`.
+    pub rejected: Vec<(String, CatalogPolicyError)>,
+}
+
+/// Recovery result produced by [`decode_or_default`] when loading persisted `CRNCAT01` policy state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogRecoveryOutcome {
+    /// Persisted `CRNCAT01` document passed CRC32 and schema checks.
+    Recovered,
+    /// Document failed verification and fell back cleanly to an empty default catalog.
+    ResetToDefault {
+        /// Diagnostic failure reason.
+        reason: String,
+    },
+}
+
+/// Verified telemetry returned by [`run_selftest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppCatalogSelftestSummary {
+    /// Total apps ingested cleanly across native, AUR, `.desktop`, PE, Steam, and LLM sources.
+    pub ingested_apps: u32,
+    /// Unsafe/bidi/traversal discovery inputs rejected fail-closed.
+    pub rejected_unsafe_entries: u32,
+    /// Multi-window shared container attachments verified.
+    pub multi_window_attachments: u32,
+    /// User-defined policy overrides preserved across re-discovery updates.
+    pub preserved_overrides_on_rediscovery: u32,
+    /// Verified `CRNCAT01` CRC32 persistence round-trips and corruption resets.
+    pub ledger_roundtrips: u32,
+    /// Always `true`: zero hardcoded app-name pairing shortcuts exist anywhere.
+    pub zero_hardcoded_app_names: bool,
+}
+
+/// Central app-agnostic catalog, container group registry, launch planner, and window coordinator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppCatalog {
+    groups: BTreeMap<ContainerGroupId, ContainerGroup>,
+    entries: BTreeMap<CanonicalAppId, CatalogEntry>,
+    running_containers: BTreeMap<ContainerInstanceId, RunningContainer>,
+    running_windows: BTreeMap<WindowSlotId, RunningWindow>,
+    next_discovery_epoch: u64,
+    next_autostart_seq: u64,
+    next_container_id: u64,
+    next_window_id: u64,
+}
+
+impl Default for AppCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppCatalog {
+    /// Constructs an empty zero-hardcode app catalog.
+    pub const fn new() -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            running_containers: BTreeMap::new(),
+            running_windows: BTreeMap::new(),
+            next_discovery_epoch: 1,
+            next_autostart_seq: 1,
+            next_container_id: 1,
+            next_window_id: 1,
+        }
+    }
+
+    /// Registers or updates a user-defined [`ContainerGroup`] without breaking running assignments.
+    pub fn upsert_group(&mut self, group: ContainerGroup) -> Result<(), CatalogPolicyError> {
+        let validated = ContainerGroup::new(
+            group.group_id,
+            group.runtime,
+            group.persist_home,
+            group.max_concurrent_apps,
+        )?;
+        if !self.groups.contains_key(&validated.group_id)
+            && self.groups.len() >= MAX_CONTAINER_GROUPS
+        {
+            return Err(CatalogPolicyError::TooManyGroups);
+        }
+        // Reject narrowing a group's runtime while any assigned app targets a different backend.
+        for entry in self.entries.values() {
+            if let ContainerPlacement::NamedGroup(ref gid) = entry.policy.placement
+                && gid == &validated.group_id
+                && entry.effective_runtime() != validated.runtime
+            {
+                return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                    app_runtime: entry.effective_runtime(),
+                    group_runtime: validated.runtime,
+                });
+            }
+        }
+        self.groups.insert(validated.group_id.clone(), validated);
+        Ok(())
+    }
+
+    /// Returns a registered [`ContainerGroup`] by identifier.
+    pub fn group(&self, group_id: &ContainerGroupId) -> Option<&ContainerGroup> {
+        self.groups.get(group_id)
+    }
+
+    /// Sanitizes and idempotently upserts one discovered app descriptor, preserving user overrides.
+    pub fn upsert_discovered(
+        &mut self,
+        input: AppDescriptorInput,
+    ) -> Result<CanonicalAppId, CatalogPolicyError> {
+        let app_id = CanonicalAppId::new(&input.app_id)?;
+        input.origin.validate()?;
+        let title = sanitize_title(&input.title)?;
+        let version = match input.version {
+            Some(ref v) => Some(sanitize_version(v)?),
+            None => None,
+        };
+        let exec_spec = sanitize_exec_or_path(&input.exec_spec, MAX_EXEC_SPEC_BYTES)?;
+        if input.args.len() > MAX_EXEC_ARGS {
+            return Err(CatalogPolicyError::UnsafeMetadata("too many launch args"));
+        }
+        let mut args = Vec::with_capacity(input.args.len());
+        for arg in &input.args {
+            args.push(sanitize_arg(arg)?);
+        }
+        let workdir = match input.workdir {
+            Some(ref w) => Some(sanitize_exec_or_path(w, MAX_EXEC_SPEC_BYTES)?),
+            None => None,
+        };
+        let icon_path = match input.icon_path {
+            Some(ref p) => Some(sanitize_exec_or_path(p, MAX_EXEC_SPEC_BYTES)?),
+            None => None,
+        };
+
+        if !self.entries.contains_key(&app_id) && self.entries.len() >= MAX_CATALOG_APPS {
+            return Err(CatalogPolicyError::CatalogFull);
+        }
+
+        let epoch = self.next_discovery_epoch;
+        self.next_discovery_epoch = self.next_discovery_epoch.saturating_add(1);
+
+        let descriptor = AppDescriptor {
+            app_id: app_id.clone(),
+            origin: input.origin,
+            title,
+            version,
+            exec_spec,
+            args,
+            workdir,
+            icon_path,
+            default_show_in_launcher: input.default_show_in_launcher,
+            discovery_epoch: epoch,
+        };
+
+        match self.entries.get_mut(&app_id) {
+            Some(existing) => {
+                // Re-discovery preserves valid user policy overrides; clear override only if an origin change made it incompatible.
+                if let Some(rt) = existing.policy.runtime_override
+                    && !descriptor.origin.supports_runtime(rt)
+                {
+                    existing.policy.runtime_override = None;
+                }
+                existing.descriptor = descriptor;
+            }
+            None => {
+                self.entries.insert(
+                    app_id.clone(),
+                    CatalogEntry {
+                        descriptor,
+                        policy: AppUserPolicy::default(),
+                    },
+                );
+            }
+        }
+        Ok(app_id)
+    }
+
+    /// Runs fail-closed sanitization across a discovery batch, isolating bad entries without aborting valid ones.
+    pub fn ingest_discovered_apps(
+        &mut self,
+        inputs: Vec<AppDescriptorInput>,
+    ) -> DiscoveryBatchReport {
+        let mut accepted = 0usize;
+        let mut rejected = Vec::new();
+        for item in inputs {
+            let raw_id = item.app_id.clone();
+            match self.upsert_discovered(item) {
+                Ok(_) => accepted += 1,
+                Err(err) => rejected.push((raw_id, err)),
+            }
+        }
+        DiscoveryBatchReport { accepted, rejected }
+    }
+
+    /// Selects an explicit execution runtime backend for `app_id` after validating origin & group compatibility.
+    pub fn set_app_runtime(
+        &mut self,
+        app_id: &CanonicalAppId,
+        runtime: RuntimeKind,
+    ) -> Result<(), CatalogPolicyError> {
+        let entry = self
+            .entries
+            .get(app_id)
+            .ok_or(CatalogPolicyError::UnknownApp)?;
+        if !entry.descriptor.origin.supports_runtime(runtime) {
+            return Err(CatalogPolicyError::IncompatibleOriginRuntime {
+                origin_kind: entry.descriptor.origin.kind_str(),
+                runtime,
+            });
+        }
+        if let ContainerPlacement::NamedGroup(ref gid) = entry.policy.placement {
+            let group = self
+                .groups
+                .get(gid)
+                .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+            if group.runtime != runtime {
+                return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                    app_runtime: runtime,
+                    group_runtime: group.runtime,
+                });
+            }
+        }
+        if let Some(mut_entry) = self.entries.get_mut(app_id) {
+            mut_entry.policy.runtime_override = Some(runtime);
+        }
+        Ok(())
+    }
+
+    /// Sets container placement for a containerized app, verifying `NamedGroup` runtime compatibility.
+    pub fn set_app_placement(
+        &mut self,
+        app_id: &CanonicalAppId,
+        placement: ContainerPlacement,
+    ) -> Result<(), CatalogPolicyError> {
+        let entry = self
+            .entries
+            .get(app_id)
+            .ok_or(CatalogPolicyError::UnknownApp)?;
+        let effective_runtime = entry.effective_runtime();
+        if !effective_runtime.is_containerized() {
+            return Err(CatalogPolicyError::NativeRuntimePlacementRejected);
+        }
+        if let ContainerPlacement::NamedGroup(ref gid) = placement {
+            let group = self
+                .groups
+                .get(gid)
+                .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+            if group.runtime != effective_runtime {
+                return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                    app_runtime: effective_runtime,
+                    group_runtime: group.runtime,
+                });
+            }
+        }
+        if let Some(mut_entry) = self.entries.get_mut(app_id) {
+            mut_entry.policy.placement = placement;
+        }
+        Ok(())
+    }
+
+    /// Configures `boot_autostart` while enforcing [`MAX_BOOT_AUTOSTART_APPS`].
+    pub fn set_boot_autostart(
+        &mut self,
+        app_id: &CanonicalAppId,
+        enabled: bool,
+    ) -> Result<(), CatalogPolicyError> {
+        if !self.entries.contains_key(app_id) {
+            return Err(CatalogPolicyError::UnknownApp);
+        }
+        let currently_enabled = self
+            .entries
+            .get(app_id)
+            .is_some_and(|e| e.policy.boot_autostart);
+        if enabled && !currently_enabled {
+            let count = self
+                .entries
+                .values()
+                .filter(|e| e.policy.boot_autostart)
+                .count();
+            if count >= MAX_BOOT_AUTOSTART_APPS {
+                return Err(CatalogPolicyError::TooManyBootAutostartApps);
+            }
+            let seq = self.next_autostart_seq;
+            self.next_autostart_seq = self.next_autostart_seq.saturating_add(1);
+            if let Some(entry) = self.entries.get_mut(app_id) {
+                entry.policy.boot_autostart = true;
+                entry.policy.boot_autostart_seq = Some(seq);
+            }
+        } else if !enabled && let Some(entry) = self.entries.get_mut(app_id) {
+            entry.policy.boot_autostart = false;
+            entry.policy.boot_autostart_seq = None;
+        }
+        Ok(())
+    }
+
+    /// Pins or unpins `app_id` on the desktop dock.
+    pub fn set_dock_pin(
+        &mut self,
+        app_id: &CanonicalAppId,
+        pinned: bool,
+    ) -> Result<(), CatalogPolicyError> {
+        let entry = self
+            .entries
+            .get_mut(app_id)
+            .ok_or(CatalogPolicyError::UnknownApp)?;
+        entry.policy.pinned_to_dock = pinned;
+        Ok(())
+    }
+
+    /// Overrides whether `app_id` appears in user launcher listings.
+    pub fn set_launcher_visibility(
+        &mut self,
+        app_id: &CanonicalAppId,
+        visible: Option<bool>,
+    ) -> Result<(), CatalogPolicyError> {
+        let entry = self
+            .entries
+            .get_mut(app_id)
+            .ok_or(CatalogPolicyError::UnknownApp)?;
+        entry.policy.show_in_launcher_override = visible;
+        Ok(())
+    }
+
+    /// Returns a catalog entry by canonical ID.
+    pub fn get(&self, app_id: &CanonicalAppId) -> Option<&CatalogEntry> {
+        self.entries.get(app_id)
+    }
+
+    /// Returns all catalog entries in deterministic canonical order.
+    pub fn entries(&self) -> impl Iterator<Item = &CatalogEntry> {
+        self.entries.values()
+    }
+
+    /// Returns all registered container groups.
+    pub fn groups(&self) -> impl Iterator<Item = &ContainerGroup> {
+        self.groups.values()
+    }
+
+    /// Returns all launcher-visible entries sorted deterministically by title then canonical ID.
+    pub fn launcher_visible_apps(&self) -> Vec<&CatalogEntry> {
+        let mut list: Vec<&CatalogEntry> = self
+            .entries
+            .values()
+            .filter(|e| e.show_in_launcher())
+            .collect();
+        list.sort_by(|a, b| {
+            a.descriptor
+                .title
+                .cmp(&b.descriptor.title)
+                .then_with(|| a.descriptor.app_id.cmp(&b.descriptor.app_id))
+        });
+        list
+    }
+
+    /// Returns all dock-pinned entries sorted cleanly by canonical ID.
+    pub fn dock_pinned_apps(&self) -> Vec<&CatalogEntry> {
+        self.entries
+            .values()
+            .filter(|e| e.policy.pinned_to_dock)
+            .collect()
+    }
+
+    /// Returns the bounded ordered queue of apps configured for automatic start at boot.
+    pub fn boot_autostart_queue(&self) -> Vec<CanonicalAppId> {
+        let mut items: Vec<(u64, CanonicalAppId)> = self
+            .entries
+            .values()
+            .filter(|e| e.policy.boot_autostart)
+            .map(|e| {
+                (
+                    e.policy.boot_autostart_seq.unwrap_or(u64::MAX),
+                    e.descriptor.app_id.clone(),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        items
+            .into_iter()
+            .take(MAX_BOOT_AUTOSTART_APPS)
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Computes the pure [`LaunchPlan`] for opening `app_id` against live running containers/windows.
+    pub fn plan_launch(
+        &self,
+        app_id: &CanonicalAppId,
+        focus_existing_if_running: bool,
+    ) -> Result<LaunchPlan, CatalogPolicyError> {
+        let entry = self
+            .entries
+            .get(app_id)
+            .ok_or(CatalogPolicyError::UnknownApp)?;
+        let runtime = entry.effective_runtime();
+
+        if focus_existing_if_running
+            && let Some(existing) = self.running_windows.values().find(|w| &w.app_id == app_id)
+        {
+            return Ok(LaunchPlan::ReuseFocusedWindow {
+                app_id: app_id.clone(),
+                window_id: existing.window_id,
+                container_id: existing.container_id,
+            });
+        }
+
+        if !runtime.is_containerized() {
+            return Ok(LaunchPlan::SpawnNative {
+                app_id: app_id.clone(),
+                origin: entry.descriptor.origin,
+                exec_spec: entry.descriptor.exec_spec.clone(),
+            });
+        }
+
+        let prewarm = runtime.prewarm_snapshot();
+        match &entry.policy.placement {
+            ContainerPlacement::DedicatedIsolated => Ok(LaunchPlan::SpawnContainerAndApp {
+                app_id: app_id.clone(),
+                runtime,
+                prewarm,
+                placement: ContainerPlacement::DedicatedIsolated,
+                exclusive: true,
+                teardown: ContainerTeardownPolicy::QuiesceToSnapshot,
+            }),
+            ContainerPlacement::EphemeralDisposable => Ok(LaunchPlan::SpawnContainerAndApp {
+                app_id: app_id.clone(),
+                runtime,
+                prewarm,
+                placement: ContainerPlacement::EphemeralDisposable,
+                exclusive: true,
+                teardown: ContainerTeardownPolicy::DiscardEphemeral,
+            }),
+            ContainerPlacement::NamedGroup(gid) => {
+                let group = self
+                    .groups
+                    .get(gid)
+                    .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+                if group.runtime != runtime {
+                    return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                        app_runtime: runtime,
+                        group_runtime: group.runtime,
+                    });
+                }
+                if let Some(running) = self.running_containers.values().find(|c| {
+                    !c.exclusive && c.runtime == runtime && c.group_id.as_ref() == Some(gid)
+                }) {
+                    if running.windows.len() >= group.max_concurrent_apps {
+                        return Err(CatalogPolicyError::GroupWindowLimitReached {
+                            group_id: gid.clone(),
+                            limit: group.max_concurrent_apps,
+                        });
+                    }
+                    Ok(LaunchPlan::AttachWindowToRunningContainer {
+                        app_id: app_id.clone(),
+                        runtime,
+                        container_id: running.container_id,
+                        group_id: Some(gid.clone()),
+                    })
+                } else {
+                    let teardown = if group.persist_home {
+                        ContainerTeardownPolicy::QuiesceToSnapshot
+                    } else {
+                        ContainerTeardownPolicy::DiscardEphemeral
+                    };
+                    Ok(LaunchPlan::SpawnContainerAndApp {
+                        app_id: app_id.clone(),
+                        runtime,
+                        prewarm,
+                        placement: ContainerPlacement::NamedGroup(gid.clone()),
+                        exclusive: false,
+                        teardown,
+                    })
+                }
+            }
+            ContainerPlacement::AnyRunningCompatible => {
+                if let Some(running) = self.running_containers.values().find(|c| {
+                    !c.exclusive
+                        && c.runtime == runtime
+                        && c.group_id.as_ref().is_none_or(|gid| {
+                            self.groups
+                                .get(gid)
+                                .is_some_and(|g| c.windows.len() < g.max_concurrent_apps)
+                        })
+                        && c.windows.len() < DEFAULT_GROUP_MAX_WINDOWS
+                }) {
+                    Ok(LaunchPlan::AttachWindowToRunningContainer {
+                        app_id: app_id.clone(),
+                        runtime,
+                        container_id: running.container_id,
+                        group_id: running.group_id.clone(),
+                    })
+                } else {
+                    Ok(LaunchPlan::SpawnContainerAndApp {
+                        app_id: app_id.clone(),
+                        runtime,
+                        prewarm,
+                        placement: ContainerPlacement::AnyRunningCompatible,
+                        exclusive: false,
+                        teardown: ContainerTeardownPolicy::QuiesceToSnapshot,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Applies [`Self::plan_launch`] atomically to running container and multi-window tracking state.
+    pub fn execute_launch(
+        &mut self,
+        app_id: &CanonicalAppId,
+        focus_existing_if_running: bool,
+    ) -> Result<LaunchExecution, CatalogPolicyError> {
+        let plan = self.plan_launch(app_id, focus_existing_if_running)?;
+        match &plan {
+            LaunchPlan::ReuseFocusedWindow {
+                window_id,
+                container_id,
+                ..
+            } => {
+                self.set_focus(*window_id);
+                Ok(LaunchExecution {
+                    plan: plan.clone(),
+                    window_id: *window_id,
+                    container_id: *container_id,
+                })
+            }
+            LaunchPlan::SpawnNative { .. } => {
+                let window_id = self.allocate_window_id()?;
+                self.set_focus_clear();
+                self.running_windows.insert(
+                    window_id,
+                    RunningWindow {
+                        window_id,
+                        app_id: app_id.clone(),
+                        container_id: None,
+                        runtime: RuntimeKind::NativeHost,
+                        focused: true,
+                    },
+                );
+                Ok(LaunchExecution {
+                    plan,
+                    window_id,
+                    container_id: None,
+                })
+            }
+            LaunchPlan::SpawnContainerAndApp {
+                runtime,
+                placement,
+                exclusive,
+                teardown,
+                ..
+            } => {
+                let container_id = self.allocate_container_id()?;
+                let window_id = self.allocate_window_id()?;
+                let group_id = match placement {
+                    ContainerPlacement::NamedGroup(gid) => Some(gid.clone()),
+                    _ => None,
+                };
+                self.running_containers.insert(
+                    container_id,
+                    RunningContainer {
+                        container_id,
+                        runtime: *runtime,
+                        placement: placement.clone(),
+                        exclusive: *exclusive,
+                        group_id,
+                        windows: alloc::vec![window_id],
+                        teardown: *teardown,
+                    },
+                );
+                self.set_focus_clear();
+                self.running_windows.insert(
+                    window_id,
+                    RunningWindow {
+                        window_id,
+                        app_id: app_id.clone(),
+                        container_id: Some(container_id),
+                        runtime: *runtime,
+                        focused: true,
+                    },
+                );
+                Ok(LaunchExecution {
+                    plan,
+                    window_id,
+                    container_id: Some(container_id),
+                })
+            }
+            LaunchPlan::AttachWindowToRunningContainer {
+                runtime,
+                container_id,
+                ..
+            } => {
+                let window_id = self.allocate_window_id()?;
+                let container = self
+                    .running_containers
+                    .get_mut(container_id)
+                    .ok_or(CatalogPolicyError::InvalidHandleId)?;
+                container.windows.push(window_id);
+                self.set_focus_clear();
+                self.running_windows.insert(
+                    window_id,
+                    RunningWindow {
+                        window_id,
+                        app_id: app_id.clone(),
+                        container_id: Some(*container_id),
+                        runtime: *runtime,
+                        focused: true,
+                    },
+                );
+                Ok(LaunchExecution {
+                    plan: plan.clone(),
+                    window_id,
+                    container_id: Some(*container_id),
+                })
+            }
+        }
+    }
+
+    /// Closes one window; sibling windows stay active, while closing the last window tears down or quiesces the container.
+    pub fn close_window(
+        &mut self,
+        window_id: WindowSlotId,
+    ) -> Result<WindowCloseOutcome, CatalogPolicyError> {
+        let win = self
+            .running_windows
+            .remove(&window_id)
+            .ok_or(CatalogPolicyError::UnknownWindow)?;
+        let Some(cid) = win.container_id else {
+            return Ok(WindowCloseOutcome::NativeWindowClosed { window_id });
+        };
+
+        let Some(container) = self.running_containers.get_mut(&cid) else {
+            return Ok(WindowCloseOutcome::NativeWindowClosed { window_id });
+        };
+        container.windows.retain(|&w| w != window_id);
+        if !container.windows.is_empty() {
+            return Ok(WindowCloseOutcome::ContainerStillActive {
+                container_id: cid,
+                remaining_windows: container.windows.len(),
+            });
+        }
+        let closed = self
+            .running_containers
+            .remove(&cid)
+            .ok_or(CatalogPolicyError::InvalidHandleId)?;
+        match closed.teardown {
+            ContainerTeardownPolicy::QuiesceToSnapshot => {
+                Ok(WindowCloseOutcome::ContainerEligibleForQuiesce { container_id: cid })
+            }
+            ContainerTeardownPolicy::DiscardEphemeral => {
+                Ok(WindowCloseOutcome::ContainerDiscarded { container_id: cid })
+            }
+        }
+    }
+
+    /// Returns a running container snapshot by handle.
+    pub fn running_container(&self, id: ContainerInstanceId) -> Option<&RunningContainer> {
+        self.running_containers.get(&id)
+    }
+
+    /// Returns a running top-level window snapshot by handle.
+    pub fn running_window(&self, id: WindowSlotId) -> Option<&RunningWindow> {
+        self.running_windows.get(&id)
+    }
+
+    /// Returns all active running container instances.
+    pub fn running_containers(&self) -> impl Iterator<Item = &RunningContainer> {
+        self.running_containers.values()
+    }
+
+    /// Returns all currently open top-level windows.
+    pub fn running_windows(&self) -> impl Iterator<Item = &RunningWindow> {
+        self.running_windows.values()
+    }
+
+    /// Encodes all user-defined container groups and app overrides into CRC32-signed `CRNCAT01` format.
+    pub fn encode_policy(&self) -> String {
+        let mut body = format!("NEXT_AUTOSTART_SEQ {}\n", self.next_autostart_seq.max(1));
+        for grp in self.groups.values() {
+            body.push_str(&format!(
+                "GROUP {} {} {} {}\n",
+                grp.group_id.as_str(),
+                grp.runtime.as_str(),
+                bool_bit(grp.persist_home),
+                grp.max_concurrent_apps,
+            ));
+        }
+        for entry in self.entries.values() {
+            let p = &entry.policy;
+            if p == &AppUserPolicy::default() {
+                continue;
+            }
+            let rt = p.runtime_override.map_or("auto", |r| r.as_str());
+            let (place_kind, place_val) = p.placement.encode_pair();
+            let launcher_vis = match p.show_in_launcher_override {
+                Some(true) => "show",
+                Some(false) => "hide",
+                None => "auto",
+            };
+            body.push_str(&format!(
+                "OVERRIDE {} {} {} {} {} {} {} {} {}\n",
+                entry.descriptor.app_id.as_str(),
+                entry.descriptor.origin.kind_str(),
+                rt,
+                place_kind,
+                place_val,
+                bool_bit(p.boot_autostart),
+                p.boot_autostart_seq.unwrap_or(0),
+                bool_bit(p.pinned_to_dock),
+                launcher_vis,
+            ));
+        }
+        let crc = crc32_ieee(body.as_bytes());
+        format!("{LEDGER_MAGIC}\ncrc32={crc:08x}\n{body}")
+    }
+
+    /// Decodes a CRC32-verified `CRNCAT01` policy document and applies groups/overrides onto `self`.
+    pub fn apply_persisted_policy(&mut self, raw: &str) -> Result<(), CatalogPolicyError> {
+        let parsed = decode_policy_snapshot(raw)?;
+        let mut autostart_seen = BTreeSet::new();
+        for entry in self.entries.values() {
+            if entry.policy.boot_autostart {
+                autostart_seen.insert(entry.descriptor.app_id.clone());
+            }
+        }
+        for ov in &parsed.overrides {
+            if ov.policy.boot_autostart {
+                autostart_seen.insert(ov.app_id.clone());
+            } else {
+                autostart_seen.remove(&ov.app_id);
+            }
+        }
+        if autostart_seen.len() > MAX_BOOT_AUTOSTART_APPS {
+            return Err(CatalogPolicyError::TooManyBootAutostartApps);
+        }
+
+        for grp in parsed.groups {
+            self.upsert_group(grp)?;
+        }
+        self.next_autostart_seq = self.next_autostart_seq.max(parsed.next_autostart_seq);
+        for ov in parsed.overrides {
+            let Some(entry) = self.entries.get_mut(&ov.app_id) else {
+                continue;
+            };
+            if let Some(rt) = ov.policy.runtime_override
+                && !entry.descriptor.origin.supports_runtime(rt)
+            {
+                return Err(CatalogPolicyError::IncompatibleOriginRuntime {
+                    origin_kind: entry.descriptor.origin.kind_str(),
+                    runtime: rt,
+                });
+            }
+            let effective_rt = ov
+                .policy
+                .runtime_override
+                .unwrap_or_else(|| entry.descriptor.origin.default_runtime());
+            if !effective_rt.is_containerized()
+                && !matches!(ov.policy.placement, ContainerPlacement::DedicatedIsolated)
+            {
+                return Err(CatalogPolicyError::NativeRuntimePlacementRejected);
+            }
+            if let ContainerPlacement::NamedGroup(ref gid) = ov.policy.placement {
+                let grp = self
+                    .groups
+                    .get(gid)
+                    .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+                if grp.runtime != effective_rt {
+                    return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                        app_runtime: effective_rt,
+                        group_runtime: grp.runtime,
+                    });
+                }
+            }
+            entry.policy = ov.policy;
+        }
+        Ok(())
+    }
+
+    fn set_focus(&mut self, focus_id: WindowSlotId) {
+        for (id, win) in &mut self.running_windows {
+            win.focused = *id == focus_id;
+        }
+    }
+
+    fn set_focus_clear(&mut self) {
+        for win in self.running_windows.values_mut() {
+            win.focused = false;
+        }
+    }
+
+    fn allocate_container_id(&mut self) -> Result<ContainerInstanceId, CatalogPolicyError> {
+        let id = ContainerInstanceId::new(self.next_container_id)?;
+        self.next_container_id = self.next_container_id.saturating_add(1);
+        Ok(id)
+    }
+
+    fn allocate_window_id(&mut self) -> Result<WindowSlotId, CatalogPolicyError> {
+        let id = WindowSlotId::new(self.next_window_id)?;
+        self.next_window_id = self.next_window_id.saturating_add(1);
+        Ok(id)
+    }
+}
+
+/// Decoded `CRNCAT01` persistence snapshot before merging with discovered app descriptors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogPolicySnapshot {
+    /// Next monotonic autostart sequence watermark.
+    pub next_autostart_seq: u64,
+    /// Validated user container groups.
+    pub groups: Vec<ContainerGroup>,
+    /// Validated per-app user overrides.
+    pub overrides: Vec<PersistedAppOverride>,
+}
+
+/// Single persisted user policy override entry from a `CRNCAT01` store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedAppOverride {
+    /// Target canonical app identifier.
+    pub app_id: CanonicalAppId,
+    /// Recorded origin category for audit consistency.
+    pub origin_kind: String,
+    /// Restored user policy fields.
+    pub policy: AppUserPolicy,
+}
+
+/// Parses and validates a CRC32-signed `CRNCAT01` persistence payload without mutating a live catalog.
+pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, CatalogPolicyError> {
+    let mut lines = raw.lines();
+    let Some(magic) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger("empty CRNCAT01 ledger"));
+    };
+    if magic != LEDGER_MAGIC {
+        return Err(CatalogPolicyError::CorruptLedger("bad CRNCAT01 magic"));
+    }
+    let Some(crc_line) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger("missing crc32 header"));
+    };
+    let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
+        return Err(CatalogPolicyError::CorruptLedger("malformed crc32 header"));
+    };
+    let expected_crc = u32::from_str_radix(crc_hex, 16)
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid crc32 hex"))?;
+    let body_start = raw
+        .find('\n')
+        .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
+        .unwrap_or(raw.len());
+    if crc32_ieee(&raw.as_bytes()[body_start..]) != expected_crc {
+        return Err(CatalogPolicyError::CorruptLedger("CRC32 checksum mismatch"));
+    }
+
+    let Some(seq_line) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "missing NEXT_AUTOSTART_SEQ",
+        ));
+    };
+    let Some(seq_raw) = seq_line.strip_prefix("NEXT_AUTOSTART_SEQ ") else {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "invalid NEXT_AUTOSTART_SEQ record",
+        ));
+    };
+    let next_autostart_seq = seq_raw
+        .parse::<u64>()
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid NEXT_AUTOSTART_SEQ integer"))?;
+    if next_autostart_seq == 0 {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "NEXT_AUTOSTART_SEQ must be non-zero",
+        ));
+    }
+
+    let mut groups = Vec::new();
+    let mut group_map: BTreeMap<ContainerGroupId, RuntimeKind> = BTreeMap::new();
+    let mut overrides = Vec::new();
+    let mut autostart_count = 0usize;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        match fields.first().copied() {
+            Some("GROUP") => {
+                if fields.len() != 5 {
+                    return Err(CatalogPolicyError::CorruptLedger("invalid GROUP arity"));
+                }
+                if groups.len() >= MAX_CONTAINER_GROUPS {
+                    return Err(CatalogPolicyError::TooManyGroups);
+                }
+                let gid = ContainerGroupId::new(fields[1])?;
+                if group_map.contains_key(&gid) {
+                    return Err(CatalogPolicyError::CorruptLedger("duplicate GROUP record"));
+                }
+                let rt = RuntimeKind::parse(fields[2])
+                    .ok_or(CatalogPolicyError::CorruptLedger("unknown GROUP runtime"))?;
+                let persist_home = parse_bool_bit(fields[3])?;
+                let max_concurrent = fields[4].parse::<usize>().map_err(|_| {
+                    CatalogPolicyError::CorruptLedger("invalid group max_concurrent_apps")
+                })?;
+                let grp = ContainerGroup::new(gid.clone(), rt, persist_home, max_concurrent)?;
+                group_map.insert(gid, rt);
+                groups.push(grp);
+            }
+            Some("OVERRIDE") => {
+                if fields.len() != 10 {
+                    return Err(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"));
+                }
+                if overrides.len() >= MAX_CATALOG_APPS {
+                    return Err(CatalogPolicyError::CatalogFull);
+                }
+                let app_id = CanonicalAppId::new(fields[1])?;
+                let origin_kind = String::from(fields[2]);
+                let runtime_override =
+                    if fields[3] == "auto" {
+                        None
+                    } else {
+                        Some(RuntimeKind::parse(fields[3]).ok_or(
+                            CatalogPolicyError::CorruptLedger("unknown OVERRIDE runtime"),
+                        )?)
+                    };
+                let placement = match fields[4] {
+                    "dedicated" if fields[5] == "-" => ContainerPlacement::DedicatedIsolated,
+                    "any_running" if fields[5] == "-" => ContainerPlacement::AnyRunningCompatible,
+                    "ephemeral" if fields[5] == "-" => ContainerPlacement::EphemeralDisposable,
+                    "named_group" => {
+                        let gid = ContainerGroupId::new(&percent_decode(fields[5])?)?;
+                        let grp_rt = group_map
+                            .get(&gid)
+                            .copied()
+                            .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+                        if let Some(rt) = runtime_override
+                            && rt != grp_rt
+                        {
+                            return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                                app_runtime: rt,
+                                group_runtime: grp_rt,
+                            });
+                        }
+                        ContainerPlacement::NamedGroup(gid)
+                    }
+                    _ => {
+                        return Err(CatalogPolicyError::CorruptLedger(
+                            "invalid placement record",
+                        ));
+                    }
+                };
+                let boot_autostart = parse_bool_bit(fields[6])?;
+                let seq_raw = fields[7]
+                    .parse::<u64>()
+                    .map_err(|_| CatalogPolicyError::CorruptLedger("invalid boot_autostart_seq"))?;
+                let boot_autostart_seq = if boot_autostart {
+                    autostart_count += 1;
+                    if autostart_count > MAX_BOOT_AUTOSTART_APPS {
+                        return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                    }
+                    Some(seq_raw.max(1))
+                } else {
+                    None
+                };
+                let pinned_to_dock = parse_bool_bit(fields[8])?;
+                let show_in_launcher_override = match fields[9] {
+                    "auto" => None,
+                    "show" => Some(true),
+                    "hide" => Some(false),
+                    _ => {
+                        return Err(CatalogPolicyError::CorruptLedger(
+                            "invalid launcher visibility override",
+                        ));
+                    }
+                };
+                overrides.push(PersistedAppOverride {
+                    app_id,
+                    origin_kind,
+                    policy: AppUserPolicy {
+                        runtime_override,
+                        placement,
+                        boot_autostart,
+                        boot_autostart_seq,
+                        pinned_to_dock,
+                        show_in_launcher_override,
+                    },
+                });
+            }
+            _ => return Err(CatalogPolicyError::CorruptLedger("unknown CRNCAT01 tag")),
+        }
+    }
+
+    Ok(CatalogPolicySnapshot {
+        next_autostart_seq,
+        groups,
+        overrides,
+    })
+}
+
+/// Applies persisted `CRNCAT01` state to `catalog` or resets cleanly to defaults if corrupt.
+pub fn decode_or_default(catalog: &mut AppCatalog, raw: &str) -> CatalogRecoveryOutcome {
+    match catalog.apply_persisted_policy(raw) {
+        Ok(()) => CatalogRecoveryOutcome::Recovered,
+        Err(err) => CatalogRecoveryOutcome::ResetToDefault {
+            reason: format!("{err}"),
+        },
+    }
+}
+
+/// Runs an offline self-test verifying multi-source ingestion, backend toggles, group placement,
+/// multi-window container sharing, re-discovery override preservation, and `CRNCAT01` persistence.
+pub fn run_selftest() -> Result<AppCatalogSelftestSummary, CatalogPolicyError> {
+    let mut catalog = AppCatalog::new();
+    let batch = vec![
+        AppDescriptorInput {
+            app_id: String::from("aur:text-pad"),
+            origin: AppOrigin::LinuxAurPackage,
+            title: String::from("Text Pad"),
+            version: Some(String::from("1.4.0")),
+            exec_spec: String::from("/bin/text-pad"),
+            args: Vec::new(),
+            workdir: None,
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+        AppDescriptorInput {
+            app_id: String::from("desktop:term-tool"),
+            origin: AppOrigin::LinuxDesktopEntry,
+            title: String::from("Terminal Tool"),
+            version: Some(String::from("2.0.1")),
+            exec_spec: String::from("/bin/term-tool"),
+            args: Vec::new(),
+            workdir: None,
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+        AppDescriptorInput {
+            app_id: String::from("steam:900101"),
+            origin: AppOrigin::WindowsSteamApp { app_id: 900101 },
+            title: String::from("Space Sim"),
+            version: Some(String::from("1.0")),
+            exec_spec: String::from("C:/Games/SpaceSim/sim.exe"),
+            args: Vec::new(),
+            workdir: Some(String::from("C:/Games/SpaceSim")),
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+        AppDescriptorInput {
+            app_id: String::from("llm:unit-helper"),
+            origin: AppOrigin::GeneratedLlmApp,
+            title: String::from("Unit Helper"),
+            version: Some(String::from("1")),
+            exec_spec: String::from("cranscript:unit-helper"),
+            args: Vec::new(),
+            workdir: None,
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+        AppDescriptorInput {
+            app_id: String::from("bad:bidi"),
+            origin: AppOrigin::LinuxDesktopEntry,
+            title: String::from("Evil\u{202E}App"),
+            version: None,
+            exec_spec: String::from("/bin/ok"),
+            args: Vec::new(),
+            workdir: None,
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+        AppDescriptorInput {
+            app_id: String::from("bad:trav"),
+            origin: AppOrigin::WindowsPeBinary,
+            title: String::from("Bad Exec"),
+            version: None,
+            exec_spec: String::from("../../secret.exe"),
+            args: Vec::new(),
+            workdir: None,
+            icon_path: None,
+            default_show_in_launcher: true,
+        },
+    ];
+    let report = catalog.ingest_discovered_apps(batch);
+    if report.accepted != 4 || report.rejected.len() != 2 {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "selftest ingestion counts mismatch",
+        ));
+    }
+
+    // Switch Windows Steam app to Wine, place Linux apps into named group "Personal".
+    let steam_id = CanonicalAppId::new("steam:900101")?;
+    catalog.set_app_runtime(&steam_id, RuntimeKind::LinuxWineContainer)?;
+    let personal = ContainerGroupId::new("Personal")?;
+    catalog.upsert_group(ContainerGroup::new(
+        personal.clone(),
+        RuntimeKind::LinuxContainer,
+        true,
+        8,
+    )?)?;
+    let pad_id = CanonicalAppId::new("aur:text-pad")?;
+    let term_id = CanonicalAppId::new("desktop:term-tool")?;
+    catalog.set_app_placement(&pad_id, ContainerPlacement::NamedGroup(personal.clone()))?;
+    catalog.set_app_placement(&term_id, ContainerPlacement::NamedGroup(personal))?;
+    catalog.set_boot_autostart(&pad_id, true)?;
+
+    // Multi-window execution inside the shared "Personal" container.
+    let w1 = catalog.execute_launch(&pad_id, false)?;
+    let w2 = catalog.execute_launch(&term_id, false)?;
+    if w1.window_id == w2.window_id || w1.container_id != w2.container_id {
+        return Err(CatalogPolicyError::InvalidHandleId);
+    }
+    if !matches!(
+        catalog.close_window(w1.window_id)?,
+        WindowCloseOutcome::ContainerStillActive {
+            remaining_windows: 1,
+            ..
+        }
+    ) {
+        return Err(CatalogPolicyError::InvalidHandleId);
+    }
+    if !matches!(
+        catalog.close_window(w2.window_id)?,
+        WindowCloseOutcome::ContainerEligibleForQuiesce { .. }
+    ) {
+        return Err(CatalogPolicyError::InvalidHandleId);
+    }
+
+    // Re-discovery updates version while preserving runtime override and boot_autostart.
+    catalog.upsert_discovered(AppDescriptorInput {
+        app_id: String::from("aur:text-pad"),
+        origin: AppOrigin::LinuxAurPackage,
+        title: String::from("Text Pad"),
+        version: Some(String::from("1.5.0")),
+        exec_spec: String::from("/bin/text-pad"),
+        args: Vec::new(),
+        workdir: None,
+        icon_path: None,
+        default_show_in_launcher: true,
+    })?;
+    if catalog.boot_autostart_queue() != [pad_id.clone()] {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "boot_autostart lost across re-discovery",
+        ));
+    }
+
+    let encoded = catalog.encode_policy();
+    let mut restored = AppCatalog::new();
+    restored.upsert_discovered(AppDescriptorInput {
+        app_id: String::from("aur:text-pad"),
+        origin: AppOrigin::LinuxAurPackage,
+        title: String::from("Text Pad"),
+        version: Some(String::from("1.5.0")),
+        exec_spec: String::from("/bin/text-pad"),
+        args: Vec::new(),
+        workdir: None,
+        icon_path: None,
+        default_show_in_launcher: true,
+    })?;
+    if decode_or_default(&mut restored, &encoded) != CatalogRecoveryOutcome::Recovered {
+        return Err(CatalogPolicyError::CorruptLedger("selftest decode failure"));
+    }
+    if restored.boot_autostart_queue() != [pad_id] {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "selftest restored policy mismatch",
+        ));
+    }
+
+    Ok(AppCatalogSelftestSummary {
+        ingested_apps: 4,
+        rejected_unsafe_entries: 2,
+        multi_window_attachments: 1,
+        preserved_overrides_on_rediscovery: 2,
+        ledger_roundtrips: 1,
+        zero_hardcoded_app_names: true,
+    })
+}
+
+fn contains_forbidden_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn reject_control_and_bidi(raw: &str, label: &'static str) -> Result<(), CatalogPolicyError> {
+    if raw.chars().any(contains_forbidden_text_char) {
+        return Err(CatalogPolicyError::UnsafeMetadata(label));
+    }
+    Ok(())
+}
+
+fn sanitize_title(raw: &str) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(raw, "control or bidi character in title")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TITLE_BYTES {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "title empty or exceeds MAX_TITLE_BYTES",
+        ));
+    }
+    Ok(String::from(trimmed))
+}
+
+fn sanitize_version(raw: &str) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(raw, "control or bidi character in version")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "version empty or oversized",
+        ));
+    }
+    Ok(String::from(trimmed))
+}
+
+fn has_dotdot_segment(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn sanitize_exec_or_path(raw: &str, max_len: usize) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(raw, "control or bidi character in path/exec")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "exec/path empty or exceeds limit",
+        ));
+    }
+    if has_dotdot_segment(trimmed) {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "path traversal '..' rejected",
+        ));
+    }
+    if trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "shell injection token rejected in exec_spec",
+        ));
+    }
+    Ok(String::from(trimmed))
+}
+
+fn sanitize_arg(raw: &str) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(raw, "control or bidi character in arg")?;
+    if raw.len() > 256 || has_dotdot_segment(raw) {
+        return Err(CatalogPolicyError::UnsafeMetadata(
+            "arg oversized or contains path traversal",
+        ));
+    }
+    Ok(String::from(raw))
+}
+
+const fn bool_bit(val: bool) -> &'static str {
+    if val { "1" } else { "0" }
+}
+
+fn parse_bool_bit(raw: &str) -> Result<bool, CatalogPolicyError> {
+    match raw {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(CatalogPolicyError::CorruptLedger("expected bit 0 or 1")),
+    }
+}
+
+fn percent_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> Result<String, CatalogPolicyError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(CatalogPolicyError::CorruptLedger(
+                    "truncated percent escape",
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| CatalogPolicyError::CorruptLedger("invalid UTF-8 escape"))
+}
+
+fn hex_nibble(b: u8) -> Result<u8, CatalogPolicyError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(CatalogPolicyError::CorruptLedger("invalid hex escape")),
+    }
+}

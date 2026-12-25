@@ -3157,7 +3157,8 @@ fn start_with_shared_home(
             return Err("The container closes now. Try again in a few seconds.".into());
         }
         if running && handoff.is_none() {
-            let _ = crate::live_window::focus_surface(host.surface);
+            let launches = crate::zygote_bridge::launches_of(host, target.program());
+            let _ = crate::live_window::show_program(host, &launches);
             return Ok(format!("focused surface_id={}", host.surface));
         }
         let open_file = add_to_running(host, handoff.as_ref()).map_err(|reason| {
@@ -3173,7 +3174,9 @@ fn start_with_shared_home(
             &target,
             open_file.as_deref(),
         )?;
-        let _ = crate::live_window::focus_surface(host.surface);
+        // A program that runs already can open the file in a window behind another program.
+        let launches = crate::zygote_bridge::launches_of(host, target.program());
+        let _ = crate::live_window::show_program(host, &launches);
         return Ok(format!("app_id={app_id} surface_id={}", host.surface));
     }
 
@@ -3541,7 +3544,8 @@ fn start_guest_as(
                     &target,
                     grant_path.as_deref(),
                 ) {
-                    let _ = crate::live_window::focus_surface(binding.surface);
+                    let launches = crate::zygote_bridge::launches_of(binding, target.program());
+                    let _ = crate::live_window::show_program(binding, &launches);
                     return format!(
                         "zygote_group={group} app_id={app_id} surface_id={}",
                         binding.surface

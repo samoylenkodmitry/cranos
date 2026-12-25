@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
@@ -141,6 +142,82 @@ static void *steal(void *unused) {
     }
     XCloseDisplay(d);
     return NULL;
+}
+
+// A program in processes of its own. As in a guest, its first process is a script that starts the real program.
+struct process {
+    pid_t first;
+    int orders, answers;
+};
+
+static void run_program(int orders, int answers) {
+    Display *d = program();
+    Window last = None;
+    unsigned long answer;
+    for (char order; read(orders, &order, 1) == 1;) {
+        if (order == 'o')
+            answer = last = create(d, None, 0, 0, 200, 150, 0);
+        else
+            answer = (unsigned long)keys_of(d, last);
+        assert(write(answers, &answer, sizeof(answer)) == sizeof(answer));
+    }
+    exit(0);
+}
+
+static struct process start_program(void) {
+    int orders[2], answers[2];
+    assert(!pipe(orders) && !pipe(answers));
+    pid_t first = fork();
+    assert(first >= 0);
+    if (!first) {
+        close(orders[1]), close(answers[0]);
+        setsid();
+        pid_t real = fork();
+        if (!real)
+            run_program(orders[0], answers[1]);
+        exit(waitpid(real, NULL, 0) != real);
+    }
+    close(orders[0]), close(answers[1]);
+    return (struct process){first, orders[1], answers[0]};
+}
+
+static unsigned long order(const struct process *p, char what) {
+    unsigned long answer = 0;
+    assert(write(p->orders, &what, 1) == 1);
+    assert(read(p->answers, &answer, sizeof(answer)) == sizeof(answer));
+    settle();
+    return answer;
+}
+
+static void expect_keys(const struct process *front, const struct process *behind, const char *text) {
+    press(), settle();
+    unsigned long in_front = order(front, 'k'), other = order(behind, 'k');
+    if (in_front != 1 || other) {
+        printf("FAIL %s: %lu keys for the program in front, %lu for the other one\n", text, in_front, other);
+        exit(1);
+    }
+}
+
+static void test_show(const struct process *one, const struct process *two) {
+    Window old = order(one, 'o'), last = order(one, 'o'), b = order(two, 'o');
+    expect_keys(two, one, "a new program");
+    host(CRANOS_EV_SHOW, (uint64_t)one->first, 1), settle();
+    expect_keys(one, two, "the person shows a program behind");
+    assert(is_above(last, b) && is_above(b, old));
+    host(CRANOS_EV_SHOW, (uint64_t)one->first, 1), settle();
+    expect_keys(one, two, "the person shows the program in front");
+    // A program that has no window yet, and a program that has ended.
+    host(CRANOS_EV_SHOW, (uint64_t)getppid(), 1), settle();
+    host(CRANOS_EV_SHOW, 0, 1), settle();
+    expect_keys(one, two, "the person shows a program without a window");
+    // The first process can end before its program.
+    assert(!kill(two->first, SIGKILL) && waitpid(two->first, NULL, 0) == two->first);
+    host(CRANOS_EV_SHOW, (uint64_t)two->first, 2), settle();
+    expect_keys(two, one, "the person shows a program without its first process");
+    close(one->orders), close(two->orders);
+    waitpid(one->first, NULL, 0);
+    settle();
+    puts("PASS a person shows a program that runs behind another one");
 }
 
 static void test(void) {
@@ -308,6 +385,7 @@ static void test(void) {
 }
 
 int main(void) {
+    struct process one = start_program(), two = start_program(); // before the first thread
     XInitThreads();
     setvbuf(stdout, NULL, _IOLBF, 0);
     watch = XOpenDisplay(NULL);
@@ -316,6 +394,7 @@ int main(void) {
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, bridge, NULL));
     settle();
+    test_show(&one, &two);
     test();
     return 0;
 }

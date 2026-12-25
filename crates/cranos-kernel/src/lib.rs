@@ -6032,14 +6032,14 @@ fn kernel_main(
                     live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
                     shared.borrow_mut().notify();
                 }
-                UiAction::ShowGuest { binding, dock } => {
-                    let shown = live_window::common_guests()
+                UiAction::ShowGuest { binding, launch, dock } => {
+                    let hides = live_window::common_guests()
                         .iter()
-                        .any(|guest| guest.binding == binding && guest.shown);
-                    let next = if dock && shown {
+                        .any(|guest| guest.binding == binding && guest.launch == launch && guest.shown && guest.hides);
+                    let next = if dock && hides {
                         live_window::use_guest(binding);
                         UiAction::WinDockClick(desktop::AppId::Guest)
-                    } else if live_window::focus_live_surface(binding) {
+                    } else if live_window::show_program(binding, launch.as_slice()) {
                         UiAction::WinOpen(desktop::AppId::Guest)
                     } else {
                         continue;

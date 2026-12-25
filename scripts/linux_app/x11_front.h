@@ -4,6 +4,7 @@
  * the bridge gives the keyboard away itself, as a window manager does it:
  * - A new program window comes to the front. So does a window that its program raises.
  * - A click brings the window below the pointer to the front.
+ * - The person can choose a program in the dock or in the launcher.
  * - A dialog stays above its program window. It gets the keys only when its program is in front.
  * - After the end of a window the keys go to the window that had them before it.
  * The X server is locked from the look at the windows until the key is delivered. No other program can
@@ -14,6 +15,8 @@
  */
 #ifndef CRANOS_X11_FRONT_H
 #define CRANOS_X11_FRONT_H
+
+#include "x11_process.h"
 
 #define FRONT_WINDOWS 64
 // A program that takes the keyboard again and again must not keep the processor busy.
@@ -32,6 +35,7 @@ struct x11_front {
     Window root;
     Window active; // gets the keys
     Window main;   // the program window of `active`
+    unsigned launch; // the program of `main`, or 0 when nobody knows it
     Window opened[FRONT_WINDOWS];
     unsigned opened_count;
     int managed; // a window manager does all of this
@@ -77,7 +81,7 @@ static void front_read_events(struct x11_front *f) {
             if (f->active == w)
                 f->active = None;
             if (f->main == w)
-                f->main = None;
+                f->main = None, f->launch = 0;
             f->changed = 1;
             break;
         }
@@ -347,7 +351,10 @@ static void front_arrange(struct x11_front *f, Window wanted, int next) {
             XSelectInput(f->d, active, FocusChangeMask);
         f->active = active;
     }
+    Window before = f->main;
     f->main = main < 0 ? None : list[main].win;
+    if (f->main != before)
+        f->launch = f->main == None ? 0 : launch_of_process(x11_window_process(f->d, f->main));
     f->opened_count = 0;
     if (main >= 0) {
         front_give_keyboard(f);
@@ -404,6 +411,21 @@ static void front_press(struct x11_front *f, unsigned button) {
         below != f->active && XGetWindowAttributes(f->d, below, &at) && is_app_window(&at))
         front_arrange(f, below, 0);
     XTestFakeButtonEvent(f->d, button, True, 0);
+    front_unlock(f);
+}
+
+// Brings the last used window of a program to the front. A program without a window stays as it is, because its
+// first window comes to the front itself.
+static void front_show(struct x11_front *f, unsigned launch, unsigned first) {
+    front_lock(f);
+    struct front_window list[FRONT_WINDOWS];
+    int count = f->managed ? 0 : front_windows(f, list);
+    for (int i = 0; i < count; ++i) {
+        if (!list[i].other && process_belongs_to(x11_window_process(f->d, list[i].win), launch, first)) {
+            front_arrange(f, list[i].win, 0);
+            break;
+        }
+    }
     front_unlock(f);
 }
 

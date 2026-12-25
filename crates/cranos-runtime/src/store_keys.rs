@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use crate::lock::{self, Derive, File, Protection, Typed};
-use crate::sealed::{self, Key, MainKey, Random, Sealed, Wrong};
+use crate::sealed::{self, Key, MainKey, Random, Sealed};
 use crate::win_snapshot::{BinReader, BinWriter};
 
 pub type Id = [u8; 16];
@@ -452,10 +452,8 @@ impl Keys {
     pub fn open(&self, name: &str, head: &[u8]) -> Result<Sealed, Closed> {
         let id = sealed::key_id(head).ok_or(Closed::Damaged)?;
         match self.find(&id) {
-            Found::Key(main) => Sealed::open(name, main, head).map_err(|wrong| match wrong {
-                Wrong::Key => Closed::NoKey,
-                Wrong::Data => Closed::Damaged,
-            }),
+            // The number of the key is right, so each fault is in the copy.
+            Found::Key(main) => Sealed::open(name, main, head).map_err(|_| Closed::Damaged),
             Found::Later => Err(Closed::Later),
             Found::Unreadable => Err(Closed::Unreadable),
             Found::Nothing => Err(Closed::NoKey),

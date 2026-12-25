@@ -74,6 +74,8 @@ struct Disk {
     unreadable: usize,
     /// The person read that the copies of these programs left the disk.
     removed: Vec<String>,
+    /// The person read that the computer has no key for the memory of these programs.
+    closed: Vec<String>,
     /// The time for a read of one chunk.
     read_ns: u64,
     /// The drive answers its last request at this time.
@@ -142,6 +144,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     cached: Vec::new(),
     unreadable: 0,
     removed: Vec::new(),
+    closed: Vec::new(),
     read_ns: 0,
     drive_free: 0,
     on_their_way: 0,
@@ -763,29 +766,212 @@ mod prepare {
     }
 }
 
-/// The key of a computer.
+/// The keys of a computer with their files.
 mod store_key {
-    use cranos_runtime::sealed::{Key, MainKey, Save, Sealed, Wrong};
-    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-    pub static COMPUTER: AtomicU8 = AtomicU8::new(1);
-    static RANDOM: AtomicU64 = AtomicU64::new(1);
+    use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Protection, Screen, Task, Typed};
+    use cranos_runtime::sealed::{self, MainKey, Save, Sealed};
+    use cranos_runtime::store_keys::{Closed, Found, Id, Keys, Name, Outside};
+    pub use cranos_runtime::store_keys::{Kind, State};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn main_key() -> MainKey {
-        let id = COMPUTER.load(Ordering::Relaxed);
-        MainKey { id: [id; 16], key: Key::take(&mut [id; 32]) }
+    struct Files(BTreeMap<Name, Vec<u8>>);
+
+    struct Computer {
+        keys: Keys,
+        files: Files,
+        works: Vec<(u64, Derive)>,
+        /// No processor has time for the second PBKDF2.
+        is_slow: bool,
+        /// A read of the files with the keys fails.
+        unreadable: bool,
     }
+    static COMPUTER: Mutex<Computer> = Mutex::new(Computer {
+        keys: Keys::new(),
+        files: Files(BTreeMap::new()),
+        works: Vec::new(),
+        is_slow: false,
+        unreadable: false,
+    });
+
     fn random(out: &mut [u8]) -> Result<(), &'static str> {
+        static RANDOM: AtomicU64 = AtomicU64::new(1);
         for part in out.chunks_mut(8) {
             let number = RANDOM.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             part.copy_from_slice(&number.to_le_bytes()[..part.len()]);
         }
         Ok(())
     }
-    pub fn new_save() -> Result<Save, &'static str> {
-        Save::new(&main_key(), &random)
+
+    fn computer() -> std::sync::MutexGuard<'static, Computer> {
+        COMPUTER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    pub fn open(name: &str, head: &[u8]) -> Result<Sealed, Wrong> {
-        Sealed::open(name, &main_key(), head)
+
+    impl Outside for Files {
+        fn write(&mut self, name: Name, data: &[u8]) -> Result<(), String> {
+            self.0.insert(name, data.to_vec());
+            Ok(())
+        }
+        fn retire(&mut self, _: &Id) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Computer {
+        fn file(&self, name: Name) -> File<'_> {
+            self.files.0.get(&name).map_or(File::Missing, |bytes| File::Content(bytes))
+        }
+        fn store(&self) -> [File<'_>; 2] {
+            [Name::StoreKey, Name::StoreCopy].map(|name| if self.unreadable { File::Unreadable } else { self.file(name) })
+        }
+        fn protection(&self) -> Protection {
+            lock::protection(self.file(Name::LockKey), self.file(Name::LockCopy))
+        }
+        fn run(&mut self) {
+            let works = if self.is_slow { Vec::new() } else { core::mem::take(&mut self.works) };
+            for (number, mut work) in works {
+                self.keys.derived(number, sealed::Key::take(&mut work.step(u32::MAX).unwrap()));
+            }
+            if let Some(writes) = self.keys.step(&random) {
+                let count = writes.len();
+                self.files.0.extend(writes);
+                self.keys.written(count);
+            }
+        }
+    }
+
+    impl Disk for Computer {
+        fn write_attempts(&mut self, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn typed(&mut self, typed: &Typed, key: &Key) {
+            self.works.extend(self.keys.typed(typed, key, [1; 16]));
+        }
+        fn checked(&mut self, right: bool) {
+            self.keys.checked(right);
+        }
+        fn typed_new(&mut self, typed: &Typed, rounds: u32) {
+            self.works.push(self.keys.typed_new(typed, [2; 16], rounds));
+        }
+        fn is_ready(&mut self) -> bool {
+            self.run();
+            self.keys.is_ready()
+        }
+        fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
+            self.keys.write(key, &random, &mut self.files)
+        }
+    }
+
+    fn board(number: u8) -> Option<MainKey> {
+        Some(MainKey { id: [number; 16], key: sealed::Key::take(&mut [number; 32]) })
+    }
+
+    /// The disk moves to another computer without a password.
+    pub fn set_computer(number: u8) {
+        computer().keys.set_board(board(number));
+    }
+
+    /// The computer starts again.
+    pub fn restart() {
+        let mut computer = computer();
+        let [store, copy] = computer.store();
+        computer.keys = Keys::at_start(store, copy, &computer.protection(), board(1));
+        computer.works.clear();
+    }
+
+    /// A new computer without a password.
+    pub fn reset() {
+        let mut now = computer();
+        now.files.0.clear();
+        (now.is_slow, now.unreadable) = (false, false);
+        drop(now);
+        restart();
+    }
+
+    /// The computer loses its files with the keys. A second call brings them back.
+    pub fn exchange_files(files: &mut Vec<(Name, Vec<u8>)>) {
+        let mut now = computer();
+        let ours = [Name::StoreKey, Name::StoreCopy].into_iter().filter_map(|name| now.files.0.remove_entry(&name)).collect();
+        now.files.0.extend(core::mem::replace(files, ours));
+    }
+
+    pub fn set_unreadable(unreadable: bool) {
+        computer().unreadable = unreadable;
+    }
+
+    /// The person types the texts one after the other.
+    fn enter(screen: &mut Screen, texts: &[&str]) {
+        let mut computer = computer();
+        for text in texts {
+            text.chars().for_each(|letter| screen.press(Press::Char(letter), 0, &mut *computer));
+            screen.press(Press::Enter, 0, &mut *computer);
+            while screen.has_work(0) {
+                screen.work(9, 0, &mut *computer);
+            }
+            computer.run();
+        }
+    }
+
+    /// Returns false for a wrong password.
+    pub fn unlock(password: &str) -> bool {
+        let mut screen = Screen::at_start(computer().protection(), 0, 0);
+        enter(&mut screen, &[password]);
+        !screen.is_locked()
+    }
+
+    /// The second PBKDF2 for this password comes later, see [`works`].
+    pub fn unlock_slowly(password: &str) {
+        computer().is_slow = true;
+        assert!(unlock(password));
+        computer().is_slow = false;
+    }
+
+    pub fn works() {
+        computer().run();
+    }
+
+    /// `old`, `new`: an empty text is no password.
+    pub fn change(old: &str, new: &str) {
+        let mut screen = Screen::at_start(computer().protection(), 0, 0);
+        if !old.is_empty() {
+            enter(&mut screen, &[old]);
+        }
+        screen.open(if new.is_empty() { Task::Remove } else { Task::Change }, [3; 16], 2);
+        let texts: Vec<&str> = [old].into_iter().chain([new; 3]).filter(|text| !text.is_empty()).collect();
+        enter(&mut screen, &texts);
+        assert!(!screen.is_shown());
+    }
+
+    pub fn state() -> State {
+        computer().keys.state()
+    }
+    pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
+        while computer().keys.comes_soon() {
+            cranos_runtime::checkpoint().await;
+        }
+        computer().keys.for_save(kind)?.map(|main| Save::new(main, &random)).transpose()
+    }
+    pub fn find(id: &Id) -> Found<()> {
+        match computer().keys.find(id) {
+            Found::Key(_) => Found::Key(()),
+            Found::Later => Found::Later,
+            Found::Unreadable => Found::Unreadable,
+            Found::Nothing => Found::Nothing,
+        }
+    }
+    pub fn open(name: &str, head: &[u8]) -> Result<Sealed, Closed> {
+        computer().keys.open(name, head)
+    }
+    pub async fn read_again() {
+        let mut guard = computer();
+        let Computer { keys, files, unreadable, .. } = &mut *guard;
+        let file = |name| match files.0.get(&name) {
+            _ if *unreadable => File::Unreadable,
+            Some(bytes) => File::Content(bytes),
+            None => File::Missing,
+        };
+        keys.read_again(file(Name::StoreKey), file(Name::StoreCopy));
     }
 }
 
@@ -823,6 +1009,9 @@ mod vm_snapshot_host {
     }
     pub fn tell_unreadable(_: &str) {
         super::disk().unreadable += 1;
+    }
+    pub fn tell_closed(key: &str) {
+        super::disk().closed.push(key.into());
     }
     pub fn tell_removed(key: &str) {
         super::disk().removed.push(key.into());
@@ -989,9 +1178,10 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.drive_free, disk.on_their_way, disk.most) = (0, 0, 0);
     smp::FREE_CORE.store(false, Ordering::Relaxed);
     disk.removed.clear();
+    disk.closed.clear();
     disk.cached.clear();
     disk.heads.clear();
-    store_key::COMPUTER.store(1, Ordering::Relaxed);
+    store_key::reset();
     disk.svc_enabled = false;
     disk.svc_running = false;
     disk.svc_rw = false;
@@ -2497,9 +2687,9 @@ fn a_started_system_comes_back_after_a_power_off() {
 fn a_copy_of_another_computer_or_a_damaged_one_never_starts() {
     let _lock = boot();
     assert!(save_system(1));
-    store_key::COMPUTER.store(2, Ordering::Relaxed);
+    store_key::set_computer(2);
     assert!(matches!(load_system(), Err(Missing::Useless(_))));
-    store_key::COMPUTER.store(1, Ordering::Relaxed);
+    store_key::set_computer(1);
     let place = START + entries()[0].offset;
     let (head, end) = (8192, entries()[0].byte_len);
     // The key, the list, and a byte in each chunk.
@@ -2677,4 +2867,253 @@ fn a_refused_system_leaves_no_block_on_the_disk() {
     assert!(others.step_by(512).all(|at| disk_now[at as usize] == 0), "a block of the system is on the disk");
     assert!(!save_system(4), "a refused system goes to the disk");
     assert_eq!(load("mine"), Some(9));
+}
+
+const PASSWORD: &str = "open sesame";
+
+/// The computer starts again with all that is on the disk.
+fn start_computer() {
+    power_cut(|_, _| false);
+    store_key::restart();
+    let mut disk = disk();
+    (disk.unreadable, disk.closed) = (0, Vec::new());
+}
+
+fn key_comes(key: &str) -> Result<(), String> {
+    wait(vm_snapshot_store::key_comes(key))
+}
+
+/// The programs that started new without a key and the number of the unreadable copies, as the person read it.
+fn told() -> (Vec<String>, usize) {
+    let disk = disk();
+    (disk.closed.clone(), disk.unreadable)
+}
+
+/// The bytes of all copies in the store.
+fn copies_on_disk() -> Vec<u8> {
+    disk().data[START as usize + 2 * MIB..].to_vec()
+}
+
+#[test]
+fn a_password_closes_the_memory_of_a_program() {
+    let _lock = boot();
+    save("before", 7).unwrap();
+    store_key::change("", PASSWORD);
+    let open = readable(7);
+    assert!(open > 0, "the test does not find open memory");
+    save_large("mine", 9, 3).unwrap();
+    save("sparse", SPARSE).unwrap();
+    assert!(save_system(5));
+    start_computer();
+    assert_eq!((readable(9), readable(SPARSE), readable(5)), (0, 0, 0), "the memory is readable on the disk");
+    // A wrong password opens nothing and changes nothing.
+    let on_disk = disk().data.clone();
+    assert!(!store_key::unlock("sesame"));
+    for key in ["mine", "sparse"] {
+        assert_eq!(key_comes(key), Err(cranos_runtime::user_message::MEMORY_LOCKED.into()));
+    }
+    // This copy is older than the password. A program without a copy waits for nothing.
+    assert_eq!((key_comes("before"), key_comes("nothing")), (Ok(()), Ok(())));
+    assert!(matches!(load_system(), Err(Missing::NotNow(_))));
+    idle(20);
+    assert!(cached().is_empty(), "the preparation after the start does not wait for the password");
+    assert!(disk().data == on_disk);
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!(key_comes("mine"), Ok(()));
+    idle(20);
+    let mut found = cached();
+    found.sort_unstable();
+    assert_eq!(found, [("before".into(), 7), ("mine".into(), 9), ("sparse".into(), SPARSE)]);
+    assert_eq!((load("mine"), load("sparse"), load("before")), (Some(9), Some(SPARSE), Some(7)));
+    assert_eq!(load_system(), Ok(5));
+    assert_eq!(load_all("mine").unwrap(), memory(9).repeat(3));
+    // The next close of the older program closes its memory. Its old blocks stay for now.
+    save("before", 6).unwrap();
+    assert_eq!((readable(6), load("before")), (0, Some(6)));
+}
+
+#[test]
+fn the_common_linux_needs_no_password() {
+    use cranos_runtime::linux_base::KEY;
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save(KEY, 4).unwrap();
+    start_computer();
+    assert_eq!(load(KEY), Some(4));
+    // Before the unlock CranOS can also make it again. A program of a person goes nowhere.
+    save(KEY, 3).unwrap();
+    assert_eq!(load(KEY), Some(3));
+    assert!(save("mine", 9).is_err(), "a program reached the disk without a key");
+    assert_eq!(readable(9), 0);
+}
+
+#[test]
+fn a_start_after_the_unlock_waits_for_the_second_calculation() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save("mine", 9).unwrap();
+    start_computer();
+    store_key::unlock_slowly(PASSWORD);
+    let mut comes = Box::pin(vm_snapshot_store::key_comes("mine"));
+    let mut poll = || {
+        pass();
+        comes.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    };
+    assert!((0..50).all(|_| poll().is_pending()));
+    // A program that closes now waits too.
+    start("other", 2);
+    assert!((0..50).all(|_| poll().is_pending()) && !save::is_saved("other"));
+    store_key::works();
+    assert!((0..50).any(|_| poll() == std::task::Poll::Ready(Ok(()))));
+    assert_eq!(load("mine"), Some(9));
+    while pass() {}
+    assert_eq!((load("other"), readable(2)), (Some(2), 0));
+}
+
+#[test]
+fn the_memory_stays_after_a_change_and_a_removal_of_the_password() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save("mine", 9).unwrap();
+    let on_disk = copies_on_disk();
+    store_key::change(PASSWORD, "tomorrow");
+    start_computer();
+    assert!(!store_key::unlock(PASSWORD) && store_key::unlock("tomorrow"));
+    assert_eq!(load("mine"), Some(9));
+    store_key::change("tomorrow", "");
+    start_computer();
+    assert_eq!((key_comes("mine"), load("mine")), (Ok(()), Some(9)));
+    assert!(copies_on_disk() == on_disk, "a change of the password wrote a copy again");
+    // Without a password the next copy lies open, as before.
+    save("mine", 8).unwrap();
+    assert!(readable(8) > 0 && load("mine") == Some(8));
+}
+
+/// The files with the keys are gone. The memory stays on the disk, because the files can come back.
+#[test]
+fn a_missing_key_leaves_the_memory_on_the_disk() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save("old", 1).unwrap();
+    prepare("ready", 4).unwrap();
+    // The rest of the store has the memory of another person.
+    full_store_after(|| save("other", 2).unwrap());
+    let place = |key: &str| entries().into_iter().find(|entry| entry.app_key == key);
+    let bytes = |entry: &SnapshotStoreSlot| {
+        let at = (START + entry.offset) as usize;
+        disk().data[at..at + entry.byte_len as usize].to_vec()
+    };
+    let (old, other) = (place("old").unwrap(), place("other").unwrap());
+    let before = (bytes(&old), bytes(&other));
+    let mut files = Vec::new();
+    store_key::exchange_files(&mut files);
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    // The program starts new, and the person knows it before.
+    assert_eq!((key_comes("old"), load("old")), (Ok(()), None));
+    assert_eq!(told(), (vec!["old".to_string()], 0));
+    // Nothing takes the place of the memory, also not the next memory of the same program.
+    for (key, chunks) in [("old", 1), ("new", 1), ("large", 9), ("big", 40)] {
+        // The entry of the test that fills the store may leave.
+        assert_eq!(save_large(key, 3, chunks).is_ok(), key == "new" || key == "large", "{key}");
+    }
+    assert!(prepare("other", 5).is_err());
+    wait(vm_snapshot_store::look_now());
+    let version = SnapshotImage { size: 1, superblock_sha256: [1; 32] }.version();
+    assert!(!vm_snapshot_store::can_prepare("old", version + 1));
+    assert_eq!((place("old"), place("other")), (Some(old.clone()), Some(other.clone())));
+    assert!((bytes(&old), bytes(&other)) == before);
+    // CranOS prepares a program again and keeps no place for the useless copy.
+    assert_eq!(place("ready"), None);
+    // The file comes back.
+    store_key::exchange_files(&mut files);
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!((load("old"), load("other")), (Some(1), Some(2)));
+    // The person quits the program. This is the only way that takes the memory away.
+    store_key::exchange_files(&mut files);
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    wait(vm_snapshot_store::look_now());
+    delete_slot("old");
+    while pass() {}
+    assert_eq!(place("old"), None);
+    save("old", 3).unwrap();
+    assert_eq!(load("old"), Some(3));
+}
+
+#[test]
+fn a_disk_that_does_not_give_the_key_ends_the_start() {
+    use cranos_runtime::user_message::{KEY_UNREADABLE, MEMORY_LOCKED};
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save("mine", 9).unwrap();
+    prepare("ready", 4).unwrap();
+    store_key::set_unreadable(true);
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!(key_comes("mine"), Err(KEY_UNREADABLE.into()));
+    // Nothing leaves the store in this time.
+    wait(vm_snapshot_store::look_now());
+    assert!(save("other", 2).is_err() && prepare("ready", 5).is_err());
+    assert_eq!(entries().len(), 2);
+    store_key::set_unreadable(false);
+    // The next try finds the file, and the key needs the password.
+    assert_eq!(key_comes("mine"), Err(MEMORY_LOCKED.into()));
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!((key_comes("mine"), load("mine"), load("ready")), (Ok(()), Some(9), Some(4)));
+}
+
+#[test]
+fn a_damaged_closed_copy_does_not_continue() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save_large("mine", 9, 3).unwrap();
+    save("other", 2).unwrap();
+    let entry = entries().into_iter().find(|entry| entry.app_key == "mine").unwrap();
+    let place = START + entry.offset;
+    // The number of the key, the key, the list, and a byte in each chunk.
+    let chunk = |n: u64| entry.byte_len - n * 2 * MIB as u64 + 77;
+    let flip = |at: u64| {
+        let mut disk = disk();
+        disk.data[(place + at) as usize] ^= 1;
+        disk.flushed = disk.data.clone();
+    };
+    for at in [17, 90, 300, chunk(3), chunk(2), chunk(1)] {
+        flip(at);
+        start_computer();
+        assert!(store_key::unlock(PASSWORD));
+        assert_eq!(load("mine"), None, "byte {at}");
+        // The person reads one of the two messages.
+        let (closed, unreadable) = told();
+        assert_eq!((closed.len(), unreadable), if at == 17 { (1, 0) } else { (0, 1) }, "byte {at}");
+        assert_eq!((load("other"), entries().len()), (Some(2), 2), "byte {at}");
+        flip(at);
+    }
+    start_computer();
+    assert!(store_key::unlock(PASSWORD));
+    assert_eq!(load("mine"), Some(9));
+}
+
+#[test]
+fn two_saves_of_a_program_never_have_the_same_key() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    let mut passes = 0;
+    loop {
+        start_large("mine", 9, 3);
+        let ended = (0..passes).any(|_| !pass());
+        if passes % 2 == 0 {
+            save::cancel("mine");
+        }
+        save_large("mine", 9, 3).unwrap();
+        assert_eq!(load("mine"), Some(9));
+        if ended {
+            break;
+        }
+        passes += 1;
+    }
+    let heads = std::mem::take(&mut disk().heads);
+    let different: std::collections::HashSet<_> = heads.iter().collect();
+    assert_eq!(different.len(), heads.len(), "two saves have the same bytes on the disk");
 }

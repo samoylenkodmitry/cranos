@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
+    InstallFailure, KEY_UNREADABLE, MAX_TOAST_CHARS, MEMORY_LOCKED, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
     file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, memory_refusal, network_refresh_failure,
     stick_not_opened, windows_vm_failure,
 };
@@ -425,6 +425,19 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
     let long = format!("/data0/{}.txt", "a long name ".repeat(20));
     for path in ["/esp0/NEW.CFG", "", &long] {
         assert_clean_toast(&file_not_saved(path, "the NVMe disk is busy"));
+    }
+}
+
+#[test]
+fn a_program_behind_the_password_says_what_to_do() {
+    let label = "A program with 28 characters";
+    for (reason, wanted) in [
+        (MEMORY_LOCKED, "cannot start: its saved memory needs the password. Type it at the lock screen first."),
+        (KEY_UNREADABLE, "cannot start: CranOS cannot read the key of its saved memory now. Try it again."),
+    ] {
+        let message = app_launch_failure(label, &format!("error: {reason}"));
+        assert_clean_toast(&message);
+        assert_eq!(message, format!("{label} {wanted}"));
     }
 }
 

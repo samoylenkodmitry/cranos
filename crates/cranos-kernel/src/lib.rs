@@ -84,6 +84,7 @@ mod guest_room;
 mod intents;
 mod links;
 mod documents;
+mod io_qos_scheduler;
 mod iommu;
 mod iso9660;
 mod kvm;

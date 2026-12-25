@@ -499,6 +499,7 @@ pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
     if snap.name.starts_with("app:") && !wipe::allows(snap.store_key()) {
         return;
     }
+    crate::boot_trace::record_snapshot_ready(&snap.name);
     let mut list = SNAPSHOTS.lock();
     list.retain(|s| s.name != snap.name);
     list.push(snap);

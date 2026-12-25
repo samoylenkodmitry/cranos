@@ -717,6 +717,7 @@ impl BspVmProxy {
                 let pixels = unsafe { &mut *buf };
                 crate::live_window::import_xrgb(id, w, h, pixels);
                 crate::live_window::publish(id, w, h, pixels);
+                crate::boot_trace::maybe_record_first_app_pixel(id.surface);
                 out_val = 0;
             }
             ProxyRequest::VfsRpc {
@@ -3525,13 +3526,17 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_WINDOW_PRESENT_V2 => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
-                                handle_window_present_v2(
+                                let res = handle_window_present_v2(
                                     id,
                                     &shared.mem,
                                     cr3,
                                     regs.rbx,
                                     regs.rcx as usize,
-                                )
+                                );
+                                if res == 0 {
+                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                }
+                                res
                             } else {
                                 u64::MAX
                             };
@@ -3616,6 +3621,9 @@ pub(super) unsafe fn run_vcpu_slice(
                                 }
                             }
                             if accepted {
+                                if let Some(Window::Application(id, ..)) = shared.window {
+                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                }
                                 let mut dev = shared.devices.lock();
                                 dev.window_w = w;
                                 dev.window_h = h;
@@ -3698,6 +3706,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if ok_copy {
                                 if let Some(id) = shared.surface {
+                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
                                     if hc != HC_WINDOW_XRGB_GVA {
                                         if crate::live_window::publish(id, w, h, present_buf) {
                                             crate::smp::wake_bsp();

@@ -283,6 +283,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         }
     };
     OPENED.store(true, Ordering::Relaxed);
+    crate::boot_trace::record_snapshot_store_ready();
     let mut backing = StoreBacking {
         number: NUMBER.fetch_add(1, Ordering::Relaxed),
         disk: nvme::OpenDisk::new(claim.disk)?,

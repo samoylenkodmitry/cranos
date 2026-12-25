@@ -1,7 +1,12 @@
 //! Boot-time model selection, inference profile, fallback policy, readiness milestones,
 //! and queued/cancellable first-prompt state.
 
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use cranos_boot_info::slots::LoaderTiming;
+use cranos_boot_info::timing::elapsed_us;
 
 /// Requested inference execution backend for a configured or API-loaded model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -359,5 +364,328 @@ impl LoadPromptQueue {
     /// Returns the currently queued prompt if any.
     pub fn peek(&self) -> Option<&str> {
         self.queued.as_deref()
+    }
+}
+
+/// Target end-to-end cold-boot budget from UEFI entry to first interactive pixel (ms).
+pub const COLD_BOOT_TARGET_MS: u64 = 1500;
+
+/// Raw invariant-TSC milestone snapshot captured during boot and async post-frame readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBootTrace {
+    pub clock_source: String,
+    pub tsc_hz: u64,
+    pub has_efi_handoff: bool,
+    pub base_tsc: u64,
+    pub kernel_entry_tsc: u64,
+    pub uefi_timing: Option<LoaderTiming>,
+    pub phases: Vec<(&'static str, u64)>,
+    pub nic_link_tsc: Option<u64>,
+    pub ipv4_ready_tsc: Option<u64>,
+    pub dhcp_ready_tsc: Option<u64>,
+    pub dns_configured_tsc: Option<u64>,
+    pub dns_resolved_tsc: Option<u64>,
+    pub snapshot_store_ready_tsc: Option<u64>,
+    pub snapshot_ready_tsc: Option<u64>,
+    pub snapshot_label: Option<String>,
+    pub zygote_ready_tsc: Option<u64>,
+    pub first_app_pixel_tsc: Option<u64>,
+}
+
+/// Single ordered stage sample relative to `base_tsc` (EFI entry when present, else kernel entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootPhaseUs {
+    pub name: String,
+    pub at_us: u64,
+    pub delta_us: u64,
+}
+
+/// End-to-end cold-boot milestones (`efi_entry -> kernel_entry -> smp -> frame -> net -> snapshot/zygote -> first app pixel`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdBootMilestones {
+    pub efi_entry_us: Option<u64>,
+    pub uefi_gop_us: Option<u64>,
+    pub uefi_esp_us: Option<u64>,
+    pub uefi_kernel_load_us: Option<u64>,
+    pub uefi_paging_us: Option<u64>,
+    pub uefi_exit_us: Option<u64>,
+    pub kernel_entry_us: u64,
+    pub smp_ready_us: Option<u64>,
+    pub first_desktop_frame_us: Option<u64>,
+    pub nic_link_us: Option<u64>,
+    pub ipv4_ready_us: Option<u64>,
+    pub dhcp_ready_us: Option<u64>,
+    pub dns_configured_us: Option<u64>,
+    pub dns_resolved_us: Option<u64>,
+    pub dns_ready_us: Option<u64>,
+    pub snapshot_store_ready_us: Option<u64>,
+    pub snapshot_ready_us: Option<u64>,
+    pub zygote_ready_us: Option<u64>,
+    pub first_app_pixel_us: Option<u64>,
+    pub ready_us: Option<u64>,
+}
+
+/// Derived durations (in microseconds) across major cold-boot stage transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageDurationsUs {
+    pub efi_total_us: Option<u64>,
+    pub uefi_to_kernel_entry_us: Option<u64>,
+    pub kernel_to_smp_us: Option<u64>,
+    pub smp_to_first_desktop_frame_us: Option<u64>,
+    pub efi_to_first_desktop_frame_us: Option<u64>,
+    pub nic_link_to_dhcp_us: Option<u64>,
+    pub efi_to_snapshot_ready_us: Option<u64>,
+    pub efi_to_zygote_ready_us: Option<u64>,
+    pub efi_to_first_app_pixel_us: Option<u64>,
+}
+
+/// Structured cold-boot stage breakdown exposed by `/boot/trace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdBootTrace {
+    pub clock_source: String,
+    pub tsc_hz: u64,
+    pub has_efi_handoff: bool,
+    pub target_first_pixel_ms: u64,
+    pub uefi_to_first_frame_ms: Option<u64>,
+    pub within_1500ms_target: Option<bool>,
+    pub snapshot_label: Option<String>,
+    pub milestones: ColdBootMilestones,
+    pub stage_durations_us: StageDurationsUs,
+    pub phases: Vec<BootPhaseUs>,
+}
+
+fn diff_checked(start: Option<u64>, end: Option<u64>) -> Option<u64> {
+    match (start, end) {
+        (Some(s), Some(e)) => e.checked_sub(s),
+        _ => None,
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn opt_u64_json(v: Option<u64>) -> String {
+    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+}
+
+fn opt_bool_json(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    }
+}
+
+impl ColdBootTrace {
+    /// Converts raw TSC marks into calibrated microsecond stages, milestone breakdowns, and deltas.
+    pub fn from_raw(raw: &RawBootTrace) -> Self {
+        let base = raw.base_tsc;
+        let hz = raw.tsc_hz.max(1);
+        let to_us = |tsc: u64| elapsed_us(base, tsc, hz);
+        let opt_us = |tsc: Option<u64>| tsc.and_then(|t| elapsed_us(base, t, hz));
+
+        let mut phases = Vec::new();
+        let mut prev_us = 0u64;
+        let mut push_phase = |name: &str, at_us: u64| {
+            let monotonic_at = at_us.max(prev_us);
+            let delta_us = monotonic_at - prev_us;
+            prev_us = monotonic_at;
+            phases.push(BootPhaseUs {
+                name: String::from(name),
+                at_us: monotonic_at,
+                delta_us,
+            });
+        };
+
+        let (uefi_gop_us, uefi_esp_us, uefi_kernel_load_us, uefi_paging_us, uefi_exit_us) =
+            if let Some(u) = raw.uefi_timing.filter(|_| raw.has_efi_handoff) {
+                let gop = to_us(u.gop);
+                let esp = to_us(u.esp);
+                let kernel = to_us(u.kernel);
+                let paging = to_us(u.paging);
+                let exit = to_us(u.exit);
+                for (name, val) in [
+                    ("uefi_gop", gop),
+                    ("uefi_esp", esp),
+                    ("uefi_kernel", kernel),
+                    ("uefi_paging", paging),
+                    ("uefi_exit", exit),
+                ] {
+                    if let Some(v) = val {
+                        push_phase(name, v);
+                    }
+                }
+                (gop, esp, kernel, paging, exit)
+            } else {
+                (None, None, None, None, None)
+            };
+
+        let kernel_entry_us = to_us(raw.kernel_entry_tsc).unwrap_or(0);
+        push_phase("entry", kernel_entry_us);
+
+        let mut smp_ready_us = None;
+        let mut first_desktop_frame_us = None;
+        let mut ready_us = None;
+
+        for &(name, tsc) in &raw.phases {
+            let Some(us) = to_us(tsc) else { continue };
+            push_phase(name, us);
+            match name {
+                "smp" if smp_ready_us.is_none() => smp_ready_us = Some(us),
+                "frame" if first_desktop_frame_us.is_none() => first_desktop_frame_us = Some(us),
+                "ready" if ready_us.is_none() => ready_us = Some(us),
+                _ => {}
+            }
+        }
+
+        let efi_entry_us = raw.has_efi_handoff.then_some(0);
+        let nic_link_us = opt_us(raw.nic_link_tsc);
+        let ipv4_ready_us = opt_us(raw.ipv4_ready_tsc);
+        let dhcp_ready_us = opt_us(raw.dhcp_ready_tsc);
+        let dns_configured_us = opt_us(raw.dns_configured_tsc);
+        let dns_resolved_us = opt_us(raw.dns_resolved_tsc);
+        let dns_ready_us = dns_resolved_us.or(dns_configured_us);
+        let snapshot_store_ready_us = opt_us(raw.snapshot_store_ready_tsc);
+        let snapshot_ready_us = opt_us(raw.snapshot_ready_tsc);
+        let zygote_ready_us = opt_us(raw.zygote_ready_tsc);
+        let first_app_pixel_us = opt_us(raw.first_app_pixel_tsc);
+
+        let milestones = ColdBootMilestones {
+            efi_entry_us,
+            uefi_gop_us,
+            uefi_esp_us,
+            uefi_kernel_load_us,
+            uefi_paging_us,
+            uefi_exit_us,
+            kernel_entry_us,
+            smp_ready_us,
+            first_desktop_frame_us,
+            nic_link_us,
+            ipv4_ready_us,
+            dhcp_ready_us,
+            dns_configured_us,
+            dns_resolved_us,
+            dns_ready_us,
+            snapshot_store_ready_us,
+            snapshot_ready_us,
+            zygote_ready_us,
+            first_app_pixel_us,
+            ready_us,
+        };
+
+        let stage_durations_us = StageDurationsUs {
+            efi_total_us: diff_checked(efi_entry_us, uefi_exit_us),
+            uefi_to_kernel_entry_us: diff_checked(uefi_exit_us, Some(kernel_entry_us)),
+            kernel_to_smp_us: diff_checked(Some(kernel_entry_us), smp_ready_us),
+            smp_to_first_desktop_frame_us: diff_checked(smp_ready_us, first_desktop_frame_us),
+            efi_to_first_desktop_frame_us: diff_checked(efi_entry_us, first_desktop_frame_us),
+            nic_link_to_dhcp_us: diff_checked(nic_link_us, dhcp_ready_us),
+            efi_to_snapshot_ready_us: diff_checked(efi_entry_us, snapshot_ready_us),
+            efi_to_zygote_ready_us: diff_checked(efi_entry_us, zygote_ready_us),
+            efi_to_first_app_pixel_us: diff_checked(efi_entry_us, first_app_pixel_us),
+        };
+
+        let uefi_to_first_frame_ms = if raw.has_efi_handoff {
+            first_desktop_frame_us.map(|us| us / 1000)
+        } else {
+            None
+        };
+        let within_1500ms_target = uefi_to_first_frame_ms.map(|ms| ms < COLD_BOOT_TARGET_MS);
+
+        Self {
+            clock_source: raw.clock_source.clone(),
+            tsc_hz: raw.tsc_hz,
+            has_efi_handoff: raw.has_efi_handoff,
+            target_first_pixel_ms: COLD_BOOT_TARGET_MS,
+            uefi_to_first_frame_ms,
+            within_1500ms_target,
+            snapshot_label: raw.snapshot_label.clone(),
+            milestones,
+            stage_durations_us,
+            phases,
+        }
+    }
+
+    /// Serializes the cold-boot stage breakdown for `GET /boot/trace`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("{\"clock_source\":");
+        push_json_str(&mut out, &self.clock_source);
+        let _ = write!(
+            out,
+            ",\"tsc_hz\":{},\"has_efi_handoff\":{},\"target_first_pixel_ms\":{},\"uefi_to_first_frame_ms\":{},\"within_1500ms_target\":{},\"snapshot_label\":",
+            self.tsc_hz,
+            self.has_efi_handoff,
+            self.target_first_pixel_ms,
+            opt_u64_json(self.uefi_to_first_frame_ms),
+            opt_bool_json(self.within_1500ms_target),
+        );
+        match self.snapshot_label.as_deref() {
+            Some(label) => push_json_str(&mut out, label),
+            None => out.push_str("null"),
+        }
+        let m = &self.milestones;
+        let _ = write!(
+            out,
+            ",\"milestones\":{{\"efi_entry_us\":{},\"uefi_gop_us\":{},\"uefi_esp_us\":{},\"uefi_kernel_load_us\":{},\"uefi_paging_us\":{},\"uefi_exit_us\":{},\"kernel_entry_us\":{},\"smp_ready_us\":{},\"first_desktop_frame_us\":{},\"nic_link_us\":{},\"ipv4_ready_us\":{},\"dhcp_ready_us\":{},\"dns_configured_us\":{},\"dns_resolved_us\":{},\"dns_ready_us\":{},\"snapshot_store_ready_us\":{},\"snapshot_ready_us\":{},\"zygote_ready_us\":{},\"first_app_pixel_us\":{},\"ready_us\":{}}}",
+            opt_u64_json(m.efi_entry_us),
+            opt_u64_json(m.uefi_gop_us),
+            opt_u64_json(m.uefi_esp_us),
+            opt_u64_json(m.uefi_kernel_load_us),
+            opt_u64_json(m.uefi_paging_us),
+            opt_u64_json(m.uefi_exit_us),
+            m.kernel_entry_us,
+            opt_u64_json(m.smp_ready_us),
+            opt_u64_json(m.first_desktop_frame_us),
+            opt_u64_json(m.nic_link_us),
+            opt_u64_json(m.ipv4_ready_us),
+            opt_u64_json(m.dhcp_ready_us),
+            opt_u64_json(m.dns_configured_us),
+            opt_u64_json(m.dns_resolved_us),
+            opt_u64_json(m.dns_ready_us),
+            opt_u64_json(m.snapshot_store_ready_us),
+            opt_u64_json(m.snapshot_ready_us),
+            opt_u64_json(m.zygote_ready_us),
+            opt_u64_json(m.first_app_pixel_us),
+            opt_u64_json(m.ready_us),
+        );
+        let d = &self.stage_durations_us;
+        let _ = write!(
+            out,
+            ",\"stage_durations_us\":{{\"efi_total_us\":{},\"uefi_to_kernel_entry_us\":{},\"kernel_to_smp_us\":{},\"smp_to_first_desktop_frame_us\":{},\"efi_to_first_desktop_frame_us\":{},\"nic_link_to_dhcp_us\":{},\"efi_to_snapshot_ready_us\":{},\"efi_to_zygote_ready_us\":{},\"efi_to_first_app_pixel_us\":{}}}",
+            opt_u64_json(d.efi_total_us),
+            opt_u64_json(d.uefi_to_kernel_entry_us),
+            opt_u64_json(d.kernel_to_smp_us),
+            opt_u64_json(d.smp_to_first_desktop_frame_us),
+            opt_u64_json(d.efi_to_first_desktop_frame_us),
+            opt_u64_json(d.nic_link_to_dhcp_us),
+            opt_u64_json(d.efi_to_snapshot_ready_us),
+            opt_u64_json(d.efi_to_zygote_ready_us),
+            opt_u64_json(d.efi_to_first_app_pixel_us),
+        );
+        out.push_str(",\"phases\":[");
+        for (i, phase) in self.phases.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            push_json_str(&mut out, &phase.name);
+            let _ = write!(out, ",\"at_us\":{},\"delta_us\":{}}}", phase.at_us, phase.delta_us);
+        }
+        out.push_str("]}\n");
+        out
     }
 }

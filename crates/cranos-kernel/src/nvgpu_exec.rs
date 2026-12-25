@@ -19,6 +19,12 @@ use crate::nvgpu::{
 };
 use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
+use crate::sync::SpinMutex;
+use cranos_runtime::gpu_vas::{
+    GpuClientId, GpuMapFlags, GpuMapRequest, GpuMemAperture, GpuPageSize, GpuPhysSpan, GpuVasId,
+    GpuVasManager, TURING_MMU_INVALIDATE_ALL_PDB_CMD, TuringPte, encode_instance_block_pdb,
+    encode_tlb_invalidate_pdb,
+};
 use cranos_runtime::vram_layout::{
     DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest, responsive_ui_vram_budget,
 };
@@ -414,11 +420,21 @@ impl GpuMmu {
         kind: u8,
     ) -> u64 {
         // NV_MMU_VER2_PTE: valid=1, aper=0(VID)/2(SYS_COH), vol, priv(5), ro(6), kind(63:56).
-        let aper = if sysmem { 2u64 } else { 0u64 };
-        let vol = if sysmem || uncached { 1u64 } else { 0u64 };
-        let prv = if priv_bit { 1u64 << 5 } else { 0 };
-        let ro = if ro_bit { 1u64 << 6 } else { 0 };
-        1u64 | (aper << 1) | (vol << 3) | prv | ro | ((paddr & !0xFFFu64) >> 4) | ((kind as u64) << 56)
+        TuringPte {
+            phys_addr: paddr & !0xFFFu64,
+            aperture: if sysmem {
+                GpuMemAperture::SysmemCoherent
+            } else {
+                GpuMemAperture::Vram
+            },
+            volatile: sysmem || uncached,
+            privileged: priv_bit,
+            read_only: ro_bit,
+            atomic_disable: false,
+            kind,
+        }
+        .encode()
+        .expect("TuringPte encoding must succeed for 4 KiB-aligned GPU physical addresses")
     }
 
     fn map_range_kind(
@@ -539,22 +555,36 @@ impl GpuMmu {
     }
 
     fn flush_tlb(&self) {
-        fence(Ordering::SeqCst);
-        fb_flush(self.bar0);
-        // Program PDB and invalidate all VA/PDB entries with sysmembar (per tu102_vmm_flush).
-        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB, (self.root.vram_paddr >> 8) as u32);
-        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB_HI, 0);
-        // TRIGGER | ACK_GLOBALLY (1<<7) | SYS_MEMBAR (1<<6) | ALL_PDB | ALL_VA (tu102/dev_vm.h)
-        // so GPC/TPC uTLBs finish invalidating before the next DMA or 3D draw executes.
-        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE, 0x8000_00C3);
-        let start = cpu::now_nanos();
-        while (rd32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE) & 0x8000_0000) != 0 {
-            if cpu::now_nanos().saturating_sub(start) > 1_000_000_000 {
-                kprintln!("[nvgpu] warn: MMU_INVALIDATE timeout");
-                break;
-            }
-            cpu::busy_wait_us(2);
+        flush_tlb_for_pdb(self.bar0, self.root.vram_paddr, true);
+    }
+}
+
+fn flush_tlb_for_pdb(bar0: u64, pdb_phys: u64, all_pdb: bool) {
+    fence(Ordering::SeqCst);
+    fb_flush(bar0);
+    let (pdb_lo, pdb_hi, targeted_cmd) = encode_tlb_invalidate_pdb(pdb_phys).unwrap_or((
+        (pdb_phys >> 8) as u32,
+        (pdb_phys >> 40) as u32,
+        TURING_MMU_INVALIDATE_ALL_PDB_CMD,
+    ));
+    // Program PDB and invalidate VA/PDB entries with sysmembar (per tu102_vmm_flush).
+    wr32_pub(bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB, pdb_lo);
+    wr32_pub(bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB_HI, pdb_hi);
+    // TRIGGER | ACK_GLOBALLY (1<<7) | SYS_MEMBAR (1<<6) | [ALL_PDB] | ALL_VA (tu102/dev_vm.h)
+    // so GPC/TPC uTLBs finish invalidating before the next DMA or 3D draw executes.
+    let cmd = if all_pdb {
+        TURING_MMU_INVALIDATE_ALL_PDB_CMD
+    } else {
+        targeted_cmd
+    };
+    wr32_pub(bar0, NV_VFN_PRIV_MMU_INVALIDATE, cmd);
+    let start = cpu::now_nanos();
+    while (rd32_pub(bar0, NV_VFN_PRIV_MMU_INVALIDATE) & 0x8000_0000) != 0 {
+        if cpu::now_nanos().saturating_sub(start) > 1_000_000_000 {
+            kprintln!("[nvgpu] warn: MMU_INVALIDATE timeout");
+            break;
         }
+        cpu::busy_wait_us(2);
     }
 }
 
@@ -936,6 +966,8 @@ struct NativeComputeState {
     // Tracks dynamic P0 compute boost so native GSP stays at cool idle P8 at rest (#415 point 128).
     boost_active: bool,
     boost_refresh_ns: u64,
+    // Isolated per-client VAS tracker registration for this bare-metal Turing PDB.
+    vas_id: Option<GpuVasId>,
 }
 
 enum ComputeBackend {
@@ -951,6 +983,19 @@ pub struct ComputeState {
 }
 
 static mut COMPUTE: Option<ComputeState> = None;
+static GPU_VAS: SpinMutex<Option<GpuVasManager>> = SpinMutex::new(None);
+
+fn with_vas_manager<R>(f: impl FnOnce(&mut GpuVasManager) -> R) -> R {
+    let mut guard = GPU_VAS.lock();
+    let mgr = guard.get_or_insert_with(GpuVasManager::default);
+    f(mgr)
+}
+
+/// Returns a read-only JSON snapshot of isolated per-client GPU Virtual Address Spaces,
+/// distinct hardware PDBs, physical confinement counters, and pending TLB invalidations.
+pub fn vas_status_json() -> String {
+    with_vas_manager(|mgr| mgr.status_json(is_compute_ready(), is_shared_compute_ready()))
+}
 
 pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -> Result<R, String> {
     let st = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() }
@@ -2193,7 +2238,17 @@ impl ComputeState {
 
     pub fn debug_va_summary(&self) -> String {
         match &self.backend {
-            ComputeBackend::Native(_) => String::from("native"),
+            ComputeBackend::Native(n) => {
+                let s = with_vas_manager(|mgr| mgr.summary());
+                format!(
+                    "native(pdb={:#x},vas_id={:?},active_vases={},mappings={},pending_tlb={})",
+                    n.mmu.root.vram_paddr,
+                    n.vas_id.map(GpuVasId::raw),
+                    s.active_vases,
+                    s.total_active_mappings,
+                    s.pending_tlb_tickets
+                )
+            }
             ComputeBackend::Shared(s) => s.debug_va_summary(),
         }
     }
@@ -2567,8 +2622,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         let (sem_va, sem_sys_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
 
         // Pre-populate instance block PDB (gp100_vmm_join + gv100_vmm_join).
-        let pdb_lo = ((mmu.root.vram_paddr as u32) & !0xFFF) | (1 << 10) | (1 << 11); // VER2 | 64K
-        let pdb_hi = (mmu.root.vram_paddr >> 32) as u32;
+        let (pdb_lo, pdb_hi) = encode_instance_block_pdb(mmu.root.vram_paddr)
+            .map_err(|e| format!("invalid root PDB: {e}"))?;
         let mut pdb_hdr = [0u8; 8];
         wr32_le(&mut pdb_hdr, 0, pdb_lo);
         wr32_le(&mut pdb_hdr, 4, pdb_hi);
@@ -2825,6 +2880,49 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     kprintln!("[nvgpu] {}", note);
 
     teardown_shared();
+    let native_vas_id = with_vas_manager(|mgr| {
+        match mgr.create_vas(GpuClientId(1), mmu.root.vram_paddr, "native-compute") {
+            Ok(vas_id) => {
+                if let Ok(qmd_phys) = GpuPhysSpan::new(
+                    GpuMemAperture::SysmemCoherent,
+                    scratch_qmd_pa,
+                    0x1000,
+                ) {
+                    let _ = mgr.map_fixed(
+                        scratch_qmd_va,
+                        &GpuMapRequest {
+                            vas_id,
+                            phys: qmd_phys,
+                            page_size: GpuPageSize::Page4K,
+                            flags: GpuMapFlags::read_write_uncached(0),
+                            allow_shared_ro: false,
+                        },
+                    );
+                }
+                if let Ok(stage_phys) = GpuPhysSpan::new(
+                    GpuMemAperture::SysmemCoherent,
+                    stage_sys_pa,
+                    stage_bytes as u64,
+                ) {
+                    let _ = mgr.map_fixed(
+                        stage_sys_va,
+                        &GpuMapRequest {
+                            vas_id,
+                            phys: stage_phys,
+                            page_size: GpuPageSize::Page2M,
+                            flags: GpuMapFlags::read_write_uncached(0),
+                            allow_shared_ro: false,
+                        },
+                    );
+                }
+                Some(vas_id)
+            }
+            Err(err) => {
+                kprintln!("[nvgpu] warn: native VAS registration skipped: {}", err);
+                None
+            }
+        }
+    });
     unsafe {
         COMPUTE = Some(ComputeState {
             backend: ComputeBackend::Native(Box::new(NativeComputeState {
@@ -2848,6 +2946,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 arena_ro_map: None,
                 boost_active: false,
                 boost_refresh_ns: 0,
+                vas_id: native_vas_id,
             })),
             kernels,
             stage_bytes,
@@ -2862,6 +2961,12 @@ pub fn teardown() {
     if let Some(st) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() } {
         match st.backend {
             ComputeBackend::Native(n) => {
+                if let Some(vas_id) = n.vas_id {
+                    flush_tlb_for_pdb(n.bar0, n.mmu.root.vram_paddr, false);
+                    with_vas_manager(|mgr| {
+                        let _ = mgr.destroy_vas(vas_id);
+                    });
+                }
                 unset_page_dir(USER_ROOT, n.user_dev, n.user_vas);
                 let _ = nvgpu::rpc_free_client(USER_ROOT);
                 let _ = nvgpu::rpc_free_client(PRIV_ROOT);

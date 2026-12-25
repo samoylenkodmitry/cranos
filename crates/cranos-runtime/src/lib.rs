@@ -45,6 +45,7 @@ pub mod futex;
 pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod gpu_startup_policy;
+pub mod gpu_vas;
 pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;

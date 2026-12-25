@@ -309,9 +309,11 @@ impl StoredGuest {
         self.manifest.bochs_fb_gpa
     }
 
-    /// The memory of a new container. It holds the pieces of the copy without the right to write.
+    /// The memory of a new container. It holds the pieces of the copy without the right to write. Nobody stores
+    /// a container again, so it can copy small groups of pages.
     pub(super) fn memory(&self) -> Result<NptTable, String> {
-        NptTable::new_guest_ram_cow_snapshot((self.manifest.source.mem_mib as usize) << 20, &self.ram)
+        let bytes = (self.manifest.source.mem_mib as usize) << 20;
+        NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram).map(NptTable::with_small_copies)
     }
 
     /// # Safety

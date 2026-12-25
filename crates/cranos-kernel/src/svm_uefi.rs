@@ -482,6 +482,7 @@ struct UefiStatus {
     start_us: u64,
     /// Pieces of 2 MiB that this container copied before its first write to them.
     memory_copies: u64,
+    memory_copied_bytes: u64,
     shutdown_reason: String,
     last_error: String,
     last_exit_code: u64,
@@ -581,6 +582,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     stop_error: String::new(),
     start_us: 0,
     memory_copies: 0,
+    memory_copied_bytes: 0,
     shutdown_reason: String::new(),
     last_error: String::new(),
     last_exit_code: 0,
@@ -719,6 +721,7 @@ pub fn status_json() -> String {
         obj.insert(String::from("stop_error"), serde_json::json!(st.stop_error));
         obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
         obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
+        obj.insert(String::from("memory_copied_mib"), serde_json::json!(st.memory_copied_bytes >> 20));
         obj.insert(
             String::from("last_pre_code_hex"),
             serde_json::json!(st.last_pre_code_hex),
@@ -2048,6 +2051,7 @@ struct UefiScalarSnap {
     warm_resets: u32,
     last_reset_source: Option<WarmResetSource>,
     memory_copies: u64,
+    memory_copied_bytes: u64,
     last_exit_code: u64,
     last_rip: u64,
     net_lease_active: bool,
@@ -2120,6 +2124,7 @@ impl UefiDebugView<'_> {
             st.last_reset_source.push_str(src.as_str());
         }
         st.memory_copies = snap.memory_copies;
+        st.memory_copied_bytes = snap.memory_copied_bytes;
         st.last_exit_code = snap.last_exit_code;
         st.last_rip = snap.last_rip;
     }
@@ -3508,6 +3513,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     warm_resets: warm_resets.count(),
                     last_reset_source: warm_resets.last_source(),
                     memory_copies: npt.cow_fault_count(),
+                    memory_copied_bytes: npt.copied_bytes(),
                     last_exit_code,
                     last_rip,
                     net_lease_active: net_lease.is_some(),
@@ -5090,6 +5096,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
                 memory_copies: npt.cow_fault_count(),
+                memory_copied_bytes: npt.copied_bytes(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
@@ -5258,6 +5265,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 warm_resets: warm_resets.count(),
                 last_reset_source: warm_resets.last_source(),
                 memory_copies: npt.cow_fault_count(),
+                memory_copied_bytes: npt.copied_bytes(),
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),

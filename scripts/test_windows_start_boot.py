@@ -170,7 +170,7 @@ def open_program(guest: Guest, disk: int) -> None:
         time.sleep(0.02)
     assert state["started_from"] == "copy", f"{state['started_from']} {state['copy_refused']!r}"
     say(f"first picture of the program after {now:.2f} s, agent connected after {connected:.2f} s, "
-        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied")
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copied_mib']} MiB of memory in {state['memory_copies']} copies")
 
 
 def start(guest: Guest, disk: int, network: str, container: bool) -> None:
@@ -243,7 +243,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
         assert now < seconds, f"no window: windows={state['windows']!r} phase={agent['phase']}"
         if now - told > 20:
             told = now
-            say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halts={state['hlt_count']} clock_reads={state['clock_reads']} "
+            say(f"{now:6.1f} s windows={state['windows']} phase={agent['phase']} halted={state['halted']} halts={state['hlt_count']} clock_reads={state['clock_reads']} "
                 f"reads={state['nvme_reads']} disk_layer={state['cow_allocated_bytes'] >> 20} MiB "
                 f"copy_refused={state['copy_refused']!r} store_error={state['store_error']!r}")
         # Each look takes time from the processor of Windows.
@@ -253,7 +253,7 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     windows = [one["app"] for one in guest.call("/desktop")["windows"] if one.get("open", True)]
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
-        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
+        f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copied_mib']} MiB of memory in {state['memory_copies']} copies, the clock is {off} ms off")
     say("steps after the click: " + ", ".join(f"{step} {at:.2f} s" for step, at in steps.items()))
     if state["elapsed_ms"]:
         rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
@@ -262,8 +262,8 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     return state | {"picture_s": now}
 
 
-def stored(guest: Guest) -> dict:
-    return guest.call("/vm/uefi/stored")
+def stored(guest: Guest, more: str = "") -> dict:
+    return guest.call("/vm/uefi/stored" + more)
 
 
 def close_program(guest: Guest) -> None:
@@ -320,10 +320,16 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
     say(f"a click in the second preparation: the program opened from the early copy after {again:.2f} s")
     close_program(guest)
     wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
-    times = []
-    for _ in range(2):
+    before, times = stored(guest, "?hash=1")["hash"], []
+    for seconds in (0, 30):
         times.append(click(guest, disk, 90)["picture_s"])
+        time.sleep(seconds)
+        state = guest.call("/vm/uefi/status")
+        say(f"{seconds} s later the container has {state['memory_copied_mib']} MiB of its own in {state['memory_copies']} copies")
         close_program(guest)
+    # 30 s after the first picture Windows changed less than 400 MiB. With whole pieces of 2 MiB it was 3800 MiB.
+    assert state["memory_copied_mib"] < 1500, "a container copies much more than it changes"
+    assert stored(guest, "?hash=1")["hash"] == before, "a container changed the stored copy"
     say(f"first picture from the early copy {again:.2f} s, from the quiet copy {times[0]:.2f} s and {times[1]:.2f} s, first click {early:.0f} s")
     assert max(times) < again / 2, "the quiet copy is not faster"
     time.sleep(40)

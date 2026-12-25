@@ -4138,12 +4138,26 @@ pub fn forward_batch(
             } else {
                 h_pre_first_skip
             };
-            st.submit_qmd_chain_sync(
+            if let Err(err) = st.submit_qmd_chain_sync(
                 gv + (entry_slot * SLOT_STRIDE) as u64,
                 pre_targets[i],
                 4000,
                 "q4_pre_b",
-            )?;
+            ) {
+                kprintln!(
+                    "[nvgpu-qwen4] fault context: stage=q4_pre_b layer={i}/{n_handoffs} b_tok={b_tok} pos0={pos0} commit={commit} prev_miss={prev_had_cpu_miss} entry={entry_slot} gv={gv:#x} gsys={:#x} msys={:#x} emb_sys={:#x} res_hc={:#x} state={:#x} rope={:#x} sem={:#x} init_prog={:#x} card=({})",
+                    gsys.gpu_va(),
+                    msys.gpu_va(),
+                    g.a.emb_sys_va,
+                    g.a.res_hc,
+                    g.state_slab_va,
+                    g.a.rope_cos,
+                    g.sem_va,
+                    g.q4k.init_hc_b,
+                    st.debug_va_summary(),
+                );
+                return Err(err);
+            }
             let t1 = cpu::now_nanos();
             g.prof.gpu_pre_ns += t1.saturating_sub(t0);
 
@@ -4367,7 +4381,16 @@ pub fn forward_batch(
             let t3 = cpu::now_nanos();
             g.prof.overlap_cpu_ns += t3.saturating_sub(t2);
 
-            st.wait_compute_sem(sh_targets[i], 4000, "q4_shexp_moe_b")?;
+            if let Err(err) = st.wait_compute_sem(sh_targets[i], 4000, "q4_shexp_moe_b") {
+                kprintln!(
+                    "[nvgpu-qwen4] fault context: stage=q4_shexp_moe_b layer={i}/{n_handoffs} b_tok={b_tok} pos0={pos0} commit={commit} hit_cnt={hit_cnt} miss_cnt={miss_cnt} gv={gv:#x} msys={:#x} exp_desc={:#x} sem={:#x} card=({})",
+                    msys.gpu_va(),
+                    g.a.slot_g_sys_va,
+                    g.sem_va,
+                    st.debug_va_summary(),
+                );
+                return Err(err);
+            }
             g.prof.overlap_wait_ns += cpu::now_nanos().saturating_sub(t3);
         }
 
@@ -4377,12 +4400,21 @@ pub fn forward_batch(
         } else {
             tail_first_skip
         };
-        st.submit_qmd_chain_sync(
+        if let Err(err) = st.submit_qmd_chain_sync(
             gv + (tail_entry * SLOT_STRIDE) as u64,
             tail_target,
             4000,
             "q4_tail_b",
-        )?;
+        ) {
+            kprintln!(
+                "[nvgpu-qwen4] fault context: stage=q4_tail_b b_tok={b_tok} pos0={pos0} commit={commit} prev_miss={prev_had_cpu_miss} entry={tail_entry} gv={gv:#x} logits={:#x} argmax={:#x} sem={:#x} card=({})",
+                g.a.logits,
+                g.a.argmax_sys_va,
+                g.sem_va,
+                st.debug_va_summary(),
+            );
+            return Err(err);
+        }
         g.prof.tail_ns += cpu::now_nanos().saturating_sub(t_tail);
         if qmd_prof {
             g.record_qmd_prof(g_slot, &layer_added[..n_handoffs], prev_had_cpu_miss, b_tok);

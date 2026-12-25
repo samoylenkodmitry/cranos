@@ -79,6 +79,9 @@ fn only_changes_of_others_count() {
     leases.sent(origin(EDITOR), OP_UNLINK, 0, file);
     leases.sent(0, OP_STAT, 0, file);
     leases.sent(0, OP_READ, 0, file);
+    // The end of another program saves the volume.
+    leases.sent(0, OP_SYNC_VOLUME, 0, b"/vol0");
+    leases.sent(0, OP_OPEN_VOLUME, 0, b"p1:vol0:ext4:rw");
     leases.sent(0, OP_UNLINK, 0, b"/vol0/homes/mail/a");
     assert_eq!(leases.others(EDITOR, HOME), 7);
     leases.sent(0, OP_UNLINK, 0, file);
@@ -97,14 +100,4 @@ fn only_changes_of_others_count() {
 fn the_answer_has_a_status_for_each_request() {
     let answer = [0i16, STATUS_ENOSPC, 0].map(i16::to_le_bytes).concat();
     assert_eq!(statuses(&answer).collect::<Vec<_>>(), [0, STATUS_ENOSPC, 0]);
-}
-
-#[test]
-fn a_row_of_the_catalog_keeps_the_option() {
-    use cranos_runtime::linux_app::{format_catalog, parse};
-    let text = "editor write+home=dir:/vol0/homes/editor+writes=collected Editor\nmail read Mail\n";
-    let rows = parse(text.as_bytes()).unwrap();
-    assert!(rows[0].collects && !rows[1].collects);
-    assert!(parse(format_catalog(&rows).unwrap().as_bytes()).unwrap()[0].collects);
-    assert!(parse(b"editor write+writes=later Editor\n").is_err());
 }

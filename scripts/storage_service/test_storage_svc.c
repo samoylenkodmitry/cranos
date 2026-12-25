@@ -37,8 +37,20 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define ioctl tell_blocks
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
+/* The test decides how full a disk is and what time it is. */
+#include <sys/statvfs.h>
+#include <time.h>
+static int tell_space(int fd, struct statvfs *volume);
+static int tell_time(clockid_t clock, struct timespec *now);
+static ssize_t write_part(int fd, const void *data, size_t len, off_t at);
+#define fstatvfs tell_space
+#define clock_gettime tell_time
+#define pwrite write_part
 #include "storage_svc.c"
 #undef mount
+#undef fstatvfs
+#undef clock_gettime
+#undef pwrite
 #undef syncfs
 #undef vmcall2
 #undef syscall
@@ -88,11 +100,15 @@ static int took_owner(const char *path, const char *folder) {
     return ok;
 }
 
+/* The guest behind a request. 0 is the desktop. */
+static uint16_t sender;
+
 static int send(uint16_t op, uint32_t base, const char *path, const void *data, size_t len, uint32_t arg1) {
     size_t plen = strlen(path);
     memset(buf, 0, 8192);
     wr_u32(buf, VFS2_MAGIC);
     wr_u16(buf + 4, op);
+    wr_u16(buf + 6, sender);
     wr_u32(buf + 16, arg1);
     wr_u32(buf + 20, (uint32_t)(plen + len));
     wr_u32(buf + 24, data ? (uint32_t)plen : 0);
@@ -887,6 +903,119 @@ static void test_gathered(void) {
     assert(unlink("parts" HOME "/g1/theirs") == 0 && unlink("parts" HOME "/g1/new") == 0 && rmdir("parts" HOME "/g1") == 0);
 }
 
+static struct { int on; uint64_t bytes, files; time_t later; size_t takes; } space;
+
+static int tell_space(int fd, struct statvfs *volume) {
+    if (fstatvfs(fd, volume) != 0) return -1;
+    if (!space.on) return 0;
+    volume->f_bavail = space.bytes / 1024;
+    volume->f_frsize = 1024;
+    volume->f_files = 1000000;
+    volume->f_favail = space.files;
+    return 0;
+}
+
+static int tell_time(clockid_t clock, struct timespec *now) {
+    int status = clock_gettime(clock, now);
+    now->tv_sec += space.later;
+    return status;
+}
+
+static ssize_t write_part(int fd, const void *data, size_t len, off_t at) {
+    return pwrite(fd, data, space.takes > 0 && space.takes < len ? space.takes : len, at);
+}
+
+#define MIB (1024ULL * 1024)
+
+/* The free bytes for the next list of this guest. */
+static uint64_t collects(uint16_t origin) {
+    sender = origin;
+    assert(send(OP_GATHERED, BASE, HOME, "", 0, 0) == 0);
+    return rd_u64(buf + 8);
+}
+
+static int adds(uint16_t origin, const char *data) {
+    sender = origin;
+    return origin ? guest_with(OP_WRITE, HOME "/room", data) : send(OP_WRITE, 0, HOME "/room", data, strlen(data), 0);
+}
+
+/* The program heard that its collected changes are done, so nobody else may take their place on the disk. */
+static void test_place_for_lists(void) {
+    static uint8_t list[4096];
+    char kib[1025];
+    memset(kib, 'k', 1024);
+    kib[1024] = '\0';
+    put("parts" HOME "/room", "");
+    g_parts[0] = (struct mounted_part){.vol = "vol0", .fs = "ext4", .mp = "parts/vol0", .rw = 1};
+    assert(realpath("parts/vol0", g_parts[0].root) != NULL);
+    g_part_count = 1;
+    space.later += 60;
+    space.on = 1;
+    space.files = 1000000;
+
+    /* Near the end nobody collects, and the others can use all of it. */
+    space.bytes = 64 * MIB - 1024;
+    assert(collects(7) == 0);
+    space.bytes = 1024;
+    assert(adds(0, "text") == 0 && adds(8, "text") == 0);
+
+    space.bytes = 64 * MIB;
+    assert(collects(7) == 64 * MIB);
+    space.bytes = 16 * MIB;
+    assert(adds(0, "t") == -ENOSPC && adds(8, "t") == -ENOSPC);
+    assert(adds(7, kib) == 0);
+    sender = 0;
+    assert(send(OP_FALLOCATE, 0, HOME "/room", "\10\0\0\0\0\0\0\0", 8, 0) == -ENOSPC);
+    size_t len = add(list, OP_CREATE, HOME "/room-2", NULL, 0600, O_EXCL);
+    len += add(list + len, OP_WRITE, HOME "/room-2", "text", 0, 0);
+    sender = 7;
+    assert(send(OP_GATHERED, BASE, HOME, list, len, 2) == 0 && status_of(0) == 0 && status_of(1) == 0);
+    assert(rd_u64(buf + 8) == 0 && holds("parts" HOME "/room-2", "text"));
+    /* A change that needs no place goes on. */
+    sender = 0;
+    assert(host(OP_UNLINK, HOME "/room-2") == 0);
+    space.bytes = 16 * MIB + 1024;
+    assert(adds(0, kib) == 0);
+    space.bytes = 16 * MIB - 1024;
+    assert(host(OP_CREATE, HOME "/room-3") == -ENOSPC && access("parts" HOME "/room-3", F_OK) != 0);
+
+    /* Each guest has its own place, and it ends some time after the right. */
+    space.bytes = 80 * MIB - 1024;
+    assert(collects(8) == 0);
+    space.bytes = 80 * MIB;
+    assert(collects(8) == 64 * MIB);
+    space.bytes = 32 * MIB - 1024;
+    assert(adds(0, "t") == -ENOSPC && adds(7, "t") == 0);
+    space.later += 9;
+    assert(adds(0, "t") == -ENOSPC);
+    space.later += 2;
+    assert(adds(0, "t") == 0);
+
+    /* The disk also has a number of files. */
+    space.bytes = 100 * MIB;
+    space.files = 2 * GATHERED_MOST - 1;
+    assert(collects(7) == 0);
+    space.files++;
+    assert(collects(7) == 100 * MIB);
+    space.files = GATHERED_MOST;
+    sender = 0;
+    assert(host(OP_CREATE, HOME "/room-3") == -ENOSPC && adds(0, "t") == 0);
+    space.files++;
+    assert(host(OP_CREATE, HOME "/room-3") == 0 && host(OP_UNLINK, HOME "/room-3") == 0);
+
+    /* Linux can write only a part of the text. */
+    len = add(list, OP_WRITE, HOME "/room", "text", 0, 0);
+    space.takes = 3;
+    sender = 7;
+    assert(send(OP_GATHERED, BASE, HOME, list, len, 1) == 0 && status_of(0) == -ENOSPC);
+    space.takes = 0;
+    space.on = 0;
+    space.later += 60;
+    sender = 0;
+    g_part_count = 0;
+    assert(unlink("parts" HOME "/room") == 0);
+}
+
 static struct { int calls, started, closed, error; } disk;
 static int wait_for_disk(int fd) {
     struct stat st;
@@ -1078,6 +1207,7 @@ int main(void) {
 
     test_replace();
     test_gathered();
+    test_place_for_lists();
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);

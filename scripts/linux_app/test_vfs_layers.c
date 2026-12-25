@@ -1,6 +1,7 @@
 /*
  * Checks the changes of a home on top of a prepared folder of an image. The real overlayfs of Linux has its
- * upper folder in vfs_ro.c, and the host side of vfs_ro.c is a folder with real files. Needs root on Linux.
+ * upper folder in vfs_ro.c, and the host side of vfs_ro.c is a folder with real files. The second turn also
+ * collects the changes. Needs root on Linux.
  * Another system runs only the requests of the marks.
  */
 #define _GNU_SOURCE
@@ -280,6 +281,16 @@ static void test_home(void) {
     stop();
     SAME(in(g_disk, "home/prefix/drive/old"), "old home");
 }
+
+static void remove_all(const char *folder) {
+    pid_t child = fork();
+    int status = 0;
+    if (child == 0) {
+        execlp("find", "find", folder, "-mindepth", "1", "-delete", (char *)NULL);
+        _exit(127);
+    }
+    assert(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+}
 #endif
 
 int main(void) {
@@ -301,6 +312,10 @@ int main(void) {
     snprintf(g_ready, sizeof(g_ready), "%s/ready", g_guest);
     snprintf(g_seen, sizeof(g_seen), "%s/seen", g_guest);
     assert(mkdir(g_files, 0755) == 0 && mkdir(g_seen, 0755) == 0);
+    test_home();
+    remove_all(g_image);
+    remove_all(on_disk("/home"));
+    g_list = 0;
     test_home();
     printf("test_vfs_layers: homes keep their changes on top of a prepared folder\n");
 #else

@@ -314,7 +314,6 @@ pub struct ContainerEditorDraft {
     pub openvr: Option<cranos_runtime::linux_app::OpenVrRuntime>,
     pub home: Option<cranos_runtime::block_volume::Id>,
     pub home_dir: Option<String>,
-    pub collects: bool,
     pub extra: Option<cranos_runtime::guest_net::Ports>,
     pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
     pub keep_memory: bool,
@@ -342,7 +341,6 @@ impl ContainerEditorDraft {
             openvr: entry.openvr,
             home: entry.home,
             home_dir: entry.home_dir.clone(),
-            collects: entry.collects,
             extra: entry.extra,
             vr_grant: entry.vr_grant,
             keep_memory: entry.keep_memory,
@@ -390,7 +388,6 @@ impl ContainerEditorDraft {
             openvr: None,
             home: None,
             home_dir: None,
-            collects: false,
             extra: None,
             vr_grant: None,
             keep_memory: true,
@@ -423,10 +420,6 @@ impl ContainerEditorDraft {
         .with_clipboard_policy(self.clipboard_policy)
         .with_keep_memory(self.keep_memory)
         .with_home_dir(self.home_dir.clone())
-        .map(|mut entry| {
-            entry.collects = self.collects;
-            entry
-        })
     }
 }
 

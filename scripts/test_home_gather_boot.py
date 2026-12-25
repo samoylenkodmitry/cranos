@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """The file bridge of a guest collects the changes in a home and sends them together.
 
-The row option +writes=collected turns it on. Each case runs a program of test_home_gather.c. With
-`--options ""` the same cases show the numbers of a home without it.
+This happens in each folder home and in each mounted folder with one owner. Each case runs a program of
+test_home_gather.c. With --today the same cases show the numbers of an EFI image from before this change.
 
 many   A program makes 1000 small files. The desktop must get far fewer requests, and each file must be whole.
 save   The power goes away while a program makes files and saves some of them. Each file must be on the
-       disk when its save returned before the cut.
+       disk when its save returned before the cut. Another program saves nothing. It can lose the last 35 s,
+       as a program on a disk of Linux.
 files  A program writes a line each millisecond. Files must see it after 0.6 s at the latest. The program must
-       see a new file of the person.
+       see a new file of the person after 2 s at the latest.
 end    A guest ends without a word in the middle of its changes. The test shows how much is lost.
 keep   CranOS keeps the memory of the program. Each line that the program wrote before must be in the file.
 both   Two programs write in one folder. Each must see each file of the other soon.
+full   A program makes files without a save, and another one takes the rest of the disk. Each file must be whole
+       when the program heard of no error.
 
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels.
 """
@@ -33,9 +36,11 @@ from test_pooled_vfs_boot import (
 )
 
 HOMES, SHARED = "/vol0/homes", "/vol0/shared"
-OPTION = "+writes=collected"
-ROWS = {"many": "many", "save": "save", "files": "ticks", "end": "end", "keep": "ticks"}
+ROWS = {"many": "many", "save": "save", "files": "ticks", "end": "end", "keep": "ticks", "old": "ticks", "full": "full",
+        "fill": "fill"}
 LINE = 23
+# Linux writes a change to the disk 30 s later. It looks for old changes every 5 s.
+LINUX_LOSS_MS = 35000
 
 
 def build_guest(out):
@@ -74,10 +79,10 @@ def requests(d):
     return sum(d.get("/storage/service")["file_requests"].values())
 
 
-def start(d, name, saved=False, seen=None):
-    """Start the program of a case. Wait for its window or for its first file."""
+def start(d, name, seen=None):
+    """Start the program of a case. Wait for its window or for its first file. A temporary start has another home."""
     index = next(i for i, e in enumerate(d.get("/config")["catalog"]) if e["program"] == name)
-    surface = start_entry(d, index, saved=saved)
+    surface = start_entry(d, index, saved=True)
     if seen:
         wait(f"start of {name}", 40, lambda: vfs(d, "stat", seen)["ok"])
     else:
@@ -126,12 +131,13 @@ def files(d, collects):
     must(vfs(d, "write", f"{home}/stop", "now"))
     began = time.monotonic()
     wait("answer to a new file", 20, lambda: vfs(d, "stat", f"{home}/stopped")["ok"])
-    print(f"  the program sees a new file of the person after {time.monotonic() - began:.1f} s", flush=True)
+    seen = time.monotonic() - began
+    print(f"  the program sees a new file of the person after {seen:.1f} s", flush=True)
     whole(d, home)
     lines = text(d, f"{home}/ticks").splitlines()
     assert [int(line.split()[0]) for line in lines] == list(range(1, len(lines) + 1)), "a line is missing"
     close(d, surface, idle)
-    assert old < 600, old
+    assert old < 600 and seen < 2, (old, seen)
 
 
 def end(d, collects):
@@ -147,21 +153,23 @@ def end(d, collects):
 
 def keep(d, collects):
     home, idle = f"{HOMES}/keep", live_bytes(d)
-    surface = start(d, "keep", saved=True, seen=f"{home}/ticks")
+    surface = start(d, "keep", seen=f"{home}/ticks")
+    before = 0
     for turn in range(3):
         time.sleep(1.5)
         close(d, surface, idle)
         kept = must(vfs(d, "stat", f"{home}/ticks"))["size"] // LINE
         time.sleep(2)
         assert must(vfs(d, "stat", f"{home}/ticks"))["size"] // LINE == kept, "a kept program writes"
-        surface = start(d, "keep", saved=True)
+        surface = start(d, "keep")
         wait("next line of the program", 30, lambda: must(vfs(d, "stat", f"{home}/ticks"))["size"] // LINE > kept + 600)
         lines = [[int(part) for part in line.split()] for line in text(d, f"{home}/ticks").splitlines()]
         assert [line[0] for line in lines] == list(range(1, len(lines) + 1)), "a line is missing, or the program started again"
-        last = max(range(1, len(lines)), key=lambda i: lines[i][1] - lines[i - 1][1])
+        last = max(range(before + 1, len(lines)), key=lambda i: lines[i][1] - lines[i - 1][1])
         print(f"  the memory has line {last}, the file had line {kept}, "
               f"the pause was {(lines[last][1] - lines[last - 1][1]) / 1000:.1f} s", flush=True)
         assert last == kept, "a line was only in the kept memory"
+        before = kept
     must(vfs(d, "write", f"{home}/stop", "now"))
     wait("answer to a new file", 20, lambda: vfs(d, "stat", f"{home}/stopped")["ok"])
     whole(d, home)
@@ -184,18 +192,39 @@ def both(d, collects):
     close(d, second, idle)
 
 
+def full(d, collects):
+    home, idle = f"{HOMES}/full", live_bytes(d)
+    first = start(d, "fill", seen=f"{HOMES}/fill/big")
+    second = start(d, "full", seen=f"{home}/part-0100")
+    must(vfs(d, "write", f"{HOMES}/fill/go", "now"))
+    wait("end of the space", 90, lambda: vfs(d, "stat", f"{home}/full-done")["ok"] or (whole(d, home) and False))
+    count, error = text(d, f"{home}/full-done").split(maxsplit=1)
+    found = entries(d, home)
+    sizes = {name: found.get(name) for name in (f"part-{i:04}" for i in range(1, int(count) + 1))}
+    lost = [name for name, size in sizes.items() if size != 65536]
+    print(f"  the program made {count} files and then heard: {error.strip()}. {len(lost)} files are lost", flush=True)
+    whole(d, home)
+    must(vfs(d, "unlink", f"{HOMES}/fill/big"))
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": first})
+    close(d, second, idle)
+    assert not lost, lost[:9]
+
+
 def save(d, disk):
-    """Cut the power. Returns the number of the last save that had returned."""
+    """Cut the power. Returns the number of the last save that had returned, and the lines of the other program."""
     home = f"{HOMES}/save"
+    start(d, "old", seen=f"{HOMES}/old/ticks")
+    time.sleep(LINUX_LOSS_MS / 1000 + 12)
     start(d, "save", seen=f"{home}/saved-00040")
     time.sleep(0.137)
     saved = max(int(name[6:]) for name in entries(d, home) if name.startswith("saved-"))
+    lines = must(vfs(d, "stat", f"{HOMES}/old/ticks"))["size"] // LINE
     lost = disk.cut_power()
     print(f"  the disk lost {lost} sectors after {saved // 4} saves", flush=True)
-    return saved
+    return saved, lines
 
 
-def after_the_cut(tmp, saved):
+def after_the_cut(tmp, saved, lines):
     """The files on the disk after the repair of its journal, as a mount does it."""
     part = tmp / "part.img"
     size = subprocess.run(["sfdisk", "--json", tmp / "data.img"], check=True, capture_output=True, text=True).stdout
@@ -209,24 +238,32 @@ def after_the_cut(tmp, saved):
         found = subprocess.run(["debugfs", "-R", f"cat /homes/save/{name}", part], check=True, capture_output=True, text=True)
         assert found.stdout == content(name), f"{name} is not on the disk, and its save returned: {found.stdout[:60]!r}"
     print(f"  each of the {saved // 4} saved files is on the disk", flush=True)
+    found = subprocess.run(["debugfs", "-R", "cat /homes/old/ticks", part], check=True, capture_output=True, text=True).stdout
+    numbers = [int(line.split()[0]) for line in found.splitlines()]
+    assert numbers == list(range(1, len(numbers) + 1)), "a line is missing"
+    lost = lines - len(numbers)
+    print(f"  a program without a save had {lines} lines and lost the last {lost / 1000:.1f} s", flush=True)
+    assert lost < LINUX_LOSS_MS
 
 
-CASES = {case.__name__: case for case in (many, files, end, keep, both)}
+CASES = {case.__name__: case for case in (many, files, end, keep, both, full)}
 
 
 def boot(args, tmp, cases, cut):
     build_initrd(tmp / "CRANOSBL.CPO")
     build_storage_initrd(tmp / "STORAGE.CPO")
     build_guest(tmp / "gather.img")
-    rows = [f"gather {case}+home=dir:{HOMES}/{case}{args.options} {case.title()}\n" for case in ROWS]
-    rows += [f"gather {letter}+mount=work={SHARED}:rw{args.options} Both {letter}\n" for letter in "ab"]
+    fresh = "#keep-memory=off\n"
+    rows = [f"{'' if case == 'keep' else fresh}gather {case}+home=dir:{HOMES}/{case} {case.title()}\n"
+            for case in ROWS]
+    rows += [f"{fresh}gather {letter}+mount=work={SHARED}:rw Both {letter}\n" for letter in "ab"]
     (tmp / "LINUX.CFG").write_text("".join(rows))
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
         (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
     build_data_disk(tmp / "gather.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
     disk = FaultDisk(tmp / "data.img", tmp / "disk") if cut else None
     process, port, log = start_qemu(tmp, tmp / "esp.img", disk.uri if disk else tmp / "data.img", cpus=args.cpus)
-    saved = 0
+    saved = None
     try:
         d = Desktop(CranosClient("127.0.0.1", port), args.capture)
         wait_storage_ready(d)
@@ -235,7 +272,12 @@ def boot(args, tmp, cases, cut):
             must(vfs(d, "mkdir", f"{HOMES}/{name}"))
         for name in cases:
             print(f"case {name}", flush=True)
-            CASES[name](d, bool(args.options))
+            try:
+                CASES[name](d, not args.today)
+            except Exception:
+                print(d.get("/vm/window"), {folder: entries(d, f"{HOMES}/{folder}") for folder in ROWS}, flush=True)
+                (args.capture / f"{name}.bmp").write_bytes(d.client.get("/screen.bmp?scale=1", timeout=45)[0])
+                raise
         if cut:
             print("case save", flush=True)
             saved = save(d, disk)
@@ -245,14 +287,14 @@ def boot(args, tmp, cases, cut):
         process.wait()
     if cut:
         disk.close()
-        after_the_cut(tmp, saved)
+        after_the_cut(tmp, *saved)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
-    parser.add_argument("--options", default=OPTION, help="the options of the rows")
+    parser.add_argument("--today", action="store_true", help="the EFI image sends each change alone")
     parser.add_argument("--case", choices=[*CASES, "save"], action="append", help="run only this case")
     parser.add_argument("--cpus", type=int, default=6)
     args = parser.parse_args()

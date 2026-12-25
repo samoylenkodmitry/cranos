@@ -60,8 +60,6 @@ struct SessionLease {
     id: Binding,
     full_ro: bool,
     allow_grants: bool,
-    /// The bridge may collect changes, see [`cranos_runtime::gathered`].
-    collects: bool,
     dir_home: Option<HostVfsTarget>,
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
@@ -150,7 +148,6 @@ impl Lease {
         id: Binding,
         full_ro: bool,
         allow_grants: bool,
-        collects: bool,
         dir_home: Option<HostVfsTarget>,
         mounts: Vec<ContainerMount>,
         initial_grant: Option<PendingGrant>,
@@ -194,7 +191,6 @@ impl Lease {
             id,
             full_ro,
             allow_grants,
-            collects,
             dir_home,
             mounts,
             grants,
@@ -368,7 +364,6 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
 struct SessionSnapshot {
     full_ro: bool,
     allow_grants: bool,
-    collects: bool,
     dir_home: Option<HostVfsTarget>,
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
@@ -411,7 +406,6 @@ fn snapshot_session(id: Binding) -> Option<SessionSnapshot> {
     Some(SessionSnapshot {
         full_ro: sess.full_ro,
         allow_grants: sess.allow_grants,
-        collects: sess.collects,
         dir_home: sess.dir_home.clone(),
         mounts: sess.mounts.clone(),
         grants: sess.grants.clone(),
@@ -958,8 +952,11 @@ fn prepare_list(
     max_pay: usize,
 ) -> Result<StorageVfsForward, i16> {
     let folder = snap.access(folder)?.writable_path()?;
-    if !snap.collects || !storage_bridge::has_exact_names(&folder.vol) {
+    if !storage_bridge::has_exact_names(&folder.vol) {
         return Err(STATUS_EOPNOTSUPP);
+    }
+    if !storage_bridge::takes_lists(&folder.vol) {
+        return Err(STATUS_EBUSY);
     }
     let others = |p: GuestPath| {
         p.id != guest && p.writable && p.vol == folder.vol && gathered::overlap(&format!("/{}{}", p.vol, p.path), &folder.path)

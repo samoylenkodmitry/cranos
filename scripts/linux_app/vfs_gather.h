@@ -27,6 +27,8 @@
 #define GATHER_PAUSE_MS 10000
 /* A longer write saves no time in a list. */
 #define GATHER_WRITE_MOST (VFS_BULK_BUF_BYTES / 4u)
+/* A file system can refuse a write far away. The program must hear of that at once. */
+#define GATHER_OFFSET_MOST (1ULL << 40)
 /* Near the end of the space the program must hear of a full disk at once. */
 #define GATHER_FREE_BYTES (64ULL << 20)
 #define GATHER_TOPS 8u
@@ -206,6 +208,44 @@ static void gather_name(const char *path, int exists) {
         folder->complete = gather_add_name(folder, name) == 0;
     } else if (gather_has_name(folder, name)) {
         *gather_name_at(folder, name) = 1;
+    }
+}
+
+/* The names in this folder and in the folders below it are not known any more. */
+static void gather_forget_below(const char *path) {
+    size_t len = strlen(path);
+    for (size_t i = 0; i < GATHER_FOLDERS; ++i) {
+        const char *known = g_gather.folders[i].path;
+        if (strncmp(known, path, len) == 0 && (known[len] == '\0' || known[len] == '/')) {
+            gather_forget_folder(&g_gather.folders[i]);
+        }
+    }
+}
+
+/* The names after this change. The service did it, or it is in the list. */
+static void gather_done(uint16_t op, const char *path, const unsigned char *more, size_t more_len, uint32_t flags) {
+    if (!g_gather.st) {
+        return;
+    }
+    if (op == VFS_OP_CREATE || op == VFS_OP_SYMLINK) {
+        gather_name(path, 1);
+    } else if (op == VFS_OP_MKDIR) {
+        gather_name(path, 1);
+        gather_forget_below(path);
+        gather_take_folder(path, strlen(path))->complete = 1;
+    } else if (op == VFS_OP_UNLINK || op == VFS_OP_RMDIR) {
+        gather_name(path, 0);
+        gather_forget_below(path);
+    } else if (op == VFS_OP_RENAME) {
+        char new_path[VFS_MAX_PATH + 1];
+        memcpy(new_path, more, more_len);
+        new_path[more_len] = '\0';
+        gather_forget_below(path);
+        gather_forget_below(new_path);
+        if ((flags & RENAME_EXCHANGE) == 0) {
+            gather_name(path, 0);
+            gather_name(new_path, 1);
+        }
     }
 }
 
@@ -400,10 +440,36 @@ static void gather_list(struct gather_folder *folder) {
     }
 }
 
+static int gather_is_utf8(const unsigned char *text) {
+    while (*text) {
+        unsigned more = *text < 0x80u ? 0 : *text < 0xc2u ? 9 : *text < 0xe0u ? 1 : *text < 0xf0u ? 2 : *text < 0xf5u ? 3 : 9;
+        if (more == 9 || (*text == 0xe0u && text[1] < 0xa0u) || (*text == 0xedu && text[1] > 0x9fu) ||
+            (*text == 0xf0u && text[1] < 0x90u) || (*text == 0xf4u && text[1] > 0x8fu)) {
+            return 0;
+        }
+        for (++text; more > 0; --more, ++text) {
+            if ((*text & 0xc0u) != 0x80u) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* The desktop or the file system refuses some names. The program must hear of that at once, so a change of
+ * such a name goes alone. These rules can stop more names than the desktop does, see `resolve_scoped_access`
+ * and `is_restricted_secret_path`. */
+static int gather_takes_name(const char *path) {
+    size_t len = gather_folder_len(path);
+    const char *name = path + len + 1u;
+    return strlen(name) <= 255u && !strchr(name, '\\') && !strcasestr(name, "wifi.") &&
+           (len < 7u || strncasecmp(path + len - 7u, "/cranos", 7) != 0) && gather_is_utf8((const unsigned char *)name);
+}
+
 /* Returns the home or the mounted folder of this path when the bridge may collect changes there and knows
  * that this name exists or that it is free. The second question for a folder reads its names. */
 static struct gather_top *gather_if(const char *path, int exists) {
-    struct gather_top *top = gather_right(path);
+    struct gather_top *top = gather_takes_name(path) ? gather_right(path) : NULL;
     size_t len = gather_folder_len(path);
     if (!top) {
         return NULL;
@@ -424,15 +490,6 @@ static struct gather_top *gather_if(const char *path, int exists) {
 static uint32_t gather_left_ns(const struct gather_top *top) {
     int64_t left = top->until - gather_now();
     return left <= 0 ? 0 : (uint32_t)left * 1000000u;
-}
-
-/* A new folder has no names. */
-static void gather_new_folder(const char *path) {
-    struct gather_folder *folder = gather_take_folder(path, strlen(path));
-    free(folder->names);
-    folder->names = NULL;
-    folder->size = folder->filled = 0;
-    folder->complete = 1;
 }
 
 static void gather_mark(const char *path, size_t len) {
@@ -485,6 +542,7 @@ static void gather_put(struct gather_top *top, uint16_t op, uint64_t arg0, uint3
     gather_mark(path, path_len);
     if (op != VFS_OP_WRITE) {
         gather_mark(path, gather_folder_len(path));
+        gather_done(op, path, NULL, 0, 0);
     }
 }
 

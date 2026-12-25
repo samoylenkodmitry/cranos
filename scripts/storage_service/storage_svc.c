@@ -96,6 +96,7 @@
 #define REPLACE_FEATURE "replace-v1"
 #define VOLUME_SYNC_FEATURE "volume-sync-v1"
 #define OPEN_VOLUME_FEATURE "open-volume-v1"
+#define GATHERED_FEATURE "gathered-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
@@ -645,11 +646,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
      * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
      * another system used the volume, a file of the desktop keeps its blocks, a new file can replace a
-     * document in one step, a volume gets its changes to the disk at the end of a program and a volume can
-     * open after the start. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+     * document in one step, a volume gets its changes to the disk at the end of a program, a volume can
+     * open after the start, and a list of changes has its place on the disk. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE);
+                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE, GATHERED_FEATURE);
 
     DIR *d = opendir(SERIALS);
     if (!d) return;
@@ -995,6 +996,93 @@ static int handle_claim(const struct place *p, uint32_t step, uint64_t bytes, co
     return -EIO;
 }
 
+/* A guest that collects changes told its program that they are done. So the disk must have the place for them.
+ * Near the end of the place the changes of everybody else stop a little earlier, and nobody starts to collect.
+ * One list needs less than this. */
+#define KEPT_BYTES (16ULL << 20)
+#define KEPT_FILES GATHERED_MOST
+/* The desktop gives the right to collect for 1 s. The last list can wait for its turn. */
+#define KEPT_MS 10000
+#define COLLECT_BYTES (64ULL << 20)
+
+struct kept_place {
+    dev_t volume;
+    uint16_t origin;
+    int64_t until;
+};
+static struct kept_place g_kept[32];
+
+static int64_t clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Counts the guests that collect changes on this volume, without the guest `origin`. */
+static unsigned others_collect(dev_t volume, uint16_t origin) {
+    unsigned count = 0;
+    int64_t now = clock_ms();
+    for (size_t i = 0; i < sizeof(g_kept) / sizeof(g_kept[0]); i++)
+        count += g_kept[i].until > now && g_kept[i].volume == volume && g_kept[i].origin != origin;
+    return count;
+}
+
+static uint64_t free_bytes(const struct statvfs *volume) {
+    return (uint64_t)volume->f_bavail * (volume->f_frsize ? volume->f_frsize : volume->f_bsize);
+}
+
+/* A file system without a fixed number of files tells 0 for it. */
+static int has_files(const struct statvfs *volume, uint64_t count) {
+    return volume->f_files == 0 || volume->f_favail >= count;
+}
+
+/* Keeps the place for the next list of this guest. Returns the free bytes for it, or 0 when it must not
+ * collect. */
+static uint64_t keep_place(int folder, uint16_t origin) {
+    struct stat st;
+    struct statvfs volume;
+    if (fstat(folder, &st) != 0 || fstatvfs(folder, &volume) != 0) return 0;
+    uint64_t others = others_collect(st.st_dev, origin), free = free_bytes(&volume);
+    if (free < COLLECT_BYTES + others * KEPT_BYTES || !has_files(&volume, (others + 2) * KEPT_FILES)) return 0;
+    int64_t now = clock_ms();
+    struct kept_place *place = NULL;
+    for (size_t i = 0; i < sizeof(g_kept) / sizeof(g_kept[0]); i++) {
+        struct kept_place *one = &g_kept[i];
+        if (one->until > now && one->volume == st.st_dev && one->origin == origin) {
+            place = one;
+            break;
+        }
+        if (one->until <= now) place = one;
+    }
+    if (!place) return 0;
+    *place = (struct kept_place){st.st_dev, origin, now + KEPT_MS};
+    return free - others * KEPT_BYTES;
+}
+
+/* Returns -ENOSPC when a change would take the place of a guest that collects. */
+static int check_place(const struct place *p, uint16_t op, uint64_t bytes, uint16_t origin) {
+    struct stat st;
+    struct statvfs volume;
+    int folder = p->dir, error = 0;
+    if (op != OP_WRITE && op != OP_CREATE && op != OP_MKDIR && op != OP_SYMLINK && op != OP_FALLOCATE) return 0;
+    if (!p->guest) {
+        const char *mp = NULL;
+        for (int i = 0; i < g_part_count; i++)
+            if (is_within(p->name, g_parts[i].mp)) mp = g_parts[i].mp;
+        folder = mp ? open(mp, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
+        if (folder < 0) return 0;
+    }
+    unsigned others = fstat(folder, &st) == 0 ? others_collect(st.st_dev, origin) : 0;
+    if (others > 0 && fstatvfs(folder, &volume) == 0) {
+        uint64_t free = free_bytes(&volume);
+        int makes = op == OP_CREATE || op == OP_MKDIR || op == OP_SYMLINK;
+        if (free < others * KEPT_BYTES || free - others * KEPT_BYTES < bytes
+            || (makes && !has_files(&volume, (uint64_t)others * KEPT_FILES + 1))) error = -ENOSPC;
+    }
+    if (!p->guest) close(folder);
+    return error;
+}
+
 static int compare_dirent_names(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
     const char *sb = *(const char *const *)b;
@@ -1194,7 +1282,7 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
 static int handle_rpc(uint8_t *buf);
 
 /* Runs the changes that the bridge of a guest collected, in their order. The answer has a status for each
- * of them and the free bytes of the volume.
+ * of them and the free bytes for the next list.
  *
  * The program thinks that a collected file is new. When another file has its name now, the changes of the
  * program must not reach that file. */
@@ -1205,8 +1293,8 @@ static void handle_gathered(uint8_t *buf) {
     uint32_t base = rd_u32(buf + 28);
     uint8_t *pay = buf + VFS_HEADER_BYTES, *part = pay + folder_len, *end = pay + pay_len;
     unsigned lost_count = 0;
+    uint64_t free = 0;
     struct place folder;
-    struct statvfs volume = {0};
 
     if (folder_len > pay_len || count > GATHERED_MOST) {
         write_reply_hdr(buf, OP_GATHERED, -EINVAL, 0, 0, 0, 0, 0);
@@ -1215,7 +1303,8 @@ static void handle_gathered(uint8_t *buf) {
     int found = find_place(pay, folder_len, base, &folder);
     if (found == 0) {
         int fd = open_place(&folder, O_PATH | O_DIRECTORY, 0);
-        if (fd < 0 || fstatvfs(fd, &volume) != 0) found = errno_to_status(errno);
+        if (fd < 0) found = errno_to_status(errno);
+        else free = keep_place(fd, rd_u16(buf + 6));
         if (fd >= 0) close(fd);
         leave_place(&folder);
     }
@@ -1243,6 +1332,8 @@ static void handle_gathered(uint8_t *buf) {
         } else if (end_status == 0 && lost_count < sizeof(lost) / sizeof(lost[0])) {
             (void)handle_rpc(part);
             end_status = (int16_t)rd_u16(part + 6);
+            /* Linux wrote only the first bytes. */
+            if (op == OP_WRITE && end_status == 0 && rd_u64(part + 8) != len - path_len) end_status = -ENOSPC;
             if (op == OP_CREATE && end_status < 0) {
                 lost[lost_count].path = path;
                 lost[lost_count].len = path_len;
@@ -1255,8 +1346,7 @@ static void handle_gathered(uint8_t *buf) {
         part = next;
     }
     for (uint32_t i = 0; i < count; i++) wr_i16(pay + 2 * i, status[i]);
-    write_reply_hdr(buf, OP_GATHERED, 0, (uint64_t)volume.f_bavail * (volume.f_frsize ? volume.f_frsize : volume.f_bsize), 0,
-                    2 * count, 0, 0);
+    write_reply_hdr(buf, OP_GATHERED, 0, free, 0, 2 * count, 0, 0);
 }
 
 static int handle_rpc(uint8_t *buf) {
@@ -1380,6 +1470,7 @@ static int handle_rpc(uint8_t *buf) {
         return 0;
     }
     status = check_claims(&from, op);
+    if (status == 0) status = check_place(&from, op, op == OP_WRITE ? pay_len - len : op == OP_FALLOCATE ? rd_u64(pay + len) : 0, origin);
     if (status == 0) status = before_change(&from, op, origin);
     if (status < 0) write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
     else handle_file(buf, op, &from, len);
@@ -1440,6 +1531,12 @@ int main(void) {
     mount("proc", "/proc", "proc", 0, "");
     mount("sysfs", "/sys", "sysfs", 0, "");
     mount("devtmpfs", "/dev", "devtmpfs", 0, "");
+
+    /* A guest can keep a change for a moment before it comes here. Linux starts with the changes on their way
+     * to a disk after 30 s. This is a little earlier, so nobody loses more than on a disk of Linux. */
+    int expire = open("/proc/sys/vm/dirty_expire_centisecs", O_WRONLY | O_CLOEXEC);
+    if (expire < 0 || write(expire, "2900\n", 5) != 5) fprintf(stderr, "[storage-svc] changes wait 30 s\n");
+    if (expire >= 0) close(expire);
 
     char report[2048];
     mount_all_leased_partitions(report, sizeof(report));

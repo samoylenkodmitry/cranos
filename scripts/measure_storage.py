@@ -11,7 +11,8 @@ emulator  makes the used profile and then does prepare and run on a test disk. T
 
 A kind is a name and the options of its row, such as folder, image or gather=+option. The kind "image" has its
 home in a file with an own ext4. Each other kind has its home in a folder. A later run with one more kind adds
-its column to the same table. All homes are new and belong to this script.
+its column to the same table. With --rounds the kinds take turns, and the table shows the middle of the rounds.
+All homes are new and belong to this script.
 """
 import argparse
 import json
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -100,7 +102,8 @@ def make_homes(out, profile, chosen, data):
             else:
                 fill_profile(homes / name, used)
                 home = f"dir:{data}/homes/{name}"
-            rows.append(f"{NAME} {test}-{kind}+home={home}+mount=results={data}/{NAME}:rw{options} "
+            # Each round starts the program again, not its kept memory.
+            rows.append(f"#keep-memory=off\n{NAME} {test}-{kind}+home={home}+mount=results={data}/{NAME}:rw{options} "
                         f"Measure {test} {kind}\n")
     (out / "rows.txt").write_text("".join(rows))
     return "".join(rows)
@@ -148,7 +151,8 @@ cd "$(dirname "$0")"
 data=${1:?folder /cranos of the volume} config=${2:?path of LINUX.CFG}
 [[ -e LINUX.CFG.before ]] || { echo "stage.sh did not run" >&2; exit 1; }
 # CranOS can have changed other rows since then.
-grep -v "^measure " "$config" >LINUX.CFG.after
+awk '/^#keep-memory=off$/ {held = $0 "\\n"; next} !/^measure / {printf "%s", held; print} {held = ""}' \\
+    "$config" >LINUX.CFG.after
 cp LINUX.CFG.after "$config"
 mkdir removed
 for name in homes/*; do mv "$data/$name" removed/; done
@@ -197,6 +201,7 @@ def measure(person, test, kind, data):
     assert entry, f"LINUX.CFG has no row for {name}"
     known, place = person.sessions(), f"{data}/{NAME}/{name}.txt"
     d.post("/storage/vfs", {"action": "unlink", "path": place})
+    before = requests(d)
     person.launcher(entry["label"], f"launcher:container:{person.index(entry)}")
     clicked = time.monotonic()
 
@@ -214,6 +219,9 @@ def measure(person, test, kind, data):
             person.steps.picture(f"{name} after 240 s")
             raise
         spent = time.monotonic() - clicked
+        # A request of this script itself is in the numbers too. It reads the result ten times in a second.
+        made = {op: count - before.get(op, 0) for op, count in requests(d).items() if count > before.get(op, 0)}
+        person.steps.note(f"requests: {made}")
         rows = [line.split(" ", 1) for line in text.splitlines()]
         for word, rest in rows:
             if word == "note":
@@ -229,11 +237,17 @@ def measure(person, test, kind, data):
     return numbers | ({"page-click": round(spent, 2)} if test == "page" else {})
 
 
+def requests(d):
+    """Return the number of file requests to the storage service so far, or nothing for an older CranOS."""
+    return d.get("/storage/service").get("file_requests") or {}
+
+
 def table(results):
     names = list(results["kinds"])
     lines = [f"{'seconds':<44}" + "".join(f"{name:>10}" for name in names)]
     for key, label in LINES.items():
-        cells = [results["kinds"][name].get(key) for name in names]
+        rounds = [results["kinds"][name].get(key) for name in names]
+        cells = [None if found is None else round(statistics.median(found), 3) for found in rounds]
         if any(cell is not None for cell in cells):
             lines.append(f"{label:<44}" + "".join(f"{'-' if cell is None else cell:>10}" for cell in cells))
     lines += [f"not tested: a home of the kind {name}" for name in SPARE[:3] if name not in names]
@@ -245,11 +259,13 @@ def run(person, args, chosen, data):
     results = json.loads(saved.read_text()) if saved.exists() else {"kinds": {}}
     results["stores"] = speeds(person.steps.log_text())  # The log loses its first lines later.
     for test in args.test or TESTS:
-        for kind in chosen:
-            with person.steps(f"{test}-{kind}"):
-                numbers = measure(person, test, kind, data)
-                person.steps.note(numbers)
-                results["kinds"].setdefault(kind, {}).update(numbers)
+        for turn in range(args.rounds):
+            for kind in chosen:
+                with person.steps(f"{test}-{kind}-{turn + 1}"):
+                    numbers = measure(person, test, kind, data)
+                    person.steps.note(numbers)
+                    for key, number in numbers.items():
+                        results["kinds"].setdefault(kind, {}).setdefault(key, []).append(number)
     results["stores"] += [row for row in speeds(person.steps.log_text()) if row not in results["stores"]]
     saved.write_text(json.dumps(results, indent=1) + "\n")
     print(table(results))
@@ -307,7 +323,7 @@ def boot(tmp, args, disk, rows, exercise):
         return exercise(person)
 
     try:
-        return probe(tmp, tmp / "esp.img", model_disk=disk, memory_mib=16384, cpus=8, console_token=token,
+        return probe(tmp, tmp / "esp.img", model_disk=disk, memory_mib=args.memory, cpus=8, console_token=token,
                      no_vnc=True, exercise=work)
     finally:
         shutil.copyfile(tmp / "serial.log", args.folder / "serial.log")
@@ -379,6 +395,8 @@ def main():
     for part in (linux, machine, qemu):
         part.add_argument("--kind", action="append", metavar="NAME[=OPTIONS]", help="the default is folder and image")
         part.add_argument("--test", action="append", choices=tuple(TESTS), help="the default is both")
+        part.add_argument("--rounds", type=int, default=1, help="the kinds take turns so many times")
+    qemu.add_argument("--memory", type=int, default=16384, help="MiB")
     for part in (machine, only_log, qemu):
         part.add_argument("--folder", type=Path, required=True, help="for the numbers and the pictures")
     args = parser.parse_args()

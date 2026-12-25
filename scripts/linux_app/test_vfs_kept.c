@@ -549,6 +549,39 @@ static void the_program_hears_of_a_late_error(void) {
     stop_to_collect();
 }
 
+/* The desktop or the disk can refuse these. A program that only closes its file would never hear of it. */
+static void a_refused_name_is_told_at_once(void) {
+    uint64_t work = start_to_collect(), cranos = folder(work, "CranOS");
+    char long_name[257];
+    memset(long_name, 'n', 256);
+    long_name[256] = '\0';
+    assert(look(cranos, "a") == 0 && look(cranos, "b") == 0);
+    const char *const alone[] = {"back\\slash", "WiFi.key", " wifi.dat.1", "cut\xc3", "\xc0\xafslash", "\xed\xa0\x80", "\xf5\x80\x80\x80"};
+    const char *const fine[] = {"\xc3\xa9t\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", "wifi", long_name + 1};
+    for (size_t i = 0; i < sizeof(fine) / sizeof(fine[0]); ++i) {
+        uint32_t count = g_gather.count;
+        uint64_t node = create_with(work, fine[i], "", O_EXCL);
+        assert(node != 0 && g_gather.count == count + 2u);
+        release(node);
+    }
+    for (size_t i = 0; i < sizeof(alone) / sizeof(alone[0]); ++i) {
+        char path[80];
+        snprintf(path, sizeof(path), "/home/work/%s", alone[i]);
+        assert(!gather_if(path, 0) && !gather_if(path, 1));
+    }
+    assert(!gather_if("/home/work/CranOS/token", 0));
+    struct fuse_create_in cr = {.flags = O_RDWR | O_EXCL, .mode = 0600};
+    assert(ask(FUSE_CREATE, work, &cr, sizeof(cr), long_name, 257) == -ENAMETOOLONG);
+    /* No file can be so long. */
+    uint64_t node = create(work, "far", "");
+    struct fuse_write_in wr = {.offset = GATHER_OFFSET_MOST + 1u, .size = 4};
+    int calls = g_calls;
+    (void)ask(FUSE_WRITE, node, &wr, sizeof(wr), "abcd", 4);
+    assert(g_calls > calls && g_gather.count == 0);
+    release(node);
+    stop_to_collect();
+}
+
 int main(void) {
     assert(mkdtemp(g_disk) != NULL);
     assert(mkdir(on_disk("/home"), 0755) == 0 && mkdir(on_disk("/mounts"), 0755) == 0);
@@ -571,6 +604,7 @@ int main(void) {
     the_program_hears_of_a_late_error();
     a_resumed_copy_asks_again();
     long_writes_go_alone();
+    a_refused_name_is_told_at_once();
     assert(count("/home") == 0);
     vfs_state_free(&g_st);
     char command[64];

@@ -69,8 +69,6 @@ pub struct Entry {
     pub share_group: Option<String>,
     pub home: Option<crate::block_volume::Id>,
     pub home_dir: Option<String>,
-    /// The file bridge collects the changes in the home and in the mounted folders, see [`crate::gathered`].
-    pub collects: bool,
     pub render: Option<Backend>,
     pub nvenc: bool,
     pub vrbus: bool,
@@ -125,7 +123,6 @@ impl Entry {
             share_group: None,
             home,
             home_dir: None,
-            collects: false,
             render,
             nvenc,
             vrbus,
@@ -604,9 +601,6 @@ pub fn format_entry(entry: &Entry) -> String {
     } else if let Some(home) = entry.home {
         spec.push_str(&format!("+home={}", home.to_hex()));
     }
-    if entry.collects {
-        spec.push_str("+writes=collected");
-    }
     if let Some(vr) = entry.vr_grant {
         let ip = vr.peer;
         match vr.udp_ports {
@@ -833,7 +827,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut share_group: Option<String> = None;
         let mut home = None;
         let mut home_dir: Option<String> = None;
-        let mut collects = false;
         let mut extra = None;
         let mut vr_grant = None;
         let mut memory = None;
@@ -910,7 +903,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                         home = Some(id);
                     }
                 }
-                Some(("writes", "collected")) if !collects => collects = true,
                 Some(("ports", value)) if extra.is_none() => {
                     let (first, last) = value.split_once('-').ok_or("missing port range")?;
                     extra = Some(
@@ -1017,7 +1009,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             label: label.into(),
             home,
             home_dir,
-            collects,
             web,
             audio,
             vfs_ro,

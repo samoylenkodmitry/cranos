@@ -9,6 +9,8 @@
 //        appears.
 // end    writes 2000 such lines and then ends the guest at once, as a power cut of the guest does.
 // both   makes files with its own letter and looks for the files of the other program.
+// full   makes files of 64 KiB until it hears of an error. Then it tells how many files it closed without one.
+// fill   takes all of the disk when a file "go" appears.
 #include <X11/Xlib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -120,11 +122,61 @@ static void both(void) {
         fail(name);
 }
 
+static char block[1 << 20];
+
+// Returns 0 or the first error that the program hears.
+static int add(const char *name, size_t len) {
+    int file = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600), error = 0;
+    if (file < 0)
+        return errno;
+    ssize_t done = write(file, block, len);
+    if (done != (ssize_t)len)
+        error = done < 0 ? errno : ENOSPC;
+    if (close(file) && !error)
+        error = errno;
+    return error;
+}
+
+static void full(void) {
+    char name[32], text[96];
+    int count = 0, error, file = -1, len;
+    // The last file of the program needs a place.
+    if ((error = add("ballast", sizeof(block)))) {
+        errno = error;
+        fail("ballast");
+    }
+    do {
+        snprintf(name, sizeof(name), "part-%04d", ++count);
+    } while (!(error = add(name, 65536)));
+    len = snprintf(text, sizeof(text), "%d %s\n", count - 1, strerror(error));
+    unlink("ballast");
+    for (int turn = 0; turn < 200; turn++, rest(100)) {
+        file = open("full-done", O_WRONLY | O_CREAT, 0600);
+        if (file >= 0 && pwrite(file, text, len, 0) == len && !fsync(file) && !close(file))
+            return;
+        if (file >= 0)
+            close(file);
+    }
+    fail("full-done");
+}
+
+static void fill(void) {
+    int file = open("big", O_WRONLY | O_CREAT, 0600);
+    while (access("go", F_OK))
+        rest(5);
+    while (write(file, block, sizeof(block)) == sizeof(block)) {}
+    close(file);
+}
+
 static void *start(void *unused) {
     if (!strcmp(work, "many"))
         many();
     else if (!strcmp(work, "save"))
         save();
+    else if (!strcmp(work, "full"))
+        full();
+    else if (!strcmp(work, "fill"))
+        fill();
     else if (!strcmp(work, "ticks") || !strcmp(work, "end"))
         ticks(*work == 'e' ? 2000 : 0);
     else

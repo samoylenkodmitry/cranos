@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -468,6 +469,7 @@ static uint32_t g_rpc_unsaved;
 static uint32_t g_rpc_changed;
 
 static void gather_settle(uint16_t op, const char *path);
+static void gather_done(uint16_t op, const char *path, const unsigned char *more, size_t more_len, uint32_t flags);
 
 static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
                       uint32_t aux0, const char *path,
@@ -551,6 +553,7 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
     if (status < 0) {
         return (int)status;
     }
+    gather_done(op, path, extra_in, extra_in_len, arg1);
     uint32_t payload_len = get_le32(g_rpc_page + 20);
     if (payload_len > call_len - VFS_HEADER_BYTES) {
         return -EIO;
@@ -1124,21 +1127,18 @@ static int unlink_file(VfsState *st, const char *path) {
         return 0;
     }
     if (node && node->opens > 0 && host_keep_file(st, path, kept) == 0) {
-        gather_name(path, 0);
         inode_keep(st, node, kept);
         return 0;
     }
     struct gather_top *top = node && node->opens > 0 ? NULL : gather_if(path, 1);
     if (top) {
         gather_put(top, VFS_OP_UNLINK, 0, 0, 0, NULL, path, NULL, 0);
-        gather_name(path, 0);
         inode_remove_path(st, path);
         return 0;
     }
     /* A full disk can refuse a new folder. The person must still be able to delete the file. */
     int err = host_path_op(VFS_OP_UNLINK, 0, path);
     if (err == 0) {
-        gather_name(path, 0);
         inode_remove_path(st, path);
     }
     return err;
@@ -1182,7 +1182,6 @@ static int rename_path(VfsState *st, const char *old_path, const char *new_path,
     if (moved && moved->lost) {
         return moved->late;
     }
-    int is_file = moved && !moved->is_dir && flags == 0;
     if (flags == 0 && target && target->opens > 0 && !target->is_dir && top_folder_len(new_path) > 0) {
         err = rename_over_open(st, old_path, new_path, target);
     } else {
@@ -1190,12 +1189,6 @@ static int rename_path(VfsState *st, const char *old_path, const char *new_path,
     }
     if (err < 0) {
         return err;
-    }
-    if (is_file) {
-        gather_name(old_path, 0);
-        gather_name(new_path, 1);
-    } else {
-        gather_forget();
     }
     if ((flags & RENAME_EXCHANGE) != 0) {
         static const char ASIDE[] = "?";
@@ -1382,6 +1375,14 @@ static int flush_document(VfsInode *node, int last) {
         return 0;
     }
     return flush_node(node);
+}
+
+/* Only the close of a document has work here. Without this question a close costs the program no wait. */
+#ifndef FOPEN_NOFLUSH
+#define FOPEN_NOFLUSH (1u << 5)
+#endif
+static uint32_t open_flags(const VfsInode *node) {
+    return strncmp(node->path, "/grants/", 8) == 0 ? 0 : FOPEN_NOFLUSH;
 }
 
 static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
@@ -1746,6 +1747,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
         out.fh = node->ino;
+        out.open_flags = open_flags(node);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
@@ -1899,7 +1901,8 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         size_t path_len = strlen(node->path);
         uint64_t written = 0;
         int err = gather_error(node);
-        struct gather_top *top = err < 0 || wr.size > GATHER_WRITE_MOST ? NULL : gather_right(node->path);
+        struct gather_top *top = err < 0 || wr.size > GATHER_WRITE_MOST || wr.offset > GATHER_OFFSET_MOST
+                                     ? NULL : gather_right(node->path);
         if (top) {
             gather_put(top, VFS_OP_WRITE, wr.offset, wr.flags, (uint32_t)path_len, node, node->path, src, wr.size);
             written = wr.size;
@@ -1963,7 +1966,6 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
-        gather_name(child_path, 1);
         VfsInode *child = inode_intern(st, parent->ino, child_path, 0, size);
         if (!child) {
             write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
@@ -1992,6 +1994,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.ent.attr_valid = top == NULL;
         fill_attr_ex(&out.ent.attr, child);
         out.op.fh = child->ino;
+        out.op.open_flags = open_flags(child);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
         return;
     }
@@ -2035,8 +2038,6 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
-        gather_name(child_path, 1);
-        gather_new_folder(child_path);
         VfsInode *child = inode_intern(st, parent->ino, child_path, 1, 0);
         if (!child) {
             write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
@@ -2081,8 +2082,6 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         } else {
             err = remove_folder(st, child_path);
             if (err == 0) {
-                gather_name(child_path, 0);
-                gather_new_folder(child_path);
                 inode_remove_path(st, child_path);
             }
         }
@@ -2249,7 +2248,6 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
-        gather_name(link_path, 1);
         VfsInode *child = inode_intern(st, parent->ino, link_path, 0, strlen(target));
         if (!child) {
             write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
@@ -2515,6 +2513,18 @@ static int gather_wait(void) {
     return left <= 0 ? 0 : left < GATHER_IDLE_MS ? (int)left : GATHER_IDLE_MS;
 }
 
+/* A program that works with files sends its next request soon. This process waits so long without sleep,
+ * because the start of a sleeping processor costs more than the request. */
+#ifndef VFS_STAY_AWAKE_US
+#define VFS_STAY_AWAKE_US 50
+#endif
+
+static int64_t clock_us(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
 static int write_ready_file(const char *ready_path) {
     if (!ready_path) {
         return 0;
@@ -2693,9 +2703,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    int64_t busy_until = 0;
     while (!g_stop && !st.destroyed) {
         int wait = gather_wait();
         struct pollfd request = {.fd = fuse_fd, .events = POLLIN};
+        while (wait != 0 && clock_us() < busy_until && poll(&request, 1, 0) == 0) {
+            sched_yield();
+        }
         if (wait == 0 || (wait > 0 && poll(&request, 1, wait) == 0)) {
             gather_send();
             count_change(changes_fd, &changes, 0);
@@ -2726,6 +2740,7 @@ int main(int argc, char **argv) {
                 break;
             }
         }
+        busy_until = clock_us() + VFS_STAY_AWAKE_US;
     }
 
     gather_send();

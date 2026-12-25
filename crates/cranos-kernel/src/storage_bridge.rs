@@ -79,6 +79,7 @@ const HOME_MARK_FEATURE: &str = "home-mark-v1";
 const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
 const VOLUME_SYNC_FEATURE: &str = "volume-sync-v1";
+const GATHERED_FEATURE: &str = "gathered-v1";
 /// A service with this feature opens a volume also after its start.
 const OPEN_VOLUME_FEATURE: &str = "open-volume-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
@@ -96,6 +97,7 @@ pub struct Service {
     marks_homes: AtomicBool,
     sums_homes: AtomicBool,
     can_replace: AtomicBool,
+    takes_lists: AtomicBool,
     syncs_volumes: AtomicBool,
     opens_volumes: AtomicBool,
     stopping: AtomicBool,
@@ -395,6 +397,7 @@ impl Service {
             marks_homes: AtomicBool::new(false),
             sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
+            takes_lists: AtomicBool::new(false),
             syncs_volumes: AtomicBool::new(false),
             opens_volumes: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -921,6 +924,12 @@ pub fn can_replace() -> bool {
     main_service().can_replace.load(Ordering::Acquire)
 }
 
+/// Returns true when the service of this volume runs a list of changes and keeps the place for it on the disk,
+/// see [`cranos_runtime::gathered`].
+pub fn takes_lists(vol: &str) -> bool {
+    service_for_volume(vol).is_some_and(|service| service.takes_lists.load(Ordering::Acquire))
+}
+
 /// Asks the service to bring all changes of the volume to the disk. The same number asks for the answer.
 pub fn sync_volume(vol: &str, number: u64) -> Result<RpcTicket, Refusal> {
     let service = service_for_volume(vol).filter(|service| service.generation() != 0);
@@ -985,6 +994,7 @@ impl Service {
         self.marks_homes.store(marks, Ordering::Release);
         self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
+        self.takes_lists.store(text.lines().any(|line| line.trim() == GATHERED_FEATURE), Ordering::Release);
         self.syncs_volumes.store(text.lines().any(|line| line.trim() == VOLUME_SYNC_FEATURE), Ordering::Release);
         self.opens_volumes.store(text.lines().any(|line| line.trim() == OPEN_VOLUME_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);

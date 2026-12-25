@@ -15,8 +15,8 @@ use crate::home_mark::origin;
 use crate::surface::Binding;
 use crate::vfs_bridge::{
     HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CLAIM_FILE, OP_FALLOCATE, OP_FSYNC, OP_GATHERED, OP_HOME_MARK, OP_READ,
-    OP_READDIR, OP_READLINK, OP_RENAME, OP_REPLACE, OP_STAT, OP_STATFS, OP_SYMLINK, OP_SYNC_UNMOUNT, OP_WRITE,
-    STATUS_EINVAL, VFS2_MAGIC, Vfs2Request, decode_request_v2,
+    OP_OPEN_VOLUME, OP_READDIR, OP_READLINK, OP_RENAME, OP_REPLACE, OP_STAT, OP_STATFS, OP_SYMLINK, OP_SYNC_UNMOUNT,
+    OP_SYNC_VOLUME, OP_WRITE, STATUS_EINVAL, VFS2_MAGIC, Vfs2Request, decode_request_v2,
 };
 
 /// The most requests in one list. `vfs_gather.h` and `storage_svc.c` have the same number.
@@ -126,7 +126,7 @@ fn changed_paths(op: u16, aux0: u32, payload: &[u8]) -> impl Iterator<Item = &st
     let cut = (aux0 as usize).min(payload.len());
     let [first, second] = match op {
         OP_STAT | OP_READDIR | OP_READ | OP_READLINK | OP_STATFS | OP_FSYNC | OP_HOME_MARK | OP_CLAIM_FILE | OP_GATHERED
-        | OP_SYNC_UNMOUNT => [&[][..]; 2],
+        | OP_SYNC_UNMOUNT | OP_SYNC_VOLUME | OP_OPEN_VOLUME => [&[][..]; 2],
         OP_RENAME | OP_REPLACE => [&payload[..cut], &payload[cut..]],
         OP_WRITE | OP_SYMLINK | OP_FALLOCATE => [&payload[..cut], &[]],
         _ => [payload, &[]],

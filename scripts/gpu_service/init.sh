@@ -7,6 +7,10 @@ export LD_LIBRARY_PATH=/usr/lib
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
 
 mount -n -t proc proc /proc 2>/dev/null || true
+# Keep KERN_WARNING (level 4, e.g. NVRM: Xid fault lines) visible on ttyS0 for host fault logs.
+if [[ -w /proc/sys/kernel/printk ]]; then
+    echo "5 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+fi
 mount -n -t sysfs sysfs /sys 2>/dev/null || true
 mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/shm /tmp /run

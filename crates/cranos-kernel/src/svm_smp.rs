@@ -2576,15 +2576,15 @@ pub(super) unsafe fn run_vcpu_slice(
                             {
                                 let mut dev = shared.devices.lock();
                                 let d = &mut *dev;
-                                let prev_len = d.serial_out.len();
                                 for _ in 0..count {
-                                    if let Some(b) = shared.mem.read_u8(regs.rsi) {
-                                        d.uart.write_port(port, b, &mut d.serial_out);
+                                    if let Some(b) = shared.mem.read_u8(regs.rsi)
+                                        && let Some(tx) =
+                                            d.uart.write_port_tx(port, b, &mut d.serial_out)
+                                        && shared.gpu_service_ctrl
+                                    {
+                                        pushed.push(tx);
                                     }
                                     regs.rsi = regs.rsi.wrapping_add(1);
-                                }
-                                if shared.gpu_service_ctrl && d.serial_out.len() > prev_len {
-                                    pushed.extend_from_slice(&d.serial_out[prev_len..]);
                                 }
                             }
                             if !pushed.is_empty() {
@@ -2707,10 +2707,11 @@ pub(super) unsafe fn run_vcpu_slice(
                                         }
                                     } else {
                                         let d = &mut *dev;
-                                        let prev_len = d.serial_out.len();
-                                        d.uart.write_port(port, byte, &mut d.serial_out);
-                                        if shared.gpu_service_ctrl && d.serial_out.len() > prev_len {
-                                            pushed_byte = Some(d.serial_out[prev_len]);
+                                        if let Some(tx) =
+                                            d.uart.write_port_tx(port, byte, &mut d.serial_out)
+                                            && shared.gpu_service_ctrl
+                                        {
+                                            pushed_byte = Some(tx);
                                         }
                                     }
                                 }

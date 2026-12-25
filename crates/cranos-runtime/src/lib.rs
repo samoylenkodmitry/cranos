@@ -101,6 +101,8 @@ pub mod last_save;
 pub mod lifecycle;
 pub mod linux_app;
 pub mod linux_base;
+pub mod expert_cache;
+pub mod model_arena_reclaim;
 pub mod model_load;
 pub mod llm_worker;
 pub mod lock;

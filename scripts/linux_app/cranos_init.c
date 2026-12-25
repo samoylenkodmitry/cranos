@@ -1262,36 +1262,62 @@ static unsigned long long read_uptime(const char *proc_dir) {
 static unsigned long long session_began;
 
 #define BUS_WINDOW_TICKS 3000ULL /* A process of the message bus gets this time for its first window. */
-#define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a write. */
+#define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a change. */
+
+static unsigned long long add_text(unsigned long long sum, const char *text) {
+    while (*text) sum = (sum ^ (unsigned char)*text++) * 1099511628211ULL;
+    return sum;
+}
+
+/* A sum of the files that a process has open for writing and of its places in them. Returns 0 when Linux
+ * tells nothing about this process. */
+static int sum_written_files(const char *proc_dir, const char *number, unsigned long long *sum) {
+    char path[640], line[80], place[80];
+    int told = 0;
+    *sum = 14695981039346656037ULL;
+    snprintf(path, sizeof(path), "%s/%s/fd", proc_dir, number);
+    DIR *fds = opendir(path);
+    struct dirent *entry;
+    while (fds && (entry = readdir(fds))) {
+        struct stat st;
+        if (!isdigit((unsigned char)entry->d_name[0])) continue;
+        told = 1;
+        if (fstatat(dirfd(fds), entry->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(path, sizeof(path), "%s/%s/fdinfo/%s", proc_dir, number, entry->d_name);
+        FILE *info = fopen(path, "re");
+        unsigned long long one = add_text(*sum, entry->d_name);
+        unsigned flags = 0;
+        while (info && fgets(line, sizeof(line), info)) {
+            if (sscanf(line, "pos: %79s", place) == 1 || sscanf(line, "ino: %79s", place) == 1) {
+                one = add_text(add_text(one, " "), place);
+            }
+            (void)sscanf(line, "flags: %o", &flags);
+        }
+        if (info) fclose(info);
+        if (flags & 3) *sum = one;
+    }
+    if (fds) closedir(fds);
+    return told;
+}
 
 /* See bus_process_works() in session.sh. */
 static int bus_process_works(const char *proc_dir, const char *number, const struct guest_process *p,
                              unsigned long long now) {
     static struct {
         int process;
-        unsigned long long bytes, changed;
+        unsigned long long files, changed;
     } known[32];
     static unsigned next;
-    char path[640], line[80];
-    unsigned long long bytes = 0, value;
-    int told = 0, process = atoi(number);
-    snprintf(path, sizeof(path), "%s/%s/io", proc_dir, number);
-    FILE *file = fopen(path, "re");
-    while (file && fgets(line, sizeof(line), file)) {
-        if (sscanf(line, "wchar: %llu", &value) == 1 || sscanf(line, "write_bytes: %llu", &value) == 1) {
-            bytes += value;
-            told = 1;
-        }
-    }
-    if (file) fclose(file);
-    if (!told) return 1; /* Linux tells nothing about this process. */
+    unsigned long long files;
+    if (!sum_written_files(proc_dir, number, &files)) return 1;
+    int process = atoi(number);
     unsigned at = 0;
     while (at < 32 && known[at].process != process) at++;
     int is_new = at == 32;
     if (is_new) at = next++ % 32;
-    if (is_new || known[at].bytes != bytes || p->state == 'D') {
+    if (is_new || known[at].files != files || p->state == 'D') {
         known[at].process = process;
-        known[at].bytes = bytes;
+        known[at].files = files;
         known[at].changed = now;
     }
     return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;

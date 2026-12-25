@@ -2658,7 +2658,12 @@ sys.exit(4)
             (root / f"proc/{number}").mkdir(parents=True)
             (root / f"proc/{number}/stat").write_text(
                 f"{number} ({name}) S {parent} {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
-            (root / f"proc/{number}/io").write_text("rchar: 9\nwchar: 100\nwrite_bytes: 0\n", encoding="utf-8")
+            # The process reads one file and has another one open for writing.
+            for fd, flags in (("3", "0100000"), ("5", "0100002")):
+                for part in ("fd", "fdinfo"):
+                    (root / f"proc/{number}/{part}").mkdir(exist_ok=True)
+                (root / f"proc/{number}/fd/{fd}").symlink_to(HERE / "session.sh")
+                (root / f"proc/{number}/fdinfo/{fd}").write_text(f"pos:\t7\nflags:\t{flags}\nino:\t9\n", encoding="utf-8")
         (root / "proc").mkdir(exist_ok=True)
         (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
 
@@ -2683,7 +2688,7 @@ sys.exit(4)
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
                 .replace("/proc/uptime", f"{td}/proc/uptime")
-                .replace("/proc/$1/io", f"{td}/proc/$1/io")
+                .replace("/proc/$1/", f"{td}/proc/$1/")
                 # The first list of processes is the one of any_program_runs().
                 .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
@@ -2754,13 +2759,18 @@ sys.exit(4)
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
         later, bus = 500008, ("dbus-daemon", 1, 500000)
-        # A second of the guest takes a tenth of a second. One process writes for a minute.
+        # A second of the guest takes a tenth of a second. One process writes for a minute, first one long
+        # file and then small ones. The service only reads.
         clock = """
 put() { echo "$2" >"$HOME/new" && mv "$HOME/new" "$HOME/proc/$1"; }
 for ((n = 1; n < 250; n++)); do
     put uptime "$((5000 + n)).00 1.00"
-    [[ ! -d $HOME/proc/702 ]] || ((n > 60)) || put 702/io "wchar: $((n / 5))"
-    [[ ! -d $HOME/proc/702 ]] || ((n != 60)) || echo "last write" >>"$HOME/output"
+    [[ ! -d $HOME/proc/701 ]] || put 701/fdinfo/3 $'pos:\\t'$n$'\\nflags:\\t0100000\\nino:\\t9'
+    if [[ -d $HOME/proc/702 ]] && ((n <= 60)); then
+        ((n > 30)) && place=8 file=$((n / 5)) || place=$((n / 5)) file=9
+        put 702/fdinfo/5 $'pos:\\t'$place$'\\nflags:\\t0100001\\nino:\\t'$file
+        ((n != 60)) || echo "last write" >>"$HOME/output"
+    fi
     sleep .1
 done"""
         stays = [13, ["bye", "X server ended with status 4"]]

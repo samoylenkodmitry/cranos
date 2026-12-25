@@ -27,22 +27,29 @@ read_uptime() {
 read_uptime
 session_began=$uptime
 
-# The bytes written by a process of the message bus and the time of the last change.
-bus_bytes=() bus_changed=()
+# The files that a process of the message bus writes, and the time of the last change.
+bus_files=() bus_changed=()
 
 # True while the process $1 of the message bus, started at $2, does the work of a program. A program can ask
 # the bus to start the process with the window and end at once, so a young process gets 30 seconds for its
-# window. A process that still writes, for example a copy of files, ends after 10 seconds without a write.
-# $3 is its state: D waits for a disk.
+# window. A process can also copy files without a window. It ends its work when it opens no new file for
+# writing and moves in none for 10 seconds. $3 is its state: D waits for a disk.
 bus_process_works() {
-    local key value bytes=
-    while read -r key value; do
-        case $key in wchar:|write_bytes:) bytes=$((bytes + value)) ;; esac
-    done 2>/dev/null </proc/$1/io
+    local fd key value one flags files= told=
+    for fd in /proc/$1/fd/*; do
+        [[ -L $fd ]] || continue
+        told=1
+        [[ -f $fd ]] || continue
+        one=$fd flags=0
+        while read -r key value; do
+            case $key in pos:|ino:) one+=" $value" ;; flags:) flags=$value ;; esac
+        done 2>/dev/null <"/proc/$1/fdinfo/${fd##*/}"
+        (( (8#$flags & 3) == 0 )) || files+="$one "
+    done
     # Linux tells nothing about this process.
-    [[ -n $bytes ]] || return 0
-    if [[ ${bus_bytes[$1]:-} != "$bytes" || $3 == D ]]; then
-        bus_bytes[$1]=$bytes bus_changed[$1]=$uptime
+    [[ -n $told ]] || return 0
+    if [[ ${bus_files[$1]-new} != "$files" || $3 == D ]]; then
+        bus_files[$1]=$files bus_changed[$1]=$uptime
     fi
     (( $2 + 3000 > uptime || bus_changed[$1] + 1000 > uptime ))
 }

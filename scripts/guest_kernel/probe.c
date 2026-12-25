@@ -105,7 +105,6 @@ int main(void) {
     setbuf(stdout, NULL);
     mark("INIT");
     check(mount("proc", "/proc", "proc", 0, NULL), "proc");
-    check(access("/proc/self/io", R_OK), "written bytes of a process");
     check(mount("sysfs", "/sys", "sysfs", 0, NULL), "sysfs");
     check(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777"), "tmpfs");
     optional_modules();

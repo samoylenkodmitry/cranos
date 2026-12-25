@@ -3723,6 +3723,20 @@ impl NetStack {
         } else if method == "POST" && path_base == "/drivers/storage/selftest" {
             let body = crate::storage_driver_sdk::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers/policy/status" {
+            let body = crate::boot_driver_guard::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/policy/evaluate" {
+            match crate::boot_driver_guard::evaluate_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/drivers/policy/selftest" {
+            let body = crate::boot_driver_guard::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers/status" {
             let id = query_param(path, "id")
                 .and_then(|s| s.parse::<u64>().ok())

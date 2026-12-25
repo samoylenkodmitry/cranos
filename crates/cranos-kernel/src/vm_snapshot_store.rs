@@ -27,10 +27,13 @@ use crate::ext4;
 use crate::file_claim::{self, FileClaim};
 use crate::nvme;
 use crate::read_later::read_later;
+use crate::store_key::State;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
 // The host tests also load this file, from another folder.
+#[path = "vm_snapshot_store/closed.rs"]
+mod closed;
 #[path = "vm_snapshot_store/create.rs"]
 pub mod create;
 #[path = "vm_snapshot_store/load.rs"]
@@ -44,6 +47,7 @@ pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
+pub use closed::{key_comes, look_now};
 use load::{Fault, Load};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
@@ -64,6 +68,8 @@ struct StoreBacking {
     changes: u64,
     /// So many changes are on the disk for sure. A power cut can take the later ones back.
     saved: u64,
+    /// CranOS knows the copies without a key, see [`closed::look`].
+    looked: bool,
     prefetch: SnapshotPrefetch,
 }
 
@@ -291,6 +297,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         index: SnapshotStoreIndex::default(),
         changes: 0,
         saved: 0,
+        looked: false,
         prefetch: SnapshotPrefetch::default(),
     };
     let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
@@ -324,6 +331,11 @@ pub fn prefetch_is_done() -> bool {
 pub fn step_prefetch() -> Option<String> {
     // A start has the disk for itself.
     if PREFETCH_DONE.load(Ordering::Acquire) || LOADS.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    if crate::store_key::state() != State::Ready {
+        // The copies come after the password. The store can already open its file.
+        let _ = ensure_store_open(&mut STORE.lock());
         return None;
     }
     let mut current = PREFETCH.lock();
@@ -527,6 +539,13 @@ pub async fn load_snapshot(
             Ok(true) => break,
             Ok(false) => {}
             Err(Fault::Refused) => return None,
+            Err(Fault::Closed) => {
+                // CranOS prepares a program again without a word.
+                if !is_prepared(app_key) {
+                    crate::vm_snapshot_host::tell_closed(app_key);
+                }
+                return None;
+            }
             // A reset of the disk also ends the request that runs. One more read shows if the disk has
             // the memory.
             Err(fault) if fault == Fault::StoreReopened || fault == Fault::Read && !failed => {

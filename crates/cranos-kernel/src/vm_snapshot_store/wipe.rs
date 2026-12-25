@@ -59,7 +59,7 @@ pub(super) fn stop() {
 }
 
 /// Returns true while the disk can have old memory of a program that keeps none.
-pub(super) fn is_due() -> bool {
+pub fn is_due() -> bool {
     let settled = *SETTLED.lock();
     let now = STORE.lock().as_ref().map(|store| (store.number, store.changes));
     if now.is_none() || now == settled {

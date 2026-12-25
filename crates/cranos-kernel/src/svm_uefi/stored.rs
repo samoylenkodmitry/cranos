@@ -466,6 +466,10 @@ pub fn forget_saved() -> bool {
     disk::is_saved() && forget_unused()
 }
 
+pub fn save_again() {
+    disk::save_again();
+}
+
 /// Drops the copy and deletes it from the disk. A container that runs from it keeps its memory until its end.
 pub fn forget() -> bool {
     let old = STORED.lock().take();

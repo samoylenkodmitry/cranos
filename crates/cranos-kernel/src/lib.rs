@@ -2159,9 +2159,6 @@ fn kernel_main(
         persist::auto_load_if_present();
         system_config::restore();
         lock_screen::restore();
-        if lock_screen::has_password() {
-            store_key::forget();
-        }
         tasks::restore();
         interactive::restore();
         native::restore();

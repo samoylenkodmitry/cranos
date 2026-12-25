@@ -270,7 +270,8 @@ pub fn poll(rests_ns: u64) {
         return;
     }
     let mut search = SEARCH.lock();
-    if crate::session_end::is_active() || !computer.has_time() || !store::is_open() {
+    let may_save = crate::store_key::can_save(crate::store_key::Kind::Programs);
+    if crate::session_end::is_active() || !computer.has_time() || !store::is_open() || !may_save {
         *search = None;
         return;
     }
@@ -313,6 +314,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
 
 /// Returns the next program without a copy that its next start can use.
 async fn next_program() -> Option<Candidate> {
+    store::look_now().await;
     let mut found = Vec::new();
     for (index, entry) in catalog().iter().enumerate() {
         if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {

@@ -20,6 +20,11 @@ const MAX_LABEL_CHARS: usize = 28;
 const MAX_FILE_CHARS: usize = 36;
 const MAX_DISK_CHARS: usize = 26;
 
+/// A start needs the saved memory of its program, and the key of this memory needs the password of a person.
+pub const MEMORY_LOCKED: &str = "the saved memory needs the password of this computer";
+/// The boot disk gave no answer for the file with the key.
+pub const KEY_UNREADABLE: &str = "the key of the saved memory is not readable now";
+
 /// Formats a plain-language launch or runtime failure notice for `app_label` from a raw internal
 /// `reason` string (which may begin with `"error: "` and contain multiple lines or internal paths).
 ///
@@ -42,6 +47,10 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         let disk = between(stripped, "The disk ", " answered too late").unwrap_or_default();
         let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");
         format!("{name} cannot start: {disk} answered too late. Restart the computer.")
+    } else if stripped.contains(MEMORY_LOCKED) {
+        format!("{name} cannot start: its saved memory needs the password. Type it at the lock screen first.")
+    } else if stripped.contains(KEY_UNREADABLE) {
+        format!("{name} cannot start: CranOS cannot read the key of its saved memory now. Try it again.")
     } else if stripped.contains(" did not start, and a Linux") {
         format!("{name} cannot start: a disk did not start. Restart the computer or remove the disk.")
     } else if stripped.contains(" gave no answer yet") {

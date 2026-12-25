@@ -1,16 +1,44 @@
-//! The key for the memory of a started system on the disk.
+//! The keys for saved memory on the disk. The rules are in [`cranos_runtime::store_keys`].
 //!
-//! Without a password of CranOS the key comes from a variable of the firmware, see
-//! [`cranos_boot_info::board_key`]. With a password CranOS keeps no such copy yet, because a key without the
-//! password would open the sign-in of the person.
+//! Without a password the key for the started systems comes from a variable of the firmware, see
+//! [`cranos_boot_info::board_key`]. With a password the file `STORE.KEY` has the keys, and the password opens
+//! them. This needs a second PBKDF2. A free processor does it while the lock screen checks the password. A
+//! computer without a free processor does it on the desktop core, a short part in each pass.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 
 use cranos_boot_info::board_key::{self, BoardKey, RETIRE_FILE, wipe};
-use cranos_runtime::sealed::{Key, MainKey, Save, Sealed, Wrong};
+use cranos_runtime::checkpoint;
+use cranos_runtime::lock::{self, Derive, File, Protection, Typed};
+use cranos_runtime::sealed::{Key, MainKey, Save, Sealed};
+use cranos_runtime::store_keys::{Closed, Found, Id, Keys, MAX_FILE, Name, Outside, Write};
+pub use cranos_runtime::store_keys::{Kind, State};
 
+use crate::cpu::now_nanos;
+use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 use crate::{fat32, kprintln, pal};
 
-static BOARD: SpinMutex<Option<MainKey>> = SpinMutex::new(None);
+const FOLDER: &str = "/esp/EFI/cranos";
+/// One piece of a PBKDF2 for a free processor.
+const PIECE_NS: u64 = 500_000;
+/// The desktop core gives this time of each pass to a PBKDF2 when no other processor is free.
+const HELP_NS: u64 = 2_000_000;
+
+type Writes = Pin<Box<dyn Future<Output = usize> + Send>>;
+
+/// The desktop core takes this lock behind the one of the lock screen.
+static KEYS: SpinMutex<Keys> = SpinMutex::new(Keys::new());
+/// The files of an unlock on their way to the disk.
+static WRITES: SpinMutex<Option<Writes>> = SpinMutex::new(None);
 
 /// Takes the key from the memory of the loader. No other processor runs yet.
 pub fn take(place: &mut BoardKey) {
@@ -21,47 +49,193 @@ pub fn take(place: &mut BoardKey) {
     });
     match key {
         Some(_) => kprintln!("[store-key] the firmware keeps a key for the saved systems"),
-        None => kprintln!("[store-key] the firmware keeps no key, so no started system goes to the disk"),
+        None => kprintln!("[store-key] the firmware keeps no key for the saved systems"),
     }
-    *BOARD.lock() = key;
+    KEYS.lock().set_board(key);
 }
 
-/// CranOS can keep a started system on the disk.
-pub fn is_there() -> bool {
-    !crate::lock_screen::has_password() && BOARD.lock().is_some()
+fn path(name: Name) -> String {
+    format!("{FOLDER}/{}", name.text())
 }
 
-/// A computer with a password needs no key without one.
-pub fn forget() {
-    *BOARD.lock() = None;
+type Read = Result<Vec<u8>, &'static str>;
+
+/// `STORE.KEY` and its copy.
+fn files() -> [Read; 2] {
+    [Name::StoreKey, Name::StoreCopy].map(|name| fat32::read_complete(&path(name), MAX_FILE))
 }
 
-pub fn new_save() -> Result<Save, &'static str> {
-    if crate::lock_screen::has_password() {
-        return Err("a password protects this computer");
+pub fn file(read: &Read) -> File<'_> {
+    match read {
+        Ok(bytes) => File::Content(bytes),
+        Err(fat32::NOT_FOUND) => File::Missing,
+        Err(_) => File::Unreadable,
     }
-    let board = BOARD.lock();
-    let main = board.as_ref().ok_or("the firmware keeps no key")?;
-    Save::new(main, &pal::fill_random)
 }
 
-pub fn open(name: &str, head: &[u8]) -> Result<Sealed, Wrong> {
-    if crate::lock_screen::has_password() {
-        return Err(Wrong::Key);
+/// Reads the keys at the start of the computer.
+pub fn restore(protection: &Protection) {
+    let [key, copy] = files();
+    let mut keys = KEYS.lock();
+    let board = keys.take_board();
+    *keys = Keys::at_start(file(&key), file(&copy), protection, board);
+}
+
+pub fn state() -> State {
+    KEYS.lock().state()
+}
+
+/// CranOS has all keys that it can get now.
+pub fn is_settled() -> bool {
+    let keys = KEYS.lock();
+    keys.state() == State::Ready && !keys.comes_soon()
+}
+
+/// CranOS can make a new copy of this kind now.
+pub fn can_save(kind: Kind) -> bool {
+    is_settled() && KEYS.lock().for_save(kind).is_ok()
+}
+
+/// A new key for one save. `None`: the copy lies open, because the computer has no password.
+pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
+    while KEYS.lock().comes_soon() {
+        checkpoint().await;
     }
-    let board = BOARD.lock();
-    let main = board.as_ref().ok_or(Wrong::Key)?;
-    Sealed::open(name, main, head)
+    KEYS.lock().for_save(kind)?.map(|main| Save::new(main, &pal::fill_random)).transpose()
 }
 
-/// Asks the loader for another key at the next start. Until then CranOS saves no system. Old blocks on the
-/// drive then have no key any more.
-pub fn retire() -> Result<(), &'static str> {
-    let mut board = BOARD.lock();
-    let Some(main) = board.as_ref() else { return Ok(()) };
-    let path = alloc::format!("/esp/EFI/cranos/{RETIRE_FILE}");
-    fat32::write_file_safe(&path, &board_key::retire(&main.id))?;
-    *board = None;
-    kprintln!("[store-key] the next start makes a new key for the saved systems");
-    Ok(())
+pub fn find(id: &Id) -> Found<()> {
+    match KEYS.lock().find(id) {
+        Found::Key(_) => Found::Key(()),
+        Found::Later => Found::Later,
+        Found::Unreadable => Found::Unreadable,
+        Found::Nothing => Found::Nothing,
+    }
+}
+
+pub fn open(name: &str, head: &[u8]) -> Result<Sealed, Closed> {
+    KEYS.lock().open(name, head)
+}
+
+/// Tries a file again that the disk did not give before.
+pub async fn read_again() {
+    let [key, copy] = crate::read_later::read_later(files).await;
+    KEYS.lock().read_again(file(&key), file(&copy));
+}
+
+/// See [`Keys::has_old_system`].
+pub fn has_old_system() -> bool {
+    KEYS.lock().has_old_system()
+}
+
+pub fn old_system_left() {
+    KEYS.lock().old_system_left();
+}
+
+/// A person typed a password.
+pub fn typed(typed: &Typed, key: &lock::Key) {
+    let work = KEYS.lock().typed(typed, key, pal::random());
+    spare_work::give(work.into_iter().map(|(number, work)| derive(number, work)).collect());
+}
+
+pub fn checked(right: bool) {
+    KEYS.lock().checked(right);
+}
+
+/// A person typed a new password.
+pub fn typed_new(typed: &Typed, rounds: u32) {
+    let (number, work) = KEYS.lock().typed_new(typed, pal::random(), rounds);
+    spare_work::give(vec![derive(number, work)]);
+}
+
+/// The person ended the change of the password.
+pub fn drop_new() {
+    KEYS.lock().drop_new();
+}
+
+/// [`write`] can write the keys now.
+pub fn is_ready() -> bool {
+    KEYS.lock().is_ready()
+}
+
+/// One piece of a PBKDF2. Another processor does it, so it never waits for the keys during a write.
+fn derive(number: u64, mut work: Derive) -> Work {
+    Work::new(move || {
+        if KEYS.try_lock().is_some_and(|keys| !keys.wants(number)) {
+            return None;
+        }
+        let end = now_nanos() + PIECE_NS;
+        loop {
+            if let Some(mut hash) = work.step(200) {
+                KEYS.lock().derived(number, Key::take(&mut hash));
+                return None;
+            }
+            if now_nanos() >= end {
+                return Some(derive(number, work));
+            }
+        }
+    })
+}
+
+/// Works on the keys of a typed password. Returns `true` while more is to do.
+pub fn step() -> bool {
+    let mut writes = WRITES.lock();
+    if writes.is_none() {
+        let mut keys = KEYS.lock();
+        *writes = keys.step(&pal::fill_random).map(|new| Box::pin(bring(new)) as Writes);
+        if writes.is_none() && !keys.is_deriving() {
+            return false;
+        }
+    }
+    let Some(work) = writes.as_mut() else {
+        drop(writes);
+        spare_work::help(now_nanos() + HELP_NS);
+        return true;
+    };
+    let Poll::Ready(count) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
+    *writes = None;
+    KEYS.lock().written(count);
+    false
+}
+
+/// Writes one file after the other. Returns the number of files on the disk.
+async fn bring(writes: Vec<Write>) -> usize {
+    let mut count = 0;
+    for (name, data) in writes {
+        let written = match fat32::replace_only_later(&path(name), Arc::new(data)) {
+            Ok(number) => fat32::wait_result(number).await,
+            Err(why) => Err(why),
+        };
+        if let Err(why) = written {
+            kprintln!("[store-key] {}: {why}", name.text());
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+struct BootDisk;
+
+impl Outside for BootDisk {
+    fn write(&mut self, name: Name, data: &[u8]) -> Result<(), String> {
+        fat32::replace_only(&path(name), data).map_err(|why| {
+            kprintln!("[store-key] {}: {why}", name.text());
+            String::from(why)
+        })
+    }
+
+    /// Asks the loader for another key at the next start. Old blocks on the drive then have no key any more.
+    fn retire(&mut self, board: &Id) -> Result<(), String> {
+        fat32::write_file_safe(&format!("{FOLDER}/{RETIRE_FILE}"), &board_key::retire(board))?;
+        kprintln!("[store-key] the next start makes a new key for the saved systems");
+        Ok(())
+    }
+}
+
+/// Changes the password of the computer and closes the keys with it. `None` removes the password.
+pub fn write(key: Option<&lock::Key>) -> Result<(), String> {
+    // A new stick without a file of settings has no such folder. The writes report a failure.
+    let _ = fat32::ensure_dir(FOLDER);
+    KEYS.lock().write(key, &pal::fill_random, &mut BootDisk)
 }

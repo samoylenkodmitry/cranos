@@ -5590,6 +5590,10 @@ pub async fn run_installed_with_handoff_mode(
     crate::vm_snapshot_store::opened().await;
     let app_key = crate::session_end::memory_name(target);
     let hidden = crate::live_window::is_hidden(id.surface);
+    let in_ram = || crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key)).is_some();
+    if !ephemeral && target.keep_memory && !in_ram() {
+        crate::vm_snapshot_store::key_comes(&app_key).await?;
+    }
     // The guest continues with its own copy or with a clone of the common system. A copy on the disk
     // needs its place in the memory first.
     let goes_on = !ephemeral && target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key);

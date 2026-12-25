@@ -6,7 +6,8 @@ use core::sync::atomic::Ordering;
 
 use cranos_runtime::checkpoint;
 use cranos_runtime::frame_pool::SparseVmId;
-use cranos_runtime::sealed::{self, SaveKey, Sealed, Wrong};
+use cranos_runtime::sealed::{self, SaveKey, Sealed};
+use cranos_runtime::store_keys::Closed;
 use cranos_runtime::vm_snapshot::SnapshotStoreSlot;
 
 use super::{LOADS, STEP_NS, STORE, StoreBacking, ensure_store_open, opened, run, wipe};
@@ -20,7 +21,7 @@ const PIECE: usize = 512 * 1024;
 pub enum Missing {
     /// The store has no copy, or CranOS must not use it.
     NoCopy,
-    /// The computer has no key for it, or the copy is damaged. Nobody can use it any more.
+    /// The computer has no key for it, or the copy is damaged. The next copy of this system takes its place.
     Useless(&'static str),
     /// The copy belongs to another state of the system.
     Unfit,
@@ -108,11 +109,9 @@ pub async fn load(
     let began = now_nanos();
     let reader = Reader::open(key)?;
     let head = reader.head().await?;
-    let copy = crate::store_key::open(key, &head).map_err(|wrong| {
-        Missing::Useless(match wrong {
-            Wrong::Key => "this computer has no key for it",
-            Wrong::Data => "its head is damaged",
-        })
+    let copy = crate::store_key::open(key, &head).map_err(|why| match why {
+        Closed::NoKey | Closed::Damaged => Missing::Useless(why.text()),
+        Closed::Later | Closed::Unreadable => Missing::NotNow(why.text()),
     })?;
     drop(head);
     check(&copy.about, copy.blocks.len() * CHUNK).await?;

@@ -425,10 +425,15 @@ fn lock_page(shared: &Shared) {
     let ink = palette().label_secondary;
     for line in [
         "The lock screen takes keys only from this computer, not from the network. Open programs continue behind it.",
-        "The password does not encrypt the disk. A person can start another system on this computer and read the \
-         files and the saved memory of closed programs. A program with access to the raw disk can remove the password while the desktop is open.",
+        "With a password CranOS encrypts the memory of the programs that you close and the prepared Windows. Your \
+         files and the names of your programs are not encrypted. A person can start another system on this computer \
+         and read them. A program with access to the raw disk can remove the password while the desktop is open.",
+        "Memory that CranOS saved before you set the password is not encrypted. If you remove the password, a person \
+         with the disk can open the saved memory. This memory stays open also after you set a new password. CranOS \
+         does not overwrite it yet.",
         "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
-         partition.",
+         partition. CranOS then cannot open the memory that it saved with the password. These programs start new, \
+         and their files stay.",
     ] {
         Note(line.into(), ink);
     }
@@ -687,9 +692,8 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
     if ready {
         rows.note(cranos_runtime::windows_container::CHANGES);
         rows.note(if crate::lock_screen::has_password() {
-            "A password protects CranOS, so the prepared Windows does not go to the disk. CranOS prepares it again after each start \
-             of the computer."
-        } else if crate::store_key::is_there() {
+            "The prepared Windows lies on the disk and is encrypted. The password of CranOS opens it. Your files are not encrypted."
+        } else if crate::store_key::can_save(crate::store_key::Kind::Systems) {
             "The prepared Windows lies on the disk and is encrypted. This computer holds the key, so a person with this \
              computer can open it. Your files and the saved memory of other programs are not encrypted."
         } else {

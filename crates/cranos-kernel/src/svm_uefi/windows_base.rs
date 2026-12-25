@@ -11,6 +11,7 @@
 //! from there, and no Windows starts.
 
 use super::*;
+use crate::store_key::{self, Kind};
 
 type Load = Pin<Box<dyn Future<Output = Result<(), Missing>> + Send>>;
 
@@ -146,8 +147,8 @@ fn step_load() {
     let Err(why) = result else { return };
     kprintln!("[windows-base] no Windows from the disk: {}", why.text());
     match why {
-        Missing::NoCopy => {}
-        Missing::Useless(_) | Missing::Unfit => _ = stored::forget(),
+        // The next copy takes the place of a useless one.
+        Missing::NoCopy | Missing::Useless(_) | Missing::Unfit => {}
         // The copy on the disk is good. Nobody waits, so it can come later.
         Missing::NotNow(_) if base.wanted.is_none() => {
             base.disk_asked = false;
@@ -197,7 +198,14 @@ pub fn poll() {
         (false, Some(_)) => base.wanted = None,
         _ => {}
     }
-    if !stored::is_there() && !base.disk_asked && crate::store_key::is_there() {
+    if !stored::is_there() && !base.disk_asked && stored::disk::waits_for_key() {
+        // The start of another Windows would take longer than the password.
+        if store_key::state() == store_key::State::Locked && base.wanted.take().is_some() {
+            crate::win_agent_host::drop_waiting(cranos_runtime::user_message::MEMORY_LOCKED);
+        }
+        return;
+    }
+    if !stored::is_there() && !base.disk_asked && store_key::can_save(Kind::Systems) {
         // The programs of the person come first after a power-on.
         if base.wanted.is_none() && (now < base.next_load_ns || !crate::vm_snapshot_store::prefetch_is_done()) {
             return;

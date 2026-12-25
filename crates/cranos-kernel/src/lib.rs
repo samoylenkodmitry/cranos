@@ -137,6 +137,7 @@ mod zygote_bridge;
 mod sync;
 mod system_config;
 mod system_ui;
+mod crandesk_app;
 mod cranvr_ui;
 mod tls;
 mod tasks;
@@ -544,6 +545,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         let polled_ns = cpu::now_nanos();
         net::poll();
         vr_host::poll();
+        crandesk_app::poll();
         let mut exit = false;
         while let Some(keyed) = input::pop_key(polled_ns) {
             match keyed.event {
@@ -2668,6 +2670,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+        crandesk_app::poll();
             svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             let disp_epoch = gpu_bridge::display_inventory_epoch();

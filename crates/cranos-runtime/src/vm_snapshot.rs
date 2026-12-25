@@ -1837,6 +1837,25 @@ impl SnapshotStoreIndex {
         Some(place)
     }
 
+    /// Finds a place for a second copy of `key`. The first one stays until [`Self::move_copy`]. Only prepared
+    /// programs leave for it, because CranOS can make them again.
+    pub fn place_beside(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
+        if let Some(place) = self.find_free_region(capacity_bytes, need_bytes, None) {
+            return Some(place);
+        }
+        let mut next = self.clone();
+        let may_go = |index: &Self, slot: &SnapshotStoreSlot| slot.app_key != key && index.is_prepared(&slot.app_key);
+        let (place, _) = next.take_place(capacity_bytes, need_bytes, 0, may_go)?;
+        *self = next;
+        Some(place)
+    }
+
+    /// The same copy lies at another place now. Returns false when the entry changed since then.
+    pub fn move_copy(&mut self, copy: &SnapshotStoreSlot, offset: u64, byte_len: u64) -> bool {
+        let slot = self.slots.iter_mut().find(|slot| *slot == copy);
+        slot.map(|slot| (slot.offset, slot.byte_len) = (offset, byte_len)).is_some()
+    }
+
     /// Returns false when a copy of this version had no place before and would get none now.
     pub fn can_prepare(&self, capacity_bytes: u64, key: &str, version: u64) -> bool {
         if self.is_held(key) {

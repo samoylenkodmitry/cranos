@@ -33,16 +33,16 @@ pub(super) enum Fault {
 }
 
 /// What stands before the chunks.
-struct Header {
-    manifest: SnapshotManifest,
+pub(super) struct Header {
+    pub manifest: SnapshotManifest,
     bytes: usize,
     /// The place of each chunk behind the start of the copy, its length and its hash.
-    chunks: Vec<(u64, u32, [u8; 32])>,
-    key: Option<Arc<SaveKey>>,
+    pub chunks: Vec<(u64, u32, [u8; 32])>,
+    pub key: Option<Arc<SaveKey>>,
 }
 
 impl Header {
-    fn open(name: &str, bytes: &[u8]) -> Result<Self, Fault> {
+    pub fn open(name: &str, bytes: &[u8]) -> Result<Self, Fault> {
         if has_disk_magic(bytes) {
             let header = decode_disk_header(bytes).map_err(|_| Fault::Refused)?;
             let places = header.chunk_offsets.iter().zip(&header.stored).zip(&header.manifest.chunks);
@@ -63,7 +63,7 @@ impl Header {
 }
 
 /// Reads the length of the whole header from its start.
-fn header_len(start: &[u8]) -> Option<usize> {
+pub(super) fn header_len(start: &[u8]) -> Option<usize> {
     let open = || {
         let len = start.get(8..).filter(|_| has_disk_magic(start))?.first_chunk()?;
         Some(u32::from_le_bytes(*len) as usize)

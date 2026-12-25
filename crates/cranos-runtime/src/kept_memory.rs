@@ -20,23 +20,31 @@ pub struct Rules {
     rows: Vec<(String, bool)>,
     /// The systems that CranOS must not keep on the disk.
     refused: Vec<String>,
+    /// See [`Self::with_mark`].
+    more: Option<u64>,
 }
 
 impl Rules {
     /// Without a catalog each copy stays.
     pub const fn unknown() -> Self {
-        Self { rows: Vec::new(), refused: Vec::new() }
+        Self { rows: Vec::new(), refused: Vec::new(), more: None }
     }
 
     /// Takes the names of the copies and the switch of each program in the catalog. Programs with one guest
     /// have one name for it.
     pub fn new(rows: Vec<(String, bool)>) -> Self {
-        Self { rows, refused: Vec::new() }
+        Self { rows, refused: Vec::new(), more: None }
     }
 
     /// Refuses the copy of a started system, for example of a Windows with the sign-in of a person.
     pub fn without_system(mut self, copy: &str) -> Self {
         self.refused.push(copy.into());
+        self
+    }
+
+    /// The free blocks can have old memory until the index has this mark too.
+    pub fn with_mark(mut self, mark: Option<u64>) -> Self {
+        self.more = mark;
         self
     }
 
@@ -59,12 +67,12 @@ impl Rules {
         self.rows.iter().filter(|(name, _)| program_of(name) == program).all(|(_, keeps)| *keeps)
     }
 
-    /// The marks of the programs with the switch off.
+    /// The marks of the programs with the switch off, behind the mark from [`Self::with_mark`].
     pub fn off(&self) -> Vec<u64> {
         let mut marks: Vec<u64> = self.rows.iter().filter(|(_, keeps)| !keeps).map(|(name, _)| mark(name)).collect();
         marks.sort_unstable();
         marks.dedup();
-        marks
+        self.more.into_iter().chain(marks).collect()
     }
 }
 

@@ -958,6 +958,13 @@ mod store_key {
     pub fn state() -> State {
         computer().keys.state()
     }
+    pub fn program_key() -> Option<Id> {
+        let computer = computer();
+        if computer.keys.state() != State::Ready || computer.keys.comes_soon() {
+            return None;
+        }
+        computer.keys.for_save(Kind::Programs).ok().flatten().map(|main| main.id)
+    }
     pub async fn new_save(kind: Kind) -> Result<Option<Save>, &'static str> {
         while computer().keys.comes_soon() {
             cranos_runtime::checkpoint().await;

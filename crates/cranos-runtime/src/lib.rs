@@ -121,6 +121,7 @@ pub mod linux_base;
 pub mod expert_cache;
 pub mod model_arena_reclaim;
 pub mod model_load;
+pub mod llm_runtime_policy;
 pub mod llm_worker;
 pub mod lock;
 #[cfg(all(

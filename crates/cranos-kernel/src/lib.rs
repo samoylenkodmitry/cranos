@@ -86,6 +86,7 @@ mod documents;
 mod iommu;
 mod iso9660;
 mod kvm;
+mod llm_runtime_policy;
 mod llm_session;
 mod llm_worker;
 mod lock_screen;

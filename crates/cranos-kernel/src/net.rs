@@ -2668,6 +2668,17 @@ impl NetStack {
         } else if method == "POST" && path_base == "/models/unload" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::UnloadModel { conn_idx });
+        } else if method == "GET" && path_base == "/llm/policy/status" {
+            let body = crate::llm_runtime_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/llm/policy/selftest" {
+            match crate::llm_runtime_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/fs" {
             let Some(fpath) = query_param(path, "path") else {
                 self.send_api_http_response(

@@ -59,6 +59,7 @@ mod files_ui;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod gpu_fault_recovery;
 mod guest_clock;
 mod vr_games;
 mod gpu_hal;

@@ -297,6 +297,8 @@ pub struct WinAgentHost {
     pending_desktop_key_releases: Vec<u32>,
     pending_agent_key_releases: Vec<(u32, u64, u32)>,
     last_heartbeat_tx_ns: u64,
+    /// The look of the desktop that the agent has, or 0.
+    look: u64,
     frames_decoded: u64,
     events_sent: u64,
     launches_sent: u64,
@@ -339,6 +341,7 @@ impl WinAgentHost {
             pending_desktop_key_releases: Vec::new(),
             pending_agent_key_releases: Vec::new(),
             last_heartbeat_tx_ns: 0,
+            look: 0,
             frames_decoded: 0,
             events_sent: 0,
             launches_sent: 0,
@@ -618,6 +621,14 @@ impl WinAgentHost {
         }
 
         if self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. }) {
+            // A program reads the look at its start, so the look goes first.
+            let look = cranos_shell::theme::guest_answer();
+            if look != self.look && self.tcp.can_send_urgent() {
+                let frame = AgentFrame::Look { dark: look == 1 };
+                if self.tcp.send_urgent(&frame.encode(), now_ns) {
+                    self.look = look;
+                }
+            }
             while self.ctrl.peek_ready_launch().is_some() {
                 let mut q = QUEUE.lock();
                 let sent = q.launches.dispatch_next(&mut self.ctrl, |launch| {
@@ -768,6 +779,7 @@ impl WinAgentHost {
         self.decoder.reset();
         self.active_agent_gen = None;
         self.active_negotiated_caps = 0;
+        self.look = 0;
         self.pending_agent_key_releases.clear();
         self.ctrl.on_agent_disconnected();
     }
@@ -1084,7 +1096,8 @@ impl WinAgentHost {
             | AgentFrame::WinMapped { .. }
             | AgentFrame::WinEvent { .. }
             | AgentFrame::LaunchApp { .. }
-            | AgentFrame::HeartbeatAck { .. } => {}
+            | AgentFrame::HeartbeatAck { .. }
+            | AgentFrame::Look { .. } => {}
         }
     }
 }

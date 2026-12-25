@@ -47,6 +47,7 @@ pub const MSG_RUN_EXITED: u16 = 10;
 pub const MSG_HEARTBEAT: u16 = 11;
 pub const MSG_HEARTBEAT_ACK: u16 = 12;
 pub const MSG_WIN_FRAME_V2: u16 = 13;
+pub const MSG_LOOK: u16 = 14;
 
 /// Bit offset of the 32-bit resize request number inside `WinEvent.state_flags` (`r10`).
 pub const REQUEST_SHIFT: u32 = 32;
@@ -743,6 +744,10 @@ pub enum HostFrame {
     HeartbeatAck {
         millis: u64,
     },
+    /// The desktop is dark or light. It comes before the first program and at each change.
+    Look {
+        dark: bool,
+    },
 }
 
 struct Cursor<'a> {
@@ -904,6 +909,10 @@ impl HostFrameDecoder {
             MSG_HEARTBEAT_ACK => {
                 let millis = c.u64().ok_or("bad heartbeat_ack")?;
                 HostFrame::HeartbeatAck { millis }
+            }
+            MSG_LOOK => {
+                let dark = c.take(1).ok_or("bad look")?[0] == 1;
+                HostFrame::Look { dark }
             }
             _ => return Err("unknown host message type"),
         };

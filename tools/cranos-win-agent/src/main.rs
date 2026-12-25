@@ -23,7 +23,7 @@ fn main() {
     use std::time::{Duration, Instant};
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
-    use cranos_win_agent::clock;
+    use cranos_win_agent::{clock, look};
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
         EV_KEY, EV_RESIZE, EncodedFrame, FrameSignature, GuestSessionState, HostFrame,
@@ -338,6 +338,7 @@ fn main() {
                         tx_queue.push_control(encode_heartbeat_ack(millis));
                     }
                     HostFrame::HeartbeatAck { .. } => {}
+                    HostFrame::Look { dark } => look::show(dark),
                 }
             }
 

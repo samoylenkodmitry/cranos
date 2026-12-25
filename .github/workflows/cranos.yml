@@ -717,12 +717,18 @@ jobs:
           path: ${{ runner.temp }}/shared/*-timeout.bmp
           if-no-files-found: ignore
           retention-days: 1
+      - name: Reuse the five pinned Rust sources for the macro worker
+        if: matrix.suite == 'workers'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: macro-sources-v1-${{ hashFiles('scripts/build_macro_worker.py', 'scripts/build_native_rustc.py') }}
+          path: ${{ runner.temp }}/macro-sources
       - name: Expand procedural macros in isolated CranOS workers
         if: matrix.suite == 'workers'
         run: |
           rustup toolchain install nightly-2026-10-03 --profile minimal --component rust-src
           python3 -B scripts/test_macro_worker.py
-          python3 -B scripts/build_macro_worker.py --fetch \
+          python3 -B scripts/build_macro_worker.py --fetch --fetch-cache "$RUNNER_TEMP/macro-sources" \
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
       - name: Run the boot tests that need KVM

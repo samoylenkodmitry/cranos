@@ -4710,6 +4710,35 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/power/sleep/policy" {
+            let target = query_param(path, "target");
+            let (code, body) = match crate::s3_device_policy::policy_json(target.as_deref()) {
+                Ok(body) => ("200 OK", body),
+                Err(err) => (
+                    "400 Bad Request",
+                    serde_json::json!({"ok": false, "error": err}).to_string(),
+                ),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/power/sleep/policy" {
+            let target = query_param(path, "target");
+            let (code, body) =
+                match crate::s3_device_policy::update_policy_json(body_part, target.as_deref()) {
+                    Ok(body) => ("200 OK", body),
+                    Err(err) => (
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": err}).to_string(),
+                    ),
+                };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/power/sleep/selftest" {
+            let (ok, body) = crate::s3_device_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "GET" && path_base == "/reboot" {
             let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

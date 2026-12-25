@@ -120,6 +120,7 @@ mod prepare;
 mod ps2;
 mod resource_quota;
 mod ring0;
+mod s3_device_policy;
 mod s3_sleep;
 mod svm;
 mod svm_mmio;

@@ -142,6 +142,7 @@ pub mod read_later;
 pub mod registry;
 pub mod render;
 pub mod resource_quota;
+pub mod s3_device_policy;
 pub mod saved_apps;
 pub mod scheduler;
 pub mod sealed;

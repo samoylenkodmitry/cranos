@@ -22,6 +22,7 @@ use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
 use cranos_runtime::guest_keyboard::GuestLayouts;
 use cranos_runtime::health;
+use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes, plan_ui_home_volumes, volume_of_home_dir};
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::installer::BuilderPresence;
 use cranos_runtime::intent::MediaType;
@@ -29,6 +30,7 @@ use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
+use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::system_config::{
     BootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
@@ -895,6 +897,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             rows.row(name, format!("Disk {}, partition {}", w.disk_idx + 1, w.part_num), move || hint(&free));
         }
         // The row above has the boot volume in use.
+        let home_plan = plan_home_volumes(&crate::system_config::home_volume_candidates(), 0);
         let shown = |p: &&LivePartitionStatus| !(p.vol == "esp0" && st.esp_free_mib.is_some());
         for p in service.partitions.iter().filter(shown) {
             let (color, state) = match (p.rw, p.owner.as_ref()) {
@@ -906,6 +909,16 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
             let detail = if p.esp { place } else { format!("{place}, {}", p.fs) };
             let name = numbered_name(&p.vol, &service.partitions);
             rows.row(name, format!("{}, {detail}", gigabytes(p.mib as u64)), move || Badge(state.into(), color));
+            if p.fs == "ntfs3"
+                && !p.rw
+                && let Some(why) = home_plan
+                    .ranked
+                    .iter()
+                    .find(|v| v.vol == p.vol)
+                    .and_then(|v| v.read_only_reason.as_deref())
+            {
+                rows.note(why);
+            }
         }
     });
 
@@ -993,10 +1006,34 @@ fn place_name(path: &str) -> String {
     }
 }
 
+fn home_fs_tag(fs: FsKind) -> &'static str {
+    match fs {
+        FsKind::Ext4 => "ext4",
+        FsKind::Ntfs => "NTFS",
+        _ => fs.label(),
+    }
+}
+
 /// Name of the place that keeps the home of a container.
-fn home_name(entry: &Entry, store: &StorageSnapshot) -> String {
-    if entry.home_dir.is_some() {
-        return "saved home".into();
+fn home_name(entry: &Entry, store: &StorageSnapshot, home_plan: &HomeVolumePlan) -> String {
+    if let Some(dir) = &entry.home_dir {
+        let vol = volume_of_home_dir(dir);
+        let read_only = vol
+            .as_deref()
+            .is_some_and(|v| home_plan.is_read_only_vol(v));
+        let on_ntfs = vol.as_deref().is_some_and(|v| {
+            home_plan
+                .ranked
+                .iter()
+                .find(|r| r.vol == v)
+                .map_or_else(|| v.starts_with("ntfs"), |r| r.fs == FsKind::Ntfs)
+        });
+        return match (on_ntfs, read_only) {
+            (true, true) => "saved home on NTFS (read-only)".into(),
+            (true, false) => "saved home on NTFS".into(),
+            (false, true) => "saved home (read-only)".into(),
+            (false, false) => "saved home".into(),
+        };
     }
     let Some(id) = entry.home else {
         return "temporary home".into();
@@ -1030,6 +1067,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
     let (cfg, st, sh) = (props.cfg.clone(), Rc::clone(store), Rc::clone(shared));
     Group(move || {
         let rows = Rows::default();
+        let home_plan = plan_home_volumes(&crate::system_config::home_volume_candidates(), 0);
         let catalog = crate::live_window::catalog();
         let mut empty = true;
         for (index, entry) in catalog.iter().enumerate().filter(|(_, e)| !is_demo_or_combo_entry(e)) {
@@ -1041,7 +1079,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
                 1 => "1 core".into(),
                 n => format!("{n} cores"),
             };
-            let detail = format!("{memory}, {cores}, {}", home_name(entry, &st));
+            let detail = format!("{memory}, {cores}, {}", home_name(entry, &st, &home_plan));
             let saved_home = entry.has_persistent_home();
             let temporary = cfg.default_temporary(entry);
             let changed = cfg.container_persistence(&key).is_some();
@@ -1313,35 +1351,52 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
     let (dr, sh, volumes) = (d.clone(), Rc::clone(shared), props.storage.volumes.clone());
     Group(move || {
         let (dr, sh, volumes) = (dr.clone(), Rc::clone(&sh), volumes.clone());
-        Rows::default().row("Files of the user", "A saved home keeps logins and documents after the container closes.", move || {
+        let rows = Rows::default();
+        let home_plan = plan_ui_home_volumes(&crate::system_config::home_volume_candidates());
+        let plan_for_row = home_plan.clone();
+        let dr_row = dr.clone();
+        rows.row("Files of the user", "A saved home keeps logins and documents after the container closes. CranOS prefers ext4 over NTFS.", move || {
             let set = |home: Option<Id>, dir: Option<String>| draft(&sh, move |d| {
                 d.home = home;
                 d.home_dir = dir.clone();
             });
-            let mut choices = vec![choice("Temporary", dr.home.is_none() && dr.home_dir.is_none(), set(None, None))];
+            let mut choices = vec![choice("Temporary", dr_row.home.is_none() && dr_row.home_dir.is_none(), set(None, None))];
             let partitions = crate::storage_bridge::snapshot_status().partitions;
-            let fits = |p: &&_| {
-                let p: &LivePartitionStatus = p;
-                !p.esp && p.mib >= 2048 && matches!(p.fs.as_ref(), "ext4" | "ntfs3" | "btrfs" | "xfs")
-            };
-            for p in partitions.iter().filter(fits).take(3) {
-                let dir = format!("/{}/cranos/homes/{}", p.vol, dr.program);
-                let on = dr.home_dir.as_deref() == Some(dir.as_str());
-                choices.push(choice(format!("Saved on {}", numbered_name(&p.vol, &partitions)), on, set(None, Some(dir))));
+            for v in plan_for_row.ranked.iter().filter(|v| v.writable).take(6) {
+                let dir = format!("/{}/cranos/homes/{}", v.vol, dr_row.program);
+                let on = dr_row.home_dir.as_deref() == Some(dir.as_str());
+                let label = format!("Saved on {} ({})", numbered_name(&v.vol, &partitions), home_fs_tag(v.fs));
+                choices.push(choice(label, on, set(None, Some(dir))));
             }
-            if let Some(dir) = &dr.home_dir
+            if let Some(dir) = &dr_row.home_dir
                 && !choices.iter().any(|c| c.on)
             {
-                choices.push(choice(format!("Saved as {}", place_name(dir)), true, set(None, Some(dir.clone()))));
+                let ro = volume_of_home_dir(dir)
+                    .is_some_and(|vol| plan_for_row.is_read_only_vol(&vol));
+                let label = if ro {
+                    format!("Saved as {} (read-only)", place_name(dir))
+                } else {
+                    format!("Saved as {}", place_name(dir))
+                };
+                choices.push(choice(label, true, set(None, Some(dir.clone()))));
             }
             for v in volumes.iter().filter(|v| !v.duplicate) {
                 if let Some(id) = Id::parse(&v.id_hex) {
-                    let on = dr.home == Some(id) && dr.home_dir.is_none();
+                    let on = dr_row.home == Some(id) && dr_row.home_dir.is_none();
                     choices.push(choice(format!("{} ({}, {})", v.short_name, gigabytes(v.size_mib as u64), v.kind), on, set(Some(id), None)));
                 }
             }
             PopUp(&sh, "container:home", "Home", choices);
         });
+        let explain = dr
+            .home_dir
+            .as_deref()
+            .and_then(|dir| home_plan.explain_home_dir(dir))
+            .or_else(|| (!home_plan.has_writable_ext4).then(|| home_plan.fallback_notice.clone()).flatten())
+            .or_else(|| home_plan.ntfs_notice.clone());
+        if let Some(note) = explain {
+            rows.note(note);
+        }
     });
 }
 
@@ -1795,6 +1850,12 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
             for (key, name, detail, on) in options {
                 rows.switch(&format!("installer:option:{key}"), name, detail, on, act(&sh, UiAction::InstallerToggleOption(key)));
             }
+        }
+        if (state.persistent_home || joined.is_none())
+            && let Some(notice) = &state.home_notice
+            && state.install_block_reason.as_deref() != Some(notice.as_str())
+        {
+            rows.note(notice.clone());
         }
         if let Some(reason) = &state.install_block_reason {
             rows.note(reason.clone());

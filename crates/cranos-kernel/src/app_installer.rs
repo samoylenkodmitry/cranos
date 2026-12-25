@@ -22,6 +22,7 @@ use cranos_runtime::app_model::{
     ContainerProfile, ContainerTarget, add_app_to_container, install_target, joins_container,
     matches_linux_install,
 };
+use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes};
 use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
@@ -156,6 +157,7 @@ pub struct InstallerSnapshot {
     pub builder_available: bool,
     pub builder_notice: Option<String>,
     pub builder_caps: BuilderCapabilities,
+    pub home_notice: Option<String>,
     pub install_block_reason: Option<String>,
     pub active_install: Option<ActiveInstallSnapshot>,
 }
@@ -243,6 +245,8 @@ struct Reads {
 #[derive(Clone, PartialEq, Eq)]
 struct Plan {
     out_vol: String,
+    home_error: Option<String>,
+    needs_storage_service: bool,
     image: String,
     target: Option<ContainerProfile>,
     used: ImageUse,
@@ -257,7 +261,11 @@ impl Plan {
         let added = target.as_ref().map(|t| t.added_entry("app", "App")).transpose()?;
         let image = target.as_ref().map_or_else(|| package_image(&opts.package), |t| t.image.clone());
         let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
-        Ok(Self { out_vol: preferred_native_home_vol(), image, target, used })
+        let home_plan = home_volume_plan();
+        let out_vol = home_plan.preferred_vol_or("vol0");
+        let needs_storage_service = home_plan.preferred.as_ref().is_some_and(|v| v.ntfs_unchecked);
+        let home_error = home_plan.preferred.is_none().then(|| home_plan.unavailable_reason());
+        Ok(Self { out_vol, home_error, needs_storage_service, image, target, used })
     }
 
     /// A new build keeps the packages of an image that a container uses.
@@ -712,6 +720,8 @@ fn probe_target(key: &TargetProbeKey) -> TargetProbeResult {
 
 fn compute_install_block_reason(
     builder_caps: &BuilderCapabilities,
+    home_plan: &HomeVolumePlan,
+    persistent_home: bool,
     selected: Option<&(String, PackageSource)>,
     target_container: Option<&str>,
     catalog: &Catalog,
@@ -747,12 +757,18 @@ fn compute_install_block_reason(
     if probe.missing_target_disk {
         return Some(format!("Container image {image}.img was not found on disk."));
     }
-    builder_caps.block_reason(
+    if let Some(reason) = builder_caps.block_reason(
         *source == PackageSource::Aur,
         in_use,
         probe.has_aur,
         !image.starts_with("pkg_"),
-    )
+    ) {
+        return Some(reason);
+    }
+    if (persistent_home || target.is_none()) && home_plan.preferred.is_none() {
+        return Some(home_plan.unavailable_reason());
+    }
+    None
 }
 
 /// Cheap enough for each pass of the desktop. [`snapshot`] looks for the image of the package builder.
@@ -764,18 +780,30 @@ pub fn is_installing() -> bool {
 pub fn snapshot() -> InstallerSnapshot {
     let catalog = live_window::catalog();
     let (builder_caps, probe_epoch) = cached_builder_capabilities(&catalog);
+    let home_plan = home_volume_plan();
     let now_ns = crate::cpu::now_nanos();
-    let (selected, target_container) = {
+    let (selected, target_container, persistent_home) = {
         let st = STATE.lock();
-        (st.search.selected.clone(), st.target.container().map(String::from))
+        (
+            st.search.selected.clone(),
+            st.target.container().map(String::from),
+            st.persistent_home,
+        )
     };
     let install_block_reason = compute_install_block_reason(
         &builder_caps,
+        &home_plan,
+        persistent_home,
         selected.as_ref(),
         target_container.as_deref(),
         &catalog,
         probe_epoch,
     );
+    let home_notice = if persistent_home || home_plan.preferred.is_none() {
+        home_plan.installer_notice()
+    } else {
+        None
+    };
     let st = STATE.lock();
     let results = st.search.visible_results(featured_packages);
     let shown = |job_id, package: &String, stage: InstallStage, item_count, started_ns| {
@@ -815,6 +843,7 @@ pub fn snapshot() -> InstallerSnapshot {
         builder_available: builder_caps.is_ready(),
         builder_notice: builder_caps.readiness_notice(),
         builder_caps,
+        home_notice,
         install_block_reason,
         active_install,
     }
@@ -1080,7 +1109,9 @@ fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Opt
     let plan = Plan::new(&opts)?;
     let job_id = getrandom::u64().map_err(|_| "no random number for the install")?.max(1);
     let (package, started_ns) = (opts.package.clone(), crate::cpu::now_nanos());
-    if (plan.in_use() || opts.source == PackageSource::Aur) && !crate::storage_bridge::is_service_ready() {
+    if (plan.in_use() || opts.source == PackageSource::Aur || plan.needs_storage_service)
+        && !crate::storage_bridge::is_service_ready()
+    {
         crate::tools::start_storage_service_vm()?;
         let status = format!("Starting the storage service for the install of '{package}'.");
         let mut st = STATE.lock();
@@ -1121,6 +1152,11 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
             display_disk_path(Some(&builder_disk))
         ));
     }
+    if (opts.persistent_home || target.is_none())
+        && let Some(ref home_error) = plan.home_error
+    {
+        return Err(home_error.clone());
+    }
     // The line of an AUR package has the source `aur` after the name.
     let aur = opts.source == PackageSource::Aur || packages.as_deref().is_some_and(package_list_has_aur);
     // A build script of the AUR is foreign code. The storage service must keep it in its folder.
@@ -1148,7 +1184,7 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
         return Err(format!("The containers changed at the start of the install. Install '{}' again.", opts.package));
     }
     let in_use = plan.in_use();
-    let Plan { out_vol, image, target, used } = plan;
+    let Plan { out_vol, image, target, used, .. } = plan;
     let Images { builder, packages, aur, without_gpu } = images;
     opts.gpu &= !without_gpu;
 
@@ -1284,45 +1320,13 @@ pub fn cancel_install(job_id: u64) -> Result<String, String> {
     }
 }
 
-fn preferred_native_home_vol() -> String {
-    let snap = crate::storage_bridge::snapshot_status();
-    if snap
-        .partitions
-        .iter()
-        .any(|p| p.vol == "vol0" && p.owner == "storage_service" && p.rw)
-    {
-        return String::from("vol0");
-    }
-    if let Some(rw_part) = snap
-        .partitions
-        .iter()
-        .filter(|p| p.owner == "storage_service" && p.rw && !p.esp)
-        .max_by_key(|p| p.mib)
-    {
-        return rw_part.vol.clone();
-    }
-    if snap
-        .partitions
-        .iter()
-        .any(|p| p.vol == "vol0" && p.owner == "legacy_cranvol")
-        && let Some(alt) = snap
-            .partitions
-            .iter()
-            .filter(|p| {
-                !p.esp
-                    && p.vol != "vol0"
-                    && p.owner != "legacy_cranvol"
-                    && crate::block::is_writable(p.disk)
-            })
-            .max_by_key(|p| p.mib)
-    {
-        return alt.vol.clone();
-    }
-    String::from("vol0")
+fn home_volume_plan() -> HomeVolumePlan {
+    let candidates = system_config::home_volume_candidates();
+    plan_home_volumes(&candidates, 0)
 }
 
-fn homes_dir() -> String {
-    format!("/{}/cranos/homes", preferred_native_home_vol())
+fn preferred_native_home_vol() -> String {
+    home_volume_plan().preferred_vol_or("vol0")
 }
 
 fn images_dir(out_vol: &str) -> String {
@@ -1480,7 +1484,7 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
                     target.check_can_add_app()?;
                     None
                 }
-                None => Some(new_entry(opts, image, &program, &label)?),
+                None => Some(new_entry(opts, out_vol, image, &program, &label)?),
             };
             Some((program, label, new_container_entry))
         }
@@ -1547,6 +1551,7 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
 /// Returns the entry of a package in a container of its own.
 fn new_entry(
     opts: &InstallOptions,
+    out_vol: &str,
     image: &str,
     program: &str,
     label: &str,
@@ -1565,7 +1570,7 @@ fn new_entry(
         row.push_str("+clip=auto");
     }
     if opts.persistent_home {
-        row.push_str(&format!("+home=dir:{}/{image}", homes_dir()));
+        row.push_str(&format!("+home=dir:/{out_vol}/cranos/homes/{image}"));
     }
     row.push(' ');
     row.push_str(label);
@@ -1696,6 +1701,7 @@ fn format_snapshot_json(s: &InstallerSnapshot) -> String {
         "builder_available": s.builder_available,
         "builder_notice": s.builder_notice,
         "builder_capabilities": builder_caps,
+        "home_notice": s.home_notice,
         "install_block_reason": s.install_block_reason,
         "options": {
             "target_container": s.target_container,

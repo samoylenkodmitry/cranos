@@ -195,6 +195,8 @@ pub enum UiAction {
     },
     /// Opens the address of a question. `allow` stops the questions for this session.
     OpenLink { question: crate::links::Question, allow: bool },
+    /// The answer to the question about saved memory without a key.
+    OldMemory { question: cranos_runtime::old_memory::Question, answer: cranos_runtime::old_memory::Answer },
     FilesSetDefault {
         media: cranos_runtime::intent::MediaType,
         verb: cranos_runtime::intent::IntentVerb,

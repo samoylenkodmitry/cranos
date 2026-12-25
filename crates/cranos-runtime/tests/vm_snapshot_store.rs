@@ -61,6 +61,8 @@ struct Disk {
     broken: Vec<u64>,
     /// Such a read ends with a reset of the controller.
     broken_resets: bool,
+    /// Only one read of these places fails. So many come before it.
+    broken_once: Option<usize>,
     open_error: Option<&'static str>,
     opens: usize,
     writes: usize,
@@ -138,6 +140,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     resets: 0,
     broken: Vec::new(),
     broken_resets: false,
+    broken_once: None,
     open_error: None,
     opens: 0,
     writes: 0,
@@ -518,9 +521,16 @@ mod nvme {
             disk.end_command();
             let mut data = Vec::new();
             for &(at, len) in ranges {
-                if disk.broken.iter().any(|place| (at..at + len as u64).contains(place)) {
+                let is_broken = disk.broken.iter().any(|place| (at..at + len as u64).contains(place));
+                if is_broken && disk.broken_once.is_none_or(|before| before == 0) {
                     disk.resets += disk.broken_resets as usize;
+                    if disk.broken_once.is_some() {
+                        disk.broken.clear();
+                    }
                     return Err("the NVMe controller is in recovery");
+                }
+                if let Some(before) = disk.broken_once.as_mut().filter(|_| is_broken) {
+                    *before -= 1;
                 }
                 if len >= super::MIB / 2 {
                     disk.read_bytes += len;
@@ -798,7 +808,7 @@ mod prepare {
 mod store_key {
     use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Protection, Screen, Task, Typed};
     use cranos_runtime::sealed::{self, MainKey, Save, Sealed};
-    use cranos_runtime::store_keys::{Closed, Found, Id, Keys, Name, Outside};
+    use cranos_runtime::store_keys::{Closed, Found, Id, Keys, Name, Older, Outside, Write};
     pub use cranos_runtime::store_keys::{Kind, State};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -862,9 +872,14 @@ mod store_key {
                 self.keys.derived(number, sealed::Key::take(&mut work.step(u32::MAX).unwrap()));
             }
             if let Some(writes) = self.keys.step(&random) {
-                let count = writes.len();
-                self.files.0.extend(writes);
-                self.keys.written(count);
+                self.bring(writes);
+            }
+        }
+        fn bring(&mut self, writes: Vec<Write>) {
+            let count = writes.len();
+            self.files.0.extend(writes);
+            if self.keys.written(count) {
+                super::vm_snapshot_store::look_again();
             }
         }
     }
@@ -888,6 +903,13 @@ mod store_key {
         }
         fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
             self.keys.write(key, &random, &mut self.files)
+        }
+        fn typed_old(&mut self, typed: &Typed) {
+            self.works.extend(self.keys.typed_old(typed));
+        }
+        fn old_end(&mut self) -> Option<Older> {
+            self.run();
+            self.keys.old_end()
         }
     }
 
@@ -969,6 +991,34 @@ mod store_key {
         let texts: Vec<&str> = [old].into_iter().chain([new; 3]).filter(|text| !text.is_empty()).collect();
         enter(&mut screen, &texts);
         assert!(!screen.is_shown());
+    }
+
+    /// Somebody removes the file with the password from another system. The computer starts again.
+    pub fn remove_lock() {
+        computer().files.0.remove(&Name::LockKey).unwrap();
+        restart();
+    }
+
+    /// The person types a password from before. Returns false for a wrong one.
+    pub fn type_old(password: &str) -> bool {
+        let mut screen = Screen::new();
+        screen.open(Task::Old, [4; 16], 2);
+        enter(&mut screen, &[password]);
+        !screen.is_shown()
+    }
+
+    /// The person deleted the copies behind an older password. Returns false when no door is left for one.
+    pub fn forget_old() -> bool {
+        let Some(needed) = super::vm_snapshot_store::needed_keys() else { return false };
+        let mut computer = computer();
+        let writes = computer.keys.forget_old(|id| needed.contains(id));
+        let is_there = writes.is_some();
+        writes.into_iter().for_each(|writes| computer.bring(writes));
+        is_there
+    }
+
+    pub fn is_behind_old(id: &Id) -> bool {
+        computer().keys.is_behind_old(id)
     }
 
     pub fn state() -> State {
@@ -1210,7 +1260,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     (disk.failing_write, disk.flushes_fail) = (usize::MAX, false);
     (disk.broken, disk.open_error, disk.opens, disk.writes) = (Vec::new(), None, 0, 0);
     (disk.takes, disk.claim_error, disk.service_thinks, disk.service_starts) = (0, None, false, 0);
-    disk.broken_resets = false;
+    (disk.broken_resets, disk.broken_once) = (false, None);
     (disk.unreadable, disk.read_ns, disk.read_bytes, disk.silent) = (0, 0, 0, false);
     (disk.drive_free, disk.on_their_way, disk.most) = (0, 0, 0);
     smp::FREE_CORE.store(false, Ordering::Relaxed);
@@ -1595,7 +1645,8 @@ fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
     start("three", 3);
     pass();
     save::abandon();
-    assert!(names().is_empty() && !pass());
+    assert!(names().is_empty());
+    while pass() {}
     assert_eq!(load("three"), None);
 }
 
@@ -3395,6 +3446,9 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
         let now = disk().writes;
         disk().failing_write = now;
         work("a write fails");
+        // Settings must not say that CranOS works on it.
+        let says = vm_snapshot_store::close::progress().map(|(word, _)| word);
+        assert_eq!(says, Some("Not finished"), "{steps}");
         power_cut(|_, _| true);
         store_key::restart();
         disk().failing_write = usize::MAX;
@@ -3404,6 +3458,31 @@ fn a_disk_that_takes_no_write_keeps_the_older_copies() {
         assert_eq!(readable_early(), 0);
         check_early("the next start");
     }
+}
+
+/// The older copies are closed, but the disk takes no zeros.
+#[test]
+fn settings_say_that_the_old_places_keep_their_memory() {
+    let _lock = boot();
+    first_password();
+    let says = || vm_snapshot_store::close::progress().unwrap();
+    while vm_snapshot_store::close::open_copies() != Some(0) {
+        idle(1);
+        pass();
+    }
+    assert!(says().0 == "Working" && says().1.contains("overwrites"));
+    let writes = disk().writes;
+    disk().failing_write = writes;
+    work("the disk takes no zeros");
+    assert!(says().0 == "Not finished" && says().1.contains("overwrite the old places"));
+    power_cut(|_, _| true);
+    store_key::restart();
+    // Each start of CranOS reads the rules again.
+    vm_snapshot_store::wipe::set_rules(cranos_runtime::kept_memory::Rules::unknown());
+    disk().failing_write = usize::MAX;
+    assert!(store_key::unlock(PASSWORD));
+    work("the next start");
+    assert_eq!((says().0, readable_early()), ("Encrypted", 0));
 }
 
 /// The store can close for a moment and open again. This is no fault, so the work begins again.
@@ -3681,9 +3760,11 @@ fn a_missing_key_leaves_the_memory_on_the_disk() {
     store_key::exchange_files(&mut files);
     start_computer();
     assert!(store_key::unlock(PASSWORD));
-    // The program starts new, and the person knows it before.
-    assert_eq!((key_comes("old"), load("old")), (Ok(()), None));
-    assert_eq!(told(), (vec!["old".to_string()], 0));
+    // The program does not start before the answer of the person. No password can help.
+    assert_eq!(key_comes("old"), Err(cranos_runtime::user_message::MEMORY_NO_KEY.into()));
+    while pass() {}
+    assert_eq!(without_key(), [("old".to_string(), false), ("other".into(), false)]);
+    assert_eq!((load("old"), told()), (None, (vec!["old".to_string()], 0)));
     // Nothing takes the place of the memory, also not the next memory of the same program.
     for (key, chunks) in [("old", 1), ("new", 1), ("large", 9), ("big", 40)] {
         // The entry of the test that fills the store may leave.
@@ -3712,6 +3793,231 @@ fn a_missing_key_leaves_the_memory_on_the_disk() {
     assert_eq!(place("old"), None);
     save("old", 3).unwrap();
     assert_eq!(load("old"), Some(3));
+}
+
+/// The programs in the question of the desktop. The second value says that a password from before can help.
+fn without_key() -> Vec<(String, bool)> {
+    vm_snapshot_store::without_key().expect("CranOS does not know the copies")
+}
+
+/// Two programs closed behind the password. Somebody removes it with another system. `present`: the next password.
+fn old_password(present: &str) {
+    store_key::change("", PASSWORD);
+    save("mine", 9).unwrap();
+    save("other", 8).unwrap();
+    prepare("ready", 4).unwrap();
+    store_key::remove_lock();
+    start_again("");
+    if !present.is_empty() {
+        store_key::change("", present);
+    }
+    save("new", 7).unwrap();
+    while pass() {}
+}
+
+fn start_again(present: &str) {
+    start_computer();
+    if !present.is_empty() {
+        // The question waits for the keys of the present password, also with an open store.
+        idle(5);
+        assert!(status_json().contains(r#""mounted":true"#));
+        assert_eq!(vm_snapshot_store::without_key(), None);
+        assert!(store_key::unlock(present));
+    }
+    idle(30);
+    while pass() {}
+}
+
+#[test]
+fn a_password_from_before_brings_the_programs_back() {
+    use cranos_runtime::user_message::MEMORY_NO_KEY;
+    for present in ["", "tomorrow"] {
+        let _lock = boot();
+        old_password(present);
+        let both = [("mine".to_string(), true), ("other".into(), true)];
+        // No answer is "Later". The question comes again after the next start of the computer, with the same copies.
+        for _ in 0..2 {
+            assert_eq!(without_key(), both, "{present}");
+            assert_eq!((key_comes("mine"), key_comes("new")), (Err(MEMORY_NO_KEY.into()), Ok(())));
+            assert_eq!((load("mine"), load("new")), (None, Some(7)));
+            // CranOS prepares a program again without a question.
+            assert_eq!((key_comes("ready"), load("ready")), (Ok(()), None));
+            start_again(present);
+        }
+        let before = disk().data.clone();
+        assert!(!store_key::type_old("wrong"));
+        while pass() {}
+        assert!(without_key() == both && disk().data == before, "a wrong password changes something");
+        assert!(store_key::type_old(PASSWORD));
+        // The next start of a program finds its key at once.
+        assert_eq!((key_comes("mine"), load("mine")), (Ok(()), Some(9)));
+        while pass() {}
+        assert_eq!(without_key(), []);
+        if !present.is_empty() {
+            all_closed("after the password from before");
+        }
+        for _ in 0..2 {
+            assert_eq!((load("mine"), load("other"), load("new")), (Some(9), Some(8), Some(7)), "{present}");
+            assert!(present.is_empty() || (readable(9), readable(8), readable(7)) == (0, 0, 0));
+            start_again(present);
+        }
+    }
+}
+
+#[test]
+fn one_failed_read_does_not_hide_a_copy_without_a_key() {
+    let _lock = boot();
+    old_password("");
+    let both = without_key();
+    for before in 0.. {
+        start_computer();
+        disk().broken = vec![START + slot("mine").offset];
+        disk().broken_once = Some(before);
+        idle(30);
+        while pass() {}
+        assert_eq!(without_key(), both, "{before}");
+        if !disk().broken.is_empty() {
+            assert!(before > 0, "nobody read the copy");
+            break;
+        }
+    }
+}
+
+/// The start of a program can still look at the copies when their key comes.
+#[test]
+fn the_question_names_no_copy_whose_key_came_during_the_look() {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for turns in 0..1000 {
+        let _lock = boot();
+        old_password("");
+        start_computer();
+        idle(30);
+        let mut look = std::pin::pin!(vm_snapshot_store::look_now());
+        let mut is_done = false;
+        for _ in 0..=turns {
+            nvme::background::poll();
+            is_done = is_done || look.as_mut().poll(&mut context).is_ready();
+            disk().now += 20_000;
+        }
+        assert!(store_key::type_old(PASSWORD));
+        while !is_done && look.as_mut().poll(&mut context).is_pending() {
+            nvme::background::poll();
+            disk().now += 20_000;
+        }
+        while pass() {}
+        assert_eq!(without_key(), [], "{turns}");
+        assert_eq!((load("mine"), load("other")), (Some(9), Some(8)));
+        if is_done {
+            assert!(turns > 1, "the look needs no disk");
+            return;
+        }
+    }
+    panic!("the look has no end");
+}
+
+/// With a password the copies also get its main key, so nobody needs the key from before any more.
+#[test]
+fn copies_from_before_get_the_key_of_the_present_password() {
+    let _lock = boot();
+    old_password("tomorrow");
+    let key = |name: &str| {
+        let at = START as usize + slot(name).offset as usize;
+        cranos_runtime::sealed::key_id(&disk().data[at..at + 4096])
+    };
+    let (old, new) = (key("mine"), key("new"));
+    assert!(old.is_some() && old != new);
+    assert!(store_key::type_old(PASSWORD));
+    all_closed("after the password from before");
+    assert_eq!((key("mine"), key("other"), key("new")), (new, new, new));
+    // The next close of the program replaces its copy again.
+    save("mine", 5).unwrap();
+    assert_eq!(load("mine"), Some(5));
+}
+
+/// A click can come before CranOS looked at the copies.
+#[test]
+fn a_prepared_program_without_its_key_starts_at_once() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    prepare("ready", 4).unwrap();
+    store_key::remove_lock();
+    start_computer();
+    assert_eq!(key_comes("ready"), Ok(()));
+    assert!(vm_snapshot_store::is_prepared("ready"), "CranOS looked at the copies before the click");
+    assert_eq!(load("ready"), None);
+}
+
+#[test]
+fn a_deletion_takes_the_copies_and_the_door_away() {
+    for present in ["", "tomorrow"] {
+        for is_cut in [true, false] {
+            let _lock = boot();
+            old_password(present);
+            let place = |name: &str| START as usize + slot(name).offset as usize;
+            let places = [place("mine"), place("other")];
+            for name in ["mine", "other"] {
+                assert!(delete_slot(name));
+            }
+            // The question goes away at once.
+            assert_eq!(without_key(), []);
+            while pass() {}
+            for at in places {
+                assert_eq!(disk().flushed[at..at + 4096], [0; 4096], "the head of a deleted copy is on the disk");
+            }
+            // The power fails here, or CranOS also removes the door of the older password.
+            if is_cut {
+                power_cut(|_, _| false);
+            } else {
+                assert!(store_key::forget_old());
+            }
+            start_again(present);
+            assert_eq!(without_key(), [], "{present}");
+            for name in ["mine", "other"] {
+                assert_eq!((key_comes(name), load(name)), (Ok(()), None));
+            }
+            assert_eq!(load("new"), Some(7));
+            // The door without a copy hurts nobody, and the next deletion takes it away.
+            assert_eq!(store_key::forget_old(), is_cut);
+            assert!(!store_key::type_old(PASSWORD));
+            save("mine", 6).unwrap();
+            assert_eq!((load("mine"), load("new")), (Some(6), Some(7)));
+        }
+    }
+}
+
+/// The disk does not give the start of one copy. This copy can still need the password from before.
+#[test]
+fn a_deletion_leaves_the_door_for_a_copy_that_nobody_can_read_now() {
+    let _lock = boot();
+    old_password("");
+    start_computer();
+    disk().broken = vec![START + slot("mine").offset];
+    idle(30);
+    while pass() {}
+    assert_eq!(without_key(), [("other".to_string(), true)]);
+    assert!(delete_slot("other"));
+    while pass() {}
+    assert!(!store_key::forget_old());
+    disk().broken.clear();
+    start_again("");
+    assert_eq!(without_key(), [("mine".to_string(), true)]);
+    assert!(store_key::type_old(PASSWORD));
+    assert_eq!(load("mine"), Some(9));
+}
+
+/// The person starts one program new. The other one waits for its password.
+#[test]
+fn one_program_starts_new_and_the_other_one_stays() {
+    let _lock = boot();
+    old_password("tomorrow");
+    assert!(delete_slot("mine"));
+    assert!(!store_key::forget_old(), "the other program needs the password from before");
+    assert_eq!((key_comes("mine"), without_key()), (Ok(()), vec![("other".to_string(), true)]));
+    save("mine", 6).unwrap();
+    while pass() {}
+    assert!(store_key::type_old(PASSWORD));
+    while pass() {}
+    assert_eq!((load("mine"), load("other")), (Some(6), Some(8)));
 }
 
 #[test]

@@ -30,6 +30,11 @@ pub fn note_press() {
     PRESSED_NS.store(crate::cpu::now_nanos(), Ordering::Relaxed);
 }
 
+/// The gate takes the last press of the pointer.
+pub fn takes_press(gate: &AnswerGate) -> bool {
+    gate.takes(PRESSED_NS.load(Ordering::Relaxed))
+}
+
 /// A link that waits for the answer of the person.
 #[derive(Clone, Debug)]
 pub struct Question {
@@ -207,8 +212,7 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
         let run = act(shared, UiAction::OpenLink { question: question.clone(), allow });
         let shared = Rc::clone(shared);
         Action::new(move || {
-            let pressed = PRESSED_NS.load(Ordering::Relaxed);
-            let takes = shared.borrow().desktop.link_question.as_ref().is_some_and(|q| q.gate.takes(pressed));
+            let takes = shared.borrow().desktop.link_question.as_ref().is_some_and(|q| takes_press(&q.gate));
             if takes {
                 run();
             }

@@ -401,6 +401,7 @@ fn lock_page(shared: &Shared) {
         if let Some((state, detail)) = crate::vm_snapshot_store::close::progress() {
             rows.row("Memory from before the password", detail, move || Badge(state.into(), palette().label_secondary));
         }
+        old_memory_row(&rows, &sh);
         if locks {
             let sh2 = Rc::clone(&sh);
             let keys = crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::LockScreen);
@@ -438,11 +439,28 @@ fn lock_page(shared: &Shared) {
          places that CranOS cannot reach. If you remove the password, a person with the disk can open the saved \
          memory.",
         "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
-         partition. CranOS then cannot open the memory that it saved with the password. These programs start new, \
-         and their files stay.",
+         partition. CranOS then asks for the old password before it opens the memory that it saved with it. You can \
+         also delete this memory. The programs then start new, and their files stay.",
     ] {
         Note(line.into(), ink);
     }
+}
+
+/// The programs with saved memory that needs a password from before.
+fn old_memory_row(rows: &Rows, shared: &Shared) {
+    use cranos_runtime::old_memory::{Answer, Question, names};
+    let Some(programs) = crate::old_memory::programs().filter(|programs| !programs.is_empty()) else { return };
+    let (names, sh) = (names(programs.iter()), Rc::clone(shared));
+    let question = Question::about_all(programs);
+    let detail = format!("{names}. {}", question.text());
+    rows.row("Memory that CranOS cannot open", detail, move || {
+        let act = |answer| UiAction::OldMemory { question: question.clone(), answer };
+        if question.has_password() {
+            button(&sh, "lock:old", "Type Old Password…", ButtonKind::Normal, act(Answer::TypePassword));
+            Spacer(Modifier::empty().width(space::S));
+        }
+        button(&sh, "lock:delete", question.delete_button(), ButtonKind::Normal, act(Answer::Delete));
+    });
 }
 
 /// The tag of the choice of the city.

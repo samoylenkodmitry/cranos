@@ -13,13 +13,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_boot_info::board_key::{self, BoardKey, RETIRE_FILE, wipe};
 use cranos_runtime::checkpoint;
 use cranos_runtime::lock::{self, Derive, File, Protection, Typed};
 use cranos_runtime::sealed::{Key, MainKey, Save, Sealed};
-use cranos_runtime::store_keys::{Closed, Found, Id, Keys, MAX_FILE, Name, Outside, Write};
+use cranos_runtime::store_keys::{Closed, Found, Id, Keys, MAX_FILE, Name, Older, Outside, Write};
 pub use cranos_runtime::store_keys::{Kind, State};
 
 use crate::cpu::now_nanos;
@@ -41,6 +42,9 @@ type Writes = Pin<Box<dyn Future<Output = usize> + Send>>;
 static KEYS: SpinMutex<Keys> = SpinMutex::new(Keys::new());
 /// The files of an unlock on their way to the disk.
 static WRITES: SpinMutex<Option<Writes>> = SpinMutex::new(None);
+
+/// See [`forget_old`].
+static FORGET: AtomicBool = AtomicBool::new(false);
 
 /// Takes the key from the memory of the loader. No other processor runs yet.
 pub fn take(place: &mut BoardKey) {
@@ -179,6 +183,34 @@ pub fn drop_new() {
     KEYS.lock().drop_new();
 }
 
+/// See [`Keys::is_behind_old`].
+pub fn is_behind_old(id: &Id) -> bool {
+    KEYS.lock().is_behind_old(id)
+}
+
+/// A person typed a password from before.
+pub fn typed_old(typed: &Typed) {
+    let works = KEYS.lock().typed_old(typed);
+    let now = now_nanos();
+    spare_work::give(works.into_iter().map(|(number, work)| derive(number, work, now)).collect());
+}
+
+/// The person left the page for the password from before.
+pub fn drop_old() {
+    KEYS.lock().drop_old();
+}
+
+/// See [`Keys::old_end`].
+pub fn old_end() -> Option<Older> {
+    KEYS.lock().old_end()
+}
+
+/// The person deleted copies behind a password from before, so the next [`step`] removes the keys that no copy needs
+/// any more. A power cut before that leaves a door without a copy.
+pub fn forget_old() {
+    FORGET.store(true, Ordering::Release);
+}
+
 /// [`write`] can write the keys now.
 pub fn is_ready() -> bool {
     KEYS.lock().is_ready()
@@ -222,8 +254,15 @@ fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
 pub fn step() -> bool {
     let mut writes = WRITES.lock();
     if writes.is_none() {
+        let needed = FORGET.load(Ordering::Acquire).then(crate::vm_snapshot_store::needed_keys).flatten();
         let mut keys = KEYS.lock();
-        *writes = keys.step(&pal::fill_random).map(|new| Box::pin(bring(new)) as Writes);
+        let forget = |keys: &mut Keys| {
+            let needed = needed.filter(|_| keys.is_ready())?;
+            FORGET.store(false, Ordering::Release);
+            keys.forget_old(|id| needed.contains(id))
+        };
+        let new = keys.step(&pal::fill_random).or_else(|| forget(&mut keys));
+        *writes = new.map(|new| Box::pin(bring(new)) as Writes);
         if writes.is_none() && !keys.is_deriving() {
             return false;
         }
@@ -235,7 +274,9 @@ pub fn step() -> bool {
     };
     let Poll::Ready(count) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
     *writes = None;
-    KEYS.lock().written(count);
+    if KEYS.lock().written(count) {
+        crate::vm_snapshot_store::look_again();
+    }
     false
 }
 

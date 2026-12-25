@@ -166,7 +166,7 @@ pub fn step() -> bool {
         }
         super::find_lost();
         // The store closes for the growth and then forgets the heads of removed copies, so this work comes last.
-        return creating || close::step() || wipe::step() || super::grow::step();
+        return creating || super::closed::step() || close::step() || wipe::step() || super::grow::step();
     };
     // The copy can take a block that gets zeros or an older copy now.
     close::stop();

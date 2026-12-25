@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use cranos_boot_info::board_key::wipe;
 
 use crate::block_volume::crc32_ieee;
+use crate::store_keys::Older;
 
 const KEY_MAGIC: &[u8; 8] = b"CRNLOCK1";
 /// A password file with this mark says that the person removed the password.
@@ -237,6 +238,12 @@ pub trait Disk {
     fn is_ready(&mut self) -> bool {
         true
     }
+    /// A person typed a password from before. The computer has another one now, or none.
+    fn typed_old(&mut self, _typed: &Typed) {}
+    /// The answer to [`Self::typed_old`]. `None`: the work goes on.
+    fn old_end(&mut self) -> Option<Older> {
+        Some(Older::Wrong)
+    }
 }
 
 /// The letters of a password in the field. Their user can only make a key from them.
@@ -255,6 +262,8 @@ pub enum Task {
     Set,
     Change,
     Remove,
+    /// Open saved memory with a password from before.
+    Old,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +276,8 @@ enum Page {
     Again,
     /// One real check of the new password, before the file changes.
     Check,
+    /// The password from before, see [`Task::Old`].
+    Old,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +369,11 @@ pub struct Screen {
     answer: Option<Hash>,
     /// The check begins at this time. 0 means that the disk has the number of the attempt.
     check_ns: u64,
+    /// The number of wrong passwords from before in a row, and the time of the next attempt. They have a count of
+    /// their own. A person who knows an older password must get no new attempts for the present one.
+    old: (u32, u64),
+    /// The keys work on a password from before.
+    old_runs: bool,
     message: &'static str,
 }
 
@@ -375,6 +391,8 @@ impl Screen {
             work: None,
             answer: None,
             check_ns: 0,
+            old: (0, 0),
+            old_runs: false,
             message: "",
         }
     }
@@ -417,6 +435,7 @@ impl Screen {
         let page = match (task, &self.protection) {
             (Task::Set | Task::Change, Protection::Open) => Page::New,
             (Task::Remove, Protection::Open) => return,
+            (Task::Old, _) => Page::Old,
             _ => Page::Current(task),
         };
         self.turn(Some(page), "");
@@ -432,6 +451,7 @@ impl Screen {
         }
         self.work = None;
         self.answer = None;
+        self.old_runs = false;
         self.page = page;
         self.message = message;
     }
@@ -439,6 +459,7 @@ impl Screen {
     fn wait(&self, now_ns: u64) -> u64 {
         match self.page {
             Some(Page::Unlock | Page::Current(_)) => self.free_ns.saturating_sub(now_ns),
+            Some(Page::Old) => self.old.1.saturating_sub(now_ns),
             _ => 0,
         }
     }
@@ -464,7 +485,7 @@ impl Screen {
 
     pub fn enter(&mut self, now_ns: u64, disk: &mut impl Disk) {
         let Some(page) = self.page else { return };
-        if self.typed.0.is_empty() || self.work.is_some() || self.wait(now_ns) > 0 {
+        if self.typed.0.is_empty() || self.is_busy() || self.wait(now_ns) > 0 {
             return;
         }
         self.message = "";
@@ -483,6 +504,13 @@ impl Screen {
                 }
                 disk.typed(&Typed(&self.typed), key);
                 self.work = Some(work);
+                self.typed.wipe();
+            }
+            Page::Old => {
+                self.check_ns = 0;
+                self.old.0 = self.old.0.saturating_add(1);
+                disk.typed_old(&Typed(&self.typed));
+                self.old_runs = true;
                 self.typed.wipe();
             }
             Page::New => {
@@ -505,7 +533,7 @@ impl Screen {
 
     /// A check runs or waits for its begin.
     pub fn is_busy(&self) -> bool {
-        self.work.is_some()
+        self.work.is_some() || self.old_runs
     }
 
     /// The caller calls [`Self::work`] again soon.
@@ -515,12 +543,18 @@ impl Screen {
 
     /// The check of the password itself has ended. The next [`Self::work`] can only look at the keys.
     pub fn waits_for_keys(&self) -> bool {
-        self.answer.is_some()
+        self.answer.is_some() || self.old_runs
     }
 
     /// Does a part of the check.
     pub fn work(&mut self, rounds: u32, now_ns: u64, disk: &mut impl Disk) {
         if !self.has_work(now_ns) {
+            return;
+        }
+        if self.old_runs {
+            if let Some(end) = disk.old_end() {
+                self.old_ends(end, now_ns);
+            }
             return;
         }
         if self.answer.is_none() {
@@ -572,7 +606,31 @@ impl Screen {
                 Some(key) => self.save(Some(key), Page::New, disk),
                 None => self.message = "This is not the new password. Try again, or cancel to change nothing.",
             },
-            Page::New => {}
+            Page::New | Page::Old => {}
+        }
+    }
+
+    fn old_ends(&mut self, end: Older, now_ns: u64) {
+        self.old_runs = false;
+        match end {
+            Older::Opened => {
+                self.old = (0, 0);
+                self.turn(None, "");
+            }
+            Older::Wrong => {
+                self.old.1 = now_ns.saturating_add(wait_ns(self.old.0));
+                self.message = "This password opens no saved memory.";
+            }
+            // The password was right.
+            Older::NotWritten => {
+                self.old.0 -= 1;
+                self.message = "The boot disk took no change of the keys. Try again, or cancel.";
+            }
+            // Nobody checked the password.
+            Older::Locked => {
+                self.old.0 -= 1;
+                self.message = "CranOS needs the present password first. Cancel, lock the screen and unlock it.";
+            }
         }
     }
 
@@ -596,6 +654,7 @@ impl Screen {
             Page::New => ("Choose a password", Some("New password")),
             Page::Again => ("Enter the new password again", Some("New password")),
             Page::Check => ("Unlock with the new password", Some("New password")),
+            Page::Old => ("Enter the password from before", Some("Password from before")),
         };
         let wait = self.wait(now_ns).div_ceil(SECOND);
         let message = match (field, wait) {

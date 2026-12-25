@@ -124,7 +124,7 @@ mod hosted {
         let result = link(&link_inputs, &cfg)?;
         write_workspace_file(&out_path, &result.elf)?;
         println!(
-            "CRANOS_LD_OK out={} bytes={} entry={:#x} code={} rodata={} data={} bss={} got={} kept={} dropped={} ar={}",
+            "CRANOS_LD_OK out={} bytes={} entry={:#x} code={} rodata={} data={} bss={} got={} kept={} dropped={} ar={} sha256={}",
             out_path,
             result.elf.len(),
             result.stats.entry_va,
@@ -136,6 +136,7 @@ mod hosted {
             result.stats.sections_kept,
             result.stats.sections_discarded,
             result.stats.archive_members_loaded,
+            result.sha256_hex(),
         );
         if exec_after {
             if layout != LinkLayout::Standalone {

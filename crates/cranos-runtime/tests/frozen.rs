@@ -2,11 +2,11 @@ use cranos_runtime::{
     builder::{NativeBuildSpec, NativeLayout},
     checkpoint, drive,
     source_store::frozen::{
-        LoadedFrozen, MAX_MACRO_REPLY_BYTES, MAX_MACRO_REQUEST_BYTES, MacroExpansion, TargetSpec,
-        Volume, decode_macro_reply,
+        LIVE_MACRO_WORKERS_LIMIT, LoadedFrozen, MAX_MACRO_REPLY_BYTES, MAX_MACRO_REQUEST_BYTES,
+        MacroExpansion, StageBudgetTracker, TargetSpec, Volume, decode_macro_reply,
     },
     toolchain::{CHUNK, Id, PAGE, Source},
-    worker::EACCES,
+    worker::{EACCES, Workspace},
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -1114,4 +1114,394 @@ app 2024 cranos/main.rs core=0 compiler_builtins=1
             "accepted {version}: {bad_graph}"
         );
     }
+}
+
+#[test]
+fn generated_inputs_verify_out_dir_isle_dir_and_explicit_digests_fail_closed() {
+    let tables = b"pub const TABLES: [u8; 4] = [1, 2, 3, 4];\n";
+    let consts = b"pub const VERSION: u32 = 173;\n";
+    let isle = b"pub fn lower(x: u32) -> u32 { x + 1 }\n";
+    let tables_hex = format!("{:x}", Sha256::digest(tables));
+    let isle_hex = format!("{:x}", Sha256::digest(isle));
+
+    let graph = format!(
+        "dep 2024 vendor/dep/src/lib.rs\n\
+         generated:vendor/dep/out/tables.rs {tables_hex}\n\
+         codegen 2024 vendor/codegen/src/lib.rs dep=0\n\
+         cargo:rustc-env=ISLE_DIR=/vendor/codegen/isle\n\
+         generated:vendor/codegen/isle/rules.rs {isle_hex}\n\
+         app 2024 cranos/main.rs codegen=1\n"
+    );
+    let base_files: Vec<(&str, &str, &[u8])> = vec![
+        ("inputs/0", "644", b"vendor/dep/Cargo.toml\nvendor/dep/out/consts.rs\nvendor/dep/out/tables.rs\nvendor/dep/src/lib.rs\n"),
+        ("inputs/1", "644", b"vendor/codegen/Cargo.toml\nvendor/codegen/isle/rules.rs\nvendor/codegen/src/lib.rs\n"),
+        ("inputs/2", "644", b"cranos/main.rs\n"),
+        ("vendor/codegen/Cargo.toml", "644", b"[package]\nname = \"codegen\"\n"),
+        ("vendor/codegen/isle/rules.rs", "644", isle),
+        ("vendor/codegen/src/lib.rs", "644", b"pub fn build() {}\n"),
+        ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
+        ("vendor/dep/out/consts.rs", "644", consts),
+        ("vendor/dep/out/tables.rs", "644", tables),
+    ];
+
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &base_files);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+
+    // Cooperative cancellation during closure verification leaves the volume clean for retry.
+    let mut polls = 0usize;
+    let cancelled = drive(vol.verify_closure(&mut disk, &loaded.plan), || {
+        polls += 1;
+        if polls == 2 {
+            Err(Err("cancelled"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(cancelled.unwrap_err(), "cancelled");
+
+    let report = run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap();
+    assert_eq!(report.units, 3);
+    assert_eq!(report.generated_files, 3);
+    assert_eq!(report.generated_bytes, tables.len() + consts.len() + isle.len());
+
+    // Granting unit 0 and unit 1 exposes verified read-only generated inputs and exact env vars.
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert!(steps[0].env.contains(&("OUT_DIR".into(), "/vendor/dep/out".into())));
+    assert!(steps[1].env.contains(&("ISLE_DIR".into(), "/vendor/codegen/isle".into())));
+    let mut ws = run(vol.grant_unit(&mut disk, &loaded.plan, 0, loaded.workspace)).unwrap();
+    assert_eq!(ws.get("vendor/dep/out/tables.rs"), Some(tables.as_slice()));
+    assert_eq!(ws.get("vendor/dep/out/consts.rs"), Some(consts.as_slice()));
+    assert_eq!(ws.insert("vendor/dep/out/tables.rs", vec![0]), Err(EACCES));
+    ws.insert(&steps[0].output, vec![7; 32]).unwrap();
+    ws = ws.seal_output(&steps[0].output).unwrap();
+    assert!(ws.get("vendor/dep/out/tables.rs").is_none());
+
+    // Corrupting a generated payload on disk fails verify_closure AND grant_unit immediately.
+    let tables_off = disk
+        .0
+        .windows(tables.len())
+        .position(|w| w == tables)
+        .unwrap();
+    disk.0[tables_off] ^= 0xff;
+    assert_eq!(
+        run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap_err(),
+        "invalid source object"
+    );
+    let fresh = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        run(vol.grant_unit(&mut disk, &fresh.plan, 0, fresh.workspace)).unwrap_err(),
+        "invalid source object"
+    );
+    disk.0[tables_off] ^= 0xff;
+
+    // Missing one OUT_DIR generated file from inputs/0 fails closed.
+    let mut missing_out = base_files.clone();
+    missing_out[0].2 = b"vendor/dep/Cargo.toml\nvendor/dep/out/tables.rs\nvendor/dep/src/lib.rs\n";
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &missing_out);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap_err(),
+        "missing verified generated input in unit selection"
+    );
+    assert_eq!(
+        run(vol.grant_unit(&mut disk, &loaded.plan, 0, loaded.workspace)).unwrap_err(),
+        "missing verified generated input in unit selection"
+    );
+
+    // Missing ISLE_DIR generated file from inputs/1 fails closed.
+    let mut missing_isle = base_files.clone();
+    missing_isle[1].2 = b"vendor/codegen/Cargo.toml\nvendor/codegen/src/lib.rs\n";
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &missing_isle);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap_err(),
+        "missing verified generated input in unit selection"
+    );
+
+    // Executable (755) file inside OUT_DIR or ISLE_DIR fails Plan::parse.
+    let mut exec_out = base_files.clone();
+    exec_out.push(("vendor/dep/out/evil.elf", "755", b"\x7fELF"));
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &exec_out);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    assert_eq!(
+        run(vol.load(&mut disk, [0xaa; 32])).err(),
+        Some("executable file in generated OUT_DIR")
+    );
+
+    let mut exec_isle = base_files.clone();
+    exec_isle.push(("vendor/codegen/isle/evil.elf", "755", b"\x7fELF"));
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &exec_isle);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    assert_eq!(
+        run(vol.load(&mut disk, [0xaa; 32])).err(),
+        Some("executable file in generated ISLE_DIR")
+    );
+
+    // Bad generated: directives (wrong SHA-256, uppercase hex, duplicate, before first unit, in v3).
+    for (ver, bad_graph, files) in [
+        (
+            "v5",
+            graph.replace(&tables_hex, &"0".repeat(64)),
+            base_files.as_slice(),
+        ),
+        (
+            "v5",
+            graph.replace(&tables_hex, &tables_hex.to_ascii_uppercase()),
+            base_files.as_slice(),
+        ),
+        (
+            "v5",
+            format!(
+                "dep 2024 vendor/dep/src/lib.rs\ngenerated:vendor/dep/out/tables.rs {tables_hex}\ngenerated:vendor/dep/out/tables.rs {tables_hex}\napp 2024 cranos/main.rs dep=0\n"
+            ),
+            &base_files[..base_files.len()],
+        ),
+        (
+            "v5",
+            format!("generated:vendor/dep/out/tables.rs {tables_hex}\n{graph}"),
+            base_files.as_slice(),
+        ),
+        (
+            "v3",
+            format!("dep 2024 vendor/dep/src/lib.rs\ngenerated:vendor/dep/out/tables.rs {tables_hex}\napp 2024 cranos/main.rs dep=0\n"),
+            &[
+                ("vendor/dep/Cargo.toml", "644", b"[package]\n".as_slice()),
+                ("vendor/dep/out/tables.rs", "644", tables),
+            ],
+        ),
+    ] {
+        let (mut disk, pin) = versioned_with_files(ver, &bad_graph, files);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{ver}: {bad_graph}");
+    }
+}
+
+#[test]
+fn ten_macro_crates_across_142_unit_graph_stay_within_32mib_live_budget_with_stage_reclamation() {
+    // Models Issue #173's 142-unit cranos-user graph with 10 distinct proc-macro crates whose
+    // aggregate on-disk size (40 MiB) exceeds the 32 MiB combined live worker limit, proving
+    // stage-by-stage reclamation keeps every unit <= 32 MiB while all 10 macro crates execute.
+    const UNITS: usize = 142;
+    const WORKER_BYTES: usize = 4 << 20; // 4 MiB each -> 10 workers = 40 MiB total on disk
+    let worker_names: Vec<String> = (0..10).map(|k| format!("macros/m{k}.elf")).collect();
+    let worker_blobs: Vec<Vec<u8>> = (0..10)
+        .map(|k| {
+            let mut blob = vec![(k as u8).wrapping_add(1); WORKER_BYTES];
+            blob[..4].copy_from_slice(b"\x7fELF");
+            blob
+        })
+        .collect();
+
+    let gen_payload = b"pub const GENERATED_TABLE: u32 = 42;\n";
+    let gen_hex = format!("{:x}", Sha256::digest(gen_payload));
+
+    let mut graph = String::new();
+    let mut input_names = Vec::with_capacity(UNITS);
+    let mut input_bodies: Vec<Vec<u8>> = Vec::with_capacity(UNITS);
+    for i in 0..UNITS {
+        input_names.push(format!("inputs/{i}"));
+        if i == 0 {
+            graph.push_str("u0 2024 vendor/dep/src/lib.rs\n");
+            graph.push_str(&format!("generated:vendor/dep/out/gen.rs {gen_hex}\n"));
+            // Public re-exported macro m8 (4 MiB) visible to downstream units.
+            graph.push_str("proc-macro:m8 macros/m8.elf\n");
+            input_bodies.push(
+                b"vendor/dep/Cargo.toml\nvendor/dep/out/gen.rs\nvendor/dep/src/lib.rs\n".to_vec(),
+            );
+        } else if i == 1 {
+            graph.push_str("u1 2024 cranos/lib.rs dep=0\n");
+            // Second public re-exported macro m9 (4 MiB) -> 8 MiB transitive public baseline.
+            graph.push_str("proc-macro:m9 macros/m9.elf\n");
+            input_bodies.push(b"cranos/lib.rs\n".to_vec());
+        } else if i == 10 {
+            // Peak stage: 6 private proc-macros (m0..m5 = 24 MiB) + 2 public transitive (m8, m9 = 8 MiB)
+            // = exactly 32 MiB == LIVE_MACRO_WORKERS_LIMIT!
+            graph.push_str("u10 2024 cranos/lib.rs dep=9\n");
+            for k in 0..6 {
+                graph.push_str(&format!("proc-macro:priv:m{k} macros/m{k}.elf\n"));
+            }
+            input_bodies.push(b"cranos/lib.rs\n".to_vec());
+        } else if i == 50 {
+            // Later stage uses the remaining 2 private proc-macros (m6, m7 = 8 MiB) + 2 public (8 MiB)
+            // = 16 MiB after m0..m5 were reclaimed at unit 10's seal_output!
+            graph.push_str("u50 2024 cranos/lib.rs dep=49\n");
+            graph.push_str("proc-macro:priv:m6 macros/m6.elf\n");
+            graph.push_str("proc-macro:priv:m7 macros/m7.elf\n");
+            input_bodies.push(b"cranos/lib.rs\n".to_vec());
+        } else if i + 1 == UNITS {
+            graph.push_str(&format!("cranos_user 2024 cranos/main.rs dep={}\n", i - 1));
+            input_bodies.push(b"cranos/main.rs\n".to_vec());
+        } else {
+            graph.push_str(&format!("u{i} 2024 cranos/lib.rs dep={}\n", i - 1));
+            input_bodies.push(b"cranos/lib.rs\n".to_vec());
+        }
+    }
+
+    let mut extra: Vec<(&str, &str, &[u8])> = vec![
+        ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
+        ("vendor/dep/out/gen.rs", "644", gen_payload),
+    ];
+    for i in 0..UNITS {
+        extra.push((input_names[i].as_str(), "644", input_bodies[i].as_slice()));
+    }
+    for k in 0..10 {
+        extra.push((worker_names[k].as_str(), "755", worker_blobs[k].as_slice()));
+    }
+
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &extra);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+
+    // Pre-flight closure verification proves all 142 units, generated inputs, and all 10 macro
+    // crates fit cleanly within the 32 MiB live combined worker limit despite 40 MiB on disk.
+    let report = run(vol.verify_closure(&mut disk, &loaded.plan)).unwrap();
+    assert_eq!(report.units, UNITS);
+    assert_eq!(report.generated_files, 1);
+    assert_eq!(report.generated_bytes, gen_payload.len());
+    assert_eq!(report.distinct_macro_workers, 10);
+    assert_eq!(report.total_macro_worker_bytes, 10 * WORKER_BYTES);
+    assert_eq!(report.peak_live_macro_workers, 8);
+    assert_eq!(report.peak_live_macro_bytes, LIVE_MACRO_WORKERS_LIMIT);
+    assert_eq!(report.live_macro_budget_bytes, LIVE_MACRO_WORKERS_LIMIT);
+
+    // Private proc-macros stay local to their stage and never leak into downstream units.
+    assert_eq!(loaded.plan.unit_inline_workers(10).len(), 8);
+    assert_eq!(loaded.plan.unit_inline_workers(11).len(), 2);
+    assert_eq!(loaded.plan.unit_inline_workers(50).len(), 4);
+    assert_eq!(loaded.plan.unit_inline_workers(UNITS - 1).len(), 2);
+
+    // Simulate all 142 compilation stages with sysroot mount, archive accumulation,
+    // stage-by-stage macro reclamation, and final link pruning.
+    let mut sysroot = Workspace::default();
+    sysroot
+        .insert_input("lib/rustlib/x86_64-unknown-cranos/lib/libcore-01.rlib", vec![1; 16 * 1024])
+        .unwrap();
+    sysroot
+        .insert_input("lib/rustlib/x86_64-unknown-cranos/lib/libstd-01.rmeta", vec![2; 32 * 1024])
+        .unwrap();
+    let mut ws = loaded.workspace;
+    ws.raise_limits(2048, 256 << 20);
+    ws = ws.mount_inputs(sysroot).unwrap();
+    let initial_writable_budget = ws.writable_budget_bytes();
+    assert_eq!(initial_writable_budget, 256 << 20);
+
+    let mut tracker = StageBudgetTracker::new(
+        true,
+        loaded.plan.live_macro_worker_limit(),
+        initial_writable_budget,
+        64 << 20,
+    );
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert_eq!(steps.len(), UNITS);
+
+    for (i, step) in steps.iter().enumerate() {
+        ws = run(vol.grant_unit(&mut disk, &loaded.plan, i, ws)).unwrap();
+        tracker.begin_stage(&ws).unwrap();
+        let active_macro_bytes = ws.usage().macro_worker_bytes;
+        assert!(active_macro_bytes <= LIVE_MACRO_WORKERS_LIMIT);
+        if i == 10 {
+            assert_eq!(active_macro_bytes, LIVE_MACRO_WORKERS_LIMIT);
+        } else if i == 50 {
+            assert_eq!(active_macro_bytes, 4 * WORKER_BYTES);
+        } else if i == UNITS - 1 {
+            assert_eq!(active_macro_bytes, 2 * WORKER_BYTES);
+        }
+        // Emit deterministic intermediate .rlib (or final staticlib tmp/libapp.a at root).
+        let archive_size = if i + 1 == UNITS { 64 * 1024 } else { 4096 };
+        ws.insert(&step.output, vec![0xaa; archive_size]).unwrap();
+        ws = ws.seal_output(&step.output).unwrap();
+        assert_eq!(
+            ws.usage().macro_worker_bytes,
+            0,
+            "stage {i} must reclaim all live macro workers on seal"
+        );
+        tracker.finish_stage(&ws).unwrap();
+    }
+
+    let before_prune = tracker.summary();
+    assert_eq!(before_prune.stages_completed, UNITS);
+    assert_eq!(before_prune.sealed_archives, UNITS);
+    assert_eq!(before_prune.peak_live_macro_bytes, LIVE_MACRO_WORKERS_LIMIT);
+    assert!(before_prune.reclaimed_macro_bytes > 10 * WORKER_BYTES);
+    let expected_peak_archives = (UNITS - 1) * 4096 + 64 * 1024;
+    assert_eq!(before_prune.peak_archive_bytes, expected_peak_archives);
+
+    // Link-time pruning reclaims all 141 intermediate .rlib archives + unused sysroot .rmeta
+    // while keeping the writable budget invariant (no mounted capacity leak).
+    let reclaimed = ws.prune_for_link(&[
+        "tmp/libapp.a",
+        "lib/rustlib/x86_64-unknown-cranos/lib/libcore-01.rlib",
+    ]);
+    assert_eq!(reclaimed, (UNITS - 1) * 4096 + 32 * 1024);
+    assert_eq!(ws.writable_budget_bytes(), initial_writable_budget);
+    assert_eq!(ws.usage().archive_files, 1);
+    assert_eq!(ws.usage().archive_bytes, 64 * 1024);
+    tracker.record_link_prune(&ws);
+    tracker.check_link_output(512 * 1024).unwrap();
+    let final_summary = tracker.summary();
+    assert_eq!(final_summary.reclaimed_archive_bytes, (UNITS - 1) * 4096);
+    assert_eq!(final_summary.live_archive_bytes, 64 * 1024);
+    assert_eq!(final_summary.link_output_bytes, 512 * 1024);
+
+    // Overflow check: pushing unit 10 to 7 private + 2 public = 36 MiB (> 32 MiB) MUST fail closed!
+    let overflow_graph = graph.replace(
+        "proc-macro:priv:m5 macros/m5.elf\n",
+        "proc-macro:priv:m5 macros/m5.elf\nproc-macro:priv:m6 macros/m6.elf\n",
+    );
+    let (mut bad_disk, bad_pin) = versioned_with_files("v5", &overflow_graph, &extra);
+    let bad_vol = run(Volume::open(&mut bad_disk, bad_pin)).unwrap().unwrap();
+    let bad_loaded = run(bad_vol.load(&mut bad_disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        run(bad_vol.verify_closure(&mut bad_disk, &bad_loaded.plan)).unwrap_err(),
+        "frozen unit macro workers exceed budget"
+    );
+    let mut bad_ws = bad_loaded.workspace;
+    bad_ws.raise_limits(2048, 256 << 20);
+    assert_eq!(
+        run(bad_vol.grant_unit(&mut bad_disk, &bad_loaded.plan, 10, bad_ws)).unwrap_err(),
+        "frozen unit macro workers exceed budget"
+    );
+}
+
+#[test]
+fn stage_budget_tracker_enforces_archive_macro_and_link_caps_fail_closed() {
+    let mut ws = Workspace::new(32, 64 * 1024);
+    ws.insert_input("macros/a.elf", vec![1; 16 * 1024]).unwrap();
+    // Macro limit exceeded at begin_stage fails closed.
+    let mut tight_macro = StageBudgetTracker::new(true, 8 * 1024, 64 * 1024, 32 * 1024);
+    assert_eq!(
+        tight_macro.begin_stage(&ws).unwrap_err(),
+        "live macro workers exceed budget"
+    );
+
+    // Unreclaimed macro worker on scoped finish_stage fails closed.
+    let mut scoped = StageBudgetTracker::new(true, 32 * 1024, 64 * 1024, 32 * 1024);
+    scoped.begin_stage(&ws).unwrap();
+    assert_eq!(
+        scoped.finish_stage(&ws).unwrap_err(),
+        "macro workers were not reclaimed at stage boundary"
+    );
+
+    // Archive budget overflow on finish_stage fails closed.
+    let mut archive_ws = Workspace::new(32, 64 * 1024);
+    archive_ws.insert("tmp/libbig-0.rlib", vec![9; 20 * 1024]).unwrap();
+    archive_ws = archive_ws.seal_output("tmp/libbig-0.rlib").unwrap();
+    let mut tight_archive = StageBudgetTracker::new(true, 32 * 1024, 16 * 1024, 32 * 1024);
+    assert_eq!(
+        tight_archive.finish_stage(&archive_ws).unwrap_err(),
+        "intermediate archives exceed budget"
+    );
+
+    // Empty or oversized final linked ELF fails closed.
+    assert_eq!(
+        tight_archive.check_link_output(0).unwrap_err(),
+        "linked ELF output exceeds budget"
+    );
+    assert_eq!(
+        tight_archive.check_link_output(32 * 1024 + 1).unwrap_err(),
+        "linked ELF output exceeds budget"
+    );
 }

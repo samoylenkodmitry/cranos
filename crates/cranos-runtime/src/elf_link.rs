@@ -20,6 +20,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use sha2::{Digest, Sha256};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
@@ -137,6 +138,9 @@ pub struct LinkInput<'a> {
 pub struct LinkStats {
     pub input_objects: usize,
     pub archive_members_loaded: usize,
+    pub input_archive_bytes: usize,
+    pub loaded_member_bytes: usize,
+    pub skipped_member_bytes: usize,
     pub sections_kept: usize,
     pub sections_discarded: usize,
     pub got_entries: usize,
@@ -145,6 +149,8 @@ pub struct LinkStats {
     pub rodata_bytes: usize,
     pub data_bytes: usize,
     pub bss_bytes: usize,
+    pub output_bytes: usize,
+    pub output_sha256: [u8; 32],
 }
 
 /// Linked static ELF64 image and diagnostic statistics.
@@ -152,6 +158,22 @@ pub struct LinkStats {
 pub struct LinkOutput {
     pub elf: Vec<u8>,
     pub stats: LinkStats,
+}
+
+impl LinkOutput {
+    /// Deterministic SHA-256 digest of the emitted static ELF64 image bytes.
+    pub const fn sha256(&self) -> [u8; 32] {
+        self.stats.output_sha256
+    }
+
+    /// Lowercase 64-character hexadecimal SHA-256 digest of the emitted ELF64 image.
+    pub fn sha256_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.stats.output_sha256 {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
@@ -777,6 +799,21 @@ fn is_linker_synthesized(name: &str) -> bool {
 /// Links one or more ELF64 relocatable objects and `.rlib`/`.a` archives into a static W^X ELF64
 /// image ready for CranOS Ring-3 execution.
 pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOutput, String> {
+    let default_limit = match config.layout {
+        LinkLayout::Standalone => crate::worker::WORKER_IMAGE_LIMIT,
+        LinkLayout::Kernel => cranos_boot_info::slots::MAX_IMAGE,
+        LinkLayout::Sandbox => 128 * 1024,
+    };
+    link_within_budget(inputs, config, default_limit)
+}
+
+/// Links one or more ELF64 relocatable objects and `.rlib`/`.a` archives into a static W^X ELF64
+/// image while enforcing `max_output_bytes` before allocating the final ELF buffer.
+pub fn link_within_budget<'a>(
+    inputs: &[LinkInput<'a>],
+    config: &LinkConfig,
+    max_output_bytes: usize,
+) -> Result<LinkOutput, String> {
     if inputs.is_empty() {
         return Err(String::from("no linker inputs provided"));
     }
@@ -786,9 +823,11 @@ pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOut
     let mut archive_index: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
     let mut seen_comdat: BTreeSet<&'a str> = BTreeSet::new();
     let mut globals: BTreeMap<&'a str, GlobalDef> = BTreeMap::new();
+    let mut input_archive_bytes = 0usize;
 
     for input in inputs {
         if input.bytes.len() >= 8 && &input.bytes[0..8] == AR_MAGIC {
+            input_archive_bytes = input_archive_bytes.saturating_add(input.bytes.len());
             let members = parse_archive(input.name, input.bytes)?;
             for m in members {
                 let m_idx = archives.len();
@@ -1469,6 +1508,17 @@ pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOut
         .last()
         .zip(out_segs.last())
         .map_or(PAGE_SIZE as usize, |(&off, s)| off + s.bytes.len());
+    let layout_limit = match config.layout {
+        LinkLayout::Standalone => crate::worker::WORKER_IMAGE_LIMIT,
+        LinkLayout::Kernel => cranos_boot_info::slots::MAX_IMAGE,
+        LinkLayout::Sandbox => 128 * 1024,
+    };
+    let effective_limit = max_output_bytes.min(layout_limit);
+    if total_file_len > effective_limit {
+        return Err(format!(
+            "linked ELF ({total_file_len} bytes) exceeds output budget ({effective_limit} bytes)"
+        ));
+    }
     let mut elf = vec![0u8; total_file_len];
 
     // ELF64 header (64 bytes).
@@ -1511,11 +1561,26 @@ pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOut
         LinkLayout::Sandbox => {}
     }
 
+    let mut loaded_member_bytes = 0usize;
+    let mut skipped_member_bytes = 0usize;
+    for member in &archives {
+        if member.loaded {
+            loaded_member_bytes = loaded_member_bytes.saturating_add(member.bytes.len());
+        } else {
+            skipped_member_bytes = skipped_member_bytes.saturating_add(member.bytes.len());
+        }
+    }
+    let output_sha256: [u8; 32] = Sha256::digest(&elf).into();
+    let output_bytes = elf.len();
+
     Ok(LinkOutput {
         elf,
         stats: LinkStats {
             input_objects: direct_obj_count,
             archive_members_loaded,
+            input_archive_bytes,
+            loaded_member_bytes,
+            skipped_member_bytes,
             sections_kept,
             sections_discarded,
             got_entries: got_vas.len(),
@@ -1524,6 +1589,8 @@ pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOut
             rodata_bytes,
             data_bytes,
             bss_bytes,
+            output_bytes,
+            output_sha256,
         },
     })
 }

@@ -91,6 +91,8 @@ def change_password(d, old, new):
     """An empty `new` removes the password."""
     d.post("/desktop", dict(action="open", app="triage"))
     d.press(tag="settings:lock")
+    d.control(tag="lock:change")
+    d.screen("lock-page")
     d.press(tag="lock:change" if new else "lock:remove")
     for text in [old, new, new, new] if new else [old]:
         d.type(text + "\n")

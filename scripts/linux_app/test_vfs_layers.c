@@ -53,7 +53,7 @@ static void test_requests(void) {
     struct fuse_entry_out entry;
     const char opaque[] = "\1\0\0\0\0\0\0\0trusted.overlay.opaque\0y", hint[] = "\1\0\0\0\0\0\0\0trusted.overlay.impure\0y";
     const char *name = "trusted.overlay.opaque", *program = "user.program";
-    assert(vfs_state_init(&g_st) == 0);
+    assert(vfs_state_init(&g_st, 0) == 0);
     g_st.rw_enabled = 1;
     assert(inode_intern(&g_st, FUSE_ROOT_ID, "/home", 1, 0)->ino == FUSE_ROOT_ID + 1);
 

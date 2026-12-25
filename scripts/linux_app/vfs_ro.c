@@ -801,7 +801,8 @@ static int node_rpc(VfsInode *node, uint32_t magic, uint16_t op, uint64_t arg0, 
     return err;
 }
 
-static int vfs_state_init(VfsState *st) {
+/* The first folder of a mount with the cache is the home. */
+static int vfs_state_init(VfsState *st, int cached) {
     memset(st, 0, sizeof(*st));
     if (vfs_state_grow(st, 256) != 0) {
         return -ENOMEM;
@@ -812,7 +813,8 @@ static int vfs_state_init(VfsState *st) {
     root->parent = FUSE_ROOT_ID;
     root->nlookup = 1;
     root->is_dir = 1;
-    root->path[0] = '/';
+    snprintf(root->path, sizeof(root->path), "%s", cached ? "/home" : "/");
+    st->cached = cached;
     inode_index(st, root);
     st->next_ino = FUSE_ROOT_ID + 1;
     st->kept_tag = ((uint64_t)time(NULL) << 24) ^ (uint64_t)getpid();
@@ -1441,8 +1443,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.flags = (init_in.flags & (FUSE_MAX_PAGES | FUSE_BIG_WRITES));
         st->cached &= (init_in.flags & FUSE_WRITEBACK_CACHE) != 0;
         out.flags |= st->cached ? FUSE_WRITEBACK_CACHE : 0;
-        out.max_background = 4;
-        out.congestion_threshold = 2;
+        /* Linux stops the writes of its cache at the second number of requests on their way. */
+        out.max_background = st->cached ? 64 : 4;
+        out.congestion_threshold = st->cached ? 48 : 2;
         out.max_write = st->rw_enabled ? VFS_MAX_WRITE_REQ : 4096u;
         /* The answers of this bridge have whole seconds. The time of a file must not change when Linux
          * forgets its own. */
@@ -1932,8 +1935,16 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         const unsigned char *src = body + sizeof(wr);
         size_t path_len = strlen(node->path);
         uint64_t written = 0;
-        int err = node_rpc(node, VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags, (uint32_t)path_len, src,
-                           wr.size, &written, NULL, 0, NULL);
+        int err = 0;
+        do {
+            uint64_t part = 0;
+            err = node_rpc(node, VFS2_MAGIC, VFS_OP_WRITE, wr.offset + written, wr.flags, (uint32_t)path_len,
+                           src + written, wr.size - written, &part, NULL, 0, NULL);
+            written += err < 0 ? 0 : part;
+            /* A disk can be full after a part. A program looks at the count and asks again. The cache of Linux
+             * looks only at the error, so the program would lose the rest and never hear of it. */
+            err = st->cached && err == 0 && part == 0 && wr.size > 0 ? -ENOSPC : err;
+        } while (st->cached && err == 0 && written < wr.size);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
@@ -2798,16 +2809,12 @@ int main(int argc, char **argv) {
 
     for (size_t i = 0; i < count; ++i) {
         VfsState *st = &channels[i].st;
-        if (vfs_state_init(st) != 0) {
+        if (vfs_state_init(st, i > 0) != 0) {
             return 1;
         }
         /* The desktop tells for each file if this guest can write it. */
         st->rw_enabled = 1;
         st->layers = rw_mode && getenv(VFS_LAYERS_ENV) != NULL;
-        if (i > 0) {
-            st->cached = 1;
-            inode_set_path(st, &st->nodes[0], "/home");
-        }
     }
     if (rw_mode) {
         clean_all_kept(&channels[0].st);

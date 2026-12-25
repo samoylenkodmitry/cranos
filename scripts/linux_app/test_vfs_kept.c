@@ -366,22 +366,150 @@ static void mounted_folder_keeps_its_own_files(void) {
     assert(count("/mounts/docs/" VFS_KEPT_DIR) == before);
 }
 
-int main(void) {
-    assert(mkdtemp(g_disk) != NULL);
-    assert(mkdir(on_disk("/home"), 0755) == 0 && mkdir(on_disk("/mounts"), 0755) == 0);
-    assert(mkdir(on_disk("/mounts/docs"), 0755) == 0);
-    assert(vfs_state_init(&g_st) == 0);
+static int set_file(uint64_t node, uint32_t what, uint64_t size, uint64_t mtime) {
+    struct fuse_setattr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.valid = what;
+    sa.size = size;
+    sa.mtime = mtime;
+    return ask(FUSE_SETATTR, node, &sa, sizeof(sa), NULL, 0);
+}
+
+static uint64_t time_of(const char *path) {
+    struct stat st;
+    assert(stat(on_disk(path), &st) == 0);
+    return (uint64_t)st.st_mtime;
+}
+
+static struct fuse_init_out hello(uint32_t flags) {
+    struct fuse_init_in in = {.major = 7, .minor = 31, .max_readahead = 1u << 20, .flags = flags};
+    struct fuse_init_out out;
+    assert(ask(FUSE_INIT, 0, &in, sizeof(in), NULL, 0) == 0);
+    memcpy(&out, g_answer, sizeof(out));
+    return out;
+}
+
+/* Linux keeps the writes of the programs in its own memory. It believes its own size and time of a file. */
+static void linux_hears_of_changes_by_others(void) {
+    struct fuse_release_in flush;
+    memset(&flush, 0, sizeof(flush));
+    uint64_t node = create(g_home, "note", "one");
+    /* All data came before this question, so Linux need not ask it again. */
+    assert(ask(FUSE_FLUSH, node, &flush, sizeof(flush), NULL, 0) == -ENOSYS);
+
+    /* The time of a write is the time in the memory of Linux. It costs one request. */
+    int calls = g_calls;
+    assert(set_file(node, FATTR_MTIME, 0, 1000000000) == 0 && g_calls == calls + 1);
+    assert(write_node(node, "One") == 0 && time_of("/home/note") != 1000000000);
+    open_node(node);
+    release(node);
+    assert(time_of("/home/note") != 1000000000);
+    calls = g_calls;
+    release(node);
+    assert(time_of("/home/note") == 1000000000 && g_calls == calls + 1);
+    open_node(node);
+    calls = g_calls;
+    release(node);
+    assert(g_calls == calls);
+
+    /* Nobody else changed the file. */
+    assert(look(g_home, "note") == node && set_file(node, FATTR_SIZE | FATTR_MTIME, 2, 1000000001) == 0);
+    assert(look(g_home, "note") == node && set_file(node, FATTR_MTIME, 0, 1000000002) == 0);
+    assert(look(g_home, "note") == node);
+
+    /* The desktop changes it while the program has it open. The program keeps its file until the last close. */
+    open_node(node);
+    put("/home/note", "a longer text");
+    assert(look(g_home, "note") == node && strcmp(read_node(node), "a longer text") == 0);
+    release(node);
+    uint64_t next = look(g_home, "note");
+    assert(next != 0 && next != node && attr_of(next).size == 13 && look(g_home, "note") == next);
+
+    /* A late request for the old number changes nothing. Linux gives the number back. */
+    assert(set_file(node, FATTR_MTIME, 0, 5) == -ESTALE && write_node(node, "lost") == -ESTALE);
+    assert(strcmp(read_node(node), "no file") == 0 && time_of("/home/note") != 5);
+    assert(strcmp(read_node(next), "a longer text") == 0);
+    uint64_t sub = folder(g_home, "sub");
+    assert(move(g_home, "note", sub, "note", 0) == 0 && look(sub, "note") == next);
+    assert(set_file(node, FATTR_MTIME, 0, 5) == -ESTALE);
+    assert(strcmp(inode_find_by_id(&g_st, node)->path, "/home/note") == 0);
+    forget(node, 100);
+    assert(inode_find_by_id(&g_st, node) == NULL && look(sub, "note") == next);
+
+    /* The size is the same. The time tells it. */
+    put("/home/sub/note", "A LONGER TEXT");
+    struct timespec times[2] = {{.tv_sec = 1000000003}, {.tv_sec = 1000000003}};
+    assert(utimensat(AT_FDCWD, on_disk("/home/sub/note"), times, 0) == 0);
+    uint64_t last = look(sub, "note");
+    assert(last != next && attr_of(last).mtime == 1000000003);
+
+    /* A folder and a file change places. */
+    assert(unlink(on_disk("/home/sub/note")) == 0 && mkdir(on_disk("/home/sub/note"), 0755) == 0);
+    uint64_t changed = look(sub, "note");
+    assert(changed != last && S_ISDIR(attr_of(changed).mode));
+    assert(remove_name(FUSE_RMDIR, sub, "note") == 0 && remove_name(FUSE_RMDIR, g_home, "sub") == 0);
+}
+
+/* Linux looks only at the error of a write from its cache. A short count would lose the rest in silence. */
+static void full_disk_gives_an_error_and_no_short_count(void) {
+    uint64_t node = create(g_home, "movie", "12345");
+    put("/space", "...");
+    assert(write_node(node, "abcdef") == -ENOSPC && strcmp(text_of("/home/movie"), "abc45") == 0);
+    put("/space", "......");
+    assert(write_node(node, "abcdef") == 0 && strcmp(text_of("/home/movie"), "abcdef") == 0);
+    assert(write_node(node, "abcdef") == -ENOSPC && unlink(on_disk("/space")) == 0);
+    release(node);
+    assert(remove_name(FUSE_UNLINK, g_home, "movie") == 0);
+}
+
+/* The home is the first folder of its own mount. */
+static void the_home_has_its_own_mount(void) {
+    VfsState tree = g_st;
+    assert(vfs_state_init(&g_st, 1) == 0);
     g_st.rw_enabled = 1;
-    g_home = look(FUSE_ROOT_ID, "home");
-    assert(g_home != 0);
+    struct fuse_init_out with = hello(FUSE_WRITEBACK_CACHE | FUSE_BIG_WRITES);
+    assert((with.flags & FUSE_WRITEBACK_CACHE) != 0 && with.time_gran == 1000000000u && g_st.cached);
+    release(create(FUSE_ROOT_ID, "first", "first"));
+    assert(strcmp(text_of("/home/first"), "first") == 0 && S_ISDIR(attr_of(FUSE_ROOT_ID).mode));
+    assert(listed(FUSE_ROOT_ID, "first"));
+    uint64_t node = look(FUSE_ROOT_ID, "first");
+    open_node(node);
+    assert(remove_name(FUSE_UNLINK, FUSE_ROOT_ID, "first") == 0 && count(KEPT) == 1);
+    assert(!listed(FUSE_ROOT_ID, VFS_KEPT_DIR) && look(FUSE_ROOT_ID, VFS_KEPT_DIR) == 0);
+    release(node);
+    assert(count("/home") == 0);
+    /* A guest with an older Linux writes at once, as before. */
+    struct fuse_init_out without = hello(FUSE_BIG_WRITES);
+    assert((without.flags & FUSE_WRITEBACK_CACHE) == 0 && without.time_gran == 1 && !g_st.cached);
+    vfs_state_free(&g_st);
+    g_st = tree;
+}
+
+static void check_open_files(void) {
     deleted_file_lives_until_its_last_release();
     replaced_file_lives_and_its_name_never_goes(1);
     replaced_file_lives_and_its_name_never_goes(0);
     open_file_follows_its_folder();
     full_disk_still_deletes();
     a_crash_puts_no_change_into_another_file();
+}
+
+int main(void) {
+    assert(mkdtemp(g_disk) != NULL);
+    assert(mkdir(on_disk("/home"), 0755) == 0 && mkdir(on_disk("/mounts"), 0755) == 0);
+    assert(mkdir(on_disk("/mounts/docs"), 0755) == 0);
+    assert(vfs_state_init(&g_st, 0) == 0);
+    g_st.rw_enabled = 1;
+    g_home = look(FUSE_ROOT_ID, "home");
+    assert(g_home != 0);
+    check_open_files();
     next_start_cleans_the_home_but_not_a_shared_folder();
     mounted_folder_keeps_its_own_files();
+    the_home_has_its_own_mount();
+    g_st.cached = 1;
+    linux_hears_of_changes_by_others();
+    full_disk_gives_an_error_and_no_short_count();
+    check_open_files();
     assert(count("/home") == 0);
     vfs_state_free(&g_st);
     char command[64];

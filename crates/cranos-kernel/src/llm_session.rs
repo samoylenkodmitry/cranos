@@ -235,7 +235,7 @@ pub struct InferenceInfo {
 }
 
 impl InferenceInfo {
-    fn gpu_attached(self) -> bool {
+    pub(crate) fn gpu_attached(self) -> bool {
         self.compute == Compute::Gpu
     }
 
@@ -926,6 +926,7 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        crate::nvgpu_exec::set_compute_boost(false);
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         if let Some(inflight) = self.inflight.take() {
@@ -2769,6 +2770,7 @@ impl Drop for LlmSession {
                 Ok(())
             });
         }
+        crate::nvgpu_exec::set_compute_boost(false);
         self.cancel_pending_build();
         self.reclaim_any_job();
         if self.inference.gpu_attached() {

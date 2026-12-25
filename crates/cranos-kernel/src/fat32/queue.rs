@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::Poll;
-use cranos_runtime::write_queue::{Change, ChangeKind, WriteQueue};
+use cranos_runtime::write_queue::{Change, ChangeKind, QueuedFile, WriteQueue};
 use std::sync::{Mutex, MutexGuard};
 
 type Work = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -76,6 +76,20 @@ pub(crate) fn replace_verified_later(path: &str, data: Arc<Vec<u8>>, limit: usiz
     Ok(queue.number())
 }
 
+/// Removes a small file on the boot partition in the background and returns the change number for
+/// [`result`] / [`wait_result`]. Succeeds silently if the file is already absent.
+pub(crate) fn remove_later(path: &str) -> Result<u64> {
+    let (volume, rel) = resolve_esp(path)?;
+    split_name(&rel)?;
+    let mut queue = queue();
+    queue.push(Change {
+        path: full_path(volume, &rel),
+        data: Arc::new(Vec::new()),
+        kind: ChangeKind::Remove,
+    })?;
+    Ok(queue.number())
+}
+
 /// Yields until the queued change `number` finishes on disk and returns its result.
 pub(crate) async fn wait_result(number: u64) -> Result<()> {
     poll_fn(|_| match result(number) {
@@ -115,6 +129,7 @@ async fn write(change: Change) -> Result<()> {
             volume.write_new(&mut Io::new(volume, false)?, &rel, &change.data, free).await
         }
         ChangeKind::VerifiedReplace => replace(volume, &rel, &change.data).await,
+        ChangeKind::Remove => volume.remove_file(&mut Io::new(volume, false)?, &rel).await,
         ChangeKind::SmallReplace => {
             if replace(volume, &rel, &change.data).await.is_err() {
                 replace(volume, &rel, &change.data).await?;
@@ -184,9 +199,18 @@ pub(crate) async fn settled() -> u64 {
     poll_fn(|_| if is_saving() { Poll::Pending } else { Poll::Ready(revision()) }).await
 }
 
-/// The new contents of a file that waits.
-pub(super) fn newest(path: &str) -> Option<Arc<Vec<u8>>> {
-    queue().newest(path).cloned()
+pub(super) enum Queued {
+    Data(Arc<Vec<u8>>),
+    Removed,
+}
+
+/// Latest queued visibility of `path` (contents or pending removal).
+pub(super) fn newest_state(path: &str) -> Option<Queued> {
+    match queue().newest_state(path) {
+        Some(QueuedFile::Data(data)) => Some(Queued::Data(data.clone())),
+        Some(QueuedFile::Removed) => Some(Queued::Removed),
+        None => None,
+    }
 }
 
 /// Adds the changes to the list of a folder. An entry has a name, a mark for a folder and a size.
@@ -195,6 +219,10 @@ pub(super) fn show_changes(folder: &str, items: &mut Vec<(String, bool, u32)>) {
         let Some((_, name)) = change.path.rsplit_once('/').filter(|(parent, _)| parent.eq_ignore_ascii_case(folder)) else {
             continue;
         };
+        if change.kind == ChangeKind::Remove {
+            items.retain(|item| !item.0.eq_ignore_ascii_case(name));
+            continue;
+        }
         let size = change.data.len() as u32;
         match items.iter_mut().find(|item| item.0.eq_ignore_ascii_case(name)) {
             Some(item) => item.2 = size,

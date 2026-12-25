@@ -83,6 +83,10 @@ const CMD_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90F1_0106;
 const CMD_KGR_GET_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0A32;
 const CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012B;
 const CMD_PERF_BOOST: u32 = 0x2080_200A;
+const PERF_BOOST_FLAGS_CLEAR: u32 = 1 << 4; // CUDA_YES | CMD_CLEAR
+const PERF_BOOST_FLAGS_MAX: u32 = (1 << 4) | (1 << 6) | 2; // CUDA_YES | CUDA_PRIORITY_HIGH | CMD_BOOST_TO_MAX
+const PERF_BOOST_DURATION_SECS: u32 = 10;
+const PERF_BOOST_REFRESH_NS: u64 = 3_000_000_000;
 const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 const CMD_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0A70;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
@@ -919,6 +923,9 @@ struct NativeComputeState {
     remap_failed: bool,
     // Cached read-only 2 MiB-huge-page GPU VA mapping of the host physical Model Arena.
     arena_ro_map: Option<(u64, u64, u64)>,
+    // Tracks dynamic P0 compute boost so native GSP stays at cool idle P8 at rest (#415 point 128).
+    boost_active: bool,
+    boost_refresh_ns: u64,
 }
 
 enum ComputeBackend {
@@ -946,6 +953,31 @@ pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -
 /// while `gpu_service` owns the card.
 pub fn is_compute_ready() -> bool {
     unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref().is_some_and(ComputeState::is_native) }
+}
+
+/// Sets or clears dynamic P0 compute boost on the native GSP driver (`#415` point 128).
+/// Uses a bounded 10 s duration (refreshed every 3 s while computing) and clears explicitly to
+/// idle P8 once the last step finishes. No-op when native compute is inactive or on shared card.
+pub fn set_compute_boost(active: bool) {
+    let Some(st) = (unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() }) else {
+        return;
+    };
+    st.set_perf_boost(active);
+}
+
+/// Returns `true` while dynamic P0 compute boost is asserted on native GSP.
+pub fn is_compute_boost_active() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(|st| matches!(&st.backend, ComputeBackend::Native(n) if n.boost_active))
+    }
+}
+
+/// Queries the live P-state of the native GSP driver (`None` when native compute is inactive).
+pub fn native_pstate() -> Option<u32> {
+    let st = unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref()? };
+    st.is_native().then(|| st.query_pstate())
 }
 
 /// Returns `true` when the shared GPU-service compute worker is open and healthy.
@@ -1970,6 +2002,38 @@ impl ComputeState {
         }
     }
 
+    pub fn set_perf_boost(&mut self, active: bool) {
+        let ComputeBackend::Native(n) = &mut self.backend else {
+            return;
+        };
+        let now = cpu::now_nanos();
+        if active {
+            if n.boost_active && now.saturating_sub(n.boost_refresh_ns) < PERF_BOOST_REFRESH_NS {
+                return;
+            }
+            let mut boost_p = [0u8; 8];
+            wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_MAX);
+            wr32_le(&mut boost_p, 4, PERF_BOOST_DURATION_SECS);
+            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            {
+                kprintln!("[nvgpu] warn: PERF_BOOST set failed: {}", e);
+                return;
+            }
+            n.boost_active = true;
+            n.boost_refresh_ns = now;
+        } else if n.boost_active {
+            let mut boost_p = [0u8; 8];
+            wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_CLEAR);
+            wr32_le(&mut boost_p, 4, 0);
+            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            {
+                kprintln!("[nvgpu] warn: PERF_BOOST clear failed: {}", e);
+            }
+            n.boost_active = false;
+            n.boost_refresh_ns = 0;
+        }
+    }
+
     pub fn query_pstate(&self) -> u32 {
         let Ok(n) = self.native() else {
             return 0xFFFF_FFFF;
@@ -2276,25 +2340,12 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let u_sub = gen_h(&mut nh);
     nvgpu::rpc_rm_alloc(USER_ROOT, u_dev, u_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
 
-    let pstate_pre = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
+    let pstate_init = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
         .ok()
         .filter(|r| r.len() >= 4)
         .map(|r| rd32_le(&r, 0))
         .unwrap_or(0xFFFF_FFFF);
-
-    // Boost clocks to P0 (CUDA_YES | CUDA_PRIORITY_HIGH | CMD_BOOST_TO_MAX).
-    let mut boost_p = [0u8; 8];
-    wr32_le(&mut boost_p, 0, (1 << 4) | (1 << 6) | 2);
-    wr32_le(&mut boost_p, 4, 0xFFFF_FFFF);
-    if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_BOOST, &boost_p) {
-        kprintln!("[nvgpu] warn: PERF_BOOST failed: {}", e);
-    }
-    let pstate_post = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
-        .ok()
-        .filter(|r| r.len() >= 4)
-        .map(|r| rd32_le(&r, 0))
-        .unwrap_or(0xFFFF_FFFF);
-    kprintln!("[nvgpu] PERF_BOOST pstate: {:#x} -> {:#x}", pstate_pre, pstate_post);
+    kprintln!("[nvgpu] initial idle pstate: {:#x} (dynamic P0 boost armed on compute)", pstate_init);
 
     let mut vas_p = [0u8; 48];
     wr32_le(&mut vas_p, 4, 1 << 3); // IS_EXTERNALLY_OWNED (matches nouveau r535_mmu_vaspace_new)
@@ -2567,13 +2618,12 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         .saturating_sub(mmu.vram_cur)
         >> 20;
     let note = format!(
-        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=12",
+        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x} free_vram={}MiB kernels=12",
         compute_ch.token,
         compute_ch.gp_get(bar0),
         copy_ch.token,
         copy_ch.gp_get(bar0),
-        pstate_pre,
-        pstate_post,
+        pstate_init,
         free_mib,
     );
     kprintln!("[nvgpu] {}", note);
@@ -2600,6 +2650,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 stage_bytes,
                 remap_failed: false,
                 arena_ro_map: None,
+                boost_active: false,
+                boost_refresh_ns: 0,
             })),
             kernels,
             stage_bytes,
@@ -2760,7 +2812,9 @@ pub fn run_bench() -> Result<String, String> {
     with_compute(|st| {
         let saved_vram = st.vram_cursor();
         let saved_sys = st.sys_cursor();
+        st.set_perf_boost(true);
         let res = run_bench_inner(st);
+        st.set_perf_boost(false);
         st.restore_vram_cursor(saved_vram);
         st.restore_sys_cursor(saved_sys);
         res

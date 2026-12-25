@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::guest_room::Need;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
@@ -263,6 +264,7 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
         *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
     }
     let _ = slot.table.apply_event(&event);
+    crate::guest_room::set_programs(binding.instance, slot.table.active_app_count());
     drop(guard);
     CHANGED.store(true, Ordering::Relaxed);
     match event {
@@ -477,6 +479,8 @@ pub fn enqueue_spawn_entry_on_binding(
         None => ("", "", String::new()),
     };
 
+    // This question takes other locks, so it comes before the lock of the groups.
+    let has_room = crate::guest_room::check(Need::LINUX);
     let mut guard = GROUPS.lock();
     let Some(slot) = guard.iter_mut().find(|g| g.binding == host_binding) else {
         return Err(String::from("The shared container has stopped. Try again."));
@@ -486,6 +490,10 @@ pub fn enqueue_spawn_entry_on_binding(
             "The shared container '{}' runs with other settings. Close it first.",
             slot.table.group
         ));
+    }
+    // The first program came with the guest, and a running one only opens a file.
+    if slot.table.active_app_count() > 0 && !slot.table.is_running(entry.program()) {
+        has_room?;
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;
@@ -506,6 +514,7 @@ pub fn enqueue_spawn_entry_on_binding(
             wine_args,
         )
         .map_err(String::from)?;
+    crate::guest_room::set_programs(binding.instance, slot.table.active_app_count());
     drop(guard);
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);

@@ -77,6 +77,7 @@ pub const MSG_RUN_EXITED: u16 = 10;
 pub const MSG_HEARTBEAT: u16 = 11;
 pub const MSG_HEARTBEAT_ACK: u16 = 12;
 pub const MSG_WIN_FRAME_V2: u16 = 13;
+pub const MSG_LOOK: u16 = 14;
 
 /// Interactive Windows user-session state reported positively by the guest agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +204,10 @@ pub enum AgentFrame {
     },
     HeartbeatAck {
         millis: u64,
+    },
+    /// The desktop is dark or light. CranOS sends it before the first program and at each change.
+    Look {
+        dark: bool,
     },
 }
 
@@ -493,6 +498,10 @@ impl AgentFrame {
             Self::HeartbeatAck { millis } => {
                 payload.extend_from_slice(&millis.to_le_bytes());
                 MSG_HEARTBEAT_ACK
+            }
+            Self::Look { dark } => {
+                payload.push(u8::from(*dark));
+                MSG_LOOK
             }
         };
 

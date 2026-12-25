@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, not_enough_memory,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, memory_refusal, network_refresh_failure,
     stick_not_opened, windows_vm_failure,
 };
 
@@ -429,14 +429,24 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
-fn a_program_without_memory_does_not_start_and_names_both_sizes() {
-    let text = app_launch_failure("Windows 11", &not_enough_memory(4120 << 20, 3990 << 20));
-    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB of memory and 3.8 GB is free. Close another program.");
-    let linux = app_launch_failure("Notes", &not_enough_memory(512 << 20, 62 << 20));
-    assert_eq!(linux, "Notes cannot start: it needs 512 MB of memory and 62 MB is free. Close another program.");
-    let near = app_launch_failure(&"x".repeat(90), &not_enough_memory(16 << 30, (16 << 30) - 1));
+fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
+    let text = app_launch_failure("Windows 11", &memory_is_missing(4120 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB more memory. Quit another program.");
+    let linux = app_launch_failure("Notes", &memory_is_missing(62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 62 MB more memory. Quit another program.");
+    let near = app_launch_failure(&"x".repeat(90), &memory_is_missing(1));
     assert_clean_toast(&near);
-    assert!(near.contains("16.0 GB of memory and 15.9 GB is free"), "{near:?}");
+    assert!(near.contains("it needs 1 MB more memory"), "{near:?}");
+    assert!(memory_is_missing(1 << 30).ends_with("1.0 GB more memory"));
+
+    // The panel has the same words for a new guest and for one more program in a shared guest.
+    for message in [&linux, &did_not_start("Notes", &format!("error: {}", memory_is_missing(62 << 20)))] {
+        let (title, text) = memory_refusal(message).unwrap();
+        assert!(title == "Notes cannot start" || title == "Notes did not start", "{title:?}");
+        assert!(text.starts_with("It needs 62 MB more memory. Quit a program"), "{text:?}");
+    }
+    assert_eq!(memory_refusal(&app_launch_failure("Notes", "guest window busy")), None);
+    assert_eq!(memory_refusal("Files: it needs a disk"), None);
 }
 
 #[test]
@@ -513,4 +523,23 @@ fn a_program_names_the_disk_that_gives_no_answer() {
     let said = app_launch_failure("Notes", ASLEEP);
     assert_clean_toast(&said);
     assert_eq!(said, "Notes cannot start: Linux is asleep on the disk. Start Linux and shut it down.");
+}
+
+#[test]
+fn each_limit_of_the_open_programs_has_its_reason() {
+    let raws = [
+        "no free guest slot",
+        "all SVM control page slots are busy",
+        "too many programs are open. Close one and try again.",
+    ];
+    for raw in raws {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: too many programs are open. Close another program and retry.", "{raw}");
+    }
+    for raw in ["alloc SVM control pages failed", "insufficient contiguous arena RAM for micro-VM"] {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: other programs use the memory. Close another program.", "{raw}");
+    }
+    let card = app_launch_failure("Notes", "GPU client limit (8) reached");
+    assert_eq!(card, "Notes cannot start: too many programs use the graphics card. Close one and try again.");
 }

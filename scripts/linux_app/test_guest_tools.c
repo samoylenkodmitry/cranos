@@ -150,16 +150,25 @@ int main(void) {
 
     /* The look of the desktop is one digit. An answer without a look and a known look write nothing. */
     char shown = 0;
-    show_look(in("tools/look"), 1766600000, &shown);
-    assert(is("tools/look", NULL) && !shown);
-    show_look(in("tools/look"), 2, &shown);
-    assert(is("tools/look", "2") && shown == '2');
-    show_look(in("tools/look"), 1, &shown);
-    show_look(in("tools/look"), 0, &shown);
-    assert(is("tools/look", "1") && shown == '1');
+    file("tools/look-1", "dark settings");
+    file("tools/look-2", "light settings");
+    assert(!show_look(in("tools"), 1766600000, &shown));
+    assert(is("tools/look", NULL) && is("tools/look.db", NULL) && !shown);
+    assert(!show_look(in("tools"), 2, &shown));
+    assert(is("tools/look", "2") && is("tools/look.db", "light settings") && shown == '2');
+    /* A program with the open old file reads a zero there and opens the new one. */
+    int old = open(in("tools/look.db"), O_RDONLY);
+    char first = 'x';
+    assert(show_look(in("tools"), 1, &shown) && pread(old, &first, 1, 0) == 1 && first == 0);
+    close(old);
+    assert(!show_look(in("tools"), 0, &shown));
+    assert(is("tools/look", "1") && is("tools/look.db", "dark settings") && shown == '1');
     file("tools/look", "x");
-    show_look(in("tools/look"), 1, &shown);
+    assert(!show_look(in("tools"), 1, &shown));
     assert(is("tools/look", "x"));
+    /* A guest without the settings still learns the look. */
+    assert(!unlink(in("tools/look-2")) && show_look(in("tools"), 2, &shown));
+    assert(is("tools/look.db", "dark settings") && shown == '2');
 
     /* The package builder and a marked image keep their own tools. */
     const char *signs[] = {"image/arch_pkg.py", "image/etc/cran-own-tools"};

@@ -33,11 +33,13 @@ BUS = """<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><servic
 </busconfig>"""
 PROGRAMS = {
     "gtk4": ("GTK 4", "exec gtk4-demo"),
+    "gtk3": ("GTK 3", "exec gtk3-demo"),
     "qt": ("Qt", "exec keepassxc"),
     "firefox": ("Firefox", "exec firefox --no-remote --profile $HOME/profile about:about"),
     "chromium": ("Chromium", "exec chromium --ozone-platform=wayland --no-first-run --no-default-browser-check "
                              "--password-store=basic --disable-gpu --user-data-dir=$HOME/profile chrome://version"),
     "own": ("Own choice", "gsettings set org.gnome.desktop.interface color-scheme prefer-light\nexec gtk4-demo"),
+    "own3": ("Own theme", "gsettings set org.gnome.desktop.interface gtk-theme Adwaita\nexec gtk3-demo"),
     "measure": ("Measure", f"echo '{BUS}' >/tmp/bus.conf\n({COMPARE})\n@WAKES@"),
 }
 START = """#!/bin/bash
@@ -157,7 +159,7 @@ def exercise(client, log_path, capture):
                 measure(d, index, log_path)
                 continue
             session, host = open_program(d, index, name)
-            if name == "own":
+            if name in ("own", "own3"):
                 becomes(d, host, name, "light")
                 look(d, "light")
                 look(d, "dark")

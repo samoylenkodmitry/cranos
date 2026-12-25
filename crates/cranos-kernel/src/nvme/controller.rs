@@ -34,6 +34,7 @@ pub(super) struct NvmeController {
     /// Identifier, sector size and number of sectors.
     pub(super) namespaces: Vec<(u32, usize, u64)>,
     pub(super) recovery: Recovery,
+    ready_limit_ms: u64,
     pci: PciState,
     setup: SetupProgress,
     /// The time of the next look at the status register.
@@ -142,6 +143,7 @@ impl NvmeController {
             prp_list_phys,
             pci: PciState::read(pci_loc),
             recovery: Recovery::new(ready_limit_ms),
+            ready_limit_ms,
             model: String::new(),
             serial: String::new(),
             firmware: String::new(),
@@ -278,6 +280,18 @@ impl NvmeController {
     /// The same for a command in another queue. It does not delay the check for the first queue.
     pub(super) fn command_started_beside(&mut self, now: u64) {
         self.next_check = self.next_check.min(now + SECOND / 100);
+    }
+
+    /// Resets software recovery state after a synchronous S3 resume brought the controller back up.
+    pub(super) fn mark_resumed(&mut self, ready_limit_ms: u64) {
+        self.recovery = Recovery::new(ready_limit_ms);
+        self.waits_since = None;
+        self.next_check = 0;
+        self.setup = SetupProgress::default();
+    }
+
+    pub(super) fn ready_limit_ms(&self) -> u64 {
+        self.ready_limit_ms
     }
 
     /// Forces the next `recover()` step to re-check controller status immediately.

@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use cranos_runtime::acpi_events::{Event, Events};
-use cranos_runtime::acpi_sleep::{POWER_BUTTON_STATUS, PowerPorts};
+use cranos_runtime::acpi_sleep::{POWER_BUTTON_STATUS, PowerPorts, WAKE_STATUS};
 
 use crate::pci::{inw, outw};
 use crate::sync::SpinMutex;
@@ -54,4 +54,21 @@ pub fn poll(now_ns: u64) -> Option<Event> {
         return None;
     }
     buttons.events.of(crate::power::controller_event()?)
+}
+
+/// Clears wake/button status latches and re-arms fixed power-button enable bits after S3 resume.
+pub fn resume_after_s3() {
+    let mut guard = BUTTONS.lock();
+    let Some(buttons) = guard.as_mut() else {
+        return;
+    };
+    buttons.next_ns = 0;
+    for status in [buttons.ports.status_a, buttons.ports.status_b].into_iter().flatten() {
+        unsafe { outw(status, WAKE_STATUS | POWER_BUTTON_STATUS) };
+    }
+    if let Some(status) = buttons.ports.status_a.filter(|_| buttons.ports.fixed_button) {
+        unsafe {
+            outw(status + 2, inw(status + 2) | POWER_BUTTON_STATUS);
+        }
+    }
 }

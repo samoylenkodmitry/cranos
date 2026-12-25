@@ -58,6 +58,7 @@ struct State {
     policy: WatchdogPolicy,
     dev: Option<KernelI6300Esb>,
     armed: bool,
+    suspended_armed: bool,
     fired_prev: bool,
     hw_timeout_secs: u32,
     pets: u64,
@@ -69,6 +70,7 @@ impl State {
             policy: WatchdogPolicy::new(0, 0, false),
             dev: None,
             armed: false,
+            suspended_armed: false,
             fired_prev: false,
             hw_timeout_secs: 0,
             pets: 0,
@@ -223,6 +225,39 @@ pub fn pet() {
     {
         pet_i6300esb(&mut io, false);
         st.pets = st.pets.saturating_add(1);
+    }
+}
+
+/// Pauses an unlocked hardware watchdog before entering ACPI S3 sleep so it does not trigger a
+/// spurious reset while the CPU is suspended.
+pub fn suspend_for_s3() {
+    let mut st = STATE.lock();
+    st.suspended_armed = st.armed;
+    if st.armed
+        && let Some(mut io) = st.dev
+    {
+        if disarm_i6300esb(&mut io).is_ok() {
+            st.armed = false;
+        } else {
+            pet_i6300esb(&mut io, false);
+        }
+    }
+}
+
+/// Re-arms and pets the hardware watchdog after ACPI S3 resume if it was armed before sleep.
+pub fn resume_after_s3() {
+    let mut st = STATE.lock();
+    let should_arm = st.suspended_armed || st.armed;
+    st.suspended_armed = false;
+    let secs = st.policy.effective_secs();
+    if should_arm
+        && secs > 0
+        && let Some(mut io) = st.dev
+    {
+        let _ = arm_i6300esb(&mut io, secs);
+        pet_i6300esb(&mut io, true);
+        st.armed = true;
+        st.hw_timeout_secs = secs;
     }
 }
 

@@ -634,6 +634,15 @@ pub fn shutdown() {
     }
 }
 
+/// Re-initializes SATA AHCI controllers after ACPI S3 resume if any were active before sleep.
+pub fn resume_after_s3(pml4_phys: u64) -> usize {
+    let had_ctrls = unsafe { !(*(&raw const AHCI_CTRLS)).is_empty() };
+    if !had_ctrls {
+        return 0;
+    }
+    init(pml4_phys)
+}
+
 pub fn disk_count() -> usize {
     unsafe { (&*(&raw const AHCI_PORTS)).len() }
 }

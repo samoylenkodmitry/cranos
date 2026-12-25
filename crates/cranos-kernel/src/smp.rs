@@ -13,6 +13,7 @@ use crate::idt;
 use crate::kprintln;
 use crate::mem;
 use crate::spare_work;
+use crate::sync::SpinMutex;
 use cranos_runtime::audio::spare_core;
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
@@ -287,6 +288,18 @@ static DONE: DoneCounter = DoneCounter {
 
 static ONLINE_CORES: AtomicUsize = AtomicUsize::new(1);
 static PHYSICAL_CORES: AtomicUsize = AtomicUsize::new(1);
+static SUSPEND_APS: AtomicBool = AtomicBool::new(false);
+static APS_PARKED: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct SavedAp {
+    apic_id: u32,
+    stack_top: u64,
+    tls_base: u64,
+    worker_id: u32,
+}
+
+static AP_BOOT_LIST: SpinMutex<Vec<SavedAp>> = SpinMutex::new(Vec::new());
 
 fn is_smt_secondary_thread() -> bool {
     // 1. CPUID leaf 0xB subleaf 0: SMT level width in EAX[4:0], x2APIC ID in EDX
@@ -350,11 +363,29 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
 
     let mut idle_spins: u32 = 0;
     loop {
+        if SUSPEND_APS.load(Ordering::Acquire) {
+            if let Some(lapic) = current_lapic() {
+                lapic.mask_non_timer_lvts();
+                lapic.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
+            }
+            if primary_slot < MAX_WORKERS {
+                AP_IN_CC6[primary_slot].store(false, Ordering::Release);
+            }
+            unsafe { asm!("wbinvd", options(nomem, nostack)) };
+            APS_PARKED.fetch_add(1, Ordering::SeqCst);
+            loop {
+                unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+            }
+        }
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
             // A core without work does a piece of the spare work or checks memory. It leaves both with the next
             // epoch or for the sound.
-            let is_free = || DISPATCH.epoch.load(Ordering::Acquire) == last_epoch && !cares_for_sound(primary_slot);
+            let is_free = || {
+                !SUSPEND_APS.load(Ordering::Acquire)
+                    && DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
+                    && !cares_for_sound(primary_slot)
+            };
             if spare_work::run(is_free) {
                 idle_spins = 0;
                 continue;
@@ -369,7 +400,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
                 // guarantees an IPI wakeup whenever this AP enters hardware CC6 or `hlt`.
                 AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
-                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
+                if !SUSPEND_APS.load(Ordering::SeqCst)
+                    && DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
                     && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
@@ -388,7 +420,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                         options(nostack, preserves_flags),
                     );
                 }
-                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
+                if !SUSPEND_APS.load(Ordering::Acquire)
+                    && DISPATCH.epoch.load(Ordering::Acquire) == last_epoch
                     && !crate::memory_check::waits_for(primary_slot)
                     && !spare_work::waits()
                     && !cares_for_sound(primary_slot)
@@ -953,6 +986,12 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
                 PRIMARY_APIC_IDS[slot].store(id, Ordering::Release);
                 PHYSICAL_CORES.store(slot + 1, Ordering::Release);
             }
+            AP_BOOT_LIST.lock().push(SavedAp {
+                apic_id: id,
+                stack_top,
+                tls_base,
+                worker_id: slot as u32,
+            });
             ONLINE_CORES.fetch_add(1, Ordering::Release);
             true
         },
@@ -983,6 +1022,150 @@ pub fn online_cores() -> usize {
 
 pub fn physical_cores() -> usize {
     PHYSICAL_CORES.load(Ordering::Acquire).max(1)
+}
+
+/// Returns `true` when any physical AP core is currently reserved outside `parallel_run`
+/// (e.g. GPU-service, Direct-GPU guest, or shared vCPU pool worker).
+pub fn has_reserved_dedicated_aps() -> bool {
+    let phys = physical_cores().min(MAX_WORKERS);
+    (1..phys).any(|slot| DEDICATED_SLOTS[slot].gate.is_reserved())
+}
+
+/// Flushes caches and parks all online pooled AP cores into `cli; hlt` before ACPI S3 sleep.
+/// Fails closed if any dedicated AP slot is still reserved or an AP fails to park in time.
+pub fn suspend_aps() -> Result<usize, &'static str> {
+    if has_reserved_dedicated_aps() {
+        return Err("dedicated AP cores are still reserved");
+    }
+    let expected = physical_cores().saturating_sub(1);
+    if expected == 0 {
+        return Ok(0);
+    }
+    APS_PARKED.store(0, Ordering::SeqCst);
+    SUSPEND_APS.store(true, Ordering::SeqCst);
+    DISPATCH.active_workers.store(0, Ordering::Relaxed);
+    DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
+    for slot in 1..physical_cores().min(MAX_WORKERS) {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id != u32::MAX {
+            wake_ap(apic_id);
+        }
+    }
+    let deadline = cpu::now_nanos().saturating_add(500_000_000);
+    let mut last_nudge = cpu::now_nanos();
+    while APS_PARKED.load(Ordering::Acquire) < expected {
+        let now = cpu::now_nanos();
+        if now >= deadline {
+            SUSPEND_APS.store(false, Ordering::SeqCst);
+            return Err("timed out waiting for AP cores to park before S3");
+        }
+        if now.saturating_sub(last_nudge) >= 5_000_000 {
+            last_nudge = now;
+            for slot in 1..physical_cores().min(MAX_WORKERS) {
+                let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+                if apic_id != u32::MAX {
+                    wake_ap(apic_id);
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    Ok(expected)
+}
+
+/// Restores BSP LAPIC + 250 Hz periodic timer and re-boots every saved AP core via INIT-SIPI-SIPI
+/// after ACPI S3 resume, reusing existing AP stacks and `%fs:` TLS blocks.
+pub fn resume_after_s3(pml4_phys: u64) -> usize {
+    let Some(lapic) = current_lapic() else {
+        return 1;
+    };
+    if !lapic.x2apic {
+        cpu::set_identity_range_cache_attr(pml4_phys, lapic.mmio, 4096, cpu::PAT_UC_BITS);
+    }
+    lapic.enable();
+    lapic.mask_non_timer_lvts();
+
+    let ticks_per_ms = LAPIC_TICKS_PER_MS.load(Ordering::Acquire);
+    let timer_ok = if ticks_per_ms > 0 {
+        lapic.start_periodic_timer_ticks(LAPIC_TIMER_VECTOR, ticks_per_ms.saturating_mul(4));
+        true
+    } else {
+        lapic.finish_periodic_timer_hz(250, None)
+    };
+    LAPIC_TIMER_READY.store(timer_ok, Ordering::Release);
+
+    SUSPEND_APS.store(false, Ordering::SeqCst);
+    APS_PARKED.store(0, Ordering::SeqCst);
+    DONE.count.store(0, Ordering::Relaxed);
+    for slot in &AP_IN_CC6 {
+        slot.store(false, Ordering::Release);
+    }
+
+    let saved = AP_BOOT_LIST.lock().clone();
+    if saved.is_empty() {
+        return 1;
+    }
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            trampoline::BYTES.as_ptr(),
+            TRAMPOLINE_PHYS as *mut u8,
+            trampoline::BYTES.len(),
+        );
+    }
+
+    for ap in &saved {
+        lapic.send_ipi(ap.apic_id, 0x0000_4500);
+    }
+    cpu::busy_wait_us(bringup::INIT_RESET_DELAY_US);
+
+    let mut online = 1usize;
+    let mut phys = 1usize;
+    for ap in &saved {
+        let mailbox = MAILBOX_PHYS as *mut ApMailbox;
+        unsafe {
+            mailbox.write(ApMailbox {
+                pml4_phys,
+                entry_addr: ap_entry as *const () as u64,
+                stack_top: ap.stack_top,
+                worker_id: ap.worker_id,
+                reply: bringup::Reply::new(),
+                tls_base: ap.tls_base,
+            });
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let reply = unsafe { &(*mailbox).reply };
+        for _ in 0..2 {
+            if !reply.pending() {
+                break;
+            }
+            lapic.send_ipi(ap.apic_id, 0x0000_4608);
+            let deadline = cpu::now_nanos() + 20_000_000;
+            while reply.pending() && cpu::now_nanos() < deadline {
+                core::hint::spin_loop();
+            }
+        }
+        match reply.finish() {
+            Some(primary) => {
+                online += 1;
+                if primary {
+                    let slot = ap.worker_id as usize;
+                    if slot < MAX_WORKERS {
+                        PRIMARY_APIC_IDS[slot].store(ap.apic_id, Ordering::Release);
+                    }
+                    phys += 1;
+                }
+            }
+            None => {
+                kprintln!("[smp] S3 resume: AP apic_id={} did not respond to SIPI", ap.apic_id);
+                break;
+            }
+        }
+    }
+    PHYSICAL_CORES.store(phys, Ordering::Release);
+    ONLINE_CORES.store(online, Ordering::Release);
+    kprintln!("[smp] S3 resume: {} logical ({} physical) cores online", online, phys);
+    online
 }
 
 /// Returns how many physical AP cores (`1..phys`) are currently free for dedicated VM execution

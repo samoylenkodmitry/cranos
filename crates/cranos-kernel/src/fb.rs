@@ -1107,6 +1107,25 @@ pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_FB_PTR.store(fb as *mut Framebuffer, Ordering::Release);
 }
 
+/// Re-blits the full host shadow framebuffer to GOP BAR1 VRAM after ACPI S3 resume so the
+/// desktop image reappears immediately even if display VRAM was cleared across sleep.
+pub fn flush_full_shadow_after_resume(pml4_phys: u64) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    let fb_phys = fb.ptr as u64;
+    let fb_bytes = (fb.stride as u64)
+        .saturating_mul(fb.height as u64)
+        .saturating_mul(4);
+    if fb_phys != 0 && fb_bytes > 0 {
+        crate::cpu::set_identity_range_cache_attr(pml4_phys, fb_phys, fb_bytes, crate::cpu::PAT_WC_BITS);
+    }
+    fb.cursor_drawn = false;
+    fb.flush_shadow_rect(0, 0, fb.width, fb.height);
+}
+
 /// The display is black because nobody uses the computer. It shows no pointer then.
 static DARK: AtomicBool = AtomicBool::new(false);
 

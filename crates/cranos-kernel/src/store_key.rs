@@ -135,7 +135,8 @@ pub fn old_system_left() {
 /// A person typed a password.
 pub fn typed(typed: &Typed, key: &lock::Key) {
     let work = KEYS.lock().typed(typed, key, pal::random());
-    spare_work::give(work.into_iter().map(|(number, work)| derive(number, work)).collect());
+    let now = now_nanos();
+    spare_work::give(work.into_iter().map(|(number, work)| derive(number, work, now)).collect());
 }
 
 pub fn checked(right: bool) {
@@ -145,7 +146,7 @@ pub fn checked(right: bool) {
 /// A person typed a new password.
 pub fn typed_new(typed: &Typed, rounds: u32) {
     let (number, work) = KEYS.lock().typed_new(typed, pal::random(), rounds);
-    spare_work::give(vec![derive(number, work)]);
+    spare_work::give(vec![derive(number, work, now_nanos())]);
 }
 
 /// The person ended the change of the password.
@@ -159,7 +160,7 @@ pub fn is_ready() -> bool {
 }
 
 /// One piece of a PBKDF2. Another processor does it, so it never waits for the keys during a write.
-fn derive(number: u64, mut work: Derive) -> Work {
+fn derive(number: u64, mut work: Derive, since: u64) -> Work {
     Work::new(move || {
         if KEYS.try_lock().is_some_and(|keys| !keys.wants(number)) {
             return None;
@@ -168,10 +169,11 @@ fn derive(number: u64, mut work: Derive) -> Work {
         loop {
             if let Some(mut hash) = work.step(200) {
                 KEYS.lock().derived(number, Key::take(&mut hash));
+                kprintln!("[store-key] the password gave a key after {} ms", (now_nanos() - since) / 1_000_000);
                 return None;
             }
             if now_nanos() >= end {
-                return Some(derive(number, work));
+                return Some(derive(number, work, since));
             }
         }
     })

@@ -126,16 +126,17 @@ class Session:
         assert len(requests) >= 2 and waited < SLOW_MS and longest < limit, (pause, requests)
         return value
 
-    def start(self, program, limit=None, during=lambda: None):
+    def start(self, program, limit=None, during=lambda: None, begin=None):
         """Start the program and check its memory. Return its report.
 
         `limit` is the longest allowed pause until its first picture, for a memory from the disk.
-        `during` runs while this memory comes from the disk.
+        `during` runs while this memory comes from the disk. `begin` returns the surface when another
+        action starts the program.
         """
         before = self.report(program)
         self.longest_ms()
         began = time.monotonic()
-        surface = start_entry(self.desktop, list(self.programs).index(program), saved=True)
+        surface = begin() if begin else start_entry(self.desktop, list(self.programs).index(program), saved=True)
 
         def shown():
             window = self.desktop.get("/vm/window")

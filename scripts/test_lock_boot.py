@@ -86,9 +86,24 @@ class Person(Desktop):
             time.sleep(0.1)
 
 
-def set_password(d):
+def lock_page(d):
     d.press(tag="bar:system")
     d.press(tag="menu:lock")
+
+
+def change_password(d, old, new):
+    """An empty `new` removes the password."""
+    lock_page(d)
+    d.press(tag="lock:change" if new else "lock:remove")
+    for text in [old, new, new, new] if new else [old]:
+        d.type(text + "\n")
+        time.sleep(1)
+    d.opened()
+    d.control(tag="lock:change" if new else "lock:set")
+
+
+def set_password(d):
+    lock_page(d)
     d.press(tag="lock:set")
     d.says("lock:title", "Choose a password")
     d.shows_only_the_lock()

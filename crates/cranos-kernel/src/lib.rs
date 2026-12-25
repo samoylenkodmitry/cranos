@@ -222,6 +222,7 @@ mod gpu_driver_sdk;
 mod toolchain;
 mod toolchain_bootstrap;
 mod tools;
+mod trash_retention_policy;
 mod shell_ui;
 mod ui;
 mod ui_kit;

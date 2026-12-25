@@ -13,6 +13,7 @@ pub mod battery;
 pub mod brightness;
 pub mod block_volume;
 pub mod boot_budget;
+pub mod boot_driver_guard;
 pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;

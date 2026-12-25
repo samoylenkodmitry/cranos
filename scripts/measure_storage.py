@@ -200,12 +200,19 @@ def measure(person, test, kind, data):
     person.launcher(entry["label"], f"launcher:container:{person.index(entry)}")
     clicked = time.monotonic()
 
+    last = {}
+
     def ended():
-        reply = d.post("/storage/vfs", {"action": "read", "path": place})
-        return reply["text"] if reply["ok"] and "\nend " in reply["text"] else None
+        last.update(d.post("/storage/vfs", {"action": "read", "path": place}))
+        return last["text"] if last["ok"] and "\nend " in last["text"] else None
 
     try:
-        text = wait_for("result of the program", ended, 240, 0.1)
+        try:
+            text = wait_for("result of the program", ended, 240, 0.1)
+        except AssertionError:
+            person.steps.note(f"the result so far: {last}")
+            person.steps.picture(f"{name} after 240 s")
+            raise
         spent = time.monotonic() - clicked
         rows = [line.split(" ", 1) for line in text.splitlines()]
         for word, rest in rows:
@@ -237,7 +244,7 @@ def run(person, args, chosen, data):
     saved = args.folder / "homes.json"
     results = json.loads(saved.read_text()) if saved.exists() else {"kinds": {}}
     results["stores"] = speeds(person.steps.log_text())  # The log loses its first lines later.
-    for test in TESTS:
+    for test in args.test or TESTS:
         for kind in chosen:
             with person.steps(f"{test}-{kind}"):
                 numbers = measure(person, test, kind, data)
@@ -317,9 +324,10 @@ def used_profile(args, out):
                 f"+mount=results=/vol0/cranos/{NAME}:rw First\n")
 
         def first(person):
-            with person.steps("first-start"):
+            with person.steps("first start of the browser"):
                 measure(person, "page", "folder", "/vol0/cranos")
-            # The end of the emulator is a power cut for the disk. debugfs does not read the journal.
+            assert not person.steps.failed(), "the browser made no profile"
+            # The end of the emulator is a power cut for the disk.
             person.d.client.post_json("/storage/service/stop", {}, timeout=60)
             wait_for("end of the storage service", lambda: person.d.get("/storage/service")["state"] == "stopped", 60)
 
@@ -370,6 +378,7 @@ def main():
         part.add_argument("--profile", type=Path, required=part is linux, help="the used home from the part emulator")
     for part in (linux, machine, qemu):
         part.add_argument("--kind", action="append", metavar="NAME[=OPTIONS]", help="the default is folder and image")
+        part.add_argument("--test", action="append", choices=tuple(TESTS), help="the default is both")
     for part in (machine, only_log, qemu):
         part.add_argument("--folder", type=Path, required=True, help="for the numbers and the pictures")
     args = parser.parse_args()

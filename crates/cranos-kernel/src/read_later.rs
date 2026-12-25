@@ -2,8 +2,8 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::pin::Pin;
+use core::future::{Future, poll_fn};
+use core::pin::{Pin, pin};
 use core::task::Poll;
 
 use cranos_runtime::read_later::{Answers, Parts, Question, Request};
@@ -37,7 +37,42 @@ pub(crate) fn is_reading() -> bool {
 }
 
 /// Runs a reader without a wait for a disk. The reader only reads: it can run many times.
-pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
+pub async fn read_later<T>(reader: impl FnMut() -> T) -> T {
+    run(reader, false).await
+}
+
+/// The same for a look at many disks. A silent disk gives an error to the reader, so the look goes on with
+/// the others. See [`nvme::is_silent`].
+pub async fn look_later<T>(reader: impl FnMut() -> T) -> T {
+    run(reader, true).await
+}
+
+/// Runs looks at the same time. Returns their results in the same order.
+pub async fn all<F: Future>(looks: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut looks: Vec<_> = looks.map(|look| (Box::pin(look), None)).collect();
+    poll_fn(|cx| {
+        for (look, found) in looks.iter_mut().filter(|(_, found)| found.is_none()) {
+            if let Poll::Ready(result) = look.as_mut().poll(cx) {
+                *found = Some(result);
+            }
+        }
+        if looks.iter().all(|(_, found)| found.is_some()) { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    looks.into_iter().filter_map(|(_, found)| found).collect()
+}
+
+/// Ends a read of a disk that gives no answer. The driver keeps its buffer until the disk is done.
+async fn unless_silent<T>(disk: usize, read: impl Future<Output = Result<T, &'static str>>) -> Result<T, &'static str> {
+    let mut read = pin!(read);
+    poll_fn(|cx| match read.as_mut().poll(cx) {
+        Poll::Pending if nvme::is_silent(disk) => Poll::Ready(Err("the disk gives no answer")),
+        result => result,
+    })
+    .await
+}
+
+async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
     let mut restarts = 0;
     let mut writes = crate::fat32::writes();
     // The reader looked at a volume that CranOS writes.
@@ -60,6 +95,9 @@ pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
                     can_change |= crate::fat32::holds(range.disk, range.at..end);
                     let mut data = vec![0; end.saturating_sub(range.at) as usize];
                     let done = match OpenDisk::new(range.disk) {
+                        Ok(mut disk) if skips_silent => {
+                            unless_silent(range.disk, disk.read_later(range.at, &mut data)).await
+                        }
                         Ok(mut disk) => disk.read_later(range.at, &mut data).await,
                         Err(why) => Err(why),
                     };

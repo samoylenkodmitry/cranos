@@ -17,6 +17,7 @@ use crate::mem;
 use crate::nvgpu::{
     self, DEFAULT_VRAM_TOTAL_BYTES, flush_dma_pub, pramin_read, pramin_write, rd32_pub, wr32_pub,
 };
+use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use cranos_runtime::vram_layout::{DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest};
 
@@ -82,6 +83,10 @@ const CMD_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90F1_0106;
 const CMD_KGR_GET_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0A32;
 const CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012B;
 const CMD_PERF_BOOST: u32 = 0x2080_200A;
+const PERF_BOOST_FLAGS_CLEAR: u32 = 1 << 4; // CUDA_YES | CMD_CLEAR
+const PERF_BOOST_FLAGS_MAX: u32 = (1 << 4) | (1 << 6) | 2; // CUDA_YES | CUDA_PRIORITY_HIGH | CMD_BOOST_TO_MAX
+const PERF_BOOST_DURATION_SECS: u32 = 10;
+const PERF_BOOST_REFRESH_NS: u64 = 3_000_000_000;
 const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 const CMD_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0A70;
 const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
@@ -896,7 +901,7 @@ struct GrCtxDesc {
     ro: bool,
 }
 
-pub struct ComputeState {
+struct NativeComputeState {
     bar0: u64,
     mmu: GpuMmu,
     user_dev: u32,
@@ -908,18 +913,31 @@ pub struct ComputeState {
     turing_3d_obj: Option<u32>,
     compute_ch: GpChannel,
     copy_ch: GpChannel,
-    pub kernels: LoadedKernels,
     // Reusable single-kernel QMD + cbuf0 slot in coherent sysmem (1 KiB).
     scratch_qmd_va: u64,
     scratch_qmd_pa: u64,
     // Reusable 16 MiB coherent sysmem staging buffer for DMA uploads/downloads.
-    pub stage_sys_va: u64,
-    pub stage_sys_pa: u64,
-    pub stage_bytes: usize,
+    stage_sys_va: u64,
+    stage_sys_pa: u64,
+    stage_bytes: usize,
     remap_failed: bool,
-    pub(crate) guest_target_va: u64,
     // Cached read-only 2 MiB-huge-page GPU VA mapping of the host physical Model Arena.
     arena_ro_map: Option<(u64, u64, u64)>,
+    // Tracks dynamic P0 compute boost so native GSP stays at cool idle P8 at rest (#415 point 128).
+    boost_active: bool,
+    boost_refresh_ns: u64,
+}
+
+enum ComputeBackend {
+    Native(Box<NativeComputeState>),
+    Shared(Box<SharedCardState>),
+}
+
+pub struct ComputeState {
+    backend: ComputeBackend,
+    pub kernels: LoadedKernels,
+    pub stage_bytes: usize,
+    pub(crate) guest_target_va: u64,
 }
 
 static mut COMPUTE: Option<ComputeState> = None;
@@ -930,40 +948,402 @@ pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -
     f(st)
 }
 
+/// Returns `true` ONLY when the bare-metal native GSP compute/3D engine owns the GPU.
+/// UI/3D/Vulkan/PRAMIN consumers MUST gate on this so they never touch bare-metal registers
+/// while `gpu_service` owns the card.
 pub fn is_compute_ready() -> bool {
-    unsafe { (*core::ptr::addr_of!(COMPUTE)).is_some() }
+    unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref().is_some_and(ComputeState::is_native) }
+}
+
+/// Sets or clears dynamic P0 compute boost on the native GSP driver (`#415` point 128).
+/// Uses a bounded 10 s duration (refreshed every 3 s while computing) and clears explicitly to
+/// idle P8 once the last step finishes. No-op when native compute is inactive or on shared card.
+pub fn set_compute_boost(active: bool) {
+    let Some(st) = (unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() }) else {
+        return;
+    };
+    st.set_perf_boost(active);
+}
+
+/// Returns `true` while dynamic P0 compute boost is asserted on native GSP.
+pub fn is_compute_boost_active() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(|st| matches!(&st.backend, ComputeBackend::Native(n) if n.boost_active))
+    }
+}
+
+/// Queries the live P-state of the native GSP driver (`None` when native compute is inactive).
+pub fn native_pstate() -> Option<u32> {
+    let st = unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref()? };
+    st.is_native().then(|| st.query_pstate())
+}
+
+/// Returns `true` when the shared GPU-service compute worker is open and healthy.
+pub fn is_shared_compute_ready() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(|st| st.is_shared_card() && !st.is_lost())
+    }
+}
+
+/// Returns `true` when a shared compute backend is installed but its worker or service died.
+pub fn is_shared_compute_lost() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(|st| st.is_shared_card() && st.is_lost())
+    }
+}
+
+/// Returns `true` when either native bare-metal compute OR a healthy shared compute worker is
+/// ready for LLM inference.
+pub fn is_llm_compute_ready() -> bool {
+    is_compute_ready() || is_shared_compute_ready()
+}
+
+pub fn is_compute_paused() -> bool {
+    crate::nvgpu_card::is_compute_paused()
+}
+
+/// Pauses new LLM GPU submissions at a batch boundary and waits for active GPU work to drain,
+/// preserving the channel, weights, KV cache, and expert cache (zero replay on resume).
+pub fn pause_compute() -> Result<(), String> {
+    crate::nvgpu_card::set_compute_paused(true);
+    if is_llm_compute_ready()
+        && let Err(err) = with_compute(|st| st.drain_idle(2_000))
+    {
+        crate::nvgpu_card::set_compute_paused(false);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Resumes LLM GPU submissions immediately on the preserved channel and KV state.
+pub fn resume_compute() {
+    crate::nvgpu_card::set_compute_paused(false);
+}
+
+/// Installs an already opened [`SharedCardState`] into the global compute slot (unless native
+/// bare-metal compute took ownership in the meantime).
+pub fn install_shared_compute(shared: SharedCardState) -> bool {
+    if is_compute_ready() {
+        shared.teardown();
+        return false;
+    }
+    if is_shared_compute_ready() || is_shared_compute_lost() {
+        teardown_shared();
+    }
+    let kernels = shared.kernels;
+    let stage_bytes = shared.stage_bytes();
+    unsafe {
+        COMPUTE = Some(ComputeState {
+            backend: ComputeBackend::Shared(Box::new(shared)),
+            kernels,
+            stage_bytes,
+            guest_target_va: 0,
+        });
+    }
+    true
+}
+
+/// Opens a hardware shared compute worker on the running `gpu_service` if native compute is not
+/// active and the service is ready. Rejects `software=true` workers cleanly.
+pub fn try_attach_shared_compute() -> bool {
+    if is_compute_ready() || is_shared_compute_ready() {
+        return true;
+    }
+    if is_shared_compute_lost() {
+        teardown_shared();
+    }
+    if !crate::gpu_bridge::is_card_service_ready()
+        || crate::nvgpu_card::is_shared_card_unsupported()
+    {
+        return false;
+    }
+    match SharedCardState::open_hardware() {
+        Ok(shared) => install_shared_compute(shared),
+        Err(err) => {
+            kprintln!("[nvgpu-card] shared compute attach skipped: {}", err);
+            false
+        }
+    }
+}
+
+/// Ensures any active shared-card weights `ReadWindow` is unmapped before releasing the model arena.
+/// If normal `CardGive` cannot run (e.g. lost worker), tears down the shared compute link first so
+/// the worker is reaped before closing the IOMMU window.
+pub fn release_shared_weights_window() {
+    let need_teardown = unsafe {
+        match (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() {
+            Some(st) => match &mut st.backend {
+                ComputeBackend::Shared(s) => s.ensure_weights_window_closed().is_err(),
+                ComputeBackend::Native(_) => false,
+            },
+            None => false,
+        }
+    };
+    if need_teardown {
+        teardown_shared();
+    }
+}
+
+/// Detaches any installed shared compute backend for non-blocking `CardClose` teardown
+/// (leaving native bare-metal compute untouched). Returns `Some(job)` whenever either a shared
+/// backend was detached or the underlying `CardLink` is not yet closed.
+pub fn begin_teardown_shared() -> Option<SharedCardLeaveJob> {
+    crate::nvgpu_card::set_compute_paused(false);
+    let is_shared = unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(ComputeState::is_shared_card)
+    };
+    if is_shared
+        && let Some(ComputeState { backend: ComputeBackend::Shared(shared), .. }) =
+            unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
+    {
+        return Some(shared.into_leave_job());
+    }
+    if !crate::gpu_bridge::is_card_link_closed() {
+        return Some(SharedCardLeaveJob::start_link_only());
+    }
+    None
+}
+
+/// Tears down only the shared compute backend (leaving native bare-metal compute untouched).
+pub fn teardown_shared() {
+    crate::nvgpu_card::set_compute_paused(false);
+    let is_shared = unsafe {
+        (*core::ptr::addr_of!(COMPUTE))
+            .as_ref()
+            .is_some_and(ComputeState::is_shared_card)
+    };
+    if is_shared
+        && let Some(ComputeState { backend: ComputeBackend::Shared(shared), .. }) =
+            unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() }
+    {
+        shared.teardown();
+    }
 }
 
 impl ComputeState {
     #[inline]
+    pub fn is_native(&self) -> bool {
+        matches!(self.backend, ComputeBackend::Native(_))
+    }
+
+    #[inline]
+    pub fn is_shared_card(&self) -> bool {
+        matches!(self.backend, ComputeBackend::Shared(_))
+    }
+
+    #[inline]
+    pub fn is_lost(&self) -> bool {
+        match &self.backend {
+            ComputeBackend::Native(_) => false,
+            ComputeBackend::Shared(s) => s.is_lost(),
+        }
+    }
+
+    fn native(&self) -> Result<&NativeComputeState, String> {
+        match &self.backend {
+            ComputeBackend::Native(n) => Ok(n),
+            ComputeBackend::Shared(_) => Err(String::from("native bare-metal GPU required")),
+        }
+    }
+
+    fn native_mut(&mut self) -> Result<&mut NativeComputeState, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => Ok(n),
+            ComputeBackend::Shared(_) => Err(String::from("native bare-metal GPU required")),
+        }
+    }
+
+    #[inline]
     pub fn bar0(&self) -> u64 {
-        self.bar0
+        match &self.backend {
+            ComputeBackend::Native(n) => n.bar0,
+            ComputeBackend::Shared(_) => 0,
+        }
     }
 
     #[inline]
     pub fn vram_layout(&self) -> VramLayout {
-        self.mmu.layout
+        match &self.backend {
+            ComputeBackend::Native(n) => n.mmu.layout,
+            ComputeBackend::Shared(_) => panic!("vram_layout requires native bare-metal GPU"),
+        }
     }
 
     pub fn alloc_vram_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
-        self.mmu.valloc_vram(size, align, false, false)
+        match &mut self.backend {
+            ComputeBackend::Native(n) => n.mmu.valloc_vram(size, align, false, false),
+            ComputeBackend::Shared(s) => s.alloc_vram_mapped(size),
+        }
     }
 
     pub fn alloc_vram_zeroed_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
-        self.mmu.valloc_vram(size, align, true, false)
+        match &mut self.backend {
+            ComputeBackend::Native(n) => n.mmu.valloc_vram(size, align, true, false),
+            ComputeBackend::Shared(s) => s.alloc_vram_zeroed_mapped(size),
+        }
+    }
+
+    /// Allocates one reclaimable VRAM slab (returns `(gpu_va, card_id)` where `card_id` is `0` on native).
+    pub fn alloc_vram_slab(&mut self, size: u64, align: u64) -> Result<(u64, u32), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let (va, _) = n.mmu.valloc_vram(size, align, false, false)?;
+                Ok((va, 0))
+            }
+            ComputeBackend::Shared(s) => s.alloc_vram_slab(size),
+        }
+    }
+
+    /// Returns the already-mapped read-only weights GPU VA if present, without issuing any RPC.
+    #[inline]
+    pub fn weights_window_va(&self, phys: u64, cap: u64) -> Option<u64> {
+        match &self.backend {
+            ComputeBackend::Native(n) => n
+                .arena_ro_map
+                .filter(|&(mp, ml, _)| mp == phys && ml >= cap)
+                .map(|(_, _, va)| va),
+            ComputeBackend::Shared(s) => s.weights_window_va(phys, cap),
+        }
+    }
+
+    /// Starts non-blocking VRAM slab allocation (`Ok(Some(..))` immediately on native,
+    /// `Ok(None)` when an async shared-card `CardTake` was queued; poll with [`poll_vram_slab`]).
+    pub fn start_vram_slab(&mut self, size: u64, align: u64) -> Result<Option<(u64, u32)>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let (va, _) = n.mmu.valloc_vram(size, align, false, false)?;
+                Ok(Some((va, 0)))
+            }
+            ComputeBackend::Shared(s) => {
+                s.start_vram_slab(size)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Polls an in-flight shared [`start_vram_slab`] without blocking Core 0.
+    pub fn poll_vram_slab(&mut self) -> Option<Result<(u64, u32), String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_vram_slab(),
+        }
+    }
+
+    /// Starts non-blocking GPU-visible sysmem allocation (`Ok(Some(..))` immediately on native,
+    /// `Ok(None)` when an async shared-card `CardTake(Shared)` was queued; poll with [`poll_sys_buf`]).
+    pub fn start_sys_buf(&mut self, size: u64, align: u64) -> Result<Option<GpuSysBuf>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let sz = align_up(size.max(1), 0x1000);
+                let (va, pa) = n.mmu.valloc_sysmem(sz, align)?;
+                Ok(Some(GpuSysBuf::from_native(va, pa, sz as usize)))
+            }
+            ComputeBackend::Shared(s) => {
+                s.start_sys_buf(size)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Polls an in-flight shared [`start_sys_buf`] without blocking Core 0.
+    pub fn poll_sys_buf(&mut self) -> Option<Result<GpuSysBuf, String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_sys_buf(),
+        }
+    }
+
+    /// Advances one non-blocking VRAM slab allocation (`waiting` tracks an in-flight shared RPC).
+    /// Returns `Ok(Some((va, card_id)))` once allocated, or `Ok(None)` while awaiting reply.
+    pub fn step_vram_slab(
+        &mut self,
+        waiting: &mut bool,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<(u64, u32)>, String> {
+        if *waiting {
+            let Some(res) = self.poll_vram_slab() else {
+                return Ok(None);
+            };
+            *waiting = false;
+            res.map(Some)
+        } else {
+            match self.start_vram_slab(size, align)? {
+                Some(v) => Ok(Some(v)),
+                None => {
+                    *waiting = true;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Advances one non-blocking GPU-visible sysmem allocation (`waiting` tracks an in-flight RPC).
+    /// Returns `Ok(Some(buf))` once allocated, or `Ok(None)` while awaiting reply.
+    pub fn step_sys_buf(
+        &mut self,
+        waiting: &mut bool,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<GpuSysBuf>, String> {
+        if *waiting {
+            let Some(res) = self.poll_sys_buf() else {
+                return Ok(None);
+            };
+            *waiting = false;
+            res.map(Some)
+        } else {
+            match self.start_sys_buf(size, align)? {
+                Some(buf) => Ok(Some(buf)),
+                None => {
+                    *waiting = true;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Returns one shared-card VRAM slab after draining in-flight copy and compute fences.
+    pub fn give_vram_slab(&mut self, card_id: u32) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => Ok(()),
+            ComputeBackend::Shared(s) => s.give_vram_slab(card_id),
+        }
+    }
+
+    /// Allocates GPU-visible coherent sysmem abstracted behind [`GpuSysBuf`] (contiguous on native,
+    /// safe `SharedMemory::enter`-guarded pages on shared GPU service).
+    pub fn alloc_sys_buf(&mut self, size: u64, align: u64) -> Result<GpuSysBuf, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let sz = align_up(size.max(1), 0x1000);
+                let (va, pa) = n.mmu.valloc_sysmem(sz, align)?;
+                Ok(GpuSysBuf::from_native(va, pa, sz as usize))
+            }
+            ComputeBackend::Shared(s) => s.alloc_sys_buf(size),
+        }
     }
 
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     fn alloc_vram_kind_inner(&mut self, size: u64, align: u64, kind: u8, zero: bool) -> Result<(u64, u64), String> {
+        let n = self.native_mut()?;
         let a = align.max(0x1000);
         let sz = align_up(size.max(1), 0x1000);
         let pa = if zero {
-            self.mmu.alloc_vram_zeroed(sz, a)?
+            n.mmu.alloc_vram_zeroed(sz, a)?
         } else {
-            self.mmu.alloc_vram(sz, a)?
+            n.mmu.alloc_vram(sz, a)?
         };
-        let va = self.mmu.alloc_va(sz, a);
-        self.mmu.map_range_kind(va, pa, sz, false, false, false, false, kind)?;
+        let va = n.mmu.alloc_va(sz, a);
+        n.mmu.map_range_kind(va, pa, sz, false, false, false, false, kind)?;
         Ok((va, pa))
     }
 
@@ -983,30 +1363,28 @@ impl ComputeState {
     /// explicit Turing `NV_MMU_VER2_PTE_KIND`.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     pub fn map_vram_fixed_kind(&mut self, phys: u64, size: u64, kind: u8) -> Result<u64, String> {
+        let n = self.native_mut()?;
         let sz = align_up(size.max(1), 0x1000);
-        if !self.mmu.layout.covers_fixed_ui_range(phys, sz) {
+        if !n.mmu.layout.covers_fixed_ui_range(phys, sz) {
             return Err(format!(
                 "map_vram_fixed_kind out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
-                phys, sz, self.mmu.layout.pt_vram_base
+                phys, sz, n.mmu.layout.pt_vram_base
             ));
         }
-        let va = self.mmu.alloc_va(sz, 0x1000);
-        self.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
+        let va = n.mmu.alloc_va(sz, 0x1000);
+        n.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
         Ok(va)
-    }
-
-    pub fn alloc_sysmem_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
-        self.mmu.valloc_sysmem(size, align)
     }
 
     /// Maps an existing fixed UI VRAM range inside `[0 .. layout.pt_vram_base)` without
     /// advancing the LLM model VRAM allocation cursor.
     pub fn map_vram_fixed(&mut self, phys: u64, size: u64, uncached: bool) -> Result<u64, String> {
+        let n = self.native_mut()?;
         let sz = align_up(size.max(1), 0x1000);
-        if !self.mmu.layout.covers_fixed_ui_range(phys, sz) {
+        if !n.mmu.layout.covers_fixed_ui_range(phys, sz) {
             return Err(format!(
                 "map_vram_fixed out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
-                phys, sz, self.mmu.layout.pt_vram_base
+                phys, sz, n.mmu.layout.pt_vram_base
             ));
         }
         let align = if (phys & ((2 << 20) - 1)) == 0 && sz >= (2 << 20) {
@@ -1014,109 +1392,239 @@ impl ComputeState {
         } else {
             0x1000
         };
-        let va = self.mmu.alloc_va(sz, align);
-        self.mmu.map_range(va, phys, sz, false, uncached, false, false)?;
+        let va = n.mmu.alloc_va(sz, align);
+        n.mmu.map_range(va, phys, sz, false, uncached, false, false)?;
         Ok(va)
     }
 
     /// Maps an existing physically contiguous RAM range (e.g. the 2 MiB-aligned GGUF Model Arena)
     /// read-only into GPU 48-bit VA using 2 MiB huge pages for zero-copy CE DMA expert streaming.
     pub fn map_sysmem_existing_ro(&mut self, phys: u64, size: u64) -> Result<u64, String> {
+        let n = self.native_mut()?;
         let align = if (phys & ((2 << 20) - 1)) == 0 && size >= (2 << 20) {
             2 << 20
         } else {
             0x1000
         };
         let sz = align_up(size.max(1), 0x1000);
-        let va = self.mmu.alloc_va(sz, align);
-        self.mmu.map_range(va, phys, sz, true, true, false, true)?;
+        let va = n.mmu.alloc_va(sz, align);
+        n.mmu.map_range(va, phys, sz, true, true, false, true)?;
         Ok(va)
     }
 
-    /// Returns a cached read-only GPU VA mapping covering the full 2 MiB-aligned host Model Arena.
+    /// Returns a cached read-only GPU VA mapping covering the 2 MiB-aligned weights-only range.
     pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
         if phys == 0 || cap == 0 {
             return Ok(0);
         }
-        if let Some((mp, ml, mva)) = self.arena_ro_map
+        let n = match &mut self.backend {
+            ComputeBackend::Native(n) => n,
+            ComputeBackend::Shared(s) => return s.ensure_model_arena_ro(phys, cap),
+        };
+        if let Some((mp, ml, mva)) = n.arena_ro_map
             && mp == phys
             && ml >= cap
         {
             return Ok(mva);
         }
-        let va = self.map_sysmem_existing_ro(phys, cap)?;
-        self.mmu.flush_tlb();
-        self.arena_ro_map = Some((phys, cap, va));
+        let align = if (phys & ((2 << 20) - 1)) == 0 && cap >= (2 << 20) {
+            2 << 20
+        } else {
+            0x1000
+        };
+        let sz = align_up(cap.max(1), 0x1000);
+        let va = n.mmu.alloc_va(sz, align);
+        n.mmu.map_range(va, phys, sz, true, true, false, true)?;
+        n.mmu.flush_tlb();
+        n.arena_ro_map = Some((phys, cap, va));
         Ok(va)
     }
 
+    /// Starts non-blocking read-only model-arena mapping for shared compute (`Ok(None)` while
+    /// `CardTake(Window)` is in flight; `Ok(Some(va))` when immediately ready).
+    pub fn start_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<Option<u64>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => self.ensure_model_arena_ro(phys, cap).map(Some),
+            ComputeBackend::Shared(s) => s.start_model_arena_ro(phys, cap),
+        }
+    }
+
+    /// Polls an in-flight shared `CardTake(Window)` started by [`start_model_arena_ro`].
+    pub fn poll_model_arena_ro(&mut self) -> Option<Result<u64, String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_model_arena_ro(),
+        }
+    }
+
+    /// Advances non-blocking close of any active or pending shared-card weights `ReadWindow`.
+    /// Returns `Ok(true)` once closed (immediately on native).
+    pub fn step_close_weights_window(&mut self) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => Ok(true),
+            ComputeBackend::Shared(s) => s.step_close_weights_window(),
+        }
+    }
+
+    /// Closes any active or pending shared-card weights `ReadWindow` once upload no longer reads host RAM.
+    pub fn close_weights_window(&mut self) {
+        if let ComputeBackend::Shared(s) = &mut self.backend {
+            let _ = s.ensure_weights_window_closed();
+        }
+    }
+
     pub fn flush_tlb(&self) {
-        self.mmu.flush_tlb();
+        if let ComputeBackend::Native(n) = &self.backend {
+            n.mmu.flush_tlb();
+        }
     }
 
     pub fn upload_kernel_blob(&mut self, blob: &NvKernelBlob) -> Result<u64, String> {
-        upload_kernel(&mut self.mmu, blob)
+        match &mut self.backend {
+            ComputeBackend::Native(n) => upload_kernel(&mut n.mmu, blob),
+            ComputeBackend::Shared(s) => s.upload_kernel_blob(blob),
+        }
     }
 
     pub fn zero_vram_range(&mut self, dst_va: u64, len: usize) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
-        let clear_len = len.min(self.stage_bytes);
-        unsafe {
-            core::ptr::write_bytes(self.stage_sys_pa as *mut u8, 0, clear_len);
+        match &mut self.backend {
+            ComputeBackend::Shared(s) => s.zero_vram_range(dst_va, len),
+            ComputeBackend::Native(n) => {
+                let clear_len = len.min(n.stage_bytes);
+                let stage_pa = n.stage_sys_pa;
+                let stage_va = n.stage_sys_va;
+                unsafe {
+                    core::ptr::write_bytes(stage_pa as *mut u8, 0, clear_len);
+                }
+                flush_dma_pub(stage_pa, clear_len);
+                let mut off = 0usize;
+                while off < len {
+                    let chunk = (len - off).min(clear_len);
+                    self.dma_copy_sync(dst_va + off as u64, stage_va, chunk)?;
+                    off += chunk;
+                }
+                Ok(())
+            }
         }
-        flush_dma_pub(self.stage_sys_pa, clear_len);
-        let mut off = 0usize;
-        while off < len {
-            let chunk = (len - off).min(clear_len);
-            self.dma_copy_sync(dst_va + off as u64, self.stage_sys_va, chunk)?;
-            off += chunk;
-        }
-        Ok(())
     }
 
     /// A returning model must never rewind over allocations made by the desktop.
     pub fn model_arena_empty(&self) -> bool {
-        self.mmu.model_vram_mark != 0 && self.mmu.vram_cur == self.mmu.model_vram_mark
+        match &self.backend {
+            ComputeBackend::Native(n) => n.mmu.model_vram_mark != 0 && n.mmu.vram_cur == n.mmu.model_vram_mark,
+            ComputeBackend::Shared(s) => s.model_arena_empty(),
+        }
+    }
+
+    /// Advances non-blocking reclamation of model VRAM and sysmem allocations.
+    /// When `keep_weights_window` is `true`, preserves any already-mapped weights `ReadWindow`.
+    pub fn step_reset_model_arena(&mut self, keep_weights_window: bool) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                if n.mmu.model_vram_mark != 0 {
+                    n.mmu.vram_cur = n.mmu.model_vram_mark;
+                }
+                Ok(true)
+            }
+            ComputeBackend::Shared(s) => s.step_reset_model_arena(keep_weights_window),
+        }
     }
 
     pub fn reset_model_arena(&mut self) {
-        if self.mmu.model_vram_mark != 0 {
-            self.mmu.vram_cur = self.mmu.model_vram_mark;
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                if n.mmu.model_vram_mark != 0 {
+                    n.mmu.vram_cur = n.mmu.model_vram_mark;
+                }
+            }
+            ComputeBackend::Shared(s) => s.reset_model_arena(),
         }
     }
 
     pub fn vram_cursor(&self) -> u64 {
-        self.mmu.vram_cur
+        match &self.backend {
+            ComputeBackend::Native(n) => n.mmu.vram_cur,
+            ComputeBackend::Shared(s) => s.vram_cursor(),
+        }
     }
 
     pub fn restore_vram_cursor(&mut self, mark: u64) {
-        self.mmu.vram_cur = mark;
+        match &mut self.backend {
+            ComputeBackend::Native(n) => n.mmu.vram_cur = mark,
+            ComputeBackend::Shared(s) => s.restore_vram_cursor(mark),
+        }
+    }
+
+    fn sys_cursor(&self) -> usize {
+        match &self.backend {
+            ComputeBackend::Native(_) => 0,
+            ComputeBackend::Shared(s) => s.sys_cursor(),
+        }
+    }
+
+    fn restore_sys_cursor(&mut self, mark: usize) {
+        if let ComputeBackend::Shared(s) = &mut self.backend {
+            s.restore_sys_cursor(mark);
+        }
+    }
+
+    pub fn vram_total_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_total_mib(),
+        }
+    }
+
+    pub fn vram_budget_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_budget_mib(),
+        }
     }
 
     pub fn vram_used_mib(&self) -> u64 {
-        self.mmu
-            .vram_cur
-            .saturating_sub(self.mmu.layout.vram_alloc_base)
-            >> 20
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.vram_cur.saturating_sub(n.mmu.layout.vram_alloc_base) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_used_mib(),
+        }
     }
 
     pub fn vram_free_mib(&self) -> u64 {
-        self.mmu
-            .layout
-            .vram_alloc_limit
-            .saturating_sub(self.mmu.vram_cur)
-            >> 20
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                n.mmu.layout.vram_alloc_limit.saturating_sub(n.mmu.vram_cur) >> 20
+            }
+            ComputeBackend::Shared(s) => s.vram_free_mib(),
+        }
+    }
+
+    pub fn vram_solo_free_mib(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(_) => self.vram_free_mib(),
+            ComputeBackend::Shared(s) => s.vram_solo_free_mib(),
+        }
     }
 
     pub fn dma_copy_sync(&mut self, dst_va: u64, src_va: u64, len: usize) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem_va = self.copy_ch.sem_va;
+        let n = match &mut self.backend {
+            ComputeBackend::Shared(s) => return s.dma_copy_sync(dst_va, src_va, len),
+            ComputeBackend::Native(n) => n,
+        };
+        n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
+        let target = n.copy_ch.sem_seq;
+        let sem_va = n.copy_ch.sem_va;
         let mut pb = Vec::with_capacity(24);
         let mut off = 0usize;
         while off < len {
@@ -1143,17 +1651,21 @@ impl ComputeState {
         // FLUSH_ENABLE(1<<2) | RELEASE_ONE_WORD_SEMAPHORE(1<<3)
         pb.push((1 << 2) | (1 << 3));
 
-        self.copy_ch.submit(self.bar0, &pb);
-        self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_copy")
+        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.wait_sem(n.bar0, target, 4000, "dma_copy")
     }
 
     /// Queues one or more `(dst_va, src_va, len)` copies on `TURING_DMA_COPY_A (0xC5B5)`
-    /// asynchronously (auto-chunked to fit `PUSHBUF_DWORDS`) and returns the release semaphore.
-    pub fn dma_copy_batch_async(&mut self, copies: &[(u64, u64, usize)]) -> u32 {
+    /// asynchronously (auto-chunked to fit pushbuffer slots) and returns the release semaphore.
+    pub fn dma_copy_batch_async(&mut self, copies: &[(u64, u64, usize)]) -> Result<u32, String> {
+        let n = match &mut self.backend {
+            ComputeBackend::Shared(s) => return s.dma_copy_batch_async(copies),
+            ComputeBackend::Native(n) => n,
+        };
         const MAX_PER_SUB: usize = 100; // 100 * 9 + 6 = 906 <= 1024 dwords
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem_va = self.copy_ch.sem_va;
+        n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
+        let target = n.copy_ch.sem_seq;
+        let sem_va = n.copy_ch.sem_va;
         let mut pb = Vec::with_capacity(MAX_PER_SUB * 9 + 8);
         let chunks = if copies.is_empty() { 1 } else { copies.len().div_ceil(MAX_PER_SUB) };
         for ci in 0..chunks {
@@ -1183,10 +1695,10 @@ impl ComputeState {
                 pb.push((1 << 2) | (1 << 3));
             }
             if !pb.is_empty() {
-                self.copy_ch.submit(self.bar0, &pb);
+                n.copy_ch.submit(n.bar0, &pb);
             }
         }
-        target
+        Ok(target)
     }
 
     /// Submits a batch of small `(dst_va, src_va, len)` copies with one trailing semaphore wait.
@@ -1194,51 +1706,81 @@ impl ComputeState {
         if copies.is_empty() {
             return Ok(());
         }
-        let target = self.dma_copy_batch_async(copies);
-        self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_batch")
+        let target = self.dma_copy_batch_async(copies)?;
+        self.wait_copy_sem(target, 4000, "dma_batch")
     }
 
     /// Non-blocking check whether all submitted Copy Engine transfers have finished.
     #[inline]
-    pub fn is_copy_idle(&self) -> bool {
-        self.poll_copy_sem(self.copy_ch.sem_seq)
+    pub fn is_copy_idle(&mut self) -> bool {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let seq = n.copy_ch.sem_seq;
+                self.poll_copy_sem(seq)
+            }
+            ComputeBackend::Shared(s) => s.is_copy_idle(),
+        }
+    }
+
+    /// Waits for all in-flight copy and compute work to drain cleanly.
+    pub fn drain_idle(&mut self, timeout_ms: u64) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let c_seq = n.compute_ch.sem_seq;
+                if c_seq != 0 {
+                    n.compute_ch.wait_sem(n.bar0, c_seq, timeout_ms, "native_compute_drain")?;
+                }
+                let d_seq = n.copy_ch.sem_seq;
+                if d_seq != 0 {
+                    n.copy_ch.wait_sem(n.bar0, d_seq, timeout_ms, "native_copy_drain")?;
+                }
+                Ok(())
+            }
+            ComputeBackend::Shared(s) => s.drain_idle(timeout_ms),
+        }
     }
 
     /// Flushes GPU L2/write pipelines to GDDR6 framebuffer memory for display scanout visibility.
     #[inline]
     pub fn fb_flush(&self) {
-        fb_flush(self.bar0);
+        if let ComputeBackend::Native(n) = &self.backend {
+            fb_flush(n.bar0);
+        }
     }
 
     /// Convert a packed little-endian BGRX surface using the C5B5 copy engine.
     /// Both addresses belong to the driver. No guest memory is mapped for DMA.
     pub fn import_xrgb(&mut self, pixels: &mut [u8], width: u32, height: u32, verify: bool) -> Result<bool, String> {
-        let half = self.stage_bytes / 2;
-        if self.remap_failed || !self.is_copy_idle()
+        if !self.is_copy_idle() {
+            return Ok(false);
+        }
+        let n = self.native_mut()?;
+        let half = n.stage_bytes / 2;
+        if n.remap_failed
             || !(1..=1920).contains(&width) || !(1..=1080).contains(&height)
             || pixels.len() != width as usize * height as usize * 4 || pixels.len() > half
         {
             return Ok(false);
         }
-        let src = self.stage_sys_va;
+        let src = n.stage_sys_va;
         let dst = src + half as u64;
-        let out = (self.stage_sys_pa + half as u64) as *mut u8;
+        let out = (n.stage_sys_pa + half as u64) as *mut u8;
         // The staging area is shared with the model uploader. Never publish
         // bytes left by another use if a transfer completes short.
         unsafe {
-            core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.stage_sys_pa as *mut u8, pixels.len());
+            core::ptr::copy_nonoverlapping(pixels.as_ptr(), n.stage_sys_pa as *mut u8, pixels.len());
             core::ptr::write_bytes(out, 0, pixels.len());
         }
-        flush_dma_pub(self.stage_sys_pa, pixels.len());
+        flush_dma_pub(n.stage_sys_pa, pixels.len());
         flush_dma_pub(out as u64, pixels.len());
 
         // NVC5B5_SET_REMAP_COMPONENTS: four one-byte components in and out.
         // Select Z,Y,X,CONST_A. In remap mode LINE_LENGTH_IN counts pixels.
         let components = (3 << 24) | (3 << 20) | (4 << 12) | (1 << 4) | 2;
         let pitch = width * 4;
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem = self.copy_ch.sem_va;
+        n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
+        let target = n.copy_ch.sem_seq;
+        let sem = n.copy_ch.sem_va;
         let pb = [
             nvm_hdr(4, NVC5B5_SET_REMAP_CONST_A, 3),
             u32::MAX, 0, components,
@@ -1252,16 +1794,16 @@ impl ComputeState {
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             (1 << 2) | (1 << 3),
         ];
-        self.remap_failed = true;
-        self.copy_ch.submit(self.bar0, &pb);
-        self.copy_ch.wait_sem(self.bar0, target, 100, "xrgb")?;
+        n.remap_failed = true;
+        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.wait_sem(n.bar0, target, 100, "xrgb")?;
         fence(Ordering::Acquire);
         let result = unsafe { core::slice::from_raw_parts(out, pixels.len()) };
         if verify && !cranos_runtime::surface::matches_xrgb(pixels, result) {
             return Err("XRGB copy engine readback mismatch".into());
         }
         pixels.copy_from_slice(result);
-        self.remap_failed = false;
+        n.remap_failed = false;
         Ok(true)
     }
 
@@ -1286,9 +1828,10 @@ impl ComputeState {
                 (line_bytes as usize).saturating_mul(line_count as usize),
             );
         }
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem_va = self.copy_ch.sem_va;
+        let n = self.native_mut()?;
+        n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
+        let target = n.copy_ch.sem_seq;
+        let sem_va = n.copy_ch.sem_va;
         // Methods 0x0400..=0x041C are 8 contiguous dwords:
         // OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER, PITCH_IN, PITCH_OUT, LINE_LENGTH_IN, LINE_COUNT.
         let pb = [
@@ -1310,16 +1853,19 @@ impl ComputeState {
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             (1 << 2) | (1 << 3),
         ];
-        self.copy_ch.submit(self.bar0, &pb);
-        self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_2d")
+        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.wait_sem(n.bar0, target, 2000, "dma_copy_2d")
     }
 
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     #[cold]
     pub fn dump_pte(&self, va: u64) -> String {
+        let Ok(n) = self.native() else {
+            return format!("{va:#x}:shared");
+        };
         let rd64 = |pa: u64| {
             let mut b = [0u8; 8];
-            pramin_read(self.bar0, pa, &mut b);
+            pramin_read(n.bar0, pa, &mut b);
             u64::from_le_bytes(b)
         };
         let i0 = ((va >> 47) & 0x3) as u64;
@@ -1327,7 +1873,7 @@ impl ComputeState {
         let i2 = ((va >> 29) & 0x1FF) as u64;
         let i3 = ((va >> 21) & 0xFF) as u64;
         let i4 = ((va >> 12) & 0x1FF) as u64;
-        let p0 = rd64(self.mmu.root.vram_paddr + i0 * 8);
+        let p0 = rd64(n.mmu.root.vram_paddr + i0 * 8);
         if ((p0 >> 1) & 3) != 1 {
             return format!("{va:#x}:L0={p0:#x}");
         }
@@ -1369,9 +1915,10 @@ impl ComputeState {
         if line_bytes == 0 || height == 0 {
             return Ok(());
         }
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem_va = self.copy_ch.sem_va;
+        let n = self.native_mut()?;
+        n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
+        let target = n.copy_ch.sem_seq;
+        let sem_va = n.copy_ch.sem_va;
         let (blk_mthd, pitch_in, pitch_out, layout_bit, tag) = if to_bl {
             (SET_DST_BLOCK_SIZE, pitch_bytes, bl_row_stride_bytes, 1 << 7, "dma_copy_pitch_to_bl")
         } else {
@@ -1410,8 +1957,8 @@ impl ComputeState {
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             (1 << 2) | (1 << 3),
         ]);
-        self.copy_ch.submit(self.bar0, &pb);
-        self.copy_ch.wait_sem(self.bar0, target, 2000, tag)
+        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.wait_sem(n.bar0, target, 2000, tag)
     }
 
     /// Detiles a Turing `1x1x1` GOB (`GOB_HEIGHT_FERMI_8`) block-linear 2D VRAM surface into a
@@ -1446,51 +1993,75 @@ impl ComputeState {
 
     /// Non-blocking poll of an async copy-engine semaphore target.
     #[inline]
-    pub fn poll_copy_sem(&self, target: u32) -> bool {
-        fence(Ordering::Acquire);
-        let cur = unsafe { read_volatile(self.copy_ch.sem_sys_pa as *const u32) };
-        cur.wrapping_sub(target) < 0x8000_0000
+    pub fn poll_copy_sem(&mut self, target: u32) -> bool {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                fence(Ordering::Acquire);
+                let cur = unsafe { read_volatile(n.copy_ch.sem_sys_pa as *const u32) };
+                cur.wrapping_sub(target) < 0x8000_0000
+            }
+            ComputeBackend::Shared(s) => s.poll_copy_sem(target),
+        }
     }
 
     /// Blocks until the given async copy-engine semaphore target has completed.
-    pub fn wait_copy_sem(&self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
-        self.copy_ch.wait_sem(self.bar0, target, timeout_ms, label)
+    pub fn wait_copy_sem(&mut self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => n.copy_ch.wait_sem(n.bar0, target, timeout_ms, label),
+            ComputeBackend::Shared(s) => s.wait_copy_sem(target, timeout_ms, label),
+        }
     }
 
     pub fn upload_bytes_to_vram(&mut self, dst_va: u64, src: &[u8]) -> Result<(), String> {
-        let mut off = 0usize;
-        while off < src.len() {
-            let chunk = (src.len() - off).min(self.stage_bytes);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(off),
-                    self.stage_sys_pa as *mut u8,
-                    chunk,
-                );
+        match &mut self.backend {
+            ComputeBackend::Shared(s) => s.upload_bytes_to_vram(dst_va, src),
+            ComputeBackend::Native(n) => {
+                let stage_bytes = n.stage_bytes;
+                let stage_pa = n.stage_sys_pa;
+                let stage_va = n.stage_sys_va;
+                let mut off = 0usize;
+                while off < src.len() {
+                    let chunk = (src.len() - off).min(stage_bytes);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src.as_ptr().add(off),
+                            stage_pa as *mut u8,
+                            chunk,
+                        );
+                    }
+                    flush_dma_pub(stage_pa, chunk);
+                    self.dma_copy_sync(dst_va + off as u64, stage_va, chunk)?;
+                    off += chunk;
+                }
+                Ok(())
             }
-            flush_dma_pub(self.stage_sys_pa, chunk);
-            self.dma_copy_sync(dst_va + off as u64, self.stage_sys_va, chunk)?;
-            off += chunk;
         }
-        Ok(())
     }
 
     pub fn download_bytes_from_vram(&mut self, src_va: u64, dst: &mut [u8]) -> Result<(), String> {
-        let mut off = 0usize;
-        while off < dst.len() {
-            let chunk = (dst.len() - off).min(self.stage_bytes);
-            self.dma_copy_sync(self.stage_sys_va, src_va + off as u64, chunk)?;
-            fence(Ordering::Acquire);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.stage_sys_pa as *const u8,
-                    dst.as_mut_ptr().add(off),
-                    chunk,
-                );
+        match &mut self.backend {
+            ComputeBackend::Shared(s) => s.download_bytes_from_vram(src_va, dst),
+            ComputeBackend::Native(n) => {
+                let stage_bytes = n.stage_bytes;
+                let stage_pa = n.stage_sys_pa;
+                let stage_va = n.stage_sys_va;
+                let mut off = 0usize;
+                while off < dst.len() {
+                    let chunk = (dst.len() - off).min(stage_bytes);
+                    self.dma_copy_sync(stage_va, src_va + off as u64, chunk)?;
+                    fence(Ordering::Acquire);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            stage_pa as *const u8,
+                            dst.as_mut_ptr().add(off),
+                            chunk,
+                        );
+                    }
+                    off += chunk;
+                }
+                Ok(())
             }
-            off += chunk;
         }
-        Ok(())
     }
 
     /// Launches a single compute kernel synchronously using the reusable scratch QMD slot.
@@ -1502,27 +2073,33 @@ impl ComputeState {
         block_x: u32,
         params: &[u8],
     ) -> Result<(), String> {
-        let qmd_va = self.scratch_qmd_va;
+        let n = match &mut self.backend {
+            ComputeBackend::Shared(s) => {
+                return s.launch_single_sync(kern, prog_va, grid_x, block_x, params);
+            }
+            ComputeBackend::Native(n) => n,
+        };
+        let qmd_va = n.scratch_qmd_va;
         let cbuf_va = qmd_va + 256;
         let mut cbuf = [0u8; 512];
         init_cbuf0_header(&mut cbuf, grid_x, block_x);
         let poff = kern.param_off as usize;
         cbuf[poff..poff + params.len()].copy_from_slice(params);
 
-        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
-        let target = self.compute_ch.sem_seq;
+        n.compute_ch.sem_seq = n.compute_ch.sem_seq.wrapping_add(1);
+        let target = n.compute_ch.sem_seq;
         let mut qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
-        qmd.set_release0(self.compute_ch.sem_va, target);
+        qmd.set_release0(n.compute_ch.sem_va, target);
 
         unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), self.scratch_qmd_pa as *mut u8, 256);
+            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), n.scratch_qmd_pa as *mut u8, 256);
             core::ptr::copy_nonoverlapping(
                 cbuf.as_ptr(),
-                (self.scratch_qmd_pa + 256) as *mut u8,
+                (n.scratch_qmd_pa + 256) as *mut u8,
                 512,
             );
         }
-        flush_dma_pub(self.scratch_qmd_pa, 768);
+        flush_dma_pub(n.scratch_qmd_pa, 768);
 
         let pb = [
             nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
@@ -1532,27 +2109,48 @@ impl ComputeState {
             nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
             0x3,
         ];
-        self.compute_ch.submit(self.bar0, &pb);
-        self.compute_ch.wait_sem(self.bar0, target, 4000, kern.name)
+        n.compute_ch.submit(n.bar0, &pb);
+        n.compute_ch.wait_sem(n.bar0, target, 4000, kern.name)
     }
 
-    /// Submits a pre-built dependent QMD chain starting at `first_qmd_va` and waits for the
-    /// channel semaphore (released by the tail QMD via `set_release0(compute_sem_va(), target)`).
+    /// Returns the GPU VA of the compute channel's completion semaphore without advancing any sequence.
+    pub fn compute_sem_va(&self) -> u64 {
+        match &self.backend {
+            ComputeBackend::Native(n) => n.compute_ch.sem_va,
+            ComputeBackend::Shared(s) => s.compute_sem_va(),
+        }
+    }
+
+    /// Reserves the next compute completion semaphore payload for a pre-built dependent QMD chain.
     pub fn next_compute_sem(&mut self) -> (u64, u32) {
-        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
-        (self.compute_ch.sem_va, self.compute_ch.sem_seq)
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                n.compute_ch.sem_seq = n.compute_ch.sem_seq.wrapping_add(1);
+                (n.compute_ch.sem_va, n.compute_ch.sem_seq)
+            }
+            ComputeBackend::Shared(s) => s.next_compute_sem(),
+        }
     }
 
-    pub fn submit_qmd_chain_async(&mut self, first_qmd_va: u64) {
-        let pb = [
-            nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
-            0x1011,
-            nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
-            (first_qmd_va >> 8) as u32,
-            nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
-            0x3,
-        ];
-        self.compute_ch.submit(self.bar0, &pb);
+    pub fn submit_qmd_chain_async(&mut self, first_qmd_va: u64) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let pb = [
+                    nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+                    0x1011,
+                    nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
+                    (first_qmd_va >> 8) as u32,
+                    nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
+                    0x3,
+                ];
+                n.compute_ch.submit(n.bar0, &pb);
+                Ok(())
+            }
+            ComputeBackend::Shared(s) => {
+                let _ = s.submit_qmd_chain_async(first_qmd_va)?;
+                Ok(())
+            }
+        }
     }
 
     pub fn wait_compute_sem(
@@ -1561,7 +2159,10 @@ impl ComputeState {
         timeout_ms: u64,
         label: &str,
     ) -> Result<(), String> {
-        self.compute_ch.wait_sem(self.bar0, target, timeout_ms, label)
+        match &mut self.backend {
+            ComputeBackend::Native(n) => n.compute_ch.wait_sem(n.bar0, target, timeout_ms, label),
+            ComputeBackend::Shared(s) => s.wait_compute_sem(target, timeout_ms, label),
+        }
     }
 
     pub fn submit_qmd_chain_sync(
@@ -1571,13 +2172,60 @@ impl ComputeState {
         timeout_ms: u64,
         label: &str,
     ) -> Result<(), String> {
-        self.submit_qmd_chain_async(first_qmd_va);
-        self.wait_compute_sem(target, timeout_ms, label)
+        match &mut self.backend {
+            ComputeBackend::Native(_) => {
+                self.submit_qmd_chain_async(first_qmd_va)?;
+                self.wait_compute_sem(target, timeout_ms, label)
+            }
+            ComputeBackend::Shared(s) => s.submit_qmd_chain_sync(first_qmd_va, target, timeout_ms, label),
+        }
+    }
+
+    pub fn debug_va_summary(&self) -> String {
+        match &self.backend {
+            ComputeBackend::Native(_) => String::from("native"),
+            ComputeBackend::Shared(s) => s.debug_va_summary(),
+        }
+    }
+
+    pub fn set_perf_boost(&mut self, active: bool) {
+        let ComputeBackend::Native(n) = &mut self.backend else {
+            return;
+        };
+        let now = cpu::now_nanos();
+        if active {
+            if n.boost_active && now.saturating_sub(n.boost_refresh_ns) < PERF_BOOST_REFRESH_NS {
+                return;
+            }
+            let mut boost_p = [0u8; 8];
+            wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_MAX);
+            wr32_le(&mut boost_p, 4, PERF_BOOST_DURATION_SECS);
+            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            {
+                kprintln!("[nvgpu] warn: PERF_BOOST set failed: {}", e);
+                return;
+            }
+            n.boost_active = true;
+            n.boost_refresh_ns = now;
+        } else if n.boost_active {
+            let mut boost_p = [0u8; 8];
+            wr32_le(&mut boost_p, 0, PERF_BOOST_FLAGS_CLEAR);
+            wr32_le(&mut boost_p, 4, 0);
+            if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_BOOST, &boost_p)
+            {
+                kprintln!("[nvgpu] warn: PERF_BOOST clear failed: {}", e);
+            }
+            n.boost_active = false;
+            n.boost_refresh_ns = 0;
+        }
     }
 
     pub fn query_pstate(&self) -> u32 {
+        let Ok(n) = self.native() else {
+            return 0xFFFF_FFFF;
+        };
         let req = [0u8; 4];
-        match nvgpu::rpc_rm_control(USER_ROOT, self.user_subdev, CMD_PERF_GET_CURRENT_PSTATE, &req)
+        match nvgpu::rpc_rm_control(USER_ROOT, n.user_subdev, CMD_PERF_GET_CURRENT_PSTATE, &req)
         {
             Ok(r) if r.len() >= 4 => rd32_le(&r, 0),
             _ => 0xFFFF_FFFF,
@@ -1878,25 +2526,12 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let u_sub = gen_h(&mut nh);
     nvgpu::rpc_rm_alloc(USER_ROOT, u_dev, u_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
 
-    let pstate_pre = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
+    let pstate_init = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
         .ok()
         .filter(|r| r.len() >= 4)
         .map(|r| rd32_le(&r, 0))
         .unwrap_or(0xFFFF_FFFF);
-
-    // Boost clocks to P0 (CUDA_YES | CUDA_PRIORITY_HIGH | CMD_BOOST_TO_MAX).
-    let mut boost_p = [0u8; 8];
-    wr32_le(&mut boost_p, 0, (1 << 4) | (1 << 6) | 2);
-    wr32_le(&mut boost_p, 4, 0xFFFF_FFFF);
-    if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_BOOST, &boost_p) {
-        kprintln!("[nvgpu] warn: PERF_BOOST failed: {}", e);
-    }
-    let pstate_post = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
-        .ok()
-        .filter(|r| r.len() >= 4)
-        .map(|r| rd32_le(&r, 0))
-        .unwrap_or(0xFFFF_FFFF);
-    kprintln!("[nvgpu] PERF_BOOST pstate: {:#x} -> {:#x}", pstate_pre, pstate_post);
+    kprintln!("[nvgpu] initial idle pstate: {:#x} (dynamic P0 boost armed on compute)", pstate_init);
 
     let mut vas_p = [0u8; 48];
     wr32_le(&mut vas_p, 4, 1 << 3); // IS_EXTERNALLY_OWNED (matches nouveau r535_mmu_vaspace_new)
@@ -2169,86 +2804,102 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         .saturating_sub(mmu.vram_cur)
         >> 20;
     let note = format!(
-        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=12",
+        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x} free_vram={}MiB kernels=12",
         compute_ch.token,
         compute_ch.gp_get(bar0),
         copy_ch.token,
         copy_ch.gp_get(bar0),
-        pstate_pre,
-        pstate_post,
+        pstate_init,
         free_mib,
     );
     kprintln!("[nvgpu] {}", note);
 
+    teardown_shared();
     unsafe {
         COMPUTE = Some(ComputeState {
-            bar0,
-            mmu,
-            user_dev: u_dev,
-            user_subdev: u_sub,
-            user_vas: u_vas,
-            priv_gr_ch: p_ch,
-            user_gr_ch,
-            next_rm_handle: nh,
-            turing_3d_obj: None,
-            compute_ch,
-            copy_ch,
+            backend: ComputeBackend::Native(Box::new(NativeComputeState {
+                bar0,
+                mmu,
+                user_dev: u_dev,
+                user_subdev: u_sub,
+                user_vas: u_vas,
+                priv_gr_ch: p_ch,
+                user_gr_ch,
+                next_rm_handle: nh,
+                turing_3d_obj: None,
+                compute_ch,
+                copy_ch,
+                scratch_qmd_va,
+                scratch_qmd_pa,
+                stage_sys_va,
+                stage_sys_pa,
+                stage_bytes,
+                remap_failed: false,
+                arena_ro_map: None,
+                boost_active: false,
+                boost_refresh_ns: 0,
+            })),
             kernels,
-            scratch_qmd_va,
-            scratch_qmd_pa,
-            stage_sys_va,
-            stage_sys_pa,
             stage_bytes,
-            remap_failed: false,
             guest_target_va,
-            arena_ro_map: None,
         });
     }
     Ok(note)
 }
 
 pub fn teardown() {
+    crate::nvgpu_card::set_compute_paused(false);
     if let Some(st) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() } {
-        unset_page_dir(USER_ROOT, st.user_dev, st.user_vas);
-        let _ = nvgpu::rpc_free_client(USER_ROOT);
-        let _ = nvgpu::rpc_free_client(PRIV_ROOT);
+        match st.backend {
+            ComputeBackend::Native(n) => {
+                unset_page_dir(USER_ROOT, n.user_dev, n.user_vas);
+                let _ = nvgpu::rpc_free_client(USER_ROOT);
+                let _ = nvgpu::rpc_free_client(PRIV_ROOT);
+            }
+            ComputeBackend::Shared(s) => s.teardown(),
+        }
     }
 }
 
 impl ComputeState {
     /// Ensures `TURING_A` (`0xC597`) is allocated on the user GR channel and bound on subchannel `0`.
     pub fn ensure_turing_3d(&mut self) -> Result<(u32, bool), String> {
-        if let Some(existing) = self.turing_3d_obj {
-            return Ok((existing, false));
-        }
-        let mut golden_primed = false;
-        let h_user = gen_h(&mut self.next_rm_handle);
-        let obj = match nvgpu::rpc_rm_alloc(USER_ROOT, self.user_gr_ch, h_user, TURING_A, &[]) {
-            Ok(()) => h_user,
-            Err(first_err) => {
-                let h_priv = gen_h(&mut self.next_rm_handle);
-                nvgpu::rpc_rm_alloc(PRIV_ROOT, self.priv_gr_ch, h_priv, TURING_A, &[])
-                    .map_err(|pe| {
-                        format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
-                    })?;
-                golden_primed = true;
-                let h_retry = gen_h(&mut self.next_rm_handle);
-                nvgpu::rpc_rm_alloc(USER_ROOT, self.user_gr_ch, h_retry, TURING_A, &[])
-                    .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
-                h_retry
+        let (obj, golden_primed) = {
+            let n = self.native_mut()?;
+            if let Some(existing) = n.turing_3d_obj {
+                return Ok((existing, false));
             }
+            let mut golden_primed = false;
+            let h_user = gen_h(&mut n.next_rm_handle);
+            let obj = match nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_user, TURING_A, &[]) {
+                Ok(()) => h_user,
+                Err(first_err) => {
+                    let h_priv = gen_h(&mut n.next_rm_handle);
+                    nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, TURING_A, &[])
+                        .map_err(|pe| {
+                            format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
+                        })?;
+                    golden_primed = true;
+                    let h_retry = gen_h(&mut n.next_rm_handle);
+                    nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, TURING_A, &[])
+                        .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
+                    h_retry
+                }
+            };
+            (obj, golden_primed)
         };
         let bind_pb = [nvm_hdr(0, 0x0000, 1), TURING_A];
         self.submit_gr_sync(&bind_pb, 1000, "turing_3d_bind")?;
-        self.turing_3d_obj = Some(obj);
+        self.native_mut()?.turing_3d_obj = Some(obj);
         Ok((obj, golden_primed))
     }
 
     /// Submits raw pushbuffer words on the GR channel followed by a 64-bit WFI semaphore release.
-    fn release_gr_sem(&mut self) -> u32 {
-        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
-        let seq = self.compute_ch.sem_seq;
-        let c_sem = self.compute_ch.sem_va;
+    fn release_gr_sem(&mut self) -> Result<u32, String> {
+        let n = self.native_mut()?;
+        n.compute_ch.sem_seq = n.compute_ch.sem_seq.wrapping_add(1);
+        let seq = n.compute_ch.sem_seq;
+        let c_sem = n.compute_ch.sem_va;
         let tail = [
             nvm_hdr(0, NVC46F_SEM_ADDR_LO, 5),
             c_sem as u32,
@@ -2259,8 +2910,8 @@ impl ComputeState {
             nvm_hdr(0, NVC46F_NON_STALL_INTERRUPT, 1),
             0,
         ];
-        self.compute_ch.submit(self.bar0, &tail);
-        seq
+        n.compute_ch.submit(n.bar0, &tail);
+        Ok(seq)
     }
 
     pub fn submit_gr_sync(
@@ -2291,17 +2942,22 @@ impl ComputeState {
                 }
                 end = next;
             }
-            self.compute_ch.submit(self.bar0, &methods[off..end]);
+            {
+                let n = self.native_mut()?;
+                n.compute_ch.submit(n.bar0, &methods[off..end]);
+            }
             off = end;
             submitted_slots += 1;
             if submitted_slots >= (PUSHBUF_SLOTS / 2) && off < methods.len() {
-                let mid = self.release_gr_sem();
-                self.compute_ch.wait_sem(self.bar0, mid, timeout_ms, label)?;
+                let mid = self.release_gr_sem()?;
+                let n = self.native_mut()?;
+                n.compute_ch.wait_sem(n.bar0, mid, timeout_ms, label)?;
                 submitted_slots = 0;
             }
         }
-        let seq = self.release_gr_sem();
-        self.compute_ch.wait_sem(self.bar0, seq, timeout_ms, label)?;
+        let seq = self.release_gr_sem()?;
+        let n = self.native_mut()?;
+        n.compute_ch.wait_sem(n.bar0, seq, timeout_ms, label)?;
         Ok(seq)
     }
 }
@@ -2316,6 +2972,7 @@ pub fn probe_turing_3d() -> Result<String, String> {
     with_compute(|st| {
         let (obj, golden_primed) = st.ensure_turing_3d()?;
         let seq = st.submit_gr_sync(&[], 1000, "turing_3d_init")?;
+        let gp_get = st.native()?.compute_ch.gp_get(st.bar0());
         kprintln!(
             "[nvgpu] TURING_A (0xC597) 3D engine ready on subch 0 (obj={:#x}, golden_primed={}, sem={})",
             obj,
@@ -2327,57 +2984,67 @@ pub fn probe_turing_3d() -> Result<String, String> {
             obj,
             golden_primed,
             seq,
-            st.compute_ch.gp_get(st.bar0)
+            gp_get
         ))
     })
 }
 
-/// Runs bare-metal DMA Copy, `vec_add`, dependent QMD chain, and 256 MiB GDDR6 bandwidth benchmarks.
+/// Runs DMA Copy, `vec_add`, dependent QMD chain, and 256 MiB GDDR6 bandwidth benchmarks
+/// on either native bare-metal compute or the shared GPU-service compute worker.
 pub fn run_bench() -> Result<String, String> {
+    if !is_llm_compute_ready() {
+        let _ = try_attach_shared_compute();
+    }
     with_compute(|st| {
-        let saved_vram = st.mmu.vram_cur;
+        let saved_vram = st.vram_cursor();
+        let saved_sys = st.sys_cursor();
+        st.set_perf_boost(true);
         let res = run_bench_inner(st);
-        st.mmu.vram_cur = saved_vram;
+        st.set_perf_boost(false);
+        st.restore_vram_cursor(saved_vram);
+        st.restore_sys_cursor(saved_sys);
         res
     })
 }
 
 fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
-    // 1. DMA Copy Engine 16 MiB H2D + D2H round-trip + bandwidth.
-    let dma_sz = st.stage_bytes;
+    // 1. DMA Copy Engine H2D + D2H round-trip + bandwidth.
+    let dma_sz = st.stage_bytes.min(16 << 20);
     let (v_buf, _) = st.alloc_vram_mapped(dma_sz as u64, 2 << 20)?;
+    let dma_sys = st.alloc_sys_buf(dma_sz as u64, 4096)?;
     st.flush_tlb();
-    let stage_u32 = unsafe {
-        core::slice::from_raw_parts_mut(st.stage_sys_pa as *mut u32, dma_sz / 4)
-    };
-    for (i, slot) in stage_u32.iter_mut().enumerate() {
+    let mut pattern = vec![0u32; dma_sz / 4];
+    for (i, slot) in pattern.iter_mut().enumerate() {
         *slot = (i as u32).wrapping_mul(2654435761) ^ 0xA55A_5AA5;
     }
-    flush_dma_pub(st.stage_sys_pa, dma_sz);
+    let pat_bytes = unsafe { core::slice::from_raw_parts(pattern.as_ptr() as *const u8, dma_sz) };
+    dma_sys.write_bytes(0, pat_bytes)?;
+    dma_sys.flush(0, dma_sz);
 
     let t0 = cpu::now_nanos();
     for _ in 0..8 {
-        st.dma_copy_sync(v_buf, st.stage_sys_va, dma_sz)?;
+        st.dma_copy_sync(v_buf, dma_sys.gpu_va(), dma_sz)?;
     }
     let dt_h2d_ns = (cpu::now_nanos() - t0).max(1);
     let h2d_gbs_x10 = ((dma_sz as u128 * 8 * 10) / dt_h2d_ns as u128) as u64;
 
-    stage_u32.fill(0);
-    flush_dma_pub(st.stage_sys_pa, dma_sz);
+    dma_sys.zero(0, dma_sz)?;
+    dma_sys.flush(0, dma_sz);
     let t1 = cpu::now_nanos();
     for _ in 0..8 {
-        st.dma_copy_sync(st.stage_sys_va, v_buf, dma_sz)?;
+        st.dma_copy_sync(dma_sys.gpu_va(), v_buf, dma_sz)?;
     }
     let dt_d2h_ns = (cpu::now_nanos() - t1).max(1);
     let d2h_gbs_x10 = ((dma_sz as u128 * 8 * 10) / dt_d2h_ns as u128) as u64;
 
-    fence(Ordering::Acquire);
-    for i in (0..stage_u32.len()).step_by(257) {
-        let expect = (i as u32).wrapping_mul(2654435761) ^ 0xA55A_5AA5;
-        if stage_u32[i] != expect {
+    let mut back = vec![0u32; dma_sz / 4];
+    let back_bytes = unsafe { core::slice::from_raw_parts_mut(back.as_mut_ptr() as *mut u8, dma_sz) };
+    dma_sys.read_bytes(0, back_bytes)?;
+    for i in (0..back.len()).step_by(257) {
+        if back[i] != pattern[i] {
             return Err(format!(
                 "DMA verify mismatch at {}: got {:#x} want {:#x}",
-                i, stage_u32[i], expect
+                i, back[i], pattern[i]
             ));
         }
     }
@@ -2425,7 +3092,8 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     }
 
     // 3. Dependent QMD chain smoke test: c = a + b, then a = c + b (= a + 2*b) in ONE launch!
-    let (chain_va, chain_pa) = st.alloc_sysmem_mapped(4096, 4096)?;
+    let chain_sys = st.alloc_sys_buf(4096, 4096)?;
+    let chain_va = chain_sys.gpu_va();
     st.flush_tlb();
     let (sem_va, target) = st.next_compute_sem();
     let q0_va = chain_va;
@@ -2448,13 +3116,11 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     q0.set_dependent(q1_va);
     let mut q1 = QmdV203::build_kernel(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, c1_va, (n / 128) as u32, 128);
     q1.set_release0(sem_va, target);
-    unsafe {
-        core::ptr::copy_nonoverlapping(q0.bytes.as_ptr(), chain_pa as *mut u8, 256);
-        core::ptr::copy_nonoverlapping(cb0.as_ptr(), (chain_pa + 256) as *mut u8, 512);
-        core::ptr::copy_nonoverlapping(q1.bytes.as_ptr(), (chain_pa + 768) as *mut u8, 256);
-        core::ptr::copy_nonoverlapping(cb1.as_ptr(), (chain_pa + 1024) as *mut u8, 512);
-    }
-    flush_dma_pub(chain_pa, 1536);
+    chain_sys.write_bytes(0, &q0.bytes)?;
+    chain_sys.write_bytes(256, &cb0)?;
+    chain_sys.write_bytes(768, &q1.bytes)?;
+    chain_sys.write_bytes(1024, &cb1)?;
+    chain_sys.flush(0, 1536);
     st.submit_qmd_chain_sync(q0_va, target, 4000, "qmd_chain2")?;
     st.download_bytes_from_vram(va_a, unsafe {
         core::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, nbytes)
@@ -2535,7 +3201,7 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
     // 6. Chained 16-QMD matvec_q8_0_dp4a in VRAM (zero per-launch sync overhead).
     let mc_stride = 768usize;
     let mc_bytes = (iters as usize) * mc_stride;
-    let (mc_sys_va, mc_sys_pa) = st.alloc_sysmem_mapped(mc_bytes as u64, 4096)?;
+    let mc_sys = st.alloc_sys_buf(mc_bytes as u64, 4096)?;
     let (mc_vram_va, _) = st.alloc_vram_mapped(mc_bytes as u64, 4096)?;
     st.flush_tlb();
     let (mc_sem_va, mc_target) = st.next_compute_sem();
@@ -2552,21 +3218,21 @@ fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
         } else {
             q.set_release0(mc_sem_va, mc_target);
         }
-        unsafe {
-            core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), (mc_sys_pa + (k * mc_stride) as u64) as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(cb.as_ptr(), (mc_sys_pa + (k * mc_stride + 256) as u64) as *mut u8, 512);
-        }
+        mc_sys.write_bytes(k * mc_stride, &q.bytes)?;
+        mc_sys.write_bytes(k * mc_stride + 256, &cb)?;
     }
-    flush_dma_pub(mc_sys_pa, mc_bytes);
-    st.dma_copy_sync(mc_vram_va, mc_sys_va, mc_bytes)?;
+    mc_sys.flush(0, mc_bytes);
+    st.dma_copy_sync(mc_vram_va, mc_sys.gpu_va(), mc_bytes)?;
     let tmc = cpu::now_nanos();
     st.submit_qmd_chain_sync(mc_vram_va, mc_target, 4000, "matvec_chain16")?;
     let dt_mc_ns = (cpu::now_nanos() - tmc).max(1);
     let mc_gbs_x10 = (mv_bytes * iters as u128 * 10 / dt_mc_ns as u128) as u64;
     let pstate_now = st.query_pstate();
+    let mode = if st.is_shared_card() { "shared" } else { "native" };
 
     let summary = format!(
-        "dma_h2d={}.{}GB/s dma_d2h={}.{}GB/s vec_add=ok(262144) qmd_chain=ok bw_read={}.{}GB/s matvec_dp4a={}.{}GB/s matvec_chain16={}.{}GB/s pstate={:#x} temp={}C",
+        "mode={} dma_h2d={}.{}GB/s dma_d2h={}.{}GB/s vec_add=ok(262144) qmd_chain=ok bw_read={}.{}GB/s matvec_dp4a={}.{}GB/s matvec_chain16={}.{}GB/s pstate={:#x} temp={}C",
+        mode,
         h2d_gbs_x10 / 10,
         h2d_gbs_x10 % 10,
         d2h_gbs_x10 / 10,

@@ -33,6 +33,7 @@ use cranos_runtime::vr_presentation::StreamPreferences;
 
 use crate::ext4::DiscoveredContainerImage;
 use crate::guest_volume::discover_all_homes;
+use crate::read_later::look_later;
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, kprintln, live_window, nvme, vr_host};
 
@@ -268,6 +269,7 @@ where
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
     crate::keyboard::apply();
+    crate::prepare::look_again();
     Ok(saved)
 }
 
@@ -451,12 +453,13 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
         Some(idx) if idx >= next.len() => return Err("container index out of range".into()),
         Some(idx) => {
             cranos_runtime::linux_app::replace_entry(&mut next, idx, entry);
-            // Focus and file delivery find the running guest by its index. Only the display label
-            // can change while a guest uses the row. A new home also changes the other rows of the
-            // group.
+            // Focus and file delivery find the running guest by its index. Only the display label and
+            // the switch for the memory can change while a guest uses the row, see
+            // [`live_window::keeps_memory`]. A new home also changes the other rows of the group.
             for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
                 let mut old = old.clone();
                 old.label.clone_from(&new.label);
+                old.keep_memory = new.keep_memory;
                 if old != *new && live_window::is_in_use(i) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",
@@ -464,7 +467,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
                 }
             }
         }
-        None => next.push(entry),
+        None => cranos_runtime::linux_app::add_entry(&mut next, entry),
     }
     let next = live_window::save_catalog_edit(next, None)?;
     if let Some(index) = index {
@@ -481,11 +484,21 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
 /// Records a package install. A new entry goes to `/esp/EFI/cranos/LINUX.CFG` and the live catalog.
 pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> {
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    let (image, program) = (String::from(entry.image()), String::from(entry.program()));
     let result = register_install(&mut next, entry);
     if matches!(result, InstalledEntry::Added(_)) {
         live_window::save_catalog_edit(next, None)?;
     }
+    note_installed(&image, &program);
     Ok(result)
+}
+
+/// The person wants this program, so CranOS can start it before the first click.
+fn note_installed(image: &str, program: &str) {
+    let catalog = live_window::catalog();
+    if let Some(entry) = catalog.iter().find(|entry| entry.image() == image && entry.program() == program) {
+        crate::prepare::note_installed(entry);
+    }
 }
 
 /// Records a package installed into an existing container, promoting an unshared container to
@@ -519,6 +532,7 @@ pub fn register_installed_in_container(
         })?;
         crate::app_registry::refresh();
     }
+    note_installed(&target.image, program);
     Ok(added)
 }
 
@@ -539,9 +553,17 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn status_json() -> String {
+/// The answer to `GET /config` and to each change of the settings.
+pub async fn status_reply() -> Result<String, String> {
+    Ok(format!("{}\n", status_json().await))
+}
+
+async fn status_json() -> String {
+    // A silent disk gives no homes and no images. The desktop goes on during the looks.
+    let sizes = fat32::sizes_later().await;
+    let images = look_later(ext4::discover_container_images).await;
+    let storage = look_later(|| storage_snapshot(images.clone(), sizes.clone())).await;
     let cfg = snapshot();
-    let storage = storage_snapshot(ext4::discover_container_images(), fat32::sizes());
     let catalog = live_window::catalog();
 
     let disks_json: Vec<serde_json::Value> = storage
@@ -623,6 +645,7 @@ pub fn status_json() -> String {
                 "vfs_ro": entry.vfs_ro,
                 "allow_grants": entry.allow_grants,
                 "clipboard_policy": entry.clipboard_policy.as_str(),
+                "keep_memory": entry.keep_memory,
                 "share_group": entry.share_group,
                 "mounts": entry.mounts.iter().map(|m| serde_json::json!({
                     "alias": m.alias,
@@ -747,7 +770,7 @@ pub fn status_json() -> String {
 }
 
 /// Applies a validated JSON update to `/esp/CRANCFG.DAT` and syncs live VR runtime state.
-pub fn apply_json_patch(body: &str) -> Result<String, String> {
+pub fn apply_json_patch(body: &str) -> Result<(), String> {
     let val: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
     let obj = val
@@ -882,12 +905,12 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         cfg.vr.validate()
     })?;
 
-    Ok(status_json())
+    Ok(())
 }
 
 /// Applies `POST /config/containers` (`{"action":"upsert"|"remove", ...}`) directly to
-/// `/esp/EFI/cranos/LINUX.CFG` with live reload and returns updated `status_json()`.
-pub fn apply_container_json(body: &str) -> Result<String, String> {
+/// `/esp/EFI/cranos/LINUX.CFG` with live reload.
+pub fn apply_container_json(body: &str) -> Result<(), String> {
     let val: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
     let obj = val
@@ -905,7 +928,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| String::from("missing numeric 'index'"))? as usize;
             remove_container_entry(idx)?;
-            Ok(status_json())
+            Ok(())
         }
         "upsert" => {
             let index = match obj.get("index") {
@@ -1056,6 +1079,10 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 None => existing.as_ref().map_or(0, |e| e.vcpus),
                 Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
             };
+            let keep_memory = match obj.get("keep_memory") {
+                Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
+                None => existing.as_ref().is_none_or(|e| e.keep_memory),
+            };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
@@ -1078,11 +1105,11 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
-            .map(|e| e.with_clipboard_policy(clipboard_policy))
+            .map(|e| e.with_clipboard_policy(clipboard_policy).with_keep_memory(keep_memory))
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;
-            Ok(status_json())
+            Ok(())
         }
         other => Err(format!("unknown container action: {other}")),
     }

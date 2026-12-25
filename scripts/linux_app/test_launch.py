@@ -589,6 +589,74 @@ sys.exit(4)
                 check("9999999", 1, 0)
 
 
+class PreparedFolderTests(unittest.TestCase):
+    """An image brings a folder of the home. The start script lays the changes of each home on top of it."""
+
+    def start(self, *, folder=True, mounts=True):
+        """Runs the part of the start script. Returns its exit status, the mount and the Wine folder."""
+        source = (HERE / "launch.sh").read_text()
+        part = source[source.index("if [[ -d /mnt/prefix && "):source.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")]
+        # The test folder itself can lie in /tmp.
+        part = re.sub("/(mnt|tmp)/", lambda found: f"{self.root}{found[0]}", part)
+        result = subprocess.run(["bash", "-c", "\n".join((
+            "set -euo pipefail; chown() { :; }; has_fs() { :; }",
+            f"mount() {{ printf 'mount %s\\n' \"$*\"; return {int(not mounts)}; }}",
+            f"vfs_base={self.root}/vfs CRANOS_DIR_HOME={int(folder)} CRANOS_HOME={int(not folder)}",
+            part, "echo wine ${WINEPREFIX:-}"))],
+            text=True, capture_output=True, env={"PATH": "/usr/bin:/bin"}, timeout=5)
+        lines = dict(line.partition(" ")[::2] for line in result.stdout.replace(f"{self.root}/", "").splitlines())
+        return result.returncode, lines.get("mount", ""), lines.get("wine")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.home = self.root / "vfs/home"
+        for name in ("mnt/prefix", "tmp/volume", "vfs/home"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "tmp/home").symlink_to(self.home)
+        self.version = self.root / "mnt/prefix/.update-timestamp"
+        self.version.write_text("1\n")
+
+    def test_a_folder_home_holds_the_changes_itself(self):
+        status, mount, wine = self.start()
+        self.assertEqual((status, wine), (0, "tmp/home/prefix"))
+        self.assertIn("upperdir=vfs/home/prefix,workdir=vfs/home/.cran-overlay-work overlay tmp/home/prefix", mount)
+        self.assertIn("upperdir=tmp/volume/changes,workdir=tmp/volume/overlay-work", self.start(folder=False)[1])
+
+    def test_a_home_keeps_the_version_of_its_registry(self):
+        self.start()
+        self.assertFalse((self.home / "prefix/.update-timestamp").exists())
+        self.version.write_text("2\n")
+        self.start()
+        # Wine sees an old version, renews the registry and writes the new version.
+        self.assertEqual((self.home / "prefix/.update-timestamp").read_text(), "1\n")
+        (self.home / "prefix/.update-timestamp").write_text("2\n")
+        self.version.write_text("3\n")
+        self.start()
+        self.assertEqual((self.home / "prefix/.update-timestamp").read_text(), "2\n")
+
+    def test_a_home_with_another_place_for_the_folder_keeps_it(self):
+        (self.home / ".wine").mkdir()
+        self.assertEqual(self.start(), (0, "", ""))
+        (self.home / ".wine").rmdir()
+        (self.root / "other").mkdir()
+        (self.home / "prefix").symlink_to(self.root / "other")
+        self.assertEqual(self.start(), (0, "", "tmp/home/prefix"))
+        self.assertEqual(list((self.root / "other").iterdir()), [])
+
+    def test_a_program_starts_when_the_volume_refuses_the_layer(self):
+        self.assertEqual(self.start(mounts=False)[::2], (0, "tmp/home/prefix"))
+        self.assertFalse((self.home / ".cran-overlay-work").exists())
+        self.assertEqual(self.start(folder=False, mounts=False)[0], 75)
+
+    def test_an_image_without_the_folder_changes_nothing(self):
+        self.version.unlink()
+        (self.root / "mnt/prefix").rmdir()
+        self.assertEqual(self.start(), (0, "", ""))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+
 class X11BridgeSignalTests(unittest.TestCase):
     def test_a_memory_copy_from_before_the_display_keeps_the_bridge(self):
         with tempfile.TemporaryDirectory(prefix="cranos-x11-") as directory:
@@ -2221,6 +2289,13 @@ class CranosInitParityTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._td.cleanup()
 
+    def test_session_child_signals(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            (Path(td) / "apps").mkdir()
+            (Path(td) / "apps/probe.sh").touch()
+            result = subprocess.run([str(self._bin), "--test-child-signals", td], timeout=5)
+            self.assertEqual(result.returncode, 0, (Path(td) / "output").read_text())
+
     def test_self_tests_and_linux_fortify_production_build(self) -> None:
         res = subprocess.run([str(self._bin), "--self-test"], check=True, text=True, capture_output=True)
         self.assertIn("TEST_CRANOS_INIT_SELF_OK", res.stdout)
@@ -2310,8 +2385,6 @@ class CranosInitParityTests(unittest.TestCase):
                 ("base", {}),
                 ("shared", {}),
                 ("pkgbuilder", {}),
-                ("wine", {}),
-                ("steam", {}),
                 ("app_a", {"CRANOS_HOME": "1"}),
                 ("app_a", {"CRANOS_AUDIO": "1"}),
                 ("app_a", {"CRANOS_VR_PORT": "9950"}),
@@ -2333,6 +2406,12 @@ class CranosInitParityTests(unittest.TestCase):
                     rc, out = check(prog, extra)
                     self.assertEqual(rc, 1, (prog, extra, out))
                     self.assertIn("ELIG=FALLBACK", out)
+
+            # An image with a prepared folder for the home needs launch.sh for each of its programs.
+            (mnt / "prefix").mkdir()
+            self.assertEqual(check("app_a")[0], 1)
+            (mnt / "prefix").rmdir()
+            self.assertEqual(check("app_a")[0], 0)
 
             # Missing renderD128 or missing wl_headless falls back cleanly before any side effects.
             (mnt / "dri/renderD128").unlink()
@@ -2508,6 +2587,8 @@ class CranosInitParityTests(unittest.TestCase):
         loop = "while :; do sleep .02; done"
         bridge = ("until [[ -e $HOME/ready ]]; do sleep .01; done; "
                   f"trap 'echo display >>\"$HOME/order\"; exit 0' TERM; kill -s TERM $CRANOS_SESSION_PID; {loop}")
+        # The session waits for a command of the desktop. The signal ends this "IFS= read" of session.sh.
+        waits = bridge.replace("trap 'echo", "sleep 1.5; trap 'echo", 1)
         # The program is a child of its script, so the signal must reach the whole group.
         saves = f"trap 'sleep .5; echo saved >>\"$HOME/order\"; exit 0' TERM; touch $HOME/ready; {loop}"
         hangs = f"trap '' TERM; touch $HOME/ready; {loop}"
@@ -2531,8 +2612,10 @@ class CranosInitParityTests(unittest.TestCase):
         # The shell script finds the processes in /proc.
         runners = ("cranos_init",) if sys.platform == "darwin" else ("session.sh", "cranos_init")
         cases = [
-            (f"{name} ({runner})", expected, self._prepare_dual_keep_alive(runner, bridge, "20", {"client": program}))
+            (f"{name} ({runner})", expected, self._prepare_dual_keep_alive(
+                runner, waits if name == "program saves later" else bridge, "20", {"client": program}))
             for name, expected, program in (
+                ("program saves later", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program saves", ["saved", "display"], f"bash -c {shlex.quote(saves)}; true"),
                 ("program hangs", ["display"], f"bash -c {shlex.quote(hangs)}; true"),
                 ("one long read", ["display"], f"trap {shlex.quote(long_request % '1 0' + '; exit 0')} TERM; touch $HOME/ready; {loop}"),
@@ -2553,8 +2636,9 @@ class CranosInitParityTests(unittest.TestCase):
                     self.assertEqual((rc, (root / "order").read_text().split()), (0, expected), errors)
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
-                                 extra_env: dict[str, str] | None = None, others: tuple[str, ...] = ()):
-        """`others` are the processes outside the groups of the clients."""
+                                 extra_env: dict[str, str] | None = None, others: tuple = ()):
+        """`others` are the processes outside the groups of the clients: (name, from the bus, start). They
+        have the numbers from 700. Their start is in hundredths of a second after the start of Linux."""
         server = f"#!{sys.executable}\n" + """
 import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -2574,9 +2658,20 @@ sys.exit(4)
         for name, text in clients.items():
             (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
             (root / f"apps/{name}.sh").chmod(0o755)
-        for number, name in enumerate(others, 700):
+        for number, (name, from_bus, start) in enumerate(others, 700):
             (root / f"proc/{number}").mkdir(parents=True)
-            (root / f"proc/{number}/stat").write_text(f"{number} ({name}) S 1 {number} {number} 0 -1\n", encoding="utf-8")
+            (root / f"proc/{number}/stat").write_text(
+                f"{number} ({name}) S 1 {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
+            starter = "DBUS_STARTER_BUS_TYPE=session\0" if from_bus else ""
+            (root / f"proc/{number}/environ").write_text(f"HOME={td}\0{starter}LANG=C\0", encoding="utf-8")
+            # The process reads one file and has another one open for writing.
+            for fd, flags in (("3", "0100000"), ("5", "0100002")):
+                for part in ("fd", "fdinfo"):
+                    (root / f"proc/{number}/{part}").mkdir(exist_ok=True)
+                (root / f"proc/{number}/fd/{fd}").symlink_to(HERE / "session.sh")
+                (root / f"proc/{number}/fdinfo/{fd}").write_text(f"pos:\t7\nflags:\t{flags}\nino:\t9\n", encoding="utf-8")
+        (root / "proc").mkdir(exist_ok=True)
+        (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
 
         first_name = next(iter(clients))
         env = {
@@ -2598,12 +2693,16 @@ sys.exit(4)
                 .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
+                .replace("/proc/uptime", f"{td}/proc/uptime")
+                .replace("/proc/$1/", f"{td}/proc/$1/")
                 # The first list of processes is the one of any_program_runs().
                 .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
                 .replace("/sys/class/block", td)
             )
-            cmd = ["bash", "-c", script, "session", f"{td}/apps/{first_name}.sh"]
+            # A file as in the guest. "bash -c" handles a signal during "read" in another way.
+            (root / "session.sh").write_text(script, encoding="utf-8")
+            cmd = ["bash", f"{td}/session.sh", f"{td}/apps/{first_name}.sh"]
         else:
             cmd = [str(self._bin), "--session", td, first_name]
 
@@ -2667,11 +2766,31 @@ sys.exit(4)
         # it about the windows.
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
+        later, bus = 500008, ("dbus-daemon", False, 500000)
+        # A second of the guest takes a tenth of a second. One process writes for a minute, first one long
+        # file and then small ones. The service only reads.
+        clock = """
+put() { echo "$2" >"$HOME/new" && mv "$HOME/new" "$HOME/proc/$1"; }
+for ((n = 1; n < 250; n++)); do
+    put uptime "$((5000 + n)).00 1.00"
+    [[ ! -d $HOME/proc/701 ]] || put 701/fdinfo/3 $'pos:\\t'$n$'\\nflags:\\t0100000\\nino:\\t9'
+    if [[ -d $HOME/proc/702 ]] && ((n <= 60)); then
+        ((n > 30)) && place=8 file=$((n / 5)) || place=$((n / 5)) file=9
+        put 702/fdinfo/5 $'pos:\\t'$place$'\\nflags:\\t0100001\\nino:\\t'$file
+        ((n != 60)) || echo "last write" >>"$HOME/output"
+    fi
+    sleep .1
+done"""
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
-            ("crash", crashed, ("editor",), f"{empty} exit 134"),
-            ("clean end", [0, ["bye"]], ("dbus-daemon", "cranos_notify"), empty),
-            ("the program outlives its start script", stays, ("editor",), empty),
+            ("crash", crashed, (("editor", False, later),), f"{empty} exit 134"),
+            ("clean end", [0, ["bye"]], (("dbus-daemon", False, later), ("cranos_notify", False, later)), empty),
+            ("a service of launch.sh", [0, ["bye"]], (("sound", False, 500007),), empty),
+            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", True, 500050)), empty),
+            ("a process of the bus before its first window", stays, (bus, ("terminal", True, 500050)), empty),
+            ("a process of the bus that writes without a window", [0, ["bye", "last write"]],
+             (bus, ("settings", True, 500050), ("files", True, 500050)), empty),
+            ("the program outlives its start script", stays, (("sound", False, 1), ("editor", False, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),
@@ -2681,7 +2800,8 @@ sys.exit(4)
                     f"{label} ({runner})",
                     expected,
                     self._prepare_dual_keep_alive(
-                        runner, "exec sleep 25", "2.5" if expected is stays else "20", {"client": client},
+                        runner, clock if bus in others else "exec sleep 25", "2.5" if expected is stays else "20",
+                        {"client": client},
                         others=others,
                     ),
                 ))

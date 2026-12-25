@@ -1010,6 +1010,8 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 /// See [`crate::session_end::remote`].
 pub enum RemoteEnd {
     Begin(Goal),
+    /// A restart with the test of the graphics card as its last step.
+    TestCard(crate::card_test::Request),
     Cancel,
 }
 
@@ -1148,6 +1150,9 @@ pub enum PendingHttpAction {
     VmUefiBoot {
         conn_idx: usize,
         payload: String,
+    },
+    ConfigStatus {
+        conn_idx: usize,
     },
     SystemConfig {
         conn_idx: usize,
@@ -2201,6 +2206,9 @@ impl NetStack {
             );
             return;
         }
+        if !is_question {
+            crate::prepare::note_request();
+        }
         // The check above passes every caller when the computer has no token.
         if crate::lock_screen::is_locked()
             && !cranos_runtime::lock::remote_allowed(method, path_base, !self.auth_token.is_empty())
@@ -2237,7 +2245,7 @@ impl NetStack {
             let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"cpu_w\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
                 crate::RELEASE,
                 nic_name,
                 up,
@@ -2248,6 +2256,7 @@ impl NetStack {
                 pwr.temp_c.unwrap_or(0),
                 pwr.gpu_temp_c.unwrap_or(0),
                 pwr.pstate_mhz,
+                pwr.cpu_w.map_or(String::from("null"), |watts| format!("{watts}")),
                 pwr.pstate,
                 pwr.boost_enabled,
                 power::thermal_tier(),
@@ -3794,7 +3803,8 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
-                gpu_pt,
+                if gpu_pt { crate::svm::TestCard::Given } else { crate::svm::TestCard::None },
+                None,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
@@ -3807,6 +3817,31 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/card_smoke" {
+            match crate::nvgpu_card::run_card_link_smoke() {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"smoke\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/vm/card_test" {
+            let number = |name| query_param(path, name).and_then(|s| s.parse::<u64>().ok());
+            let seconds = number("seconds").unwrap_or(400).min(900);
+            let request = crate::card_test::Request {
+                image: query_param(path, "image").unwrap_or_else(|| "vol0:/cranos/suspend-test.img".into()),
+                seconds,
+                limit: number("limit").unwrap_or(seconds + 120).min(1_200),
+            };
+            self.end_session(conn_idx, RemoteEnd::TestCard(request));
         } else if method == "GET" && path_base == "/vm/iommu" {
             let body = crate::iommu::status_json();
             let status = if body.contains("\"ok\":true") {
@@ -4159,13 +4194,15 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/probe" {
             let body = crate::nvgpu::probe_report();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
-        } else if method == "POST" && path_base == "/gpu/init" {
-            match crate::nvgpu::init_gsp() {
-                Ok(msg) => {
-                    #[cfg(feature = "wgpu-custom")]
-                    crate::wgpu_custom::reset_gr_fault();
-                    let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
-                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/pause" {
+            match crate::nvgpu_exec::pause_compute() {
+                Ok(()) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        "{\"ok\":true,\"paused\":true}\n",
+                    );
                 }
                 Err(msg) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
@@ -4175,6 +4212,51 @@ impl NetStack {
                         "application/json",
                         &body,
                     );
+                }
+            }
+        } else if method == "POST" && path_base == "/gpu/resume" {
+            crate::nvgpu_exec::resume_compute();
+            self.send_api_http_response(
+                conn_idx,
+                "200 OK",
+                "application/json",
+                "{\"ok\":true,\"paused\":false}\n",
+            );
+        } else if method == "POST" && path_base == "/gpu/init" {
+            if crate::gpu_bridge::is_card_service_ready() {
+                crate::nvgpu_card::clear_shared_card_unsupported();
+                if crate::nvgpu_exec::try_attach_shared_compute() {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        "{\"ok\":true,\"mode\":\"shared\",\"status\":\"shared compute ready\"}\n",
+                    );
+                } else {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        "{\"ok\":false,\"mode\":\"shared\",\"error\":\"shared compute attach failed\"}\n",
+                    );
+                }
+            } else {
+                match crate::nvgpu::init_gsp() {
+                    Ok(msg) => {
+                        #[cfg(feature = "wgpu-custom")]
+                        crate::wgpu_custom::reset_gr_fault();
+                        let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(msg) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                        self.send_api_http_response(
+                            conn_idx,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &body,
+                        );
+                    }
                 }
             }
         } else if method == "POST" && path_base == "/gpu/bench" {
@@ -4709,19 +4791,30 @@ impl NetStack {
                         .collect()
                 })
                 .unwrap_or_default();
-            let body = if !crate::svm_uefi::is_running() {
-                String::from("{\"ok\":false,\"error\":\"no running Windows 11 VM\"}\n")
-            } else {
-                match crate::win_agent_host::enqueue_app_launch(
-                    String::from(label),
-                    String::from(exe),
-                    args,
-                    String::from(cwd),
-                    false,
-                ) {
-                    Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
-                    Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
-                }
+            // With a disk the call does the same as a click on a program of this Windows.
+            let disk = parsed.as_ref().and_then(|v| v.get("disk")?.as_str()).map(String::from);
+            let opens = disk.is_some();
+            let network = parsed.as_ref().and_then(|v| crate::svm_uefi::GuestNetwork::parse(v.get("network")?.as_str()?));
+            let container = disk.map(|disk| {
+                let mut container = crate::svm_uefi::UefiVmLaunchConfig::programs(disk, None, None);
+                container.network = network.unwrap_or(container.network);
+                container
+            });
+            let sent = container
+                .map_or(Ok(()), crate::svm_uefi::windows_base::open)
+                .map_err(String::from)
+                .and_then(|()| {
+                    crate::win_agent_host::enqueue_app_launch(
+                        String::from(label),
+                        String::from(exe),
+                        args,
+                        String::from(cwd),
+                        opens,
+                    )
+                });
+            let body = match sent {
+                Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/recovery_desktop" {
@@ -4824,8 +4917,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/config" {
-            let body = format!("{}\n", crate::system_config::status_json());
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::ConfigStatus { conn_idx });
         } else if method == "GET" && path_base == "/time" {
             let body = format!("{}\n", crate::local_time::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5248,6 +5341,7 @@ impl NetStack {
     }
 
     fn receive_address(&mut self, iface: IfaceId, frame: &[u8]) -> bool {
+        crate::pal::event_time();
         let Some(idx) = self.iface_idx(iface) else {
             return false;
         };
@@ -5731,8 +5825,14 @@ pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String
     };
     let (backend, reason) = info.current();
     let reason = reason.map_or_else(|| String::from("null"), |r| format!("\"{r}\""));
+    // CPU clients expect the original model descriptor, including after a GPU fallback.
+    let cooling = match backend {
+        "gpu" | "hybrid" if info.gpu_cooling() => ",\"gpu_cooling\":true",
+        "gpu" | "hybrid" => ",\"gpu_cooling\":false",
+        _ => "",
+    };
     format!(
-        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}}}",
+        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}{cooling}}}",
         info.supports_tools
     )
 }

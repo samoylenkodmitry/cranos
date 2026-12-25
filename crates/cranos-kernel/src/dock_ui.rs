@@ -22,7 +22,9 @@ use crate::applications::Entry;
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, DesktopState};
 use crate::live_window::{self, CommonGuest};
 use crate::program_icons;
-use crate::shell_ui::{Shared, act, app_icon, guest_name, program_icon, quit, quit_guest, running_programs};
+use crate::shell_ui::{
+    Shared, act, app_icon, close_hint, guest_name, program_icon, quit, quit_guest, quit_hint, running_programs,
+};
 use crate::system_config::ConfigChange;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
@@ -85,7 +87,7 @@ impl Program {
             Self::Builtin(id) => UiAction::open(*id),
             Self::Installer => UiAction::OpenAppInstaller,
             Self::Linux { index, .. } => UiAction::OpenOrResumeContainer(*index),
-            Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, dock: false },
+            Self::Guest(guest) => UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false },
         }
     }
 }
@@ -259,7 +261,7 @@ fn program_item(shared: &Shared, d: &DesktopState, plan: &DockPlan, program: &Pr
     };
     let click = plan.guests_of(program).last().map_or_else(
         || program.open(),
-        |guest| UiAction::ShowGuest { binding: guest.binding, dock: true },
+        |guest| UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: true },
     );
     DockItem {
         tag: format!("dock:{}", program.name()),
@@ -553,7 +555,7 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
     let guests = program.as_ref().map_or_else(Vec::new, |program| plan.guests_of(program));
     let common = d.windows[AppId::Guest.index()];
     for guest in &guests {
-        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         items.push(
             Command::new(guest.label.clone(), act(shared, show))
                 .tag(format!("item:{}", guest_tag(guest)))
@@ -584,11 +586,16 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
         let hosts: Vec<HostWindowId> = windows.iter().map(|task| task.host_id).collect();
         let shown = guests.iter().any(|guest| guest.shown) && common.open && !common.minimized;
         let guests: Vec<CommonGuest> = guests.into_iter().cloned().collect();
-        let label = if window.is_some() { "Close Window" } else { "Quit" };
+        let (label, hint) = match window {
+            Some(window) => ("Close Window", close_hint(live_window::closes_program(window).is_some())),
+            None => ("Quit", quit_hint(hosts.first().is_some_and(|host| live_window::can_keep_program(*host)))),
+        };
+        // This window is the only one of its program, so its menu has both commands.
+        let ends = window.filter(|_| !hint.is_empty());
         let (menu, shared) = (shared, Rc::clone(shared));
         let close = move || {
             match window {
-                Some(window) => live_window::request_v2_window_close(window),
+                Some(window) => live_window::close_v2_window(window),
                 None => live_window::quit_programs(&hosts),
             }
             let mut s = shared.borrow_mut();
@@ -607,7 +614,11 @@ fn icon_menu(shared: &Shared, s: &UiShared, tag: &str) -> Vec<MenuItem> {
             let hide = act(&menu, UiAction::WinMinimize(AppId::Guest));
             items.push(Command::new("Hide", hide).tag("item:hide").into());
         }
-        items.push(Command::new(label, close).tag("item:quit").into());
+        items.push(Command::new(label, close).tag("item:quit").hint(hint).into());
+        if let Some(window) = ends {
+            let quit = act(menu, UiAction::QuitProgram(window));
+            items.push(Command::new("Quit", quit).tag("item:quit-program").hint(quit_hint(true)).into());
+        }
     }
     items
 }

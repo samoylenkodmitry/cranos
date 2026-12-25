@@ -79,7 +79,7 @@ impl Job {
 }
 
 /// Polls work with disk requests until it ends, or for this time. The answers of the disks come in here.
-pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send>>, wait: u64) -> Poll<T> {
+pub fn poll_for<T>(work: &mut Pin<Box<dyn Future<Output = T> + Send + '_>>, wait: u64) -> Poll<T> {
     let _wait = pass_time::disk_wait();
     let start = cpu::now_nanos();
     loop {

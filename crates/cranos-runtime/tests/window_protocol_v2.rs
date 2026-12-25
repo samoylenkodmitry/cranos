@@ -3,7 +3,7 @@ use core::mem::{offset_of, size_of};
 use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, META_FLAG_ANCHOR_RECT,
     MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PICTURE_NS, PLACE,
     PLACEHOLDER_NS,
     Placeholder, PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
@@ -35,6 +35,25 @@ fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
         app_id: [0u8; 48],
         reserved: [0u8; 8],
     }
+}
+
+#[test]
+fn the_opened_program_comes_before_the_others_of_its_guest() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let map = |table: &mut WindowSurfaceTableV2, number: u32, launch_id: u32| {
+        let meta = WindowMetaV2 { launch_id, ..zero_meta(MetaOpV2::Map, number) };
+        assert!(matches!(table.handle_meta(&meta, || HostWindowId(u64::from(number))), MetaResultV2::Mapped { .. }));
+    };
+    table.comes_first(4);
+    // The guest can ask once before it knows that it continues.
+    table.poll_event();
+    map(&mut table, 1, 4);
+    map(&mut table, 2, 5);
+    // From now on a program opens a window itself, and this window comes to the front.
+    table.poll_event();
+    map(&mut table, 3, 5);
+    let behind: Vec<bool> = table.windows().iter().map(|window| window.is_behind).collect();
+    assert_eq!(behind, [false, true, false]);
 }
 
 #[test]
@@ -240,9 +259,32 @@ fn windows_of_two_programs_present_crop_and_reject_stale_tokens() {
         }
     );
     let snap1 = table.latch_front(h_chrome).expect("front frame");
-    let crop1 = snap1.crop_visible_geometry().expect("shadow-safe crop");
+    let crop1 = snap1.crop_visible_geometry().expect("shadow-safe crop").pixels;
     assert_eq!(crop1.len(), 4 * 2 * 4);
     assert!(crop1.chunks_exact(4).all(|c| c == 0xFF11_2233u32.to_le_bytes()));
+
+    // A program on a large screen draws more pixels than points. The visible part has them all.
+    let mut dense = make_present(1, t_chrome, 2, 14, 7, (2, 1, 4, 2), PixelFormatV2::Argb8888Premul);
+    (dense.logical_buffer_w, dense.logical_buffer_h) = (8, 4);
+    let pixels: Vec<u8> = (0..14 * 7u32).flat_map(u32::to_le_bytes).collect();
+    let frame = FrameV2 {
+        commit_seq: 2,
+        pixel_format: PixelFormatV2::Argb8888Premul,
+        raster_w: dense.raster_w,
+        raster_h: dense.raster_h,
+        logical_buffer_w: 8,
+        logical_buffer_h: 4,
+        geom_x: 2,
+        geom_y: 1,
+        geom_w: 4,
+        geom_h: 2,
+        opaque_flags: dense.opaque_flags,
+        pixels,
+    };
+    let part = frame.crop_visible_geometry().expect("a dense picture");
+    assert_eq!((part.width, part.height), (7, 3));
+    let first = |row: usize| u32::from_le_bytes(part.pixels[row * 28..][..4].try_into().unwrap());
+    assert_eq!([first(0), first(2)], [2 * 14 + 4, 4 * 14 + 4]);
 
     // Subsequent frame mutates future front buffer without altering already-captured `snap1`.
     let px2 = vec![0xAAu8; 8 * 6 * 4];
@@ -264,7 +306,7 @@ fn windows_of_two_programs_present_crop_and_reject_stale_tokens() {
     // Captured snap1 stayed completely immutable!
     assert_eq!(snap1.commit_seq, 1);
     assert_eq!(
-        snap1.crop_visible_geometry().unwrap()[0..4],
+        snap1.crop_visible_geometry().unwrap().pixels[0..4],
         0xFF11_2233u32.to_le_bytes()
     );
 

@@ -128,6 +128,10 @@ pub const COW_MAX_BUDGET_BYTES: usize = 4usize << 30;
 /// Host heap floor preserved on machines with >= 2 GiB free heap (512 MiB).
 pub const COW_HOST_RESERVE_BYTES: usize = 512usize << 20;
 const COW_MAX_CHUNK_COUNT: usize = (u32::MAX as usize) >> 8;
+/// The place of a page that the guest dropped. It reads as zeros and has no memory. No chunk has this
+/// number, see [`COW_MAX_CHUNK_COUNT`].
+const COW_DROPPED: u32 = u32::MAX;
+static COW_ZEROS: [u8; COW_PAGE_BYTES] = [0; COW_PAGE_BYTES];
 
 /// Reason a non-destructive CoW write was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +316,10 @@ fn try_alloc_zeroed(len: usize) -> Option<Box<[u8]>> {
 #[derive(Clone, Debug)]
 pub struct CowOverlay {
     pages: BTreeMap<u64, u32>,
+    /// How many of `pages` are [`COW_DROPPED`].
+    dropped: usize,
+    /// Places in `chunks` that a dropped page gave back. Their bytes are old.
+    free: Vec<u32>,
     chunks: Vec<Box<[u8]>>,
     cursor: (usize, usize),
     slab_bytes: usize,
@@ -325,6 +333,8 @@ impl CowOverlay {
     pub const fn new(max_pages: usize) -> Self {
         Self {
             pages: BTreeMap::new(),
+            dropped: 0,
+            free: Vec::new(),
             chunks: Vec::new(),
             cursor: (0, 0),
             slab_bytes: 0,
@@ -342,6 +352,8 @@ impl CowOverlay {
     pub fn with_slab_pages(max_pages: usize, slab_max_pages: usize) -> Self {
         Self {
             pages: BTreeMap::new(),
+            dropped: 0,
+            free: Vec::new(),
             chunks: Vec::new(),
             cursor: (0, 0),
             slab_bytes: 0,
@@ -352,7 +364,31 @@ impl CowOverlay {
 
     /// Number of dirty 4 KiB pages currently held in RAM.
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.pages.len() - self.dropped
+    }
+
+    /// The page needs no new memory for a write.
+    fn has_memory(&self, page: u64) -> bool {
+        self.pages.get(&page).is_some_and(|&slot| slot != COW_DROPPED)
+    }
+
+    /// Drops the whole pages of a range. Their memory takes the next new pages. A dropped page reads as
+    /// zeros, because its old bytes on the disk below are older than the last write of the guest. A page
+    /// without a change stays as it is.
+    pub fn drop_range(&mut self, byte_off: u64, len: u64, budget: &mut CowBudget) {
+        let first = byte_off.div_ceil(COW_PAGE_BYTES as u64);
+        let end = byte_off.saturating_add(len) / COW_PAGE_BYTES as u64;
+        if first >= end {
+            return;
+        }
+        for slot in self.pages.range_mut(first..end).map(|(_, slot)| slot).filter(|slot| **slot != COW_DROPPED) {
+            if self.free.try_reserve(1).is_err() {
+                return;
+            }
+            self.free.push(core::mem::replace(slot, COW_DROPPED));
+            self.dropped += 1;
+            budget.used_pages = budget.used_pages.saturating_sub(1);
+        }
     }
 
     /// Number of contiguous slab allocations currently owned by this overlay.
@@ -366,6 +402,9 @@ impl CowOverlay {
     }
 
     fn slot_slice(&self, slot: u32) -> &[u8] {
+        if slot == COW_DROPPED {
+            return &COW_ZEROS;
+        }
         let chunk = (slot >> 8) as usize;
         let page = (slot & 0xFF) as usize;
         let start = page * COW_PAGE_BYTES;
@@ -379,15 +418,16 @@ impl CowOverlay {
         &mut self.chunks[chunk][start..start + COW_PAGE_BYTES]
     }
 
-    fn tail_free_slots(&self) -> usize {
+    fn free_slots(&self) -> usize {
         let (chunk_idx, next_page) = self.cursor;
-        if chunk_idx >= self.chunks.len() {
-            return 0;
-        }
-        (self.chunks[chunk_idx].len() / COW_PAGE_BYTES).saturating_sub(next_page)
+        let tail = self.chunks.get(chunk_idx).map_or(0, |chunk| (chunk.len() / COW_PAGE_BYTES).saturating_sub(next_page));
+        self.free.len() + tail
     }
 
     fn take_preallocated_slot(&mut self) -> u32 {
+        if let Some(slot) = self.free.pop() {
+            return slot;
+        }
         let (mut chunk_idx, mut next_page) = self.cursor;
         while chunk_idx < self.chunks.len()
             && next_page >= self.chunks[chunk_idx].len() / COW_PAGE_BYTES
@@ -450,7 +490,7 @@ impl CowOverlay {
         F: FnMut(u64, &mut [u8]) -> bool,
     {
         let mut local = CowBudget::new(self.max_pages, 0);
-        local.used_pages = self.pages.len();
+        local.used_pages = self.page_count();
         local.slab_bytes = self.slab_bytes;
         self.write_range_budgeted(byte_off, src, &mut local, || usize::MAX, read_backing)
             .is_ok()
@@ -492,9 +532,9 @@ impl CowOverlay {
         let mut new_pages = 0usize;
         let mut p = first_page;
         while p <= last_page {
-            if !self.pages.contains_key(&p) {
+            if !self.has_memory(p) {
                 new_pages = new_pages.saturating_add(1);
-                if self.pages.len().saturating_add(new_pages) > self.max_pages
+                if self.page_count().saturating_add(new_pages) > self.max_pages
                     || budget.used_pages.saturating_add(new_pages) > budget.max_pages
                 {
                     return Err(CowRejectReason::BudgetExceeded);
@@ -509,11 +549,12 @@ impl CowOverlay {
         // 2. Stage clean partial edge pages before allocating slabs or mutating existing pages.
         let first_off = (byte_off & 4095) as usize;
         let first_take = src.len().min(COW_PAGE_BYTES - first_off);
-        let mut staged_first = if !self.pages.contains_key(&first_page)
+        let is_dropped = |page: u64| self.pages.get(&page) == Some(&COW_DROPPED);
+        let mut staged_first = if !self.has_memory(first_page)
             && (first_off != 0 || first_take != COW_PAGE_BYTES)
         {
             let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
-            if !read_backing(first_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+            if !is_dropped(first_page) && !read_backing(first_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
                 return Err(CowRejectReason::BackingReadFailed);
             }
             Some(page)
@@ -523,11 +564,11 @@ impl CowOverlay {
 
         let last_len = ((end_off - 1) & 4095) as usize + 1;
         let mut staged_last = if last_page != first_page
-            && !self.pages.contains_key(&last_page)
+            && !self.has_memory(last_page)
             && last_len < COW_PAGE_BYTES
         {
             let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
-            if !read_backing(last_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+            if !is_dropped(last_page) && !read_backing(last_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
                 return Err(CowRejectReason::BackingReadFailed);
             }
             Some(page)
@@ -540,10 +581,10 @@ impl CowOverlay {
         let mut new_slabs: Vec<Box<[u8]>> = Vec::new();
         let mut added_slab_bytes = 0usize;
         if new_pages > 0 {
-            let tail_free = self.tail_free_slots();
+            let tail_free = self.free_slots();
             let mut deficit = new_pages.saturating_sub(tail_free);
             let shared_rem = budget.max_pages.saturating_sub(budget.used_pages);
-            let local_rem = self.max_pages.saturating_sub(self.pages.len());
+            let local_rem = self.max_pages.saturating_sub(self.page_count());
             let mut rem_budget = shared_rem.min(local_rem).saturating_sub(tail_free);
             let index_bytes = new_pages.saturating_mul(COW_INDEX_BYTES_PER_PAGE);
 
@@ -599,7 +640,7 @@ impl CowOverlay {
             let page_idx = off >> 12;
             let page_off = (off & 4095) as usize;
             let take = (src.len() - pos).min(COW_PAGE_BYTES - page_off);
-            let slot = if let Some(&existing) = self.pages.get(&page_idx) {
+            let slot = if let Some(&existing) = self.pages.get(&page_idx).filter(|slot| **slot != COW_DROPPED) {
                 existing
             } else {
                 let slot = self.take_preallocated_slot();
@@ -613,7 +654,9 @@ impl CowOverlay {
                 {
                     dst_page.copy_from_slice(&p);
                 }
-                self.pages.insert(page_idx, slot);
+                if self.pages.insert(page_idx, slot).is_some() {
+                    self.dropped -= 1;
+                }
                 budget.used_pages = budget.used_pages.saturating_add(1);
                 slot
             };
@@ -626,14 +669,14 @@ impl CowOverlay {
     }
     /// Inserts or overwrites one full 4 KiB page directly into slab storage without reading backing.
     pub(crate) fn push_page(&mut self, page_idx: u64, page: &[u8; COW_PAGE_BYTES]) -> bool {
-        if let Some(&existing) = self.pages.get(&page_idx) {
+        if let Some(&existing) = self.pages.get(&page_idx).filter(|slot| **slot != COW_DROPPED) {
             self.slot_slice_mut(existing).copy_from_slice(page);
             return true;
         }
-        if self.pages.len() >= self.max_pages {
+        if self.page_count() >= self.max_pages {
             return false;
         }
-        if self.tail_free_slots() == 0 {
+        if self.free_slots() == 0 {
             let next_chunk_idx = self.chunks.len();
             if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
                 return false;
@@ -648,7 +691,9 @@ impl CowOverlay {
         }
         let slot = self.take_preallocated_slot();
         self.slot_slice_mut(slot).copy_from_slice(page);
-        self.pages.insert(page_idx, slot);
+        if self.pages.insert(page_idx, slot).is_some() {
+            self.dropped -= 1;
+        }
         true
     }
 
@@ -720,6 +765,9 @@ impl FrozenCowLayer {
     }
 
     fn slot_array(&self, slot: u32) -> &[u8; COW_PAGE_BYTES] {
+        if slot == COW_DROPPED {
+            return &COW_ZEROS;
+        }
         let chunk = (slot >> 8) as usize;
         let page = (slot & 0xFF) as usize;
         let start = page * COW_PAGE_BYTES;
@@ -746,6 +794,30 @@ impl FrozenCowLayer {
     /// Sorted iterator over `(page_idx, page_bytes)` entries for deterministic snapshot encoding.
     pub fn pages(&self) -> impl Iterator<Item = (u64, &[u8; COW_PAGE_BYTES])> + '_ {
         self.pages.iter().map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
+    }
+
+    /// The pages in the order of their numbers, as ranges.
+    pub fn runs(&self) -> Vec<CowRun> {
+        let mut runs: Vec<CowRun> = Vec::new();
+        for (&page, &slot) in &self.pages {
+            let dropped = slot == COW_DROPPED;
+            match runs.last_mut() {
+                Some(run) if run.dropped == dropped && run.first + u64::from(run.pages) == page && run.pages < u32::MAX => {
+                    run.pages += 1;
+                }
+                _ => runs.push(CowRun { first: page, pages: 1, dropped }),
+            }
+        }
+        runs
+    }
+
+    /// The places of the pages with memory, in the order of their numbers. See [`Self::page_at`].
+    pub fn places(&self) -> Vec<u32> {
+        self.pages.values().copied().filter(|slot| *slot != COW_DROPPED).collect()
+    }
+
+    pub fn page_at(&self, place: u32) -> &[u8; COW_PAGE_BYTES] {
+        self.slot_array(place)
     }
 
     /// Looks up a single frozen 4 KiB page by `page_idx`.
@@ -793,6 +865,61 @@ impl FrozenCowLayer {
             }
         }
         true
+    }
+}
+
+/// Changed pages of a disk with following numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CowRun {
+    pub first: u64,
+    pub pages: u32,
+    /// The guest dropped these pages. They read as zeros and have no memory.
+    pub dropped: bool,
+}
+
+/// Makes a [`FrozenCowLayer`] again from its ranges and its pages.
+pub struct LayerBuilder {
+    layer: CowOverlay,
+    runs: Vec<CowRun>,
+    /// The next range and the next page in it.
+    at: (usize, u32),
+}
+
+impl LayerBuilder {
+    pub fn new(runs: Vec<CowRun>) -> Self {
+        Self { layer: CowOverlay::new_shared(), runs, at: (0, 0) }
+    }
+
+    /// So many pages must come.
+    pub fn pages(&self) -> usize {
+        self.runs.iter().filter(|run| !run.dropped).map(|run| run.pages as usize).sum()
+    }
+
+    /// Goes on to the next page with memory.
+    fn skip(&mut self) -> Option<u64> {
+        loop {
+            let run = self.runs.get(self.at.0)?;
+            if self.at.1 == run.pages {
+                self.at = (self.at.0 + 1, 0);
+                continue;
+            }
+            let page = run.first.checked_add(self.at.1.into())?;
+            self.at.1 += 1;
+            if !run.dropped {
+                return Some(page);
+            }
+            self.layer.dropped += usize::from(self.layer.pages.insert(page, COW_DROPPED).is_none());
+        }
+    }
+
+    /// Takes the next page. Returns false when the RAM is full or no page is missing.
+    pub fn add(&mut self, page: &[u8; COW_PAGE_BYTES]) -> bool {
+        self.skip().is_some_and(|number| self.layer.push_page(number, page))
+    }
+
+    /// `None`: a page is missing.
+    pub fn finish(mut self) -> Option<FrozenCowLayer> {
+        self.skip().is_none().then(|| self.layer.into_frozen())
     }
 }
 
@@ -855,6 +982,11 @@ impl LayeredCowOverlay {
         self.private.write_range(byte_off, src, |off, buf| {
             self.base.read_range(off, buf, &mut read_backing)
         })
+    }
+
+    /// See [`CowOverlay::drop_range`]. The common layer stays as it is.
+    pub fn drop_range(&mut self, byte_off: u64, len: u64, budget: &mut CowBudget) {
+        self.private.drop_range(byte_off, len, budget);
     }
 
     /// Budgeted variant of [`Self::write_range`] governed by a shared [`CowBudget`].
@@ -959,6 +1091,17 @@ impl Default for FeatureRegs {
     }
 }
 
+/// How the guest gives its requests to the drive. A drive with one request at a time makes the others wait.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Doorbells {
+    /// Signals of the guest for new requests.
+    pub count: u64,
+    /// The open requests at these signals, added up.
+    pub requests: u64,
+    /// The largest number of open requests at one signal.
+    pub most: u16,
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
     namespaces: Vec<NvmeNamespaceSpec>,
@@ -979,6 +1122,7 @@ pub struct VirtualNvme {
     pending_admin_cqes: VecDeque<(u16, u16, u32, u16)>, // (sq_head, cid, dw0, status)
     features: FeatureRegs,
     interrupting_cqe_posts: u64,
+    doorbells: Doorbells,
     pub irq_pending: bool,
 }
 
@@ -1033,6 +1177,7 @@ impl VirtualNvme {
             pending_admin_cqes: VecDeque::new(),
             features: FeatureRegs::default(),
             interrupting_cqe_posts: 0,
+            doorbells: Doorbells::default(),
             irq_pending: false,
         }
     }
@@ -1074,6 +1219,11 @@ impl VirtualNvme {
     /// completion events across both SQ and CQ head doorbells.
     pub const fn interrupting_cqe_posts(&self) -> u64 {
         self.interrupting_cqe_posts
+    }
+
+    /// The signals of the I/O queues since the start of this guest.
+    pub const fn doorbells(&self) -> Doorbells {
+        self.doorbells
     }
 
     /// Returns `true` when the controller is ready (`CSTS.RDY = 1`), vector 0 is unmasked
@@ -1194,7 +1344,12 @@ impl VirtualNvme {
                             }
                         }
                     } else if self.io_sq[idx].enabled && self.io_sq[idx].size > 0 {
-                        self.io_sq[idx].tail = (val as u16) % self.io_sq[idx].size;
+                        let sq = &mut self.io_sq[idx];
+                        sq.tail = (val as u16) % sq.size;
+                        let open = (sq.tail + sq.size - sq.head) % sq.size;
+                        self.doorbells.count += 1;
+                        self.doorbells.requests += u64::from(open);
+                        self.doorbells.most = self.doorbells.most.max(open);
                         self.process_io(usize::from(self.io_sq[idx].cq_idx), mem, backend);
                     }
                 }
@@ -2100,6 +2255,7 @@ impl VirtualNvme {
             pending_admin_cqes,
             features,
             interrupting_cqe_posts,
+            doorbells: Doorbells::default(),
             irq_pending,
         })
     }
@@ -2496,6 +2652,22 @@ mod tests {
         );
         assert_eq!(d.writes, [10, 20, 11, 21, 12, 22]);
         assert!(!nvme.irq_pending);
+    }
+
+    #[test]
+    fn a_doorbell_counts_the_open_requests_of_its_queue() {
+        let (mut m, mut d, mut nvme) = rig();
+        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
+        for i in 0..4u16 {
+            m.write_gpa(IO_SQ[0] + u64::from(i) * 64, &sqe(0x01, i, 1, 0x10000, u32::from(i), 0));
+        }
+        assert_eq!(nvme.doorbells(), Doorbells::default(), "the admin queue does not count");
+        nvme.write32(0x1008, 3, &mut m, &mut d);
+        // The completion queue is full, so the drive took one request of three.
+        nvme.write32(0x1008, 4, &mut m, &mut d);
+        assert_eq!(nvme.doorbells(), Doorbells { count: 2, requests: 6, most: 3 });
+        nvme.write32(0x100C, 1, &mut m, &mut d);
+        assert_eq!(nvme.doorbells().count, 2, "the guest gave no new request");
     }
 
     #[test]

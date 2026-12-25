@@ -22,6 +22,8 @@ static uint64_t reported_windows, reported_flags;
 static Window covered, cover;
 static unsigned keycode;
 static unsigned switches;
+static uint64_t next_event;
+static unsigned answers;
 // Two more programs. One of them takes no close request. The other one has a hidden window that takes it.
 static Display *silent, *hidden;
 static int silent_ended;
@@ -42,6 +44,48 @@ static Window window_of(Display *d, int mapped, int asks) {
         XMapWindow(d, w);
     XSync(d, False);
     return w;
+}
+
+// The desktop asks if the programs still answer. `covered` does not know the message, so it counts as
+// answering. `cover` answers two questions late, with the event masks of the standard and then with those of
+// Qt. It ends without an answer to the third one.
+static int ping_step(void) {
+    static unsigned polls, questions;
+    const uint64_t ask = 9ULL << 48 | 2ULL << 24;
+    Atom ping = XInternAtom(client, "_NET_WM_PING", False);
+    XEvent ev;
+    if (!questions) {
+        XSetWMProtocols(client, cover, &ping, 1);
+        XSync(client, False);
+    } else if (++polls < 60) {
+        assert(answers == questions - 1);
+        return 0;
+    } else if (polls == 60) {
+        assert(XCheckTypedEvent(client, ClientMessage, &ev) && ev.xclient.window == cover);
+        assert((Atom)ev.xclient.data.l[0] == ping && (Window)ev.xclient.data.l[2] == cover);
+        assert(!XCheckTypedEvent(client, ClientMessage, &ev));
+        if (questions < 3) {
+            ev.xclient.window = DefaultRootWindow(client);
+            long mask = questions == 1 ? SubstructureNotifyMask : StructureNotifyMask;
+            XSendEvent(client, ev.xclient.window, False, mask | SubstructureRedirectMask, &ev);
+        } else {
+            XDestroyWindow(client, cover);
+        }
+        // The test sees its own answer too.
+        XSync(client, True);
+        return 0;
+    } else if (answers < questions) {
+        assert(polls < 200);
+        return 0;
+    }
+    if (questions == 3) {
+        puts("PASS the bridge knows when all programs answer");
+        return -1;
+    }
+    polls = 0;
+    ++questions;
+    next_event = ask;
+    return 1;
 }
 
 // Xlib ends the program after this function. The test goes on.
@@ -66,9 +110,9 @@ static void destroy(void) {
 
 static Status query_tree(Display *d, Window root, Window *r, Window *p, Window **children, unsigned *n) {
     // Check the host's last observation before the next scan creates a new window.
-    if (scans != 0) {
+    if (scans != 0 && !answers) {
         assert(reported_windows == (scans == 2 ? 1u : 2u));
-        assert(reported_flags == (SURFACE_META_ASKS | SURFACE_META_LAYOUTS));
+        assert(reported_flags == (SURFACE_META_ASKS | SURFACE_META_LAYOUTS | SURFACE_META_PINGS));
     }
     if (!victim)
         victim = window(100);
@@ -93,7 +137,8 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     (void)stride;
     if (op == HC_SURFACE_META) {
         reported_windows = dims;
-        reported_flags = ptr;
+        reported_flags = ptr & ~SURFACE_META_ANSWERED;
+        answers += (ptr & SURFACE_META_ANSWERED) != 0;
     }
     if (scans == 6) {
         assert(lost_before_attributes == 1);
@@ -170,15 +215,31 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
             assert(!goes_on(silent));
             puts("PASS a program ends when none of its windows takes the close request");
             XCloseDisplay(hidden);
-            XDestroyWindow(client, covered);
-            XDestroyWindow(client, cover);
-            XSync(client, False);
             ++switches;
         }
         if (switches == 5) {
-            if (reported_windows)
-                return 0; // The bridge reads the window list from time to time.
-            puts("PASS a program without a window is known to the host");
+            int step = ping_step();
+            if (step >= 0)
+                return step ? next_event : 0;
+            XDestroyWindow(client, covered);
+            XSync(client, False);
+            ++switches;
+        }
+        if (switches == 6) {
+            // The bridge reads the window list from time to time.
+            static Window splash;
+            if (reported_windows || !(reported_flags & SURFACE_META_BARE) != !splash)
+                return 0;
+            if (!splash) {
+                puts("PASS a program without a window is known to the host");
+                XSetWindowAttributes own = {.override_redirect = True};
+                splash = XCreateWindow(client, DefaultRootWindow(client), 0, 0, 100, 100, 0, CopyFromParent, InputOutput,
+                                       CopyFromParent, CWOverrideRedirect, &own);
+                XMapWindow(client, splash);
+                XSync(client, False);
+                return 0;
+            }
+            puts("PASS a window without a frame is known to the host");
             return 9ULL << 48 | 1ULL << 24;
         }
         ++switches;
@@ -198,6 +259,6 @@ int main(void) {
     XSync(client, False);
     // No session listens here, so the last event ends the bridge.
     int status = run_x11(NULL, NULL);
-    assert(!status && switches == 5);
+    assert(!status && switches == 6);
     return status;
 }

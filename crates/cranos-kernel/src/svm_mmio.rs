@@ -269,7 +269,9 @@ impl GuestDiskFile {
                 }
                 "storage_mounting" | "unmounting" => {
                     if storage_uncertain.is_none() {
-                        storage_uncertain = Some(alloc::format!("volume '{}' is {}", p.vol, p.owner));
+                        let why = crate::storage_bridge::why_silent(&p.vol);
+                        storage_uncertain =
+                            Some(why.unwrap_or_else(|| alloc::format!("volume '{}' is {}", p.vol, p.owner)));
                     }
                 }
                 _ => {
@@ -403,7 +405,7 @@ impl GuestDiskFile {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum GpuCtrlRole {
     /// GPU-service micro-VM `0xD000_5000` host<->service `"CGPU"` control stream.
     Service,
@@ -411,6 +413,8 @@ enum GpuCtrlRole {
     GuestNvenc(ClientGrant),
     /// Opt-in VR app-guest `0xD000_6000` guest<->host `"CVRB"` VR session bus.
     GuestVrBus(ClientGrant),
+    /// `0xD000_5000` of a storage guest. A byte wakes its service for a request.
+    StorageBell(&'static Service),
 }
 
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
@@ -670,6 +674,7 @@ impl<'a> MmioBus<'a> {
     }
 
     pub fn attach_storage_partitions(&mut self, service: &'static Service, slots: &[LeasedPartitionSlot]) {
+        self.gpu_ctrl = Some((VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2), GpuCtrlRole::StorageBell(service)));
         self.storage_parts = slots
             .iter()
             .take(MAX_STORAGE_PARTITIONS)
@@ -1106,6 +1111,49 @@ impl<'a> MmioBus<'a> {
     }
 }
 
+/// Puts one byte into the next buffer of a console. The interrupt for it ends a read of the guest.
+unsafe fn write_wake_byte(
+    dev: &mut VirtioMmioDev,
+    mem: &GuestMemTable,
+    ensure_ram: &mut impl FnMut(u64, usize),
+) -> bool {
+    let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
+        return false;
+    };
+    let mut idx = head;
+    let mut wrote = false;
+    for _ in 0..MAX_QUEUE_SIZE {
+        let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
+        else {
+            break;
+        };
+        if (flags & VRING_DESC_F_WRITE) != 0
+            && len > 0
+            && mem.layout().gpa_to_offset(addr, 1).is_some()
+        {
+            ensure_ram(addr, 1);
+            if unsafe { mem.write_u8(addr, 0) } {
+                wrote = true;
+                break;
+            }
+        }
+        if (flags & VRING_DESC_F_NEXT) == 0 {
+            break;
+        }
+        idx = next;
+    }
+    if !wrote {
+        dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+        return false;
+    }
+    ensure_used_ring(&dev.queues[0], ensure_ram);
+    if unsafe { dev.queues[0].push_used(mem, head, 1) } {
+        dev.irq_status |= 1;
+        return true;
+    }
+    false
+}
+
 unsafe fn pump_console_ctrl(
     dev: &mut VirtioMmioDev,
     role: GpuCtrlRole,
@@ -1122,42 +1170,14 @@ unsafe fn pump_console_ctrl(
         if !crate::gpu_bridge::has_service_hypercall_wake() {
             return false;
         }
-        let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
-            return false;
-        };
-        let mut idx = head;
-        let mut wrote = false;
-        for _ in 0..MAX_QUEUE_SIZE {
-            let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
-            else {
-                break;
-            };
-            if (flags & VRING_DESC_F_WRITE) != 0
-                && len > 0
-                && mem.layout().gpa_to_offset(addr, 1).is_some()
-            {
-                ensure_ram(addr, 1);
-                if unsafe { mem.write_u8(addr, 0) } {
-                    wrote = true;
-                    break;
-                }
-            }
-            if (flags & VRING_DESC_F_NEXT) == 0 {
-                break;
-            }
-            idx = next;
-        }
-        if !wrote {
-            dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
-            return false;
-        }
-        ensure_used_ring(&dev.queues[0], ensure_ram);
-        if unsafe { dev.queues[0].push_used(mem, head, 1) } {
-            dev.irq_status |= 1;
+        let rang = unsafe { write_wake_byte(dev, mem, ensure_ram) };
+        if rang {
             crate::gpu_bridge::clear_service_hypercall_wake();
-            return true;
         }
-        return false;
+        return rang;
+    }
+    if let GpuCtrlRole::StorageBell(service) = role {
+        return service.ring(|| unsafe { write_wake_byte(dev, mem, ensure_ram) });
     }
     let mut progressed = false;
     let mut budget = MAX_QUEUE_SIZE;
@@ -1167,6 +1187,7 @@ unsafe fn pump_console_ctrl(
             GpuCtrlRole::Service => crate::gpu_bridge::service_port_ready(),
             GpuCtrlRole::GuestNvenc(grant) => crate::gpu_bridge::has_guest_nvenc_tx(grant),
             GpuCtrlRole::GuestVrBus(grant) => crate::gpu_bridge::has_guest_vr_bus_tx(grant),
+            GpuCtrlRole::StorageBell(_) => false,
         };
         if !has_tx {
             break;
@@ -1199,6 +1220,7 @@ unsafe fn pump_console_ctrl(
                                 GpuCtrlRole::GuestVrBus(grant) => {
                                     crate::gpu_bridge::drain_guest_vr_bus_tx_into(grant, dst)
                                 }
+                                GpuCtrlRole::StorageBell(_) => 0,
                             };
                             if n > 0 {
                                 written = written.saturating_add(n as u32);
@@ -1274,6 +1296,7 @@ unsafe fn service_gpu_ctrl_tx(
                                     crate::kprintln!("[vr-bus] rx error: {err}");
                                 }
                             }
+                            GpuCtrlRole::StorageBell(_) => {}
                         }
                         true
                     })

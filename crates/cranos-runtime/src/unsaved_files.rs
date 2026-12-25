@@ -24,6 +24,11 @@ pub const fn time(now_ns: u64) -> Time {
     (now_ns / 100_000_000) as Time + 1
 }
 
+/// The first nanosecond after this time.
+pub const fn end_of(time: Time) -> u64 {
+    time as u64 * 100_000_000
+}
+
 /// Changes without a save to the drive. Between two of them is less time than [`WRITTEN_AFTER`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unsaved {
@@ -136,6 +141,19 @@ impl UnsavedFiles {
                 file.content = 0;
             }
             if (own || in_folder) && file.name <= began {
+                file.name = 0;
+            }
+        }
+        self.files.retain(|f| f.content != 0 || f.name != 0);
+    }
+
+    /// The disk has all changes of this volume from before this time.
+    pub fn volume_saved(&mut self, vol: &str, began: Time) {
+        for file in self.files.iter_mut().filter(|f| f.vol == vol) {
+            if file.content < began {
+                file.content = 0;
+            }
+            if file.name < began {
                 file.name = 0;
             }
         }

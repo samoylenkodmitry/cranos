@@ -17,21 +17,77 @@ rm -f /tmp/cranos-programs /tmp/cranos-no-window
 own_group=
 read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
 
+# Reads the time since the start of this Linux into "uptime", in hundredths of a second as in
+# /proc/<number>/stat.
+read_uptime() {
+    uptime=0
+    if read -r uptime _ </proc/uptime; then uptime=$((10#${uptime/./})); fi
+} 2>/dev/null
+# launch.sh has started its services before this moment. The first program starts later.
+read_uptime
+session_began=$uptime
+
+# The files that a process from the message bus writes, and the time of the last change.
+bus_files=() bus_changed=()
+
+# True while the process $1 from the message bus, started at $2, does the work of a program. A program can ask
+# the bus to start the process with the window and end at once, so a young process gets 30 seconds for its
+# window. A process can also copy files without a window. It ends its work when it opens no new file for
+# writing and moves in none for 10 seconds. $3 is its state: D waits for a disk.
+bus_process_works() {
+    local fd key value one flags files= told=
+    for fd in /proc/$1/fd/*; do
+        [[ -L $fd ]] || continue
+        told=1
+        [[ -f $fd ]] || continue
+        one=$fd flags=0
+        while read -r key value; do
+            case $key in pos:|ino:) one+=" $value" ;; flags:) flags=$value ;; esac
+        done 2>/dev/null <"/proc/$1/fdinfo/${fd##*/}"
+        (( (8#$flags & 3) == 0 )) || files+="$one "
+    done
+    # Linux tells nothing about this process.
+    [[ -n $told ]] || return 0
+    if [[ ${bus_files[$1]-new} != "$files" || $3 == D ]]; then
+        bus_files[$1]=$files bus_changed[$1]=$uptime
+    fi
+    (( $2 + 3000 > uptime || bus_changed[$1] + 1000 > uptime ))
+}
+
+# True for a process that the message bus started, and for its children. The bus puts these names into their
+# environment. It does not stay their parent.
+started_by_bus() {
+    local entry
+    while IFS= read -r -d '' entry; do
+        [[ $entry != DBUS_STARTER_* ]] || return 0
+    done 2>/dev/null <"/proc/$1/environ"
+    return 1
+}
+
 # True while a process does the work of a program. A start script can end before its program, and a
-# program can leave its process group. The display processes have the group of this script. Services
-# of the desktop stay after the program that started them, also the one for messages.
+# program can leave its process group. The display processes have the group of this script. These
+# processes are services, they stay after the program:
+# - A service of launch.sh is older than this session.
+# - The message bus starts services. The caller asks only while no window is there, so such a process is a
+#   service when it does no work.
+# - The names belong to services that a program can start itself.
 any_program_runs() {
-    local stat line fields name
+    local stat line fields pid name uptime
+    read_uptime
     for stat in /proc/[0-9]*/stat; do
-        [[ -O $stat ]] && read -r line <"$stat" || continue
+        { [[ -O $stat ]] && read -r line <"$stat"; } 2>/dev/null || continue
         fields=(${line##*) })
         [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
-        name=${line#*(}
+        (( ${fields[19]:-session_began} >= session_began )) || continue
+        pid=${line%% *} name=${line#*(}
         case ${name%)*} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
-            *) return 0 ;;
+            *)
+                started_by_bus "$pid" || return 0
+                ! bus_process_works "$pid" "${fields[19]:-0}" "${fields[0]}" || return 0
+                ;;
         esac
-    done 2>/dev/null
+    done
     return 1
 }
 
@@ -63,6 +119,9 @@ count_writes() {
 # The programs end first, so they can write their files and still have their display. A program that
 # writes no file for 5 seconds ends by force.
 cleanup() {
+    # The request to end can come during "IFS= read". Bash then runs this function without IFS, and no line
+    # falls into its words.
+    local IFS=$' \t\n'
     local signal client last written seen=
     trap '' TERM
     # open_again.sh starts a program for a later file and writes its group here.

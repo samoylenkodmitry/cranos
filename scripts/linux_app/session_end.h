@@ -7,6 +7,14 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+// The desktop asks if the programs still answer, because it must not keep the memory of a program that
+// hangs. An older desktop ignores these flags of HC_SURFACE_META and never asks.
+#define SURFACE_META_PINGS 32ULL    // This display process can ask its programs.
+#define SURFACE_META_ANSWERED 64ULL // All programs have answered the last question.
+#define SURFACE_META_WOKE 128ULL    // The saved memory came back, or the guest goes on after a copy.
+// No program has a window with a frame, but one without a frame is there, for example a splash screen.
+#define SURFACE_META_BARE 256ULL
+
 // Asks the session script to end its programs while they still have their display. The session then
 // ends this process too. Returns 0 when no session listens. The caller ends by itself in that case.
 static int ask_session_to_end(void) {

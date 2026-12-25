@@ -18,9 +18,11 @@ use std::time::Duration;
 use cranos_runtime::futex::{FUTEX_RELATIVE_TIMEOUT, Timespec};
 
 use crate::core_tls;
+use crate::cpu;
 use crate::idt;
 use crate::pal;
 use crate::smp;
+use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 
 const TDATA_INIT_MAGIC: u64 = 0xCAFE_BABE_1234_5678;
@@ -82,6 +84,122 @@ pub fn tls_check_json() -> String {
         layout.tcb_offset,
         pal::futex_active_waiters(),
     )
+}
+
+/// The results of [`wake_cores`].
+#[derive(Default)]
+struct Wakes {
+    /// The cores that slept at the same time.
+    asleep: usize,
+    jobs: usize,
+    /// Jobs without one of the cores.
+    short: usize,
+    longest_ns: u64,
+    device: usize,
+    spare: usize,
+    /// The sleep of a reserved core with a timer of 2 ms.
+    timer_ns: u64,
+}
+
+impl Wakes {
+    fn ok(&self, cores: usize) -> bool {
+        let others = cores - 1;
+        (self.asleep, self.device, self.spare, self.short) == (others, others, others, 0)
+            && (others == 0 || self.jobs > 0 && self.timer_ns >= 1_900_000)
+    }
+}
+
+fn wait_until(limit_ms: u64, done: impl Fn() -> bool) -> bool {
+    let end = cpu::now_nanos() + limit_ms * 1_000_000;
+    while !done() {
+        if cpu::now_nanos() > end {
+            return false;
+        }
+        smp::cpu_relax();
+    }
+    true
+}
+
+static TIMER_SLEEP_NS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn sleep_with_timer(_: *mut ()) {
+    let start = cpu::now_nanos();
+    smp::arm_ap_oneshot_timer_ticks(smp::ap_lapic_ticks_per_ms().saturating_mul(2));
+    // The wake for the start of this core can come late and end a sleep. Without the timer the last sleep never ends.
+    while cpu::now_nanos() - start < 1_900_000 {
+        smp::enter_deep_idle_sti();
+    }
+    TIMER_SLEEP_NS.store(cpu::now_nanos() - start, Ordering::SeqCst);
+}
+
+/// Gives each kind of work to cores that sleep until an interrupt. A lost wake holds `parallel_run` for
+/// ever, so the caller of the test needs a time limit.
+fn wake_cores(cores: usize) -> Wakes {
+    let all_sleep = || (1..cores).all(smp::sleeps);
+    let mut wakes = Wakes::default();
+    if cores < 2 {
+        return wakes;
+    }
+    wait_until(2_000, all_sleep);
+    wakes.asleep = (1..cores).filter(|&core| smp::sleeps(core)).count();
+    if wakes.asleep < cores - 1 {
+        return wakes;
+    }
+
+    let run_job = |wakes: &mut Wakes| {
+        let (took_part, latest) = (AtomicUsize::new(0), AtomicU64::new(0));
+        let start = cpu::now_nanos();
+        smp::parallel_run(cores, &|_, _| {
+            latest.fetch_max(cpu::now_nanos().saturating_sub(start), Ordering::Relaxed);
+            took_part.fetch_add(1, Ordering::Relaxed);
+        });
+        wakes.jobs += 1;
+        wakes.short += usize::from(took_part.into_inner() != cores);
+        wakes.longest_ns = wakes.longest_ns.max(latest.into_inner());
+    };
+    let end = cpu::now_nanos() + 300_000_000;
+    while wakes.jobs < 32 || wakes.jobs < 2_000 && cpu::now_nanos() < end {
+        // One job comes while all cores sleep. The next one comes at the moment when one core falls asleep.
+        let falls_asleep = 1 + wakes.jobs / 2 % (cores - 1);
+        let is_even = wakes.jobs % 2 == 0;
+        wait_until(100, || if is_even { all_sleep() } else { smp::sleeps(falls_asleep) });
+        run_job(&mut wakes);
+    }
+
+    const SLOT: usize = idt::DRIVER_MSI_VECTOR_COUNT - 1;
+    for core in 1..cores {
+        wait_until(1_000, || smp::sleeps(core));
+        let before = idt::peek_driver_msi_count(SLOT);
+        smp::interrupt_core(core, idt::DRIVER_MSI_VECTOR_BASE + SLOT as u8);
+        wakes.device += usize::from(wait_until(1_000, || idt::peek_driver_msi_count(SLOT) != before));
+    }
+
+    wait_until(1_000, all_sleep);
+    let done = Arc::new(AtomicUsize::new(0));
+    let piece = |_| {
+        let done = done.clone();
+        Work::new(move || {
+            done.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+    };
+    spare_work::give((1..cores).map(piece).collect());
+    wait_until(1_000, || done.load(Ordering::SeqCst) == cores - 1);
+    wakes.spare = done.load(Ordering::SeqCst);
+
+    wait_until(1_000, all_sleep);
+    TIMER_SLEEP_NS.store(0, Ordering::SeqCst);
+    if let Some(core) = smp::alloc_dedicated_ap() {
+        unsafe { smp::start_dedicated_aps(&[(core, sleep_with_timer, core::ptr::null_mut())]) };
+        if wait_until(1_000, || smp::is_ap_done(core)) {
+            smp::release_dedicated_ap_handle(core);
+            wakes.timer_ns = TIMER_SLEEP_NS.load(Ordering::SeqCst);
+            // The core takes part again. The others did not see the last start.
+            wait_until(1_000, all_sleep);
+            run_job(&mut wakes);
+        }
+    }
+    wakes
 }
 
 /// Runs the full SMP synchronization + `%fs:` TLS + nested trap + SVM `VMSAVE`/`VMLOAD` selftest.
@@ -381,6 +499,11 @@ pub fn run_selftest_json() -> String {
     };
     set_bsp_tls_sentinel(BSP_TLS_DEFAULT_TAG);
 
+    // 4. Work, a timer and a device wake each core out of its sleep.
+    let by_interrupt = smp::sleeps_until_interrupt();
+    let wakes = if by_interrupt { wake_cores(ran_cores) } else { Wakes::default() };
+    let wakes_ok = !by_interrupt || wakes.ok(ran_cores);
+
     let active_waiters = pal::futex_active_waiters();
     let expected_mutex = (ran_cores as u64) * ITERS;
     let expected_rw = (ran_cores as u64) * RW_ITERS;
@@ -411,10 +534,11 @@ pub fn run_selftest_json() -> String {
         && multicore_cond_ok
         && fault_tls_ok
         && svm_tls_ok
+        && wakes_ok
         && active_waiters == 0;
 
     format!(
-        "{{\"ok\":{},\"physical_cores\":{},\"ran_cores\":{},\"distinct_fs\":{},\"distinct_tls\":{},\"tls_errors\":{},\"std_mutex_sum\":{},\"spin_mutex_sum\":{},\"expected_mutex\":{},\"rw_sum\":{},\"expected_rw\":{},\"once_inits\":{},\"arc_sum\":{},\"arc_strong\":{},\"cond_timeout_ok\":{},\"cond_cancel_ok\":{},\"cond_publish_ok\":{},\"futex_unchanged_ok\":{},\"futex_wake_ret\":{},\"recovery_ownership_ok\":{},\"ap_msr_ok\":{},\"fault_tls_ok\":{},\"svm_tested\":{},\"svm_tls_ok\":{},\"svm_note\":\"{}\",\"active_futex_waiters\":{}}}\n",
+        "{{\"ok\":{},\"physical_cores\":{},\"ran_cores\":{},\"distinct_fs\":{},\"distinct_tls\":{},\"tls_errors\":{},\"std_mutex_sum\":{},\"spin_mutex_sum\":{},\"expected_mutex\":{},\"rw_sum\":{},\"expected_rw\":{},\"once_inits\":{},\"arc_sum\":{},\"arc_strong\":{},\"cond_timeout_ok\":{},\"cond_cancel_ok\":{},\"cond_publish_ok\":{},\"futex_unchanged_ok\":{},\"futex_wake_ret\":{},\"recovery_ownership_ok\":{},\"ap_msr_ok\":{},\"fault_tls_ok\":{},\"svm_tested\":{},\"svm_tls_ok\":{},\"svm_note\":\"{}\",\"wakes\":{{\"ok\":{},\"by_interrupt\":{},\"asleep\":{},\"jobs\":{},\"short_jobs\":{},\"longest_us\":{},\"device\":{},\"spare\":{},\"timer_us\":{}}},\"active_futex_waiters\":{}}}\n",
         ok,
         smp::physical_cores(),
         ran_cores,
@@ -440,6 +564,15 @@ pub fn run_selftest_json() -> String {
         svm_tested,
         svm_tls_ok,
         svm_note.replace('"', "'"),
+        wakes_ok,
+        by_interrupt,
+        wakes.asleep,
+        wakes.jobs,
+        wakes.short,
+        wakes.longest_ns / 1_000,
+        wakes.device,
+        wakes.spare,
+        wakes.timer_ns / 1_000,
         active_waiters,
     )
 }

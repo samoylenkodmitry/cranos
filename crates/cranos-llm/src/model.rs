@@ -707,19 +707,30 @@ impl<'a> Model<'a> {
 
     /// Request zeroed F16 storage for both dense attention caches in one
     /// reservation. Recurrent models manage their own specialized state.
+    /// Returns the number of `u16` elements needed in the dense KV arena, or `0` for non-dense models.
+    pub fn dense_kv_elements(&self) -> Result<usize, &'static str> {
+        if !matches!(self.backend, ModelBackend::Dense(_)) {
+            return Ok(0);
+        }
+        let cfg = &self.config;
+        let kv_dim = cfg.n_kv_heads.checked_mul(cfg.head_dim).ok_or("KV width overflow")?;
+        cfg.n_layers
+            .checked_mul(cfg.max_seq_len)
+            .and_then(|n| n.checked_mul(kv_dim))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("KV cache size overflow")
+    }
+
     pub fn new_state_with_dense_kv(
         &self,
         reserve: impl FnOnce(usize) -> Result<&'static mut [u16], &'static str>,
     ) -> Result<InferenceState, &'static str> {
-        if !matches!(self.backend, ModelBackend::Dense(_)) {
+        let elements = self.dense_kv_elements()?;
+        if elements == 0 {
             return Ok(self.new_state());
         }
         let cfg = &self.config;
-        let kv_dim = cfg.n_kv_heads.checked_mul(cfg.head_dim).ok_or("KV width overflow")?;
-        let elements = cfg.n_layers.checked_mul(cfg.max_seq_len)
-            .and_then(|n| n.checked_mul(kv_dim))
-            .and_then(|n| n.checked_mul(2))
-            .ok_or("KV cache size overflow")?;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
         let storage = reserve(elements)?;
         if storage.len() != elements {
             return Err("incorrect KV cache reservation");

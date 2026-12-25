@@ -158,10 +158,13 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, first_devices=(), extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, remote_screen=None):
+          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, remote_screen=None,
+          keep_variables=False):
+    """`keep_variables`: the firmware of this start has the variables of the last one."""
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
-    shutil.copyfile(template, variables)
+    if not (keep_variables and variables.exists()):
+        shutil.copyfile(template, variables)
     log = tmp / "serial.log"
     log.write_text("")
     with socket.socket() as sock:
@@ -183,7 +186,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.
-        # The secondary CPU spins while the bootstrap CPU sleeps. Under
+        # A second CPU looks for work in a loop before it sleeps. Under
         # instruction counting that can cost more than 90 host seconds
         # per guest second before a DHCP retry. Let QEMU advance to the
         # next timer when the guest halts. Regular TCG and KVM keep SMP.

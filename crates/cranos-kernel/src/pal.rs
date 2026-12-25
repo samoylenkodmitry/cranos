@@ -8,10 +8,14 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::ffi::{c_char, c_void};
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cranos_runtime::entropy::{self, Pool};
 use cranos_runtime::futex::{EINVAL, FutexTable, Timespec};
 
 use crate::cpu;
 use crate::serial;
+use crate::sync::SpinMutex;
 
 const EBADF: i32 = 9;
 const EFAULT: i32 = 14;
@@ -411,39 +415,40 @@ pub(crate) fn try_rdrand_u64() -> Option<u64> {
     None
 }
 
+static POOL: SpinMutex<Pool> = SpinMutex::new(Pool::new());
+/// The times of the last events, for example of keys and network packets.
+static EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the random bytes of the firmware.
+pub(crate) fn seed_random(firmware: &[u8]) {
+    POOL.lock().add_firmware(firmware);
+}
+
+/// The time of an event that nobody can predict exactly.
+pub(crate) fn event_time() {
+    let time = unsafe { core::arch::x86_64::_rdtsc() };
+    let _ = EVENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.rotate_left(11) ^ time));
+}
+
+/// Fills `out`. The error means that these bytes make no key that stays on a disk.
+pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
+    let mut words: entropy::Words = [0; 8];
+    let has_words = words.iter_mut().all(|word| try_rdrand_u64().map(|new| *word = new).is_some());
+    let times = [unsafe { core::arch::x86_64::_rdtsc() }, cpu::now_nanos(), EVENTS.load(Ordering::Relaxed)];
+    POOL.lock().draw(has_words.then_some(&words), &times, out)
+}
+
 unsafe fn fill_entropy_bytes(dest: *mut u8, len: usize) {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0xA076_1D64_78BD_642F);
-    if dest.is_null() || len == 0 {
-        return;
-    }
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let ctr = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    let mut z = tsc ^ ctr ^ try_rdrand_u64().unwrap_or(0);
-    let mut off = 0usize;
-    while off < len {
-        let word = if let Some(hw) = try_rdrand_u64() {
-            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            hw ^ z.rotate_left(17)
-        } else {
-            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut x = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            x ^ (x >> 31)
-        };
-        let bytes = word.to_le_bytes();
-        let take = (len - off).min(8);
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(off), take);
-        }
-        off += take;
+    if !dest.is_null() {
+        // SAFETY: the caller gives memory of this length.
+        let _ = fill_random(unsafe { core::slice::from_raw_parts_mut(dest, len) });
     }
 }
 
-/// Random bytes, for a salt or a key.
+/// Random bytes, for a salt or a connection.
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
-    unsafe { fill_entropy_bytes(bytes.as_mut_ptr(), N) };
+    let _ = fill_random(&mut bytes);
     bytes
 }
 

@@ -150,11 +150,16 @@ pub enum UiAction {
     OpenOrResumeContainer(usize),
     CloseGuest(u64),
     /// Shows a guest in the common window. A dock click on the guest in front hides the window.
-    ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
+    /// `launch`: the program in a shared guest. `dock`: a second click hides the window.
+    ShowGuest { binding: cranos_runtime::surface::Binding, launch: Option<u32>, dock: bool },
     /// See [`crate::session_end::quit`].
     QuitGuest(u64),
+    /// Ends a closed program that keeps the graphics card. The text is the key of its memory.
+    EndKeptCard(String),
     /// Quits the program of this window. See [`crate::live_window::quit_programs`].
     QuitProgram(cranos_runtime::focus_contract::HostWindowId),
+    /// See [`crate::live_window::close_v2_window`].
+    CloseV2Window(cranos_runtime::focus_contract::HostWindowId),
     /// Quits a guest and starts this entry of the catalog fresh.
     RelaunchGuest(u64, usize),
     SelectGuest(u64, u64),
@@ -256,6 +261,8 @@ pub enum UiAction {
     CloseEnded(u64),
     /// Starts the program of this panel.
     OpenAgain(u64),
+    /// Ends a closed program that waits in the memory. The text is the name of its memory.
+    QuitClosed(String),
     LockScreen,
     /// Opens the screen that sets, changes or removes the password.
     Password(crate::lock_screen::Task),
@@ -310,6 +317,7 @@ pub struct ContainerEditorDraft {
     pub collects: bool,
     pub extra: Option<cranos_runtime::guest_net::Ports>,
     pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
+    pub keep_memory: bool,
 }
 
 impl ContainerEditorDraft {
@@ -337,6 +345,7 @@ impl ContainerEditorDraft {
             collects: entry.collects,
             extra: entry.extra,
             vr_grant: entry.vr_grant,
+            keep_memory: entry.keep_memory,
         }
     }
 
@@ -384,6 +393,7 @@ impl ContainerEditorDraft {
             collects: false,
             extra: None,
             vr_grant: None,
+            keep_memory: true,
         }
     }
 
@@ -411,6 +421,7 @@ impl ContainerEditorDraft {
             self.share_group.clone(),
         )?
         .with_clipboard_policy(self.clipboard_policy)
+        .with_keep_memory(self.keep_memory)
         .with_home_dir(self.home_dir.clone())
         .map(|mut entry| {
             entry.collects = self.collects;
@@ -501,6 +512,7 @@ pub struct UiShared {
     pub draft: String,
     pub phase: SessionPhase,
     pub llm_waiting_busy_cores: bool,
+    pub llm_gpu_cooling: bool,
     pub thinking: bool,
     pub tools_enabled: bool,
     pub ring0_unlocked: bool,
@@ -577,6 +589,7 @@ impl UiShared {
             draft: String::new(),
             phase: SessionPhase::Idle,
             llm_waiting_busy_cores: false,
+            llm_gpu_cooling: false,
             thinking: false,
             tools_enabled: default_tools,
             ring0_unlocked: false,

@@ -33,6 +33,7 @@ use crate::desktop::{
     AppId, BarMenu, DOCK_AREA_H, DesktopState, LayoutMode, SnapZone, TOP_BAR_H,
 };
 use crate::llm_session::SessionPhase;
+use crate::svm_uefi::windows_base::State;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiHandle, UiShared};
 
@@ -252,6 +253,7 @@ fn model_activity(s: &UiShared) -> Option<String> {
     }
     match s.phase {
         SessionPhase::Idle => None,
+        _ if s.llm_gpu_cooling => Some(String::from("Waiting for GPU to cool")),
         SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
             Some(format!("Tool {done}/{total}"))
         }
@@ -645,6 +647,16 @@ pub fn quit(id: AppId) -> UiAction {
     UiAction::WinClose(id)
 }
 
+/// Text beside a command that closes a program, and beside one that ends it. Both are empty for a
+/// program without kept memory, because both commands end it.
+pub const fn close_hint(keeps: bool) -> &'static str {
+    if keeps { "Continues later" } else { "" }
+}
+
+pub const fn quit_hint(keeps: bool) -> &'static str {
+    if keeps { "Starts new" } else { "" }
+}
+
 /// Action of each "Quit" for a guest that uses the common window.
 pub fn quit_guest(surface: u64) -> UiAction {
     UiAction::QuitGuest(surface)
@@ -655,18 +667,28 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     match front {
         Front::Builtin(id) => {
             let name = front.name();
+            let keeps = *id == AppId::Guest
+                && crate::home_mark::can_keep(crate::live_window::common_surface());
             vec![
                 MenuItem::Title(String::from(id.summary())),
                 MenuItem::Separator,
                 Command::new(format!("Hide {name}"), act(shared, UiAction::WinMinimize(*id)))
                     .tag("menu:hide")
                     .into(),
-                Command::new(format!("Quit {name}"), act(shared, quit(*id))).tag("menu:quit").into(),
+                Command::new(format!("Quit {name}"), act(shared, quit(*id)))
+                    .tag("menu:quit")
+                    .hint(quit_hint(keeps))
+                    .into(),
             ]
         }
         Front::Guest(window, name) => vec![
+            Command::new("Close Window", act(shared, UiAction::CloseV2Window(*window)))
+                .tag("menu:close")
+                .hint(close_hint(crate::live_window::closes_program(*window).is_some()))
+                .into(),
             Command::new(format!("Quit {name}"), act(shared, UiAction::QuitProgram(*window)))
                 .tag("menu:quit")
+                .hint(quit_hint(crate::live_window::can_keep_program(*window)))
                 .into(),
         ],
         _ => vec![
@@ -723,7 +745,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
         windows.push(command.checked(is_front(id)).into());
     }
     for guest in crate::live_window::common_guests() {
-        let show = UiAction::ShowGuest { binding: guest.binding, dock: false };
+        let show = UiAction::ShowGuest { binding: guest.binding, launch: guest.launch, dock: false };
         let command = Command::new(guest.label, act(shared, show));
         windows.push(command.checked(guest.shown && is_front(AppId::Guest)).into());
     }
@@ -795,17 +817,17 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
         let relaunch = act(shared, relaunch);
         items.push(Command::new("Relaunch App", relaunch).tag("menu:relaunch").into());
     }
-    if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {
-        let open = crate::win_agent_host::recovery_desktop_active();
-        let label = if open { "Return to App Windows" } else { "Open Recovery Desktop" };
-        let run = act(shared, UiAction::SetWinRecoveryDesktop(!open));
-        items.push(Command::new(label, run).tag("menu:recovery").into());
+    // The settings of the container open this view.
+    if crate::win_agent_host::recovery_desktop_active() {
+        let back = act(shared, UiAction::SetWinRecoveryDesktop(false));
+        items.push(Command::new("Return to App Windows", back).tag("menu:recovery").into());
     }
     let all = act(shared, UiAction::ShowContainers { dock: false });
     items.push(Command::new("All Containers…", all).tag("menu:containers").into());
     items.push(MenuItem::Separator);
     let close = act(shared, UiAction::CloseGuest(surface));
-    items.push(Command::new("Close Container", close).tag("menu:close-container").into());
+    let hint = close_hint(crate::home_mark::can_keep(surface));
+    items.push(Command::new("Close Container", close).tag("menu:close-container").hint(hint).into());
     items
 }
 
@@ -1600,10 +1622,10 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                     let label = if fits { label } else { "Show".into() };
                     PushButton(end_tag(panel, "session-end:show"), label, ButtonKind::Normal, true, show);
                 }
-                if cancel {
+                if let Some(label) = cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");
-                    PushButton(tag, "Cancel".into(), ButtonKind::Normal, true, cancel);
+                    PushButton(tag, label.into(), ButtonKind::Normal, true, cancel);
                 }
                 if let Some(label) = anyway {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));
@@ -1673,7 +1695,11 @@ fn WaitingApps(shared: &Shared, waiting: Vec<(cranos_runtime::win_lifecycle::Run
         ColumnSpec::default(),
         move || {
             let p = palette();
-            Label("Waiting for Windows".into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
+            let title = match crate::svm_uefi::windows_base::state() {
+                State::Ready => "Opening",
+                _ => "CranOS prepares Windows",
+            };
+            Label(title.into(), strong(p.label, size::BODY), Modifier::empty().height(22.0));
             for (run, label) in &waiting {
                 let cancel = Rc::new(act(&shared, UiAction::CancelWindowsLaunch(*run)));
                 let label = label.clone();

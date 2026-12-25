@@ -8,21 +8,60 @@
 //! (~550 QMDs in coherent sysmem). Each token launch patches only `tok`, `pos`, and `seq_len`,
 //! writes one GPFIFO entry, rings the `NV_USERMODE` doorbell, and awaits one sysmem semaphore.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_llm::{Model, ParallelRunner};
 
 use crate::cpu;
 use crate::kprintln;
-use crate::nvgpu::flush_dma_pub;
+use crate::mem;
+use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
+use crate::nvgpu_qwen4::VramSlab;
 
 const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0 (both 256-byte aligned!)
+const KV_ZERO_STEP_BYTES: usize = 8 << 20;
+const REPACK_CHUNK_MAX_BYTES: usize = 4 << 20;
+
+/// Incremental progress returned by [`GpuUploadJob::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadStep {
+    Pending { done: usize, total: usize },
+    Done(bool),
+}
+
+/// Unified incremental GPU weight uploader for both dense `Q8_0` and hybrid `Qwen4Exp` models.
+pub enum GpuUploadJob {
+    Dense(Box<DenseUploadJob>),
+    Qwen4(Box<crate::nvgpu_qwen4::Qwen4UploadJob>),
+}
+
+impl GpuUploadJob {
+    /// True while awaiting an asynchronous GPU-service `CardTake`/`CardGive` RPC reply.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        match self {
+            Self::Dense(job) => job.is_waiting_card_rpc(),
+            Self::Qwen4(job) => job.is_waiting_card_rpc(),
+        }
+    }
+
+    pub fn step(&mut self, model: &Model<'_>, budget_ns: u64) -> Result<UploadStep, String> {
+        match self {
+            Self::Dense(job) => job.step(model, budget_ns),
+            Self::Qwen4(job) => {
+                let q4 = model
+                    .qwen4exp()
+                    .ok_or_else(|| String::from("qwen4exp model missing during upload"))?;
+                job.step(q4, budget_ns)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Q8MatGpu {
@@ -38,14 +77,13 @@ struct NvGpuLlm {
     vram_used_mib: u64,
     // Pre-built hardware-chained QMD pipeline: CPU shadow in coherent sysmem, executed from VRAM
     // (fits inside TU106M's 4 MiB L2 cache so SM cbuf0 reads never cross PCIe).
-    graph_sys_va: u64,
-    graph_sys_pa: u64,
+    graph_sys: GpuSysBuf,
     graph_vram_va: u64,
     graph_bytes: usize,
     last_layer_down_slot: usize,
     output_norm_slot: usize,
     argmax_slot: usize,
-    // Byte offsets within `graph_sys_pa` for fast per-token patching.
+    // Byte offsets within `graph_sys` for fast per-token patching.
     tok_patch_off: usize,
     rope_pos_offs: Vec<usize>,
     attn_seq_offs: Vec<usize>,
@@ -53,7 +91,7 @@ struct NvGpuLlm {
     tail_with_logits: bool,
     // Output buffers.
     logits_va: u64,
-    argmax_sys_pa: u64,
+    argmax_sys: GpuSysBuf,
 }
 
 static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -96,6 +134,17 @@ pub fn unload_active() {
     }
 }
 
+/// Detaches any active GPU model handle without issuing blocking arena-reset RPCs so an
+/// upcoming incremental upload job can reclaim old slabs non-blockingly while preserving a
+/// freshly mapped shared `ReadWindow`.
+fn clear_active_for_reupload() {
+    crate::nvgpu_qwen4::clear_active_for_reupload();
+    GPU_LLM_ACTIVE.store(false, Ordering::Release);
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(ACTIVE_LLM)).take();
+    }
+}
+
 #[inline]
 fn wr32_le(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -111,65 +160,84 @@ fn wr_f32_le(buf: &mut [u8], off: usize, v: f32) {
     wr32_le(buf, off, v.to_bits());
 }
 
-fn upload_f32_slice(st: &mut ComputeState, data: &[f32]) -> Result<u64, String> {
-    let bytes = unsafe { core::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-    let (va, _) = st.alloc_vram_mapped(bytes.len() as u64, 4096)?;
-    st.flush_tlb();
-    st.upload_bytes_to_vram(va, bytes)?;
-    Ok(va)
+#[inline]
+fn align256(n: u64) -> u64 {
+    (n + 255) & !255
 }
 
-/// Uploads a raw GGML `Q8_0` matrix into VRAM via the reusable raw staging buffer and repacks
-/// it on-GPU via `repack_q8_0` into 32-byte-aligned `qs` (`[i8]`) + `ds` (`[f16]`).
-fn upload_and_repack_q8(
-    st: &mut ComputeState,
-    raw_q8: &[u8],
-    raw_stage_va: u64,
-    raw_stage_blocks: usize,
-) -> Result<Q8MatGpu, String> {
-    if (raw_q8.len() % 34) != 0 {
-        return Err(format!("invalid Q8_0 byte length {}", raw_q8.len()));
-    }
-    let total_blocks = raw_q8.len() / 34;
-    let qs_bytes = (total_blocks as u64) * 32;
-    let ds_bytes = (total_blocks as u64) * 2;
-    let (qs_va, _) = st.alloc_vram_mapped(qs_bytes, if qs_bytes >= (2 << 20) { 2 << 20 } else { 4096 })?;
-    let (ds_va, _) = st.alloc_vram_mapped(ds_bytes, 4096)?;
-    st.flush_tlb();
+#[inline]
+fn f32_slab_bytes(len: usize) -> u64 {
+    align256((len as u64) * 4)
+}
 
-    let mut blk_done = 0usize;
-    let repack_prog = st.kernels.repack_q8_0;
-    while blk_done < total_blocks {
-        let take_blks = (total_blocks - blk_done).min(raw_stage_blocks);
-        let byte_start = blk_done * 34;
-        let byte_len = take_blks * 34;
-        st.upload_bytes_to_vram(raw_stage_va, &raw_q8[byte_start..byte_start + byte_len])?;
-
-        let mut p = [0u8; 28];
-        wr64_le(&mut p, 0, raw_stage_va);
-        wr64_le(&mut p, 8, qs_va + (blk_done as u64) * 32);
-        wr64_le(&mut p, 16, ds_va + (blk_done as u64) * 2);
-        wr32_le(&mut p, 24, take_blks as u32);
-        st.launch_single_sync(
-            &nvgpu_kernels::K_REPACK_Q8_0,
-            repack_prog,
-            (take_blks as u32).div_ceil(128),
-            128,
-            &p,
-        )?;
-        blk_done += take_blks;
+#[inline]
+fn q8_slab_bytes(raw: &[u8]) -> Result<u64, String> {
+    if (raw.len() % 34) != 0 {
+        return Err(format!("invalid Q8_0 byte length {}", raw.len()));
     }
+    let blocks = (raw.len() / 34) as u64;
+    Ok(align256(blocks * 32) + align256(blocks * 2))
+}
+
+fn alloc_q8_in_slab(slab: &mut VramSlab, raw: &[u8]) -> Result<Q8MatGpu, String> {
+    if (raw.len() % 34) != 0 {
+        return Err(format!("invalid Q8_0 byte length {}", raw.len()));
+    }
+    let blocks = (raw.len() / 34) as u64;
+    let qs_va = slab.alloc(blocks * 32, 256)?;
+    let ds_va = slab.alloc(blocks * 2, 256)?;
     Ok(Q8MatGpu { qs_va, ds_va })
 }
 
-struct GraphBuilder {
-    base_va: u64,
-    base_pa: u64,
-    count: usize,
-    cap: usize,
+#[allow(clippy::too_many_arguments)]
+fn repack_q8_chunk(
+    st: &mut ComputeState,
+    raw_q8: &[u8],
+    mat: Q8MatGpu,
+    blk_done: usize,
+    take_blks: usize,
+    raw_stage_va: u64,
+    arena_pa: u64,
+    arena_cap: u64,
+    arena_gpu_va: u64,
+) -> Result<(), String> {
+    let byte_start = blk_done * 34;
+    let byte_len = take_blks * 34;
+    let slice = &raw_q8[byte_start..byte_start + byte_len];
+    let slice_pa = slice.as_ptr() as u64;
+    if arena_gpu_va != 0
+        && slice_pa >= arena_pa
+        && slice_pa.saturating_add(byte_len as u64) <= arena_pa.saturating_add(arena_cap)
+    {
+        let src_va = arena_gpu_va + (slice_pa - arena_pa);
+        st.dma_copy_sync(raw_stage_va, src_va, byte_len)?;
+    } else {
+        st.upload_bytes_to_vram(raw_stage_va, slice)?;
+    }
+    let mut p = [0u8; 28];
+    wr64_le(&mut p, 0, raw_stage_va);
+    wr64_le(&mut p, 8, mat.qs_va + (blk_done as u64) * 32);
+    wr64_le(&mut p, 16, mat.ds_va + (blk_done as u64) * 2);
+    wr32_le(&mut p, 24, take_blks as u32);
+    let repack_prog = st.kernels.repack_q8_0;
+    st.launch_single_sync(
+        &nvgpu_kernels::K_REPACK_Q8_0,
+        repack_prog,
+        (take_blks as u32).div_ceil(128),
+        128,
+        &p,
+    )
 }
 
-impl GraphBuilder {
+struct GraphBuilder<'a> {
+    base_va: u64,
+    sys: &'a GpuSysBuf,
+    count: usize,
+    cap: usize,
+    err: Option<String>,
+}
+
+impl<'a> GraphBuilder<'a> {
     fn push(
         &mut self,
         kern: &NvKernelBlob,
@@ -191,25 +259,33 @@ impl GraphBuilder {
         cbuf[poff..poff + params.len()].copy_from_slice(params);
 
         let qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
-        let slot_pa = self.base_pa + slot_off as u64;
-        unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), slot_pa as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (slot_pa + 256) as *mut u8, 512);
+        if self.err.is_none()
+            && let Err(e) = self
+                .sys
+                .write_bytes(slot_off, &qmd.bytes)
+                .and_then(|()| self.sys.write_bytes(slot_off + 256, &cbuf))
+        {
+            self.err = Some(e);
         }
 
         // Chain previous QMD onto this one.
-        if idx > 0 {
-            let prev_pa = self.base_pa + ((idx - 1) * SLOT_STRIDE) as u64;
-            let mut prev = QmdV203::zeroed();
-            unsafe {
-                core::ptr::copy_nonoverlapping(prev_pa as *const u8, prev.bytes.as_mut_ptr(), 256);
-            }
-            prev.set_dependent(qmd_va);
-            unsafe {
-                core::ptr::copy_nonoverlapping(prev.bytes.as_ptr(), prev_pa as *mut u8, 256);
-            }
+        if idx > 0
+            && self.err.is_none()
+            && let Err(e) = self
+                .sys
+                .patch_qmd((idx - 1) * SLOT_STRIDE, |prev| prev.set_dependent(qmd_va))
+        {
+            self.err = Some(e);
         }
         idx
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if let Some(ref e) = self.err {
+            Err(e.clone())
+        } else {
+            Ok(())
+        }
     }
 
     fn param_byte_off(&self, slot: usize, param_rel_off: usize) -> usize {
@@ -217,137 +293,654 @@ impl GraphBuilder {
     }
 }
 
-/// Uploads and compiles the hardware-chained QMD graph for a pure-`Q8_0` dense model.
-pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
-    unload_active();
-    if !nvgpu_exec::is_compute_ready() {
-        return Ok(false);
-    }
-    if let Some(q4) = model.qwen4exp() {
-        return crate::nvgpu_qwen4::try_load(q4);
-    }
-    let Some(view) = model.dense_q8_view() else {
-        kprintln!(
-            "[nvgpu-llm] '{}' ({}) is not pure-Q8_0 head_dim=128; staying on CPU",
-            model.config.name,
-            model.config.arch
-        );
-        return Ok(false);
-    };
+#[derive(Clone, Copy)]
+struct LayerGpu {
+    attn_norm: u64,
+    q: Q8MatGpu,
+    k: Q8MatGpu,
+    v: Q8MatGpu,
+    o: Q8MatGpu,
+    ffn_norm: u64,
+    gate: Q8MatGpu,
+    up: Q8MatGpu,
+    down: Q8MatGpu,
+    kc: u64,
+    vc: u64,
+}
 
-    let c = &model.config;
-    let dim = c.embed_dim;
-    let ffn = c.ffn_dim;
-    let nh = c.n_heads;
-    let nkvh = c.n_kv_heads;
-    let hd = c.head_dim;
-    let kv_dim = nkvh * hd;
-    let vocab = c.vocab_size;
-    let max_seq = c.max_seq_len;
-    let n_layers = view.layers.len();
-    let nb_dim = (dim / 32) as u32;
-    let nb_ffn = (ffn / 32) as u32;
+enum DenseStage {
+    ResetArena,
+    MapArena,
+    AllocSlab { idx: u8, waiting: bool },
+    UploadBaseF32 { which: u8 },
+    ZeroKv { off: usize },
+    UploadBase { which: u8, blk_done: usize },
+    UploadLayer { li: usize, which: u8, blk_done: usize },
+    BuildGraph,
+    CloseWindow,
+    Finished,
+}
 
-    let t0 = cpu::now_nanos();
-    let llm = nvgpu_exec::with_compute(|st| {
-        st.reset_model_arena();
-        let est_mib = (c.total_weight_bytes >> 20) + 192;
-        if est_mib > st.vram_free_mib() {
-            return Err(format!(
-                "model needs ~{} MiB VRAM, only {} MiB free",
-                est_mib,
-                st.vram_free_mib()
-            ));
+/// Stepped dense `Q8_0` weight uploader backed by 3 contiguous VRAM slabs and optional `ReadWindow` DMA.
+pub struct DenseUploadJob {
+    t0: u64,
+    n_layers: usize,
+    arena_pa: u64,
+    arena_cap: u64,
+    arena_gpu_va: u64,
+    w_bytes: u64,
+    kv_layer_bytes: u64,
+    kv_total_bytes: usize,
+    act_bytes: u64,
+    raw_stage_va: u64,
+    chunk_blocks: usize,
+    w_slab: Option<VramSlab>,
+    kv_slab_va: u64,
+    tok_embd: Q8MatGpu,
+    out_norm_va: u64,
+    lm_head: Q8MatGpu,
+    rope_cos_va: u64,
+    rope_sin_va: u64,
+    layers_gpu: Vec<LayerGpu>,
+    x_va: u64,
+    q_va: u64,
+    k_va: u64,
+    v_va: u64,
+    aout_va: u64,
+    gate_va: u64,
+    up_va: u64,
+    act_qs_va: u64,
+    act_ds_va: u64,
+    logits_va: u64,
+    argmax_sys: Option<GpuSysBuf>,
+    graph_sys: Option<GpuSysBuf>,
+    graph_vram_va: u64,
+    graph_bytes: usize,
+    built_llm: Option<NvGpuLlm>,
+    stage: DenseStage,
+    waiting_card_rpc: bool,
+    boosted: bool,
+    allocated: bool,
+    finished: bool,
+    max_substep_us: u64,
+    max_substep: &'static str,
+}
+
+impl DenseUploadJob {
+    fn start(model: &Model<'_>) -> Result<Option<Self>, String> {
+        let Some(view) = model.dense_q8_view() else {
+            kprintln!(
+                "[nvgpu-llm] '{}' ({}) is not pure-Q8_0 head_dim=128; staying on CPU",
+                model.config.name,
+                model.config.arch
+            );
+            return Ok(None);
+        };
+        let c = &model.config;
+        let dim = c.embed_dim;
+        let ffn = c.ffn_dim;
+        let nh = c.n_heads;
+        let nkvh = c.n_kv_heads;
+        let hd = c.head_dim;
+        let kv_dim = nkvh * hd;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let n_layers = view.layers.len();
+        let kv_layer_bytes = align256((max_seq * kv_dim * 2) as u64);
+        let kv_total_bytes = (n_layers as u64) * 2 * kv_layer_bytes;
+
+        let mut w_bytes = f32_slab_bytes(view.output_norm.len())
+            + f32_slab_bytes(view.rope_cos.len())
+            + f32_slab_bytes(view.rope_sin.len())
+            + q8_slab_bytes(view.token_embd)?
+            + q8_slab_bytes(view.output)?;
+        for l in &view.layers {
+            w_bytes += f32_slab_bytes(l.attn_norm.len())
+                + f32_slab_bytes(l.ffn_norm.len())
+                + q8_slab_bytes(l.attn_q)?
+                + q8_slab_bytes(l.attn_k)?
+                + q8_slab_bytes(l.attn_v)?
+                + q8_slab_bytes(l.attn_output)?
+                + q8_slab_bytes(l.ffn_gate)?
+                + q8_slab_bytes(l.ffn_up)?
+                + q8_slab_bytes(l.ffn_down)?;
         }
-        kprintln!(
-            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={}) to RTX 2070 GDDR6...",
-            c.name, n_layers, dim, ffn, nh, nkvh, vocab, max_seq
-        );
+        w_bytes += 2 << 20;
 
-        // 16 MiB reusable raw Q8_0 VRAM staging buffer for GPU-side repacking.
-        let stage_blocks = (st.stage_bytes) / 34;
-        let (raw_stage_va, _) = st.alloc_vram_mapped((stage_blocks * 34) as u64, 2 << 20)?;
-
-        // Upload embeddings, output norm, lm_head, and RoPE tables.
-        let tok_embd = upload_and_repack_q8(st, view.token_embd, raw_stage_va, stage_blocks)?;
-        let out_norm_va = upload_f32_slice(st, view.output_norm)?;
-        let lm_head = upload_and_repack_q8(st, view.output, raw_stage_va, stage_blocks)?;
-        let rope_cos_va = upload_f32_slice(st, view.rope_cos)?;
-        let rope_sin_va = upload_f32_slice(st, view.rope_sin)?;
-
-        // Upload F32 norms + repacked Q8_0 weights for all layers.
-        struct LayerGpu {
-            attn_norm: u64,
-            q: Q8MatGpu,
-            k: Q8MatGpu,
-            v: Q8MatGpu,
-            o: Q8MatGpu,
-            ffn_norm: u64,
-            gate: Q8MatGpu,
-            up: Q8MatGpu,
-            down: Q8MatGpu,
-            kc: u64,
-            vc: u64,
-        }
-        let kv_layer_bytes = (max_seq * kv_dim * 2) as u64;
-        let mut layers_gpu = Vec::with_capacity(n_layers);
-        for (li, l) in view.layers.iter().enumerate() {
-            let attn_norm = upload_f32_slice(st, l.attn_norm)?;
-            let q = upload_and_repack_q8(st, l.attn_q, raw_stage_va, stage_blocks)?;
-            let k = upload_and_repack_q8(st, l.attn_k, raw_stage_va, stage_blocks)?;
-            let v = upload_and_repack_q8(st, l.attn_v, raw_stage_va, stage_blocks)?;
-            let o = upload_and_repack_q8(st, l.attn_output, raw_stage_va, stage_blocks)?;
-            let ffn_norm = upload_f32_slice(st, l.ffn_norm)?;
-            let gate = upload_and_repack_q8(st, l.ffn_gate, raw_stage_va, stage_blocks)?;
-            let up = upload_and_repack_q8(st, l.ffn_up, raw_stage_va, stage_blocks)?;
-            let down = upload_and_repack_q8(st, l.ffn_down, raw_stage_va, stage_blocks)?;
-            let (kc, _) = st.alloc_vram_zeroed_mapped(kv_layer_bytes, 4096)?;
-            let (vc, _) = st.alloc_vram_zeroed_mapped(kv_layer_bytes, 4096)?;
-            layers_gpu.push(LayerGpu {
-                attn_norm, q, k, v, o, ffn_norm, gate, up, down, kc, vc,
-            });
-            if (li + 1) % 14 == 0 {
-                crate::fb::pump_live_mid_inference();
-            }
-        }
-
-        // Activation scratch buffers in VRAM.
-        let (x_va, _) = st.alloc_vram_mapped((dim * 4) as u64, 4096)?;
-        let (q_va, _) = st.alloc_vram_mapped((nh * hd * 4) as u64, 4096)?;
-        let (k_va, _) = st.alloc_vram_mapped((kv_dim * 4) as u64, 4096)?;
-        let (v_va, _) = st.alloc_vram_mapped((kv_dim * 4) as u64, 4096)?;
-        let (aout_va, _) = st.alloc_vram_mapped((nh * hd * 4) as u64, 4096)?;
-        let (gate_va, _) = st.alloc_vram_mapped((ffn * 4) as u64, 4096)?;
-        let (up_va, _) = st.alloc_vram_mapped((ffn * 4) as u64, 4096)?;
         let max_act = dim.max(ffn);
-        let (act_qs_va, _) = st.alloc_vram_mapped(max_act as u64, 4096)?;
-        let (act_ds_va, _) = st.alloc_vram_mapped(((max_act / 32) * 4) as u64, 4096)?;
-        let (logits_va, _) = st.alloc_vram_mapped((vocab * 4) as u64, 4096)?;
-        let (argmax_sys_va, argmax_sys_pa) = st.alloc_sysmem_mapped(4096, 4096)?;
-
-        // Pre-build complete hardware-chained QMD pipeline: 1 + 13*n_layers + 3 slots.
-        // Build into coherent sysmem shadow with internal VAs targeting `graph_vram_va` so all
-        // QMD/cbuf0 fetches stay inside GDDR6/L2 instead of crossing PCIe Gen3.
         let total_slots = 1 + n_layers * 13 + 3;
         let graph_bytes = total_slots * SLOT_STRIDE;
-        let (graph_sys_va, graph_sys_pa) = st.alloc_sysmem_mapped(graph_bytes as u64, 4096)?;
-        let (graph_vram_va, _) = st.alloc_vram_mapped(graph_bytes as u64, 4096)?;
-        st.flush_tlb();
+        let act_bytes = align256((dim * 4) as u64)
+            + align256((nh * hd * 4) as u64) * 2
+            + align256((kv_dim * 4) as u64) * 2
+            + align256((ffn * 4) as u64) * 2
+            + align256(max_act as u64)
+            + align256(((max_act / 32) * 4) as u64)
+            + align256((vocab * 4) as u64)
+            + align256(graph_bytes as u64)
+            + (1 << 20);
+
+        let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
+            (w.hpa(), w.bytes())
+        } else {
+            let (p, cap) = mem::model_arena_cap_range();
+            (p, cap as u64)
+        };
+
+        let zero_mat = Q8MatGpu { qs_va: 0, ds_va: 0 };
+        Ok(Some(Self {
+            t0: cpu::now_nanos(),
+            n_layers,
+            arena_pa,
+            arena_cap,
+            arena_gpu_va: 0,
+            w_bytes,
+            kv_layer_bytes,
+            kv_total_bytes: kv_total_bytes as usize,
+            act_bytes,
+            raw_stage_va: 0,
+            chunk_blocks: 1,
+            w_slab: None,
+            kv_slab_va: 0,
+            tok_embd: zero_mat,
+            out_norm_va: 0,
+            lm_head: zero_mat,
+            rope_cos_va: 0,
+            rope_sin_va: 0,
+            layers_gpu: Vec::new(),
+            x_va: 0,
+            q_va: 0,
+            k_va: 0,
+            v_va: 0,
+            aout_va: 0,
+            gate_va: 0,
+            up_va: 0,
+            act_qs_va: 0,
+            act_ds_va: 0,
+            logits_va: 0,
+            argmax_sys: None,
+            graph_sys: None,
+            graph_vram_va: 0,
+            graph_bytes,
+            built_llm: None,
+            stage: DenseStage::ResetArena,
+            waiting_card_rpc: false,
+            boosted: false,
+            allocated: false,
+            finished: false,
+            max_substep_us: 0,
+            max_substep: "none",
+        }))
+    }
+
+    /// True while waiting on an asynchronous GPU-service `CardTake`/`CardGive` RPC.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        self.waiting_card_rpc
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.n_layers + 2;
+        let done = match self.stage {
+            DenseStage::ResetArena
+            | DenseStage::MapArena
+            | DenseStage::AllocSlab { .. }
+            | DenseStage::UploadBaseF32 { .. }
+            | DenseStage::ZeroKv { .. } => 0,
+            DenseStage::UploadBase { .. } => 1,
+            DenseStage::UploadLayer { li, .. } => 1 + li,
+            DenseStage::BuildGraph | DenseStage::CloseWindow => self.n_layers + 1,
+            DenseStage::Finished => total,
+        };
+        (done, total)
+    }
+
+    fn stage_label(&self) -> &'static str {
+        match self.stage {
+            DenseStage::ResetArena => "reset_arena",
+            DenseStage::MapArena => "map_arena",
+            DenseStage::AllocSlab { idx: 0, .. } => "alloc_raw_stage",
+            DenseStage::AllocSlab { idx: 1, .. } => "alloc_w_slab",
+            DenseStage::AllocSlab { idx: 2, .. } => "alloc_kv_slab",
+            DenseStage::AllocSlab { idx: 3, .. } => "alloc_act_slab",
+            DenseStage::AllocSlab { idx: 4, .. } => "alloc_argmax_sys",
+            DenseStage::AllocSlab { .. } => "alloc_graph_sys",
+            DenseStage::UploadBaseF32 { .. } => "upload_base_f32",
+            DenseStage::ZeroKv { .. } => "zero_kv",
+            DenseStage::UploadBase { .. } => "upload_base_q8",
+            DenseStage::UploadLayer { .. } => "upload_layer",
+            DenseStage::BuildGraph => "build_graph",
+            DenseStage::CloseWindow => "close_window",
+            DenseStage::Finished => "finished",
+        }
+    }
+
+    fn note_substep(&mut self, label: &'static str, dt_ns: u64) {
+        let us = dt_ns / 1_000;
+        if us > self.max_substep_us {
+            self.max_substep_us = us;
+            self.max_substep = label;
+        }
+    }
+
+    pub fn step(&mut self, model: &Model<'_>, budget_ns: u64) -> Result<UploadStep, String> {
+        let view = model
+            .dense_q8_view()
+            .ok_or_else(|| String::from("dense Q8_0 view missing during upload"))?;
+        self.waiting_card_rpc = false;
+        let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
+        let res: Result<Option<NvGpuLlm>, String> = nvgpu_exec::with_compute(|st| {
+            if self.boosted {
+                st.set_perf_boost(true);
+            }
+            loop {
+                let sub_label = self.stage_label();
+                let sub_t0 = cpu::now_nanos();
+                match self.stage {
+                    DenseStage::Finished => return Ok(None),
+                    DenseStage::ResetArena => {
+                        if !st.step_reset_model_arena(true)? {
+                            self.waiting_card_rpc = true;
+                            self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                            return Ok(None);
+                        }
+                        let c = &model.config;
+                        let need_mib =
+                            ((self.w_bytes + self.kv_total_bytes as u64 + self.act_bytes) >> 20)
+                                + 32;
+                        if need_mib > st.vram_free_mib() {
+                            return Err(format!(
+                                "model needs ~{} MiB VRAM, only {} MiB free",
+                                need_mib,
+                                st.vram_free_mib()
+                            ));
+                        }
+                        st.set_perf_boost(true);
+                        self.boosted = true;
+                        self.chunk_blocks =
+                            (st.stage_bytes.min(REPACK_CHUNK_MAX_BYTES) / 34).max(1);
+                        kprintln!(
+                            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={} weights={}MiB) to RTX 2070 GDDR6...",
+                            c.name,
+                            self.n_layers,
+                            c.embed_dim,
+                            c.ffn_dim,
+                            c.n_heads,
+                            c.n_kv_heads,
+                            c.vocab_size,
+                            c.max_seq_len,
+                            self.w_bytes >> 20
+                        );
+                        self.stage = DenseStage::MapArena;
+                    }
+                    DenseStage::MapArena => {
+                        self.arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
+                            if let Some(va) = st.weights_window_va(self.arena_pa, self.arena_cap) {
+                                va
+                            } else if st.is_native() {
+                                match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap) {
+                                    Ok(va) => va,
+                                    Err(e) => {
+                                        kprintln!(
+                                            "[nvgpu-llm] host arena map skipped ({}); using staged DMA",
+                                            e
+                                        );
+                                        0
+                                    }
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        self.stage = DenseStage::AllocSlab { idx: 0, waiting: false };
+                    }
+                    DenseStage::AllocSlab { idx, mut waiting } => {
+                        let c = &model.config;
+                        let dim = c.embed_dim;
+                        let ffn = c.ffn_dim;
+                        let nh = c.n_heads;
+                        let nkvh = c.n_kv_heads;
+                        let hd = c.head_dim;
+                        let kv_dim = nkvh * hd;
+                        let vocab = c.vocab_size;
+                        let max_act = dim.max(ffn);
+                        match idx {
+                            0 => {
+                                let sz = (self.chunk_blocks * 34) as u64;
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                self.allocated = true;
+                                self.raw_stage_va = va;
+                                self.stage = DenseStage::AllocSlab { idx: 1, waiting: false };
+                            }
+                            1 => {
+                                let sz = (self.w_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                self.w_slab = Some(VramSlab::from_base(va, sz));
+                                self.stage = DenseStage::AllocSlab { idx: 2, waiting: false };
+                            }
+                            2 => {
+                                let kv_alloc =
+                                    ((self.kv_total_bytes as u64).max(4096) + (2 << 20) - 1)
+                                        & !((2 << 20) - 1);
+                                let Some((va, _)) =
+                                    st.step_vram_slab(&mut waiting, kv_alloc, 2 << 20)?
+                                else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                self.kv_slab_va = va;
+                                self.stage = DenseStage::AllocSlab { idx: 3, waiting: false };
+                            }
+                            3 => {
+                                let sz = (self.act_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                                let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                let mut act_slab = VramSlab::from_base(va, sz);
+                                self.x_va = act_slab.alloc((dim * 4) as u64, 256)?;
+                                self.q_va = act_slab.alloc((nh * hd * 4) as u64, 256)?;
+                                self.k_va = act_slab.alloc((kv_dim * 4) as u64, 256)?;
+                                self.v_va = act_slab.alloc((kv_dim * 4) as u64, 256)?;
+                                self.aout_va = act_slab.alloc((nh * hd * 4) as u64, 256)?;
+                                self.gate_va = act_slab.alloc((ffn * 4) as u64, 256)?;
+                                self.up_va = act_slab.alloc((ffn * 4) as u64, 256)?;
+                                self.act_qs_va = act_slab.alloc(max_act as u64, 256)?;
+                                self.act_ds_va = act_slab.alloc(((max_act / 32) * 4) as u64, 256)?;
+                                self.logits_va = act_slab.alloc((vocab * 4) as u64, 256)?;
+                                self.graph_vram_va = act_slab.alloc(self.graph_bytes as u64, 256)?;
+                                self.stage = DenseStage::AllocSlab { idx: 4, waiting: false };
+                            }
+                            4 => {
+                                let Some(buf) = st.step_sys_buf(&mut waiting, 4096, 4096)? else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                self.argmax_sys = Some(buf);
+                                self.stage = DenseStage::AllocSlab { idx: 5, waiting: false };
+                            }
+                            _ => {
+                                let Some(buf) =
+                                    st.step_sys_buf(&mut waiting, self.graph_bytes as u64, 4096)?
+                                else {
+                                    self.stage = DenseStage::AllocSlab { idx, waiting };
+                                    self.waiting_card_rpc = true;
+                                    return Ok(None);
+                                };
+                                self.graph_sys = Some(buf);
+                                st.flush_tlb();
+                                let mut w_slab = self
+                                    .w_slab
+                                    .take()
+                                    .ok_or_else(|| String::from("dense upload missing w_slab"))?;
+                                self.tok_embd = alloc_q8_in_slab(&mut w_slab, view.token_embd)?;
+                                self.out_norm_va =
+                                    w_slab.alloc((view.output_norm.len() * 4) as u64, 256)?;
+                                self.lm_head = alloc_q8_in_slab(&mut w_slab, view.output)?;
+                                self.rope_cos_va =
+                                    w_slab.alloc((view.rope_cos.len() * 4) as u64, 256)?;
+                                self.rope_sin_va =
+                                    w_slab.alloc((view.rope_sin.len() * 4) as u64, 256)?;
+                                let mut layers_gpu = Vec::with_capacity(self.n_layers);
+                                for (li, l) in view.layers.iter().enumerate() {
+                                    let kv_base =
+                                        self.kv_slab_va + (li as u64) * 2 * self.kv_layer_bytes;
+                                    layers_gpu.push(LayerGpu {
+                                        attn_norm: w_slab
+                                            .alloc((l.attn_norm.len() * 4) as u64, 256)?,
+                                        q: alloc_q8_in_slab(&mut w_slab, l.attn_q)?,
+                                        k: alloc_q8_in_slab(&mut w_slab, l.attn_k)?,
+                                        v: alloc_q8_in_slab(&mut w_slab, l.attn_v)?,
+                                        o: alloc_q8_in_slab(&mut w_slab, l.attn_output)?,
+                                        ffn_norm: w_slab
+                                            .alloc((l.ffn_norm.len() * 4) as u64, 256)?,
+                                        gate: alloc_q8_in_slab(&mut w_slab, l.ffn_gate)?,
+                                        up: alloc_q8_in_slab(&mut w_slab, l.ffn_up)?,
+                                        down: alloc_q8_in_slab(&mut w_slab, l.ffn_down)?,
+                                        kc: kv_base,
+                                        vc: kv_base + self.kv_layer_bytes,
+                                    });
+                                }
+                                self.layers_gpu = layers_gpu;
+                                self.stage = DenseStage::UploadBaseF32 { which: 0 };
+                            }
+                        }
+                    }
+                    DenseStage::UploadBaseF32 { which } => {
+                        let (dst_va, data): (u64, &[f32]) = match which {
+                            0 => (self.out_norm_va, view.output_norm),
+                            1 => (self.rope_cos_va, view.rope_cos),
+                            _ => (self.rope_sin_va, view.rope_sin),
+                        };
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                data.as_ptr() as *const u8,
+                                data.len() * 4,
+                            )
+                        };
+                        st.upload_bytes_to_vram(dst_va, bytes)?;
+                        self.stage = if which < 2 {
+                            DenseStage::UploadBaseF32 { which: which + 1 }
+                        } else {
+                            DenseStage::ZeroKv { off: 0 }
+                        };
+                    }
+                    DenseStage::ZeroKv { mut off } => {
+                        if off >= self.kv_total_bytes {
+                            self.stage = DenseStage::UploadBase { which: 0, blk_done: 0 };
+                        } else {
+                            let take = (self.kv_total_bytes - off).min(KV_ZERO_STEP_BYTES);
+                            st.zero_vram_range(self.kv_slab_va + off as u64, take)?;
+                            off += take;
+                            self.stage = if off >= self.kv_total_bytes {
+                                DenseStage::UploadBase { which: 0, blk_done: 0 }
+                            } else {
+                                DenseStage::ZeroKv { off }
+                            };
+                        }
+                    }
+                    DenseStage::UploadBase { which, mut blk_done } => {
+                        let (raw, mat) = match which {
+                            0 => (view.token_embd, self.tok_embd),
+                            _ => (view.output, self.lm_head),
+                        };
+                        let total_blks = raw.len() / 34;
+                        if blk_done < total_blks {
+                            let take = (total_blks - blk_done).min(self.chunk_blocks);
+                            repack_q8_chunk(
+                                st,
+                                raw,
+                                mat,
+                                blk_done,
+                                take,
+                                self.raw_stage_va,
+                                self.arena_pa,
+                                self.arena_cap,
+                                self.arena_gpu_va,
+                            )?;
+                            blk_done += take;
+                        }
+                        if blk_done >= total_blks {
+                            self.stage = if which == 0 {
+                                DenseStage::UploadBase { which: 1, blk_done: 0 }
+                            } else {
+                                DenseStage::UploadLayer { li: 0, which: 0, blk_done: 0 }
+                            };
+                        } else {
+                            self.stage = DenseStage::UploadBase { which, blk_done };
+                        }
+                    }
+                    DenseStage::UploadLayer { li, which, mut blk_done } => {
+                        if li >= self.n_layers {
+                            self.stage = DenseStage::BuildGraph;
+                        } else {
+                            let l = &view.layers[li];
+                            let lg = self.layers_gpu[li];
+                            if which == 0 && blk_done == 0 {
+                                let an = unsafe {
+                                    core::slice::from_raw_parts(
+                                        l.attn_norm.as_ptr() as *const u8,
+                                        l.attn_norm.len() * 4,
+                                    )
+                                };
+                                st.upload_bytes_to_vram(lg.attn_norm, an)?;
+                                let fnm = unsafe {
+                                    core::slice::from_raw_parts(
+                                        l.ffn_norm.as_ptr() as *const u8,
+                                        l.ffn_norm.len() * 4,
+                                    )
+                                };
+                                st.upload_bytes_to_vram(lg.ffn_norm, fnm)?;
+                            }
+                            let (raw, mat) = match which {
+                                0 => (l.attn_q, lg.q),
+                                1 => (l.attn_k, lg.k),
+                                2 => (l.attn_v, lg.v),
+                                3 => (l.attn_output, lg.o),
+                                4 => (l.ffn_gate, lg.gate),
+                                5 => (l.ffn_up, lg.up),
+                                _ => (l.ffn_down, lg.down),
+                            };
+                            let total_blks = raw.len() / 34;
+                            if blk_done < total_blks {
+                                let take = (total_blks - blk_done).min(self.chunk_blocks);
+                                repack_q8_chunk(
+                                    st,
+                                    raw,
+                                    mat,
+                                    blk_done,
+                                    take,
+                                    self.raw_stage_va,
+                                    self.arena_pa,
+                                    self.arena_cap,
+                                    self.arena_gpu_va,
+                                )?;
+                                blk_done += take;
+                            }
+                            if blk_done >= total_blks {
+                                self.stage = if which < 6 {
+                                    DenseStage::UploadLayer { li, which: which + 1, blk_done: 0 }
+                                } else if li + 1 < self.n_layers {
+                                    DenseStage::UploadLayer { li: li + 1, which: 0, blk_done: 0 }
+                                } else {
+                                    DenseStage::BuildGraph
+                                };
+                            } else {
+                                self.stage = DenseStage::UploadLayer { li, which, blk_done };
+                            }
+                        }
+                    }
+                    DenseStage::BuildGraph => {
+                        let llm = self.finish_graph(st, model)?;
+                        self.built_llm = Some(llm);
+                        self.stage = DenseStage::CloseWindow;
+                    }
+                    DenseStage::CloseWindow => {
+                        if !st.step_close_weights_window()? {
+                            self.waiting_card_rpc = true;
+                            self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                            return Ok(None);
+                        }
+                        st.set_perf_boost(false);
+                        self.boosted = false;
+                        self.stage = DenseStage::Finished;
+                        let mut llm = self
+                            .built_llm
+                            .take()
+                            .ok_or_else(|| String::from("dense upload missing built_llm"))?;
+                        llm.upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
+                        let vram_used_mib = st.vram_used_mib();
+                        llm.vram_used_mib = vram_used_mib;
+                        kprintln!(
+                            "[nvgpu-llm] READY on RTX 2070 in {} ms ({} MiB VRAM used, {} MiB free, max_substep={}us:{})",
+                            llm.upload_ms,
+                            vram_used_mib,
+                            st.vram_free_mib(),
+                            self.max_substep_us,
+                            self.max_substep,
+                        );
+                        self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                        return Ok(Some(llm));
+                    }
+                }
+                self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                if cpu::now_nanos() >= deadline {
+                    return Ok(None);
+                }
+            }
+        });
+        match res {
+            Ok(Some(llm)) => {
+                self.finished = true;
+                unsafe {
+                    ACTIVE_LLM = Some(llm);
+                }
+                GPU_LLM_ACTIVE.store(true, Ordering::Release);
+                Ok(UploadStep::Done(true))
+            }
+            Ok(None) => {
+                if matches!(self.stage, DenseStage::Finished) {
+                    Ok(UploadStep::Done(true))
+                } else {
+                    let (done, total) = self.progress();
+                    Ok(UploadStep::Pending { done, total })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish_graph(&mut self, st: &mut ComputeState, model: &Model<'_>) -> Result<NvGpuLlm, String> {
+        let c = &model.config;
+        let dim = c.embed_dim;
+        let ffn = c.ffn_dim;
+        let nh = c.n_heads;
+        let nkvh = c.n_kv_heads;
+        let hd = c.head_dim;
+        let kv_dim = nkvh * hd;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let n_layers = self.n_layers;
+        let nb_dim = (dim / 32) as u32;
+        let nb_ffn = (ffn / 32) as u32;
+        let total_slots = 1 + n_layers * 13 + 3;
+
+        let graph_sys = self
+            .graph_sys
+            .take()
+            .ok_or_else(|| String::from("dense upload missing graph_sys"))?;
+        let argmax_sys = self
+            .argmax_sys
+            .take()
+            .ok_or_else(|| String::from("dense upload missing argmax_sys"))?;
+        let argmax_sys_va = argmax_sys.gpu_va();
 
         let ks = st.kernels;
         let mut gb = GraphBuilder {
-            base_va: graph_vram_va,
-            base_pa: graph_sys_pa,
+            base_va: self.graph_vram_va,
+            sys: &graph_sys,
             count: 0,
             cap: total_slots,
+            err: None,
         };
 
-        // Slot 0: embed_q8_0_f32
         let mut ep = [0u8; 32];
-        wr64_le(&mut ep, 0, tok_embd.qs_va);
-        wr64_le(&mut ep, 8, tok_embd.ds_va);
-        wr64_le(&mut ep, 16, x_va);
-        wr32_le(&mut ep, 24, 0); // patched per token
+        wr64_le(&mut ep, 0, self.tok_embd.qs_va);
+        wr64_le(&mut ep, 8, self.tok_embd.ds_va);
+        wr64_le(&mut ep, 16, self.x_va);
+        wr32_le(&mut ep, 24, 0);
         wr32_le(&mut ep, 28, dim as u32);
         let emb_slot = gb.push(
             &nvgpu_kernels::K_EMBED_Q8_0_F32,
@@ -365,6 +958,8 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
         let attn_scale = 1.0f32 / (128.0f32).sqrt_approx();
         let rope_pairs = ((nh + nkvh) * (hd / 2)) as u32;
         let rope_neox = if c.rope_neox { 1u32 } else { 0u32 };
+        let act_qs_va = self.act_qs_va;
+        let act_ds_va = self.act_ds_va;
 
         let push_mv = |gb: &mut GraphBuilder, m: Q8MatGpu, out_va: u64, rows: usize, nb: u32, add_res: u32| -> usize {
             let mut mp = [0u8; 52];
@@ -385,10 +980,9 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             )
         };
 
-        for lg in &layers_gpu {
-            // 1. rms_norm_quant_q8_0 (attn_norm)
+        for lg in &self.layers_gpu {
             let mut rp = [0u8; 40];
-            wr64_le(&mut rp, 0, x_va);
+            wr64_le(&mut rp, 0, self.x_va);
             wr64_le(&mut rp, 8, lg.attn_norm);
             wr64_le(&mut rp, 16, act_qs_va);
             wr64_le(&mut rp, 24, act_ds_va);
@@ -396,24 +990,22 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             wr_f32_le(&mut rp, 36, c.rms_norm_eps);
             gb.push(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0, ks.rms_norm_quant_q8_0, 1, 256, &rp);
 
-            // 2-4. Q, K, V matvecs
-            push_mv(&mut gb, lg.q, q_va, nh * hd, nb_dim, 0);
-            push_mv(&mut gb, lg.k, k_va, kv_dim, nb_dim, 0);
-            push_mv(&mut gb, lg.v, v_va, kv_dim, nb_dim, 0);
+            push_mv(&mut gb, lg.q, self.q_va, nh * hd, nb_dim, 0);
+            push_mv(&mut gb, lg.k, self.k_va, kv_dim, nb_dim, 0);
+            push_mv(&mut gb, lg.v, self.v_va, kv_dim, nb_dim, 0);
 
-            // 5. rope_kv_store_f16
             let mut kp = [0u8; 76];
-            wr64_le(&mut kp, 0, q_va);
-            wr64_le(&mut kp, 8, k_va);
-            wr64_le(&mut kp, 16, v_va);
+            wr64_le(&mut kp, 0, self.q_va);
+            wr64_le(&mut kp, 8, self.k_va);
+            wr64_le(&mut kp, 16, self.v_va);
             wr64_le(&mut kp, 24, lg.kc);
             wr64_le(&mut kp, 32, lg.vc);
-            wr64_le(&mut kp, 40, rope_cos_va);
-            wr64_le(&mut kp, 48, rope_sin_va);
+            wr64_le(&mut kp, 40, self.rope_cos_va);
+            wr64_le(&mut kp, 48, self.rope_sin_va);
             wr32_le(&mut kp, 56, nh as u32);
             wr32_le(&mut kp, 60, nkvh as u32);
             wr32_le(&mut kp, 64, hd as u32);
-            wr32_le(&mut kp, 68, 0); // pos patched per token
+            wr32_le(&mut kp, 68, 0);
             wr32_le(&mut kp, 72, rope_neox);
             let rs = gb.push(
                 &nvgpu_kernels::K_ROPE_KV_STORE_F16,
@@ -424,15 +1016,14 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             );
             rope_pos_offs.push(gb.param_byte_off(rs, 68));
 
-            // 6. gqa_attn_f16_hd128
             let mut ap = [0u8; 48];
-            wr64_le(&mut ap, 0, q_va);
+            wr64_le(&mut ap, 0, self.q_va);
             wr64_le(&mut ap, 8, lg.kc);
             wr64_le(&mut ap, 16, lg.vc);
-            wr64_le(&mut ap, 24, aout_va);
+            wr64_le(&mut ap, 24, self.aout_va);
             wr32_le(&mut ap, 32, (nh / nkvh) as u32);
             wr32_le(&mut ap, 36, kv_dim as u32);
-            wr32_le(&mut ap, 40, 1); // seq_len patched per token
+            wr32_le(&mut ap, 40, 1);
             wr_f32_le(&mut ap, 44, attn_scale);
             let aslot = gb.push(
                 &nvgpu_kernels::K_GQA_ATTN_F16_HD128,
@@ -443,9 +1034,8 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             );
             attn_seq_offs.push(gb.param_byte_off(aslot, 40));
 
-            // 7. quant_f32_to_q8_0(attn_out)
             let mut qp = [0u8; 28];
-            wr64_le(&mut qp, 0, aout_va);
+            wr64_le(&mut qp, 0, self.aout_va);
             wr64_le(&mut qp, 8, act_qs_va);
             wr64_le(&mut qp, 16, act_ds_va);
             wr32_le(&mut qp, 24, ((nh * hd) / 32) as u32);
@@ -457,21 +1047,17 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
                 &qp,
             );
 
-            // 8. attn_output matvec + residual add into x
-            push_mv(&mut gb, lg.o, x_va, dim, ((nh * hd) / 32) as u32, 1);
+            push_mv(&mut gb, lg.o, self.x_va, dim, ((nh * hd) / 32) as u32, 1);
 
-            // 9. rms_norm_quant_q8_0 (ffn_norm)
             wr64_le(&mut rp, 8, lg.ffn_norm);
             gb.push(&nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0, ks.rms_norm_quant_q8_0, 1, 256, &rp);
 
-            // 10-11. gate & up matvecs
-            push_mv(&mut gb, lg.gate, gate_va, ffn, nb_dim, 0);
-            push_mv(&mut gb, lg.up, up_va, ffn, nb_dim, 0);
+            push_mv(&mut gb, lg.gate, self.gate_va, ffn, nb_dim, 0);
+            push_mv(&mut gb, lg.up, self.up_va, ffn, nb_dim, 0);
 
-            // 12. fused swiglu_quant_q8_0
             let mut sp = [0u8; 36];
-            wr64_le(&mut sp, 0, gate_va);
-            wr64_le(&mut sp, 8, up_va);
+            wr64_le(&mut sp, 0, self.gate_va);
+            wr64_le(&mut sp, 8, self.up_va);
             wr64_le(&mut sp, 16, act_qs_va);
             wr64_le(&mut sp, 24, act_ds_va);
             wr32_le(&mut sp, 32, nb_ffn);
@@ -483,14 +1069,12 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
                 &sp,
             );
 
-            // 13. ffn_down matvec + residual add into x
-            last_layer_down_slot = push_mv(&mut gb, lg.down, x_va, dim, nb_ffn, 1);
+            last_layer_down_slot = push_mv(&mut gb, lg.down, self.x_va, dim, nb_ffn, 1);
         }
 
-        // Tail: output_norm -> lm_head -> argmax_f32 (skipped during non-final prefill tokens!)
         let mut onp = [0u8; 40];
-        wr64_le(&mut onp, 0, x_va);
-        wr64_le(&mut onp, 8, out_norm_va);
+        wr64_le(&mut onp, 0, self.x_va);
+        wr64_le(&mut onp, 8, self.out_norm_va);
         wr64_le(&mut onp, 16, act_qs_va);
         wr64_le(&mut onp, 24, act_ds_va);
         wr32_le(&mut onp, 32, dim as u32);
@@ -502,24 +1086,24 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             256,
             &onp,
         );
-        push_mv(&mut gb, lm_head, logits_va, vocab, nb_dim, 0);
+        push_mv(&mut gb, self.lm_head, self.logits_va, vocab, nb_dim, 0);
 
         let mut amp = [0u8; 20];
-        wr64_le(&mut amp, 0, logits_va);
+        wr64_le(&mut amp, 0, self.logits_va);
         wr64_le(&mut amp, 8, argmax_sys_va);
         wr32_le(&mut amp, 16, vocab as u32);
         let argmax_slot = gb.push(&nvgpu_kernels::K_ARGMAX_F32, ks.argmax_f32, 1, 256, &amp);
+        gb.check()?;
+        let qmd_count = gb.count;
 
-        flush_dma_pub(graph_sys_pa, graph_bytes);
-        st.dma_copy_sync(graph_vram_va, graph_sys_va, graph_bytes)?;
-        let upload_ms = (cpu::now_nanos() - t0) / 1_000_000;
+        graph_sys.flush(0, self.graph_bytes);
+        st.dma_copy_sync(self.graph_vram_va, graph_sys.gpu_va(), self.graph_bytes)?;
+        let upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
         let vram_used_mib = st.vram_used_mib();
         kprintln!(
-            "[nvgpu-llm] READY on RTX 2070 in {} ms ({} QMDs chained in VRAM, {} MiB VRAM used, {} MiB free)",
+            "[nvgpu-llm] built {} chained QMDs in VRAM ({} ms so far)",
+            qmd_count,
             upload_ms,
-            gb.count,
-            vram_used_mib,
-            st.vram_free_mib()
         );
 
         Ok(NvGpuLlm {
@@ -528,10 +1112,9 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             max_seq_len: max_seq,
             upload_ms,
             vram_used_mib,
-            graph_sys_va,
-            graph_sys_pa,
-            graph_vram_va,
-            graph_bytes,
+            graph_sys,
+            graph_vram_va: self.graph_vram_va,
+            graph_bytes: self.graph_bytes,
             last_layer_down_slot,
             output_norm_slot,
             argmax_slot,
@@ -539,16 +1122,59 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
             rope_pos_offs,
             attn_seq_offs,
             tail_with_logits: true,
-            logits_va,
-            argmax_sys_pa,
+            logits_va: self.logits_va,
+            argmax_sys,
         })
-    })?;
-
-    unsafe {
-        ACTIVE_LLM = Some(llm);
     }
-    GPU_LLM_ACTIVE.store(true, Ordering::Release);
-    Ok(true)
+}
+
+impl Drop for DenseUploadJob {
+    fn drop(&mut self) {
+        if self.boosted && !self.finished {
+            nvgpu_exec::set_compute_boost(false);
+        }
+        if self.allocated && !self.finished {
+            let _ = nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                st.reset_model_arena();
+                Ok(())
+            });
+        }
+    }
+}
+
+/// Begins an incremental GPU weight upload for `model`, returning `Ok(None)` when GPU compute
+/// is unavailable or the model architecture/quantization stays on CPU.
+pub fn begin_upload(model: &Model<'_>) -> Result<Option<GpuUploadJob>, String> {
+    clear_active_for_reupload();
+    if !nvgpu_exec::is_llm_compute_ready() {
+        return Ok(None);
+    }
+    if let Some(q4) = model.qwen4exp() {
+        return match crate::nvgpu_qwen4::begin_upload(q4)? {
+            Some(job) => Ok(Some(GpuUploadJob::Qwen4(Box::new(job)))),
+            None => Ok(None),
+        };
+    }
+    Ok(DenseUploadJob::start(model)?.map(|job| GpuUploadJob::Dense(Box::new(job))))
+}
+
+/// Uploads and compiles the hardware-chained QMD graph for a supported GPU model synchronously.
+pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
+    let Some(mut job) = begin_upload(model)? else {
+        return Ok(false);
+    };
+    loop {
+        match job.step(model, 50_000_000)? {
+            UploadStep::Pending { .. } => {
+                if job.is_waiting_card_rpc() {
+                    crate::tools::tick_gpu_service_once();
+                }
+                crate::fb::pump_live_mid_inference();
+            }
+            UploadStep::Done(ok) => return Ok(ok),
+        }
+    }
 }
 
 trait SqrtApprox {
@@ -597,71 +1223,52 @@ pub fn forward_token(
 
     // Patch only `tok`, `pos` (x42), and `seq_len` (x42) in the sysmem shadow, then DMA the 412 KiB
     // QMD pipeline into VRAM/L2 (~32 us at 13 GB/s) before triggering the hardware chain.
-    unsafe {
-        write_volatile((llm.graph_sys_pa + llm.tok_patch_off as u64) as *mut u32, tok);
-    }
-    flush_dma_pub(llm.graph_sys_pa + llm.tok_patch_off as u64, 4);
+    llm.graph_sys.write_u32(llm.tok_patch_off, tok)?;
+    llm.graph_sys.flush(llm.tok_patch_off, 4);
     for &off in &llm.rope_pos_offs {
-        unsafe {
-            write_volatile((llm.graph_sys_pa + off as u64) as *mut u32, pos_u32);
-        }
-        flush_dma_pub(llm.graph_sys_pa + off as u64, 4);
+        llm.graph_sys.write_u32(off, pos_u32)?;
+        llm.graph_sys.flush(off, 4);
     }
     for &off in &llm.attn_seq_offs {
-        unsafe {
-            write_volatile((llm.graph_sys_pa + off as u64) as *mut u32, seq_u32);
-        }
-        flush_dma_pub(llm.graph_sys_pa + off as u64, 4);
+        llm.graph_sys.write_u32(off, seq_u32)?;
+        llm.graph_sys.flush(off, 4);
     }
 
     nvgpu_exec::with_compute(|st| {
         let (sem_va, target) = st.next_compute_sem();
-        let down_pa = llm.graph_sys_pa + (llm.last_layer_down_slot * SLOT_STRIDE) as u64;
-        let argmax_pa = llm.graph_sys_pa + (llm.argmax_slot * SLOT_STRIDE) as u64;
+        let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
+        let argmax_off = llm.argmax_slot * SLOT_STRIDE;
         let out_norm_va = llm.graph_vram_va + (llm.output_norm_slot * SLOT_STRIDE) as u64;
-
-        fn patch_qmd(pa: u64, f: impl FnOnce(&mut QmdV203)) {
-            let mut q = QmdV203::zeroed();
-            unsafe {
-                core::ptr::copy_nonoverlapping(pa as *const u8, q.bytes.as_mut_ptr(), 256);
-            }
-            f(&mut q);
-            unsafe {
-                core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), pa as *mut u8, 256);
-            }
-            flush_dma_pub(pa, 256);
-        }
 
         if compute_logits {
             if !llm.tail_with_logits {
-                patch_qmd(down_pa, |q| {
+                llm.graph_sys.patch_qmd(down_off, |q| {
                     q.clear_release0();
                     q.set_dependent(out_norm_va);
-                });
+                })?;
                 llm.tail_with_logits = true;
             }
-            patch_qmd(argmax_pa, |q| {
+            llm.graph_sys.patch_qmd(argmax_off, |q| {
                 q.set_release0(sem_va, target);
-            });
+            })?;
         } else {
             if llm.tail_with_logits {
                 llm.tail_with_logits = false;
             }
-            patch_qmd(down_pa, |q| {
+            llm.graph_sys.patch_qmd(down_off, |q| {
                 q.clear_dependent();
                 q.set_release0(sem_va, target);
-            });
+            })?;
         }
 
-        st.dma_copy_sync(llm.graph_vram_va, llm.graph_sys_va, llm.graph_bytes)?;
+        st.dma_copy_sync(llm.graph_vram_va, llm.graph_sys.gpu_va(), llm.graph_bytes)?;
         st.submit_qmd_chain_sync(llm.graph_vram_va, target, 4000, "llm_token")?;
 
         if !compute_logits {
             return Ok(None);
         }
 
-        fence(Ordering::Acquire);
-        let greedy = unsafe { read_volatile(llm.argmax_sys_pa as *const u32) };
+        let greedy = llm.argmax_sys.read_u32(0)?;
         if let Some(dst) = out_logits {
             let n = dst.len().min(llm.vocab_size);
             let dst_bytes =

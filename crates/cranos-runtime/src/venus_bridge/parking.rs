@@ -172,15 +172,26 @@ impl VenusBridge {
         }
     }
 
-    /// Ends the worker of a program that does not continue any more. Its token dies with it.
-    pub fn end_parked(&mut self, program: &str) -> Result<bool, String> {
+    /// Ends the worker of a program that does not continue any more. Its token dies with it. Returns the
+    /// grant of the worker.
+    pub fn end_parked(&mut self, program: &str) -> Option<ClientGrant> {
         let own = |c: &&ClientState| {
             matches!(&c.place, Place::Parked { token, .. } if token.program == program)
         };
-        let Some(grant) = self.clients.iter().find(own).map(|c| c.grant) else { return Ok(false) };
+        let grant = self.clients.iter().find(own)?.grant;
         // The old guest confirms its own pages. A parked client has no others.
-        self.close_client(grant)?;
-        Ok(true)
+        self.close_client(grant).ok()?;
+        Some(grant)
+    }
+
+    /// Returns true when a living worker waits for this token.
+    pub fn holds(&self, token: &CardToken) -> bool {
+        let own = |c: &ClientState| matches!(&c.place, Place::Parked { token: own, .. } if own == token);
+        self.clients.iter().any(|client| own(client) && !client.dead)
+    }
+
+    pub fn parked_count(&self) -> usize {
+        self.clients.iter().filter(|client| client.place.is_parked()).count()
     }
 
     /// The programs with a parked card. The one that waits for the longest time comes first.

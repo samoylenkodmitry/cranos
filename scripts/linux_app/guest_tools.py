@@ -18,21 +18,25 @@ import subprocess
 import sys
 import tempfile
 
-from build import (CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY, MESSAGE_SERVICE,
-                   NO_BUTTONS, build_compositor, build_notify)
+from build import (BACKEND_SERVICE, CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY,
+                   LOOK_SERVICE, MESSAGE_SERVICE, NO_BUTTONS, PORTAL, PORTAL_BACKEND, PORTALS, build_compositor,
+                   build_look, build_notify)
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
-STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "cranos_commands")
+STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "net",
+          "cranos_commands")
 # The commands of the start scripts that an image from an early builder lacks. launch.sh looks for a
 # command in the image first.
 COMMANDS = ("chroot", "insmod", "rm", "umount")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
-DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS}
+GIO = "usr/lib/libgio-2.0.so.0"
+DYNAMIC = {"x11": "x11", "wl_headless": "wl_headless", "cranos_notify": BUS, "cranos_look": GIO,
+           "vr_audio": "vr_audio"}
 # Each file of the image with its source. An image without the last entry does not get the file.
 SCRIPTS = {
     "launch.sh": ("launch.sh", "launch.sh"),
@@ -44,8 +48,13 @@ SCRIPTS = {
 }
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
-# launch.sh gives this file to an image with the font settings of an earlier builder.
-TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh"), "cranos/bus.conf": ("bus.conf", BUS)}
+# launch.sh gives the first file to an image with the font settings of an earlier builder. The last one
+# has the settings of ALSA for the programs of a guest with sound.
+TEXTS = {
+    "cranos/fonts.conf": ("fonts.conf", "launch.sh"),
+    "cranos/bus.conf": ("bus.conf", BUS),
+    "etc/asound.conf": ("asound.conf", "vr_audio"),
+}
 # A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
 # of CranOS for links.
 LINKS = {
@@ -54,18 +63,21 @@ LINKS = {
 }
 
 
-def dconf_file(key, value):
-    """Return a dconf database with one text (a GVDB file: header, hash table, one item, value)."""
-    name, data = key.encode(), value.encode() + b"\0\0s"
-    number = 5381
-    for byte in name:
-        number = (number * 33 + byte) & 0xffffffff
-    table, end = 24, 24 + 8 + 4 + 24
-    value_at = -(-(end + len(name)) // 8) * 8
-    header = struct.pack("<6I", 0x72615647, 0x746e6169, 0, 0, table, end)
-    bucket = struct.pack("<3I", 0, 1, 0)
-    item = struct.pack("<3IHcx2I", number, 0xffffffff, end, len(name), b"v", value_at, value_at + len(data))
-    return (header + bucket + item + name).ljust(value_at, b"\0") + data
+def dconf_file(texts):
+    """Return a dconf database with these texts (a GVDB file: header, hash table with one bucket, items)."""
+    table = 24
+    end = table + 8 + 4 + 24 * len(texts)
+    items, rest = b"", b""
+    for key, value in texts.items():
+        name, data = key.encode(), value.encode() + b"\0\0s"
+        number = 5381
+        for byte in name:
+            number = (number * 33 + byte) & 0xffffffff
+        name_at = end + len(rest)
+        value_at = -(-(name_at + len(name)) // 8) * 8
+        items += struct.pack("<3IHcx2I", number, 0xffffffff, name_at, len(name), b"v", value_at, value_at + len(data))
+        rest += name.ljust(value_at - name_at, b"\0") + data
+    return struct.pack("<6I", 0x72615647, 0x746e6169, 0, 0, table, end) + struct.pack("<3I", 0, 1, 0) + items + rest
 
 
 # The desktop draws the title bar, so a program that draws one of its own puts no buttons there.
@@ -75,8 +87,31 @@ TITLE_BARS = {
     "cranos/window/gtk-3.0/settings.ini": GTK3_NO_BUTTONS.encode(),
     "cranos/window/gtk-4.0/settings.ini": GTK4_NO_BUTTONS.encode(),
     "cranos/window/gsettings": f"[org/gnome/desktop/wm/preferences]\nbutton-layout='{NO_BUTTONS}'\n".encode(),
-    "cranos/window/dconf-profile": b"user-db:user\nfile-db:/mnt/cranos/window/dconf\n",
-    "cranos/window/dconf": dconf_file("/org/gnome/desktop/wm/preferences/button-layout", NO_BUTTONS),
+    "cranos/window/dconf-profile": b"user-db:user\nservice-db:cranos_look\nfile-db:/mnt/cranos/window/dconf\n",
+    "cranos/window/dconf": dconf_file({"/org/gnome/desktop/wm/preferences/button-layout": NO_BUTTONS}),
+    # GTK 3 has its dark colors inside. An image without a theme of this name takes them from here.
+    "cranos/window/themes/Adwaita-dark/gtk-3.0/gtk.css":
+        b'@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");\n',
+}
+# GTK 3 does not ask a portal. It follows these values of dconf. guest_tools.c shows one of the files to dconf
+# as the database "cranos_look". The names are the answers of the desktop.
+LOOKS = {
+    f"look-{answer}": dconf_file({f"/org/gnome/desktop/interface/{key}": value for key, value in
+                                  (("color-scheme", scheme), ("gtk-theme", theme))})
+    for answer, scheme, theme in ((1, "prefer-dark", "Adwaita-dark"), (2, "default", "Adwaita"))
+}
+# The session bus starts these programs. A portal of the image keeps its name, so the service of CranOS for
+# this name goes only into an image without the file after the "!". Both services need their tool.
+REAL_PORTAL = "usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service"
+SERVICES = {
+    "org.freedesktop.Notifications": (MESSAGE_SERVICE, BUS),
+    "org.freedesktop.portal.Desktop": (LOOK_SERVICE, f"cranos_look !{REAL_PORTAL}"),
+    PORTAL_BACKEND: (BACKEND_SERVICE, "cranos_look"),
+}
+# launch.sh shows this folder to a portal of the image.
+PORTAL_FILES = {
+    "cranos/window/xdg-desktop-portal/portals/cranos.portal": PORTAL.encode(),
+    "cranos/window/xdg-desktop-portal/portals.conf": PORTALS.encode(),
 }
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
@@ -112,6 +147,8 @@ def compile_tools(temp):
     run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
+    build_look(temp, FLAGS)
+    run("cc", *FLAGS, "-Wl,--as-needed", "vr_audio.c", "-o", temp / "vr_audio", "-lasound")
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:
@@ -151,12 +188,14 @@ def entries(programs):
     for path, text in LINKS.items():
         files[f"tools/{path}"] = (text.encode(), 0o100644)
         lines.append(f"{path} launch.sh")
-    for path, data in TITLE_BARS.items():
+    for path, data in (TITLE_BARS | PORTAL_FILES).items():
         files[f"tools/{path}"] = (data, 0o100644)
-        lines.append(f"{path} launch.sh")
-    service = "cranos/bus/org.freedesktop.Notifications.service"
-    files[f"tools/{service}"] = (MESSAGE_SERVICE.encode(), 0o100644)
-    lines.append(f"{service} {BUS}")
+        lines.append(f"{path} {'cranos_look' if path in PORTAL_FILES else 'launch.sh'}")
+    for name, data in LOOKS.items():
+        files[f"tools/{name}"] = (data, 0o100644)
+    for name, (text, need) in SERVICES.items():
+        files[f"tools/cranos/bus/{name}.service"] = (text.encode(), 0o100644)
+        lines.append(f"cranos/bus/{name}.service {need}")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

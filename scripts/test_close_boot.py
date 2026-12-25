@@ -17,6 +17,7 @@ from test_shell_boot import TEARDOWN, turns_off
 
 THREE, KEEPS, OLD = range(3)
 MUTE, ASKS = range(2)
+HIDES, BARE = range(2)
 FLAG = "#define SURFACE_META_RESTORES 16ULL"
 OPENS_CARD = "9</dev/dri/card1"
 NO_COPY = "CranOS cannot keep the memory, because the program '{}' in the container holds the graphics card"
@@ -124,20 +125,60 @@ def exercise(client, log_path, capture):
     ends(session)
     print("PASS a program that quits starts fresh", flush=True)
 
-    # 3. A program that hangs hangs again after a close. "Force Quit" helps.
+    def silent(button, *labels):
+        """Answer the question about a program that does not answer."""
+        wait("the question", lambda: panel("anyway"))
+        assert tuple(panel(name)[0]["label"] for name in ("anyway", "cancel")) == labels, d.controls()
+        d.screen("silent-" + labels[0].lower().replace(" ", "-"))
+        d.click(d.center(panel(button)[0]))
+        wait("no panel", lambda: not panel("anyway"))
+
+    # 3. CranOS does not keep a program that hangs, because it would hang again at each start. "Wait" changes
+    # nothing. "End" ends it, and the next start is fresh.
     session = start_entry(d, KEEPS)
-    wait_windows(d, "one window", lambda ws: len(ws) == 1)
+    [window] = wait_windows(d, "one window", lambda ws: len(ws) == 1 and ws)
     fresh = titles()
+    key("a")
+    wait("a key", lambda: titles() != fresh)
     key("h")
+    time.sleep(1)
+    close(session)
+    silent("cancel", "End", "Wait")
+    time.sleep(1)
+    assert list(windows(d)) == [window] and not saved(), (windows(d), saved())
+    close(session)
+    silent("anyway", "End", "Wait")
+    ends(session)
+    assert not saved(), saved()
+    session = start_entry(d, KEEPS)
+    wait_windows(d, "a new window", lambda ws: len(ws) == 1)
+    assert titles() == fresh, titles()
+    print("PASS a program that hangs is not kept, and it starts fresh", flush=True)
+
+    # The program hangs after the copy. "Start New" ends it, forgets its memory and starts it again.
+    key("a")
+    wait("a key", lambda: titles() != fresh)
+    key("j")
     time.sleep(1)
     close(session)
     wait_windows(d, "the end", lambda ws: not ws)
     wait("the saved memory", saved)
     session = start_entry(d, KEEPS)
     wait_windows(d, "the window again", lambda ws: len(ws) == 1)
+    assert titles() != fresh, titles()
+    silent("anyway", "Start New", "Wait")
+    ends(session)
+    wait_windows(d, "a new window", lambda ws: len(ws) == 1)
+    wait("the title of a new start", lambda: titles() == fresh)
+    assert not saved(), saved()
+    session = d.get("/vm/window")["surface_id"]
     key("a")
-    time.sleep(2)
-    assert titles() == fresh, ("it takes keys again", titles())
+    wait("a key", lambda: titles() != fresh)
+    print("PASS a kept program that hangs after its start starts new", flush=True)
+
+    # "Force Quit" helps as before.
+    key("h")
+    time.sleep(1)
     quit_menu()
     d.force()
     ends(session)
@@ -249,6 +290,45 @@ def without_request(client, log_path, capture):
     print("PASS an X11 program without the close request does not hold a shutdown", flush=True)
 
 
+def without_window(client, log_path, capture):
+    """A program goes on without a window. Its memory would come back without a window at each start."""
+    d = Person(client, log_path, capture)
+
+    def sessions():
+        return {s["surface_id"] for s in d.get("/vm/window").get("sessions", [])}
+
+    def saved():
+        return d.get("/vm/snapshots")["snapshots"]
+
+    def starts(program):
+        session = start_entry(d, program)
+        d.wait("a picture", lambda: d.get("/vm/window")["frames"], timeout=60)
+        time.sleep(1)
+        return session
+
+    def closes(session):
+        d.post("/desktop", dict(action="close", app="guest", surface_id=session))
+        d.wait("the end of the guest", lambda: session not in sessions())
+
+    session = starts(HIDES)
+    d.key("a")
+    time.sleep(2)
+    assert session in sessions(), "the guest ended without its program"
+    closes(session)
+    assert not saved() and not d.panel("anyway"), (saved(), d.panel("anyway"))
+    print("PASS CranOS keeps no memory of a program without a window", flush=True)
+
+    for program, label in ((HIDES, "with a window"), (BARE, "with a window without a frame")):
+        closes(starts(program))
+        d.wait("the saved memory", saved)
+        session = start_entry(d, program)
+        time.sleep(5)
+        d.quit_menu()
+        d.wait("the end after a quit", lambda: session not in sessions())
+        assert not saved(), saved()
+        print(f"PASS CranOS keeps the memory of a program {label}", flush=True)
+
+
 def older_image(client, log_path, capture):
     """The last window of a program is gone, and nothing in its guest ends the guest."""
     d = Person(client, log_path, capture)
@@ -349,6 +429,8 @@ if __name__ == "__main__":
     paint = "guest_windows/paint.c"
     run(__doc__, [("mute", "Mute"), ("asks", "Asks")], without_request, allow_reboot=True,
         x11_programs={"mute": (paint, "1", "mute"), "asks": (paint, "2", "asks")})
+    run(__doc__, [("hides", "Hides"), ("bare", "Bare")], without_window,
+        x11_programs={"hides": (paint, "1", "hides"), "bare": (paint, "2", "bare")})
     run(__doc__, [("held", "Holds"), ("free", "Free")], uses_the_card, card=True,
         scripts={"held": START.replace("{arguments}", f"keep {OPENS_CARD}"),
                  "free": START.replace("{arguments}", "keep")})

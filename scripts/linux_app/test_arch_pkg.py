@@ -278,6 +278,13 @@ def test_catalog_merge_and_runtime_roundtrip():
     group = "pkg_a one+share=work+home=dir:/vol0/homes/a One\n#group-home\npkg_a two+share=work Two\n"
     assert arch_pkg.merge_catalog("# a comment\n" + group, row_gimp) == group + row_gimp
 
+    # The choice of the person about the memory of a container survives another install and a new build.
+    switched = group.replace("#group-home\n", "#keep-memory=off\n#group-home\n")
+    assert arch_pkg.merge_catalog(switched, row_gimp) == switched + row_gimp
+    off = "#keep-memory=off\n"
+    rebuilt = arch_pkg.merge_catalog(off + row_gimp + group, row_gimp_updated, replace=True)
+    assert rebuilt.startswith(off) and "GIMP 3" in rebuilt.splitlines()[1] and rebuilt.endswith(group)
+
     # Fill up to MAX_CATALOG_ENTRIES (32) and verify 33rd fails + cranos-runtime parses all 32.
     cat = replaced
     for idx in range(4, 33):
@@ -587,6 +594,8 @@ def test_the_guest_tools_hold_the_default_for_the_window_buttons():
 
     data = guest_tools.TITLE_BARS["cranos/window/dconf"]
     assert len(data) % 8 == 3 and data.endswith(b":appmenu\0\0s")
+    themes = (guest_tools.LOOKS["look-1"], b"Adwaita-dark\0\0s"), (guest_tools.LOOKS["look-2"], b"Adwaita\0\0s")
+    assert all(look.endswith(end) and len(look) < 4096 for look, end in themes)
     reader = shutil.which("dconf")
     if not reader:
         print("SKIP dconf is not installed")

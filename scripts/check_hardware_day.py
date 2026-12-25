@@ -5,6 +5,8 @@ prepare        The machine runs Linux. The script looks for foreign work, copies
                folder and writes stage.sh and restore.sh there. A person runs stage.sh with sudo. It saves
                each old file before it replaces it.
 check          A person started CranOS. The script installs its test programs, uses them and measures.
+               A container from the kept memory of an older CranOS holds its older tools. Before a check of
+               the keyboard or of a click in a shared container a person quits each program of it once.
 after-restart  A person restarted CranOS, or turned the computer off and on. The script starts the programs
                again and names the source of each container.
 restore        The machine runs Linux again. The script adds the created containers to restore.sh. A person
@@ -27,7 +29,7 @@ import time
 
 from cranos_ctl import CranosClient
 from day_steps import NO_ANSWER, NotRun, Picture, wait_for
-from test_work_day_boot import Person, container_source
+from test_work_day_boot import Person, container_source, waiting
 
 HERE = Path(__file__).resolve().parent
 FRESH = 12 * 3600
@@ -320,7 +322,7 @@ class Machine(Person):
 
     def open(self, entry, temporary=False):
         """Start a program. Return its surface and its first window. The window can be None."""
-        known, began = set(self.windows()), time.monotonic()
+        mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         if temporary:
             sessions = self.sessions()
             self.d.press(tag="dock:launcher")
@@ -346,6 +348,7 @@ class Machine(Person):
                 return next(iter(fresh)) if fresh and (shown or state["presented"]) else None
 
             surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.2)
+            self.start_log = self.log_after(mark)  # From the click to the first picture.
             self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
             time.sleep(6)
             self.steps.picture(entry["label"])
@@ -425,7 +428,7 @@ class Machine(Person):
 
 def health(m):
     value = m.d.get("/health")
-    return {key: value.get(key) for key in ("cpu_c", "gpu_c", "cpu_mhz", "fan_cpu_pct", "fan_gpu_pct", "thermal_tier")}
+    return {key: value.get(key) for key in ("cpu_c", "gpu_c", "cpu_mhz", "cpu_w", "fan_cpu_pct", "fan_gpu_pct", "thermal_tier")}
 
 
 def start_of_day(m):
@@ -552,9 +555,8 @@ def first_starts(m, args):
         label = entry if isinstance(entry, str) else entry["label"]
         with steps(f"first start of {label} after the start of the computer"):
             assert entry != label, f"there is no {label}"
-            mark = steps.log_text()[-300:]
             surface, _ = m.open(entry)
-            source = container_source(m.log_after(mark), entry["image"])
+            source = container_source(m.start_log, entry["image"])
             sources[label] = f"{source}, {steps.numbers[f'start of {label}']} s"
             m.close_container(surface)
             keeps[label] = m.kept(entry)
@@ -565,14 +567,16 @@ def first_starts(m, args):
 
 
 def text_stays(m, args):
-    """Type into a program and close its container. The program must be kept, or it must ask."""
+    """Type into a program and close its container. The program must be kept, or it must ask.
+
+    The last program has the graphics card in its container and draws without it, so it must be kept."""
     steps = m.steps
-    for name in (args.aur, args.gtk4):
+    for name in (args.aur, args.gtk4, args.plain):
         with steps(f"text that nobody saved in {name} stays after Close Container"):
             made = next((item for item in m.state["created"] if item["image"] == f"pkg_{name}"), None)
             if not made:
                 if any(e["image"] == f"pkg_{name}" for e in m.catalog()):
-                    raise NotRun(f"the owner has the container pkg_{name}. Name another package with --gtk4")
+                    raise NotRun(f"the owner has the container pkg_{name}. Name another package with --gtk4 or --plain")
                 entry = m.install(name)
                 made = {"image": entry["image"], "homes": [entry["home_dir"]], "label": entry["label"],
                         "programs": [entry["program"]]}
@@ -589,7 +593,10 @@ def text_stays(m, args):
             m.text(WORDS)
             time.sleep(2)
             steps.picture("before the close")
-            m.close_container(surface)
+            before = sorted(w["title"] for w in m.windows().values())
+            log = m.close_container(surface)
+            if name == args.plain:
+                assert "[snap-abort]" not in log and surface not in m.sessions(), "the program uses no graphics card"
             if surface in m.sessions():
                 steps.picture("the program asks")
                 assert not browser or any(WORDS in w["title"] for w in m.windows().values()), "the text is gone"
@@ -601,6 +608,7 @@ def text_stays(m, args):
             steps.picture("after the new start")
             titles = [w["title"] for w in m.windows().values()]
             assert not browser or any(WORDS in title for title in titles), f"the text is gone: {titles}"
+            assert name != args.plain or sorted(titles) == before, f"another state: {before}, then {titles}"
             m.finish(surface)
 
 
@@ -780,6 +788,23 @@ def later(m, args):
         steps.note(f"the window has {window['w']:.0f}x{window['h']:.0f} points")
         assert window["w"] < 460 or window["h"] < 300, "the window has the old smallest size"
 
+def cost_of_waiting(m):
+    """Nobody uses the open programs. Load, temperature and fans must stay near the values without a program."""
+    steps = m.steps
+    entries = [m.entry(made["image"], program) for made in m.state["created"] for program in made["programs"]]
+    m.finish_all()
+    for number in 0, 1, 3:
+        with steps(f"cost of {number} waiting programs"):
+            if number > len(entries):
+                raise NotRun(f"only {len(entries)} programs are installed")
+            while len(m.mine) < number:
+                m.open(entries[len(m.mine)])
+            waiting(m, number, 180)  # The temperature needs minutes to follow the load.
+            steps.numbers[f"{number} waiting programs"] = health(m)
+            steps.note(steps.numbers[f"{number} waiting programs"])
+    m.finish_all()
+
+
 def clear(m):
     """The later phases must not find a program of this test on the screen."""
     m.finish_all()
@@ -803,6 +828,7 @@ def on_machine(args, state, phase):
         if phase == "check":
             programs(m, args)
             later(m, args)
+            cost_of_waiting(m)
         else:
             use_programs(m, args)
     finally:
@@ -839,6 +865,7 @@ def main():
     desk.add_argument("--installed", action="append", default=[], metavar="LABEL",
                       help="a program that the owner has. The script only starts and closes it. Repeat it for each one")
     desk.add_argument("--gtk4", default="gnome-text-editor", help="package of an editor with GTK 4")
+    desk.add_argument("--plain", default="mousepad", help="package of an editor that draws without the graphics card")
     desk.add_argument("--sound", type=int, default=75, help="seconds of sound")
     desk.add_argument("--volume-percent", dest="volume", type=int, default=15)
     desk.add_argument("--timeout", type=int, default=1500, help="seconds for one install")

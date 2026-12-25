@@ -11,10 +11,12 @@ use cranos_runtime::{
 #[test]
 fn dense_kv_fits_after_weights_and_below_guest() {
     // Qwen3-4B, 36 layers, 8 KV heads, 128 channels, 16K positions.
+    // Dense KV starts on the next 2 MiB boundary after weights so an IOMMU ReadWindow
+    // covering weights never overlaps conversation state.
     let elements = 2 * 36 * 8 * 128 * 16_384;
     let bytes = 2_304 << 20;
     let weights = (2_381 << 20) + 1;
-    let start = (2_381 << 20) + 4096;
+    let start = 2_382 << 20;
     let guest = 768 << 20;
     let cap = start + bytes + guest;
     assert_eq!(
@@ -22,6 +24,8 @@ fn dense_kv_fits_after_weights_and_below_guest() {
         Some(start..start + bytes)
     );
     assert_eq!(dense_kv_range(weights, elements, cap - 1, guest), None);
+    assert_eq!(dense_kv_range(2 << 20, 4096, 16 << 20, 0), Some((2 << 20)..(2 << 20) + 8192));
+    assert_eq!(dense_kv_range(1, 4096, 16 << 20, 0), Some((2 << 20)..(2 << 20) + 8192));
     assert_eq!(dense_kv_range(0, elements, bytes, 0), Some(0..bytes));
     assert_eq!(dense_kv_range(0, 1, 100, 101), None);
     assert_eq!(dense_kv_range(0, usize::MAX, usize::MAX, 0), None);

@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use crate::guest_memory::SLOTS;
 use crate::mp_table::MAX_VM_VCPUS;
 
-/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS = 6`).
+/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS`).
 pub const MAX_POOL_SLOTS: usize = SLOTS - 2;
 /// Maximum physical AP worker threads managed by the shared pool.
 pub const MAX_POOL_APS: usize = 32;
@@ -48,7 +48,7 @@ pub enum VcpuRunState {
     WaitingSipi,
     Runnable,
     Running { ap_idx: u8 },
-    Halted { deadline_tsc: Option<u64>, poll_1ms: bool },
+    Halted { deadline_tsc: Option<u64> },
     Exited,
 }
 
@@ -66,7 +66,7 @@ pub enum YieldOutcome {
     /// Time slice expired while another vCPU was runnable (or worker is draining).
     Preempted,
     /// Guest executed `HLT` with no immediately deliverable interrupt.
-    Halted { deadline_tsc: Option<u64>, poll_1ms: bool },
+    Halted { deadline_tsc: Option<u64> },
     /// Guest vCPU exited permanently (shutdown, stop, or fatal exit).
     Exited,
 }
@@ -80,11 +80,9 @@ pub enum PickDecision {
         asid: u32,
         force_tlb_flush: bool,
     },
-    /// No runnable vCPU; arm LAPIC oneshot timer for `earliest_deadline` / `need_1ms_poll` and `HLT`.
-    Sleep {
-        earliest_deadline: Option<u64>,
-        need_1ms_poll: bool,
-    },
+    /// No runnable vCPU. The worker sleeps until the alarm. Without one it sleeps until another core
+    /// wakes it.
+    Sleep { alarm: Option<u64> },
     /// Worker has been asked to drain and exit back to `smp.rs`.
     ExitWorker,
 }
@@ -98,6 +96,8 @@ pub struct PoolStats {
     pub preemptions: u64,
     pub wakeups: u64,
     pub migrations: u64,
+    /// How often a worker found nothing to do and went to sleep.
+    pub sleeps: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +105,8 @@ struct ApWorkerSlot {
     active: bool,
     apic_id: u32,
     sleeping: bool,
+    /// The time at which a sleeping worker wakes up by itself.
+    alarm: Option<u64>,
     draining: bool,
     current: Option<VcpuKey>,
     asid_epoch: u64,
@@ -116,10 +118,16 @@ impl ApWorkerSlot {
             active: false,
             apic_id: u32::MAX,
             sleeping: false,
+            alarm: None,
             draining: false,
             current: None,
             asid_epoch: 0,
         }
+    }
+
+    /// The worker sleeps and can take a vCPU.
+    const fn is_idle(&self) -> bool {
+        self.active && !self.draining && self.sleeping
     }
 }
 
@@ -149,6 +157,8 @@ pub struct PoolScheduler {
     vm_active: [bool; MAX_POOL_SLOTS],
     vm_active_mask: u64,
     vm_frozen: [bool; MAX_POOL_SLOTS],
+    /// The processors of these guests run only when no other one waits.
+    vm_background: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     /// The queue head that already waited for a vCPU with a warm cache.
@@ -162,6 +172,7 @@ pub struct PoolScheduler {
     preemptions: u64,
     wakeups: u64,
     migrations: u64,
+    sleeps: u64,
 }
 
 impl PoolScheduler {
@@ -176,6 +187,7 @@ impl PoolScheduler {
             vm_active: [false; MAX_POOL_SLOTS],
             vm_active_mask: 0,
             vm_frozen: [false; MAX_POOL_SLOTS],
+            vm_background: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
@@ -187,6 +199,7 @@ impl PoolScheduler {
             preemptions: 0,
             wakeups: 0,
             migrations: 0,
+            sleeps: 0,
         }
     }
 
@@ -224,6 +237,7 @@ impl PoolScheduler {
             active: true,
             apic_id,
             sleeping: true,
+            alarm: None,
             draining: false,
             current: None,
             asid_epoch: 0,
@@ -332,6 +346,12 @@ impl PoolScheduler {
         if self.find_sleeping_worker(u8::MAX).is_some() { None } else { self.next_deadline }
     }
 
+    /// The first alarm of the sleeping workers except `ap_idx`.
+    fn first_alarm(&self, ap_idx: usize) -> Option<u64> {
+        let others = self.workers.iter().enumerate().filter(|(i, w)| *i != ap_idx && w.is_idle());
+        others.filter_map(|(_, w)| w.alarm).min()
+    }
+
     fn note_deadline(&mut self, deadline: Option<u64>) {
         self.next_deadline = match (self.next_deadline, deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -354,6 +374,14 @@ impl PoolScheduler {
             preemptions: self.preemptions,
             wakeups: self.wakeups,
             migrations: self.migrations,
+            sleeps: self.sleeps,
+        }
+    }
+
+    /// A guest that nobody waits for runs after all others.
+    pub fn set_vm_background(&mut self, slot: usize, background: bool) {
+        if let Some(state) = self.vm_background.get_mut(slot) {
+            *state = background;
         }
     }
 
@@ -390,10 +418,7 @@ impl PoolScheduler {
                         self.runq.push_back(VcpuKey::new(slot, v));
                         VcpuRunState::Runnable
                     }
-                    InitialVcpuState::Halted => VcpuRunState::Halted {
-                        deadline_tsc: None,
-                        poll_1ms: true,
-                    },
+                    InitialVcpuState::Halted => VcpuRunState::Halted { deadline_tsc: None },
                     InitialVcpuState::WaitingSipi => VcpuRunState::WaitingSipi,
                 };
                 VcpuSlot {
@@ -411,7 +436,7 @@ impl PoolScheduler {
             if wakes.len() >= runnable_added {
                 break;
             }
-            if w.active && !w.draining && w.sleeping {
+            if w.is_idle() {
                 wakes.push(w.apic_id);
             }
         }
@@ -440,7 +465,7 @@ impl PoolScheduler {
                     self.runq.push_back(key);
                     runnable_added += 1;
                 }
-            } else if let VcpuRunState::Halted { deadline_tsc, .. } = vc.state {
+            } else if let VcpuRunState::Halted { deadline_tsc } = vc.state {
                 if vc.wake_pending {
                     vc.state = VcpuRunState::Runnable;
                     vc.wake_pending = false;
@@ -457,9 +482,13 @@ impl PoolScheduler {
             if wakes.len() >= runnable_added {
                 break;
             }
-            if w.active && !w.draining && w.sleeping {
+            if w.is_idle() {
                 wakes.push(w.apic_id);
             }
+        }
+        if wakes.is_empty() {
+            // The workers went to sleep without the timers of this guest.
+            wakes.extend(self.worker_to_wake());
         }
         wakes
     }
@@ -652,8 +681,9 @@ impl PoolScheduler {
 
         // Promote any halted vCPU whose virtual LAPIC timer deadline has arrived or that
         // latched `wake_pending`.
-        let mut earliest_deadline: Option<u64> = None;
-        let mut need_1ms_poll = false;
+        let earlier = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+        // The first deadline of all vCPUs, and of those with a warm cache on this worker.
+        let (mut earliest_deadline, mut own_deadline) = (None, None);
         let mut active_mask = self.vm_active_mask;
         while active_mask != 0 {
             let slot = active_mask.trailing_zeros() as usize;
@@ -664,25 +694,16 @@ impl PoolScheduler {
             let count = self.vm_vcpu_counts[slot] as usize;
             for v in 0..count {
                 let vc = &mut self.vcpus[slot][v];
-                if let VcpuRunState::Halted {
-                    deadline_tsc,
-                    poll_1ms,
-                } = vc.state
-                {
+                if let VcpuRunState::Halted { deadline_tsc } = vc.state {
                     let due = vc.wake_pending || deadline_tsc.is_some_and(|d| now_tsc >= d);
                     if due {
                         vc.state = VcpuRunState::Runnable;
                         vc.wake_pending = false;
                         self.runq.push_back(VcpuKey::new(slot, v));
                     } else {
-                        if poll_1ms {
-                            need_1ms_poll = true;
-                        }
-                        if let Some(d) = deadline_tsc {
-                            earliest_deadline = Some(match earliest_deadline {
-                                Some(prev) => prev.min(d),
-                                None => d,
-                            });
+                        earliest_deadline = earlier(earliest_deadline, deadline_tsc);
+                        if vc.last_ap_idx as usize == ap_idx {
+                            own_deadline = earlier(own_deadline, deadline_tsc);
                         }
                     }
                 }
@@ -691,16 +712,22 @@ impl PoolScheduler {
 
         self.next_deadline = earliest_deadline;
 
-        // Mild cache affinity: if the 2nd item in `runq` last ran on `ap_idx`, prefer it
-        // without starving the head item beyond 1 turn.
+        // Mild cache affinity: prefer an item in `runq` that last ran on `ap_idx`, without starving
+        // the head item beyond 1 turn. An idle worker takes the head at once. Without one, only the
+        // second item can pass the head, so each vCPU gets the same time.
         let last_ran_here =
             |k: VcpuKey| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx == ap_idx as u8;
-        let picked = match (self.runq.front(), self.runq.get(1)) {
-            (Some(&head), Some(&second))
-                if self.passed_over != Some(head) && !last_ran_here(head) && last_ran_here(second) =>
-            {
+        let first = |k: &VcpuKey| !self.vm_background[k.slot as usize];
+        let head_first = self.runq.front().is_some_and(first);
+        let ahead = if head_first { None } else { self.runq.iter().position(first) };
+        let others_idle = self.workers.iter().enumerate().any(|(i, w)| i != ap_idx && w.is_idle());
+        let reach = if others_idle { self.runq.len() } else { 2 };
+        let warm = self.runq.iter().take(reach).position(|key| first(key) == head_first && last_ran_here(*key)).unwrap_or(0);
+        let picked = match self.runq.front() {
+            _ if ahead.is_some() => ahead.and_then(|at| self.runq.remove(at)),
+            Some(&head) if warm != 0 && self.passed_over != Some(head) => {
                 self.passed_over = Some(head);
-                self.runq.remove(1)
+                self.runq.remove(warm)
             }
             _ => {
                 self.passed_over = None;
@@ -730,13 +757,18 @@ impl PoolScheduler {
                 force_tlb_flush,
             }
         } else {
+            // One alarm is enough for the first deadline. Each other worker sleeps until the first
+            // deadline of its own vCPUs, so they continue with a warm cache.
+            let covered = self
+                .first_alarm(ap_idx)
+                .is_some_and(|alarm| earliest_deadline.is_none_or(|deadline| alarm <= deadline));
+            let alarm = if covered { own_deadline } else { earliest_deadline };
+            self.sleeps = self.sleeps.saturating_add(1);
             let w = &mut self.workers[ap_idx];
             w.sleeping = true;
+            w.alarm = alarm;
             w.current = None;
-            PickDecision::Sleep {
-                earliest_deadline,
-                need_1ms_poll,
-            }
+            PickDecision::Sleep { alarm }
         }
     }
 
@@ -778,10 +810,7 @@ impl PoolScheduler {
                     None
                 }
             }
-            YieldOutcome::Halted {
-                deadline_tsc,
-                poll_1ms,
-            } => {
+            YieldOutcome::Halted { deadline_tsc } => {
                 if !frozen && vc.wake_pending {
                     // Concurrent wakeup raced with halt transition: keep runnable so zero wakeups are lost!
                     vc.state = VcpuRunState::Runnable;
@@ -793,10 +822,7 @@ impl PoolScheduler {
                         None
                     }
                 } else {
-                    vc.state = VcpuRunState::Halted {
-                        deadline_tsc,
-                        poll_1ms,
-                    };
+                    vc.state = VcpuRunState::Halted { deadline_tsc };
                     self.note_deadline(deadline_tsc);
                     None
                 }
@@ -809,29 +835,32 @@ impl PoolScheduler {
         }
     }
 
-    /// Returns an idle pool worker's APIC ID if additional runnable vCPUs remain queued
-    /// (for example when multiple halted vCPU timers expire in one `pick_next` pass).
-    pub fn sleeping_worker_for_runq(&self) -> Option<u32> {
-        if self.runq.is_empty() {
+    /// Returns the APIC ID of an idle worker that must wake up now. More vCPUs wait in the queue, for
+    /// example after several timers in one [`Self::pick_next`] pass. Or a halted vCPU has a deadline
+    /// before each alarm. The worker with this alarm took a vCPU or left the pool. Call this after each
+    /// pick that does not end in sleep.
+    pub fn worker_to_wake(&self) -> Option<u32> {
+        let last_ap = |key: &VcpuKey| self.vcpus[key.slot as usize][key.vcpu_id as usize].last_ap_idx;
+        if let Some(head) = self.runq.front() {
+            return self.find_sleeping_worker(last_ap(head));
+        }
+        let deadline = self.next_deadline?;
+        if self.first_alarm(MAX_POOL_APS).is_some_and(|alarm| alarm <= deadline) {
             return None;
         }
-        let pref = self
-            .runq
-            .front()
-            .map_or(u8::MAX, |k| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx);
-        self.find_sleeping_worker(pref)
+        self.find_sleeping_worker(u8::MAX)
     }
 
     fn find_sleeping_worker(&self, preferred_ap: u8) -> Option<u32> {
         if (preferred_ap as usize) < MAX_POOL_APS {
             let w = &self.workers[preferred_ap as usize];
-            if w.active && !w.draining && w.sleeping {
+            if w.is_idle() {
                 return Some(w.apic_id);
             }
         }
         self.workers
             .iter()
-            .find(|w| w.active && !w.draining && w.sleeping)
+            .find(|w| w.is_idle())
             .map(|w| w.apic_id)
     }
 }

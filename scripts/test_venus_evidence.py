@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from capture_shared_gpu import measure as measure_chat, sample as sample_chat, sample_windows
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import check_flip_trace, check_live_output, compositor_fences, verify
@@ -37,6 +38,119 @@ TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=1762
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_cooling_counts_only_neighboring_hot_samples_in_the_same_reply(self):
+        def point(t, count, cooling):
+            return dict(start=t, end=t + 0.1, backend="hybrid", identity=(1, 2, 3),
+                        model="test", commits=count, retired=count * 2, gpu_cooling=cooling)
+
+        samples = [point(0, 0, True), point(2, 10, True), point(3, 14, True),
+                   point(4, 20, False), point(6, 40, True), point(7, 50, None),
+                   point(8, 60, True), point(10, 70, False)]
+        result = measure_chat(samples, 0, [1, 5, 9], 6)
+        self.assertEqual(result["cooling"], dict(samples=4, resumes=1, commits=4, retired=8))
+        samples[2].update(commits=10, retired=20)
+        stalled = measure_chat(samples, 0, [1, 5, 9], 6)
+        self.assertEqual(stalled["cooling"]["commits"], 0)
+        self.assertEqual(stalled["cooling"]["retired"], 0)
+
+    def test_chat_counts_only_frames_between_content_chunks(self):
+        def point(t, n):
+            return dict(start=t, end=t + 0.1, backend="gpu", identity=(1, 2, 3), model="test",
+                        copies=n, imports=n, frames=n, presented=n)
+
+        samples = [point(0, 0), point(2, 10), point(4, 35), point(6, 36)]
+        report = measure_chat(samples, 0, [1, 3, 5], 6)
+        self.assertNotIn("cooling", report)
+        self.assertEqual(report["frames"], 25)
+        self.assertEqual(report["samples"], 2)
+        for change in (dict(copies=10), dict(imports=10), dict(presented=10),
+                       dict(identity=(1, 2, 4)), dict(model="another"), dict(frames=9)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                measure_chat([*samples[:2], samples[2] | change, samples[3]], 0, [1, 3, 5], 6)
+        for events in ([1, 5], [3, 4, 5]):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                measure_chat(samples, 0, events, 6)
+
+    def test_chat_requires_a_live_compute_worker_and_matching_window(self):
+        health = dict(inference=dict(backend="hybrid"), gpu_llm=True, loading=False, model="test")
+        output = dict(instance=1, surface_id=2, generation=3, copies=7)
+        service = dict(alive=True, ready=True, card_open=True, card_lost=False, stopping=False,
+                       display_clients=[output])
+        window = dict(active=True, saved=False, focused=True, instance=1, surface_id=2,
+                      frames=7, presented=7, venus_imports=7)
+        replies = {"/health": health, "/gpu/service/status": service, "/vm/window": window}
+
+        class Server:
+            def get(self, path, timeout):
+                return json.dumps(replies[path]), {}
+
+        self.assertEqual(sample_chat(Server())["identity"], (1, 2, 3))
+        with patch.dict(health["inference"], gpu_cooling=True):
+            self.assertTrue(sample_chat(Server())["gpu_cooling"])
+        for target, change in ((health, dict(inference=dict(backend="cpu"))),
+                               (health, dict(gpu_llm=False)), (service, dict(card_open=False)),
+                               (service, dict(card_lost=True)), (window, dict(instance=2))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                sample_chat(Server())
+
+        window.update(sessions=[{}], v2_windows=[dict(focused=True, has_frame=False, minimized=False,
+                                                      picture_w=1260, picture_h=700,
+                                                      host_id=10, launch_id=1, commit_seq=18)])
+        service["fence_clients"] = [dict(generation=4, retired=9), dict(generation=3, retired=12)]
+        point = sample_chat(Server())
+        self.assertEqual((point["retired"], point["commits"]), (12, 18))
+        with patch.dict(window["v2_windows"][0], picture_w=0), self.assertRaises(ValueError):
+            sample_chat(Server())
+        window["sessions"].append({})
+        with self.assertRaises(ValueError):
+            sample_chat(Server())
+        a = point | dict(start=2, end=2.2)
+        b = point | dict(start=4, end=4.2, commits=45)
+        with self.assertRaises(ValueError):
+            measure_chat([a, b], 0, [1, 3, 5], 4)
+        b["retired"] += 6
+        self.assertEqual(measure_chat([a, b], 0, [1, 3, 5], 4)["commits"], 27)
+
+    def test_chat_matches_two_live_windows_beside_a_saved_session(self):
+        def session(n):
+            return dict(surface_id=n, instance=n+10, saved=False)
+
+        def view(n):
+            return dict(host_id=n+20, launch_id=0, minimized=False, focused=False,
+                        picture_w=320, picture_h=240, commit_seq=n*5)
+
+        def owner(n):
+            return dict(host_id=n+20, launch_id=0, session_surface=n, hidden_by_recovery=False)
+
+        sessions = [session(1), session(2), session(3) | dict(saved=True)]
+        views = [view(3), view(2), view(1)]
+        owners = [owner(2), owner(3), owner(1)]
+        clients = [session(1) | dict(generation=8), session(2) | dict(generation=7)]
+        fences = [dict(generation=7, retired=31), dict(generation=8, retired=64)]
+        replies = {
+            "/health": dict(inference=dict(backend="gpu"), gpu_llm=True, loading=False, model="m"),
+            "/gpu/service/status": dict(alive=True, ready=True, card_open=True, card_lost=False,
+                                        stopping=False, display_clients=clients, fence_clients=fences),
+            "/vm/window": dict(active=True, saved=True, sessions=sessions, v2_windows=views),
+            "/desktop": dict(managed_windows=owners),
+        }
+
+        class Server:
+            def get(self, path, timeout):
+                return json.dumps(replies[path]), {}
+
+        a, b = sample_windows(Server(), [1, 2])
+        self.assertEqual((a["commits"], a["retired"], b["commits"], b["retired"]), (5, 64, 10, 31))
+        self.assertEqual((a["start"], a["end"]), (b["start"], b["end"]))
+        for target, change in ((views[1], dict(minimized=True)), (owners[0], dict(session_surface=3)),
+                               (owners[0], dict(launch_id=1)), (owners[0], dict(hidden_by_recovery=True)),
+                               (clients[1], dict(generation=8)), (sessions[0], dict(saved=True))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                sample_windows(Server(), [1, 2])
+        for choice in ([1, 1], [1, 3], [1, 4]):
+            with self.subTest(choice=choice), self.assertRaises(ValueError):
+                sample_windows(Server(), choice)
+
     def test_qemu_fences_match_context_id_and_reply_even_across_minute_rollover(self):
         lines = [
             "2026-01-01T00:00:58.000000Z virtio_gpu_cmd_ctx_create ctx 0x2, name wl_headless",

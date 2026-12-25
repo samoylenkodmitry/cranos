@@ -115,7 +115,7 @@ static int starts(const char *tool) {
 }
 
 static int set_up(const struct place *at) {
-    char path[PATH_MAX], line[512], name[256], need[256], word[16];
+    char path[PATH_MAX], line[512], name[256], need[256], word[256];
     char failed[MAX_FAILED][256];
     int bad = 0, failures = 0;
     if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
@@ -124,11 +124,14 @@ static int set_up(const struct place *at) {
     /* launch.sh copies this file to the log of the program. */
     FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
     while (!bad && fgets(line, sizeof(line), list)) {
-        int words = sscanf(line, "%255s %255s %15s", name, need, word), skip = 0;
+        int words = sscanf(line, "%255s %255s %255s", name, need, word), skip = 0;
         if (words < 2) continue;
         for (int i = 0; i < failures; i++) skip |= !strcmp(need, failed[i]);
-        if (skip || (strcmp(need, "-") && (join(path, at->image, need) || access(path, F_OK)))) continue;
-        if (words == 3 && (join(path, at->tools, name) || !starts(path))) {
+        /* The file that a tool needs can be an earlier tool of this list. */
+        if (skip || (strcmp(need, "-") && (join(path, at->out, need) || access(path, F_OK)))) continue;
+        /* "!" names a file. A tool stays away from an image that has this file. */
+        if (words == 3 && *word == '!' && (join(path, at->image, word + 1) || !access(path, F_OK))) continue;
+        if (words == 3 && !strcmp(word, "test") && (join(path, at->tools, name) || !starts(path))) {
             if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
             bad = failures == MAX_FAILED;
             if (!bad) strcpy(failed[failures++], name);
@@ -152,15 +155,92 @@ static int keeps_own_tools(const char *image) {
     return 0;
 }
 
+/* Gives dconf the settings for one look: `look-1` or `look-2` becomes `look.db`. A program keeps the old file
+ * open. A zero at its start tells the program to open the new one. */
+static int show_settings(const char *tools, char digit) {
+    char path[PATH_MAX], fresh[PATH_MAX], data[4096];
+    snprintf(path, sizeof(path), "%s/look-%c", tools, digit);
+    int from = open(path, O_RDONLY | O_CLOEXEC);
+    if (from < 0) return -1;
+    ssize_t size = read(from, data, sizeof(data));
+    close(from);
+    if (size <= 0 || join(fresh, tools, "look.new") || join(path, tools, "look.db")) return -1;
+    int to = open(fresh, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (to < 0) return -1;
+    int old = open(path, O_WRONLY | O_CLOEXEC);
+    int bad = write(to, data, (size_t)size) != size || rename(fresh, path);
+    close(to);
+    if (old >= 0) {
+        bad = bad || pwrite(old, "\0\0\0\0\0\0\0", 8, 0) != 8;
+        close(old);
+    }
+    return bad;
+}
+
+/* The programs learn from `look` if the desktop is dark or light (cranos_look.c). It holds one digit.
+ * A write only at a change lets them sleep. An older desktop answers with the time. Returns 1 for a change
+ * of the look that programs saw before. */
+static int show_look(const char *tools, uint64_t answer, char *shown) {
+    char digit = (char)('0' + answer), path[PATH_MAX];
+    if ((answer != 1 && answer != 2) || digit == *shown || join(path, tools, "look")) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return 0;
+    int changed = 0;
+    (void)show_settings(tools, digit);
+    if (pwrite(fd, &digit, 1, 0) == 1) {
+        changed = *shown != 0;
+        *shown = digit;
+    }
+    close(fd);
+    return changed;
+}
+
 #ifndef CRANOS_TEST
-/* One small process sets the clock of the guest while programs run, also after a start from memory. */
+/* The programs wait for a message of dconf on their bus. */
+static void tell_programs(void) {
+    if (access("/tmp/run/bus", F_OK) || fork() != 0) return;
+    char *const environment[] = {"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/run/bus", "GSETTINGS_BACKEND=memory", NULL};
+    char *const command[] = {"/mnt/cranos_look", "--changed", NULL};
+    for (int fd = 0; fd < 3; fd++) (void)!open("/dev/null", O_RDWR);
+    if (!setgid(1000) && !setuid(1000)) execve(command[0], command, environment);
+    _exit(127);
+}
+
+static void follow_look(char *shown) {
+    uint64_t answer = HC_CLOCK;
+    __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(2ULL) : "memory", "cc");
+    if (show_look("/tools", answer, shown)) tell_programs();
+}
+
+/* One small process sets the clock of the guest while programs run, also after a start from memory. It
+ * asks for the look of the desktop in the same wake. */
 static void follow_clock(void) {
-    if (fork() != 0) return;
+    char shown = 0;
+    int asked[2];
+    int waits = pipe2(asked, O_CLOEXEC) == 0;
+    pid_t child = fork();
+    if (child != 0) {
+        /* The programs start after the first answer. Outside of CranOS the call ends the child, and the pipe
+         * closes too. */
+        if (waits) {
+            close(asked[1]);
+            while (child > 0 && read(asked[0], &shown, 1) < 0 && errno == EINTR) {}
+            close(asked[0]);
+        }
+        return;
+    }
+    follow_look(&shown);
+    if (waits) {
+        close(asked[0]);
+        close(asked[1]);
+    }
     setsid();
     prctl(PR_SET_NAME, "cranos-clock");
+    signal(SIGCHLD, SIG_IGN);
     for (int fd = 0; fd < 3; fd++) close(fd);
     for (;;) {
         follow_host_clock();
+        follow_look(&shown);
         sleep(1);
     }
 }

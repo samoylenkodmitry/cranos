@@ -1,0 +1,174 @@
+//! Packs memory for the store and encrypts it when it has a key. Free processors do it, see
+//! [`crate::spare_work`].
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::checkpoint;
+use cranos_runtime::packed_chunk::{BLOCK, CHUNK, Packer};
+use cranos_runtime::sealed::SaveKey;
+use sha2::{Digest, Sha256};
+
+use super::STEP_NS;
+use crate::cpu::now_nanos;
+use crate::spare_work::{self, Work};
+use crate::sync::SpinMutex;
+use crate::vm_snapshot_host::LiveVmSnapshot;
+
+/// So many chunks are in work or wait for the drive at one time.
+const WINDOW: usize = 12;
+
+/// The parts of a copy with the length [`CHUNK`]. Nobody writes into them.
+pub trait Memory: Send + Sync {
+    fn chunks(&self) -> usize;
+    /// `None`: the bytes of this part lie at many places in the RAM.
+    fn chunk(&self, number: usize) -> Option<&[u8]>;
+    /// Puts such a part together.
+    fn collect(&self, _number: usize) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+impl Memory for LiveVmSnapshot {
+    fn chunks(&self) -> usize {
+        self.chunk_frames.len()
+    }
+
+    fn chunk(&self, number: usize) -> Option<&[u8]> {
+        // SAFETY: the snapshot keeps the frame, and nobody writes into it.
+        Some(unsafe { core::slice::from_raw_parts(self.chunk_frames[number].1 as *const u8, CHUNK) })
+    }
+}
+
+/// One chunk for the disk.
+pub(super) struct Packed {
+    pub len: u32,
+    pub sha256: [u8; 32],
+    /// `None`: the chunk goes to the disk as it is.
+    pub bytes: Option<Vec<u8>>,
+}
+
+struct Shared {
+    memory: Arc<dyn Memory>,
+    /// Each chunk gets the number of its place, and no key gets two saves.
+    key: Option<Arc<SaveKey>>,
+    ready: SpinMutex<BTreeMap<usize, Packed>>,
+    /// Only the lengths are of interest.
+    measure: bool,
+    left: AtomicBool,
+}
+
+impl Shared {
+    fn raw<'a>(&'a self, number: usize, own: &'a Option<Vec<u8>>) -> &'a [u8] {
+        own.as_deref().or_else(|| self.memory.chunk(number)).unwrap_or_default()
+    }
+
+    fn begin(self: Arc<Self>, number: usize) -> Option<Work> {
+        if self.left.load(Ordering::Relaxed) {
+            return None;
+        }
+        let own = self.memory.chunk(number).is_none().then(|| self.memory.collect(number));
+        Some(Work::new(move || self.pack(number, own, Packer::default())))
+    }
+
+    fn pack(self: Arc<Self>, number: usize, own: Option<Vec<u8>>, mut packer: Packer) -> Option<Work> {
+        if self.left.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !packer.step(self.raw(number, &own)) {
+            return Some(Work::new(move || self.pack(number, own, packer)));
+        }
+        let packed = packer.finish();
+        if self.measure {
+            self.end(number, packed, [0; 32]);
+            return None;
+        }
+        let bytes = packed.or(own);
+        let bytes = if self.key.is_some() { Some(bytes.unwrap_or_else(|| self.raw(number, &None).to_vec())) } else { bytes };
+        Some(Work::new(move || self.seal(number, bytes, 0, Sha256::new())))
+    }
+
+    /// Encrypts a part of the chunk and adds it to the hash.
+    fn seal(self: Arc<Self>, number: usize, mut bytes: Option<Vec<u8>>, at: usize, mut hash: Sha256) -> Option<Work> {
+        if let (Some(key), Some(bytes)) = (&self.key, &mut bytes) {
+            let end = bytes.len().min(at + BLOCK);
+            key.crypt(number as u64, at, &mut bytes[at..end]);
+        }
+        let all = self.raw(number, &bytes);
+        let end = all.len().min(at + BLOCK);
+        hash.update(&all[at..end]);
+        if end < all.len() {
+            return Some(Work::new(move || self.seal(number, bytes, end, hash)));
+        }
+        self.end(number, bytes, hash.finalize().into());
+        None
+    }
+
+    fn end(&self, number: usize, bytes: Option<Vec<u8>>, sha256: [u8; 32]) {
+        let len = bytes.as_ref().map_or(CHUNK, Vec::len) as u32;
+        let bytes = bytes.filter(|_| !self.measure);
+        self.ready.lock().insert(number, Packed { len, sha256, bytes });
+    }
+}
+
+/// Gives the packed chunks in their order.
+pub(super) struct Chunks {
+    shared: Arc<Shared>,
+    given: usize,
+    taken: usize,
+}
+
+impl Drop for Chunks {
+    fn drop(&mut self) {
+        self.shared.left.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Chunks {
+    /// Finds only the lengths of the chunks on the disk.
+    pub fn measure(memory: &Arc<dyn Memory>) -> Self {
+        Self::start(memory, None, true)
+    }
+
+    /// Packs the chunks and encrypts them with `key`. A save does this once.
+    pub fn new(memory: &Arc<dyn Memory>, key: Option<Arc<SaveKey>>) -> Self {
+        Self::start(memory, key, false)
+    }
+
+    fn start(memory: &Arc<dyn Memory>, key: Option<Arc<SaveKey>>, measure: bool) -> Self {
+        let (memory, ready) = (memory.clone(), SpinMutex::new(BTreeMap::new()));
+        let shared = Shared { memory, key, ready, measure, left: AtomicBool::new(false) };
+        Self { shared: Arc::new(shared), given: 0, taken: 0 }
+    }
+
+    pub async fn next(&mut self) -> Option<Packed> {
+        let count = self.shared.memory.chunks();
+        if self.taken == count {
+            return None;
+        }
+        loop {
+            let end = count.min(self.taken + WINDOW);
+            spare_work::give(
+                (self.given..end)
+                    .map(|number| {
+                        let shared = self.shared.clone();
+                        Work::new(move || shared.begin(number))
+                    })
+                    .collect(),
+            );
+            self.given = end;
+            if let Some(packed) = self.shared.ready.lock().remove(&self.taken) {
+                self.taken += 1;
+                return Some(packed);
+            }
+            spare_work::help(now_nanos() + STEP_NS);
+            checkpoint().await;
+        }
+    }
+
+    /// The bytes of the chunk that [`Self::next`] returned last, when it goes to the disk as it is.
+    pub fn raw(&self) -> &[u8] {
+        self.shared.raw(self.taken - 1, &None)
+    }
+}

@@ -358,7 +358,8 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     use core::mem::{align_of, offset_of};
     use cranos_boot_info::{
         BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, PixelFormat,
-        slots::{BootInfoV2, BootUpdate, HibernateLocation},
+        board_key::BoardKey,
+        slots::{BootInfoV2, BootUpdate, FirmwareRandom, HibernateLocation},
     };
 
     // Zero (legacy loaders), unknown tags, and out-of-range payloads all decode to 0.
@@ -429,11 +430,13 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
         update: BootUpdate::trial(1, [0x42; 32], b"tries=1\n"),
         esp_guid: [0x11; 16],
         hibernate_location: HibernateLocation::NONE,
+        firmware_random: FirmwareRandom::new([5; 64]),
+        board_key: BoardKey::NONE,
     };
     let ptr = page.0.as_mut_ptr() as *mut BootInfoV2;
     unsafe { ptr.write(old_v2) };
     page.0[first_size..].fill(0xDD);
-    let read_back = unsafe { &*(page.0.as_ptr() as *const BootInfoV2) };
+    let read_back = unsafe { &mut *(page.0.as_mut_ptr() as *mut BootInfoV2) };
     assert_eq!(decode_trial_watchdog_word(read_back.prefix.trial_watchdog_tagged), 0);
     let policy = WatchdogPolicy::new(
         read_back.prefix.watchdog_secs,
@@ -442,4 +445,8 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     );
     assert_eq!(policy.effective_secs(), 120);
     assert_eq!(read_back.hibernate_location.text(), None);
+    assert!(read_back.firmware_random.bytes().is_none());
+    assert!(read_back.board_key.take().is_none());
+    assert_eq!(FirmwareRandom::new([5; 64]).bytes(), Some(&[5; 64]));
+    assert!(FirmwareRandom::NONE.bytes().is_none());
 }

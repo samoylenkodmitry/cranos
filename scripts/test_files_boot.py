@@ -147,10 +147,15 @@ def exercise(port, screen_port, capture):
     # The Tab key brings the ring to the button. Its menu opens at the button, not at the pointer.
     d.press(tag="files:item:NOTE.TXT")
     d.post("/input", dict(type="mouse", action="move", x=8, y=700))
+    def focused():
+        return next(((c["tag"], c["x"], c["y"]) for c in d.controls() if c["focused"]), None)
+
     for _ in range(60):
+        ring = focused()
         key("Tab")
-        ring = next((c for c in d.controls() if c["focused"]), None)
-        if ring and ring["tag"] == "files:open-with":
+        # The ring moves in a later pass of the desktop. A second Tab before that would go one step too far.
+        wait(lambda: focused() != ring, "the Tab key does not move the ring")
+        if (ring := focused()) and ring[0] == "files:open-with":
             break
     else:
         raise AssertionError(("the Tab key does not reach the button", ring))
@@ -159,7 +164,7 @@ def exercise(port, screen_port, capture):
     d.screen("files-key-menu")
     left = min(c["x"] for tag, c in shown().items() if tag.startswith("files:always:"))
     top = min(c["y"] for tag, c in shown().items() if tag.startswith("files:always:"))
-    assert abs(left - ring["x"]) < 60 and 0 < top - ring["y"] < 200, (ring, left, top)
+    assert abs(left - ring[1]) < 60 and 0 < top - ring[2] < 200, (ring, left, top)
     key("Escape")
     wait(lambda: not any(tag.startswith("files:always:") for tag in shown()), "Escape does not close the menu")
     # A click after the key opens the menu at the pointer again.

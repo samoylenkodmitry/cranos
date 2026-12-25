@@ -16,7 +16,7 @@
 #ifndef CRANOS_VFS_GATHER_H
 #define CRANOS_VFS_GATHER_H
 
-#define GATHER_OP 21u
+#define GATHER_OP 23u
 #define GATHER_MOST 1024u
 /* The paths of the service are longer than the paths here. */
 #define GATHER_BYTES (VFS_BULK_BUF_BYTES - 65536u)

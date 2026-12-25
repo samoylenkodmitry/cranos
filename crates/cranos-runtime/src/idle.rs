@@ -42,6 +42,11 @@ impl Idle {
         self.dark
     }
 
+    /// The time since the last use.
+    pub const fn rests_ns(&self, now_ns: u64) -> u64 {
+        now_ns.saturating_sub(self.used_ns)
+    }
+
     /// A person used the computer. Returns `true` when this turns the display on again. Such a key or
     /// click must reach no program, because the person did not see where it goes.
     pub fn used(&mut self, now_ns: u64) -> bool {

@@ -11,11 +11,14 @@
 use alloc::format;
 use alloc::string::String;
 
+use crate::guest_room::TAKES_ALL;
+
 /// Maximum character count kept by `live_window::Lease::failed` for desktop closed notices.
 pub const MAX_TOAST_CHARS: usize = 115;
 
 const MAX_LABEL_CHARS: usize = 28;
 const MAX_FILE_CHARS: usize = 36;
+const MAX_DISK_CHARS: usize = 26;
 
 /// Formats a plain-language launch or runtime failure notice for `app_label` from a raw internal
 /// `reason` string (which may begin with `"error: "` and contain multiple lines or internal paths).
@@ -30,8 +33,33 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     let exit_code = parse_exit_status(&lower);
 
-    let msg = if lower.contains("restarts or shuts down") {
+    let msg = if stripped.starts_with(MEMORY_NEED) {
+        format!("{name} cannot start: {stripped}. Quit another program.")
+    } else if let Some(disk) = between(stripped, "The disk ", " gives no answer") {
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "with its files");
+        format!("{name} cannot start: the disk {disk} gives no answer. Try again later.")
+    } else if stripped.contains(" answered too late, so") {
+        let disk = between(stripped, "The disk ", " answered too late").unwrap_or_default();
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");
+        format!("{name} cannot start: {disk} answered too late. Restart the computer.")
+    } else if stripped.contains(" did not start, and a Linux") {
+        format!("{name} cannot start: a disk did not start. Restart the computer or remove the disk.")
+    } else if stripped.contains(" gave no answer yet") {
+        let disk = between(stripped, "The disk ", " gave no answer yet").unwrap_or_default();
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "a disk");
+        format!("{name} cannot start: {disk} gives no answer. CranOS only reads now.")
+    } else if stripped.starts_with(crate::sleeping_linux::ASLEEP) {
+        format!("{name} cannot start: Linux is asleep on the disk. Start Linux and shut it down.")
+    } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
+    } else if lower.contains("windows was not shut down") {
+        format!("{name} cannot start: Windows was not shut down. Start it without CranOS and shut it down.")
+    } else if lower.contains("sign-in of windows did not end") {
+        format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
+    } else if lower.contains("windows ended before it was ready") {
+        format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
+    } else if has_no_memory(&lower) {
+        format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
     } else if lower.contains("windows 11 managed image") && lower.contains("not provisioned") {
@@ -60,6 +88,8 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} could not open its saved files. Check storage in Settings or start temporarily.")
     } else if is_slots_busy(&lower) {
         format!("{name} cannot start: too many programs are open. Close another program and retry.")
+    } else if lower.contains(TAKES_ALL) {
+        format!("{name} cannot start: the window of a build or of another computer is open. Close it first.")
     } else if lower.contains("client limit") {
         format!("{name} cannot start: too many programs use the graphics card. Close one and try again.")
     } else if lower.contains("startup budget") || lower.contains("without a frame") {
@@ -122,6 +152,27 @@ pub fn stick_not_opened(raw_reason: &str) -> &'static str {
     }
 }
 
+/// The reason when CranOS starts nothing, because a program would have too little memory later. It has
+/// the size that is missing. [`app_launch_failure`] keeps this text for the person.
+pub fn memory_is_missing(bytes: u64) -> String {
+    // The person never closes too little because of the rounding.
+    match bytes.div_ceil(1 << 20) {
+        mib @ 0..1024 => format!("{MEMORY_NEED}{mib} MB more memory"),
+        mib => format!("{MEMORY_NEED}{}.{} GB more memory", (mib + 102) * 10 / 1024 / 10, (mib + 102) * 10 / 1024 % 10),
+    }
+}
+
+const MEMORY_NEED: &str = "it needs ";
+
+/// The title and the text of the panel for a refusal because of the memory. `message` comes from
+/// [`app_launch_failure`] or [`did_not_start`]. Each other message has no panel.
+pub fn memory_refusal(message: &str) -> Option<(String, String)> {
+    let (title, reason) = message.split_once(": ")?;
+    let size = reason.strip_prefix(MEMORY_NEED)?.split_once(" more memory")?.0;
+    let text = format!("It needs {size} more memory. Quit a program that you do not use and start it again.");
+    Some((title.into(), text))
+}
+
 /// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
 pub fn did_not_start(app_label: &str, reason: &str) -> String {
     let name = sanitize_short(app_label, MAX_LABEL_CHARS, "The program");
@@ -138,6 +189,9 @@ pub fn app_ended(app_label: &str) -> String {
 pub fn home_closed(app_label: &str) -> String {
     format!("{} cannot open its saved files", sanitize_short(app_label, MAX_LABEL_CHARS, "The program"))
 }
+
+/// A container of Windows ended in the middle of the work of its programs.
+pub const WINDOWS_ENDED: &str = "Windows ended because of an error. Its programs are closed without their last changes.";
 
 /// Formats a plain-language failure notice for background Windows 11 environment startup/runtime.
 pub fn windows_vm_failure(raw_reason: &str) -> String {
@@ -348,6 +402,15 @@ fn parse_exit_status(lower: &str) -> Option<u32> {
     None
 }
 
+/// Why a program of a disk cannot start. `disk` is the name of the disk.
+pub fn silent_disk(disk: &str) -> String {
+    format!("The disk {disk} gives no answer. Its volumes open as soon as it answers.")
+}
+
+fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
+    Some(text.split_once(before)?.1.split_once(after)?.0)
+}
+
 fn sanitize_short(raw: &str, max_chars: usize, fallback: &str) -> String {
     let cleaned = cap_single_line(raw, max_chars);
     if cleaned.is_empty() {
@@ -394,6 +457,7 @@ fn is_windows_already_running(lower: &str) -> bool {
 fn is_missing_windows_disk(lower: &str) -> bool {
     lower.contains("no nvme disks")
         || lower.contains("windows image found")
+        || lower.contains("has no windows")
         || lower.contains("disk:auto")
 }
 
@@ -476,8 +540,13 @@ fn is_storage_unavailable(lower: &str) -> bool {
         || lower.contains("home write failed")
 }
 
+fn has_no_memory(lower: &str) -> bool {
+    ["other programs use the memory", "control pages failed", "arena ram"].iter().any(|reason| lower.contains(reason))
+}
+
 fn is_slots_busy(lower: &str) -> bool {
     lower.contains("too many programs")
+        || lower.contains("no free guest slot")
         || lower.contains("smp pool slots")
         || lower.contains("control page slots")
         || (lower.contains("already running") && lower.contains("slot"))

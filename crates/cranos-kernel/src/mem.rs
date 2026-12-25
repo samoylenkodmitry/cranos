@@ -287,8 +287,13 @@ pub struct MemoryStats {
 static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MODEL_WEIGHTS_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MODEL_WEIGHTS_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Set if `quarantine_range` ever rejects an unclosed `ReadWindow`: holds the entire model arena
+/// permanently in use (`MODEL_ARENA_USED = MODEL_ARENA_CAP`, no `place_models`) until reboot.
+static MODEL_ARENA_HELD_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
 static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, SparseVmId};
+use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, GuestFrames, SparseVmId};
 
 static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
 
@@ -473,12 +478,23 @@ pub fn stats() -> MemoryStats {
 }
 
 /// Reserves the reclaimable 2 MiB-aligned physical Model Arena for loading a `.gguf` file.
+///
+/// Rounds the reservation up to a 2 MiB boundary and zeroes the trailing padding so an IOMMU
+/// [`cranos_runtime::iommu_domain::ReadWindow`] over weights covers strictly this model and
+/// never shares a 2 MiB page with dense KV or stale bytes from earlier sessions.
 pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
+    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
+        return Err("model arena held after failed ReadWindow quarantine; reboot required");
+    }
     let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
     let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
     if base == 0 || cap == 0 {
         return Err("no model arena reserved (insufficient RAM)");
     }
+    let aligned_bytes = size_bytes
+        .max(1)
+        .checked_next_multiple_of(FRAME_2M)
+        .ok_or("model size exceeds address space")?;
     let mut guests = guest_ram();
     if let Some(pool) = guests.as_mut()
         && MODEL_ARENA_USED.load(Ordering::Acquire) == 0
@@ -486,22 +502,31 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
         pool.place_models();
     }
     let limit = guests.as_ref().map_or(cap, FramePool::model_limit_bytes);
-    if size_bytes > limit {
+    if aligned_bytes > limit {
         return Err("model exceeds available physical RAM arena");
     }
     let start = base + guests.as_ref().map_or(0, FramePool::model_offset) as u64;
-    memory_check::take_back(start, start + size_bytes as u64);
-    MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
+    memory_check::take_back(start, start + aligned_bytes as u64);
+    if aligned_bytes > size_bytes {
+        // SAFETY: `[start + size_bytes, start + aligned_bytes)` is identity-mapped physical RAM
+        // exclusively owned by the model reservation just validated against `FramePool`.
+        unsafe {
+            core::ptr::write_bytes((start as usize + size_bytes) as *mut u8, 0, aligned_bytes - size_bytes);
+        }
+    }
+    MODEL_WEIGHTS_BASE.store(start, Ordering::Release);
+    MODEL_WEIGHTS_BYTES.store(aligned_bytes, Ordering::Release);
+    MODEL_ARENA_USED.store(aligned_bytes, Ordering::Release);
     Ok(start)
 }
 
-/// Append dense KV storage to the session's reservation. Firmware-preloaded
-/// weights live outside this arena, so they start with zero bytes reserved.
+/// Reserves dense KV storage inside the model arena without zeroing it so callers can zero
+/// large KV buffers incrementally off Core 0.
 ///
 /// # Safety
-/// The BSP must serialize this reservation with model and VM creation. Drop
-/// the session and all references before releasing or reusing the model arena.
-pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+/// The BSP must serialize this reservation with model and VM creation. The caller must zero the
+/// returned slice before reading it and drop all references before releasing the model arena.
+pub unsafe fn reserve_dense_kv_unzeroed(elements: usize) -> Result<&'static mut [u16], &'static str> {
     let guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
     let offset = guests.as_ref().map_or(0, FramePool::model_offset);
@@ -515,15 +540,90 @@ pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
     drop(guests);
     let ptr = (base as usize + range.start) as *mut u16;
+    unsafe { Ok(core::slice::from_raw_parts_mut(ptr, elements)) }
+}
+
+/// Append dense KV storage to the session's reservation. Firmware-preloaded
+/// weights live outside this arena, so they start with zero bytes reserved.
+///
+/// # Safety
+/// The BSP must serialize this reservation with model and VM creation. Drop
+/// the session and all references before releasing or reusing the model arena.
+pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+    let slice = unsafe { reserve_dense_kv_unzeroed(elements)? };
     unsafe {
-        core::ptr::write_bytes(ptr, 0, elements);
-        Ok(core::slice::from_raw_parts_mut(ptr, elements))
+        core::ptr::write_bytes(slice.as_mut_ptr(), 0, elements);
     }
+    Ok(slice)
 }
 
 /// Releases the active model arena reservation after dropping `LlmSession`.
+/// Never frees physical frames while an IOMMU [`cranos_runtime::iommu_domain::ReadWindow`]
+/// still exposes them: unmaps/tears down the shared compute window first, and permanently
+/// quarantines those frames if the IOMMU fails to confirm close.
 pub fn release_model_arena() {
+    if crate::iommu::active_gpu_read_window().is_some() {
+        crate::nvgpu_exec::release_shared_weights_window();
+        if let Some(w) = crate::iommu::active_gpu_read_window()
+            && !crate::iommu::close_gpu_read_window()
+        {
+            quarantine_model_weights(w);
+        }
+    }
+    MODEL_WEIGHTS_BASE.store(0, Ordering::Release);
+    MODEL_WEIGHTS_BYTES.store(0, Ordering::Release);
+    if MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire) {
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
+        crate::kprintln!("[iommu] keeping model arena permanently in use after failed ReadWindow quarantine");
+        return;
+    }
     MODEL_ARENA_USED.store(0, Ordering::Release);
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.place_models();
+    }
+}
+
+/// Returns the weights-only 2 MiB-aligned [`cranos_runtime::iommu_domain::ReadWindow`] for the
+/// currently loaded GGUF weights, strictly disjoint from dense KV and guest RAM.
+pub fn model_weights_window() -> Option<cranos_runtime::iommu_domain::ReadWindow> {
+    let base = MODEL_WEIGHTS_BASE.load(Ordering::Acquire);
+    let bytes = MODEL_WEIGHTS_BYTES.load(Ordering::Acquire);
+    if base == 0 || bytes == 0 {
+        return None;
+    }
+    cranos_runtime::iommu_domain::ReadWindow::new(base, bytes as u64)
+}
+
+/// Permanently quarantines physical weight frames after an IOMMU `close_read_window()` failure so
+/// neither future models, dense KV caches, nor guest VMs may ever receive those pages.
+/// If `quarantine_range` returns `false`, holds the entire model arena permanently in use until reboot.
+pub fn quarantine_model_weights(window: cranos_runtime::iommu_domain::ReadWindow) {
+    crate::kprintln!(
+        "[iommu] quarantining model weights window {:#x} ({} MiB) after unconfirmed IOMMU close",
+        window.hpa(),
+        window.bytes() >> 20
+    );
+    let quarantined = guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.quarantine_range(window.hpa(), window.bytes() as usize));
+    if !quarantined {
+        MODEL_ARENA_HELD_UNQUARANTINED.store(true, Ordering::Release);
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        MODEL_ARENA_USED.store(cap.max(1), Ordering::Release);
+        crate::kprintln!(
+            "[iommu] ERROR: quarantine_range refused weights window {:#x} ({} MiB); holding model arena in use until reboot",
+            window.hpa(),
+            window.bytes() >> 20
+        );
+        return;
+    }
+    if MODEL_ARENA_USED.load(Ordering::Acquire) == 0
+        && !MODEL_ARENA_HELD_UNQUARANTINED.load(Ordering::Acquire)
+        && let Some(pool) = guest_ram().as_mut()
+    {
+        pool.place_models();
+    }
 }
 
 /// Model growth and guest reservations share a single unified 2 MiB frame pool lock.
@@ -590,6 +690,23 @@ pub fn release_all_sparse_guest_frames(vm_id: SparseVmId) -> usize {
         .map_or(0, |pool| pool.release_all_sparse(vm_id))
 }
 
+/// The memory that comes back with the end of this snapshot. See [`FramePool::kept_alone_bytes`].
+pub fn kept_alone_bytes(chunks: &[(usize, u64)]) -> u64 {
+    guest_ram().as_mut().map_or(0, |pool| pool.kept_alone_bytes(chunks.iter().map(|&(_, hpa)| hpa)) as u64)
+}
+
+/// The memory that a guest has of its own. See [`GuestFrames`].
+pub fn guest_frames(vm_id: SparseVmId) -> GuestFrames {
+    guest_ram().as_ref().map_or_else(GuestFrames::default, |pool| pool.guest_frames(vm_id))
+}
+
+/// The person sees the first picture of this guest now.
+pub fn guest_shows_picture(vm_id: SparseVmId) {
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.guest_shows_picture(vm_id);
+    }
+}
+
 /// Gives the frames of `chunks` to a snapshot. See [`FramePool::keep_frames`].
 pub fn keep_guest_frames(vm_id: SparseVmId, chunks: &[(usize, u64)]) -> bool {
     guest_ram()
@@ -618,6 +735,13 @@ pub fn vm_arena_used_bytes() -> usize {
 /// Bytes currently held by sparse non-contiguous demand-paged guest frames.
 pub fn sparse_guest_ram_bytes() -> usize {
     guest_ram().as_ref().map_or(0, FramePool::sparse_bytes)
+}
+
+/// Closing a guest can transfer its frames to a snapshot between two requests.
+pub fn guest_memory_usage() -> (usize, usize, usize) {
+    guest_ram().as_ref().map_or((0, 0, 0), |pool| {
+        (pool.used_bytes(), pool.sparse_bytes(), pool.snapshot_bytes())
+    })
 }
 
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).

@@ -1,7 +1,7 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, network_refresh_failure, stick_not_opened,
-    windows_vm_failure,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, memory_refusal, network_refresh_failure,
+    stick_not_opened, windows_vm_failure,
 };
 
 const FORBIDDEN_JARGON: &[&str] = &[
@@ -257,6 +257,10 @@ fn windows_network_gpu_and_unknown_raw_strings_fail_closed() {
     assert_clean_toast(&no_disk);
     assert!(no_disk.contains("no Windows drive or image"), "{no_disk:?}");
 
+    let asleep = windows_vm_failure("Windows was not shut down completely. Windows sleeps on this disk.");
+    assert_clean_toast(&asleep);
+    assert!(asleep.contains("Start it without CranOS and shut it down."), "{asleep:?}");
+
     let bad_fw = windows_vm_failure(
         "invalid OVMF firmware size 1234 B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
     );
@@ -425,6 +429,27 @@ fn a_file_that_is_not_saved_has_a_name_and_a_reason() {
 }
 
 #[test]
+fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
+    let text = app_launch_failure("Windows 11", &memory_is_missing(4120 << 20));
+    assert_eq!(text, "Windows 11 cannot start: it needs 4.1 GB more memory. Quit another program.");
+    let linux = app_launch_failure("Notes", &memory_is_missing(62 << 20));
+    assert_eq!(linux, "Notes cannot start: it needs 62 MB more memory. Quit another program.");
+    let near = app_launch_failure(&"x".repeat(90), &memory_is_missing(1));
+    assert_clean_toast(&near);
+    assert!(near.contains("it needs 1 MB more memory"), "{near:?}");
+    assert!(memory_is_missing(1 << 30).ends_with("1.0 GB more memory"));
+
+    // The panel has the same words for a new guest and for one more program in a shared guest.
+    for message in [&linux, &did_not_start("Notes", &format!("error: {}", memory_is_missing(62 << 20)))] {
+        let (title, text) = memory_refusal(message).unwrap();
+        assert!(title == "Notes cannot start" || title == "Notes did not start", "{title:?}");
+        assert!(text.starts_with("It needs 62 MB more memory. Quit a program"), "{text:?}");
+    }
+    assert_eq!(memory_refusal(&app_launch_failure("Notes", "guest window busy")), None);
+    assert_eq!(memory_refusal("Files: it needs a disk"), None);
+}
+
+#[test]
 fn an_ended_program_has_its_name_and_no_word_about_the_start() {
     assert_eq!(app_ended("KeePassXC"), "KeePassXC ended without a warning");
     for name in ["", "Two\nlines", &"long name ".repeat(30)] {
@@ -461,4 +486,66 @@ fn a_click_that_starts_nothing_names_the_program_and_the_reason() {
     let long = did_not_start(&"x".repeat(300), &"y ".repeat(300));
     assert_clean_toast(&long);
     assert!(did_not_start("", "It ended.").starts_with("The program did not start"));
+}
+
+#[test]
+fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
+    for (reason, words) in [
+        ("the sign-in of Windows did not end", "waits for its sign-in"),
+        ("Windows ended before it was ready: TRIPLE FAULT", "ended during its start"),
+        ("other programs use the memory", "other programs use the memory"),
+    ] {
+        let text = app_launch_failure(&"Long name of a program ".repeat(3), reason);
+        assert_clean_toast(&text);
+        assert!(text.contains(words), "{text:?}");
+        assert!(text.ends_with('.'), "the text is too long: {text:?}");
+    }
+}
+
+#[test]
+fn a_program_names_the_disk_that_gives_no_answer() {
+    use cranos_runtime::sleeping_linux::{ASLEEP, Closed, Place};
+    use cranos_runtime::user_message::silent_disk;
+    for disk in ["Samsung SSD 990 PRO 2TB", "number 2", "A very long name of a disk that nobody can read at once"] {
+        let name = disk.split_at(disk.len().min(20)).0;
+        for raw in [silent_disk(disk), format!("error: {}", silent_disk(disk)), Closed::Unknown(1).tell(|_| disk.into()).unwrap()] {
+            let said = app_launch_failure("A program with quite a long name", &raw);
+            assert_clean_toast(&said);
+            assert!(said.contains("gives no answer") && said.contains(name), "{said}");
+        }
+    }
+    let said = app_launch_failure("Notes", Closed::Unknown(1).why().unwrap());
+    assert_eq!(said, "Notes cannot start: a disk gives no answer. CranOS only reads now.");
+    let late = Closed::Renamed(1).tell(|_| "Samsung SSD 990 PRO 2TB".into()).unwrap();
+    let said = app_launch_failure("A program with quite a long name", &late);
+    assert_clean_toast(&said);
+    assert!(said.ends_with("cannot start: Samsung SSD 990 PRO 2TB answered too late. Restart the computer."), "{said}");
+    let place = Place { pci: (1, 0, 0), sata_port: None };
+    for raw in [Closed::NotStarted(place).tell(|_| String::new()).unwrap(), Closed::NotStarted(place).why().unwrap().into()] {
+        let said = app_launch_failure("A program with quite a long name", &raw);
+        assert_clean_toast(&said);
+        assert!(said.ends_with("cannot start: a disk did not start. Restart the computer or remove the disk."), "{said}");
+    }
+    let said = app_launch_failure("Notes", ASLEEP);
+    assert_clean_toast(&said);
+    assert_eq!(said, "Notes cannot start: Linux is asleep on the disk. Start Linux and shut it down.");
+}
+
+#[test]
+fn each_limit_of_the_open_programs_has_its_reason() {
+    let raws = [
+        "no free guest slot",
+        "all SVM control page slots are busy",
+        "too many programs are open. Close one and try again.",
+    ];
+    for raw in raws {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: too many programs are open. Close another program and retry.", "{raw}");
+    }
+    for raw in ["alloc SVM control pages failed", "insufficient contiguous arena RAM for micro-VM"] {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: other programs use the memory. Close another program.", "{raw}");
+    }
+    let card = app_launch_failure("Notes", "GPU client limit (8) reached");
+    assert_eq!(card, "Notes cannot start: too many programs use the graphics card. Close one and try again.");
 }

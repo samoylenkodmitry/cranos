@@ -471,6 +471,19 @@ impl VirtualPciBus {
         }
     }
 
+    /// Leaves the slot of the network card empty, before the guest starts. No guest can name the
+    /// device 255, because a device number has 5 bits.
+    pub fn remove_network_card(&mut self) {
+        let slot = &mut self.devices[IDX_E1000];
+        slot.dev = 0xFF;
+        slot.cfg = [0; 256];
+        slot.bars = [BarKind::empty(); 6];
+    }
+
+    pub fn has_network_card(&self) -> bool {
+        self.devices[IDX_E1000].dev != 0xFF
+    }
+
     pub fn write_cf8(&mut self, val: u32) {
         self.cf8 = val;
     }
@@ -1021,6 +1034,24 @@ impl Default for VirtualPciBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_finds_no_removed_network_card() {
+        let slots = |pci: &VirtualPciBus| -> Vec<u8> {
+            (0..32).filter(|&dev| pci.read_cfg(0, dev, 0, 0, 4) != 0xFFFF_FFFF).collect()
+        };
+        let mut pci = VirtualPciBus::new();
+        assert_eq!(slots(&pci), [0, 2, 3, 4, 5, 0x1F]);
+        pci.remove_network_card();
+        assert_eq!(slots(&pci), [0, 2, 3, 4, 0x1F]);
+        // A guest that writes there all the same gets no device back.
+        pci.write_cfg(0, 5, 0, 0x04, 2, 0x0007);
+        pci.write_cfg(0, 5, 0, 0x10, 4, 0xC300_0000);
+        let kept = VirtualPciBus::decode_snapshot(&pci.encode_snapshot()).unwrap();
+        for pci in [pci, kept] {
+            assert_eq!((pci.e1000_bar(), pci.e1000_io_bar(), pci.has_network_card()), (0, 0, false));
+        }
+    }
 
     #[test]
     fn pci_bus_enumerates_q35_bochs_and_nvme_bars() {

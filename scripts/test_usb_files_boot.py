@@ -128,7 +128,7 @@ def digest(path):
     return whole.hexdigest()
 
 
-def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
+def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=(), memory_mib=4096):
     """Runs CranOS with one disk inside. `sticks` are images at the ports 1, 2 and so on. `files` go to
     the boot disk."""
     subprocess.run(["bash", BUILD, tmp / "storage.cpio", *flags], check=True, stdout=subprocess.DEVNULL)
@@ -153,7 +153,8 @@ def boot(tmp, args, disk, exercise, *, name, sticks=(), flags=(), files=()):
         exercise(Person(desktop, Sticks(sock, sock.makefile("r")), tmp / "serial.log"))
 
     try:
-        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices)
+        probe(tmp, tmp / "esp.img", model_disk=disk, cpus=4, console_token=token, exercise=run, extra_devices=devices,
+              memory_mib=memory_mib)
     finally:
         log = (tmp / "serial.log").read_bytes()
         (args.capture / f"{name}.log").write_bytes(log)
@@ -481,16 +482,19 @@ def slow_case(tmp, args, images):
 
     def exercise(p):
         open_files(p)
-        faulty.delay = 0.4
-        p.machine.plug("Camera", faulty, 1)
         p.d.get("/desktop/pause")
+        # The emulator itself reads the disk at the plug, and it stops all processors for this time.
+        p.machine.plug("Camera", faulty, 1)
+        faulty.delay = 0.4
+        print(f"  requests of the emulator at the plug: {faulty.count}", flush=True)
         vol = p.appears("Camera", 60)
         p.d.press(tag=f"files:place:{vol}")
         p.wait(lambda: "shopping list.txt" in p.rows(), "the slow stick does not open", 90)
         p.click("shopping list.txt")
         p.wait(lambda: p.says(TEXT), "the window does not show the text of the file", 60)
         pause = p.d.get("/desktop/pause")
-        print(f"  longest pause of the desktop: {pause['longest_us'] / 1000:.0f} ms", flush=True)
+        print(f"  {faulty.delayed} slow reads, longest pause of the desktop: {pause['longest_us'] / 1000:.0f} ms", flush=True)
+        assert faulty.delayed > 5
         assert pause["longest_us"] < 200_000, pause
 
     boot(tmp, args, person_disk(tmp), exercise, name="slow")
@@ -579,7 +583,8 @@ def program_case(tmp, args, images):
         p.eject(again, "Camera")
         print(f"  a service without work takes {with_it - load(20):.2f} processors in the emulator", flush=True)
 
-    boot(tmp, args, disk, exercise, name="program",
+    # Each program holds a reserve, so 4 GiB are not enough for two of them.
+    boot(tmp, args, disk, exercise, name="program", memory_mib=8192,
          files=[(name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO")])
 
 

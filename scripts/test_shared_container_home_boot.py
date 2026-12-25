@@ -22,7 +22,7 @@ Two modes:
       - Launches `Alpha` (writes `$HOME/Downloads/vault.kdbx`), launches `Beta` while `Alpha` is
         still running (same shared guest VM + same `/tmp/home`), verifies `Beta` reads `Alpha`'s
         download and that no second home folder `/vol0/cranos/homes/pkg_alpha_beta` exists.
-      - Closes the guest, launches `Beta` fresh after close, and verifies it still sees the file.
+      - Quits the guest, launches `Beta` new, and verifies it still sees the file.
       - Reboots CranOS from the persisted ESP + data disk and confirms both entries still share
         `share_group == "alpha"` and `home_dir == "/vol0/cranos/homes/pkg_alpha"`.
 """
@@ -227,7 +227,8 @@ def run_ui_only(efi: Path) -> None:
         probe(tmp, esp, model_disk=disk, exercise=exercise_ui_only)
 
 
-def build_app_image(out_img: Path, include_beta: bool) -> None:
+def build_app_image(out_img: Path, include_beta: bool, change=lambda img, temp: None) -> None:
+    """`change` can put other programs into the image."""
     import build as linux_build
 
     out_img.parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +260,7 @@ def build_app_image(out_img: Path, include_beta: bool) -> None:
             (tree / "apps/beta.sh").write_text(BETA_SCRIPT, encoding="utf-8")
             (tree / "apps/beta.sh").chmod(0o755)
             shutil.copyfile(tree / "apps/calc.x11", tree / "apps/beta.x11")
+        change(img, temp)
 
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(32 << 20, files // 4)
@@ -457,8 +459,8 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
             assert home_names == ["pkg_alpha"], home_names
             print(f"PASS concurrent launch shared one home: homes={home_names}, beta_saw={got_beta.strip()!r}", flush=True)
 
-            # Close shared guest and verify Beta still reads Alpha's download on a fresh launch.
-            d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+            # Quit the shared guest and verify Beta still reads Alpha's download on a fresh launch.
+            d.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface})
             wait_app_released(d, idle)
             assert vfs(d, "unlink", f"{ALPHA_HOME}/beta_saw.txt").get("ok")
             surface2 = start_entry(d, beta_idx, saved=True)
@@ -469,9 +471,9 @@ def run_full(efi: Path, app_kernel: Path, storage_kernel: Path, capture: Path | 
                 timeout=30.0,
             )
             assert got_beta2 == f"seen:{ALPHA_DOWNLOAD}", repr(got_beta2)
-            d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface2})
+            d.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface2})
             wait_app_released(d, idle)
-            print("PASS fresh launch after close still sees shared home", flush=True)
+            print("PASS a new start after Quit still sees shared home", flush=True)
         finally:
             if capture is not None:
                 shutil.copyfile(log, capture / "boot1-serial.log")

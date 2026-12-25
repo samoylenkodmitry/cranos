@@ -60,10 +60,16 @@ pub const OP_HOME_MARK: u16 = 18;
 pub const OP_CLAIM_FILE: u16 = 19;
 /// Only the desktop sends this request. A new complete file becomes the document in one step.
 pub const OP_REPLACE: u16 = 20;
-/// A list of changes that the bridge of a guest collected, see [`crate::gathered`].
-pub const OP_GATHERED: u16 = 21;
 /// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
 pub const REPLACE_KEEP_OLD: u32 = 1;
+/// Only the desktop sends this request. All changes of the volume from before the first request with the
+/// number in `arg0` come to the disk. The answer is [`STATUS_EAGAIN`] until the disk has them.
+pub const OP_SYNC_VOLUME: u16 = 21;
+/// Asks the storage service to mount a partition after its start, because its disk gave no answer before.
+/// The payload is the serial text of the partition. `aux0` of the answer is 1 for a writable volume.
+pub const OP_OPEN_VOLUME: u16 = 22;
+/// A list of changes that the bridge of a guest collected, see [`crate::gathered`].
+pub const OP_GATHERED: u16 = 23;
 /// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
 /// program from kept memory can come back with an older bridge.
 pub const STAT_CAN_SAVE: u64 = 1;

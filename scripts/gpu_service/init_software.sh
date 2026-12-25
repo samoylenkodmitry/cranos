@@ -23,4 +23,6 @@ insmod /mnt/modules/cranos_pfnmap.ko
 [[ -c /dev/udmabuf && -c /dev/hvc0 ]]
 # Each program has its own user in the service.
 chmod 666 /dev/udmabuf
-exec /usr/bin/cranos_gpu_service --device /dev/hvc0
+exec /usr/bin/cranos_gpu_service --device /dev/hvc0 \
+    --compute-worker /usr/bin/cranos_compute_worker \
+    --compute-worker-arg --software

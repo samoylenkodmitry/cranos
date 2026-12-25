@@ -32,11 +32,13 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "linux-dmabuf-v1-server-protocol.h"
+#include "fractional-scale-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include "cranos_wm_v2.h"
 #include "frame_probe.h"
+#include "idle_wait.h"
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "clipboard_wire.h"
@@ -54,11 +56,17 @@
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 
+#define HC_CLOCK 0xc4a00005ULL
+#define CLOCK_ASKS_SCALE 3
+#define SCALE_ONE 120
 #define MAX_CANVAS_W 1920
 #define MAX_CANVAS_H 1080
 /* The desktop accepts a picture of this size for one window (`MAX_SURFACE_W` in cranos-runtime). */
 #define MAX_PICTURE_W 3840
 #define MAX_PICTURE_H 2160
+// A program with whole scales only draws with 2 for a screen with 1.75. Its picture gets smaller here.
+#define MAX_BUFFER_W (MAX_PICTURE_W + MAX_PICTURE_W / 4)
+#define MAX_BUFFER_H (MAX_PICTURE_H + MAX_PICTURE_H / 4)
 #define MAX_FRAME_CBS 16
 
 #define HC_POLL_EVENT 0xc4a00002ULL
@@ -201,6 +209,7 @@ struct surface_state {
     /* Number of the last size request, and the serial of its first configure. An acknowledged
      * number stays with the commit, and each present names the number of its picture. */
     uint32_t request, request_serial, acked, queued_answer, answered;
+    uint32_t ping; /* The program of this window has not answered this question. 0: no question. */
     int32_t shown_w, shown_h; /* Size of the last picture. */
     int32_t place_x, place_y; /* Place of the window in the work area of the desktop. */
     int32_t min_w, min_h, max_w, max_h;
@@ -209,8 +218,6 @@ struct surface_state {
     char app_id[48];
     uint32_t *win_pixels;
     size_t win_pixels_cap;
-    int32_t win_w;
-    int32_t win_h;
 
     // At most one unsubmitted dma-buf. Only ready surfaces join the FIFO.
     struct late_buffer late;
@@ -254,6 +261,8 @@ struct surface_state {
     int sub_sync;
 
     struct wl_resource *viewport;
+    struct wl_resource *fractional;
+    int entered; // The program knows the screen of this surface.
     int32_t pending_vp_w;
     int32_t pending_vp_h;
     int32_t vp_w;
@@ -284,6 +293,7 @@ struct server_state {
     struct wl_event_source *input_timer;
     int32_t width;
     int32_t height;
+    int32_t scale; // Pixels of the screen for one point, times SCALE_ONE.
     int32_t work_w, work_h; // Work area of the desktop. 0 before the first window has its place.
     const char *drm_path;
     dev_t drm_rdev;
@@ -297,6 +307,7 @@ struct server_state {
     int hypercall;
     int wm_v2;
     bool ending;
+    bool pinged; /* The desktop waits for the answers of all programs. */
     int disable_wm_v2;
     uint32_t next_local_win_id;
     int ctl_fd;
@@ -328,6 +339,8 @@ struct server_state {
     struct wl_list data_devices;
     uint64_t frame_count;
     uint64_t last_activity_ns;
+    uint64_t last_commit_ns;
+    uint64_t inbox_ms;
     struct frame_probe probe;
     struct desktop_mirror mirror;
     int canvas_pending;
@@ -780,7 +793,7 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
         fprintf(stderr, "wl_headless: unsupported dmabuf format 0x%x\n", db->format);
         return -1;
     }
-    if (db->width <= 0 || db->height <= 0 || db->width > MAX_PICTURE_W || db->height > MAX_PICTURE_H) {
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_BUFFER_W || db->height > MAX_BUFFER_H) {
         fprintf(stderr, "wl_headless: invalid dmabuf dims %dx%d\n", db->width, db->height);
         return -1;
     }
@@ -1622,6 +1635,13 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
     }
     s->host_token = tok;
     s->v2_mapped = 1;
+    // Some programs take the scale only from the screen that their window entered.
+    struct seat_resource *out;
+    wl_list_for_each(out, &srv->outputs, link) {
+        if (!s->entered && wl_resource_get_client(out->res) == wl_resource_get_client(s->resource))
+            wl_surface_send_enter(s->resource, out->res);
+    }
+    s->entered = 1;
     s->request = s->acked = s->queued_answer = s->answered = 0;
     if (srv->transfer.surface == s)
         srv->transfer.answer = 0;
@@ -1664,15 +1684,59 @@ static inline uint32_t blend_premul_argb(uint32_t dst, uint32_t src) {
     return (oa << 24) | (r << 16) | (g << 8) | b;
 }
 
+/* A place in points as a place in pixels. The nearest pixel counts. */
+static int32_t to_pixels(int32_t points, int32_t scale) {
+    int64_t twice = (int64_t)points * scale * 2 + SCALE_ONE;
+    int64_t whole = twice / (2 * SCALE_ONE);
+    return (int32_t)(twice < 0 && twice % (2 * SCALE_ONE) ? whole - 1 : whole);
+}
+
+/* Mixes two pixels. `part` says from 0 to 256 how much of the second one counts. */
+static inline uint32_t mix_pixels(uint32_t a, uint32_t b, uint32_t part) {
+    const uint32_t odd = 0x00ff00ffU, half = 0x00800080U;
+    uint32_t low = (a & odd) * (256 - part) + (b & odd) * part + half;
+    uint32_t high = (a >> 8 & odd) * (256 - part) + (b >> 8 & odd) * part + half;
+    return (low >> 8 & odd) | (high & ~odd);
+}
+
+/* The way through the pixels of a picture that gets another size. The places count 1/65536 pixels. */
+struct way {
+    int64_t at, step, last;
+};
+
+static struct way way_through(int32_t from, int32_t to, int32_t first) {
+    struct way way = {.step = ((int64_t)from << 16) / to, .last = (int64_t)(from - 1) << 16};
+    way.at = way.step / 2 - (1 << 15) + way.step * first;
+    return way;
+}
+
+static inline int32_t next_place(struct way *way, uint32_t *part) {
+    int64_t at = way->at < 0 ? 0 : way->at > way->last ? way->last : way->at;
+    way->at += way->step;
+    *part = (uint32_t)(at >> 8 & 0xff);
+    return (int32_t)(at >> 16);
+}
+
 static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
                            const struct surface_state *s, int32_t ox, int32_t oy,
-                           int keep_alpha) {
+                           int keep_alpha, int32_t scale) {
     if (!s->mapped || !s->pixels || s->buf_w <= 0 || s->buf_h <= 0)
         return;
     int32_t dw, dh;
     surface_effective_size(s, &dw, &dh);
     if (dw <= 0 || dh <= 0)
         return;
+    dw = to_pixels(coordinate((int64_t)ox + dw), scale);
+    dh = to_pixels(coordinate((int64_t)oy + dh), scale);
+    ox = to_pixels(ox, scale);
+    oy = to_pixels(oy, scale);
+    dw -= ox;
+    dh -= oy;
+    // The program rounds the size of its picture. The place on the screen can move it by one pixel.
+    if (scale != SCALE_ONE && abs(dw - s->buf_w) <= 1 && abs(dh - s->buf_h) <= 1) {
+        dw = s->buf_w;
+        dh = s->buf_h;
+    }
     int32_t x0 = ox < 0 ? 0 : ox;
     int32_t y0 = oy < 0 ? 0 : oy;
     int32_t x1 = (int64_t)ox + dw > dst_w ? dst_w : ox + dw;
@@ -1699,38 +1763,58 @@ static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
         }
         return;
     }
+    struct way down = way_through(s->buf_h, dh, y0 - oy);
     for (int32_t y = y0; y < y1; ++y) {
-        int32_t sy = (int32_t)(((int64_t)(y - oy) * s->buf_h) / dh);
-        if (sy < 0) sy = 0;
-        if (sy >= s->buf_h) sy = s->buf_h - 1;
-        const uint32_t *src_row = s->pixels + (size_t)sy * (size_t)s->buf_w;
-        uint32_t *dst_row = dst_buf + (size_t)y * (size_t)dst_w;
+        uint32_t below, beside;
+        int32_t sy = next_place(&down, &below);
+        const uint32_t *row = s->pixels + (size_t)sy * (size_t)s->buf_w;
+        const uint32_t *next = below ? row + s->buf_w : row;
+        uint32_t *dst = dst_buf + (size_t)y * (size_t)dst_w;
+        struct way across = way_through(s->buf_w, dw, x0 - ox);
         for (int32_t x = x0; x < x1; ++x) {
-            int32_t sx = (int32_t)(((int64_t)(x - ox) * s->buf_w) / dw);
-            if (sx < 0) sx = 0;
-            if (sx >= s->buf_w) sx = s->buf_w - 1;
-            uint32_t p = src_row[sx];
+            int32_t left = next_place(&across, &beside);
+            int32_t right = left + (beside != 0);
+            uint32_t p = mix_pixels(mix_pixels(row[left], row[right], beside),
+                                    mix_pixels(next[left], next[right], beside), below);
             if (!use_blend)
-                dst_row[x] = p | 0xff000000U;
+                dst[x] = p | 0xff000000U;
             else if (keep_alpha)
-                dst_row[x] = blend_premul_argb(dst_row[x], p);
+                dst[x] = blend_premul_argb(dst[x], p);
             else
-                dst_row[x] = blend_premul_xrgb(dst_row[x], p);
+                dst[x] = blend_premul_xrgb(dst[x], p);
         }
     }
 }
 
 static void wm_v2_composite_tree_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
                                      const struct surface_state *s, int32_t ox, int32_t oy,
-                                     int keep_alpha) {
-    wm_v2_blit_buf(dst_buf, dst_w, dst_h, s, ox, oy, keep_alpha);
+                                     int keep_alpha, int32_t scale) {
+    wm_v2_blit_buf(dst_buf, dst_w, dst_h, s, ox, oy, keep_alpha, scale);
     const struct surface_state *child;
     wl_list_for_each(child, &s->children, sub_link) {
         wm_v2_composite_tree_buf(dst_buf, dst_w, dst_h, child,
                                  coordinate((int64_t)ox + child->sub_x),
                                  coordinate((int64_t)oy + child->sub_y),
-                                 keep_alpha);
+                                 keep_alpha, scale);
     }
+}
+
+/* A window with a picture for the large scale goes to the desktop with this scale. The desktop makes
+ * the picture of any other program larger. */
+static int32_t wm_v2_tree_scale(const struct surface_state *s) {
+    if (s->mapped && s->pixels) {
+        int32_t dw, dh;
+        surface_effective_size(s, &dw, &dh);
+        if (s->buf_w > dw || s->buf_h > dh)
+            return s->server->scale;
+    }
+    int32_t scale = SCALE_ONE;
+    const struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        int32_t found = wm_v2_tree_scale(child);
+        if (found > scale) scale = found;
+    }
+    return scale;
 }
 
 static void wm_v2_tree_bounds(const struct surface_state *s, int32_t ox, int32_t oy,
@@ -1762,18 +1846,19 @@ static void wm_v2_present_window(struct surface_state *root) {
     wm_v2_tree_bounds(root, 0, 0, &rw, &rh, &any_alpha);
     if (rw <= 0 || rh <= 0)
         return;
-    if (rw > MAX_PICTURE_W) rw = MAX_PICTURE_W;
-    if (rh > MAX_PICTURE_H) rh = MAX_PICTURE_H;
+    int32_t scale = wm_v2_tree_scale(root);
+    if (rw > MAX_PICTURE_W * SCALE_ONE / scale) rw = MAX_PICTURE_W * SCALE_ONE / scale;
+    if (rh > MAX_PICTURE_H * SCALE_ONE / scale) rh = MAX_PICTURE_H * SCALE_ONE / scale;
+    int32_t pw = to_pixels(rw, scale), ph = to_pixels(rh, scale);
 
     const uint32_t *src_pixels = NULL;
     int keep_alpha = any_alpha || root->xdg_popup != NULL;
     int direct_root = root->mapped && root->pixels && wl_list_empty(&root->children) &&
-                      root->buf_w == rw && root->buf_h == rh &&
-                      root->vp_w == 0 && (root->scale <= 1);
+                      root->buf_w == pw && root->buf_h == ph;
     if (direct_root) {
         src_pixels = root->pixels;
     } else {
-        size_t need = (size_t)rw * (size_t)rh;
+        size_t need = (size_t)pw * (size_t)ph;
         if (root->win_pixels_cap < need) {
             uint32_t *nb = realloc(root->win_pixels, need * sizeof(uint32_t));
             if (!nb)
@@ -1787,9 +1872,7 @@ static void wm_v2_present_window(struct surface_state *root) {
             for (size_t i = 0; i < need; ++i)
                 root->win_pixels[i] = 0xff10141cU;
         }
-        wm_v2_composite_tree_buf(root->win_pixels, rw, rh, root, 0, 0, keep_alpha);
-        root->win_w = rw;
-        root->win_h = rh;
+        wm_v2_composite_tree_buf(root->win_pixels, pw, ph, root, 0, 0, keep_alpha, scale);
         src_pixels = root->win_pixels;
     }
 
@@ -1806,7 +1889,7 @@ static void wm_v2_present_window(struct surface_state *root) {
     if (gw <= 0 || gh <= 0)
         return;
 
-    size_t byte_len = (size_t)rw * (size_t)rh * 4U;
+    size_t byte_len = (size_t)pw * (size_t)ph * 4U;
     touch_guest_pages(src_pixels, byte_len);
 
     CranosPresentV2 pres;
@@ -1817,9 +1900,9 @@ static void wm_v2_present_window(struct surface_state *root) {
     pres.commit_seq = ++root->commit_seq;
     pres.pixels_gva = (uint64_t)(uintptr_t)src_pixels;
     pres.pixel_format = keep_alpha ? CRANOS_FMT_ARGB8888_PREMUL : CRANOS_FMT_XRGB8888;
-    pres.stride_bytes = (uint32_t)rw * 4U;
-    pres.raster_w = (uint32_t)rw;
-    pres.raster_h = (uint32_t)rh;
+    pres.stride_bytes = (uint32_t)pw * 4U;
+    pres.raster_w = (uint32_t)pw;
+    pres.raster_h = (uint32_t)ph;
     pres.logical_buffer_w = (uint32_t)rw;
     pres.logical_buffer_h = (uint32_t)rh;
     pres.geom_x = gx;
@@ -2028,7 +2111,7 @@ static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
     if (!request && active_wins == srv->last_meta_wins)
         return;
     srv->last_meta_wins = active_wins;
-    request |= srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL;
+    request |= srv->wm_v2 ? SURFACE_META_RESTORES | SURFACE_META_PINGS : 0ULL;
     (void)cranos_vmmcall(HC_SURFACE_META, request, (uint64_t)active_wins, 0);
 }
 
@@ -2038,9 +2121,22 @@ static void sync_host_surface_meta(struct server_state *srv, int start_move) {
 }
 
 // Say that this guest takes the keyboard layouts of the desktop. An older desktop ignores the flag.
-static void offer_layouts(struct server_state *srv) {
+static void offer_layouts(struct server_state *srv, uint64_t more) {
     if (srv->hypercall && srv->xkb_state)
-        send_host_surface_meta(srv, SURFACE_META_LAYOUTS);
+        send_host_surface_meta(srv, SURFACE_META_LAYOUTS | more);
+}
+
+// Tell the desktop when each program has answered. A program without a window counts as answering.
+static void tell_answers(struct server_state *srv) {
+    if (!srv->pinged)
+        return;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->ping && s->xdg_toplevel)
+            return;
+    }
+    srv->pinged = false;
+    send_host_surface_meta(srv, SURFACE_META_ANSWERED);
 }
 
 static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
@@ -2119,15 +2215,42 @@ static int32_t screen_size(const struct server_state *srv, int vertical) {
     return work ? work : vertical ? srv->height : srv->width;
 }
 
-// Some programs limit their menus to the size of the screen.
+/* The scale for a program that knows whole numbers only. */
+static int32_t whole_scale(const struct server_state *srv) {
+    return (srv->scale + SCALE_ONE - 1) / SCALE_ONE;
+}
+
+/* Some programs limit their menus to the size of the screen. They divide the size by the whole scale. */
+static void send_output(struct server_state *srv, struct wl_resource *out) {
+    int32_t scale = wl_resource_get_version(out) >= 2 ? whole_scale(srv) : 1;
+    wl_output_send_mode(out, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                        screen_size(srv, 0) * scale, screen_size(srv, 1) * scale, 60000);
+    if (wl_resource_get_version(out) >= 2) {
+        wl_output_send_scale(out, scale);
+        wl_output_send_done(out);
+    }
+}
+
 static void send_screen_size(struct server_state *srv) {
     struct seat_resource *out;
-    wl_list_for_each(out, &srv->outputs, link) {
-        wl_output_send_mode(out->res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                            screen_size(srv, 0), screen_size(srv, 1), 60000);
-        if (wl_resource_get_version(out->res) >= 2)
-            wl_output_send_done(out->res);
+    wl_list_for_each(out, &srv->outputs, link)
+        send_output(srv, out->res);
+}
+
+/* Asks the desktop for its scale. A program from saved memory can come back on another screen. An older
+ * desktop answers with the time. */
+static void follow_scale(struct server_state *srv) {
+    uint64_t answer = srv->hypercall ? cranos_vmmcall(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0) : SCALE_ONE;
+    int32_t scale = answer >= SCALE_ONE && answer <= 4 * SCALE_ONE ? (int32_t)answer : SCALE_ONE;
+    if (scale == srv->scale)
+        return;
+    srv->scale = scale;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->fractional)
+            wp_fractional_scale_v1_send_preferred_scale(s->fractional, (uint32_t)scale);
     }
+    send_screen_size(srv);
 }
 
 static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t new_h) {
@@ -2498,9 +2621,11 @@ static void retry_mirror(struct server_state *srv) {
 }
 
 static void poll_open_inbox(struct server_state *srv) {
-    if (srv->hypercall && cranos_inbox_poll(cranos_vmmcall))
+    if (srv->hypercall && cranos_is_due(&srv->inbox_ms, cranos_clock_ms(), 100) && cranos_inbox_poll(cranos_vmmcall))
         srv->last_activity_ns = monotonic_ns();
 }
+
+static void ping_programs(struct server_state *srv);
 
 static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
                                  uint64_t local_win_id, uint64_t serial_r8,
@@ -2514,6 +2639,10 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
     if (kind == CRANOS_EV_KEYBOARD) {
         // The layouts belong to all windows of the guest.
         set_keyboard(srv, a, b);
+        return;
+    }
+    if (kind == CRANOS_EV_PING) {
+        ping_programs(srv);
         return;
     }
     struct surface_state *target = find_surface_by_local_win_id(srv, (uint32_t)local_win_id);
@@ -2664,6 +2793,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             break;
         target->place_x = (int32_t)a - (int32_t)CRANOS_PLACE_ZERO;
         target->place_y = (int32_t)b - (int32_t)CRANOS_PLACE_ZERO;
+        follow_scale(srv);
         if (w != srv->work_w || h != srv->work_h) {
             srv->work_w = w;
             srv->work_h = h;
@@ -2731,6 +2861,7 @@ static int on_input_timer(void *data) {
     if (srv->first_present_written)
         tell_windows(has_window(srv));
     (void)drain_hypercall_input(srv);
+    tell_answers(srv);
     poll_open_inbox(srv);
     poll_host_clipboard(srv);
 
@@ -2738,10 +2869,13 @@ static int on_input_timer(void *data) {
     wl_display_flush_clients(srv->display);
     probe_flush(&srv->probe);
     uint64_t now = monotonic_ns();
-    int active = (now >= srv->last_activity_ns && (now - srv->last_activity_ns) < 250000000ULL)
-        || (srv->ready.next && !wl_list_empty(&srv->ready))
-        || srv->canvas_pending;
-    wl_event_source_timer_update(srv->input_timer, active ? 1 : 16);
+    int wait = cranos_idle_wait_ms((now - srv->last_activity_ns) / 1000000u);
+    // A program that draws all the time needs no question each millisecond. Each commit asks too.
+    if (wait > 4 && now - srv->last_commit_ns < 250000000u)
+        wait = 4;
+    if ((srv->ready.next && !wl_list_empty(&srv->ready)) || srv->canvas_pending)
+        wait = 1;
+    wl_event_source_timer_update(srv->input_timer, wait);
     return 0;
 }
 
@@ -2899,7 +3033,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     int32_t h = wl_shm_buffer_get_height(shm);
     int32_t stride = wl_shm_buffer_get_stride(shm);
     uint32_t fmt = wl_shm_buffer_get_format(shm);
-    if (w <= 0 || h <= 0 || w > MAX_PICTURE_W || h > MAX_PICTURE_H)
+    if (w <= 0 || h <= 0 || w > MAX_BUFFER_W || h > MAX_BUFFER_H)
         return -1;
     if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
         return -1;
@@ -3002,6 +3136,10 @@ static void surface_destroy_handler(struct wl_resource *res) {
     if (s->subsurface) {
         wl_resource_set_user_data(s->subsurface, NULL);
         s->subsurface = NULL;
+    }
+    if (s->fractional) {
+        wl_resource_set_user_data(s->fractional, NULL);
+        s->fractional = NULL;
     }
     if (s->viewport) {
         wl_resource_set_user_data(s->viewport, NULL);
@@ -3522,7 +3660,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     struct surface_state *s = wl_resource_get_user_data(res);
     struct server_state *srv = s->server;
-    srv->last_activity_ns = monotonic_ns();
+    srv->last_commit_ns = monotonic_ns();
     if (srv->hypercall)
         (void)drain_hypercall_input(srv);
 
@@ -3899,6 +4037,51 @@ static void bind_viewporter(struct wl_client *client, void *data, uint32_t versi
         wl_resource_set_implementation(res, &viewporter_impl, data, NULL);
 }
 
+/* ---- wp_fractional_scale ---- */
+
+static void fractional_destroy_handler(struct wl_resource *r) {
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s && s->fractional == r)
+        s->fractional = NULL;
+}
+
+static const struct wp_fractional_scale_v1_interface fractional_impl = {
+    .destroy = destroy_resource_cb,
+};
+
+static void fractional_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                           struct wl_resource *surf_res) {
+    struct surface_state *s = wl_resource_get_user_data(surf_res);
+    if (!s)
+        return;
+    if (s->fractional) {
+        wl_resource_post_error(res, WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS,
+                               "the surface has a fractional scale already");
+        return;
+    }
+    struct wl_resource *fr = wl_resource_create(client, &wp_fractional_scale_v1_interface, 1, id);
+    if (!fr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    follow_scale(s->server);
+    s->fractional = fr;
+    wl_resource_set_implementation(fr, &fractional_impl, s, fractional_destroy_handler);
+    wp_fractional_scale_v1_send_preferred_scale(fr, (uint32_t)s->server->scale);
+}
+
+static const struct wp_fractional_scale_manager_v1_interface fractional_mgr_impl = {
+    .destroy = destroy_resource_cb,
+    .get_fractional_scale = fractional_get,
+};
+
+static void bind_fractional(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, 1, id);
+    if (res)
+        wl_resource_set_implementation(res, &fractional_mgr_impl, data, NULL);
+}
+
 /* ---- wl_output ---- */
 
 static void seat_resource_destroy(struct wl_resource *res) {
@@ -3927,16 +4110,12 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         return;
     }
     sr->res = res;
+    follow_scale(srv);
     wl_list_insert(&srv->outputs, &sr->link);
     wl_resource_set_implementation(res, &output_impl, sr, seat_resource_destroy);
     wl_output_send_geometry(res, 0, 0, 300, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
                             "CranOS", "Venus", WL_OUTPUT_TRANSFORM_NORMAL);
-    wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                        screen_size(srv, 0), screen_size(srv, 1), 60000);
-    if (v >= 2) {
-        wl_output_send_scale(res, 1);
-        wl_output_send_done(res);
-    }
+    send_output(srv, res);
 }
 
 /* ---- wl_seat ---- */
@@ -5167,7 +5346,13 @@ static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource
 }
 
 static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t ser) {
-    (void)c; (void)r; (void)ser;
+    struct server_state *srv = wl_resource_get_user_data(r);
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->ping == ser && wl_resource_get_client(s->resource) == c)
+            s->ping = 0;
+    }
+    tell_answers(srv);
 }
 
 static const struct xdg_wm_base_interface wm_base_impl = {
@@ -5182,6 +5367,41 @@ static void bind_wm_base(struct wl_client *client, void *data, uint32_t version,
     struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, (int)v, id);
     if (res)
         wl_resource_set_implementation(res, &wm_base_impl, data, NULL);
+}
+
+static enum wl_iterator_result find_wm_base(struct wl_resource *res, void *found) {
+    if (!wl_resource_instance_of(res, &xdg_wm_base_interface, &wm_base_impl))
+        return WL_ITERATOR_CONTINUE;
+    *(struct wl_resource **)found = res;
+    return WL_ITERATOR_STOP;
+}
+
+// Ask each program with a window if it still answers.
+static void ping_programs(struct server_state *srv) {
+    uint32_t serial = ++srv->serial;
+    struct surface_state *s, *other;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        s->ping = 0;
+        // After a restore a window waits for its place on the desktop, but its program must answer too.
+        if (!s->xdg_toplevel || !(s->v2_mapped || s->mapped))
+            continue;
+        struct wl_client *client = wl_resource_get_client(s->resource);
+        struct wl_resource *base = NULL;
+        wl_client_for_each_resource(client, find_wm_base, &base);
+        if (!base)
+            continue;
+        s->ping = serial;
+        int asked = 0;
+        wl_list_for_each(other, &srv->surfaces, all_link) {
+            if (other == s)
+                break;
+            asked |= other->ping == serial && wl_resource_get_client(other->resource) == client;
+        }
+        if (!asked)
+            xdg_wm_base_send_ping(base, serial);
+    }
+    srv->pinged = true;
+    tell_answers(srv);
 }
 
 /* ---- zwp_linux_dmabuf_v1 ---- */
@@ -5591,7 +5811,7 @@ static void present_cached_canvas(struct server_state *srv) {
 static int on_instant_present(int sig, void *data) {
     (void)sig;
     // The desktop may have other layouts than at the time of the snapshot.
-    offer_layouts(data);
+    offer_layouts(data, SURFACE_META_WOKE);
     present_cached_canvas((struct server_state *)data);
     return 0;
 }
@@ -6001,7 +6221,7 @@ int main(int argc, char **argv) {
     }
     srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
-        offer_layouts(&srv);
+        offer_layouts(&srv, 0);
     else
         fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
 
@@ -6019,6 +6239,8 @@ int main(int argc, char **argv) {
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_XRGB8888);
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_ARGB8888);
 
+    srv.scale = SCALE_ONE;
+    follow_scale(&srv);
     wl_global_create(srv.display, &wl_compositor_interface, 4, &srv, bind_compositor);
     wl_global_create(srv.display, &wl_subcompositor_interface, 1, &srv, bind_subcompositor);
     wl_global_create(srv.display, &wl_output_interface, 3, &srv, bind_output);
@@ -6030,6 +6252,7 @@ int main(int argc, char **argv) {
     wl_global_create(srv.display, &kde_decoration_manager_interface_def, 1, &srv, bind_kde_decoration_mgr);
     wl_global_create(srv.display, &cranos_xdg_wm_dialog_v1_interface_def, 1, &srv, bind_xdg_wm_dialog_v1);
     wl_global_create(srv.display, &wp_viewporter_interface, 1, &srv, bind_viewporter);
+    wl_global_create(srv.display, &wp_fractional_scale_manager_v1_interface, 1, &srv, bind_fractional);
     wl_global_create(srv.display, &zwp_linux_dmabuf_v1_interface, 4, &srv, bind_dmabuf);
 
     if (wl_display_add_socket(srv.display, sock_name) != 0) {

@@ -8,7 +8,21 @@ A group shares one guest account. The group needs its own volume. The individual
 
 The [dual GPU build](windows.md#one-image-with-two-gpu-modes) accepts one `--home "steam=$STEAM_ID"` binding. The builder adds the same volume ID to both Steam entries. A saved launch in either mode reserves the volume. The other entry then offers only **Open Temporary**. Closing the saved session releases the volume for either mode. A different program or image needs a separate volume ID.
 
-Closing the CranOS window cancels the VM. A saved home retains writes already committed to disk. A process can lose buffered changes on cancellation or power loss. Exit the application inside Linux before closing its guest when the latest changes matter. The system disk and the temporary compiler workspace never become part of the home.
+The system disk and the temporary compiler workspace never become part of the home.
+
+## The files at the end of a program
+
+A close asks the program to end, so it can write its files. The disk gets these files too. Rules: `cranos_runtime::last_save`.
+
+- **Folder home**: The storage service answers a write when Linux has it in the memory. CranOS notes which volumes each guest changed. At the end of the guest, or of one program in a shared container, it asks the service to bring all changes of these volumes to the disk. This also holds for mounted folders, for opened documents and for a guest that crashed or that CranOS stopped. A volume without a change gets no request. A guest ends about one second after the last window of its program. Until then CranOS shows the program as running.
+- **Home on its own volume**: Linux in the guest writes the changes of the home before the guest ends. Only a guest with one program can have such a home. A guest that crashed can lose the changes of its last three seconds.
+- **No wait**: The window is gone at once, and the program can start again. Its icon in the dock keeps the mark of a running program until the disk has the files. `saving` in `GET /storage/service` has the names of these programs. A restart and a shutdown wait for the disk.
+- **Other programs**: One request serves all programs that ended before it. A thread of the service waits for the disk, so the requests of other programs go on.
+- **Errors**: The person reads a message when the disk refuses a change, and also when the disk needs more than a minute.
+
+A program can still have changes in its own memory when it crashes or when it ignores the order to end. No system can save these changes. A program that saves a file to the drive (`fsync`) has the promise of the drive before its end, as in Linux.
+
+The [test](../scripts/test_program_end_boot.py) copies the disk without its write cache at the moment of the end. It compares each file of the home in this copy. It has the same needs as the [home test](private-files.md#a-disk-that-stops-answering-or-leaves).
 
 ## Provision a test installation
 
@@ -58,6 +72,34 @@ python3 scripts/test_linux_homes.py --wine --efi dist/cranos.efi \
   --bundle dist/linux/wine --capture dist/homes/wine
 ```
 
+
+## A prepared folder from the image
+
+An image can bring a folder of the home that is ready to use. It lies in `/prefix` of the image, and the program sees it as `prefix` in its home. The images with Wine use it for drive C. The builder has run the setup of Wine, so the program does not wait for it.
+
+The [start script](../scripts/linux_app/launch.sh) looks only for the folder. It does not look at the name of a program. Linux puts the changes of the home on top of the folder of the image with overlayfs.
+
+- **New home**: The folder is there at once. The home needs disk space only for the changes.
+- **Home that has files already**: Each file of the home stays and wins over the image. The home also shows the files that only the image has.
+- **Update of the image**: The home shows the new files. A file that the home changed or deleted stays so.
+- **Registry of Wine**: Wine renews the registry of a home when the image has another version of Wine. The script keeps the version of the first start in the home for this comparison. This first start after an update takes as long as a setup of Wine.
+- **Home with `.wine`**: A home that uses the default folder of Wine keeps it.
+
+A folder home shows the changes as normal files in Files. Overlayfs needs two marks, and the [folder service](../scripts/linux_app/vfs_ro.c) stores them in a way that each copy of the home keeps. A deleted file of the image is a link to `/dev/null/removed-by-cranos`. A new folder with the name of a deleted one has the small file `.cran-own-folder`. A volume without links cannot hold them. The program then starts as before and fills its own folder.
+
+A copy of a home folder on another computer has only the changes. It needs the same image there.
+
+### Way back to an older CranOS
+
+This part is only for a return to a CranOS from before this layer (#582). Such a version gives the folder of the home to Wine without the image.
+
+- **Home that Wine filled itself**: The program starts. The files and the registry of the person stay.
+- **Home that was first used with the layer**: Each file of the person stays, but the program does not start. The home holds only the changes, and it has the version of Wine from the image. Wine then believes that its folder is complete. The program starts again after a return to a version with the layer.
+- **Way out by hand**: Close the program. Choose Show Hidden Files in Files. Delete `prefix/.update-timestamp` and the folder `prefix/dosdevices` in this home. Wine fills the rest itself in the next start. The files and the registry of the person stay.
+- **Files of the image**: The home does not show the files that only the image has.
+- **Name of a deleted file of the image**: A program cannot save a file with this name, because the link of the mark is there. A person can delete the link in Files. The file of the image then comes back in a version with the layer.
+
+The [host test](../scripts/linux_app/test_vfs_layers.c) mounts the overlay of Linux on the folder service. The [boot test](../scripts/test_prepared_home_boot.py) runs the same steps in a guest. With `--wine` it starts Wine Notepad in a new home, in a home that Wine filled itself and after an update of the image.
 
 ## Single-vCPU X11 startup
 

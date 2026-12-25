@@ -38,7 +38,7 @@ python3 scripts/linux_app/arch_pkg.py \
 
 The packager reads the package's `.desktop` metadata for the default display name and executable (overridable via `--label` and `--exec`), walks the transitive `pacman` runtime closure (including virtual `Provides` providers), strips host state (`/etc`, `/home`, `/root`, `/var`, docs, locales, and any symlink chain resolving outside allowed paths), and writes an isolated per-app ext4 image. Pass `--web <kernel-release>`, `--venus <mesa-dir>`, `--home <32-hex-uuid>`, `--ram <MiB>`, `--vcpus <1..8>`, or `--x11` to grant explicit capabilities per container. Use `--replace` to update an existing entry with the same `(image, program, render, vrbus, openvr)` identity; an existing `+home=<id>` binding is preserved on `--replace` unless explicitly changed with `--home` or removed with `--clear-home`.
 
-The desktop draws the title bar with its three buttons for each program, also for one that draws a bar of its own. The guest gives each program the default "no buttons" for its own bar. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. The guest has no portal, so GTK 4 takes `gtk-decoration-layout` from its file `settings.ini`. [launch.sh](../scripts/linux_app/launch.sh) sets both defaults at the start of each guest, so an image from an older builder has them too. The files come with the [guest tools](#guest-tools). Both builders also put the defaults into a new image. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
+The desktop draws the title bar with its three buttons for each program, also for one that draws a bar of its own. The guest gives each program the default "no buttons" for its own bar. Chrome and GTK 3 read the GSettings key `org.gnome.desktop.wm.preferences button-layout`. GTK 4 reads this key only from a desktop portal. It gets the same value from the [service for the look](#light-and-dark). Without a portal GTK 4 takes `gtk-decoration-layout` from its file `settings.ini`. [launch.sh](../scripts/linux_app/launch.sh) sets both defaults at the start of each guest, so an image from an older builder has them too. The files come with the [guest tools](#guest-tools). Both builders also put the defaults into a new image. A value in a saved home stays in effect. The builder needs `glib-compile-schemas` from the glib2 package for this step.
 
 Both builders write the picture of each program to `apps/<program>.icon` in the image. The picture comes from the `Icon=` line of the `.desktop` file. The builder prefers a PNG of 128 pixels, then a larger PNG, then an SVG, then a smaller PNG. The file holds the text `CRANICO1`, the width and the height as two 32-bit little-endian numbers, then 128 rows of 128 pixels with four bytes for red, green, blue and alpha. A picture with another shape keeps its shape and gets clear borders. A small picture keeps its size. `rsvg-convert` from the librsvg package draws the picture. It gets the file through its input, so the file cannot name other files. It has a limit of 10 seconds and 1 GiB. A missing tool or a bad picture gives an image without this file. The build goes on.
 
@@ -119,16 +119,17 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
 
 ## Guest tools
 
-CranOS runs a few programs of its own in each Linux guest: the start scripts, the X11 bridge, the Wayland server, the folder service and the snapshot helper. An image holds a copy of them from its builder. The kernel holds the current ones in [one archive](../scripts/linux_app/guest_tools.py) and adds the archive to the start disk of each program guest. So an update of CranOS reaches the programs in every installed image, and each boot slot has its own tools. The image on the disk does not change.
+CranOS runs a few programs of its own in each Linux guest: the start scripts, the X11 bridge, the Wayland server, the network program, the folder service and the snapshot helper. An image holds a copy of them from its builder. The kernel holds the current ones in [one archive](../scripts/linux_app/guest_tools.py) and adds the archive to the start disk of each program guest. So an update of CranOS reaches the programs in every installed image, and each boot slot has its own tools. The image on the disk does not change.
 
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
-- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`.
+- A guest gets a tool only when its image has the same tool. An image without the folder service stays without it. The service for messages is new. It goes into each image that has `dbus-daemon`. The service for the look goes into each image with the GIO library.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities. The log of a cold start names this tool.
 - The start scripts can call a command that an image from an early builder lacks, for example `chroot`. The archive has [these commands](../scripts/linux_app/cranos_commands.c), and `launch.sh` looks for a command in the image first. A [host test](../scripts/linux_app/test_script_commands.py) reads the scripts. It fails for a command that neither the first images nor the archive have. A new command for a script goes into the archive.
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
+- The X11 bridge, the Wayland server and the network program ask the desktop for input and packets, because the desktop cannot wake them. They ask each millisecond while something happens. After two seconds without an input or a packet they ask each 16 ms, or each 4 ms while the program draws. So the first key or the first packet from outside can wait for one frame. A packet of the guest itself never waits.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The [common system](architecture.md#how-cranos-shares-linux) contains the guest tools. An update to those tools replaces one checkpoint before the first new app starts. The first click can wait for that work. The checkpoint has no dependency on the set of installed apps.
 - The common system fixes the virtual RAM map and processor count at preparation time. The checkpoint includes up to eight virtual CPUs. The first process sets its CPU affinity from the launch profile. A six-CPU game and a two-CPU calculator can inherit different CPU masks from the same checkpoint. The guest still sees the full online CPU count. The `+ram` setting cannot shrink the address map of a managed clone. Each VM allocates private pages on demand. A saved session can still resume with its previous settings.
@@ -182,8 +183,13 @@ The `--parallel --shared` test keeps the dedicated XCalc open while Chrome and a
 One home folder is open in one guest at a time. Two guests cannot see the file locks of each other.
 
 - The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
-- An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered window to the top.
-- The close control of the window asks all applications to end. After 10 seconds it stops the guest.
+- An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered program to the top.
+- On this screen the X11 bridge does the work of a window manager for the [keyboard](../scripts/linux_app/x11_front.h). Only the window in front gets the keys. A new window comes to the front. A click chooses the window below the pointer. A dialog stays with its program. After the end of a window the keys go to the window that had them before. A program behind another one cannot take the keyboard with `XSetInputFocus`. A program that grabs the whole keyboard of the X server still gets each key. X11 programs that share one Xwayland window on the graphics card do not have these rules yet.
+- A click on a program that runs already brings its window to the front, also behind another program of the same picture. The launcher, the dock, the Window menu, a message, a file and a link use [one function](../crates/cranos-kernel/src/live_window.rs) (`show_program`). The bridge asks the X server for the process of each window. It compares the cgroup of the launch, without cgroups the session and the parents of the process.
+- The bridge tells CranOS which program is in front. The title of the window has this name. A second click on its icon in the dock hides the window. A guest from the kept memory of an older version does not tell it. There a click shows the window and never hides it.
+- The close control of the window keeps the memory of the guest with all its applications. The next launch of one application brings the guest back as it was, also after a restart. An application that did not run then starts in it.
+- CranOS cannot keep the guest while an application starts or ends. The close waits for it. After its limit it asks the applications to end.
+- Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.
 - A dedicated launch and a temporary launch do not use the home of the group. Wine, Steam and a container with one application keep their own guest.
@@ -203,7 +209,7 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 - A link waits while a menu or a dialog of the desktop is open. After 30 seconds it ends.
 - The grants of a container stay the same. A sender without a network permission gets no answer from the page.
 
-A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
+A closed program can come back from its kept memory. The page of the container in Settings has the switch "Keep programs after a close". It is on for each new container. With the switch off a closed program ends, and CranOS never saves its memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 
@@ -231,6 +237,20 @@ A program sends a message with `org.freedesktop.Notifications`, for example with
 - The switch **Show messages** of a container in **Containers & Storage** turns the banners off. The messages stay in the list.
 
 The service is one of the [guest tools](#guest-tools). An installed program from an older builder gets it when its image has `dbus-daemon`. An image without this program has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
+
+## Light and dark
+
+A program follows the look of the desktop, also while it runs. The first process of a guest asks CranOS for the look in the same wake in which it [corrects the clock](../scripts/linux_app/guest_tools.c). It writes one digit to `/tools/look` when the look changes, so a change takes up to one second. A program from its kept memory gets the look of now in the same way.
+
+The service [`cranos_look`](../scripts/linux_app/cranos_look.c) starts with the first question of a program. It waits for a change of the file and has no timer. It answers `org.freedesktop.portal.Settings` on the session bus and sends `SettingChanged`. GTK 4.20, Qt 6, Firefox and Chromium read the color scheme there.
+
+- GTK 4 takes all its settings from a portal when one answers. The service gives it the values that it would have without a portal: those of GSettings and those of the person in `gtk-4.0/settings.ini`.
+- A choice of the person stays. A `color-scheme` in the GSettings of the home comes before the look of the desktop. A theme chosen in a program is a matter of this program.
+- An image can have the real `xdg-desktop-portal`. It keeps its name on the bus. `cranos_look --backend` then gives it the settings through `org.freedesktop.impl.portal.Settings`. The portal finds it through `XDG_DATA_DIRS` and `XDG_CONFIG_DIRS`. Versions before 1.20 look only into their own folder and do not find it.
+- GTK 3 asks no portal. It follows the key `gtk-theme` of dconf. The first process of the guest puts the theme `Adwaita-dark` or `Adwaita` into the database `cranos_look`, and `cranos_look --changed` tells the programs. The [profile of dconf](../scripts/linux_app/guest_tools.py) reads the home first, so a theme of the person stays. This way needs dconf in the image and the Wayland display.
+- A GTK 3 program on the X11 display stays light. A program that reads neither the portal nor dconf stays light too. This holds for Wine. [Windows programs](windows.md#the-stored-windows) follow the look in another way.
+
+[test_cranos_look.py](../scripts/linux_app/test_cranos_look.py) tests the service with a real bus. [test_program_look_boot.py](../scripts/test_program_look_boot.py) changes the look while programs with GTK 3, GTK 4 and Qt, Firefox and Chromium run, and compares the color of their windows.
 
 ## Public web access
 
@@ -333,7 +353,21 @@ A Wayland program can also have buttons of its own or a bar that moves its windo
 
 The first picture of a program gives its window the size. Some programs show a placeholder of at most 64 x 64 points before their first real picture. The window does not open for it, and the program gets no answer to it. A very small program gets its window after five seconds. A program that comes back as a flat strip with its smallest size gets the usual size. **Zoom** in the menu **Window** fills the desktop with the window or gives it its size back. The window follows when the program changes its size later. The desktop stretches the picture only while the program answers a new size from the user. Each request for a size has a number. Each picture names the newest request that it answers, so a late picture does not move the window. A Linux image without these numbers still works. There the desktop compares the sizes. It closes an old request after 30 pictures of the same size. The user cannot make a window smaller than the smallest size of the program. A program that sets the same smallest and largest size keeps this size, and its window has no zoom button. A dialog opens in the upper middle of its owner. The desktop tells each program the size of the work area and the place of its windows. The program then opens its menus inside of the work area.
 
+The desktop copies most pictures of the program in front straight into its window and to the screen. The scene of the desktop then still has an older picture. When the desktop must draw such a window again, for example with another size, it first puts the newest picture into the scene. The [boot test](../scripts/test_newest_picture_boot.py) covers it.
+
 The CRNW client uses the same frame handoff for `POST /remote/pull?present=1`. It accepts remote input through `POST /remote/input`. The desktop does not send keystrokes to the remote peer automatically. A broken connection retires the remote surface. The remote client and Linux share one display slot.
+
+### Scale of the screen
+
+The desktop counts in points. A screen with at least 3000 pixels in a row has 1.75 pixels for one point. Every other screen has one. The loader takes the mode 1920 by 1080 when the firmware offers it, so most screens have one pixel for one point.
+
+A Wayland program learns this scale and draws its text with the pixels of the screen. The display server asks CranOS with the operation `0xc4a00005` and 3 in RCX. The answer counts in parts of 120, so 210 stands for 1.75. The server asks at its start, when a program looks for the screen and when a window gets a new place. A program from saved memory therefore learns the scale of another screen.
+
+- A program with the protocol `fractional-scale-v1` draws with 1.75. The desktop copies its picture to the screen without a change.
+- A program that knows whole numbers only, for example one with GTK 3, draws with 2. The display server makes this picture smaller. The text gets a little softer.
+- A program that knows no scale keeps one pixel for one point. This is also true for X11 programs and Windows programs. The desktop makes their picture larger and mixes the pixels next to each other.
+
+A picture names its size in pixels and in points. The places of windows, menus and the mouse always count in points. With 1.75 a picture needs three times the memory. The limit for the pictures of one guest grows by the same factor, from 128 to 392 MiB.
 
 ## Verification
 

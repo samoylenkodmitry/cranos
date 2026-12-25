@@ -58,6 +58,9 @@
 #include "venus_display.h"
 #include "display_link.h"
 #include "worker_user.h"
+#include "gpu_telemetry.h"
+
+static struct gpu_telemetry_state g_telemetry;
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
@@ -1033,7 +1036,10 @@ static bool g_test_hang_probe = false;
 static const char *g_nvenc_socket_path = NULL;
 static uint64_t g_nvenc_seq = 0;
 
+static void card_close_fds_in_child(void);
+
 static void close_host_fds(void) {
+    card_close_fds_in_child();
     for (unsigned i = CRANOS_GPU_MAX_CLIENTS; i < ENCODER_COUNT; i++) {
         struct client_slot *slot = &g_clients[i];
         if (slot->encoder) {
@@ -1480,12 +1486,14 @@ static int recv_host_msg(int fd, struct host_rx_buf *rx, struct cranos_gpu_msg_h
     return 0;
 }
 
+#include "card_supervisor.h"
+
 // The supervisor owns the wire and assigns each generation from the
 // private pipe. A renderer cannot provide another client's generation.
 // Drain ready fence notifications and any completed async NVENC encode
 // before servicing a ready host request, keeping Venus non-blocking while
 // hardware NVENC runs.
-static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, int nv_idx) {
+static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, int nv_idx, int card_idx) {
     for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
         if (!fds[i + 1].revents) continue;
         struct client_slot *slot = &g_clients[i];
@@ -1506,6 +1514,10 @@ static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, 
             && (fds[nv_idx + i].revents || monotonic_ns() >= nv->deadline_ns)
             && !nvenc_complete(&g_clients[i], out_fd, resp_buf)) return false;
     }
+    if ((fds[card_idx].revents || g_card.pend_kind != CARD_PEND_NONE)
+        && !card_poll_events(&g_card, out_fd, resp_buf, fds[card_idx].revents)) {
+        return false;
+    }
     return true;
 }
 
@@ -1520,7 +1532,7 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
                 have_buffered = true;
             }
         }
-        struct pollfd fds[1 + CRANOS_GPU_MAX_CLIENTS + ENCODER_COUNT];
+        struct pollfd fds[1 + CRANOS_GPU_MAX_CLIENTS + ENCODER_COUNT + 1];
         const nfds_t count = sizeof(fds) / sizeof(fds[0]);
         fds[0] = (struct pollfd){
             .fd = (have_buffered || (g_use_hypercall && in_fd == g_host_in_fd)) ? -1 : in_fd,
@@ -1529,6 +1541,7 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
         for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++)
             fds[i + 1] = (struct pollfd){.fd = g_clients[i].events, .events = POLLIN};
         int nv_idx = 1 + CRANOS_GPU_MAX_CLIENTS;
+        int card_idx = nv_idx + ENCODER_COUNT;
         int timeout_ms = -1;
         for (unsigned i = 0; i < ENCODER_COUNT; i++) {
             const struct nvenc_link *nv = g_clients[i].encoder;
@@ -1540,15 +1553,23 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
             if (timeout_ms < 0 || ms < timeout_ms)
                 timeout_ms = ms > 60000 ? 60000 : (int)ms;
         }
+        fds[card_idx] = (struct pollfd){
+            .fd = card_poll_fd(&g_card),
+            .events = POLLIN,
+        };
+        int card_ms = card_poll_timeout_ms(&g_card);
+        if (card_ms >= 0 && (timeout_ms < 0 || card_ms < timeout_ms)) {
+            timeout_ms = card_ms;
+        }
         if (have_buffered) {
             int rc = poll(fds, count, 0);
-            if ((rc > 0 || timeout_ms == 0) && !drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+            if ((rc > 0 || timeout_ms == 0) && !drain_aux_events(out_fd, resp_buf, fds, nv_idx, card_idx)) return false;
             return true;
         }
         if (g_use_hypercall && in_fd == g_host_in_fd && in_rx) {
             int rc = poll(fds, count, 0);
             if (rc > 0 || timeout_ms == 0) {
-                if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+                if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx, card_idx)) return false;
                 continue;
             }
             if (hc_gpu_svc_recv(NULL, 0, CRANOS_HC_RECV_ARM_WAKE) == 1u) {
@@ -1559,7 +1580,7 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
         int rc = poll(fds, count, timeout_ms);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) return false;
-        if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+        if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx, card_idx)) return false;
         if (fds[0].revents) {
             if (g_use_hypercall && in_fd == g_host_in_fd) {
                 drain_wake_bytes(in_fd);
@@ -1574,6 +1595,7 @@ static void reap_workers(int out_fd) {
     int st = 0;
     pid_t dead_pid;
     while ((dead_pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        card_reap_pid(&g_card, dead_pid, out_fd);
         for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
             if (g_clients[i].in_use && g_clients[i].pid == dead_pid) {
                 struct nvenc_link *nv = g_clients[i].encoder;
@@ -1804,6 +1826,11 @@ int main(int argc, char **argv) {
             i += 3;
         } else if (strcmp(argv[i], "--nvenc-socket") == 0 && i + 1 < argc) {
             g_nvenc_socket_path = argv[++i];
+        } else if (strcmp(argv[i], "--compute-worker") == 0 && i + 1 < argc) {
+            g_card.worker_path = argv[++i];
+        } else if (strcmp(argv[i], "--compute-worker-arg") == 0 && i + 1 < argc) {
+            if (g_card.worker_argc >= CARD_MAX_WORKER_ARGS) return 1;
+            g_card.worker_args[g_card.worker_argc++] = argv[++i];
         } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
             g_test_hang_probe = true;
         } else if (strcmp(argv[i], "--self-test") == 0) {
@@ -1893,6 +1920,11 @@ int main(int argc, char **argv) {
         reap_workers(out_fd);
 
         bool host = hdr.client_generation >= CRANOS_GPU_HOST_BASE;
+        bool card_gen = hdr.client_generation == CRANOS_GPU_HOST_CARD_GEN;
+        bool card_op = hdr.opcode == CRANOS_GPU_OP_CARD_OPEN
+                    || hdr.opcode == CRANOS_GPU_OP_CARD_TAKE
+                    || hdr.opcode == CRANOS_GPU_OP_CARD_GIVE
+                    || hdr.opcode == CRANOS_GPU_OP_CARD_CLOSE;
         bool pixels = hdr.opcode == CRANOS_GPU_OP_ALLOC_HOST_SLOT
                    || hdr.opcode == CRANOS_GPU_OP_ENCODE_HOST_SLOT
                    || hdr.opcode == CRANOS_GPU_OP_FREE_HOST_SLOT;
@@ -1900,9 +1932,15 @@ int main(int argc, char **argv) {
                     || hdr.opcode == CRANOS_GPU_OP_NVENC_READ_CHUNK
                     || hdr.opcode == CRANOS_GPU_OP_NVENC_SHUTDOWN;
         if ((host && ((!pixels && !session) || !hdr.seq || hdr.status_or_flags))
-            || (!host && pixels)) {
+            || (!host && pixels)
+            || (card_gen && (!card_op || !hdr.seq || hdr.status_or_flags))
+            || (!card_gen && card_op)) {
             if (!send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
                           hdr.client_generation, hdr.seq, NULL, 0)) break;
+            continue;
+        }
+        if (card_gen) {
+            if (!card_handle_msg(&g_card, out_fd, &hdr, req_buf, resp_buf)) break;
             continue;
         }
 
@@ -1946,6 +1984,22 @@ int main(int argc, char **argv) {
                 }
             }
             if (!send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, resp_buf, size)) break;
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_GPU_TELEMETRY) {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            struct cranos_gpu_telemetry_resp telem;
+            size_t out_len = 0;
+            if (!hdr.client_generation && hdr.seq && !hdr.status_or_flags && !hdr.payload_len) {
+                memset(&telem, 0, sizeof(telem));
+                status = gpu_telemetry_query(&g_telemetry, &telem);
+                if (status == CRANOS_GPU_OK) {
+                    out_len = sizeof(telem);
+                }
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq,
+                          out_len ? &telem : NULL, out_len)) break;
             continue;
         }
 
@@ -2012,8 +2066,12 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < MAX_PINNED_BLOBS; ++i) {
                     if (g_pins[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
                 }
+                if (card_busy(&g_card)) status = CRANOS_GPU_ERR_RENDERER;
                 if (status == CRANOS_GPU_OK && (!nvenc_drain_complete() || !display_drained())) {
                     status = CRANOS_GPU_ERR_RENDERER;
+                }
+                if (status == CRANOS_GPU_OK) {
+                    gpu_telemetry_cleanup(&g_telemetry);
                 }
             }
             if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq, NULL, 0)
@@ -2551,6 +2609,8 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
         release_pin_entry(&g_pins[i]);
     }
+    gpu_telemetry_cleanup(&g_telemetry);
+    card_cleanup(&g_card);
     display_modeset_cleanup(&disp_state);
     free(req_buf);
     free(resp_buf);

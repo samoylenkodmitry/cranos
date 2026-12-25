@@ -216,6 +216,7 @@ impl Drop for Lease {
             let session = guard.remove(at);
             drop(guard);
             session.documents.into_iter().for_each(OpenDocument::forget);
+            crate::last_save::guest_ended(self.0);
         }
         crate::gathered::close(self.0);
     }
@@ -649,6 +650,9 @@ impl StorageVfsForward {
         }
         if result.is_ok() {
             self.touch.iter().for_each(|touch| crate::unsaved_files::sent(id, &self.vol, touch));
+        }
+        if result.is_ok() && self.require_rw && self.op != OP_FSYNC {
+            crate::last_save::changed(id, &self.vol);
         }
         let save = self.touch.into_iter().find_map(|touch| if let Touch::Saved(path) = touch { Some(path) } else { None });
         let (vol, after, folder) = (self.vol, self.after, self.folder);

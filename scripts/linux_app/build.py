@@ -72,6 +72,14 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
 
 # The bus starts this program for the first message.
 MESSAGE_SERVICE = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n"
+# The bus starts this program for the first question about the look of the desktop.
+LOOK_SERVICE = "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=/mnt/cranos_look\n"
+# A portal in the image keeps its name. It takes the settings from this service.
+PORTAL_BACKEND = "org.freedesktop.impl.portal.desktop.cranos"
+BACKEND_SERVICE = f"[D-BUS Service]\nName={PORTAL_BACKEND}\nExec=/mnt/cranos_look --backend\n"
+PORTAL = f"[portal]\nDBusName={PORTAL_BACKEND}\nInterfaces=org.freedesktop.impl.portal.Settings;\n"
+# "gtk;*" is the choice of a portal without this file.
+PORTALS = "[preferred]\ndefault=gtk;*\norg.freedesktop.impl.portal.Settings=cranos;*\n"
 
 
 def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source=HERE / "wl_headless.c"):
@@ -81,6 +89,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
         ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
         ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
+        ("fractional-scale-v1", "/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml"),
         ("xdg-decoration-unstable-v1", "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"),
     ):
         subprocess.run(["wayland-scanner", "server-header", xml,
@@ -94,6 +103,7 @@ def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror"), source
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",
         wl_dir / "viewporter-protocol.c",
+        wl_dir / "fractional-scale-v1-protocol.c",
         wl_dir / "xdg-decoration-unstable-v1-protocol.c",
         "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
     ], check=True)
@@ -104,6 +114,13 @@ def build_notify(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     exe = build / "cranos_notify"
     libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
     subprocess.run(["cc", *flags, HERE / "cranos_notify.c", *libraries, "-o", exe], check=True)
+    return exe
+
+
+def build_look(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
+    exe = build / "cranos_look"
+    libraries = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
+    subprocess.run(["cc", *flags, HERE / "cranos_look.c", *libraries, "-o", exe], check=True)
     return exe
 
 
@@ -572,29 +589,7 @@ class Image:
         for sub in ("cards", "pcm", "ctl"):
             if Path("/usr/share/alsa/" + sub).is_dir():
                 self.directory("/usr/share/alsa/" + sub)
-        self.write("etc/asound.conf", """pcm.cranvr_dmix {
-    type dmix
-    ipc_key 48000
-    ipc_key_add_uid false
-    ipc_perm 0666
-    slave {
-        pcm "hw:Loopback,0,0"
-        format S16_LE
-        rate 48000
-        channels 2
-        period_size 240
-        buffer_size 960
-    }
-}
-pcm.!default {
-    type plug
-    slave.pcm "cranvr_dmix"
-}
-ctl.!default {
-    type hw
-    card Loopback
-}
-""")
+        self.put(HERE / "asound.conf", "etc/asound.conf", overwrite=True)
         self.write("etc/cran-vr-audio", "1\n")
         self.write("etc/cran-audio-v1", "1\n")
 

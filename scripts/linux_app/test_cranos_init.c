@@ -297,7 +297,54 @@ static int run_session_cli(const char *self_bin, const char *td, const char *pro
     return use_wl ? run_native_wayland_session(&cfg, prog) : run_native_x11_session(&cfg, prog);
 }
 
+/* Use this binary in place of bash so we see the signal state right after exec. */
+static void probe_child_signals(void) {
+    sigset_t mask;
+    assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0);
+    for (int sig = 1; sig < NSIG; sig++) {
+        struct sigaction action;
+        if (sigaction(sig, NULL, &action) < 0) {
+            assert(errno == EINVAL);
+            continue;
+        }
+        assert(action.sa_handler == SIG_DFL);
+        assert(sigismember(&mask, sig) == 0);
+    }
+    int fds[2];
+    assert(pipe(fds) == 0);
+    close(fds[0]);
+    assert(write(fds[1], "x", 1) == -1);
+    _exit(1); /* SIGPIPE should have ended the program. */
+}
+
+static void test_child_signals(const char *self, const char *td) {
+    struct session_paths paths;
+    struct cranos_init_cfg cfg;
+    fill_session_cfg(self, td, &paths, &cfg);
+    cfg.bash_bin = self;
+    assert(prepare_session_process(&cfg) == 0);
+    assert(signal(SIGUSR1, SIG_IGN) != SIG_ERR);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGPIPE);
+    assert(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
+    pid_t child = spawn_client_app(&cfg, "probe", 0, 0);
+    assert(child > 0);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+    struct sigaction action;
+    assert(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_IGN);
+    assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && sigismember(&mask, SIGTERM) == 1);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strstr(argv[1], "/apps/probe.sh")) probe_child_signals();
+    if (argc == 3 && strcmp(argv[1], "--test-child-signals") == 0) {
+        test_child_signals(argv[0], argv[2]);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
         run_self_tests();
         return 0;

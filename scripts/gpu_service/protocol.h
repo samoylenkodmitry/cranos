@@ -47,6 +47,12 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_DISPLAY_SET_MODE       = 32,
     CRANOS_GPU_OP_DISPLAY_SCANOUT_SETUP  = 33,
     CRANOS_GPU_OP_DISPLAY_SCANOUT_BLIT   = 34,
+    CRANOS_GPU_OP_CARD_OPEN              = 35,
+    CRANOS_GPU_OP_CARD_TAKE              = 36,
+    CRANOS_GPU_OP_CARD_GIVE              = 37,
+    CRANOS_GPU_OP_CARD_CLOSE             = 38,
+    CRANOS_GPU_OP_CARD_LOST              = 39,
+    CRANOS_GPU_OP_GPU_TELEMETRY          = 40,
 };
 
 enum cranos_gpu_status {
@@ -285,6 +291,26 @@ struct cranos_gpu_display_scanout_setup_req {
     uint32_t height;
     uint32_t pitch;
     uint32_t reserved;
+};
+
+#define CRANOS_GPU_TELEM_PSTATE     (1u << 0)
+#define CRANOS_GPU_TELEM_POWER_MW   (1u << 1)
+#define CRANOS_GPU_TELEM_TEMP_C     (1u << 2)
+#define CRANOS_GPU_TELEM_VRAM       (1u << 3)
+#define CRANOS_GPU_TELEM_UTIL       (1u << 4)
+#define CRANOS_GPU_TELEM_VALID_MASK 0x1Fu
+
+/* Service-level (client_generation=0) on-demand GPU telemetry queried lazily via NVML. */
+struct cranos_gpu_telemetry_resp {
+    uint32_t valid_flags;
+    uint32_t pstate;
+    uint32_t power_mw;
+    uint32_t temp_c;
+    uint32_t gpu_util_pct;
+    uint32_t mem_util_pct;
+    uint64_t vram_used_bytes;
+    uint64_t vram_free_bytes;
+    uint64_t vram_total_bytes;
 };
 
 #endif /* CRANOS_GPU_SERVICE_PROTOCOL_H */

@@ -35,6 +35,10 @@ struct PooledVmEntry {
 unsafe impl Send for PooledVmEntry {}
 unsafe impl Sync for PooledVmEntry {}
 
+/// An idle worker looks at the vCPUs again after this time, also without an alarm. Each event for an
+/// idle worker comes with an interrupt, so this is only a limit for a mistake.
+const MAX_SLEEP_MS: u32 = 100;
+
 struct PoolInner {
     sched: PoolScheduler,
     nasid_synced: bool,
@@ -124,7 +128,19 @@ pub fn shared_pool_capacity_aps() -> usize {
     avail.saturating_add(pool_total)
 }
 
-/// Returns JSON telemetry for `/vm/status`.
+/// Time that all processors of the pool spent in guests, and time that they were awake without one.
+static GUEST_TICKS: AtomicU64 = AtomicU64::new(0);
+static LOOK_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the ticks since `since` to `total` and returns the time of now.
+fn count_ticks(total: &AtomicU64, since: u64) -> u64 {
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    total.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
+/// Returns JSON telemetry for `/vm/status`. `empty_looks` counts how often a processor found nothing to
+/// run and went to sleep.
 pub(crate) fn vcpu_pool_stats_json() -> String {
     let stats = {
         let guard = POOL.lock();
@@ -132,14 +148,19 @@ pub(crate) fn vcpu_pool_stats_json() -> String {
             .as_ref()
             .map_or_else(Default::default, |inner| inner.sched.stats())
     };
+    let mhz = (crate::cpu::tsc_hz() / 1_000_000).max(1);
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / mhz;
     format!(
-        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{}}}",
+        "{{\"active_workers\":{},\"pooled_vms\":{},\"runnable_vcpus\":{},\"preemptions\":{},\"wakeups\":{},\"migrations\":{},\"guest_us\":{},\"look_us\":{},\"empty_looks\":{}}}",
         stats.active_workers,
         stats.pooled_vms,
         stats.runnable_vcpus,
         stats.preemptions,
         stats.wakeups,
         stats.migrations,
+        us(&GUEST_TICKS),
+        us(&LOOK_TICKS),
+        stats.sleeps,
     )
 }
 
@@ -216,7 +237,8 @@ pub async fn reclaim_pool_aps_for_dedicated(needed: usize) -> DedicatedApClaim {
     claim
 }
 
-fn ensure_pool_workers_for_demand() -> Result<usize, String> {
+/// Takes free cores for the waiting programs.
+pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
     let _ = reap_drained_workers_inner(false);
     let avail = crate::smp::available_dedicated_aps();
     let (current_workers, add_count) = with_pool(|inner| {
@@ -488,6 +510,26 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
     }
 }
 
+/// Like [`freeze_pooled_vm`] without a wait, or the opposite.
+pub(super) fn set_still(slot_idx: usize, still: bool) {
+    let apics = with_pool(|inner| {
+        let apics = inner.sched.set_vm_frozen(slot_idx, still);
+        inner.publish_demand();
+        apics
+    });
+    for apic_id in apics {
+        crate::smp::wake_ap(apic_id);
+    }
+}
+
+pub(super) fn works_now(slot_idx: usize) -> bool {
+    with_pool(|inner| !inner.sched.is_vm_quiesced(slot_idx))
+}
+
+pub(super) fn set_background(slot_idx: usize, background: bool) {
+    with_pool(|inner| inner.sched.set_vm_background(slot_idx, background));
+}
+
 /// Resumes a frozen pooled VM `slot_idx` after BSP finishes snapshot capture.
 pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
     if slot_idx >= MAX_POOL_SLOTS {
@@ -635,6 +677,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, ap.hsave_pa);
 
+        let mut awake_since = core::arch::x86_64::_rdtsc();
         loop {
             let now = core::arch::x86_64::_rdtsc();
             let (pick, extra_wake): (
@@ -657,9 +700,10 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     }
                     PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
                 };
-                let extra = matches!(dec, PickDecision::Run { .. })
-                    .then(|| inner.sched.sleeping_worker_for_runq())
-                    .flatten();
+                let extra = match dec {
+                    PickDecision::Sleep { .. } => None,
+                    _ => inner.sched.worker_to_wake(),
+                };
                 ((dec, ptrs), extra)
             });
             if let Some(other_apic) = extra_wake {
@@ -668,39 +712,24 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
 
             match pick {
                 (PickDecision::ExitWorker, _) => break,
-                (
-                    PickDecision::Sleep {
-                        earliest_deadline,
-                        need_1ms_poll,
-                    },
-                    _,
-                ) => {
-                    let sleep_ticks = if ap.host_ticks_per_ms > 0 {
-                        let max_ms = if need_1ms_poll { 1 } else { 4 };
-                        if let Some(deadline) = earliest_deadline {
-                            let rem = deadline.saturating_sub(now);
-                            cranos_runtime::vlapic::oneshot_host_lapic_ticks(
-                                rem,
-                                tsc_hz,
-                                ap.host_ticks_per_ms,
-                                max_ms,
-                            )
-                            .unwrap_or_else(|| ap.host_ticks_per_ms.saturating_mul(max_ms).max(1))
-                        } else {
-                            ap.host_ticks_per_ms.saturating_mul(max_ms).max(1)
-                        }
-                    } else {
-                        0
-                    };
-                    if sleep_ticks > 0 {
-                        crate::smp::arm_ap_oneshot_timer_ticks(sleep_ticks);
+                (PickDecision::Sleep { alarm }, _) => {
+                    let rem = alarm.map_or(u64::MAX, |alarm| alarm.saturating_sub(now));
+                    if let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
+                        rem,
+                        tsc_hz,
+                        ap.host_ticks_per_ms,
+                        MAX_SLEEP_MS,
+                    ) {
+                        crate::smp::arm_ap_oneshot_timer_ticks(ticks);
                         ap.host_timer = ApHostTimer::Oneshot {
-                            deadline_tsc: earliest_deadline,
-                            horizon_ms: if need_1ms_poll { 1 } else { 4 },
+                            deadline_tsc: alarm,
+                            horizon_ms: MAX_SLEEP_MS,
                             expired_possible: true,
                         };
                     }
+                    count_ticks(&LOOK_TICKS, awake_since);
                     crate::smp::enter_deep_idle_sti();
+                    awake_since = core::arch::x86_64::_rdtsc();
                 }
                 (
                     PickDecision::Run {
@@ -716,16 +745,12 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     if force_tlb_flush {
                         vc.force_tlb_flush = true;
                     }
+                    awake_since = count_ticks(&LOOK_TICKS, awake_since);
                     let slice_res = run_vcpu_slice(vc, shared, &mut ap, Some(ap_idx));
+                    awake_since = count_ticks(&GUEST_TICKS, awake_since);
                     let outcome = match slice_res {
                         VcpuSliceResult::Preempted => YieldOutcome::Preempted,
-                        VcpuSliceResult::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        } => YieldOutcome::Halted {
-                            deadline_tsc,
-                            poll_1ms,
-                        },
+                        VcpuSliceResult::Halted { deadline_tsc } => YieldOutcome::Halted { deadline_tsc },
                         VcpuSliceResult::Exited => YieldOutcome::Exited,
                     };
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {

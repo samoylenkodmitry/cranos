@@ -590,6 +590,8 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
             working_dir: String::from("C:\\Users\\s"),
         },
         AgentFrame::Heartbeat { millis: 12345 },
+        AgentFrame::Look { dark: true },
+        AgentFrame::Look { dark: false },
     ];
     let mut wire_h2g = Vec::new();
     for f in &host_frames {
@@ -644,6 +646,8 @@ fn cross_module_host_and_guest_wire_and_event_constants_parity() {
         gdec.pop().unwrap(),
         Some(guest_proto::HostFrame::Heartbeat { millis: 12345 })
     );
+    assert_eq!(gdec.pop().unwrap(), Some(guest_proto::HostFrame::Look { dark: true }));
+    assert_eq!(gdec.pop().unwrap(), Some(guest_proto::HostFrame::Look { dark: false }));
     assert_eq!(gdec.pop().unwrap(), None);
 
     // 3. Actual guest `proto.rs` encodes Guest->Host frames; host `AgentStreamDecoder` decodes them in 7-byte chunks!
@@ -931,6 +935,37 @@ fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_firs
     let latched = table.latch_front(host_id).expect("latched fresh frame");
     assert_eq!(latched.commit_seq, 6);
     assert_eq!(latched.pixels[0], 0x99);
+}
+
+#[test]
+fn a_program_that_the_ended_guest_did_not_get_waits_for_the_next_guest() {
+    let mut inbox = WindowsLaunchInbox::new();
+    let open = |inbox: &mut WindowsLaunchInbox, name: &str| {
+        inbox.enqueue(name.into(), format!("{name}.exe"), vec!["a.txt".into()], "C:\\Docs".into())
+    };
+    let ready = |env| {
+        let mut ctrl = WindowsEnvController::new(EnvId(env));
+        ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+        assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+        ctrl
+    };
+    let mut old = ready(1);
+    let opened = open(&mut inbox, "Editor");
+    let waits = open(&mut inbox, "Viewer");
+    assert_eq!(inbox.dispatch_next(&mut old, |_| true), Some(opened));
+    inbox.guest_ended();
+    assert!(inbox.pending().map(|(run, _)| run).eq([waits]));
+
+    let later = open(&mut inbox, "Player");
+    let mut new = ready(2);
+    for (run, name) in [(waits, "Viewer.exe"), (later, "Player.exe")] {
+        let sent = inbox.dispatch_next(&mut new, |cmd| {
+            assert_eq!((cmd.exe_path.as_str(), cmd.args.len(), cmd.working_dir.as_str()), (name, 1, "C:\\Docs"));
+            true
+        });
+        assert_eq!(sent, Some(run));
+    }
+    assert_eq!(inbox.dispatch_next(&mut new, |_| true), None);
 }
 
 #[test]
@@ -1743,4 +1778,28 @@ fn windows_resize_request_end_to_end_backpressure_refused_resize_and_reconnect()
         PresentResultV2::Accepted { .. }
     ));
     assert_eq!(table.by_host_id(host_id).unwrap().chosen_size(), Some((430, 320)));
+}
+
+#[test]
+fn a_connection_from_the_disk_ends_with_the_right_numbers() {
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
+    handshake_guest(&mut bridge, &mut srv, 50_001, 1000, 10_000);
+    assert!(srv.send_normal(&[7; 100], 20_000));
+    while srv.pop_out_ipv4().is_some() {}
+    let mut copy = LocalTcpServer::decode_end(&srv.encode_end()).unwrap();
+    let mut end = |tcp: &mut LocalTcpServer| {
+        tcp.force_reset();
+        bridge.drain_local_tcp(tcp);
+        let (from, to, seq, ack, flags, ..) = parse_eth_tcp(&bridge.pop_local_rx().expect("no reset"));
+        (from, to, seq, ack, flags)
+    };
+    let wanted = end(&mut srv);
+    assert_ne!(wanted.4 & TCP_RST, 0);
+    assert_eq!(end(&mut copy), wanted);
+
+    // Without a connection nothing goes to the guest.
+    let mut closed = LocalTcpServer::decode_end(&LocalTcpServer::new(WIN_AGENT_TCP_PORT).encode_end()).unwrap();
+    closed.force_reset();
+    assert!(!closed.has_out_ipv4());
 }

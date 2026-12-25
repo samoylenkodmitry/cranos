@@ -16,7 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
-#include <sched.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +28,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -66,7 +67,9 @@
 #define OP_HOME_MARK    18U
 #define OP_CLAIM_FILE   19U
 #define OP_REPLACE      20U
-#define OP_GATHERED     21U
+#define OP_SYNC_VOLUME  21U
+#define OP_OPEN_VOLUME  22U
+#define OP_GATHERED     23U
 #define GATHERED_MOST   1024U
 #define OP_SYNC_UNMOUNT 250U
 
@@ -91,9 +94,8 @@
 #define HOME_SUM_FEATURE "home-sum-v1"
 #define FILE_CLAIM_FEATURE "file-claim-v1"
 #define REPLACE_FEATURE "replace-v1"
-/* With this bit in the length HC_STORAGE_SVC_RECV waits for a request. An empty answer comes after an
- * interrupt. CranOS has the bit in its answer to HC_STORAGE_SVC_HELLO when it can do that. */
-#define RECEIVE_WAITS (1ULL << 32)
+#define VOLUME_SYNC_FEATURE "volume-sync-v1"
+#define OPEN_VOLUME_FEATURE "open-volume-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
 #define REPLACE_KEEP_OLD 1U
@@ -103,6 +105,11 @@
 #ifndef STORAGE_ROOT
 #define STORAGE_ROOT "/srv/parts"
 #endif
+#ifndef SERIALS
+#define SERIALS "/sys/block"
+#endif
+/* The text of a disk: p<slot>:<vol>:<fs>:<mode>. */
+#define SERIAL_BYTES 64
 
 struct mounted_part {
     char vol[32];
@@ -117,12 +124,28 @@ struct mounted_part {
     /* Only ext4 tells whether another system mounted the volume. Other marks need the sum over the home. */
     int stamped;
     struct mount_stamp stamp;
+    /* The disk refused changes, so a file can be old. An errno. */
+    int failed;
 };
 
 static struct mounted_part g_parts[MAX_PARTS];
 static int g_part_count = 0;
 static struct marks g_marks;
 
+/* A thread that brings the changes of one volume to the disk. A slow disk can need seconds, and the
+ * requests of the programs go on in this time. */
+struct volume_sync {
+    pthread_t thread;
+    /* The number from the request that started the thread. 0 means that there is no thread. */
+    uint64_t number;
+    int fd;
+    int rw;
+    int error;
+    int done;
+};
+static struct volume_sync g_syncs[MAX_PARTS];
+
+#ifndef vmcall2
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
     __asm__ volatile(
@@ -132,6 +155,7 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "memory", "cc");
     return ret;
 }
+#endif
 
 #ifdef STORAGE_TEST_FAULTS
 #include <signal.h>
@@ -509,119 +533,134 @@ static void load_marks(int index, const struct mount_stamp *before, int clean) {
     (void)save_marks(part, 0);
 }
 
+/* Reads the text that the desktop gave to this disk of the guest. Returns 0 without one. */
+static int read_serial(const char *name, char *serial, size_t cap) {
+    if (strncmp(name, "vd", 2) != 0) return 0;
+    char serial_path[300];
+    snprintf(serial_path, sizeof(serial_path), SERIALS "/%s/serial", name);
+    int fd = open(serial_path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, serial, cap - 1);
+    close(fd);
+    while (n > 0 && (serial[n - 1] == '\n' || serial[n - 1] == '\r' || serial[n - 1] == '\0')) n--;
+    if (n <= 0) return 0;
+    serial[n] = '\0';
+    return 1;
+}
+
+/* Mounts the disk `name` as its serial text tells. Returns its place in `g_parts` or a negative errno. */
+static int mount_part(const char *name, char *serial) {
+    if (g_part_count >= MAX_PARTS) return -ENOSPC;
+    /* Expected serial format: p<slot>:<vol>:<fs>:<rw|rc|ro>. A volume with `rc` has a claimed file.
+     * A service that knows no claims mounts it read-only. */
+    if (serial[0] != 'p') return -EINVAL;
+    char *c1 = strchr(serial, ':');
+    if (!c1) return -EINVAL;
+    char *vol = c1 + 1;
+    char *c2 = strchr(vol, ':');
+    if (!c2) return -EINVAL;
+    *c2 = '\0';
+    char *fs = c2 + 1;
+    char *c3 = strchr(fs, ':');
+    if (!c3) return -EINVAL;
+    *c3 = '\0';
+    char *mode = c3 + 1;
+    int want_rw = strcmp(mode, "rw") == 0 || strcmp(mode, "rc") == 0;
+
+    char dev_path[300];
+    snprintf(dev_path, sizeof(dev_path), "/dev/%s", name);
+    char mp[96];
+    snprintf(mp, sizeof(mp), STORAGE_ROOT "/%s", vol);
+    mkdir(mp, 0755);
+
+    unsigned long mflags = MS_NOATIME | MS_NODEV | MS_NOSUID | (want_rw ? 0UL : MS_RDONLY);
+    const char *opts = "";
+    const char *ro_opts = "";
+    if (strcmp(fs, "ext4") == 0) {
+        if (want_rw) {
+            /* The superblock can ask for a journal with the bytes of all files. */
+            opts = "commit=1,errors=remount-ro,data=ordered";
+        } else {
+            opts = "noload";
+        }
+        ro_opts = "noload";
+    } else if (strcmp(fs, "ntfs3") == 0) {
+        opts = "iocharset=utf8";
+        ro_opts = "iocharset=utf8";
+    } else if (strcmp(fs, "vfat") == 0 || strcmp(fs, "exfat") == 0) {
+        opts = "iocharset=utf8";
+        ro_opts = "iocharset=utf8";
+    }
+
+    struct mount_stamp before;
+    int clean = 0, still = 0;
+    int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before, &clean);
+    int actual_rw = want_rw;
+    int rc = mount(dev_path, mp, fs, mflags, opts);
+    if (rc != 0 && opts[0] != '\0') {
+        rc = mount(dev_path, mp, fs, mflags, "");
+    }
+    if (rc != 0 && want_rw) {
+        /* Graceful read-only fallback (e.g. dirty NTFS Windows fast-startup flag). */
+        actual_rw = 0;
+        /* Without "noload" Linux first brings the changes of the journal to their place. */
+        if (strcmp(fs, "ext4") == 0)
+            rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
+        if (rc != 0) rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, ro_opts);
+        if (rc != 0 && ro_opts[0] != '\0') {
+            rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
+        }
+    }
+    if (rc != 0) {
+        int error = errno;
+        fprintf(stderr, "[storage-svc] mount %s (%s) -> %s failed: %s\n",
+                dev_path, fs, mp, strerror(error));
+        return -error;
+    }
+    /* Linux mounts an ext4 volume with the feature "read-only" without an error. */
+    struct statvfs volume;
+    if (actual_rw && statvfs(mp, &volume) == 0 && (volume.f_flag & ST_RDONLY)) actual_rw = 0;
+    struct mounted_part *p = &g_parts[g_part_count++];
+    snprintf(p->vol, sizeof(p->vol), "%s", vol);
+    snprintf(p->fs, sizeof(p->fs), "%s", fs);
+    snprintf(p->mp, sizeof(p->mp), "%s", mp);
+    snprintf(p->device, sizeof(p->device), "%s", dev_path);
+    p->rw = actual_rw;
+    char *root = realpath(mp, NULL);
+    snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
+    free(root);
+    p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still);
+    /* The desktop gives an NTFS volume for writing only when the last system unmounted it. */
+    int ntfs = actual_rw && has_spellings(fs);
+    p->marked = p->stamped || ntfs;
+    if (p->marked) load_marks(g_part_count - 1, known ? &before : NULL, clean || ntfs);
+    fprintf(stderr, "[storage-svc] mounted %s (%s %s) at %s\n",
+            dev_path, fs, actual_rw ? "rw" : "ro", mp);
+    return g_part_count - 1;
+}
+
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
      * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
-     * another system used the volume, a file of the desktop keeps its blocks and a new file can replace a
-     * document in one step. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+     * another system used the volume, a file of the desktop keeps its blocks, a new file can replace a
+     * document in one step, a volume gets its changes to the disk at the end of a program and a volume can
+     * open after the start. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE);
+                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE);
 
-    DIR *d = opendir("/sys/block");
+    DIR *d = opendir(SERIALS);
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL && g_part_count < MAX_PARTS) {
-        if (strncmp(de->d_name, "vd", 2) != 0) continue;
-        char serial_path[300];
-        snprintf(serial_path, sizeof(serial_path), "/sys/block/%s/serial", de->d_name);
-        int fd = open(serial_path, O_RDONLY);
-        if (fd < 0) continue;
-        char serial[64];
-        ssize_t n = read(fd, serial, sizeof(serial) - 1);
-        close(fd);
-        if (n <= 0) continue;
-        while (n > 0 && (serial[n - 1] == '\n' || serial[n - 1] == '\r' || serial[n - 1] == '\0')) n--;
-        serial[n] = '\0';
-
-        /* Expected serial format: p<slot>:<vol>:<fs>:<rw|rc|ro>. A volume with `rc` has a claimed file.
-         * A service that knows no claims mounts it read-only. */
-        if (serial[0] != 'p') continue;
-        char *c1 = strchr(serial, ':');
-        if (!c1) continue;
-        char *vol = c1 + 1;
-        char *c2 = strchr(vol, ':');
-        if (!c2) continue;
-        *c2 = '\0';
-        char *fs = c2 + 1;
-        char *c3 = strchr(fs, ':');
-        if (!c3) continue;
-        *c3 = '\0';
-        char *mode = c3 + 1;
-        int want_rw = strcmp(mode, "rw") == 0 || strcmp(mode, "rc") == 0;
-
-        char dev_path[300];
-        snprintf(dev_path, sizeof(dev_path), "/dev/%s", de->d_name);
-        char mp[96];
-        snprintf(mp, sizeof(mp), STORAGE_ROOT "/%s", vol);
-        mkdir(mp, 0755);
-
-        unsigned long mflags = MS_NOATIME | MS_NODEV | MS_NOSUID | (want_rw ? 0UL : MS_RDONLY);
-        const char *opts = "";
-        const char *ro_opts = "";
-        if (strcmp(fs, "ext4") == 0) {
-            if (want_rw) {
-                /* The superblock can ask for a journal with the bytes of all files. */
-                opts = "commit=1,errors=remount-ro,data=ordered";
-            } else {
-                opts = "noload";
-            }
-            ro_opts = "noload";
-        } else if (strcmp(fs, "ntfs3") == 0) {
-            opts = "iocharset=utf8";
-            ro_opts = "iocharset=utf8";
-        } else if (strcmp(fs, "vfat") == 0 || strcmp(fs, "exfat") == 0) {
-            opts = "iocharset=utf8";
-            ro_opts = "iocharset=utf8";
-        }
-
-        struct mount_stamp before;
-        int clean = 0, still = 0;
-        int known = strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &before, &clean);
-        int actual_rw = want_rw;
-        int rc = mount(dev_path, mp, fs, mflags, opts);
-        if (rc != 0 && opts[0] != '\0') {
-            rc = mount(dev_path, mp, fs, mflags, "");
-        }
-        if (rc != 0 && want_rw) {
-            /* Graceful read-only fallback (e.g. dirty NTFS Windows fast-startup flag). */
-            actual_rw = 0;
-            /* Without "noload" Linux first brings the changes of the journal to their place. */
-            if (strcmp(fs, "ext4") == 0)
-                rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
-            if (rc != 0) rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, ro_opts);
-            if (rc != 0 && ro_opts[0] != '\0') {
-                rc = mount(dev_path, mp, fs, MS_NOATIME | MS_NODEV | MS_NOSUID | MS_RDONLY, "");
-            }
-        }
-        if (rc != 0) {
-            fprintf(stderr, "[storage-svc] mount %s (%s) -> %s failed: %s\n",
-                    dev_path, fs, mp, strerror(errno));
-            continue;
-        }
-        /* Linux mounts an ext4 volume with the feature "read-only" without an error. */
-        struct statvfs volume;
-        if (actual_rw && statvfs(mp, &volume) == 0 && (volume.f_flag & ST_RDONLY)) actual_rw = 0;
-        struct mounted_part *p = &g_parts[g_part_count++];
-        snprintf(p->vol, sizeof(p->vol), "%s", vol);
-        snprintf(p->fs, sizeof(p->fs), "%s", fs);
-        snprintf(p->mp, sizeof(p->mp), "%s", mp);
-        snprintf(p->device, sizeof(p->device), "%s", dev_path);
-        p->rw = actual_rw;
-        char *root = realpath(mp, NULL);
-        snprintf(p->root, sizeof(p->root), "%s", root ? root : mp);
-        free(root);
-        p->stamped = actual_rw && strcmp(fs, "ext4") == 0 && read_stamp(dev_path, &p->stamp, &still);
-        /* The desktop gives an NTFS volume for writing only when the last system unmounted it. */
-        int ntfs = actual_rw && has_spellings(fs);
-        p->marked = p->stamped || ntfs;
-        if (p->marked) load_marks(g_part_count - 1, known ? &before : NULL, clean || ntfs);
-        fprintf(stderr, "[storage-svc] mounted %s (%s %s) at %s\n",
-                dev_path, fs, actual_rw ? "rw" : "ro", mp);
+        char serial[SERIAL_BYTES];
+        if (!read_serial(de->d_name, serial, sizeof(serial))) continue;
+        int part = mount_part(de->d_name, serial);
+        if (part < 0) continue;
         int wrote = snprintf(report + rlen, report_cap - rlen, "%s:%s\n",
-                             vol, actual_rw ? "rw" : "ro");
+                             g_parts[part].vol, g_parts[part].rw ? "rw" : "ro");
         if (wrote > 0 && rlen + (size_t)wrote < report_cap) {
             rlen += (size_t)wrote;
         }
@@ -629,21 +668,69 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     closedir(d);
 }
 
-/* Writes everything to the disk of one volume and unmounts it. Returns 0 or the first error. */
-static int eject(const struct mounted_part *part) {
-    int error = 0;
-    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+/* Mounts a disk that gave no answer at the start. `wanted` is its serial text from now: its mode can be
+ * "ro", because the desktop can find a sleeping system on this disk. Returns as `mount_part`. */
+static int open_volume(const uint8_t *wanted, size_t len) {
+    char serial[SERIAL_BYTES], text[SERIAL_BYTES];
+    if (len >= sizeof(text) || memchr(wanted, '\0', len)) return -EINVAL;
+    memcpy(text, wanted, len);
+    text[len] = '\0';
+    const char *mode = strrchr(text, ':');
+    if (!mode) return -EINVAL;
+    size_t same = (size_t)(mode + 1 - text);
+    const char *vol = strchr(text, ':') + 1;
+    size_t vol_len = strcspn(vol, ":");
+    /* The desktop can ask again when it did not get the answer. */
+    for (int i = 0; i < g_part_count; i++)
+        if (strlen(g_parts[i].vol) == vol_len && memcmp(g_parts[i].vol, vol, vol_len) == 0) return i;
+    DIR *d = opendir(SERIALS);
+    if (!d) return -errno;
+    int status = -ENOENT;
+    struct dirent *de;
+    while (status == -ENOENT && (de = readdir(d)) != NULL) {
+        if (read_serial(de->d_name, serial, sizeof(serial)) && strncmp(serial, text, same) == 0)
+            status = mount_part(de->d_name, text);
+    }
+    closedir(d);
+    return status;
+}
+
+/* Brings all changes of the volume with this open folder to the disk. Returns 0 or an errno. */
+static int write_changes(int fd, int rw) {
     /* sync() reports no error. syncfs() also reports a write that failed earlier. */
-    if (fd < 0 || syncfs(fd) != 0) error = errno;
+    if (syncfs(fd) != 0) return errno;
     struct statvfs sv;
     /* Linux makes a file system read-only when its journal cannot reach the disk. */
-    if (error == 0 && part->rw && fstatvfs(fd, &sv) == 0 && (sv.f_flag & ST_RDONLY)) error = EROFS;
+    return rw && fstatvfs(fd, &sv) == 0 && (sv.f_flag & ST_RDONLY) ? EROFS : 0;
+}
+
+/* Writes everything to the disk of one volume and unmounts it. Returns 0 or the first error. */
+static int eject(const struct mounted_part *part) {
+    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int error = fd >= 0 ? write_changes(fd, part->rw) : errno;
+    if (error == 0) error = part->failed;
     if (fd >= 0) close(fd);
     if (umount2(part->mp, 0) != 0) {
         if (error == 0) error = errno;
         umount2(part->mp, MNT_DETACH);
     }
     return error;
+}
+
+static void *sync_volume(void *arg) {
+    struct volume_sync *sync = arg;
+    sync->error = write_changes(sync->fd, sync->rw);
+    __atomic_store_n(&sync->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Returns 0 or an errno. Linux tells an error of the disk once, so an eject later gets it from the part. */
+static int end_sync(int part) {
+    struct volume_sync *sync = &g_syncs[part];
+    close(sync->fd);
+    sync->number = 0;
+    if (sync->error != 0) g_parts[part].failed = sync->error;
+    return sync->error;
 }
 
 /* Returns 0 or the first error. `failed` gets the names of the volumes with an error. */
@@ -654,6 +741,12 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
     if (g_part_count == 0) return 0;
     finish_sums(0, EJECT_SUM_NS);
     sum_end(&g_sum);
+    /* The open folder of a sync keeps its volume mounted. */
+    for (int i = 0; i < g_part_count; i++) {
+        if (g_syncs[i].number == 0) continue;
+        pthread_join(g_syncs[i].thread, NULL);
+        (void)end_sync(i);
+    }
     for (int i = g_part_count - 1; i >= 0; i--) {
         int error = eject(&g_parts[i]);
         if (error == 0) continue;
@@ -727,7 +820,8 @@ static unsigned drop_place(const char *path, uint64_t number, int renamed, uint1
 static int only_reads(uint16_t op) {
     switch (op) {
     case OP_STAT: case OP_READDIR: case OP_READ: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
-    case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT:
+    case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT: case OP_SYNC_VOLUME:
+    case OP_OPEN_VOLUME:
         return 1;
     default:
         return 0;
@@ -826,6 +920,32 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     }
     if (status != 0) (void)forget_mark(&g_marks, number);
     return status;
+}
+
+/* Brings all changes from before the first request with this `number` to the disk. The desktop asks again
+ * until the answer is not -EAGAIN. */
+static int handle_sync(const struct place *p, uint64_t number) {
+    char folder[PATH_MAX];
+    if (number == 0) return -EINVAL;
+    int part = realpath(p->name, folder) ? part_of(folder) : -1;
+    if (part < 0) return -ENOENT;
+    struct volume_sync *sync = &g_syncs[part];
+    if (sync->number != 0) {
+        if (!__atomic_load_n(&sync->done, __ATOMIC_ACQUIRE)) return -EAGAIN;
+        /* The desktop left an older thread. It can have started before the newest change. */
+        int same = sync->number == number;
+        pthread_join(sync->thread, NULL);
+        int error = end_sync(part);
+        if (same) return -error;
+    }
+    sync->fd = open(g_parts[part].mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sync->fd < 0) return -errno;
+    sync->number = number;
+    sync->rw = g_parts[part].rw;
+    sync->done = 0;
+    if (pthread_create(&sync->thread, NULL, sync_volume, sync) == 0) return -EAGAIN;
+    (void)sync_volume(sync);
+    return -end_sync(part);
 }
 
 /* The answer to a request on a file that the desktop uses, or 0. */
@@ -1175,6 +1295,18 @@ static int handle_rpc(uint8_t *buf) {
     case OP_GATHERED:
         handle_gathered(buf);
         return 0;
+    case OP_SYNC_VOLUME: {
+        int status = find_place(pay, len, 0, &from);
+        if (status == 0) status = handle_sync(&from, rd_u64(buf + 8));
+        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    case OP_OPEN_VOLUME: {
+        int part = open_volume(pay, len);
+        int rw = part >= 0 && g_parts[part].rw;
+        write_reply_hdr(buf, op, part < 0 ? errno_to_status(-part) : 0, 0, 0, 0, (uint32_t)rw, 0);
+        return 0;
+    }
     case OP_SYNC_UNMOUNT: {
         int error = sync_and_unmount_all((char *)pay, 1024);
         uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;
@@ -1255,6 +1387,52 @@ static int handle_rpc(uint8_t *buf) {
     return 0;
 }
 
+/* The desktop writes a byte to this console when a sleeping service gets a request. */
+static int g_bell = -1;
+
+static void open_bell(const char *console) {
+    int fd = open(console, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    struct termios mode;
+    /* A desktop of an earlier version has no such console. */
+    if (fd < 0) return;
+    if (tcgetattr(fd, &mode) == 0) {
+        cfmakeraw(&mode);
+        if (tcsetattr(fd, TCSANOW, &mode) == 0) {
+            g_bell = fd;
+            return;
+        }
+    }
+    close(fd);
+}
+
+/* Waits after `empty` questions without a request. The next request often follows at once, so the
+ * service first asks again soon. */
+static void wait_for_request(unsigned empty) {
+    if (empty < 64) {
+        __asm__ volatile("pause");
+        return;
+    }
+    struct timespec pause = {0, 100000};
+    if (empty >= 512) {
+        uint64_t came = g_bell < 0 ? UINT64_MAX : vmcall2(HC_STORAGE_SVC_RECV, 0, 0);
+        if (came == 1) return;
+        /* Linux runs its own work meanwhile, for example a save of a journal. */
+        char byte[16];
+        if (came == 0 && read(g_bell, byte, sizeof(byte)) > 0) return;
+        pause.tv_nsec = 2000000;
+    }
+    nanosleep(&pause, NULL);
+}
+
+#ifdef STORAGE_TEST_CRASH_ASLEEP
+#include <signal.h>
+
+static void crash_now(int sig) {
+    (void)sig;
+    vmcall2(HC_SHUTDOWN, 1, 0);
+}
+#endif
+
 int main(void) {
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
@@ -1276,8 +1454,7 @@ int main(void) {
     }
 #endif
     uint64_t confirmed = vmcall2(HC_STORAGE_SVC_HELLO, (uint64_t)(uintptr_t)report, strlen(report));
-    int waits = confirmed != UINT64_MAX && (confirmed & RECEIVE_WAITS) != 0;
-    fprintf(stderr, "[storage-svc] HELLO confirmed=%u waits=%d\n", (unsigned)confirmed, waits);
+    fprintf(stderr, "[storage-svc] HELLO confirmed=%llu\n", (unsigned long long)confirmed);
     fflush(stderr);
 
     uint8_t *buf = NULL;
@@ -1289,36 +1466,24 @@ int main(void) {
     /* Linux can still move a page later. The hypercall then raises a normal page fault. */
     memset(buf, 0, VFS_BUF_BYTES);
 
-    unsigned idle_spins = 0;
-    int may_have_sums = 1;
+    open_bell("/dev/hvc0");
+#ifdef STORAGE_TEST_CRASH_ASLEEP
+    signal(SIGALRM, crash_now);
+    alarm(STORAGE_TEST_CRASH_ASLEEP);
+#endif
+    unsigned empty = 0;
     for (;;) {
-        uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf,
-                                   VFS_BUF_BYTES | (waits && !may_have_sums ? RECEIVE_WAITS : 0));
+        uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
         if (got == 0) {
-            may_have_sums = work_on_sums();
-            if (may_have_sums) continue;
-            if (waits) {
-                /* The kernel of this guest can have work, for example written pages for the disk. */
-                sched_yield();
-                continue;
-            }
-            idle_spins++;
-            if (idle_spins < 64) {
-                __asm__ volatile("pause");
-            } else if (idle_spins < 512) {
-                struct timespec ts = {0, 100000}; /* 100 us hot-burst sleep */
-                nanosleep(&ts, NULL);
-            } else {
-                struct timespec ts = {0, 2000000}; /* 2 ms low-overhead idle sleep */
-                nanosleep(&ts, NULL);
-            }
+            if (work_on_sums()) continue;
+            if (empty < 512) empty++;
+            wait_for_request(empty);
             continue;
         }
         if (got == UINT64_MAX) {
             break;
         }
-        idle_spins = 0;
-        may_have_sums = 1;
+        empty = 0;
 #ifdef STORAGE_TEST_EXIT_AFTER
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;

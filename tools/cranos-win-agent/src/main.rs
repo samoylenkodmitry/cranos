@@ -23,12 +23,13 @@ fn main() {
     use std::time::{Duration, Instant};
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
+    use cranos_win_agent::{clock, look};
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
         EV_KEY, EV_RESIZE, EncodedFrame, FrameSignature, GuestSessionState, HostFrame,
         HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP,
         META_OP_UPDATE, OutboundTxQueue, QueuedWinEvent, ResizeAckTracker, WinEventQueue,
-        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack,
+        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_clock, encode_heartbeat_ack,
         encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
         encode_session_state, encode_win_frame_header_for_caps, encode_win_meta, parse_cli_args,
     };
@@ -78,6 +79,9 @@ fn main() {
     }
 
     let opts = parse_cli_args(std::env::args().skip(1));
+    if opts.service {
+        return clock::serve();
+    }
     let console_attached = opts.attach_console && attach_parent_console();
     let logger = AgentLogger::new(opts.log_path.clone(), console_attached);
 
@@ -313,8 +317,9 @@ fn main() {
                         exe_path,
                         args,
                         working_dir,
-                    } => match runs.launch_app(run_id, &exe_path, &args, &working_dir) {
+                    } => match { clock::wait_until_right(); runs.launch_app(run_id, &exe_path, &args, &working_dir) } {
                         Ok(pid) => {
+                            tx_queue.push_control(encode_clock(clock::own_ns() / 1_000_000));
                             logger.log(&format!(
                                 "launched run_id={run_id} pid={pid} exe={exe_path}"
                             ));
@@ -333,6 +338,7 @@ fn main() {
                         tx_queue.push_control(encode_heartbeat_ack(millis));
                     }
                     HostFrame::HeartbeatAck { .. } => {}
+                    HostFrame::Look { dark } => look::show(dark),
                 }
             }
 

@@ -7,6 +7,7 @@ proves with the title of the other window that the other window still takes inpu
 runs on Linux with KVM, a C compiler, wayland-scanner and debugfs. The X11
 bridge needs the development files for X11, Xtst and Xdamage."""
 import argparse
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,6 +43,9 @@ WAYLAND_DISPLAY=twins-0 /mnt/twins {arguments}
 
 # Both programs run in one guest. Its display server listens before they start.
 SHARED = """#!/bin/bash
+# A child of the program must die from SIGPIPE even though the supervisor ignores it.
+(kill -PIPE "$BASHPID")
+[[ $? == 141 ]] || exit 1
 exec /mnt/twins {arguments}
 """
 
@@ -78,7 +82,7 @@ exec /mnt/cranos_snap_wait.bin "$@"
 """
 
 
-def build_client(build):
+def build_client(build, source=HERE / "guest_windows" / "twins.c", libraries=("-lxkbcommon",)):
     protocols = {
         "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
         "xdg-decoration-unstable-v1":
@@ -92,10 +96,9 @@ def build_client(build):
         subprocess.run(["wayland-scanner", "client-header", xml, header], check=True)
         subprocess.run(["wayland-scanner", "private-code", xml, code], check=True)
         sources.append(code)
-    client = build / "twins"
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
-                    HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client", "-lxkbcommon"], check=True)
+    client = build / source.stem
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}", source, *sources, "-o", client,
+                    "-lwayland-client", *libraries], check=True)
     return client
 
 
@@ -556,9 +559,12 @@ def kept_in_dock(d, twins):
     d.post("/desktop", {"action": "close", "app": "files"})
 
     # The menu names each window. It opens the chosen one.
-    assert dock.menu(program) == {
+    commands = dock.menu(program)
+    # The text at the right of "Quit" tells that the program does not continue.
+    assert re.findall(r"\w+", commands.pop("item:quit")) == ["Quit", "Starts", "new"], commands
+    assert commands == {
         **{f"item:window:{host}": title for host in hosts}, "item:dock": "Remove from Dock",
-        "item:startup": "Open at Startup", "item:quit": "Quit"}
+        "item:startup": "Open at Startup"}, commands
     d.screen("kept-program-menu")
     dock.choose(f"item:window:{first}")
     focused(first)
@@ -917,10 +923,9 @@ def exercise(client, log_path, capture):
           flush=True)
     d.press(window_id=kept, tag="window:close")
     wait("no window", lambda ws: not ws)
-    # The container stays ready for the next program until the user closes it.
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    # The last window closes its program, so nobody has to close an empty container.
     wait_released(d)
-    print("PASS closed the empty container and released its memory", flush=True)
+    print("PASS the last window closed its container and released its memory", flush=True)
 
     # The container ends during a drag. The desktop takes the keys and the pointer back.
     session = start_entry(d, 0)
@@ -1024,7 +1029,9 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
-        subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
+        # NO_GPU_GROUP needs the supervisor under test, even with an older cached image.
+        subprocess.run(["cc", "-O2", "-static", HERE / "linux_app/cranos_zygote.c", "-ldl", "-o", group],
+                       check=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
             **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,

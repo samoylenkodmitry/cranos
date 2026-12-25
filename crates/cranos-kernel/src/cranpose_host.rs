@@ -1437,6 +1437,13 @@ struct CachedSurface {
     rgba: Vec<u8>,
     content_rev: u64,
     corners: edge::Corners,
+    /// Left, top, right and bottom end of the picture inside the window.
+    seen: (i32, i32, i32, i32),
+    /// The rows from this one on have a newer picture of a program than the scene. See
+    /// [`CranposeHost::fast_blit_window_body_by_state`].
+    copied_from: Option<u32>,
+    /// These rows must be drawn again, so the scene needs the newest picture.
+    wants_picture: bool,
 }
 
 impl CachedSurface {
@@ -1448,7 +1455,29 @@ impl CachedSurface {
             rgba: vec![0u8; width as usize * height as usize * 4],
             content_rev: 1,
             corners: edge::Corners::default(),
+            seen: (0, 0, width as i32, height as i32),
+            copied_from: None,
+            wants_picture: false,
         }
+    }
+
+    /// The scene gets the newest picture. The next update draws the whole surface, because it can be the same
+    /// picture as the last one of the scene.
+    fn use_scene(&mut self) {
+        self.wants_picture = false;
+        if self.copied_from.take().is_some() {
+            self.picture = Picture::default();
+        }
+    }
+
+    /// Finds the picture in a window with a clear ground. Returns `true` when its edge moved.
+    fn find_edge(&mut self, transparent: bool) -> bool {
+        let seen = if transparent {
+            edge::visible_part(&self.rgba, self.width, self.height)
+        } else {
+            (0, 0, self.width as i32, self.height as i32)
+        };
+        core::mem::replace(&mut self.seen, seen) != seen
     }
 
     /// Sets the corner radius. The next update draws the whole surface again.
@@ -1463,6 +1492,7 @@ impl CachedSurface {
             return false;
         }
         self.picture = Picture::default();
+        self.wants_picture |= self.copied_from.take().is_some();
         self.width = width;
         self.height = height;
         self.rgba.resize(width as usize * height as usize * 4, 0);
@@ -1480,7 +1510,13 @@ impl CachedSurface {
         areas.clear();
         renderer.update_picture(&mut self.picture, self.width, self.height, scale, areas);
         let mut changed = None;
-        for &area in areas.iter() {
+        for &(mut area) in areas.iter() {
+            if let Some(row) = self.copied_from
+                && area.y + area.height > row
+            {
+                area.height = row.saturating_sub(area.y);
+                self.wants_picture = true;
+            }
             if area.width == 0 || area.height == 0 {
                 continue;
             }
@@ -1719,7 +1755,10 @@ impl CranposeHost {
             let oh = libm::roundf(oh_f * scale) as i32;
             if win.shadow {
                 let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-                let body = (ox, oy, ox + ow, oy + oh);
+                let cached = self.window_surfaces.iter().find(|(id, _)| *id == win.id);
+                let seen = cached.filter(|_| !win.decorations).map(|(_, cached)| cached.seen);
+                let (left, top, right, bottom) = seen.unwrap_or((0, 0, ow, oh));
+                let body = (ox + left, oy + top, ox + right, oy + bottom);
                 self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
             }
             if win.decorations {
@@ -1811,6 +1850,7 @@ impl CranposeHost {
     /// Fast-blits a 1:1 RGBA8 body frame below `body_top_px` straight into the window's cached surface,
     /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window matching `state` is
     /// unobstructed, skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
+    /// The scene keeps the older picture, see [`Self::wants_picture`].
     #[allow(clippy::too_many_arguments)]
     pub fn fast_blit_window_body_by_state(
         &mut self,
@@ -1895,6 +1935,7 @@ impl CranposeHost {
         cached.corners.line(&mut cached.rgba, cw, ch, body_top_px..ch, line);
         cached.corners.cut(&mut cached.rgba, cw, ch);
         cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
+        cached.copied_from = Some(body_top_px);
 
         // When the RTX GPU compositor is active, present through its atomic 3-slot swapchain
         // instead of bypassing directly to BAR1 so capture leases & visible_seq stay consistent!
@@ -1938,6 +1979,23 @@ impl CranposeHost {
             hw_fb.draw_cursor(cur_x, cur_y);
         }
         true
+    }
+
+    fn cached_surface(&mut self, state: cranpose::WindowState) -> Option<&mut CachedSurface> {
+        let id = self.router.windows.iter().find(|w| w.window.state() == Some(state))?.id;
+        self.window_surfaces.iter_mut().find(|(window, _)| *window == id).map(|(_, cached)| cached)
+    }
+
+    /// The desktop must draw the picture of a program again, and its scene has an older one.
+    pub fn wants_picture(&mut self, state: cranpose::WindowState) -> bool {
+        self.cached_surface(state).is_some_and(|cached| cached.wants_picture)
+    }
+
+    /// The next frame gets the newest picture of a program through the scene.
+    pub fn use_scene(&mut self, state: cranpose::WindowState) {
+        if let Some(cached) = self.cached_surface(state) {
+            cached.use_scene();
+        }
     }
 
     pub fn window_count(&self) -> usize {
@@ -2237,7 +2295,10 @@ impl CranposeHost {
             let (cx, cy) = win.content_origin();
             let cx_px = libm::roundf(cx * scale) as i32;
             let cy_px = libm::roundf(cy * scale) as i32;
-            if resized {
+            let moved = (resized || w_dirty.is_some())
+                && win.shadow
+                && cached.find_edge(win.transparent);
+            if resized || moved {
                 if let Some(cur) = cur_dmg {
                     damage = union_rect(damage, cur);
                 }
@@ -2322,8 +2383,8 @@ struct GpuShadows {
 
 struct GpuShadow {
     window: NodeId,
-    /// Width, height and corner radius of the window.
-    shape: (u32, u32, u32),
+    /// Place of the picture inside the window and corner radius.
+    shape: ((i32, i32, i32, i32), u32),
     bands: [edge::ShadowBand; 4],
     rev: u64,
 }
@@ -2336,13 +2397,15 @@ impl GpuShadows {
             let Some((_, surface)) = surfaces.iter().find(|(id, _)| *id == win.id) else {
                 continue;
             };
-            let shape = (surface.width, surface.height, surface.corners.radius());
+            let shape = (surface.seen, surface.corners.radius());
             let old = self.items.iter().position(|item| item.window == win.id);
             if old.is_some_and(|i| self.items[i].shape == shape) {
                 continue;
             }
             self.drawn += 1;
-            let bands = edge::shadow_bands(shape.0, shape.1, shape.2, scale);
+            let ((left, top, right, bottom), corner) = shape;
+            let size = ((right - left) as u32, (bottom - top) as u32);
+            let bands = edge::shadow_bands(size.0, size.1, corner, scale);
             let item = GpuShadow { window: win.id, shape, bands, rev: self.drawn };
             match old {
                 Some(i) => self.items[i] = item,
@@ -2364,7 +2427,8 @@ impl GpuShadows {
             return;
         };
         let (x, y) = win.content_origin();
-        let (x, y) = (libm::roundf(x * scale) as i32, libm::roundf(y * scale) as i32);
+        let (left, top, ..) = item.shape.0;
+        let (x, y) = (libm::roundf(x * scale) as i32 + left, libm::roundf(y * scale) as i32 + top);
         for (part, band) in item.bands.iter().enumerate() {
             let id = SHADOW_LAYER | win.native_host_id.0 << 2 | part as u64;
             layers.push(crate::gpu_compositor::DesktopLayerInput {

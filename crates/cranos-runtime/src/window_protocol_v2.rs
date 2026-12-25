@@ -35,6 +35,9 @@ pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u3
     let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
     (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
 }
+/// The display program asks each program if it still answers. See [`crate::silence`]. One window stands
+/// for the whole guest.
+pub const PING: u16 = 14;
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -493,27 +496,42 @@ pub struct FrameV2 {
     pub pixels: Vec<u8>,
 }
 
+/// The visible part of a frame. The size counts pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CroppedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 impl FrameV2 {
     /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
-    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin.
-    pub fn crop_visible_geometry(&self) -> Option<Vec<u8>> {
-        if self.logical_buffer_w != self.raster_w || self.logical_buffer_h != self.raster_h {
-            return None;
-        }
+    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin. The geometry is in
+    /// points. A program can draw more pixels than points for a large screen, so the picture has its
+    /// own size in pixels.
+    pub fn crop_visible_geometry(&self) -> Option<CroppedFrame> {
+        let pixels_of = |points: u32, raster: u32, logical: u32| {
+            ((u64::from(points) * u64::from(raster) * 2 + u64::from(logical)) / (u64::from(logical) * 2)) as u32
+        };
+        let across = |points| pixels_of(points, self.raster_w, self.logical_buffer_w).min(self.raster_w);
+        let down = |points| pixels_of(points, self.raster_h, self.logical_buffer_h).min(self.raster_h);
+        let (left, top) = (across(self.geom_x), down(self.geom_y));
+        let width = across(self.geom_x + self.geom_w).checked_sub(left).filter(|&w| w > 0)?;
+        let height = down(self.geom_y + self.geom_h).checked_sub(top).filter(|&h| h > 0)?;
         let expected = (self.raster_w as usize)
             .checked_mul(self.raster_h as usize)?
             .checked_mul(4)?;
         if self.pixels.len() != expected {
             return None;
         }
-        let dst_row = (self.geom_w as usize).checked_mul(4)?;
+        let dst_row = (width as usize).checked_mul(4)?;
         let src_row = (self.raster_w as usize).checked_mul(4)?;
-        let mut out = Vec::with_capacity(dst_row.checked_mul(self.geom_h as usize)?);
-        for row in 0..self.geom_h as usize {
-            let sy = (self.geom_y as usize + row) * src_row + (self.geom_x as usize) * 4;
-            out.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+        let mut pixels = Vec::with_capacity(dst_row.checked_mul(height as usize)?);
+        for row in 0..height as usize {
+            let sy = (top as usize + row) * src_row + (left as usize) * 4;
+            pixels.extend_from_slice(&self.pixels[sy..sy + dst_row]);
         }
-        Some(out)
+        Some(CroppedFrame { width, height, pixels })
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -677,6 +695,8 @@ pub struct MappedSurfaceV2 {
     pub local_win_id: u32,
     pub parent_host_id: Option<HostWindowId>,
     pub launch_id: u32,
+    /// The window came back with its guest, and the person opened another program of the guest.
+    pub is_behind: bool,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
     pub has_frame: bool,
@@ -788,6 +808,8 @@ pub struct WindowSurfaceTableV2 {
     /// Number of the last size request. All windows share the numbers, so a picture cannot answer
     /// the request of another window.
     size_request: u32,
+    /// See [`Self::comes_first`].
+    first: Option<u32>,
     pub dropped_events: u64,
     pub rejected_presents: u64,
 }
@@ -802,9 +824,17 @@ impl WindowSurfaceTableV2 {
             poll_queue: VecDeque::new(),
             // The numbers wrap around during the first long drag, so each test passes this place.
             size_request: u32::MAX - 8,
+            first: None,
             dropped_events: 0,
             rejected_presents: 0,
         }
+    }
+
+    /// The guest continues from its memory, because the person opened the program of this launch. The guest
+    /// shows all its windows again before its next poll, in their old order. Those of the other programs
+    /// are behind.
+    pub fn comes_first(&mut self, launch: u32) {
+        self.first = Some(launch);
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -881,6 +911,7 @@ impl WindowSurfaceTableV2 {
                     local_win_id: meta.local_win_id,
                     parent_host_id,
                     launch_id: meta.launch_id,
+                    is_behind: self.first.is_some_and(|first| first != meta.launch_id),
                     kind: meta.decoded_kind(),
                     modal_scope,
                     has_frame: (meta.flags & META_FLAG_HAS_FRAME) != 0,
@@ -1232,6 +1263,9 @@ impl WindowSurfaceTableV2 {
 
     /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).
     pub fn poll_event(&mut self) -> PollEventV2 {
+        if !self.windows.is_empty() {
+            self.first = None;
+        }
         self.poll_queue.pop_front().unwrap_or(PollEventV2::EMPTY)
     }
 
@@ -1241,6 +1275,7 @@ impl WindowSurfaceTableV2 {
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
                 | PLACE
+                | PING
         )
     }
 

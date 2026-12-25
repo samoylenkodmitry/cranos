@@ -17,24 +17,27 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use cranos_llm::quant::{SimdCaps, dequantize_row, f32_to_f16_slice};
 use cranos_llm::{
     GgmlType, ParallelRunner, Qwen4ExpModel, Qwen4ExpState, Qwen4GroupedMoeScratch, Qwen4Mat,
     Qwen4Mixer, Qwen4MoeScratch,
 };
+use cranos_runtime::vram_layout::{
+    CacheLimit, SHARED_CACHE_HEADROOM_MIB, shared_cache_limit_mib,
+};
 
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
-use crate::nvgpu::flush_dma_pub;
-use crate::nvgpu_dflash2::NvGpuDFlash2;
+use crate::nvgpu_card::GpuSysBuf;
+use crate::nvgpu_dflash2::{DFlash2DiskLoader, DFlash2UploadJob, NvGpuDFlash2};
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
+use crate::nvgpu_llm::UploadStep;
 use crate::nvgpu_qwen4_b_kernels as qkb;
-use crate::nvgpu_qwen4_cache::ExpertVramCache;
+use crate::nvgpu_qwen4_cache::{ExpertCacheBuildJob, ExpertVramCache};
 use crate::nvgpu_qwen4_v2_kernels as qk2;
 
 pub(crate) const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0
@@ -223,7 +226,31 @@ pub fn set_config(u: Qwen4ConfigUpdate) {
             CFG_MAX_INFLIGHT_CE.load(Ordering::Relaxed),
         );
         if u.cache_mib.is_some() {
-            g.cache.set_limit(CFG_CACHE_MIB.load(Ordering::Relaxed) as u64);
+            let manual_mib = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+            let manual_opt = (manual_mib > 0).then_some(manual_mib);
+            if nvgpu_exec::with_compute(|st| {
+                let limit = if st.is_shared_card() {
+                    let vc = crate::gpu_bridge::active_venus_client_count();
+                    g.last_venus_clients = vc;
+                    LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+                    CacheLimit::MaxMib(shared_cache_limit_mib(
+                        st.vram_total_mib(),
+                        vc,
+                        g.base_vram_mib,
+                        SHARED_CACHE_HEADROOM_MIB,
+                        manual_opt,
+                    ))
+                } else {
+                    CacheLimit::from_config_mib(manual_mib)
+                };
+                g.cache.set_limit_reclaim(st, limit);
+                g.vram_used_mib = st.vram_used_mib();
+                Ok(())
+            })
+            .is_err()
+            {
+                g.cache.set_limit(CacheLimit::from_config_mib(manual_mib));
+            }
         }
     }
 }
@@ -341,53 +368,109 @@ struct Q4Kernels {
 }
 
 impl Q4Kernels {
-    fn upload(st: &mut ComputeState) -> Result<Self, String> {
-        Ok(Self {
-            init_hc_b: st.upload_kernel_blob(&qkb::K_Q4_INIT_HC_B)?,
-            hc_norm_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_NORM_QUANT_B)?,
-            hc_lo_silu_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_LO_SILU_QUANT_B)?,
-            hc_pre_mix_q_b: st.upload_kernel_blob(&qkb::K_Q4_HC_PRE_MIX_QUANT_B)?,
-            hc_combine_b: st.upload_kernel_blob(&qkb::K_Q4_HC_COMBINE_B)?,
-            hc_combine_nq_b: st.upload_kernel_blob(&qkb::K_Q4_HC_COMBINE_NORM_QUANT_B)?,
-            ple_conv_b: st.upload_kernel_blob(&qkb::K_Q4_PLE_GATE_CONV_ADD_B)?,
-            gdn_conv_b: st.upload_kernel_blob(&qkb::K_Q4_GDN_CONV_SILU_B)?,
-            gdn_step_b: st.upload_kernel_blob(&qk2::K_Q4_GDN_STEP_B)?,
-            qsa_norm_rope_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_NORM_ROPE_KV_B)?,
-            qsa_attn_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_B)?,
-            qsa_attn_sk_part: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_SK_PART)?,
-            qsa_attn_sk_reduce: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_SK_REDUCE)?,
-            idx_pool_upd_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_POOL_UPDATE_B)?,
-            idx_score_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_SCORE_POOLS_B)?,
-            idx_top_b: st.upload_kernel_blob(&qkb::K_Q4_IDX_TOP_POOLS_B)?,
-            router_top8_b: st.upload_kernel_blob(&qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B)?,
-            argmax_b: st.upload_kernel_blob(&qkb::K_Q4_ARGMAX_F32_B)?,
-            rmsnorm_q_b: st.upload_kernel_blob(&qkb::K_Q4_RMSNORM_QUANT_B)?,
-            repack_q4: st.upload_kernel_blob(&qk2::K_REPACK_Q8_0_TO_Q4_0)?,
-            quant_q8_rows: st.upload_kernel_blob(&qk2::K_Q4_QUANT_Q8_0_ROWS)?,
+    const BLOBS: [&'static NvKernelBlob; 41] = [
+        &qkb::K_Q4_INIT_HC_B,
+        &qkb::K_Q4_HC_NORM_QUANT_B,
+        &qkb::K_Q4_HC_LO_SILU_QUANT_B,
+        &qkb::K_Q4_HC_PRE_MIX_QUANT_B,
+        &qkb::K_Q4_HC_COMBINE_B,
+        &qkb::K_Q4_HC_COMBINE_NORM_QUANT_B,
+        &qkb::K_Q4_PLE_GATE_CONV_ADD_B,
+        &qkb::K_Q4_GDN_CONV_SILU_B,
+        &qk2::K_Q4_GDN_STEP_B,
+        &qkb::K_Q4_QSA_NORM_ROPE_KV_B,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_B,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_SK_PART,
+        &qkb::K_Q4_QSA_ATTN_F16_HD256_SK_REDUCE,
+        &qkb::K_Q4_IDX_POOL_UPDATE_B,
+        &qkb::K_Q4_IDX_SCORE_POOLS_B,
+        &qkb::K_Q4_IDX_TOP_POOLS_B,
+        &qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B,
+        &qkb::K_Q4_ARGMAX_F32_B,
+        &qkb::K_Q4_RMSNORM_QUANT_B,
+        &qk2::K_REPACK_Q8_0_TO_Q4_0,
+        &qk2::K_Q4_QUANT_Q8_0_ROWS,
+        &qk2::K_MATMUL_Q8_0_DP4A_B,
+        &qk2::K_MATMUL_Q4_0_DP4A_B,
+        &qk2::K_MATMUL_Q4_0_DP4A_B_16R,
+        &qk2::K_MATMUL_Q4_0_DP4A_B_8R,
+        &qk2::K_MATMUL_BF16_B,
+        &qk2::K_MATMUL_BF16_B_SK4,
+        &qk2::K_MOE_Q4_K_GU_SLOT,
+        &qk2::K_MOE_Q4_K_DN_SLOT,
+        &qk2::K_MOE_Q5_K_GU_SLOT,
+        &qk2::K_MOE_Q5_K_DN_SLOT,
+        &qk2::K_MOE_Q2_K_GU_SLOT,
+        &qk2::K_MOE_Q2_K_DN_SLOT,
+        &qk2::K_MOE_Q6_K_GU_SLOT,
+        &qk2::K_MOE_Q6_K_DN_SLOT,
+        &qk2::K_MOE_Q8_0_RAW_GU_SLOT,
+        &qk2::K_MOE_Q8_0_RAW_DN_SLOT,
+        &qk2::K_MOE_IQ4_XS_GU_SLOT,
+        &qk2::K_MOE_IQ4_XS_DN_SLOT,
+        &qk2::K_Q4_SILU_MUL_QUANT_SLOT,
+        &qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT,
+    ];
+
+    fn from_addrs(v: &[u64], f32_add_b: u64) -> Self {
+        Self {
+            init_hc_b: v[0],
+            hc_norm_q_b: v[1],
+            hc_lo_silu_q_b: v[2],
+            hc_pre_mix_q_b: v[3],
+            hc_combine_b: v[4],
+            hc_combine_nq_b: v[5],
+            ple_conv_b: v[6],
+            gdn_conv_b: v[7],
+            gdn_step_b: v[8],
+            qsa_norm_rope_b: v[9],
+            qsa_attn_b: v[10],
+            qsa_attn_sk_part: v[11],
+            qsa_attn_sk_reduce: v[12],
+            idx_pool_upd_b: v[13],
+            idx_score_b: v[14],
+            idx_top_b: v[15],
+            router_top8_b: v[16],
+            argmax_b: v[17],
+            rmsnorm_q_b: v[18],
+            repack_q4: v[19],
+            quant_q8_rows: v[20],
             mm: DenseMmKernels {
-                mm_q8_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q8_0_DP4A_B)?,
-                mm_q4_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B)?,
-                mm_q4_16r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_16R)?,
-                mm_q4_8r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_8R)?,
+                mm_q8_b: v[21],
+                mm_q4_b: v[22],
+                mm_q4_16r: v[23],
+                mm_q4_8r: v[24],
             },
-            mm_bf16_b: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B)?,
-            mm_bf16_b_sk4: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B_SK4)?,
-            moe_q4k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_GU_SLOT)?,
-            moe_q4k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_DN_SLOT)?,
-            moe_q5k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q5_K_GU_SLOT)?,
-            moe_q5k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q5_K_DN_SLOT)?,
-            moe_q2k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q2_K_GU_SLOT)?,
-            moe_q2k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q2_K_DN_SLOT)?,
-            moe_q6k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q6_K_GU_SLOT)?,
-            moe_q6k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q6_K_DN_SLOT)?,
-            moe_q8raw_gu: st.upload_kernel_blob(&qk2::K_MOE_Q8_0_RAW_GU_SLOT)?,
-            moe_q8raw_dn: st.upload_kernel_blob(&qk2::K_MOE_Q8_0_RAW_DN_SLOT)?,
-            moe_iq4xs_gu: st.upload_kernel_blob(&qk2::K_MOE_IQ4_XS_GU_SLOT)?,
-            moe_iq4xs_dn: st.upload_kernel_blob(&qk2::K_MOE_IQ4_XS_DN_SLOT)?,
-            silu_mul_q_slot: st.upload_kernel_blob(&qk2::K_Q4_SILU_MUL_QUANT_SLOT)?,
-            swiglu_ilv_q: st.upload_kernel_blob(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT)?,
-            f32_add_b: st.upload_kernel_blob(&qk2::K_Q4_F32_ADD_B)?,
-        })
+            mm_bf16_b: v[25],
+            mm_bf16_b_sk4: v[26],
+            moe_q4k_gu: v[27],
+            moe_q4k_dn: v[28],
+            moe_q5k_gu: v[29],
+            moe_q5k_dn: v[30],
+            moe_q2k_gu: v[31],
+            moe_q2k_dn: v[32],
+            moe_q6k_gu: v[33],
+            moe_q6k_dn: v[34],
+            moe_q8raw_gu: v[35],
+            moe_q8raw_dn: v[36],
+            moe_iq4xs_gu: v[37],
+            moe_iq4xs_dn: v[38],
+            silu_mul_q_slot: v[39],
+            swiglu_ilv_q: v[40],
+            f32_add_b,
+        }
+    }
+
+    fn upload_step(st: &mut ComputeState, addrs: &mut Vec<u64>, deadline: u64) -> Result<Option<Self>, String> {
+        while addrs.len() < Self::BLOBS.len() {
+            let va = st.upload_kernel_blob(Self::BLOBS[addrs.len()])?;
+            addrs.push(va);
+            if cpu::now_nanos() >= deadline {
+                return Ok(None);
+            }
+        }
+        let f32_add_b = st.upload_kernel_blob(&qk2::K_Q4_F32_ADD_B)?;
+        Ok(Some(Self::from_addrs(addrs, f32_add_b)))
     }
 
     fn moe_gu(&self, ty: GgmlType, ncols: u32) -> (&'static NvKernelBlob, u64, u32, u32) {
@@ -423,14 +506,12 @@ pub(crate) struct VramSlab {
 }
 
 impl VramSlab {
-    pub(crate) fn new(st: &mut ComputeState, bytes: u64) -> Result<Self, String> {
-        let sz = (bytes + (2 << 20) - 1) & !((2 << 20) - 1);
-        let (base, _) = st.alloc_vram_mapped(sz, 2 << 20)?;
-        Ok(Self {
+    pub(crate) fn from_base(base: u64, size: u64) -> Self {
+        Self {
             base,
             cur: base,
-            end: base + sz,
-        })
+            end: base + size,
+        }
     }
 
     pub(crate) fn alloc(&mut self, bytes: u64, align: u64) -> Result<u64, String> {
@@ -544,6 +625,9 @@ pub(crate) struct UploadStage {
     q8_ds_va: u64,
     chunk_blocks: usize,
     repack_q4_prog: u64,
+    arena_pa: u64,
+    arena_cap: u64,
+    arena_gpu_va: u64,
     row_f32: Vec<f32>,
     q8_buf: Vec<u8>,
 }
@@ -561,7 +645,16 @@ fn repack_raw_q8_chunk(
     if take == 0 {
         return Ok(());
     }
-    st.upload_bytes_to_vram(stg.raw_va, raw_q8)?;
+    let slice_pa = raw_q8.as_ptr() as u64;
+    if stg.arena_gpu_va != 0
+        && slice_pa >= stg.arena_pa
+        && slice_pa.saturating_add(raw_q8.len() as u64) <= stg.arena_pa.saturating_add(stg.arena_cap)
+    {
+        let src_va = stg.arena_gpu_va + (slice_pa - stg.arena_pa);
+        st.dma_copy_sync(stg.raw_va, src_va, raw_q8.len())?;
+    } else {
+        st.upload_bytes_to_vram(stg.raw_va, raw_q8)?;
+    }
     let prog_q8 = st.kernels.repack_q8_0;
     if !want_q4 {
         let mut p = [0u8; 28];
@@ -606,6 +699,121 @@ fn repack_raw_q8_chunk(
     Ok(())
 }
 
+fn upload_dense_mat_slice(
+    st: &mut ComputeState,
+    mat: Qwen4Mat<'_>,
+    use_q4: bool,
+    qs: u64,
+    ds: u64,
+    base_blk: usize,
+    row_start: usize,
+    row_count: usize,
+    stg: &mut UploadStage,
+) -> Result<(), String> {
+    let blks_per_row = mat.cols / 32;
+    let row_end = (row_start + row_count).min(mat.rows);
+    let r_take = row_end.saturating_sub(row_start);
+    if r_take == 0 {
+        return Ok(());
+    }
+    let chunk_cap = if use_q4 {
+        stg.chunk_blocks & !3
+    } else {
+        stg.chunk_blocks
+    };
+    if mat.ty == GgmlType::Q8_0 {
+        let start_blk = row_start * blks_per_row;
+        let total = r_take * blks_per_row;
+        let mut done = 0usize;
+        while done < total {
+            let take = (total - done).min(chunk_cap);
+            let b0 = start_blk + done;
+            repack_raw_q8_chunk(
+                st,
+                stg,
+                &mat.data[b0 * 34..(b0 + take) * 34],
+                qs,
+                ds,
+                base_blk + b0,
+                use_q4,
+            )?;
+            done += take;
+        }
+        return Ok(());
+    }
+    let row_bytes = mat.data.len() / mat.rows.max(1);
+    stg.row_f32.resize(mat.cols, 0.0);
+    let rows_per_chunk = (chunk_cap / blks_per_row).max(1).min(r_take);
+    let need_buf = rows_per_chunk * blks_per_row * 34;
+    if stg.q8_buf.len() < need_buf {
+        stg.q8_buf.resize(need_buf, 0);
+    }
+    let caps = SimdCaps::detect();
+    let mut d_vals = vec![0.0f32; blks_per_row];
+    let mut d_f16 = vec![0u16; blks_per_row];
+    let mut cur = row_start;
+    while cur < row_end {
+        let take_rows = (row_end - cur).min(rows_per_chunk);
+        for ri in 0..take_rows {
+            let r = cur + ri;
+            dequantize_row(
+                mat.ty,
+                &mat.data[r * row_bytes..(r + 1) * row_bytes],
+                &mut stg.row_f32,
+            );
+            for b in 0..blks_per_row {
+                let s = &stg.row_f32[b * 32..b * 32 + 32];
+                let mut amax = 0.0f32;
+                for &v in s {
+                    let a = v.abs();
+                    if a > amax {
+                        amax = a;
+                    }
+                }
+                d_vals[b] = amax / 127.0;
+            }
+            f32_to_f16_slice(&d_vals, &mut d_f16, caps);
+            for b in 0..blks_per_row {
+                let off = (ri * blks_per_row + b) * 34;
+                stg.q8_buf[off..off + 2].copy_from_slice(&d_f16[b].to_le_bytes());
+                let inv = if d_vals[b] > 0.0 { 1.0 / d_vals[b] } else { 0.0 };
+                let s = &stg.row_f32[b * 32..b * 32 + 32];
+                for i in 0..32 {
+                    stg.q8_buf[off + 2 + i] = round_f32_to_i8(s[i] * inv) as u8;
+                }
+            }
+        }
+        let chunk_bytes = take_rows * blks_per_row * 34;
+        repack_raw_q8_chunk(
+            st,
+            stg,
+            &stg.q8_buf[..chunk_bytes],
+            qs,
+            ds,
+            base_blk + cur * blks_per_row,
+            use_q4,
+        )?;
+        cur += take_rows;
+    }
+    Ok(())
+}
+
+fn alloc_dense_mat(
+    slab: &mut VramSlab,
+    mat: Qwen4Mat<'_>,
+    want_q4: bool,
+) -> Result<DenseMat, String> {
+    if (mat.cols % 32) != 0 {
+        return Err(format!("dense mat cols {} not multiple of 32", mat.cols));
+    }
+    let use_q4 = want_q4 && (mat.cols % 128) == 0;
+    let total = mat.rows * (mat.cols / 32);
+    let qs_stride = if use_q4 { 16u64 } else { 32u64 };
+    let qs = slab.alloc((total as u64) * qs_stride, 256)?;
+    let ds = slab.alloc((total as u64) * 2, 256)?;
+    Ok(DenseMat { qs, ds, is_q4: use_q4 })
+}
+
 fn upload_dense_mat_into(
     st: &mut ComputeState,
     mat: Qwen4Mat<'_>,
@@ -615,14 +823,8 @@ fn upload_dense_mat_into(
     base_blk: usize,
     stg: &mut UploadStage,
 ) -> Result<(), String> {
-    let blks_per_row = mat.cols / 32;
-    let total = mat.rows * blks_per_row;
-    let chunk_cap = if use_q4 {
-        stg.chunk_blocks & !3
-    } else {
-        stg.chunk_blocks
-    };
     if mat.ty == GgmlType::Q8_0 {
+        let total = mat.rows * (mat.cols / 32);
         if mat.data.len() != total * 34 {
             return Err(format!(
                 "invalid Q8_0 len {} for {}x{}",
@@ -631,77 +833,8 @@ fn upload_dense_mat_into(
                 mat.cols
             ));
         }
-        let mut done = 0usize;
-        while done < total {
-            let take = (total - done).min(chunk_cap);
-            repack_raw_q8_chunk(
-                st,
-                stg,
-                &mat.data[done * 34..(done + take) * 34],
-                qs,
-                ds,
-                base_blk + done,
-                use_q4,
-            )?;
-            done += take;
-        }
-    } else {
-        let row_bytes = mat.data.len() / mat.rows.max(1);
-        stg.row_f32.resize(mat.cols, 0.0);
-        let rows_per_chunk = (chunk_cap / blks_per_row).max(1).min(mat.rows);
-        let need_buf = rows_per_chunk * blks_per_row * 34;
-        if stg.q8_buf.len() < need_buf {
-            stg.q8_buf.resize(need_buf, 0);
-        }
-        let caps = SimdCaps::detect();
-        let mut r_done = 0usize;
-        let mut d_vals = vec![0.0f32; blks_per_row];
-        let mut d_f16 = vec![0u16; blks_per_row];
-        while r_done < mat.rows {
-            let r_take = (mat.rows - r_done).min(rows_per_chunk);
-            for ri in 0..r_take {
-                let r = r_done + ri;
-                dequantize_row(
-                    mat.ty,
-                    &mat.data[r * row_bytes..(r + 1) * row_bytes],
-                    &mut stg.row_f32,
-                );
-                for b in 0..blks_per_row {
-                    let s = &stg.row_f32[b * 32..b * 32 + 32];
-                    let mut amax = 0.0f32;
-                    for &v in s {
-                        let a = v.abs();
-                        if a > amax {
-                            amax = a;
-                        }
-                    }
-                    d_vals[b] = amax / 127.0;
-                }
-                f32_to_f16_slice(&d_vals, &mut d_f16, caps);
-                for b in 0..blks_per_row {
-                    let off = (ri * blks_per_row + b) * 34;
-                    stg.q8_buf[off..off + 2].copy_from_slice(&d_f16[b].to_le_bytes());
-                    let inv = if d_vals[b] > 0.0 { 1.0 / d_vals[b] } else { 0.0 };
-                    let s = &stg.row_f32[b * 32..b * 32 + 32];
-                    for i in 0..32 {
-                        stg.q8_buf[off + 2 + i] = round_f32_to_i8(s[i] * inv) as u8;
-                    }
-                }
-            }
-            let chunk_bytes = r_take * blks_per_row * 34;
-            repack_raw_q8_chunk(
-                st,
-                stg,
-                &stg.q8_buf[..chunk_bytes],
-                qs,
-                ds,
-                base_blk + r_done * blks_per_row,
-                use_q4,
-            )?;
-            r_done += r_take;
-        }
     }
-    Ok(())
+    upload_dense_mat_slice(st, mat, use_q4, qs, ds, base_blk, 0, mat.rows, stg)
 }
 
 pub(crate) fn upload_dense_group(
@@ -750,33 +883,35 @@ pub(crate) fn upload_dense_mat(
 
 pub(crate) struct ChainBuilder {
     pub(crate) base_va: u64,
-    pub(crate) base_pa: u64,
+    pub(crate) sys: GpuSysBuf,
     pub(crate) count: usize,
     pub(crate) cap: usize,
     pub(crate) chain_open: bool,
     ts_base_va: u64,
     ts_tag_base: u32,
     names: Vec<&'static str>,
+    err: Option<String>,
 }
 
 impl ChainBuilder {
-    pub(crate) fn new(base_va: u64, base_pa: u64, cap: usize) -> Self {
+    pub(crate) fn new(base_va: u64, sys: GpuSysBuf, cap: usize) -> Self {
         Self {
             base_va,
-            base_pa,
+            sys,
             count: 0,
             cap,
             chain_open: false,
             ts_base_va: 0,
             ts_tag_base: 0,
             names: Vec::new(),
+            err: None,
         }
     }
 
-    fn with_prof(base_va: u64, base_pa: u64, cap: usize, ts_base_va: u64, ts_tag_base: u32) -> Self {
+    fn with_prof(base_va: u64, sys: GpuSysBuf, cap: usize, ts_base_va: u64, ts_tag_base: u32) -> Self {
         Self {
             base_va,
-            base_pa,
+            sys,
             count: 0,
             cap,
             chain_open: false,
@@ -787,6 +922,15 @@ impl ChainBuilder {
             } else {
                 Vec::new()
             },
+            err: None,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if let Some(ref e) = self.err {
+            Err(e.clone())
+        } else {
+            Ok(())
         }
     }
 
@@ -816,14 +960,19 @@ impl ChainBuilder {
             );
             self.names.push(kern.name);
         }
-        let pa = self.base_pa + off as u64;
-        unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), pa as *mut u8, 256);
-            core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (pa + 256) as *mut u8, 512);
+        if self.err.is_none()
+            && let Err(e) = self
+                .sys
+                .write_bytes(off, &qmd.bytes)
+                .and_then(|()| self.sys.write_bytes(off + 256, &cbuf))
+        {
+            self.err = Some(e);
         }
-        if self.chain_open && idx > 0 {
-            let prev_pa = self.base_pa + ((idx - 1) * SLOT_STRIDE) as u64;
-            patch_qmd_raw(prev_pa, |q| q.set_dependent(qmd_va));
+        if self.chain_open && idx > 0 && self.err.is_none() {
+            let prev_off = (idx - 1) * SLOT_STRIDE;
+            if let Err(e) = self.sys.patch_qmd(prev_off, |q| q.set_dependent(qmd_va)) {
+                self.err = Some(e);
+            }
         }
         self.chain_open = true;
         idx
@@ -841,23 +990,9 @@ impl ChainBuilder {
 }
 
 #[inline]
-pub(crate) fn patch_qmd_raw(pa: u64, f: impl FnOnce(&mut QmdV203)) {
-    let mut q = QmdV203::zeroed();
-    unsafe {
-        core::ptr::copy_nonoverlapping(pa as *const u8, q.bytes.as_mut_ptr(), 256);
-    }
-    f(&mut q);
-    unsafe {
-        core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), pa as *mut u8, 256);
-    }
-}
-
-#[inline]
-fn set_slot_grid_x(pa: u64, gx: u32) {
-    patch_qmd_raw(pa, |q| q.set_grid_x(gx));
-    unsafe {
-        write_volatile((pa + CBUF_GRID_X_OFF as u64) as *mut u32, gx);
-    }
+fn set_slot_grid_x(buf: &GpuSysBuf, off: usize, gx: u32) -> Result<(), String> {
+    buf.patch_qmd(off, |q| q.set_grid_x(gx))?;
+    buf.write_u32(off + CBUF_GRID_X_OFF, gx)
 }
 
 #[derive(Clone, Copy)]
@@ -1174,6 +1309,8 @@ struct NvGpuQwen4 {
     idx_kpool: usize,
     rms_eps: f32,
     upload_ms: u64,
+    base_vram_mib: u64,
+    last_venus_clients: usize,
     vram_used_mib: u64,
     q4k: Q4Kernels,
     sem_va: u64,
@@ -1196,15 +1333,13 @@ struct NvGpuQwen4 {
     graph_lru_tick: u64,
     graphs: Vec<CachedGraph>,
     // Optional 4-word RELEASE1 hardware GPU nanosecond timestamp buffer (24 KiB host RAM, zero overhead when off).
-    ts_sys_va: u64,
-    ts_sys_pa: u64,
+    ts_sys: GpuSysBuf,
     ts_cap: usize,
     qmd_prof_batches: u64,
     qmd_prof_tokens: u64,
     qmd_prof_stats: Vec<(&'static str, u64, u64)>,
     // Small 72-QMD selective state commit pipeline (`commit_batch(k_acc)`), cached after first build.
-    commit_sys_va: u64,
-    commit_sys_pa: u64,
+    commit_sys: GpuSysBuf,
     commit_vram_va: u64,
     commit_cap: usize,
     commit_built: bool,
@@ -1212,20 +1347,15 @@ struct NvGpuQwen4 {
     commit_ple_hpos_off: Option<usize>,
     commit_ku_offs: Vec<usize>,
     commit_qsa_offs: Vec<usize>,
-    // Coherent sysmem handoff PAs.
-    emb_sys_pa: u64,
-    ple_sys_pa: u64,
-    cur_sys_pa: u64,
-    moe_out_sys_pa: u64,
-    top_idx_sys_pa: u64,
-    top_w_sys_pa: u64,
-    argmax_sys_pa: u64,
-    exp_desc_sys_pa: u64,
-    slot_g_sys_pa: u64,
-    slot_u_sys_pa: u64,
-    slot_d_sys_pa: u64,
-    slot_mask_sys_pa: u64,
-    slot_tokw_sys_pa: u64,
+    // Coherent sysmem handoff buffers.
+    emb_sys: GpuSysBuf,
+    ple_sys: GpuSysBuf,
+    cur_sys: GpuSysBuf,
+    moe_out_sys: GpuSysBuf,
+    top_idx_sys: GpuSysBuf,
+    top_w_sys: GpuSysBuf,
+    argmax_sys: GpuSysBuf,
+    exp_desc_sys: GpuSysBuf,
     // Reusable CPU scratch (zero per-token alloc!).
     patch_copies: Vec<(u64, u64, usize)>,
     moe_scratch: Qwen4MoeScratch,
@@ -1235,7 +1365,60 @@ struct NvGpuQwen4 {
 }
 
 static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static LAST_RECONCILED_VENUS_CLIENTS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static mut ACTIVE_Q4: Option<NvGpuQwen4> = None;
+
+fn apply_shared_vram_budget(g: &mut NvGpuQwen4, st: &mut ComputeState, vc: usize) {
+    let manual_mib = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
+    let cap = shared_cache_limit_mib(
+        st.vram_total_mib(),
+        vc,
+        g.base_vram_mib,
+        SHARED_CACHE_HEADROOM_MIB,
+        (manual_mib > 0).then_some(manual_mib),
+    );
+    g.cache.set_limit_reclaim(st, CacheLimit::MaxMib(cap));
+    g.last_venus_clients = vc;
+    g.vram_used_mib = st.vram_used_mib();
+    LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+    kprintln!(
+        "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
+        vc,
+        st.vram_budget_mib(),
+        g.cache.stats.total_slots,
+        g.cache.stats.total_mib,
+        g.vram_used_mib,
+        st.vram_free_mib()
+    );
+}
+
+/// Adjusts shared-card expert cache slabs whenever the number of open Venus clients changes,
+/// freeing 256 MiB slabs via `CardGive` when apps open and reclaiming solo VRAM when apps close.
+pub fn reconcile_shared_vram_budget() {
+    if !ACTIVE_FLAG.load(Ordering::Acquire) {
+        return;
+    }
+    let vc = crate::gpu_bridge::active_venus_client_count();
+    if vc == LAST_RECONCILED_VENUS_CLIENTS.load(Ordering::Relaxed) {
+        return;
+    }
+    if !nvgpu_exec::is_shared_compute_ready() {
+        return;
+    }
+    let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
+        return;
+    };
+    if vc == g.last_venus_clients {
+        LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+        return;
+    }
+    let _ = nvgpu_exec::with_compute(|st| {
+        if st.is_shared_card() {
+            apply_shared_vram_budget(g, st, vc);
+        }
+        Ok(())
+    });
+}
 
 impl NvGpuQwen4 {
     fn dflash_ready(&self) -> bool {
@@ -1435,6 +1618,7 @@ pub fn status_line() -> String {
 
 pub fn unload_active() {
     ACTIVE_FLAG.store(false, Ordering::Release);
+    LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
     let mut old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
     if let Some(ref mut g) = old {
         let _ = nvgpu_exec::with_compute(|st| {
@@ -1443,6 +1627,17 @@ pub fn unload_active() {
             Ok(())
         });
         kprintln!("[nvgpu-qwen4] unloaded hybrid GPU weights and reclaimed VRAM");
+    }
+}
+
+/// Detaches any active hybrid Qwen4 handle without issuing blocking arena-reset RPCs so the
+/// upcoming upload job's non-blocking `ResetArena` step reclaims old slabs while keeping any
+/// freshly mapped shared `ReadWindow`.
+pub(crate) fn clear_active_for_reupload() {
+    ACTIVE_FLAG.store(false, Ordering::Release);
+    LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take();
     }
 }
 
@@ -1574,10 +1769,8 @@ pub(crate) fn f32_aligned(n: usize) -> u64 {
 
 struct CachedGraph {
     vram_va: u64,
-    sys_va: u64,
-    sys_pa: u64,
-    moe_sys_va: u64,
-    moe_sys_pa: u64,
+    sys: GpuSysBuf,
+    moe_sys: GpuSysBuf,
     btok: usize,
     commit: bool,
     head: HeadMode,
@@ -1607,8 +1800,8 @@ fn add_prof_ns(stats: &mut Vec<(&'static str, u64, u64)>, name: &'static str, de
 }
 
 #[inline]
-fn read_ts_ns(ts_sys_pa: u64, idx: usize) -> u64 {
-    unsafe { read_volatile((ts_sys_pa + (idx as u64) * 16 + 8) as *const u64) }
+fn read_ts_ns(ts_sys: &GpuSysBuf, idx: usize) -> u64 {
+    ts_sys.read_u64(idx * 16 + 8).unwrap_or(0)
 }
 
 impl NvGpuQwen4 {
@@ -1642,14 +1835,13 @@ impl NvGpuQwen4 {
     }
 
     fn record_qmd_prof(&mut self, slot: usize, layer_added: &[bool], tail_added: bool, b_tok: usize) {
-        fence(Ordering::Acquire);
-        let ts_pa = self.ts_sys_pa;
+        let ts_sys = &self.ts_sys;
         let gcap = self.graph_cap;
         let cg = &self.graphs[slot];
         let stats = &mut self.qmd_prof_stats;
         let mut accum_range = |prev: &mut u64, start: usize, end_incl: usize, names: &[&'static str], ts_off: usize| {
             for s in start..=end_incl {
-                let ts = read_ts_ns(ts_pa, ts_off + s);
+                let ts = read_ts_ns(ts_sys, ts_off + s);
                 if ts == 0 {
                     continue;
                 }
@@ -1708,13 +1900,11 @@ impl NvGpuQwen4 {
         let sem_va = self.sem_va;
         let dense_q4 = self.dense_q4;
         let gv = self.graphs[slot].vram_va;
-        let gsv = self.graphs[slot].sys_va;
-        let gsp = self.graphs[slot].sys_pa;
-        let msv = self.graphs[slot].moe_sys_va;
-        let msp = self.graphs[slot].moe_sys_pa;
-        let ts_va = if qmd_prof { self.ts_sys_va } else { 0 };
+        let gsys = self.graphs[slot].sys.clone();
+        let msys = self.graphs[slot].moe_sys.clone();
+        let ts_va = if qmd_prof { self.ts_sys.gpu_va() } else { 0 };
 
-        let mut cb = ChainBuilder::with_prof(gv, gsp, self.graph_cap, ts_va, 0);
+        let mut cb = ChainBuilder::with_prof(gv, gsys.clone(), self.graph_cap, ts_va, 0);
 
         let push_quant = |cb: &mut ChainBuilder, src: u64, dsum: u64, nblk: u32| -> usize {
             let mut p = [0u8; 36];
@@ -1923,9 +2113,9 @@ impl NvGpuQwen4 {
             if let Some(add_slot) = prev_fused_add.take() {
                 let di_slot = push_hc_mix_tail(&mut cb, &lg.hc_attn, tap_va, tap_stride);
                 let di_va = gv + (di_slot * SLOT_STRIDE) as u64;
-                patch_qmd_raw(gsp + (add_slot * SLOT_STRIDE) as u64, |q| {
+                gsys.patch_qmd(add_slot * SLOT_STRIDE, |q| {
                     q.set_dependent(di_va);
-                });
+                })?;
             } else {
                 push_hc_mix(&mut cb, &lg.hc_attn, tap_va, tap_stride);
             }
@@ -2075,13 +2265,13 @@ impl NvGpuQwen4 {
                     // Wire initially dense + single-CTA (nr_slot -> att_slot -> wo_slot).
                     let att_va = gv + (att_slot * SLOT_STRIDE) as u64;
                     let wo_va = gv + (wo_slot * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + (nr_slot * SLOT_STRIDE) as u64, |q| {
+                    gsys.patch_qmd(nr_slot * SLOT_STRIDE, |q| {
                         q.set_dependent(att_va);
-                    });
+                    })?;
                     if sk_part_slot.is_some() {
-                        patch_qmd_raw(gsp + (att_slot * SLOT_STRIDE) as u64, |q| {
+                        gsys.patch_qmd(att_slot * SLOT_STRIDE, |q| {
                             q.set_dependent(wo_va);
-                        });
+                        })?;
                     }
                     qsa_patches.push(QsaPatch {
                         norm_rope_slot: nr_slot,
@@ -2123,9 +2313,9 @@ impl NvGpuQwen4 {
             wr32(&mut rp, 24, bt);
             cb.push(&qkb::K_Q4_ROUTER_TOP8_SOFTMAX_B, q4k.router_top8_b, bt, 256, &rp);
             let pre_last = cb.end_segment();
-            patch_qmd_raw(gsp + (pre_last * SLOT_STRIDE) as u64, |q| {
+            gsys.patch_qmd(pre_last * SLOT_STRIDE, |q| {
                 q.set_release0(sem_va, 0);
-            });
+            })?;
 
             // ASYNC shared-expert segment (chains directly into 4 dynamic sysmem MoE QMDs if cached!).
             let shexp_first =
@@ -2146,15 +2336,16 @@ impl NvGpuQwen4 {
 
             let (mut g_cta, mut u_cta, mut d_cta) = (0u32, 0u32, 0u32);
             if lg.has_gpu_cache {
-                let moff = (il * 4 * SLOT_STRIDE) as u64;
+                let moff = il * 4 * SLOT_STRIDE;
+                let mslice = msys.slice(moff, 4 * SLOT_STRIDE);
                 let mts_va = if qmd_prof {
                     ts_va + ((self.graph_cap + il * 4) * 16) as u64
                 } else {
                     0
                 };
                 let mut mcb = ChainBuilder::with_prof(
-                    msv + moff,
-                    msp + moff,
+                    mslice.gpu_va(),
+                    mslice.clone(),
                     4,
                     mts_va,
                     (self.graph_cap + il * 4) as u32,
@@ -2208,21 +2399,22 @@ impl NvGpuQwen4 {
                 wr32(&mut dnp, 52, dnsb);
                 wr32(&mut dnp, 56, bt);
                 mcb.push(db, dp, d_cta, 128, &dnp);
+                mcb.check()?;
                 let last_idx = if merged_gu { 2 } else { 3 };
                 if qmd_prof {
                     moe_names[il * 4..il * 4 + last_idx + 1]
                         .copy_from_slice(&mcb.names[..=last_idx]);
                 }
-                patch_qmd_raw(msp + moff + (last_idx * SLOT_STRIDE) as u64, |q| {
+                mslice.patch_qmd(last_idx * SLOT_STRIDE, |q| {
                     q.set_release0(sem_va, 0);
-                });
-                patch_qmd_raw(gsp + (shexp_last * SLOT_STRIDE) as u64, |q| {
-                    q.set_dependent(msv + moff);
-                });
+                })?;
+                gsys.patch_qmd(shexp_last * SLOT_STRIDE, |q| {
+                    q.set_dependent(mslice.gpu_va());
+                })?;
             } else {
-                patch_qmd_raw(gsp + (shexp_last * SLOT_STRIDE) as u64, |q| {
+                gsys.patch_qmd(shexp_last * SLOT_STRIDE, |q| {
                     q.set_release0(sem_va, 0);
-                });
+                })?;
             }
 
             handoffs.push(LayerHandoff {
@@ -2296,9 +2488,9 @@ impl NvGpuQwen4 {
                 if let Some(add_slot) = prev_fused_add.take() {
                     let down_slot = push_mm_bf16(&mut cb, a.out_hc_down, a.hc_xn, a.hc_lo, lr, hc_dim, b_head);
                     let down_va = gv + (down_slot * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + (add_slot * SLOT_STRIDE) as u64, |q| {
+                    gsys.patch_qmd(add_slot * SLOT_STRIDE, |q| {
                         q.set_dependent(down_va);
-                    });
+                    })?;
                 } else {
                     let mut onp = [0u8; 60];
                     wr64(&mut onp, 0, a.res_hc + res_off);
@@ -2348,14 +2540,15 @@ impl NvGpuQwen4 {
                 cb.push(&qkb::K_Q4_ARGMAX_F32_B, q4k.argmax_b, b_head, 256, &amp)
             }
         };
-        patch_qmd_raw(gsp + (tail_last_slot * SLOT_STRIDE) as u64, |q| {
+        cb.check()?;
+        gsys.patch_qmd(tail_last_slot * SLOT_STRIDE, |q| {
             q.set_release0(sem_va, 0);
-        });
+        })?;
 
         let gbytes = cb.count * SLOT_STRIDE;
-        flush_dma_pub(gsp, gbytes);
-        flush_dma_pub(msp, self.n_layers * 4 * SLOT_STRIDE);
-        st.dma_copy_sync(gv, gsv, gbytes)?;
+        gsys.flush(0, gbytes);
+        msys.flush(0, self.n_layers * 4 * SLOT_STRIDE);
+        st.dma_copy_sync(gv, gsys.gpu_va(), gbytes)?;
 
         let cg = &mut self.graphs[slot];
         cg.btok = b_tok;
@@ -2377,52 +2570,691 @@ impl NvGpuQwen4 {
     }
 }
 
-pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
-    unload_active();
-    if !nvgpu_exec::is_compute_ready() {
-        return Ok(false);
+const Q4_ZERO_STEP_BYTES: usize = 8 << 20;
+const Q4_LM_HEAD_ROW_STEP: usize = 512;
+
+struct Q4LayerPartial {
+    hc_attn: Option<HcGpu>,
+    hc_ffn: Option<HcGpu>,
+    ple: Option<Option<PleGpu>>,
+    mixer: Option<MixerGpu>,
+}
+
+struct Q4SlabAlloc {
+    step: u8,
+    waiting: bool,
+    w_bytes: u64,
+    state_ssm_bytes: u64,
+    state_conv_bytes: u64,
+    state_ple_bytes: u64,
+    state_total: usize,
+    kv_layer_bytes: u64,
+    kv_total: u64,
+    act_cap: u64,
+    graph_cap: usize,
+    graph_bytes_cap: u64,
+    moe_qmd_bytes: u64,
+    ts_cap: usize,
+    commit_cap: usize,
+    commit_bytes_cap: u64,
+    need_q4_stage: bool,
+    chunk_blocks: usize,
+    arena_gpu_va: u64,
+    w_slab: Option<VramSlab>,
+    state_slab_va: u64,
+    kv_slab_va: u64,
+    act_slab: Option<VramSlab>,
+    all_g_sys: Option<GpuSysBuf>,
+    all_m_sys: Option<GpuSysBuf>,
+    ts_sys: Option<GpuSysBuf>,
+    commit_sys: Option<GpuSysBuf>,
+    sys: Option<GpuSysBuf>,
+    stage_vram_mark: u64,
+    raw_va: u64,
+    q8_qs_va: u64,
+    q8_ds_va: u64,
+}
+
+enum Q4UploadStage {
+    ResetArena,
+    UploadKernels { addrs: Vec<u64> },
+    AllocSlabs(Box<Q4SlabAlloc>),
+    ZeroState { off: usize },
+    ZeroKv { off: usize },
+    UploadBase,
+    UploadLmHead { r_done: usize },
+    UploadLayer { li: usize, sub: u8, partial: Q4LayerPartial },
+    DFlash2Disk(DFlash2DiskLoader),
+    DFlash2Start,
+    DFlash2Upload(DFlash2UploadJob),
+    CacheStart,
+    CacheBuild(ExpertCacheBuildJob),
+    Finish,
+    Done,
+}
+
+struct Q4Slabs {
+    w_slab: VramSlab,
+    state_slab_va: u64,
+    state_total: usize,
+    kv_slab_va: u64,
+    kv_total: u64,
+    kv_layer_bytes: u64,
+    conv_base: u64,
+    idx_acc_base: u64,
+    gdn_save_qkvz_base: u64,
+    gdn_save_conv_base: u64,
+    gdn_save_ba_base: u64,
+    gdn_qkvz_stride: u64,
+    gdn_conv_stride: u64,
+    gdn_ba_stride: u64,
+    idx_save_k_base: u64,
+    idx_k_stride: u64,
+    stage_vram_mark: u64,
+    stg: Option<UploadStage>,
+    a: ActAddrs,
+    graphs: Vec<CachedGraph>,
+    ts_sys: GpuSysBuf,
+    ts_cap: usize,
+    commit_sys: GpuSysBuf,
+    commit_vram_va: u64,
+    commit_cap: usize,
+    graph_cap: usize,
+    emb_sys: GpuSysBuf,
+    ple_sys: GpuSysBuf,
+    cur_sys: GpuSysBuf,
+    moe_out_sys: GpuSysBuf,
+    top_idx_sys: GpuSysBuf,
+    top_w_sys: GpuSysBuf,
+    argmax_sys: GpuSysBuf,
+    exp_desc_sys: GpuSysBuf,
+}
+
+/// Stepped uploader for hybrid `Qwen4-35B-A3B` (`qwen4exp`), companion `DFlash2`, and `ExpertVramCache`.
+pub struct Qwen4UploadJob {
+    t0: u64,
+    cfg: Qwen4ConfigSnapshot,
+    n_layers: usize,
+    arena_pa: u64,
+    arena_cap: usize,
+    arena_gpu_va: u64,
+    q4k: Option<Q4Kernels>,
+    slabs: Option<Q4Slabs>,
+    lgpus: Vec<LayerGpu>,
+    dflash: Option<NvGpuDFlash2>,
+    cache: Option<ExpertVramCache>,
+    base_vram_mib: u64,
+    last_venus_clients: usize,
+    stage: Q4UploadStage,
+    waiting_card_rpc: bool,
+    boosted: bool,
+    allocated: bool,
+    finished: bool,
+}
+
+impl Qwen4UploadJob {
+    fn start(m: &Qwen4ExpModel<'_>) -> Result<Option<Self>, String> {
+        if let Some(reason) = check_compat(m) {
+            kprintln!("[nvgpu-qwen4] skipping GPU offload: {}", reason);
+            return Ok(None);
+        }
+        let cfg = get_config();
+        let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
+            (w.hpa(), w.bytes() as usize)
+        } else {
+            mem::model_arena_cap_range()
+        };
+        Ok(Some(Self {
+            t0: cpu::now_nanos(),
+            cfg,
+            n_layers: m.config.n_layers,
+            arena_pa,
+            arena_cap,
+            arena_gpu_va: 0,
+            q4k: None,
+            slabs: None,
+            lgpus: Vec::with_capacity(m.config.n_layers),
+            dflash: None,
+            cache: None,
+            base_vram_mib: 0,
+            last_venus_clients: 0,
+            stage: Q4UploadStage::ResetArena,
+            waiting_card_rpc: false,
+            boosted: false,
+            allocated: false,
+            finished: false,
+        }))
     }
-    if let Some(reason) = check_compat(m) {
-        kprintln!("[nvgpu-qwen4] skipping GPU offload: {}", reason);
-        return Ok(false);
+
+    /// True while awaiting an asynchronous GPU-service `CardTake`/`CardGive` RPC reply.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        self.waiting_card_rpc
     }
 
-    let cfg = get_config();
-    let dense_q4 = cfg.dense_q4;
-    let c = &m.config;
-    let dim = c.embed_dim;
-    let hc_dim = c.hc_dim;
-    let vocab = c.vocab_size;
-    let max_seq = c.max_seq_len;
-    let kpool = c.idx_kpool.max(1);
-    let max_pools = (max_seq / kpool).max(1);
-    let sel_stride = c.idx_top_k + kpool + 4;
-    let t0 = cpu::now_nanos();
-    let (arena_pa, arena_cap) = mem::model_arena_cap_range();
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.n_layers + 6;
+        let done = match &self.stage {
+            Q4UploadStage::ResetArena | Q4UploadStage::UploadKernels { .. } => 0,
+            Q4UploadStage::AllocSlabs(_)
+            | Q4UploadStage::ZeroState { .. }
+            | Q4UploadStage::ZeroKv { .. } => 1,
+            Q4UploadStage::UploadBase | Q4UploadStage::UploadLmHead { .. } => 2,
+            Q4UploadStage::UploadLayer { li, .. } => 2 + *li,
+            Q4UploadStage::DFlash2Disk(_) | Q4UploadStage::DFlash2Start | Q4UploadStage::DFlash2Upload(_) => {
+                self.n_layers + 3
+            }
+            Q4UploadStage::CacheStart | Q4UploadStage::CacheBuild(_) => self.n_layers + 4,
+            Q4UploadStage::Finish => self.n_layers + 5,
+            Q4UploadStage::Done => total,
+        };
+        (done, total)
+    }
 
-    let engine = nvgpu_exec::with_compute(|st| {
-        st.reset_model_arena();
-        let q4k = Q4Kernels::upload(st)?;
+    pub fn step(&mut self, m: &Qwen4ExpModel<'_>, budget_ns: u64) -> Result<UploadStep, String> {
+        self.waiting_card_rpc = false;
+        let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
+        // Handle async NVMe streaming of DFlash2 outside `nvgpu_exec::with_compute` so the GPU isn't locked.
+        if let Q4UploadStage::DFlash2Disk(loader) = &mut self.stage {
+            if loader.poll(budget_ns) {
+                self.stage = Q4UploadStage::DFlash2Start;
+            }
+            let (done, total) = self.progress();
+            return Ok(UploadStep::Pending { done, total });
+        }
 
-        let arena_gpu_va = if arena_pa != 0 && arena_cap > 0 {
-            match st.ensure_model_arena_ro(arena_pa, arena_cap as u64) {
-                Ok(va) => {
-                    kprintln!(
-                        "[nvgpu-qwen4] mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
-                        arena_cap >> 20,
-                        arena_pa,
-                        va
-                    );
+        let res: Result<Option<NvGpuQwen4>, String> = nvgpu_exec::with_compute(|st| {
+            if self.boosted {
+                st.set_perf_boost(true);
+            }
+            loop {
+                match core::mem::replace(&mut self.stage, Q4UploadStage::Done) {
+                    Q4UploadStage::Done => return Ok(None),
+                    Q4UploadStage::ResetArena => {
+                        if !st.step_reset_model_arena(true)? {
+                            self.waiting_card_rpc = true;
+                            self.stage = Q4UploadStage::ResetArena;
+                            return Ok(None);
+                        }
+                        st.set_perf_boost(true);
+                        self.boosted = true;
+                        self.stage = Q4UploadStage::UploadKernels {
+                            addrs: Vec::with_capacity(Q4Kernels::BLOBS.len()),
+                        };
+                    }
+                    Q4UploadStage::UploadKernels { mut addrs } => {
+                        match Q4Kernels::upload_step(st, &mut addrs, deadline)? {
+                            Some(q4k) => {
+                                self.q4k = Some(q4k);
+                                let alloc = self.prepare_slab_alloc(st, m)?;
+                                self.stage = Q4UploadStage::AllocSlabs(Box::new(alloc));
+                            }
+                            None => {
+                                self.stage = Q4UploadStage::UploadKernels { addrs };
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Q4UploadStage::AllocSlabs(mut alloc) => {
+                        match self.step_alloc_slabs(st, m, &mut alloc, deadline)? {
+                            Some(slabs) => {
+                                self.slabs = Some(slabs);
+                                self.stage = Q4UploadStage::ZeroState { off: 0 };
+                            }
+                            None => {
+                                self.waiting_card_rpc = alloc.waiting;
+                                self.stage = Q4UploadStage::AllocSlabs(alloc);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Q4UploadStage::ZeroState { mut off } => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        if off < slabs.state_total {
+                            let take = (slabs.state_total - off).min(Q4_ZERO_STEP_BYTES);
+                            st.zero_vram_range(slabs.state_slab_va + off as u64, take)?;
+                            off += take;
+                        }
+                        self.stage = if off >= slabs.state_total {
+                            Q4UploadStage::ZeroKv { off: 0 }
+                        } else {
+                            Q4UploadStage::ZeroState { off }
+                        };
+                    }
+                    Q4UploadStage::ZeroKv { mut off } => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        let kv_tot = slabs.kv_total as usize;
+                        if off < kv_tot {
+                            let take = (kv_tot - off).min(Q4_ZERO_STEP_BYTES);
+                            st.zero_vram_range(slabs.kv_slab_va + off as u64, take)?;
+                            off += take;
+                        }
+                        self.stage = if off >= kv_tot {
+                            Q4UploadStage::UploadBase
+                        } else {
+                            Q4UploadStage::ZeroKv { off }
+                        };
+                    }
+                    Q4UploadStage::UploadBase => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        slabs.a.rope_cos = upload_f32(st, &mut slabs.w_slab, &m.rope_cos)?;
+                        slabs.a.rope_sin = upload_f32(st, &mut slabs.w_slab, &m.rope_sin)?;
+                        slabs.a.out_hc_norm = upload_f32(st, &mut slabs.w_slab, &m.output_hc.norm)?;
+                        slabs.a.out_hc_down =
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.down.unwrap(), &mut stg.row_f32)?;
+                        slabs.a.out_hc_up =
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.up, &mut stg.row_f32)?;
+                        slabs.a.lm_head = alloc_dense_mat(&mut slabs.w_slab, m.output, self.cfg.dense_q4)?;
+                        self.stage = Q4UploadStage::UploadLmHead { r_done: 0 };
+                    }
+                    Q4UploadStage::UploadLmHead { mut r_done } => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        let lm = slabs.a.lm_head;
+                        let rows = m.output.rows;
+                        if r_done < rows {
+                            let take = (rows - r_done).min(Q4_LM_HEAD_ROW_STEP);
+                            upload_dense_mat_slice(
+                                st,
+                                m.output,
+                                lm.is_q4,
+                                lm.qs,
+                                lm.ds,
+                                0,
+                                r_done,
+                                take,
+                                stg,
+                            )?;
+                            r_done += take;
+                        }
+                        self.stage = if r_done >= rows {
+                            Q4UploadStage::UploadLayer {
+                                li: 0,
+                                sub: 0,
+                                partial: Q4LayerPartial {
+                                    hc_attn: None,
+                                    hc_ffn: None,
+                                    ple: None,
+                                    mixer: None,
+                                },
+                            }
+                        } else {
+                            Q4UploadStage::UploadLmHead { r_done }
+                        };
+                    }
+                    Q4UploadStage::UploadLayer { li, sub, mut partial } => {
+                        if li >= m.layers.len() {
+                            self.stage = if self.cfg.dflash_enabled {
+                                if let Some(loader) = DFlash2DiskLoader::start_if_needed() {
+                                    Q4UploadStage::DFlash2Disk(loader)
+                                } else {
+                                    Q4UploadStage::DFlash2Start
+                                }
+                            } else {
+                                Q4UploadStage::CacheStart
+                            };
+                        } else {
+                            let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                            let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                            let dense_q4 = self.cfg.dense_q4;
+                            let l = &m.layers[li];
+                            let c = &m.config;
+                            match sub {
+                                0 => {
+                                    partial.hc_attn = Some(HcGpu {
+                                        norm: upload_f32(st, &mut slabs.w_slab, &l.hc_attn.norm)?,
+                                        di: upload_dense_mat(
+                                            st,
+                                            &mut slabs.w_slab,
+                                            l.hc_attn.down_inject.unwrap(),
+                                            dense_q4,
+                                            stg,
+                                        )?,
+                                        up: upload_dense_mat(st, &mut slabs.w_slab, l.hc_attn.up, dense_q4, stg)?,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 1, partial };
+                                }
+                                1 => {
+                                    partial.hc_ffn = Some(HcGpu {
+                                        norm: upload_f32(st, &mut slabs.w_slab, &l.hc_ffn.norm)?,
+                                        di: upload_dense_mat(
+                                            st,
+                                            &mut slabs.w_slab,
+                                            l.hc_ffn.down_inject.unwrap(),
+                                            dense_q4,
+                                            stg,
+                                        )?,
+                                        up: upload_dense_mat(st, &mut slabs.w_slab, l.hc_ffn.up, dense_q4, stg)?,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 2, partial };
+                                }
+                                2 => {
+                                    let ple = if let Some(p) = &l.ple {
+                                        Some(PleGpu {
+                                            key: upload_dense_mat(st, &mut slabs.w_slab, p.key, dense_q4, stg)?,
+                                            val: upload_dense_mat(st, &mut slabs.w_slab, p.value, dense_q4, stg)?,
+                                            nk: upload_f32(st, &mut slabs.w_slab, &p.norm_key)?,
+                                            nq: upload_f32(st, &mut slabs.w_slab, &p.norm_query)?,
+                                            nc: upload_f32(st, &mut slabs.w_slab, &p.norm_conv)?,
+                                            conv: upload_f32(st, &mut slabs.w_slab, &p.conv1d)?,
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    partial.ple = Some(ple);
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 3, partial };
+                                }
+                                3 => {
+                                    let mixer = match &l.mixer {
+                                        Qwen4Mixer::DeltaNet(d) => MixerGpu::DeltaNet {
+                                            qkvz: upload_dense_mat(
+                                                st,
+                                                &mut slabs.w_slab,
+                                                d.qkv_gate.unwrap(),
+                                                dense_q4,
+                                                stg,
+                                            )?,
+                                            ba: upload_as_bf16(
+                                                st,
+                                                &mut slabs.w_slab,
+                                                d.beta_alpha.unwrap(),
+                                                &mut stg.row_f32,
+                                            )?,
+                                            conv: upload_f32(st, &mut slabs.w_slab, &d.conv1d)?,
+                                            dt: upload_f32(st, &mut slabs.w_slab, &d.dt_bias)?,
+                                            a: upload_f32(st, &mut slabs.w_slab, &d.ssm_a)?,
+                                            norm: upload_f32(st, &mut slabs.w_slab, &d.ssm_norm)?,
+                                            out: upload_dense_mat(st, &mut slabs.w_slab, d.ssm_out, dense_q4, stg)?,
+                                            cstate: slabs.conv_base + (l.recr_slot * c.ssm_conv_dim * 3 * 4) as u64,
+                                            sstate: slabs.state_slab_va + (l.recr_slot * 32 * 128 * 128 * 4) as u64,
+                                            save_qkvz: slabs.gdn_save_qkvz_base
+                                                + (l.recr_slot as u64) * slabs.gdn_qkvz_stride,
+                                            save_conv: slabs.gdn_save_conv_base
+                                                + (l.recr_slot as u64) * slabs.gdn_conv_stride,
+                                            save_ba: slabs.gdn_save_ba_base
+                                                + (l.recr_slot as u64) * slabs.gdn_ba_stride,
+                                        },
+                                        Qwen4Mixer::Qsa(q) => {
+                                            let kpool = c.idx_kpool.max(1);
+                                            let max_pools = (c.max_seq_len / kpool).max(1);
+                                            let idx_pool_layer_bytes = (max_pools * 128 * 2) as u64;
+                                            let slot_base = slabs.kv_slab_va
+                                                + (l.attn_slot as u64)
+                                                    * (2 * slabs.kv_layer_bytes + idx_pool_layer_bytes);
+                                            MixerGpu::Qsa {
+                                                wqkv: upload_dense_group(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    &[q.wq, q.wk, q.wv],
+                                                    dense_q4,
+                                                    stg,
+                                                )?,
+                                                wo: upload_dense_mat(st, &mut slabs.w_slab, q.wo, dense_q4, stg)?,
+                                                qn: upload_f32(st, &mut slabs.w_slab, &q.q_norm)?,
+                                                kn: upload_f32(st, &mut slabs.w_slab, &q.k_norm)?,
+                                                ik_proj: upload_as_bf16(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    q.idx_k_proj.unwrap(),
+                                                    &mut stg.row_f32,
+                                                )?,
+                                                iq_proj: upload_as_bf16(
+                                                    st,
+                                                    &mut slabs.w_slab,
+                                                    q.idx_q_proj.unwrap(),
+                                                    &mut stg.row_f32,
+                                                )?,
+                                                iq_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_q_norm)?,
+                                                ik_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_k_norm)?,
+                                                kc: slot_base,
+                                                vc: slot_base + slabs.kv_layer_bytes,
+                                                idx_pool: slot_base + 2 * slabs.kv_layer_bytes,
+                                                idx_acc: slabs.idx_acc_base + (l.attn_slot * 128 * 4) as u64,
+                                                save_k: slabs.idx_save_k_base
+                                                    + (l.attn_slot as u64) * slabs.idx_k_stride,
+                                            }
+                                        }
+                                    };
+                                    partial.mixer = Some(mixer);
+                                    self.stage = Q4UploadStage::UploadLayer { li, sub: 4, partial };
+                                }
+                                _ => {
+                                    let router =
+                                        upload_as_bf16(st, &mut slabs.w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
+                                    let shexp_inp = upload_f32_as_bf16(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        l.ffn_gate_inp_shexp.as_ref().unwrap(),
+                                    )?;
+                                    let shexp_gu = upload_dense_group(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        &[l.ffn_gate_shexp.unwrap(), l.ffn_up_shexp.unwrap()],
+                                        dense_q4,
+                                        stg,
+                                    )?;
+                                    let shexp_d = upload_dense_mat(
+                                        st,
+                                        &mut slabs.w_slab,
+                                        l.ffn_down_shexp.unwrap(),
+                                        false,
+                                        stg,
+                                    )?;
+                                    self.lgpus.push(LayerGpu {
+                                        hc_attn: partial.hc_attn.unwrap(),
+                                        hc_ffn: partial.hc_ffn.unwrap(),
+                                        ple: partial.ple.unwrap(),
+                                        mixer: partial.mixer.unwrap(),
+                                        router,
+                                        shexp_inp,
+                                        shexp_gu,
+                                        shexp_d,
+                                        gate_ty: l.ffn_gate_exps.ty,
+                                        up_ty: l.ffn_up_exps.ty,
+                                        down_ty: l.ffn_down_exps.ty,
+                                        has_gpu_cache: false,
+                                        tap_slot: None,
+                                    });
+                                    self.stage = Q4UploadStage::UploadLayer {
+                                        li: li + 1,
+                                        sub: 0,
+                                        partial: Q4LayerPartial {
+                                            hc_attn: None,
+                                            hc_ffn: None,
+                                            ple: None,
+                                            mixer: None,
+                                        },
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    Q4UploadStage::DFlash2Disk(loader) => {
+                        self.stage = Q4UploadStage::DFlash2Disk(loader);
+                        return Ok(None);
+                    }
+                    Q4UploadStage::DFlash2Start => {
+                        let slabs = self.slabs.as_ref().expect("q4 slabs missing");
+                        let q4k = self.q4k.expect("q4k missing");
+                        if let Some(job) = DFlash2UploadJob::start(
+                            st,
+                            m,
+                            slabs.a.lm_head,
+                            slabs.a.logits,
+                            m.config.max_seq_len,
+                            self.cfg.dflash_q4,
+                            q4k.quant_q8_rows,
+                            q4k.mm,
+                            q4k.rmsnorm_q_b,
+                            q4k.swiglu_ilv_q,
+                        ) {
+                            self.stage = Q4UploadStage::DFlash2Upload(job);
+                        } else {
+                            self.stage = Q4UploadStage::CacheStart;
+                        }
+                    }
+                    Q4UploadStage::DFlash2Upload(mut job) => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        let stg = slabs.stg.as_mut().expect("q4 upload stage missing");
+                        let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
+                        match job.step(st, m, stg, rem) {
+                            None => {
+                                self.waiting_card_rpc = job.is_waiting_card_rpc();
+                                self.stage = Q4UploadStage::DFlash2Upload(job);
+                                return Ok(None);
+                            }
+                            Some(Ok(df)) => {
+                                self.dflash = Some(df);
+                                self.stage = Q4UploadStage::CacheStart;
+                            }
+                            Some(Err(e)) => {
+                                kprintln!("[nvgpu-dflash2] upload failed: {}", e);
+                                self.stage = Q4UploadStage::CacheStart;
+                            }
+                        }
+                    }
+                    Q4UploadStage::CacheStart => {
+                        let slabs = self.slabs.as_mut().expect("q4 slabs missing");
+                        slabs.stg = None;
+                        if self.dflash.is_none() {
+                            st.restore_vram_cursor(slabs.stage_vram_mark);
+                        }
+                        if let Some(ref df) = self.dflash {
+                            for (slot, &lid) in df.target_layers.iter().enumerate() {
+                                if lid < self.lgpus.len() {
+                                    self.lgpus[lid].tap_slot = Some(slot);
+                                }
+                            }
+                        }
+                        self.base_vram_mib = st.vram_used_mib();
+                        let cache_job = ExpertCacheBuildJob::start(
+                            st,
+                            m,
+                            16,
+                            self.arena_pa,
+                            self.arena_cap as u64,
+                            self.arena_gpu_va,
+                        )?;
+                        self.stage = Q4UploadStage::CacheBuild(cache_job);
+                    }
+                    Q4UploadStage::CacheBuild(mut cache_job) => {
+                        let rem = deadline.saturating_sub(cpu::now_nanos()).max(500_000);
+                        match cache_job.step(st, m, rem)? {
+                            None => {
+                                self.waiting_card_rpc = cache_job.is_waiting_card_rpc();
+                                self.stage = Q4UploadStage::CacheBuild(cache_job);
+                                return Ok(None);
+                            }
+                            Some(mut cache) => {
+                                cache.set_tuning(
+                                    self.cfg.promote_min_freq,
+                                    self.cfg.max_promote_per_layer,
+                                    self.cfg.max_inflight_ce,
+                                );
+                                let manual_mib = self.cfg.cache_mib as u64;
+                                let limit = if st.is_shared_card() {
+                                    let vc = crate::gpu_bridge::active_venus_client_count();
+                                    self.last_venus_clients = vc;
+                                    CacheLimit::MaxMib(shared_cache_limit_mib(
+                                        st.vram_total_mib(),
+                                        vc,
+                                        self.base_vram_mib,
+                                        SHARED_CACHE_HEADROOM_MIB,
+                                        (manual_mib > 0).then_some(manual_mib),
+                                    ))
+                                } else {
+                                    CacheLimit::from_config_mib(manual_mib)
+                                };
+                                cache.set_limit_reclaim(st, limit);
+                                cache.last_ce_sem = 0;
+                                for (il, lg) in self.lgpus.iter_mut().enumerate() {
+                                    lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
+                                }
+                                self.cache = Some(cache);
+                                self.stage = Q4UploadStage::Finish;
+                            }
+                        }
+                    }
+                    Q4UploadStage::Finish => {
+                        let eng = self.finish_engine(st, m)?;
+                        st.set_perf_boost(false);
+                        self.boosted = false;
+                        self.stage = Q4UploadStage::Done;
+                        return Ok(Some(eng));
+                    }
+                }
+                if cpu::now_nanos() >= deadline {
+                    return Ok(None);
+                }
+            }
+        });
+        match res {
+            Ok(Some(eng)) => {
+                self.finished = true;
+                let vc = eng.last_venus_clients;
+                unsafe {
+                    ACTIVE_Q4 = Some(eng);
+                }
+                LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+                ACTIVE_FLAG.store(true, Ordering::Release);
+                Ok(UploadStep::Done(true))
+            }
+            Ok(None) => {
+                if matches!(self.stage, Q4UploadStage::Done) {
+                    Ok(UploadStep::Done(true))
+                } else {
+                    let (done, total) = self.progress();
+                    Ok(UploadStep::Pending { done, total })
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prepare_slab_alloc(
+        &mut self,
+        st: &mut ComputeState,
+        m: &Qwen4ExpModel<'_>,
+    ) -> Result<Q4SlabAlloc, String> {
+        let dense_q4 = self.cfg.dense_q4;
+        let c = &m.config;
+        let hc_dim = c.hc_dim;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+
+        let arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
+            if let Some(va) = st.weights_window_va(self.arena_pa, self.arena_cap as u64) {
+                kprintln!(
+                    "[nvgpu-qwen4] using mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
+                    self.arena_cap >> 20,
+                    self.arena_pa,
                     va
+                );
+                va
+            } else if st.is_native() {
+                match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap as u64) {
+                    Ok(va) => {
+                        kprintln!(
+                            "[nvgpu-qwen4] mapped host Model Arena ({} MiB @ {:#x}) -> GPU VA {:#x}",
+                            self.arena_cap >> 20,
+                            self.arena_pa,
+                            va
+                        );
+                        va
+                    }
+                    Err(e) => {
+                        kprintln!("[nvgpu-qwen4] host arena map skipped ({}); using staged DMA", e);
+                        0
+                    }
                 }
-                Err(e) => {
-                    kprintln!("[nvgpu-qwen4] host arena map skipped ({}); using staged DMA", e);
-                    0
-                }
+            } else {
+                0
             }
         } else {
             0
         };
+        self.arena_gpu_va = arena_gpu_va;
 
         let mut w_bytes: u64 = 0;
         w_bytes += f32_aligned(m.rope_cos.len()) + f32_aligned(m.rope_sin.len());
@@ -2509,12 +3341,185 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             st.vram_free_mib()
         );
 
-        let mut w_slab = VramSlab::new(st, w_bytes)?;
-        let (state_slab_va, _) = st.alloc_vram_mapped(state_total as u64, 2 << 20)?;
-        let (kv_slab_va, _) = st.alloc_vram_mapped(kv_total, 2 << 20)?;
-        let mut act = VramSlab::new(st, act_cap)?;
+        let graph_cap = 1200usize;
+        let graph_bytes_cap = (graph_cap * SLOT_STRIDE) as u64;
+        let moe_qmd_bytes = (c.n_layers * 4 * SLOT_STRIDE) as u64;
+        let ts_cap = graph_cap + c.n_layers * 4;
+        let commit_cap = 80usize;
+        let commit_bytes_cap = (commit_cap * SLOT_STRIDE) as u64;
+        let need_q4_stage = dense_q4 || (self.cfg.dflash_enabled && self.cfg.dflash_q4);
+        let chunk_blocks = ((st.stage_bytes.min(4 << 20)) / 34) & !3;
 
-        // Batched B=1..=8 activation & rollback-save buffers.
+        Ok(Q4SlabAlloc {
+            step: 0,
+            waiting: false,
+            w_bytes,
+            state_ssm_bytes,
+            state_conv_bytes,
+            state_ple_bytes,
+            state_total,
+            kv_layer_bytes,
+            kv_total,
+            act_cap,
+            graph_cap,
+            graph_bytes_cap,
+            moe_qmd_bytes,
+            ts_cap,
+            commit_cap,
+            commit_bytes_cap,
+            need_q4_stage,
+            chunk_blocks,
+            arena_gpu_va,
+            w_slab: None,
+            state_slab_va: 0,
+            kv_slab_va: 0,
+            act_slab: None,
+            all_g_sys: None,
+            all_m_sys: None,
+            ts_sys: None,
+            commit_sys: None,
+            sys: None,
+            stage_vram_mark: 0,
+            raw_va: 0,
+            q8_qs_va: 0,
+            q8_ds_va: 0,
+        })
+    }
+
+    fn step_alloc_slabs(
+        &mut self,
+        st: &mut ComputeState,
+        m: &Qwen4ExpModel<'_>,
+        a: &mut Q4SlabAlloc,
+        deadline: u64,
+    ) -> Result<Option<Q4Slabs>, String> {
+        let total_steps = if a.need_q4_stage { 12u8 } else { 10u8 };
+        while a.step < total_steps {
+            match a.step {
+                0 => {
+                    let sz = (a.w_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                    let Some((va, _)) = st.step_vram_slab(&mut a.waiting, sz, 2 << 20)? else {
+                        return Ok(None);
+                    };
+                    self.allocated = true;
+                    a.w_slab = Some(VramSlab::from_base(va, sz));
+                }
+                1 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, a.state_total as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.state_slab_va = va;
+                }
+                2 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, a.kv_total, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.kv_slab_va = va;
+                }
+                3 => {
+                    let sz = (a.act_cap + (2 << 20) - 1) & !((2 << 20) - 1);
+                    let Some((va, _)) = st.step_vram_slab(&mut a.waiting, sz, 2 << 20)? else {
+                        return Ok(None);
+                    };
+                    a.act_slab = Some(VramSlab::from_base(va, sz));
+                }
+                4 => {
+                    let Some(buf) = st.step_sys_buf(
+                        &mut a.waiting,
+                        a.graph_bytes_cap * GRAPH_CACHE_SLOTS as u64,
+                        4096,
+                    )? else {
+                        return Ok(None);
+                    };
+                    a.all_g_sys = Some(buf);
+                }
+                5 => {
+                    let Some(buf) = st.step_sys_buf(
+                        &mut a.waiting,
+                        a.moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64,
+                        4096,
+                    )? else {
+                        return Ok(None);
+                    };
+                    a.all_m_sys = Some(buf);
+                }
+                6 => {
+                    let Some(buf) =
+                        st.step_sys_buf(&mut a.waiting, (a.ts_cap * 16) as u64, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.ts_sys = Some(buf);
+                }
+                7 => {
+                    let Some(buf) =
+                        st.step_sys_buf(&mut a.waiting, a.commit_bytes_cap, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.commit_sys = Some(buf);
+                }
+                8 => {
+                    let Some(buf) = st.step_sys_buf(&mut a.waiting, 294_912, 4096)? else {
+                        return Ok(None);
+                    };
+                    a.sys = Some(buf);
+                    a.stage_vram_mark = st.vram_cursor();
+                }
+                9 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 34) as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.raw_va = va;
+                }
+                10 => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 32) as u64, 2 << 20)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.q8_qs_va = va;
+                }
+                _ => {
+                    let Some((va, _)) =
+                        st.step_vram_slab(&mut a.waiting, (a.chunk_blocks * 2) as u64, 4096)?
+                    else {
+                        return Ok(None);
+                    };
+                    a.q8_ds_va = va;
+                }
+            }
+            a.step += 1;
+            if cpu::now_nanos() >= deadline {
+                return Ok(None);
+            }
+        }
+
+        let dense_q4 = self.cfg.dense_q4;
+        let q4k = self.q4k.expect("q4k uploaded before alloc_slabs");
+        let c = &m.config;
+        let dim = c.embed_dim;
+        let hc_dim = c.hc_dim;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+        let sel_stride = c.idx_top_k + kpool + 4;
+
+        let w_slab = a.w_slab.take().expect("q4 w_slab missing");
+        let mut act = a.act_slab.take().expect("q4 act_slab missing");
+        let all_g_sys = a.all_g_sys.take().expect("q4 all_g_sys missing");
+        let all_m_sys = a.all_m_sys.take().expect("q4 all_m_sys missing");
+        let ts_sys = a.ts_sys.take().expect("q4 ts_sys missing");
+        let commit_sys = a.commit_sys.take().expect("q4 commit_sys missing");
+        let sys = a.sys.take().expect("q4 sys missing");
+
         let res_hc = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
         let hc_xn = act.alloc((MAX_BATCH * hc_dim * 4) as u64, 256)?;
         let hc_lo = act.alloc((MAX_BATCH * (c.hc_low_rank + HC_COUNT) * 4) as u64, 256)?;
@@ -2556,24 +3561,15 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let tap_va = act.alloc((MAX_BATCH * 5 * dim * 4) as u64, 256)?;
         let logits = act.alloc((MAX_BATCH * vocab * 4) as u64, 256)?;
 
-        let graph_cap = 1200usize;
-        let graph_bytes_cap = (graph_cap * SLOT_STRIDE) as u64;
-        let moe_qmd_bytes = (c.n_layers * 4 * SLOT_STRIDE) as u64;
-        let (all_g_sys_va, all_g_sys_pa) =
-            st.alloc_sysmem_mapped(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 4096)?;
-        let all_g_vram_va = act.alloc(graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 256)?;
-        let (all_m_sys_va, all_m_sys_pa) =
-            st.alloc_sysmem_mapped(moe_qmd_bytes * GRAPH_CACHE_SLOTS as u64, 4096)?;
+        let all_g_vram_va = act.alloc(a.graph_bytes_cap * GRAPH_CACHE_SLOTS as u64, 256)?;
         let mut graphs = Vec::with_capacity(GRAPH_CACHE_SLOTS);
         for s in 0..GRAPH_CACHE_SLOTS {
-            let goff = graph_bytes_cap * s as u64;
-            let moff = moe_qmd_bytes * s as u64;
+            let goff = (a.graph_bytes_cap as usize) * s;
+            let moff = (a.moe_qmd_bytes as usize) * s;
             graphs.push(CachedGraph {
-                vram_va: all_g_vram_va + goff,
-                sys_va: all_g_sys_va + goff,
-                sys_pa: all_g_sys_pa + goff,
-                moe_sys_va: all_m_sys_va + moff,
-                moe_sys_pa: all_m_sys_pa + moff,
+                vram_va: all_g_vram_va + goff as u64,
+                sys: all_g_sys.slice(goff, a.graph_bytes_cap as usize),
+                moe_sys: all_m_sys.slice(moff, a.moe_qmd_bytes as usize),
                 btok: 0,
                 commit: false,
                 head: HeadMode::None,
@@ -2591,240 +3587,63 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 moe_names: Vec::new(),
             });
         }
-        let ts_cap = graph_cap + c.n_layers * 4;
-        let (ts_sys_va, ts_sys_pa) = st.alloc_sysmem_mapped((ts_cap * 16) as u64, 4096)?;
+        let commit_vram_va = act.alloc(a.commit_bytes_cap, 256)?;
 
-        let commit_cap = 80usize;
-        let commit_bytes_cap = (commit_cap * SLOT_STRIDE) as u64;
-        let (commit_sys_va, commit_sys_pa) = st.alloc_sysmem_mapped(commit_bytes_cap, 4096)?;
-        let commit_vram_va = act.alloc(commit_bytes_cap, 256)?;
+        let emb_sys = sys.slice(0, 65_536);
+        let ple_sys = sys.slice(65_536, 65_536);
+        let cur_sys = sys.slice(131_072, 65_536);
+        let moe_out_sys = sys.slice(196_608, 65_536);
+        let top_idx_sys = sys.slice(262_144, 256);
+        let top_w_sys = sys.slice(262_400, 256);
+        let argmax_sys = sys.slice(262_656, 256);
+        let exp_desc_sys = sys.slice(266_240, 4096);
+        let emb_sys_va = emb_sys.gpu_va();
+        let ple_sys_va = ple_sys.gpu_va();
+        let cur_sys_va = cur_sys.gpu_va();
+        let moe_out_sys_va = moe_out_sys.gpu_va();
+        let top_idx_sys_va = top_idx_sys.gpu_va();
+        let top_w_sys_va = top_w_sys.gpu_va();
+        let argmax_sys_va = argmax_sys.gpu_va();
+        let exp_desc_sys_va = exp_desc_sys.gpu_va();
 
-        // 288 KiB coherent sysmem handoff cluster (256B-aligned sub-buffers).
-        let (sys_va, sys_pa) = st.alloc_sysmem_mapped(294_912, 4096)?;
-        let emb_sys_va = sys_va;
-        let emb_sys_pa = sys_pa;
-        let ple_sys_va = sys_va + 65_536;
-        let ple_sys_pa = sys_pa + 65_536;
-        let cur_sys_va = sys_va + 131_072;
-        let cur_sys_pa = sys_pa + 131_072;
-        let moe_out_sys_va = sys_va + 196_608;
-        let moe_out_sys_pa = sys_pa + 196_608;
-        let top_idx_sys_va = sys_va + 262_144;
-        let top_idx_sys_pa = sys_pa + 262_144;
-        let top_w_sys_va = sys_va + 262_400;
-        let top_w_sys_pa = sys_pa + 262_400;
-        let argmax_sys_va = sys_va + 262_656;
-        let argmax_sys_pa = sys_pa + 262_656;
-        let exp_desc_sys_va = sys_va + 266_240; // 4096 B block for up to 64 unique experts
-        let exp_desc_sys_pa = sys_pa + 266_240;
-        let slot_g_sys_va = exp_desc_sys_va; // 512 B
-        let slot_g_sys_pa = exp_desc_sys_pa;
-        let slot_u_sys_va = exp_desc_sys_va + 512; // 512 B
-        let slot_u_sys_pa = exp_desc_sys_pa + 512;
-        let slot_d_sys_va = exp_desc_sys_va + 1024; // 512 B
-        let slot_d_sys_pa = exp_desc_sys_pa + 1024;
-        let slot_mask_sys_va = exp_desc_sys_va + 1536; // 512 B (up to 128 merged gate+up masks)
-        let slot_mask_sys_pa = exp_desc_sys_pa + 1536;
-        let slot_tokw_sys_va = exp_desc_sys_va + 2048; // 2048 B ([64][8] f32)
-        let slot_tokw_sys_pa = exp_desc_sys_pa + 2048;
-
-        // Temporary upload staging reclaimed before ExpertVramCache fills remaining VRAM!
-        let stage_vram_mark = st.vram_cursor();
-        let need_q4_stage = dense_q4 || (cfg.dflash_enabled && cfg.dflash_q4);
-        let chunk_blocks = ((st.stage_bytes.min(8 << 20)) / 34) & !3;
-        let (raw_va, _) = st.alloc_vram_mapped((chunk_blocks * 34) as u64, 2 << 20)?;
-        let (q8_qs_va, q8_ds_va) = if need_q4_stage {
-            let (q, _) = st.alloc_vram_mapped((chunk_blocks * 32) as u64, 2 << 20)?;
-            let (d, _) = st.alloc_vram_mapped((chunk_blocks * 2) as u64, 4096)?;
-            (q, d)
-        } else {
-            (0, 0)
-        };
         st.flush_tlb();
 
-        let mut stg = UploadStage {
-            raw_va,
-            q8_qs_va,
-            q8_ds_va,
-            chunk_blocks,
+        let stg = UploadStage {
+            raw_va: a.raw_va,
+            q8_qs_va: a.q8_qs_va,
+            q8_ds_va: a.q8_ds_va,
+            chunk_blocks: a.chunk_blocks,
             repack_q4_prog: q4k.repack_q4,
+            arena_pa: self.arena_pa,
+            arena_cap: self.arena_cap as u64,
+            arena_gpu_va: a.arena_gpu_va,
             row_f32: Vec::with_capacity(hc_dim),
             q8_buf: Vec::new(),
         };
 
-        st.zero_vram_range(state_slab_va, state_total)?;
-        st.zero_vram_range(kv_slab_va, kv_total as usize)?;
+        let conv_base = a.state_slab_va + a.state_ssm_bytes;
+        let ple_hist = conv_base + a.state_conv_bytes;
+        let idx_acc_base = ple_hist + a.state_ple_bytes;
 
-        let rope_cos = upload_f32(st, &mut w_slab, &m.rope_cos)?;
-        let rope_sin = upload_f32(st, &mut w_slab, &m.rope_sin)?;
-        let out_hc_norm = upload_f32(st, &mut w_slab, &m.output_hc.norm)?;
-        let out_hc_down = upload_as_bf16(st, &mut w_slab, m.output_hc.down.unwrap(), &mut stg.row_f32)?;
-        let out_hc_up = upload_as_bf16(st, &mut w_slab, m.output_hc.up, &mut stg.row_f32)?;
-        let lm_head = upload_dense_mat(st, &mut w_slab, m.output, dense_q4, &mut stg)?;
-
-        let conv_base = state_slab_va + state_ssm_bytes;
-        let ple_hist = conv_base + state_conv_bytes;
-        let idx_acc_base = ple_hist + state_ple_bytes;
-
-        let mut lgpus = Vec::with_capacity(c.n_layers);
-        for (il, l) in m.layers.iter().enumerate() {
-            let hc_attn = HcGpu {
-                norm: upload_f32(st, &mut w_slab, &l.hc_attn.norm)?,
-                di: upload_dense_mat(st, &mut w_slab, l.hc_attn.down_inject.unwrap(), dense_q4, &mut stg)?,
-                up: upload_dense_mat(st, &mut w_slab, l.hc_attn.up, dense_q4, &mut stg)?,
-            };
-            let hc_ffn = HcGpu {
-                norm: upload_f32(st, &mut w_slab, &l.hc_ffn.norm)?,
-                di: upload_dense_mat(st, &mut w_slab, l.hc_ffn.down_inject.unwrap(), dense_q4, &mut stg)?,
-                up: upload_dense_mat(st, &mut w_slab, l.hc_ffn.up, dense_q4, &mut stg)?,
-            };
-            let ple = if let Some(p) = &l.ple {
-                Some(PleGpu {
-                    key: upload_dense_mat(st, &mut w_slab, p.key, dense_q4, &mut stg)?,
-                    val: upload_dense_mat(st, &mut w_slab, p.value, dense_q4, &mut stg)?,
-                    nk: upload_f32(st, &mut w_slab, &p.norm_key)?,
-                    nq: upload_f32(st, &mut w_slab, &p.norm_query)?,
-                    nc: upload_f32(st, &mut w_slab, &p.norm_conv)?,
-                    conv: upload_f32(st, &mut w_slab, &p.conv1d)?,
-                })
-            } else {
-                None
-            };
-            let mixer = match &l.mixer {
-                Qwen4Mixer::DeltaNet(d) => MixerGpu::DeltaNet {
-                    qkvz: upload_dense_mat(st, &mut w_slab, d.qkv_gate.unwrap(), dense_q4, &mut stg)?,
-                    ba: upload_as_bf16(st, &mut w_slab, d.beta_alpha.unwrap(), &mut stg.row_f32)?,
-                    conv: upload_f32(st, &mut w_slab, &d.conv1d)?,
-                    dt: upload_f32(st, &mut w_slab, &d.dt_bias)?,
-                    a: upload_f32(st, &mut w_slab, &d.ssm_a)?,
-                    norm: upload_f32(st, &mut w_slab, &d.ssm_norm)?,
-                    out: upload_dense_mat(st, &mut w_slab, d.ssm_out, dense_q4, &mut stg)?,
-                    cstate: conv_base + (l.recr_slot * c.ssm_conv_dim * 3 * 4) as u64,
-                    sstate: state_slab_va + (l.recr_slot * 32 * 128 * 128 * 4) as u64,
-                    save_qkvz: gdn_save_qkvz_base + (l.recr_slot as u64) * gdn_qkvz_stride,
-                    save_conv: gdn_save_conv_base + (l.recr_slot as u64) * gdn_conv_stride,
-                    save_ba: gdn_save_ba_base + (l.recr_slot as u64) * gdn_ba_stride,
-                },
-                Qwen4Mixer::Qsa(q) => {
-                    let slot_base =
-                        kv_slab_va + (l.attn_slot as u64) * (2 * kv_layer_bytes + idx_pool_layer_bytes);
-                    MixerGpu::Qsa {
-                        wqkv: upload_dense_group(st, &mut w_slab, &[q.wq, q.wk, q.wv], dense_q4, &mut stg)?,
-                        wo: upload_dense_mat(st, &mut w_slab, q.wo, dense_q4, &mut stg)?,
-                        qn: upload_f32(st, &mut w_slab, &q.q_norm)?,
-                        kn: upload_f32(st, &mut w_slab, &q.k_norm)?,
-                        ik_proj: upload_as_bf16(st, &mut w_slab, q.idx_k_proj.unwrap(), &mut stg.row_f32)?,
-                        iq_proj: upload_as_bf16(st, &mut w_slab, q.idx_q_proj.unwrap(), &mut stg.row_f32)?,
-                        iq_norm: upload_f32(st, &mut w_slab, &q.idx_q_norm)?,
-                        ik_norm: upload_f32(st, &mut w_slab, &q.idx_k_norm)?,
-                        kc: slot_base,
-                        vc: slot_base + kv_layer_bytes,
-                        idx_pool: slot_base + 2 * kv_layer_bytes,
-                        idx_acc: idx_acc_base + (l.attn_slot * 128 * 4) as u64,
-                        save_k: idx_save_k_base + (l.attn_slot as u64) * idx_k_stride,
-                    }
-                }
-            };
-            let router = upload_as_bf16(st, &mut w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
-            let shexp_inp = upload_f32_as_bf16(st, &mut w_slab, l.ffn_gate_inp_shexp.as_ref().unwrap())?;
-            let shexp_gu = upload_dense_group(
-                st,
-                &mut w_slab,
-                &[l.ffn_gate_shexp.unwrap(), l.ffn_up_shexp.unwrap()],
-                dense_q4,
-                &mut stg,
-            )?;
-            let shexp_d = upload_dense_mat(st, &mut w_slab, l.ffn_down_shexp.unwrap(), false, &mut stg)?;
-            lgpus.push(LayerGpu {
-                hc_attn,
-                hc_ffn,
-                ple,
-                mixer,
-                router,
-                shexp_inp,
-                shexp_gu,
-                shexp_d,
-                gate_ty: l.ffn_gate_exps.ty,
-                up_ty: l.ffn_up_exps.ty,
-                down_ty: l.ffn_down_exps.ty,
-                has_gpu_cache: false,
-                tap_slot: None,
-            });
-            if (il + 1) % 4 == 0 {
-                crate::fb::pump_live_mid_inference();
-            }
-        }
-
-        // Upload companion DFlash2 drafter while upload staging is alive; reclaim staging after!
-        // Note: allocate DFlash2 right after staging, so move staging reclaim cleanly after both?
-        // Actually reuse `stg` for DFlash2, then keep DFlash2 permanently allocated in VRAM
-        // (staging was only 8-16 MiB and gets bypassed only if DFlash2 loaded!).
-        // Better: load DFlash2 BEFORE reclaiming staging (only 8 MiB gap when dense=Q8_0, 16 MiB when Q4_0).
-        let dflash = if cfg.dflash_enabled {
-            NvGpuDFlash2::try_load(
-                st,
-                m,
-                lm_head,
-                logits,
-                max_seq,
-                cfg.dflash_q4,
-                &mut stg,
-                q4k.quant_q8_rows,
-                q4k.mm,
-                q4k.rmsnorm_q_b,
-                q4k.swiglu_ilv_q,
-            )
-        } else {
-            None
-        };
-        drop(stg);
-        if dflash.is_none() {
-            st.restore_vram_cursor(stage_vram_mark);
-        }
-        if let Some(ref df) = dflash {
-            for (slot, &lid) in df.target_layers.iter().enumerate() {
-                if lid < lgpus.len() {
-                    lgpus[lid].tap_slot = Some(slot);
-                }
-            }
-        }
-
-        let mut cache = ExpertVramCache::build(
-            st,
-            m,
-            16,
-            arena_pa,
-            arena_cap as u64,
-            arena_gpu_va,
-        )?;
-        cache.set_tuning(cfg.promote_min_freq, cfg.max_promote_per_layer, cfg.max_inflight_ce);
-        cache.set_limit(cfg.cache_mib as u64);
-        cache.last_ce_sem = 0;
-        for (il, lg) in lgpus.iter_mut().enumerate() {
-            lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
-        }
-
-        let sem_va = st.next_compute_sem().0;
-        let mut eng = NvGpuQwen4 {
-            n_layers: c.n_layers,
-            dense_q4,
-            embed_dim: dim,
-            hc_dim,
-            hc_low_rank: c.hc_low_rank,
-            ssm_conv_dim: c.ssm_conv_dim,
-            ssm_d_inner: c.ssm_d_inner,
-            vocab_size: vocab,
-            max_seq_len: max_seq,
-            max_pools,
-            sel_stride,
-            idx_top_k: c.idx_top_k,
-            idx_kpool: kpool,
-            rms_eps: c.rms_norm_eps,
-            upload_ms: 0,
-            vram_used_mib: st.vram_used_mib(),
-            q4k,
-            sem_va,
-            lgpus,
+        Ok(Some(Q4Slabs {
+            w_slab,
+            state_slab_va: a.state_slab_va,
+            state_total: a.state_total,
+            kv_slab_va: a.kv_slab_va,
+            kv_total: a.kv_total,
+            kv_layer_bytes: a.kv_layer_bytes,
+            conv_base,
+            idx_acc_base,
+            gdn_save_qkvz_base,
+            gdn_save_conv_base,
+            gdn_save_ba_base,
+            gdn_qkvz_stride,
+            gdn_conv_stride,
+            gdn_ba_stride,
+            idx_save_k_base,
+            idx_k_stride,
+            stage_vram_mark: a.stage_vram_mark,
+            stg: Some(stg),
             a: ActAddrs {
                 res_hc,
                 hc_xn,
@@ -2858,12 +3677,12 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 act_dsum,
                 tap_va,
                 logits,
-                rope_cos,
-                rope_sin,
-                out_hc_norm,
-                out_hc_down,
-                out_hc_up,
-                lm_head,
+                rope_cos: 0,
+                rope_sin: 0,
+                out_hc_norm: 0,
+                out_hc_down: 0,
+                out_hc_up: 0,
+                lm_head: DenseMat { qs: 0, ds: 0, is_q4: dense_q4 },
                 emb_sys_va,
                 ple_sys_va,
                 cur_sys_va,
@@ -2871,69 +3690,114 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 top_idx_sys_va,
                 top_w_sys_va,
                 argmax_sys_va,
-                slot_g_sys_va,
-                slot_u_sys_va,
-                slot_d_sys_va,
-                slot_mask_sys_va,
-                slot_tokw_sys_va,
+                slot_g_sys_va: exp_desc_sys_va,
+                slot_u_sys_va: exp_desc_sys_va + 512,
+                slot_d_sys_va: exp_desc_sys_va + 1024,
+                slot_mask_sys_va: exp_desc_sys_va + 1536,
+                slot_tokw_sys_va: exp_desc_sys_va + 2048,
             },
+            graphs,
+            ts_sys,
+            ts_cap: a.ts_cap,
+            commit_sys,
+            commit_vram_va,
+            commit_cap: a.commit_cap,
+            graph_cap: a.graph_cap,
+            emb_sys,
+            ple_sys,
+            cur_sys,
+            moe_out_sys,
+            top_idx_sys,
+            top_w_sys,
+            argmax_sys,
+            exp_desc_sys,
+        }))
+    }
+
+    fn finish_engine(&mut self, st: &mut ComputeState, m: &Qwen4ExpModel<'_>) -> Result<NvGpuQwen4, String> {
+        let c = &m.config;
+        let dim = c.embed_dim;
+        let hc_dim = c.hc_dim;
+        let vocab = c.vocab_size;
+        let max_seq = c.max_seq_len;
+        let kpool = c.idx_kpool.max(1);
+        let max_pools = (max_seq / kpool).max(1);
+        let sel_stride = c.idx_top_k + kpool + 4;
+        let slabs = self.slabs.take().expect("q4 slabs missing in finish");
+        let q4k = self.q4k.expect("q4k missing in finish");
+        let cache = self.cache.take().expect("q4 cache missing in finish");
+        let sem_va = st.compute_sem_va();
+        let mut eng = NvGpuQwen4 {
+            n_layers: c.n_layers,
+            dense_q4: self.cfg.dense_q4,
+            embed_dim: dim,
+            hc_dim,
+            hc_low_rank: c.hc_low_rank,
+            ssm_conv_dim: c.ssm_conv_dim,
+            ssm_d_inner: c.ssm_d_inner,
+            vocab_size: vocab,
+            max_seq_len: max_seq,
+            max_pools,
+            sel_stride,
+            idx_top_k: c.idx_top_k,
+            idx_kpool: kpool,
+            rms_eps: c.rms_norm_eps,
+            upload_ms: 0,
+            base_vram_mib: self.base_vram_mib,
+            last_venus_clients: self.last_venus_clients,
+            vram_used_mib: st.vram_used_mib(),
+            q4k,
+            sem_va,
+            lgpus: core::mem::take(&mut self.lgpus),
+            a: slabs.a,
             cache,
-            dflash,
+            dflash: self.dflash.take(),
             mtp: m.mtp.as_ref().map(|_| MtpRuntime::new(m)),
             prof: Qwen4Prof::default(),
-            state_slab_va,
-            state_slab_bytes: state_total,
+            state_slab_va: slabs.state_slab_va,
+            state_slab_bytes: slabs.state_total,
             token_history: Vec::with_capacity(max_seq.min(256)),
             ple_hist_pos: 0,
             pending_pos0: 0,
             pending_hpos: 0,
             pending_btok: 0,
-            graph_cap,
+            graph_cap: slabs.graph_cap,
             graph_lru_tick: 0,
-            graphs,
-            ts_sys_va,
-            ts_sys_pa,
-            ts_cap,
+            graphs: slabs.graphs,
+            ts_sys: slabs.ts_sys,
+            ts_cap: slabs.ts_cap,
             qmd_prof_batches: 0,
             qmd_prof_tokens: 0,
             qmd_prof_stats: Vec::with_capacity(48),
-            commit_sys_va,
-            commit_sys_pa,
-            commit_vram_va,
-            commit_cap,
+            commit_sys: slabs.commit_sys,
+            commit_vram_va: slabs.commit_vram_va,
+            commit_cap: slabs.commit_cap,
             commit_built: false,
             commit_last_slot: 0,
             commit_ple_hpos_off: None,
             commit_ku_offs: Vec::with_capacity(64),
             commit_qsa_offs: Vec::with_capacity(c.n_attn_layers),
-            emb_sys_pa,
-            ple_sys_pa,
-            cur_sys_pa,
-            moe_out_sys_pa,
-            top_idx_sys_pa,
-            top_w_sys_pa,
-            argmax_sys_pa,
-            exp_desc_sys_pa,
-            slot_g_sys_pa,
-            slot_u_sys_pa,
-            slot_d_sys_pa,
-            slot_mask_sys_pa,
-            slot_tokw_sys_pa,
+            emb_sys: slabs.emb_sys,
+            ple_sys: slabs.ple_sys,
+            cur_sys: slabs.cur_sys,
+            moe_out_sys: slabs.moe_out_sys,
+            top_idx_sys: slabs.top_idx_sys,
+            top_w_sys: slabs.top_w_sys,
+            argmax_sys: slabs.argmax_sys,
+            exp_desc_sys: slabs.exp_desc_sys,
             patch_copies: Vec::with_capacity(224),
             moe_scratch: Qwen4MoeScratch::new(dim, c.ff_exp, c.n_experts_used),
             grouped_scratch: Qwen4GroupedMoeScratch::new(dim, c.ff_exp, crate::smp::online_cores().max(1)),
             cur_host: vec![0.0; MAX_BATCH * dim],
             moe_host: vec![0.0; MAX_BATCH * dim],
         };
-
-        // Pre-arm B=1 with logits for immediate parity check.
         eng.select_graph(st, 1, true, HeadMode::All, false)?;
         eng.prof.rebuilds = 0;
-        eng.upload_ms = (cpu::now_nanos() - t0) / 1_000_000;
+        eng.upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
         kprintln!(
             "[nvgpu-qwen4] READY in {}ms: dense={} {} cached exp slots ({} MiB) dflash2={} ctx={} {}MiB VRAM used ({}MiB free)",
             eng.upload_ms,
-            if dense_q4 { "Q4_0" } else { "Q8_0" },
+            if self.cfg.dense_q4 { "Q4_0" } else { "Q8_0" },
             eng.cache.stats.total_slots,
             eng.cache.stats.total_mib,
             eng.dflash.is_some(),
@@ -2942,28 +3806,47 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             st.vram_free_mib()
         );
         Ok(eng)
-    })?;
-
-    unsafe {
-        ACTIVE_Q4 = Some(engine);
     }
-    ACTIVE_FLAG.store(true, Ordering::Release);
-    Ok(true)
+}
+
+impl Drop for Qwen4UploadJob {
+    fn drop(&mut self) {
+        if self.boosted && !self.finished {
+            nvgpu_exec::set_compute_boost(false);
+        }
+        // Drop any DFlash2 disk streamer before clearing GPU state.
+        self.stage = Q4UploadStage::Done;
+        if self.allocated && !self.finished {
+            let _ = nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                st.reset_model_arena();
+                Ok(())
+            });
+        }
+    }
+}
+
+pub fn begin_upload(m: &Qwen4ExpModel<'_>) -> Result<Option<Qwen4UploadJob>, String> {
+    clear_active_for_reupload();
+    if !nvgpu_exec::is_llm_compute_ready() {
+        return Ok(None);
+    }
+    Qwen4UploadJob::start(m)
 }
 
 #[inline]
 pub(crate) fn record_patch(
     copies: &mut Vec<(u64, u64, usize)>,
     vram_base: u64,
-    sys_va_base: u64,
-    sys_pa_base: u64,
+    sys: &GpuSysBuf,
     off: usize,
     len: usize,
 ) {
-    flush_dma_pub(sys_pa_base + off as u64, len);
-    copies.push((vram_base + off as u64, sys_va_base + off as u64, len));
+    sys.flush(off, len);
+    copies.push((vram_base + off as u64, sys.gpu_va() + off as u64, len));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_mtp_argmax(
     st: &mut ComputeState,
     a: &ActAddrs,
@@ -2971,25 +3854,21 @@ fn project_mtp_argmax(
     embed_dim: usize,
     vocab_size: usize,
     commit_vram_va: u64,
-    commit_sys_va: u64,
-    commit_sys_pa: u64,
+    commit_sys: &GpuSysBuf,
     commit_cap: usize,
-    moe_out_sys_pa: u64,
-    argmax_sys_pa: u64,
+    moe_out_sys: &GpuSysBuf,
+    argmax_sys: &GpuSysBuf,
     cur: &[f32],
     head_built: &mut bool,
 ) -> Result<u32, String> {
-    unsafe {
-        core::ptr::copy_nonoverlapping(cur.as_ptr(), moe_out_sys_pa as *mut f32, embed_dim);
-    }
-    flush_dma_pub(moe_out_sys_pa, embed_dim * 4);
-    let base_off = (MTP_HEAD_SLOT * SLOT_STRIDE) as u64;
-    let hv = commit_vram_va + base_off;
-    let hsv = commit_sys_va + base_off;
-    let hsp = commit_sys_pa + base_off;
+    moe_out_sys.write_f32_slice(0, &cur[..embed_dim])?;
+    moe_out_sys.flush(0, embed_dim * 4);
+    let base_off = MTP_HEAD_SLOT * SLOT_STRIDE;
+    let hv = commit_vram_va + base_off as u64;
+    let hsys = commit_sys.slice(base_off, (commit_cap - MTP_HEAD_SLOT) * SLOT_STRIDE);
     let (sva, sem_t) = st.next_compute_sem();
     if !*head_built {
-        let mut cb = ChainBuilder::new(hv, hsp, commit_cap - MTP_HEAD_SLOT);
+        let mut cb = ChainBuilder::new(hv, hsys.clone(), commit_cap - MTP_HEAD_SLOT);
         let dim = embed_dim as u32;
         let nblk = dim / 32;
         let mut qp = [0u8; 36];
@@ -3017,22 +3896,22 @@ fn project_mtp_argmax(
         wr32(&mut amp, 16, vocab_size as u32);
         wr32(&mut amp, 20, 1);
         let last = cb.push(&qkb::K_Q4_ARGMAX_F32_B, q4k.argmax_b, 1, 256, &amp);
-        patch_qmd_raw(hsp + (last * SLOT_STRIDE) as u64, |q| {
+        cb.check()?;
+        hsys.patch_qmd(last * SLOT_STRIDE, |q| {
             q.set_release0(sva, sem_t);
-        });
+        })?;
         let bytes = cb.count * SLOT_STRIDE;
-        flush_dma_pub(hsp, bytes);
-        st.dma_copy_sync(hv, hsv, bytes)?;
+        hsys.flush(0, bytes);
+        st.dma_copy_sync(hv, hsys.gpu_va(), bytes)?;
         *head_built = true;
     } else {
         let rel_off = 2 * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-        unsafe { write_volatile((hsp + rel_off as u64) as *mut u32, sem_t) };
-        flush_dma_pub(hsp + rel_off as u64, 4);
-        st.dma_copy_sync(hv + rel_off as u64, hsv + rel_off as u64, 4)?;
+        hsys.write_u32(rel_off, sem_t)?;
+        hsys.flush(rel_off, 4);
+        st.dma_copy_sync(hv + rel_off as u64, hsys.gpu_va() + rel_off as u64, 4)?;
     }
     st.submit_qmd_chain_sync(hv, sem_t, 4000, "q4_mtp_head")?;
-    fence(Ordering::Acquire);
-    Ok(unsafe { read_volatile(argmax_sys_pa as *const u32) })
+    argmax_sys.read_u32(0)
 }
 
 /// Runs the companion DFlash2 GPU block-diffusion drafter (or built-in `blk.40` MTP fallback)
@@ -3081,11 +3960,10 @@ pub fn draft_tokens(
     let dim = g.embed_dim;
     let vocab = g.vocab_size;
     let cv = g.commit_vram_va;
-    let csv = g.commit_sys_va;
-    let csp = g.commit_sys_pa;
+    let csys = g.commit_sys.clone();
     let ccap = g.commit_cap;
-    let moe_pa = g.moe_out_sys_pa;
-    let arg_pa = g.argmax_sys_pa;
+    let moe_sys = g.moe_out_sys.clone();
+    let arg_sys = g.argmax_sys.clone();
     nvgpu_exec::with_compute(|st| {
         model
             .mtp_step_hidden(anchor_tok, &mtp.h_prev, mtp.pos, &mut mtp.state, &runner, Some(&mut mtp.cur))
@@ -3093,7 +3971,7 @@ pub fn draft_tokens(
         mtp.pos += 1;
         mtp.has_prev = false;
         let first_tok = project_mtp_argmax(
-            st, a, q4k, dim, vocab, cv, csv, csp, ccap, moe_pa, arg_pa, &mtp.cur, &mut mtp.head_built,
+            st, a, q4k, dim, vocab, cv, &csys, ccap, &moe_sys, &arg_sys, &mtp.cur, &mut mtp.head_built,
         )?;
         out_tokens.push(first_tok);
         if n_draft > 1 {
@@ -3112,7 +3990,7 @@ pub fn draft_tokens(
                     )
                     .map_err(String::from)?;
                 cur_tok = project_mtp_argmax(
-                    st, a, q4k, dim, vocab, cv, csv, csp, ccap, moe_pa, arg_pa, &mtp.cur, &mut mtp.head_built,
+                    st, a, q4k, dim, vocab, cv, &csys, ccap, &moe_sys, &arg_sys, &mtp.cur, &mut mtp.head_built,
                 )?;
                 out_tokens.push(cur_tok);
                 mtp.h_tmp.copy_from_slice(mtp.state.res_hc());
@@ -3179,20 +4057,20 @@ pub fn forward_batch(
 
     let t_emb = cpu::now_nanos();
     let dim = g.embed_dim;
-    let emb_dst = unsafe { core::slice::from_raw_parts_mut(g.emb_sys_pa as *mut f32, b_tok * dim) };
     let has_ple = model.config.ple_layer.is_some();
-    let ple_dst = unsafe { core::slice::from_raw_parts_mut(g.ple_sys_pa as *mut f32, b_tok * dim) };
     g.token_history.truncate(pos0);
     for (t, &tok) in tokens.iter().enumerate() {
-        model.lookup_token_embd(tok, &mut emb_dst[t * dim..(t + 1) * dim]);
+        model.lookup_token_embd(tok, &mut g.cur_host[t * dim..(t + 1) * dim]);
         if has_ple {
-            model.lookup_ple_embd(&g.token_history, tok, &mut ple_dst[t * dim..(t + 1) * dim]);
+            model.lookup_ple_embd(&g.token_history, tok, &mut g.moe_host[t * dim..(t + 1) * dim]);
         }
         g.token_history.push(tok);
     }
-    flush_dma_pub(g.emb_sys_pa, b_tok * dim * 4);
+    g.emb_sys.write_f32_slice(0, &g.cur_host[..b_tok * dim])?;
+    g.emb_sys.flush(0, b_tok * dim * 4);
     if has_ple {
-        flush_dma_pub(g.ple_sys_pa, b_tok * dim * 4);
+        g.ple_sys.write_f32_slice(0, &g.moe_host[..b_tok * dim])?;
+        g.ple_sys.flush(0, b_tok * dim * 4);
     }
     g.cache.begin_step();
 
@@ -3230,26 +4108,29 @@ pub fn forward_batch(
     };
 
     nvgpu_exec::with_compute(|st| {
+        if st.is_shared_card() {
+            let vc = crate::gpu_bridge::active_venus_client_count();
+            if vc != g.last_venus_clients {
+                apply_shared_vram_budget(g, st, vc);
+            }
+        }
         let qmd_prof = CFG_QMD_PROF.load(Ordering::Relaxed);
         let g_slot = g.select_graph(st, b_tok, commit, head, qmd_prof)?;
         if qmd_prof {
-            unsafe {
-                core::ptr::write_bytes(g.ts_sys_pa as *mut u8, 0, g.ts_cap * 16);
-            }
-            flush_dma_pub(g.ts_sys_pa, g.ts_cap * 16);
+            g.ts_sys.zero(0, g.ts_cap * 16)?;
+            g.ts_sys.flush(0, g.ts_cap * 16);
         }
 
-        let (gv, gsv, gsp, msp, tail_first_add, tail_first_skip, tail_last_slot, n_handoffs) = {
+        let (gv, gsys, msys, tail_first_add, tail_first_skip, tail_last_slot, n_handoffs) = {
             let cg = &mut g.graphs[g_slot];
             let gv = cg.vram_va;
-            let gsv = cg.sys_va;
-            let gsp = cg.sys_pa;
+            let gsys = cg.sys.clone();
             let pc = &mut g.patch_copies;
             pc.clear();
 
             if let Some(off) = cg.ple_hpos_off {
-                unsafe { write_volatile((gsp + off as u64) as *mut u32, hpos_start as u32) };
-                record_patch(pc, gv, gsv, gsp, off, 4);
+                gsys.write_u32(off, hpos_start as u32)?;
+                record_patch(pc, gv, &gsys, off, 4);
             }
 
             let use_sk = b_tok == 1 && (pos0 + 1) >= 512;
@@ -3263,32 +4144,25 @@ pub fn forward_batch(
                 } else {
                     (qp.attn_sel_off, qp.attn_pos_off)
                 };
-                unsafe {
-                    write_volatile((gsp + qp.idx_pos_off as u64) as *mut u32, pos0_u32);
-                    write_volatile((gsp + qp.norm_pos_off as u64) as *mut u32, pos0_u32);
-                    write_volatile((gsp + sel_off as u64) as *mut u64, sel_va);
-                    write_volatile((gsp + pos_off as u64) as *mut u32, pos0_u32);
-                }
-                record_patch(pc, gv, gsv, gsp, qp.idx_pos_off, 4);
-                record_patch(pc, gv, gsv, gsp, qp.norm_pos_off, 4);
-                record_patch(pc, gv, gsv, gsp, sel_off, 8);
-                record_patch(pc, gv, gsv, gsp, pos_off, 4);
+                gsys.write_u32(qp.idx_pos_off, pos0_u32)?;
+                gsys.write_u32(qp.norm_pos_off, pos0_u32)?;
+                gsys.write_u64(sel_off, sel_va)?;
+                gsys.write_u32(pos_off, pos0_u32)?;
+                record_patch(pc, gv, &gsys, qp.idx_pos_off, 4);
+                record_patch(pc, gv, &gsys, qp.norm_pos_off, 4);
+                record_patch(pc, gv, &gsys, sel_off, 8);
+                record_patch(pc, gv, &gsys, pos_off, 4);
 
                 if any_sparse {
                     let sc_base = qp.idx_sc_slot * SLOT_STRIDE;
-                    set_slot_grid_x(gsp + sc_base as u64, sc_gx);
-                    unsafe {
-                        write_volatile((gsp + qp.idx_sc_pos_off as u64) as *mut u32, pos0_u32);
-                        write_volatile(
-                            (gsp + (qp.idx_sc_pos_off + 4) as u64) as *mut u32,
-                            n_pool_max as u32,
-                        );
-                        write_volatile((gsp + qp.idx_top_pos_off as u64) as *mut u32, pos0_u32);
-                    }
-                    record_patch(pc, gv, gsv, gsp, sc_base + QMD_GRID_X_OFF, 4);
-                    record_patch(pc, gv, gsv, gsp, sc_base + CBUF_GRID_X_OFF, 4);
-                    record_patch(pc, gv, gsv, gsp, qp.idx_sc_pos_off, 8);
-                    record_patch(pc, gv, gsv, gsp, qp.idx_top_pos_off, 4);
+                    set_slot_grid_x(&gsys, sc_base, sc_gx)?;
+                    gsys.write_u32(qp.idx_sc_pos_off, pos0_u32)?;
+                    gsys.write_u32(qp.idx_sc_pos_off + 4, n_pool_max as u32)?;
+                    gsys.write_u32(qp.idx_top_pos_off, pos0_u32)?;
+                    record_patch(pc, gv, &gsys, sc_base + QMD_GRID_X_OFF, 4);
+                    record_patch(pc, gv, &gsys, sc_base + CBUF_GRID_X_OFF, 4);
+                    record_patch(pc, gv, &gsys, qp.idx_sc_pos_off, 8);
+                    record_patch(pc, gv, &gsys, qp.idx_top_pos_off, 4);
                 }
                 if flip_sparse || flip_sk {
                     let attn_entry = if use_sk {
@@ -3299,13 +4173,13 @@ pub fn forward_batch(
                     let nr_off = qp.norm_rope_slot * SLOT_STRIDE;
                     let nr_target = if any_sparse { qp.idx_q_slot } else { attn_entry };
                     let nr_va = gv + (nr_target * SLOT_STRIDE) as u64;
-                    patch_qmd_raw(gsp + nr_off as u64, |q| q.set_dependent(nr_va));
-                    record_patch(pc, gv, gsv, gsp, nr_off, 256);
+                    gsys.patch_qmd(nr_off, |q| q.set_dependent(nr_va))?;
+                    record_patch(pc, gv, &gsys, nr_off, 256);
                     if flip_sk && qp.sk_part_slot.is_some() {
                         let top_off = qp.idx_top_slot * SLOT_STRIDE;
                         let att_va = gv + (attn_entry * SLOT_STRIDE) as u64;
-                        patch_qmd_raw(gsp + top_off as u64, |q| q.set_dependent(att_va));
-                        record_patch(pc, gv, gsv, gsp, top_off, 256);
+                        gsys.patch_qmd(top_off, |q| q.set_dependent(att_va))?;
+                        record_patch(pc, gv, &gsys, top_off, 256);
                     }
                 }
             }
@@ -3313,9 +4187,8 @@ pub fn forward_batch(
             cg.qsa_sk_armed = use_sk;
             (
                 gv,
-                gsv,
-                gsp,
-                cg.moe_sys_pa,
+                gsys,
+                cg.moe_sys.clone(),
                 cg.tail_first_add,
                 cg.tail_first_skip,
                 cg.tail_last_slot,
@@ -3329,21 +4202,21 @@ pub fn forward_batch(
             let (_, pt) = st.next_compute_sem();
             pre_targets[i] = pt;
             let poff = h.pre_last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            unsafe { write_volatile((gsp + poff as u64) as *mut u32, pt) };
-            record_patch(&mut g.patch_copies, gv, gsv, gsp, poff, 4);
+            gsys.write_u32(poff, pt)?;
+            record_patch(&mut g.patch_copies, gv, &gsys, poff, 4);
 
             let (_, shtt) = st.next_compute_sem();
             sh_targets[i] = shtt;
             if !h.has_gpu_cache {
                 let soff = h.shexp_last_nocache * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-                unsafe { write_volatile((gsp + soff as u64) as *mut u32, shtt) };
-                record_patch(&mut g.patch_copies, gv, gsv, gsp, soff, 4);
+                gsys.write_u32(soff, shtt)?;
+                record_patch(&mut g.patch_copies, gv, &gsys, soff, 4);
             }
         }
         let (_, tail_target) = st.next_compute_sem();
         let toff = tail_last_slot * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-        unsafe { write_volatile((gsp + toff as u64) as *mut u32, tail_target) };
-        record_patch(&mut g.patch_copies, gv, gsv, gsp, toff, 4);
+        gsys.write_u32(toff, tail_target)?;
+        record_patch(&mut g.patch_copies, gv, &gsys, toff, 4);
 
         st.dma_copy_batch_sync(&g.patch_copies)?;
         g.prof.patch_dma_ns += cpu::now_nanos().saturating_sub(t_patch);
@@ -3370,16 +4243,29 @@ pub fn forward_batch(
             } else {
                 h_pre_first_skip
             };
-            st.submit_qmd_chain_sync(
+            if let Err(err) = st.submit_qmd_chain_sync(
                 gv + (entry_slot * SLOT_STRIDE) as u64,
                 pre_targets[i],
                 4000,
                 "q4_pre_b",
-            )?;
+            ) {
+                kprintln!(
+                    "[nvgpu-qwen4] fault context: stage=q4_pre_b layer={i}/{n_handoffs} b_tok={b_tok} pos0={pos0} commit={commit} prev_miss={prev_had_cpu_miss} entry={entry_slot} gv={gv:#x} gsys={:#x} msys={:#x} emb_sys={:#x} res_hc={:#x} state={:#x} rope={:#x} sem={:#x} init_prog={:#x} card=({})",
+                    gsys.gpu_va(),
+                    msys.gpu_va(),
+                    g.a.emb_sys_va,
+                    g.a.res_hc,
+                    g.state_slab_va,
+                    g.a.rope_cos,
+                    g.sem_va,
+                    g.q4k.init_hc_b,
+                    st.debug_va_summary(),
+                );
+                return Err(err);
+            }
             let t1 = cpu::now_nanos();
             g.prof.gpu_pre_ns += t1.saturating_sub(t0);
 
-            fence(Ordering::Acquire);
             let mut eid_to_u = [-1i8; 256];
             let mut u_eid = [0usize; MAX_UNIQ_EXP];
             let mut u_mask = [0u32; MAX_UNIQ_EXP];
@@ -3388,26 +4274,31 @@ pub fn forward_batch(
             let mut u_hit: [Option<(u64, u64, u64)>; MAX_UNIQ_EXP] = [None; MAX_UNIQ_EXP];
             let mut n_uniq = 0usize;
 
-            unsafe {
-                for t in 0..b_tok {
-                    let row = t * 8;
-                    for s in 0..8 {
-                        let eid = read_volatile((g.top_idx_sys_pa as *const u32).add(row + s)) as usize;
-                        let w = read_volatile((g.top_w_sys_pa as *const f32).add(row + s));
-                        let slot = eid_to_u[eid];
-                        let u = if slot >= 0 {
-                            slot as usize
-                        } else {
-                            let nu = n_uniq;
-                            eid_to_u[eid] = nu as i8;
-                            u_eid[nu] = eid;
-                            n_uniq += 1;
-                            nu
-                        };
-                        u_mask[u] |= 1u32 << t;
-                        u_w[u][t] = w;
-                        u_wsum[u] += w;
-                    }
+            let mut top_idx_buf = [0u32; MAX_BATCH * 8];
+            let mut top_w_buf = [0.0f32; MAX_BATCH * 8];
+            let idx_bytes = unsafe {
+                core::slice::from_raw_parts_mut(top_idx_buf.as_mut_ptr() as *mut u8, b_tok * 8 * 4)
+            };
+            g.top_idx_sys.read_bytes(0, idx_bytes)?;
+            g.top_w_sys.read_f32_slice(0, &mut top_w_buf[..b_tok * 8])?;
+            for t in 0..b_tok {
+                let row = t * 8;
+                for s in 0..8 {
+                    let eid = (top_idx_buf[row + s] as usize).min(255);
+                    let w = top_w_buf[row + s];
+                    let slot = eid_to_u[eid];
+                    let u = if slot >= 0 {
+                        slot as usize
+                    } else {
+                        let nu = n_uniq;
+                        eid_to_u[eid] = nu as i8;
+                        u_eid[nu] = eid;
+                        n_uniq += 1;
+                        nu
+                    };
+                    u_mask[u] |= 1u32 << t;
+                    u_w[u][t] = w;
+                    u_wsum[u] += w;
                 }
             }
 
@@ -3478,95 +4369,84 @@ pub fn forward_batch(
             let mut miss_w = [[0.0f32; MAX_BATCH]; MAX_UNIQ_EXP];
             let mut miss_cnt = 0usize;
 
-            unsafe {
-                for u in 0..n_uniq {
-                    if !keep[u] {
-                        continue;
-                    }
-                    if let Some((gva, uva, dva)) = u_hit[u] {
-                        write_volatile((g.slot_g_sys_pa as *mut u64).add(hit_cnt), gva);
-                        if h_merged_gu {
-                            uva_tmp[hit_cnt] = uva;
-                            msk_tmp[hit_cnt] = u_mask[u];
-                        } else {
-                            write_volatile((g.slot_u_sys_pa as *mut u64).add(hit_cnt), uva);
-                        }
-                        write_volatile((g.slot_d_sys_pa as *mut u64).add(hit_cnt), dva);
-                        write_volatile((g.slot_mask_sys_pa as *mut u32).add(hit_cnt), u_mask[u]);
-                        let tw_dst = (g.slot_tokw_sys_pa as *mut f32).add(hit_cnt * MAX_BATCH);
-                        for t in 0..b_tok {
-                            write_volatile(tw_dst.add(t), u_w[u][t]);
-                        }
-                        hit_cnt += 1;
-                    } else {
-                        miss_eids[miss_cnt] = u_eid[u];
-                        miss_masks[miss_cnt] = u_mask[u];
-                        miss_w[miss_cnt] = u_w[u];
-                        miss_cnt += 1;
-                    }
+            let mut exp_desc_stage = [0u8; 4096];
+            for u in 0..n_uniq {
+                if !keep[u] {
+                    continue;
                 }
-                if h_has_gpu_cache {
-                    let launch_e = (hit_cnt.max(1)) as u32;
-                    let mpa = msp + (h_layer_idx * 4 * SLOT_STRIDE) as u64;
+                if let Some((gva, uva, dva)) = u_hit[u] {
+                    wr64(&mut exp_desc_stage, hit_cnt * 8, gva);
                     if h_merged_gu {
-                        if hit_cnt == 0 {
-                            write_volatile(g.slot_mask_sys_pa as *mut u32, 0u32);
-                            write_volatile((g.slot_mask_sys_pa as *mut u32).add(1), 0u32);
-                        } else {
-                            for k in 0..hit_cnt {
-                                write_volatile(
-                                    (g.slot_g_sys_pa as *mut u64).add(hit_cnt + k),
-                                    uva_tmp[k],
-                                );
-                                write_volatile(
-                                    (g.slot_mask_sys_pa as *mut u32).add(hit_cnt + k),
-                                    msk_tmp[k],
-                                );
-                            }
-                        }
-                        flush_dma_pub(g.exp_desc_sys_pa, 4096);
-                        set_slot_grid_x(mpa, h_g_cta * launch_e * 2);
-                        let silu_pa = mpa + SLOT_STRIDE as u64;
-                        set_slot_grid_x(silu_pa, (launch_e * bt_u * 16).div_ceil(4));
-                        let up_va = g.a.moe_gate + (launch_e as u64) * (bt_u as u64) * 512 * 4;
-                        write_volatile((silu_pa + (256 + 0x160 + 8) as u64) as *mut u64, up_va);
-                        write_volatile((silu_pa + (256 + 0x160 + 48) as u64) as *mut u32, launch_e);
-                        let dn_pa = mpa + (2 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(dn_pa, h_d_cta * launch_e);
-                        write_volatile((dn_pa + QMD_REL0_PAYLOAD_OFF as u64) as *mut u32, sh_targets[i]);
-                        flush_dma_pub(mpa, 3 * SLOT_STRIDE);
+                        uva_tmp[hit_cnt] = uva;
+                        msk_tmp[hit_cnt] = u_mask[u];
                     } else {
-                        if hit_cnt == 0 {
-                            write_volatile(g.slot_mask_sys_pa as *mut u32, 0u32);
-                        }
-                        flush_dma_pub(g.exp_desc_sys_pa, 4096);
-                        set_slot_grid_x(mpa, h_g_cta * launch_e);
-                        set_slot_grid_x(mpa + SLOT_STRIDE as u64, h_u_cta * launch_e);
-                        let silu_pa = mpa + (2 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(silu_pa, (launch_e * bt_u * 16).div_ceil(4));
-                        write_volatile((silu_pa + (256 + 0x160 + 48) as u64) as *mut u32, launch_e);
-                        let dn_pa = mpa + (3 * SLOT_STRIDE) as u64;
-                        set_slot_grid_x(dn_pa, h_d_cta * launch_e);
-                        write_volatile((dn_pa + QMD_REL0_PAYLOAD_OFF as u64) as *mut u32, sh_targets[i]);
-                        flush_dma_pub(mpa, 4 * SLOT_STRIDE);
+                        wr64(&mut exp_desc_stage, 512 + hit_cnt * 8, uva);
                     }
+                    wr64(&mut exp_desc_stage, 1024 + hit_cnt * 8, dva);
+                    wr32(&mut exp_desc_stage, 1536 + hit_cnt * 4, u_mask[u]);
+                    let tw_base = 2048 + hit_cnt * MAX_BATCH * 4;
+                    for t in 0..b_tok {
+                        wrf32(&mut exp_desc_stage, tw_base + t * 4, u_w[u][t]);
+                    }
+                    hit_cnt += 1;
+                } else {
+                    miss_eids[miss_cnt] = u_eid[u];
+                    miss_masks[miss_cnt] = u_mask[u];
+                    miss_w[miss_cnt] = u_w[u];
+                    miss_cnt += 1;
+                }
+            }
+            if h_has_gpu_cache {
+                let launch_e = (hit_cnt.max(1)) as u32;
+                let moff = h_layer_idx * 4 * SLOT_STRIDE;
+                if h_merged_gu {
+                    if hit_cnt == 0 {
+                        wr32(&mut exp_desc_stage, 1536, 0u32);
+                        wr32(&mut exp_desc_stage, 1540, 0u32);
+                    } else {
+                        for k in 0..hit_cnt {
+                            wr64(&mut exp_desc_stage, (hit_cnt + k) * 8, uva_tmp[k]);
+                            wr32(&mut exp_desc_stage, 1536 + (hit_cnt + k) * 4, msk_tmp[k]);
+                        }
+                    }
+                    g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
+                    g.exp_desc_sys.flush(0, 4096);
+                    set_slot_grid_x(&msys, moff, h_g_cta * launch_e * 2)?;
+                    let silu_off = moff + SLOT_STRIDE;
+                    set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                    let up_va = g.a.moe_gate + (launch_e as u64) * (bt_u as u64) * 512 * 4;
+                    msys.write_u64(silu_off + 256 + 0x160 + 8, up_va)?;
+                    msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
+                    let dn_off = moff + 2 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                    msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i])?;
+                    msys.flush(moff, 3 * SLOT_STRIDE);
+                } else {
+                    if hit_cnt == 0 {
+                        wr32(&mut exp_desc_stage, 1536, 0u32);
+                    }
+                    g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
+                    g.exp_desc_sys.flush(0, 4096);
+                    set_slot_grid_x(&msys, moff, h_g_cta * launch_e)?;
+                    set_slot_grid_x(&msys, moff + SLOT_STRIDE, h_u_cta * launch_e)?;
+                    let silu_off = moff + 2 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                    msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
+                    let dn_off = moff + 3 * SLOT_STRIDE;
+                    set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                    msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i])?;
+                    msys.flush(moff, 4 * SLOT_STRIDE);
                 }
             }
 
             // Launch GPU shared expert + exact `hit_cnt` cached routed experts ASYNC!
-            st.submit_qmd_chain_async(gv + (h_shexp_first * SLOT_STRIDE) as u64);
+            st.submit_qmd_chain_async(gv + (h_shexp_first * SLOT_STRIDE) as u64)?;
 
             g.prof.total_layers += 1;
             let t2 = cpu::now_nanos();
             if miss_cnt > 0 {
                 let n_elem = b_tok * dim;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        g.cur_sys_pa as *const f32,
-                        g.cur_host.as_mut_ptr(),
-                        n_elem,
-                    );
-                }
+                g.cur_sys.read_f32_slice(0, &mut g.cur_host[..n_elem])?;
                 if b_tok == 1 {
                     let mut mw1 = [0.0f32; 8];
                     for m_i in 0..miss_cnt {
@@ -3595,14 +4475,8 @@ pub fn forward_batch(
                         &mut g.grouped_scratch,
                     );
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        g.moe_host.as_ptr(),
-                        g.moe_out_sys_pa as *mut f32,
-                        n_elem,
-                    );
-                }
-                flush_dma_pub(g.moe_out_sys_pa, n_elem * 4);
+                g.moe_out_sys.write_f32_slice(0, &g.moe_host[..n_elem])?;
+                g.moe_out_sys.flush(0, n_elem * 4);
                 g.cache.maybe_promote_missed(st, h_layer_idx, &miss_eids[..miss_cnt], b_tok);
                 prev_had_cpu_miss = true;
             } else {
@@ -3612,7 +4486,16 @@ pub fn forward_batch(
             let t3 = cpu::now_nanos();
             g.prof.overlap_cpu_ns += t3.saturating_sub(t2);
 
-            st.wait_compute_sem(sh_targets[i], 4000, "q4_shexp_moe_b")?;
+            if let Err(err) = st.wait_compute_sem(sh_targets[i], 4000, "q4_shexp_moe_b") {
+                kprintln!(
+                    "[nvgpu-qwen4] fault context: stage=q4_shexp_moe_b layer={i}/{n_handoffs} b_tok={b_tok} pos0={pos0} commit={commit} hit_cnt={hit_cnt} miss_cnt={miss_cnt} gv={gv:#x} msys={:#x} exp_desc={:#x} sem={:#x} card=({})",
+                    msys.gpu_va(),
+                    g.a.slot_g_sys_va,
+                    g.sem_va,
+                    st.debug_va_summary(),
+                );
+                return Err(err);
+            }
             g.prof.overlap_wait_ns += cpu::now_nanos().saturating_sub(t3);
         }
 
@@ -3622,12 +4505,21 @@ pub fn forward_batch(
         } else {
             tail_first_skip
         };
-        st.submit_qmd_chain_sync(
+        if let Err(err) = st.submit_qmd_chain_sync(
             gv + (tail_entry * SLOT_STRIDE) as u64,
             tail_target,
             4000,
             "q4_tail_b",
-        )?;
+        ) {
+            kprintln!(
+                "[nvgpu-qwen4] fault context: stage=q4_tail_b b_tok={b_tok} pos0={pos0} commit={commit} prev_miss={prev_had_cpu_miss} entry={tail_entry} gv={gv:#x} logits={:#x} argmax={:#x} sem={:#x} card=({})",
+                g.a.logits,
+                g.a.argmax_sys_va,
+                g.sem_va,
+                st.debug_va_summary(),
+            );
+            return Err(err);
+        }
         g.prof.tail_ns += cpu::now_nanos().saturating_sub(t_tail);
         if qmd_prof {
             g.record_qmd_prof(g_slot, &layer_added[..n_handoffs], prev_had_cpu_miss, b_tok);
@@ -3662,8 +4554,7 @@ pub fn forward_batch(
         match mode {
             BatchLogitsMode::None => Ok(()),
             BatchLogitsMode::Last => {
-                fence(Ordering::Acquire);
-                out_greedy[0] = unsafe { read_volatile(g.argmax_sys_pa as *const u32) };
+                out_greedy[0] = g.argmax_sys.read_u32(0)?;
                 if let Some(dst) = out_logits {
                     let n = dst.len().min(g.vocab_size);
                     let bytes = unsafe {
@@ -3674,20 +4565,14 @@ pub fn forward_batch(
                 Ok(())
             }
             BatchLogitsMode::AllGreedy => {
-                fence(Ordering::Acquire);
-                unsafe {
-                    for t in 0..b_tok {
-                        out_greedy[t] = read_volatile((g.argmax_sys_pa as *const u32).add(t));
-                    }
+                for t in 0..b_tok {
+                    out_greedy[t] = g.argmax_sys.read_u32(t * 4)?;
                 }
                 Ok(())
             }
             BatchLogitsMode::AllLogits => {
-                fence(Ordering::Acquire);
-                unsafe {
-                    for t in 0..b_tok {
-                        out_greedy[t] = read_volatile((g.argmax_sys_pa as *const u32).add(t));
-                    }
+                for t in 0..b_tok {
+                    out_greedy[t] = g.argmax_sys.read_u32(t * 4)?;
                 }
                 if let Some(dst) = out_logits {
                     let n = dst.len().min(b_tok * g.vocab_size);
@@ -3728,7 +4613,7 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
             g.commit_ple_hpos_off = None;
             g.commit_ku_offs.clear();
             g.commit_qsa_offs.clear();
-            let mut cb = ChainBuilder::new(g.commit_vram_va, g.commit_sys_pa, MTP_HEAD_SLOT);
+            let mut cb = ChainBuilder::new(g.commit_vram_va, g.commit_sys.clone(), MTP_HEAD_SLOT);
             for lg in &g.lgpus {
                 if lg.ple.is_some() {
                     let mut pp = [0u8; 92];
@@ -3798,46 +4683,40 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
                     }
                 }
             }
+            cb.check()?;
             let last = cb.end_segment();
             g.commit_last_slot = last;
-            patch_qmd_raw(g.commit_sys_pa + (last * SLOT_STRIDE) as u64, |q| {
+            g.commit_sys.patch_qmd(last * SLOT_STRIDE, |q| {
                 q.set_release0(sva, sem_t);
-            });
+            })?;
             let cbytes = cb.count * SLOT_STRIDE;
-            flush_dma_pub(g.commit_sys_pa, cbytes);
-            st.dma_copy_sync(g.commit_vram_va, g.commit_sys_va, cbytes)?;
+            g.commit_sys.flush(0, cbytes);
+            st.dma_copy_sync(g.commit_vram_va, g.commit_sys.gpu_va(), cbytes)?;
             g.commit_built = true;
         } else {
             let cv = g.commit_vram_va;
-            let csv = g.commit_sys_va;
-            let csp = g.commit_sys_pa;
+            let csys = &g.commit_sys;
             let pc = &mut g.patch_copies;
             pc.clear();
             if let Some(off) = g.commit_ple_hpos_off {
-                unsafe { write_volatile((csp + off as u64) as *mut u32, hpos as u32) };
-                record_patch(pc, cv, csv, csp, off, 4);
+                csys.write_u32(off, hpos as u32)?;
+                record_patch(pc, cv, csys, off, 4);
             }
             for &off in &g.commit_ku_offs {
-                unsafe {
-                    let p = (csp + off as u64) as *mut u32;
-                    write_volatile(p, k_u);
-                    write_volatile(p.add(1), k_u);
-                }
-                record_patch(pc, cv, csv, csp, off, 8);
+                csys.write_u32(off, k_u)?;
+                csys.write_u32(off + 4, k_u)?;
+                record_patch(pc, cv, csys, off, 8);
             }
             let pos_u = pos0 as u32;
             for &off in &g.commit_qsa_offs {
-                unsafe {
-                    let p = (csp + off as u64) as *mut u32;
-                    write_volatile(p, pos_u);
-                    write_volatile(p.add(1), k_u);
-                    write_volatile(p.add(2), k_u);
-                }
-                record_patch(pc, cv, csv, csp, off, 12);
+                csys.write_u32(off, pos_u)?;
+                csys.write_u32(off + 4, k_u)?;
+                csys.write_u32(off + 8, k_u)?;
+                record_patch(pc, cv, csys, off, 12);
             }
             let soff = g.commit_last_slot * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            unsafe { write_volatile((csp + soff as u64) as *mut u32, sem_t) };
-            record_patch(pc, cv, csv, csp, soff, 4);
+            csys.write_u32(soff, sem_t)?;
+            record_patch(pc, cv, csys, soff, 4);
             st.dma_copy_batch_sync(pc)?;
         }
         st.submit_qmd_chain_sync(g.commit_vram_va, sem_t, 4000, "q4_commit")?;

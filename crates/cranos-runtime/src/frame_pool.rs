@@ -57,14 +57,42 @@ enum FrameState {
     Bad,
 }
 
+/// The frames of one demand-paged guest. The shared frames of its snapshot do not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestFrames {
+    pub now: usize,
+    /// The largest number at one time.
+    pub most: usize,
+    /// The number at the first picture of the guest.
+    pub at_picture: Option<usize>,
+    /// The largest number since the first picture.
+    most_after_picture: usize,
+}
+
+impl GuestFrames {
+    /// How much the guest grew after its first picture. A guest without a picture has no such number.
+    pub fn growth_bytes(self) -> Option<usize> {
+        self.at_picture.map(|frames| (self.most_after_picture - frames) * FRAME_2M)
+    }
+
+    /// The part of this growth that the guest still has.
+    pub fn grown_now_bytes(self) -> usize {
+        self.at_picture.map_or(0, |frames| self.now.saturating_sub(frames) * FRAME_2M)
+    }
+}
+
 /// Unified physical 2 MiB frame allocator sharing one contiguous arena with upward-growing models.
 pub struct FramePool {
     base_hpa: u64,
     frames: Vec<FrameState>,
     contiguous_slots: [Option<ContiguousLease>; SLOTS],
+    /// The guests with frames of their own.
+    guests: Vec<(SparseVmId, GuestFrames)>,
     generation: u64,
     contiguous_count: usize,
     sparse_count: usize,
+    /// Part of sparse_count. Two snapshots may hold the same physical frame.
+    kept_count: usize,
     quarantined_count: usize,
     bad_count: usize,
     /// The first frame of a model. See [`Self::model_offset`].
@@ -79,9 +107,11 @@ impl FramePool {
             base_hpa,
             frames: vec![FrameState::Free; count],
             contiguous_slots: [None; SLOTS],
+            guests: Vec::new(),
             generation: 0,
             contiguous_count: 0,
             sparse_count: 0,
+            kept_count: 0,
             quarantined_count: 0,
             bad_count: 0,
             model_first: 0,
@@ -108,11 +138,15 @@ impl FramePool {
         self.model_first * FRAME_2M
     }
 
-    /// Puts the next model on the larger side of the bad frames. No model may be in memory.
+    /// Puts the next model on the largest run of usable frames, avoiding both faulty (`Bad`)
+    /// and permanently DMA-quarantined (`Quarantined`) frames. No model may be in memory.
     pub fn place_models(&mut self) {
         let mut first = 0;
         let mut best = 0..0;
-        for run in self.frames.split(|&frame| frame == FrameState::Bad) {
+        for run in self
+            .frames
+            .split(|&frame| matches!(frame, FrameState::Bad | FrameState::Quarantined))
+        {
             if run.len() > best.len() {
                 best = first..first + run.len();
             }
@@ -161,6 +195,11 @@ impl FramePool {
 
     pub fn sparse_bytes(&self) -> usize {
         self.sparse_count * FRAME_2M
+    }
+
+    /// Physical memory held by one or more snapshots.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.kept_count * FRAME_2M
     }
 
     pub fn contiguous_bytes(&self) -> usize {
@@ -261,6 +300,36 @@ impl FramePool {
         true
     }
 
+    /// Permanently quarantines a 2 MiB-aligned physical range (such as a model weights
+    /// [`crate::iommu_domain::ReadWindow`] whose IOMMU close failed) so neither future models,
+    /// dense KV caches, nor guest VMs can ever reuse those pages until reboot.
+    pub fn quarantine_range(&mut self, hpa: u64, bytes: usize) -> bool {
+        let Some(offset) = hpa.checked_sub(self.base_hpa).and_then(|d| usize::try_from(d).ok()) else {
+            return false;
+        };
+        if bytes == 0 || !offset.is_multiple_of(FRAME_2M) || !bytes.is_multiple_of(FRAME_2M) {
+            return false;
+        }
+        let first = offset / FRAME_2M;
+        let count = bytes / FRAME_2M;
+        let Some(end) = first.checked_add(count).filter(|&e| e <= self.frames.len()) else {
+            return false;
+        };
+        if !self.frames[first..end]
+            .iter()
+            .all(|s| matches!(s, FrameState::Free | FrameState::Quarantined | FrameState::Bad))
+        {
+            return false;
+        }
+        for frame in &mut self.frames[first..end] {
+            if *frame == FrameState::Free {
+                *frame = FrameState::Quarantined;
+                self.quarantined_count += 1;
+            }
+        }
+        true
+    }
+
     /// Releases a non-quarantined contiguous lease back to the unified frame pool.
     pub fn release_contiguous(&mut self, lease: ContiguousLease) -> bool {
         if !self.accessible_contiguous(lease) {
@@ -279,7 +348,33 @@ impl FramePool {
         let idx = self.free_for_guests(model_used_bytes).next()?;
         self.frames[idx] = FrameState::Sparse(vm_id);
         self.sparse_count += 1;
+        let guest = self.guest_mut(vm_id);
+        guest.now += 1;
+        guest.most = guest.most.max(guest.now);
+        guest.most_after_picture = guest.most_after_picture.max(guest.now);
         Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
+    }
+
+    fn guest_mut(&mut self, vm_id: SparseVmId) -> &mut GuestFrames {
+        let index = self.guests.iter().position(|(id, _)| *id == vm_id).unwrap_or_else(|| {
+            self.guests.push((vm_id, GuestFrames::default()));
+            self.guests.len() - 1
+        });
+        &mut self.guests[index].1
+    }
+
+    /// The frames of a guest that runs. They are zero for a guest without an own frame.
+    pub fn guest_frames(&self, vm_id: SparseVmId) -> GuestFrames {
+        self.guests.iter().find(|(id, _)| *id == vm_id).map(|(_, guest)| *guest).unwrap_or_default()
+    }
+
+    /// The person sees the first picture of the guest now. A later call changes nothing.
+    pub fn guest_shows_picture(&mut self, vm_id: SparseVmId) {
+        let guest = self.guest_mut(vm_id);
+        if guest.at_picture.is_none() {
+            guest.at_picture = Some(guest.now);
+            guest.most_after_picture = guest.now;
+        }
     }
 
     fn frame_at(&mut self, hpa: u64) -> Option<&mut FrameState> {
@@ -297,6 +392,7 @@ impl FramePool {
         };
         *frame = FrameState::Free;
         self.sparse_count -= 1;
+        self.guest_mut(vm_id).now -= 1;
         true
     }
 
@@ -310,13 +406,21 @@ impl FramePool {
         if known {
             for frame in hpas {
                 let Some(frame) = self.frame_at(frame) else { continue };
-                *frame = match *frame {
-                    FrameState::Kept(users) => FrameState::Kept(users + 1),
-                    _ => FrameState::Kept(1),
-                };
+                if let FrameState::Kept(users) = frame {
+                    *users += 1;
+                } else {
+                    *frame = FrameState::Kept(1);
+                    self.kept_count += 1;
+                    self.guest_mut(vm_id).now -= 1;
+                }
             }
         }
         known
+    }
+
+    /// The bytes that [`Self::release_kept`] frees for these frames now. The frames of another snapshot stay.
+    pub fn kept_alone_bytes(&mut self, hpas: impl Iterator<Item = u64>) -> usize {
+        hpas.filter(|hpa| matches!(self.frame_at(*hpa), Some(FrameState::Kept(1)))).count() * FRAME_2M
     }
 
     /// Takes one user from each frame of a snapshot. Returns the number of the frames that are free now.
@@ -332,6 +436,7 @@ impl FramePool {
                 _ => {}
             }
         }
+        self.kept_count -= freed;
         self.sparse_count -= freed;
         freed
     }
@@ -346,6 +451,7 @@ impl FramePool {
             }
         }
         self.sparse_count -= freed;
+        self.guests.retain(|(id, _)| *id != vm_id);
         freed
     }
 }

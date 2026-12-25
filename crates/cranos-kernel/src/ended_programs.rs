@@ -1,5 +1,5 @@
-//! The panels for programs that ended without a wish of the person, and for programs whose home is
-//! closed. See [`cranos_runtime::ended_program`].
+//! The panels for programs that ended without a wish of the person, for programs whose home is closed,
+//! and for guests that wait for memory. See [`cranos_runtime::ended_program`].
 
 use alloc::format;
 use alloc::string::String;
@@ -8,12 +8,65 @@ use alloc::vec::Vec;
 use cranos_runtime::ended_program::{End, Notice, Panel, Panels, is_clean};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed};
+use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed, memory_refusal};
 
 use crate::sync::SpinMutex;
 use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
 
 static PANELS: SpinMutex<Panels<Entry>> = SpinMutex::new(Panels::new());
+
+/// A guest that stands still, because CranOS has no memory for it.
+struct Waiting {
+    guest: Binding,
+    name: String,
+    /// The person closed the panel.
+    seen: bool,
+}
+
+static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
+/// The panels of [`WAITING`] have the numbers from here on. A panel of [`PANELS`] never has one.
+const WAITING_ID: u64 = 1 << 63;
+
+/// The last program that did not start, because the memory belongs to the open programs.
+static REFUSED: SpinMutex<Option<Shown>> = SpinMutex::new(None);
+const REFUSED_ID: u64 = 1 << 62;
+
+/// Shows a panel in place of this message when it is a refusal because of the memory.
+pub fn refused(message: &str) -> bool {
+    let Some((title, text)) = memory_refusal(message) else { return false };
+    *REFUSED.lock() = Some(Shown { id: REFUSED_ID, title, text, button: Some("Show Open Programs") });
+    true
+}
+
+/// A program started, so the old refusal says nothing any more.
+pub fn forget_refusal() {
+    REFUSED.lock().take();
+}
+
+/// The button of this panel shows the open programs.
+pub const fn shows_programs(id: u64) -> bool {
+    id == REFUSED_ID
+}
+
+/// The question of a guest for memory. It leaves the desktop when the guest goes on or ends.
+pub struct MemoryQuestion(Binding);
+
+impl MemoryQuestion {
+    pub fn new(guest: Binding, name: &str) -> Self {
+        WAITING.lock().push(Waiting { guest, name: name.into(), seen: false });
+        Self(guest)
+    }
+}
+
+impl Drop for MemoryQuestion {
+    fn drop(&mut self) {
+        WAITING.lock().retain(|one| one.guest != self.0);
+    }
+}
+
+fn waiting_id(guest: Binding) -> u64 {
+    WAITING_ID | guest.instance
+}
 
 /// What the desktop shows for a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +74,7 @@ pub struct Shown {
     pub id: u64,
     pub title: String,
     pub text: String,
-    /// The button that starts the program.
+    /// The button that starts the program, or that helps in another way.
     pub button: Option<&'static str>,
 }
 
@@ -33,11 +86,21 @@ pub fn panels() -> Vec<Shown> {
         };
         Shown { id: panel.id, title, text, button: panel.program.is_some().then_some(button) }
     };
-    PANELS.lock().iter().map(shown).collect()
+    let mut panels: Vec<_> = PANELS.lock().iter().map(shown).collect();
+    panels.extend(WAITING.lock().iter().filter(|one| !one.seen).map(|one| Shown {
+        id: waiting_id(one.guest),
+        title: format!("{} stands still", one.name),
+        text: "The memory is full. Close another program and it goes on. If you end it, its changes that are not saved are lost.".into(),
+        button: Some("End It"),
+    }));
+    panels.extend(REFUSED.lock().clone());
+    panels
 }
 
 pub fn close(id: u64) {
+    REFUSED.lock().take_if(|refused| refused.id == id);
     PANELS.lock().take(id);
+    WAITING.lock().iter_mut().filter(|one| waiting_id(one.guest) == id).for_each(|one| one.seen = true);
 }
 
 /// The place of a program in the catalog of now. The entry can have other settings than at its start.
@@ -60,10 +123,14 @@ fn add_closed_home(name: &str, entry: &Entry) -> bool {
     true
 }
 
-/// Starts the program of a panel. A program with a closed home starts without its files. The kept
+/// Starts the program of a panel, or ends a guest that waits for memory. A program with a closed home starts without its files. The kept
 /// memory of a program that ended can hold the same fault, so the program starts without it. Other
 /// programs of a shared guest go on.
 pub fn open_again(id: u64) -> Result<(), String> {
+    if WAITING.lock().iter().any(|one| waiting_id(one.guest) == id) {
+        crate::svm_uefi::request_stop();
+        return Ok(());
+    }
     let Some(panel) = PANELS.lock().take(id) else { return Ok(()) };
     let Some(entry) = panel.program else { return Ok(()) };
     let answer = match place_of(&entry) {
@@ -80,12 +147,24 @@ pub fn open_again(id: u64) -> Result<(), String> {
     }
 }
 
+/// A person has closed this guest, or the session ends.
+fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
+    session_end::is_wanted(guest, launch) || live_window::is_closing(guest)
+}
+
+/// Writes the error of a guest into the log. The processes of a closed program can end with an error too. This
+/// is no failure.
+pub fn log_error(guest: Binding, name: &str, reason: &str) {
+    let what = if is_wanted(guest, None) { "ended after its close" } else { "failed" };
+    crate::kprintln!("[guest-app] '{name}' {what}: {reason}");
+}
+
 /// A guest ended with an error. `programs` ran in it: the name and the catalog entry. Returns the
 /// text for a guest that never had a window.
 pub fn guest_ended(guest: Binding, programs: Vec<(String, Option<Entry>)>, reason: &str) -> Option<String> {
     let end = End {
         shown: live_window::has_shown(guest, None),
-        wanted: session_end::is_wanted(guest, None) || live_window::is_closing(guest),
+        wanted: is_wanted(guest, None),
     };
     match end.notice() {
         Notice::None => None,
@@ -111,7 +190,7 @@ pub fn launch_ended(guest: Binding, launch: u32, exit_code: i32) {
     }
     let end = End {
         shown: live_window::has_shown(guest, Some(launch)),
-        wanted: session_end::is_wanted(guest, Some(launch)) || live_window::is_closing(guest),
+        wanted: is_wanted(guest, Some(launch)),
     };
     let notice = end.notice();
     if notice == Notice::None {

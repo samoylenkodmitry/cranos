@@ -8,15 +8,21 @@ use cranos_llm::{
     ParallelRunner, RouteCrackEngine, Sampler, Utf8StreamDecoder,
 };
 
+use cranos_runtime::model_load::UploadPriority;
+
 use crate::cpu;
 use crate::kprintln;
-use crate::llm_worker::{CpuJobOp, LlmCpuJob};
+use crate::llm_worker::{
+    CpuApReclaim, CpuJobOp, LlmCpuTeam, alloc_free_aps, plan_cpu_pool_budget,
+};
+use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
+use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
 use crate::tools::{self, ToolContext};
 
 mod compute;
 mod prompt;
-use compute::Compute;
+pub(crate) use compute::Compute;
 use prompt::Prompt;
 
 pub struct SmpRunner {
@@ -109,9 +115,10 @@ enum InflightCpuKind {
     },
 }
 
-struct InflightCpuStep {
-    job: LlmCpuJob,
-    kind: InflightCpuKind,
+enum CpuTeamReady {
+    Ready,
+    Pending,
+    FallbackBsp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,8 +238,20 @@ pub struct InferenceInfo {
 }
 
 impl InferenceInfo {
-    fn gpu_attached(self) -> bool {
+    pub(crate) fn gpu_attached(self) -> bool {
         self.compute == Compute::Gpu
+    }
+
+    pub(crate) fn gpu_cooling(self) -> bool {
+        self.gpu_attached() && crate::nvgpu_llm::is_active() && crate::power::is_gpu_cooling()
+    }
+
+    fn gpu_paused(self) -> bool {
+        cranos_runtime::power_policy::gpu_inference_paused(
+            self.gpu_attached(),
+            crate::nvgpu_exec::is_compute_paused(),
+            self.gpu_cooling(),
+        )
     }
 
     pub fn current(self) -> (&'static str, Option<&'static str>) {
@@ -248,8 +267,42 @@ impl InferenceInfo {
     }
 }
 
-fn upload_model(model: &Model<'_>) -> Compute {
-    match crate::nvgpu_llm::try_load_model(model) {
+/// Parsed GGUF model plus optional non-dense state built off Core 0 before GPU weight upload.
+pub struct ParsedModel {
+    pub model: Box<Model<'static>>,
+    pub state: Option<Box<InferenceState>>,
+    pub dense_kv_elements: usize,
+    pub parse_ms: u64,
+}
+
+/// Initial GPU upload decision returned by [`begin_gpu_upload_for_model`].
+pub enum InitialGpuUpload {
+    Immediate(Compute),
+    Job(GpuUploadJob),
+}
+
+pub(crate) fn begin_gpu_upload_for_model(
+    model: &Model<'_>,
+    profile: cranos_runtime::boot_profile::BootProfile,
+) -> InitialGpuUpload {
+    if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
+        return InitialGpuUpload::Immediate(Compute::CpuOnly);
+    }
+    if !crate::nvgpu_exec::is_llm_compute_ready() {
+        return InitialGpuUpload::Immediate(Compute::Unavailable);
+    }
+    match crate::nvgpu_llm::begin_upload(model) {
+        Ok(Some(job)) => InitialGpuUpload::Job(job),
+        Ok(None) => InitialGpuUpload::Immediate(Compute::Unsupported),
+        Err(err) => {
+            kprintln!("[nvgpu-llm] upload start failed: {}", err);
+            InitialGpuUpload::Immediate(Compute::UploadFailed)
+        }
+    }
+}
+
+pub(crate) fn compute_from_upload_result(res: Result<bool, String>) -> Compute {
+    match res {
         Ok(true) => Compute::Gpu,
         Ok(false) => Compute::Unsupported,
         Err(err) => {
@@ -259,11 +312,26 @@ fn upload_model(model: &Model<'_>) -> Compute {
     }
 }
 
+fn upload_model(model: &Model<'_>) -> Compute {
+    compute_from_upload_result(crate::nvgpu_llm::try_load_model(model))
+}
+
+enum BgGpuReupload {
+    LeavingLostCard(SharedCardLeaveJob),
+    OpeningCard(SharedCardOpenJob),
+    MappingWindow,
+    Uploading(GpuUploadJob),
+}
+
 pub struct LlmSession {
     model: Box<Model<'static>>,
     state: Option<Box<InferenceState>>,
-    inflight: Option<InflightCpuStep>,
-    cancelling: Option<LlmCpuJob>,
+    cpu_team: Option<LlmCpuTeam>,
+    inflight_kind: Option<InflightCpuKind>,
+    cpu_reclaim: Option<CpuApReclaim>,
+    cancelling: Option<LlmCpuTeam>,
+    bg_gpu_reupload: Option<BgGpuReupload>,
+    pending_gpu_kv_rebuild: bool,
     waiting_busy_cores: bool,
     active_api_conn: Option<usize>,
     prefill_runner: SmpRunner,
@@ -313,33 +381,45 @@ pub struct LlmSession {
 }
 
 impl LlmSession {
-    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    /// Parses a GGUF buffer already resident in physical RAM. Safe to run on a dedicated AP core
+    /// because it performs only read-only parsing and heap allocation without touching kernel globals.
     ///
     /// # Safety
     /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
-    pub unsafe fn load_from_phys_with_profile(
+    pub unsafe fn parse_from_phys(
         phys_addr: u64,
         size: u64,
         max_seq_len: usize,
-        profile: cranos_runtime::boot_profile::BootProfile,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<ParsedModel, &'static str> {
         let t0 = cpu::now_nanos();
         let bytes: &'static [u8] =
             unsafe { core::slice::from_raw_parts(phys_addr as *const u8, size as usize) };
         let model = Model::load(bytes, max_seq_len)?;
-        let mut state = model.new_state_with_dense_kv(|elements| {
-            // The desktop owns a single active session. It drops the preceding
-            // session before reusing the arena for a new model.
-            let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
-            kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
-            Ok(cache)
-        })?;
+        let dense_kv_elements = model.dense_kv_elements()?;
+        // Non-dense models (Qwen4Exp, Inkling2) build their heap state completely off Core 0.
+        let state = if dense_kv_elements == 0 {
+            Some(Box::new(model.new_state()))
+        } else {
+            None
+        };
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+        Ok(ParsedModel {
+            model: Box::new(model),
+            state,
+            dense_kv_elements,
+            parse_ms,
+        })
+    }
 
-        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%
-        // AVX2 FMA (~140 W) pushes a laptop chassis past 95 C PROCHOT within seconds.
-        // Keeping 1 CCD (8 physical cores) active with 32-token batched prefill holds full
-        // P0 (3500 MHz) clocks while the second CCD stays parked in MWAIT C1.
+    /// Completes session activation from a previously parsed model, initialized state, and GPU
+    /// upload outcome without blocking Core 0 on weight upload or synchronous CPU parity passes.
+    pub fn from_parts(
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        profile: cranos_runtime::boot_profile::BootProfile,
+        compute: Compute,
+    ) -> Result<Self, &'static str> {
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
         let prefill_workers = if model.config.is_moe && all_phys > 8 {
             8
@@ -359,19 +439,16 @@ impl LlmSession {
             None
         };
 
-        let compute = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
-            Compute::CpuOnly
-        } else if crate::nvgpu_exec::is_compute_ready() {
-            upload_model(&model)
-        } else {
-            Compute::Unavailable
-        };
         let inference = InferenceInfo {
             supports_tools: model.tokenizer.supports_any_tools(),
             compute,
         };
         let gpu_active = inference.gpu_attached();
-        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, compute.cpu_reason())?;
+        cranos_runtime::boot_profile::enforce_fallback_policy(
+            profile,
+            gpu_active,
+            compute.cpu_reason(),
+        )?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -380,70 +457,6 @@ impl LlmSession {
         } else {
             decode_workers
         };
-
-        // Run a fast BOS (+ 2nd token on recurrent qwen4exp) logit parity check right after GPU upload.
-        if gpu_active {
-            let bos = model
-                .tokenizer
-                .bos_id
-                .or(model.tokenizer.im_start_id)
-                .unwrap_or(1);
-            let test_toks: &[u32] = if model.qwen4exp().is_some() {
-                &[bos, 8678] // <|im_start|>, "system" — exercises DeltaNet state, PLE bigram, QSA KV!
-            } else {
-                &[bos]
-            };
-            let cpu_runner = SmpRunner::new(decode_workers);
-            let mut gpu_logits = alloc::vec![0f32; model.config.vocab_size];
-            for (ti, &tok) in test_toks.iter().enumerate() {
-                let tg = cpu::now_nanos();
-                match crate::nvgpu_llm::forward_token(
-                    &model,
-                    tok,
-                    ti,
-                    true,
-                    Some(&mut gpu_logits),
-                    &cpu_runner,
-                ) {
-                    Ok(Some(g_top)) => {
-                        let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
-                        let tc = cpu::now_nanos();
-                        if model.forward_token(tok, &mut state, &cpu_runner, true).is_ok() {
-                            let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
-                            let mut max_diff = 0.0f32;
-                            let mut c_top = 0usize;
-                            let mut c_best = f32::NEG_INFINITY;
-                            for (i, (&cl, &gl)) in
-                                state.logits.iter().zip(gpu_logits.iter()).enumerate()
-                            {
-                                let d = (cl - gl).abs();
-                                if d > max_diff {
-                                    max_diff = d;
-                                }
-                                if cl > c_best {
-                                    c_best = cl;
-                                    c_top = i;
-                                }
-                            }
-                            kprintln!(
-                                "[nvgpu-llm] parity pos={} tok={}: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
-                                ti, tok, max_diff, c_top, g_top, c_ms, g_ms
-                            );
-                        }
-                    }
-                    Ok(None) => {
-                        kprintln!("[nvgpu-llm] parity skipped pos={}", ti);
-                    }
-                    Err(e) => {
-                        kprintln!("[nvgpu-llm] parity failed pos={}: {}", ti, e);
-                        break;
-                    }
-                }
-            }
-            state.reset();
-            crate::nvgpu_llm::reset_state();
-            crate::nvgpu_qwen4::reset_prof();
-        }
 
         kprintln!(
             "[llm] Loaded {} ({}) in {}ms: {}P/{}L dim={} ffn={} experts={}/{} heads={}/{} ctx={} bytes/tok={}MiB prefill={}c decode={}c rc2={} tools={} gpu={}",
@@ -467,11 +480,16 @@ impl LlmSession {
             gpu_active,
         );
 
+        let max_seq_len = model.config.max_seq_len;
         Ok(Self {
-            model: Box::new(model),
-            state: Some(Box::new(state)),
-            inflight: None,
+            model,
+            state: Some(state),
+            cpu_team: None,
+            inflight_kind: None,
+            cpu_reclaim: None,
             cancelling: None,
+            bg_gpu_reupload: None,
+            pending_gpu_kv_rebuild: false,
             waiting_busy_cores: false,
             active_api_conn: None,
             prefill_runner: SmpRunner::new(prefill_workers),
@@ -519,6 +537,41 @@ impl LlmSession {
             metrics: PerfMetrics::default(),
             parse_ms,
         })
+    }
+
+    /// Parses a GGUF buffer already resident in 1 GiB huge-page physical RAM.
+    ///
+    /// # Safety
+    /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
+    pub unsafe fn load_from_phys_with_profile(
+        phys_addr: u64,
+        size: u64,
+        max_seq_len: usize,
+        profile: cranos_runtime::boot_profile::BootProfile,
+    ) -> Result<Self, &'static str> {
+        let parsed = unsafe { Self::parse_from_phys(phys_addr, size, max_seq_len)? };
+        let state = match parsed.state {
+            Some(st) => st,
+            None => Box::new(parsed.model.new_state_with_dense_kv(|elements| {
+                let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
+                kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
+                Ok(cache)
+            })?),
+        };
+        let compute = match begin_gpu_upload_for_model(&parsed.model, profile) {
+            InitialGpuUpload::Immediate(c) => c,
+            InitialGpuUpload::Job(mut job) => {
+                let outcome = loop {
+                    match job.step(&parsed.model, 50_000_000) {
+                        Ok(UploadStep::Pending { .. }) => crate::fb::pump_live_mid_inference(),
+                        Ok(UploadStep::Done(ok)) => break Ok(ok),
+                        Err(e) => break Err(e),
+                    }
+                };
+                compute_from_upload_result(outcome)
+            }
+        };
+        Self::from_parts(parsed.model, state, parsed.parse_ms, profile, compute)
     }
 
     pub fn model_name(&self) -> &str {
@@ -586,7 +639,7 @@ impl LlmSession {
 
     /// Returns `true` while an off-BSP AP worker team is actively executing a CPU step.
     pub fn has_inflight_cpu_job(&self) -> bool {
-        self.inflight.is_some()
+        self.inflight_kind.is_some()
     }
 
     /// Returns `true` when CPU inference is forced onto Core 0 because zero spare APs are free.
@@ -594,27 +647,361 @@ impl LlmSession {
         self.waiting_busy_cores && self.is_busy()
     }
 
-    /// Non-blockingly reaps any cancelled off-BSP CPU job once its AP team exits the current layer.
-    pub fn poll_background(&mut self) {
-        if let Some(job) = self.cancelling.take() {
-            match job.try_collect() {
-                Ok((state, _)) => self.state = Some(state),
+    /// Returns `true` when background GPU weight re-upload can make immediate progress on Core 0
+    /// without violating "windows go first" or compute pause.
+    pub fn wants_bg_upload_poll(&self) -> bool {
+        let Some(ref bg) = self.bg_gpu_reupload else {
+            return false;
+        };
+        if let BgGpuReupload::OpeningCard(job) = bg {
+            return job.is_leaving() || job.wants_immediate_poll();
+        }
+        if matches!(bg, BgGpuReupload::MappingWindow) {
+            return false;
+        }
+        let priority = if self.is_busy() {
+            UploadPriority::Foreground
+        } else {
+            UploadPriority::Background
+        };
+        let paused = crate::nvgpu_exec::is_compute_paused();
+        !paused
+            && !priority.should_yield(
+                cpu::now_nanos(),
+                crate::gpu_bridge::last_venus_present_ns(),
+                paused,
+            )
+    }
+
+    fn can_proactively_attach_gpu(&self) -> bool {
+        if self.profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu
+            || crate::nvgpu_llm::is_active()
+            || !matches!(
+                self.inference.compute,
+                Compute::Gpu | Compute::Released | Compute::Unavailable
+            )
+        {
+            return false;
+        }
+        let native_ok = crate::nvgpu_exec::is_compute_ready()
+            && !crate::iommu::is_gpu_assigned()
+            && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
+            && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+        if native_ok {
+            return true;
+        }
+        if crate::nvgpu_exec::is_shared_compute_ready() {
+            return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+        }
+        !crate::nvgpu_exec::is_compute_ready()
+            && crate::gpu_bridge::is_card_service_ready()
+            && !crate::nvgpu_card::is_shared_card_unsupported()
+    }
+
+    fn reap_cancelling(&mut self) {
+        if let Some(team) = self.cancelling.take() {
+            match team.try_finish_shutdown() {
+                Ok(state) => {
+                    if let Some(state) = state {
+                        self.state = Some(state);
+                    }
+                }
                 Err(still_running) => self.cancelling = Some(still_running),
             }
         }
     }
 
-    fn reclaim_any_job(&mut self) {
-        if let Some(inflight) = self.inflight.take() {
-            self.state = Some(inflight.job.cancel_and_join());
+    fn retire_cpu_team_nonblocking(&mut self) {
+        self.cpu_reclaim = None;
+        self.inflight_kind = None;
+        if let Some(mut team) = self.cpu_team.take() {
+            team.request_shutdown();
+            match team.try_finish_shutdown() {
+                Ok(state) => {
+                    if let Some(state) = state {
+                        self.state = Some(state);
+                    }
+                }
+                Err(still_running) => {
+                    if let Some(prev) = self.cancelling.take()
+                        && let Some(state) = prev.shutdown_and_join()
+                    {
+                        self.state = Some(state);
+                    }
+                    self.cancelling = Some(still_running);
+                }
+            }
         }
-        if let Some(job) = self.cancelling.take() {
-            self.state = Some(job.cancel_and_join());
+    }
+
+    fn install_cpu_team(&mut self, handles: Vec<smp::ApHandle>) -> CpuTeamReady {
+        let model_ptr: *const Model<'static> = &*self.model;
+        match unsafe { LlmCpuTeam::spawn_with_handles(model_ptr, handles) } {
+            Some(team) => {
+                self.cpu_team = Some(team);
+                CpuTeamReady::Ready
+            }
+            None => CpuTeamReady::FallbackBsp,
+        }
+    }
+
+    fn ensure_cpu_team_for_step(&mut self, desired_workers: usize) -> CpuTeamReady {
+        let audio = crate::hda::is_playing();
+        if let Some(team) = self.cpu_team.as_ref() {
+            let held = team.workers();
+            let avail_now = smp::available_dedicated_aps();
+            let pool_cap_other = crate::svm_smp::shared_pool_capacity_aps();
+            let pool_now = pool_cap_other.saturating_sub(avail_now);
+            let total_cap = pool_cap_other.saturating_add(held);
+            let free_if_released = avail_now.saturating_add(held);
+            let fair = cranos_runtime::llm_worker::choose_cpu_worker_budget_with_pool(
+                desired_workers,
+                free_if_released,
+                total_cap,
+                audio,
+            );
+            let target_pool_keep = (total_cap / 3).clamp(1, 4);
+            let pool_starved = pool_now > 0
+                && avail_now == 0
+                && pool_now < target_pool_keep
+                && held > total_cap.saturating_sub(target_pool_keep);
+            if held > fair.workers || pool_starved {
+                self.retire_cpu_team_nonblocking();
+                return CpuTeamReady::Pending;
+            }
+            return CpuTeamReady::Ready;
+        }
+        if let Some(reclaim) = self.cpu_reclaim.as_mut() {
+            let Some(handles) = reclaim.poll() else {
+                return CpuTeamReady::Pending;
+            };
+            self.cpu_reclaim = None;
+            return self.install_cpu_team(handles);
+        }
+        let budget = plan_cpu_pool_budget(desired_workers, audio);
+        if budget.workers == 0 {
+            return CpuTeamReady::FallbackBsp;
+        }
+        if budget.reclaim_needed == 0 {
+            let handles = alloc_free_aps(budget.workers);
+            return self.install_cpu_team(handles);
+        }
+        let mut reclaim = CpuApReclaim::start(budget.workers, budget.reclaim_needed);
+        if let Some(handles) = reclaim.poll() {
+            return self.install_cpu_team(handles);
+        }
+        self.cpu_reclaim = Some(reclaim);
+        CpuTeamReady::Pending
+    }
+
+    fn advance_bg_gpu_reupload(&mut self, priority: UploadPriority) {
+        if crate::nvgpu_exec::is_shared_compute_lost() {
+            self.bg_gpu_reupload = None;
+            crate::nvgpu_llm::unload_active();
+            if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
+                self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+            }
+            crate::nvgpu_card::mark_shared_card_unsupported();
+            if self.inference.compute == Compute::Gpu {
+                self.inference.compute = Compute::Released;
+                if !self.kv_tokens.is_empty() {
+                    self.pending_gpu_kv_rebuild = true;
+                }
+                crate::net::set_active_model(Some(self));
+            }
+        }
+        if self.inflight_kind.is_some() || self.cancelling.is_some() {
+            return;
+        }
+
+        let now = cpu::now_nanos();
+        let paused = crate::nvgpu_exec::is_compute_paused();
+        let yielded = paused
+            || priority.should_yield(now, crate::gpu_bridge::last_venus_present_ns(), paused);
+
+        if self.bg_gpu_reupload.is_none() {
+            if yielded || !self.can_proactively_attach_gpu() {
+                return;
+            }
+            if self.inference.compute == Compute::Gpu && !crate::nvgpu_llm::is_active() {
+                self.inference.compute = Compute::Released;
+                if !self.kv_tokens.is_empty() {
+                    self.pending_gpu_kv_rebuild = true;
+                }
+                crate::net::set_active_model(Some(self));
+            }
+            if crate::nvgpu_exec::is_llm_compute_ready() {
+                self.begin_bg_window_or_upload();
+            } else if !crate::nvgpu_exec::is_compute_ready()
+                && crate::gpu_bridge::is_card_service_ready()
+                && !crate::nvgpu_card::is_shared_card_unsupported()
+            {
+                if !crate::gpu_bridge::is_card_link_closed() {
+                    self.bg_gpu_reupload =
+                        Some(BgGpuReupload::LeavingLostCard(SharedCardLeaveJob::start_link_only()));
+                } else {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(SharedCardOpenJob::start()));
+                }
+            }
+        }
+
+        let Some(bg) = self.bg_gpu_reupload.take() else {
+            return;
+        };
+        match bg {
+            BgGpuReupload::LeavingLostCard(mut leave_job) => {
+                if !leave_job.poll() {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+                }
+            }
+            BgGpuReupload::OpeningCard(mut job) => {
+                if yielded && !job.is_leaving() {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(job));
+                    return;
+                }
+                match job.poll(priority.step_budget_ns()) {
+                    None => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(job));
+                    }
+                    Some(Ok(shared)) => {
+                        if crate::nvgpu_exec::install_shared_compute(shared) {
+                            self.begin_bg_window_or_upload();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        kprintln!("[nvgpu-card] background shared compute attach skipped: {}", err);
+                    }
+                }
+            }
+            BgGpuReupload::MappingWindow => {
+                if !crate::nvgpu_exec::is_shared_compute_ready() {
+                    return;
+                }
+                match crate::nvgpu_exec::with_compute(|st| Ok(st.poll_model_arena_ro())) {
+                    Ok(None) => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::MappingWindow);
+                    }
+                    Ok(Some(Ok(_))) => {
+                        self.begin_bg_weight_upload();
+                    }
+                    Ok(Some(Err(err))) => {
+                        kprintln!("[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload", err);
+                        self.begin_bg_weight_upload();
+                    }
+                    Err(_) => {}
+                }
+            }
+            BgGpuReupload::Uploading(mut job) => {
+                if yielded {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+                    return;
+                }
+                if !crate::nvgpu_exec::is_llm_compute_ready() {
+                    // Card ownership changed mid-upload; drop job cleanly (closes ReadWindow).
+                    return;
+                }
+                match job.step(&self.model, priority.step_budget_ns()) {
+                    Ok(UploadStep::Pending { .. }) => {
+                        self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+                    }
+                    Ok(UploadStep::Done(ok)) => {
+                        drop(job);
+                        self.finish_bg_weight_upload(Ok(ok));
+                    }
+                    Err(err) => {
+                        drop(job);
+                        self.finish_bg_weight_upload(Err(err));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blockingly reaps any cancelled off-BSP CPU job and, while idle, advances proactive
+    /// background shared-card GPU re-upload (yielding whenever Venus windows are actively drawing).
+    pub fn poll_background(&mut self) {
+        self.reap_cancelling();
+        if !self.is_busy() {
+            self.advance_bg_gpu_reupload(UploadPriority::Background);
+        }
+    }
+
+    fn begin_bg_window_or_upload(&mut self) {
+        if crate::nvgpu_exec::is_shared_compute_ready()
+            && let Some(win) = crate::mem::model_weights_window()
+        {
+            match crate::nvgpu_exec::with_compute(|st| {
+                st.start_model_arena_ro(win.hpa(), win.bytes())
+            }) {
+                Ok(None) => {
+                    self.bg_gpu_reupload = Some(BgGpuReupload::MappingWindow);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    kprintln!(
+                        "[nvgpu-card] async weights ReadWindow start skipped ({}); continuing staged upload",
+                        err
+                    );
+                }
+            }
+        }
+        self.begin_bg_weight_upload();
+    }
+
+    fn begin_bg_weight_upload(&mut self) {
+        match begin_gpu_upload_for_model(&self.model, self.profile) {
+            InitialGpuUpload::Job(job) => {
+                self.bg_gpu_reupload = Some(BgGpuReupload::Uploading(job));
+            }
+            InitialGpuUpload::Immediate(compute) => {
+                if self.inference.compute != compute {
+                    self.inference.compute = compute;
+                    crate::net::set_active_model(Some(self));
+                }
+            }
+        }
+    }
+
+    fn finish_bg_weight_upload(&mut self, res: Result<bool, String>) {
+        let next = compute_from_upload_result(res);
+        let prev = self.inference.compute;
+        self.inference.compute = next;
+        if next == Compute::Gpu {
+            self.gpu_greedy_tok = None;
+            crate::nvgpu_llm::reset_state();
+            if !self.kv_tokens.is_empty() {
+                self.pending_gpu_kv_rebuild = true;
+            }
+            kprintln!(
+                "[llm] background GPU re-upload ready ({})",
+                self.inference.current().0
+            );
+        }
+        if next != prev {
+            crate::net::set_active_model(Some(self));
+        }
+    }
+
+    fn reclaim_any_job(&mut self) {
+        self.cpu_reclaim = None;
+        self.inflight_kind = None;
+        if let Some(team) = self.cpu_team.take()
+            && let Some(state) = team.shutdown_and_join()
+        {
+            self.state = Some(state);
+        }
+        if let Some(team) = self.cancelling.take()
+            && let Some(state) = team.shutdown_and_join()
+        {
+            self.state = Some(state);
         }
     }
 
     fn state_mut(&mut self) -> &mut InferenceState {
-        self.reclaim_any_job();
+        if self.state.is_none() {
+            self.reclaim_any_job();
+        }
         self.state
             .as_deref_mut()
             .expect("llm inference state missing")
@@ -653,6 +1040,11 @@ impl LlmSession {
         self.phase != SessionPhase::Idle
     }
 
+    /// Keep the request live during a pause. Card loss still needs teardown and recovery.
+    pub fn can_step(&self) -> bool {
+        self.is_busy() && (!self.inference.gpu_paused() || crate::nvgpu_exec::is_shared_compute_lost())
+    }
+
     pub fn is_hidden_thinking(&self) -> bool {
         self.phase == SessionPhase::Generating
             && self.stream_mode == InklingStreamMode::Thinking
@@ -666,18 +1058,17 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        crate::nvgpu_exec::set_compute_boost(false);
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
-        if let Some(inflight) = self.inflight.take() {
-            inflight.job.request_cancel();
-            self.cancelling = Some(inflight.job);
-        }
+        self.retire_cpu_team_nonblocking();
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
     }
 
     pub fn clear_context(&mut self) {
+        self.pending_gpu_kv_rebuild = false;
         self.cancel_pending_build();
         self.reclaim_any_job();
         self.waiting_busy_cores = false;
@@ -1292,6 +1683,7 @@ impl LlmSession {
                 pending: (mut receipt, display_line),
             } => {
                 receipt.attach_invocation(ticket);
+                self.retire_cpu_team_nonblocking();
                 self.pending_build = Some(receipt);
                 let mut step = StepResult::empty();
                 piece.push_str(&display_line);
@@ -1430,19 +1822,35 @@ impl LlmSession {
     /// GPU leaves only a position in the CPU cache. Neither device can reuse
     /// the other device's attention or recurrent state at that position.
     fn reconcile_compute(&mut self) -> Result<(), &'static str> {
+        if crate::nvgpu_exec::is_shared_compute_lost() {
+            crate::nvgpu_llm::unload_active();
+            crate::nvgpu_exec::teardown_shared();
+            crate::nvgpu_card::mark_shared_card_unsupported();
+        }
         let previous = self.inference.compute;
         let rebuild = self.inference.compute.reconcile(
             crate::nvgpu_llm::is_active(),
             || {
-                // Use only an existing native engine with a free arena. Never
-                // take the display or start a driver to resume inference.
-                crate::nvgpu_exec::is_compute_ready()
+                // Native reattachment: use only an existing native engine with a free arena.
+                // Never take the display or start a bare-metal GSP driver to resume inference.
+                let native_ok = crate::nvgpu_exec::is_compute_ready()
                     && !crate::iommu::is_gpu_assigned()
                     && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
+                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                if native_ok {
+                    return true;
+                }
+                // Shared GPU-service compute worker: attach when a healthy service runs and
+                // its compute arena is empty (works for CPU rejoin and Venus-first order).
+                if crate::nvgpu_exec::is_shared_compute_ready() {
+                    return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                }
+                !crate::nvgpu_exec::is_compute_ready()
+                    && crate::nvgpu_exec::try_attach_shared_compute()
                     && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false)
             },
             || upload_model(&self.model),
-        );
+        ) || core::mem::take(&mut self.pending_gpu_kv_rebuild);
         if self.inference.compute != previous {
             crate::net::set_active_model(Some(self));
         }
@@ -1480,39 +1888,87 @@ impl LlmSession {
         Ok(())
     }
 
+    /// Recovers cleanly when the shared compute worker dies mid-step: tears down the dead worker,
+    /// triggers `#552` KV rebuild onto CPU (preserving any already-sampled `preserve_next` token),
+    /// or ends the turn with an error under a strict GPU-only boot profile.
+    fn recover_lost_shared_gpu(
+        &mut self,
+        piece: String,
+        preserve_next: Option<u32>,
+        from_prefill: bool,
+    ) -> StepResult {
+        crate::nvgpu_llm::unload_active();
+        crate::nvgpu_exec::teardown_shared();
+        crate::nvgpu_card::mark_shared_card_unsupported();
+        if let Some(tok) = preserve_next {
+            self.next_token = tok;
+            self.phase = SessionPhase::Generating;
+        } else if !from_prefill {
+            self.prompt = Prompt::default();
+            self.phase = SessionPhase::Prefilling {
+                done: 0,
+                total: 0,
+                kv_base: 0,
+                is_tool: self.prefill_is_tool,
+            };
+        }
+        if self.reconcile_compute().is_err() {
+            self.stop();
+            self.kv_tokens.clear();
+            let mut text = piece;
+            text.push_str("\n[This model requires GPU acceleration.]");
+            return StepResult {
+                piece: Some(text),
+                finished: true,
+            };
+        }
+        StepResult {
+            piece: if piece.is_empty() { None } else { Some(piece) },
+            finished: false,
+        }
+    }
+
     /// Advances inference by one cooperative step (a batched prefill slice or one
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
-        self.poll_background();
+        self.reap_cancelling();
         if self.cancelling.is_some() {
             return StepResult::empty();
         }
-        if let Some(inflight) = self.inflight.take() {
-            return match inflight.job.try_collect() {
-                Err(still_running) => {
-                    self.inflight = Some(InflightCpuStep {
-                        job: still_running,
-                        kind: inflight.kind,
-                    });
-                    StepResult::empty()
+        if self.is_busy() {
+            if crate::nvgpu_exec::is_compute_paused()
+                && !crate::nvgpu_exec::is_shared_compute_lost()
+                && (self.inference.gpu_attached()
+                    || self.bg_gpu_reupload.is_some()
+                    || self.can_proactively_attach_gpu())
+            {
+                return StepResult::empty();
+            }
+            self.advance_bg_gpu_reupload(UploadPriority::Foreground);
+            if self.bg_gpu_reupload.is_some() {
+                return StepResult::empty();
+            }
+        }
+        if let Some(kind) = self.inflight_kind.take() {
+            let collected = self.cpu_team.as_mut().and_then(LlmCpuTeam::try_collect);
+            let Some((state, res)) = collected else {
+                self.inflight_kind = Some(kind);
+                return StepResult::empty();
+            };
+            self.state = Some(state);
+            return match kind {
+                InflightCpuKind::Prefill {
+                    slice_end,
+                    total,
+                    kv_base,
+                    is_tool,
+                } => self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res),
+                InflightCpuKind::DecodeSingle { tok, tool_ready } => {
+                    self.finish_decode_single(tok, tool_ready, String::new(), res)
                 }
-                Ok((state, res)) => {
-                    self.state = Some(state);
-                    match inflight.kind {
-                        InflightCpuKind::Prefill {
-                            slice_end,
-                            total,
-                            kv_base,
-                            is_tool,
-                        } => self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res),
-                        InflightCpuKind::DecodeSingle { tok, tool_ready } => {
-                            self.finish_decode_single(tok, tool_ready, String::new(), res)
-                        }
-                        InflightCpuKind::DecodeSpecVerify { base_pos } => {
-                            self.finish_spec_verify(base_pos, String::new(), res)
-                        }
-                    }
+                InflightCpuKind::DecodeSpecVerify { base_pos } => {
+                    self.finish_spec_verify(base_pos, String::new(), res)
                 }
             };
         }
@@ -1535,6 +1991,29 @@ impl LlmSession {
                 piece: Some(String::from("\n[This model requires GPU acceleration.]")),
                 finished: true,
             };
+        }
+        // An upload or recovery can attach a GPU during this step. Check again before
+        // submitting a batch. A pause keeps the channel, weights and KV cache intact.
+        if self.is_busy() && self.inference.gpu_paused() {
+            return StepResult::empty();
+        }
+        if self.is_busy() {
+            if !self.use_cpu_backend() {
+                if self.cpu_team.is_some() || self.cpu_reclaim.is_some() {
+                    self.retire_cpu_team_nonblocking();
+                }
+            } else {
+                let desired = match self.phase {
+                    SessionPhase::Prefilling { .. } => self.prefill_runner.worker_count(),
+                    SessionPhase::Generating => self.decode_runner.worker_count(),
+                    SessionPhase::Idle => 0,
+                };
+                if desired > 0
+                    && matches!(self.ensure_cpu_team_for_step(desired), CpuTeamReady::Pending)
+                {
+                    return StepResult::empty();
+                }
+            }
         }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
@@ -1607,6 +2086,10 @@ impl LlmSession {
                         }
                         Err(e) => {
                             kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
+                            if crate::nvgpu_exec::is_shared_compute_lost() {
+                                self.waiting_busy_cores = false;
+                                return self.recover_lost_shared_gpu(String::new(), None, true);
+                            }
                             Err("nvgpu-qwen4 prefill failed")
                         }
                     };
@@ -1620,6 +2103,10 @@ impl LlmSession {
                         let tok = self.prompt.tokens[i];
                         let need_logits = is_final_slice && i + 1 == slice_end;
                         if let Err(e) = self.forward_one_token_sync(tok, need_logits) {
+                            if crate::nvgpu_exec::is_shared_compute_lost() {
+                                self.waiting_busy_cores = false;
+                                return self.recover_lost_shared_gpu(String::new(), None, true);
+                            }
                             res = Err(e);
                             break;
                         }
@@ -1628,51 +2115,34 @@ impl LlmSession {
                     return self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res);
                 }
 
-                // CPU backend: prefer running the prefill slice completely off Core 0 on free
-                // dedicated APs (never stealing cores from the Linux vCPU pool).
-                let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
-                let state = self.state.take().expect("llm state missing");
-                let model_ptr: *const Model<'static> = &*self.model;
-                match unsafe {
-                    LlmCpuJob::try_spawn(
-                        model_ptr,
-                        state,
-                        CpuJobOp::PrefillBatch { tokens, mode },
-                        self.prefill_runner.worker_count(),
-                        crate::hda::is_playing(),
-                    )
-                } {
-                    Ok(job) => {
-                        self.waiting_busy_cores = false;
-                        self.inflight = Some(InflightCpuStep {
-                            job,
-                            kind: InflightCpuKind::Prefill {
-                                slice_end,
-                                total,
-                                kv_base,
-                                is_tool,
-                            },
-                        });
-                        StepResult::empty()
-                    }
-                    Err((state, _)) => {
-                        // Zero spare APs available: never stall Core 0 for a multi-token batch.
-                        // Run 1 token at a time with per-layer input/HTTP/cancel polling.
-                        self.state = Some(state);
-                        self.waiting_busy_cores = true;
-                        let single_end = (self.prompt.cursor + 1).min(total);
-                        let single_mode = if single_end >= total {
-                            LogitsMode::Last
-                        } else {
-                            LogitsMode::None
-                        };
-                        let runner = BspFallbackRunner::new(self.active_api_conn);
-                        let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
-                        let st = self.state.as_deref_mut().expect("llm state missing");
-                        let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
-                        self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
-                    }
+                // CPU backend: run the prefill slice off Core 0 on the turn-scoped AP team.
+                if let Some(team) = self.cpu_team.as_mut() {
+                    let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
+                    let state = self.state.take().expect("llm state missing");
+                    team.dispatch(state, CpuJobOp::PrefillBatch { tokens, mode });
+                    self.waiting_busy_cores = false;
+                    self.inflight_kind = Some(InflightCpuKind::Prefill {
+                        slice_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                    });
+                    return StepResult::empty();
                 }
+                // Zero off-BSP APs available: never stall Core 0 for a multi-token batch.
+                // Run 1 token at a time with per-layer input/HTTP/cancel polling.
+                self.waiting_busy_cores = true;
+                let single_end = (self.prompt.cursor + 1).min(total);
+                let single_mode = if single_end >= total {
+                    LogitsMode::Last
+                } else {
+                    LogitsMode::None
+                };
+                let runner = BspFallbackRunner::new(self.active_api_conn);
+                let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
+                let st = self.state.as_deref_mut().expect("llm state missing");
+                let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
+                self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
             }
             SessionPhase::Generating => {
                 let tok = self.next_token;
@@ -1819,6 +2289,10 @@ impl LlmSession {
                         &self.decode_runner,
                     ) {
                         kprintln!("[nvgpu-qwen4] verify forward_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens.push(tok);
+                            return self.recover_lost_shared_gpu(piece, None, false);
+                        }
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -1880,6 +2354,12 @@ impl LlmSession {
 
                     if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
                         kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens
+                                .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                            let preserve = (!hit_stop && !hit_tool).then_some(final_next);
+                            return self.recover_lost_shared_gpu(piece, preserve, false);
+                        }
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -1974,44 +2454,28 @@ impl LlmSession {
                     self.verify_batch.push(tok);
                     self.verify_batch.extend_from_slice(&self.draft_buf);
                     let base_pos = self.state_pos();
-                    let tokens = self.verify_batch.clone();
-                    let state = self.state.take().expect("llm state missing");
-                    let model_ptr: *const Model<'static> = &*self.model;
-                    match unsafe {
-                        LlmCpuJob::try_spawn(
-                            model_ptr,
-                            state,
-                            CpuJobOp::VerifyBatch { tokens },
-                            self.decode_runner.worker_count(),
-                            crate::hda::is_playing(),
-                        )
-                    } {
-                        Ok(job) => {
-                            self.waiting_busy_cores = false;
-                            self.inflight = Some(InflightCpuStep {
-                                job,
-                                kind: InflightCpuKind::DecodeSpecVerify { base_pos },
-                            });
-                            return StepResult {
-                                piece: if piece.is_empty() { None } else { Some(piece) },
-                                finished: false,
-                            };
-                        }
-                        Err((state, _)) => {
-                            self.state = Some(state);
-                            self.waiting_busy_cores = true;
-                            let runner = BspFallbackRunner::new(self.active_api_conn);
-                            let st = self.state.as_deref_mut().expect("llm state missing");
-                            let res = self.model.forward_batch(
-                                &self.verify_batch,
-                                st,
-                                &runner,
-                                LogitsMode::All,
-                                true,
-                            );
-                            return self.finish_spec_verify(base_pos, piece, res);
-                        }
+                    if let Some(team) = self.cpu_team.as_mut() {
+                        let tokens = self.verify_batch.clone();
+                        let state = self.state.take().expect("llm state missing");
+                        team.dispatch(state, CpuJobOp::VerifyBatch { tokens });
+                        self.waiting_busy_cores = false;
+                        self.inflight_kind = Some(InflightCpuKind::DecodeSpecVerify { base_pos });
+                        return StepResult {
+                            piece: if piece.is_empty() { None } else { Some(piece) },
+                            finished: false,
+                        };
                     }
+                    self.waiting_busy_cores = true;
+                    let runner = BspFallbackRunner::new(self.active_api_conn);
+                    let st = self.state.as_deref_mut().expect("llm state missing");
+                    let res = self.model.forward_batch(
+                        &self.verify_batch,
+                        st,
+                        &runner,
+                        LogitsMode::All,
+                        true,
+                    );
+                    return self.finish_spec_verify(base_pos, piece, res);
                 }
 
                 self.update_live_metrics();
@@ -2081,43 +2545,34 @@ impl LlmSession {
         if !self.use_cpu_backend() {
             let res = self.forward_one_token_sync(tok, true);
             self.waiting_busy_cores = false;
+            if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
+                self.kv_tokens.push(tok);
+                return self.recover_lost_shared_gpu(piece, None, false);
+            }
             return self.finish_decode_single(tok, tool_ready, piece, res);
         }
         self.gpu_greedy_tok = None;
-        let state = self.state.take().expect("llm state missing");
-        let model_ptr: *const Model<'static> = &*self.model;
-        match unsafe {
-            LlmCpuJob::try_spawn(
-                model_ptr,
+        if let Some(team) = self.cpu_team.as_mut() {
+            let state = self.state.take().expect("llm state missing");
+            team.dispatch(
                 state,
                 CpuJobOp::ForwardToken {
                     token: tok,
                     compute_logits: true,
                 },
-                self.decode_runner.worker_count(),
-                crate::hda::is_playing(),
-            )
-        } {
-            Ok(job) => {
-                self.waiting_busy_cores = false;
-                self.inflight = Some(InflightCpuStep {
-                    job,
-                    kind: InflightCpuKind::DecodeSingle { tok, tool_ready },
-                });
-                StepResult {
-                    piece: if piece.is_empty() { None } else { Some(piece) },
-                    finished: false,
-                }
-            }
-            Err((state, _)) => {
-                self.state = Some(state);
-                self.waiting_busy_cores = true;
-                let runner = BspFallbackRunner::new(self.active_api_conn);
-                let st = self.state.as_deref_mut().expect("llm state missing");
-                let res = self.model.forward_token(tok, st, &runner, true);
-                self.finish_decode_single(tok, tool_ready, piece, res)
-            }
+            );
+            self.waiting_busy_cores = false;
+            self.inflight_kind = Some(InflightCpuKind::DecodeSingle { tok, tool_ready });
+            return StepResult {
+                piece: if piece.is_empty() { None } else { Some(piece) },
+                finished: false,
+            };
         }
+        self.waiting_busy_cores = true;
+        let runner = BspFallbackRunner::new(self.active_api_conn);
+        let st = self.state.as_deref_mut().expect("llm state missing");
+        let res = self.model.forward_token(tok, st, &runner, true);
+        self.finish_decode_single(tok, tool_ready, piece, res)
     }
 
     fn finish_decode_single(
@@ -2356,6 +2811,7 @@ impl LlmSession {
     }
 
     fn finish_generation(&mut self) {
+        self.retire_cpu_team_nonblocking();
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();
@@ -2404,6 +2860,15 @@ impl LlmSession {
 
 impl Drop for LlmSession {
     fn drop(&mut self) {
+        let closing_window = matches!(self.bg_gpu_reupload, Some(BgGpuReupload::MappingWindow));
+        self.bg_gpu_reupload = None;
+        if closing_window {
+            let _ = crate::nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                Ok(())
+            });
+        }
+        crate::nvgpu_exec::set_compute_boost(false);
         self.cancel_pending_build();
         self.reclaim_any_job();
         if self.inference.gpu_attached() {

@@ -105,9 +105,16 @@ int main(void) {
     file("tools/etc/cran-vfs-daemon-v1", "1");
     file("tools/etc/cran-guest", "2");
     file("tools/apps/shared.sh", "shared");
+    file("tools/new", "#!/bin/sh\n");
+    file("tools/etc/for-new", "1");
+    file("tools/etc/for-one", "2");
+    file("tools/etc/not-with-one", "3");
+    file("tools/etc/not-with-two", "4");
     file("tools/list",
          "launch.sh launch.sh\nkeeper keeper\nx11 x11 test\netc/cran-x11-v2 x11\nvfs_ro vfs_ro\n"
-         "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n");
+         "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n"
+         "new usr/bin/bash test\netc/for-new new\netc/for-one etc/fonts/two\n"
+         "etc/not-with-one new !etc/fonts/one\netc/not-with-two new !etc/fonts/two\n");
 
     /* A tool replaces the copy of the image. An image without vfs_ro gets neither it nor its marker. */
     assert(run() == 0);
@@ -118,6 +125,9 @@ int main(void) {
     assert(is("mnt/usr/bin/bash", "bash") && is("mnt/bin/bash", "bash"));
     assert(is("mnt/apps/chrome.sh", "chrome") && is("mnt/apps/shared.sh", "shared"));
     assert(is("image/launch.sh", "old launch") && is("image/x11", "old x11") && is("image/etc/cran-guest", "1"));
+    /* A file can need a tool that the image did not have. It can stay away from an image with another file. */
+    assert(is("mnt/new", "#!/bin/sh\n") && is("mnt/etc/for-new", "1") && is("mnt/etc/for-one", NULL));
+    assert(is("mnt/etc/not-with-one", NULL) && is("mnt/etc/not-with-two", "4"));
     /* A program finds itself below the old path. Its settings hold this path. */
     char real[PATH_MAX];
     assert(realpath(in("mnt/bin/bash"), real) && !strcmp(real, in("mnt/usr/bin/bash")));
@@ -132,6 +142,33 @@ int main(void) {
         assert(is("tools/kept", "CranOS keeps x11 of this image. The new one does not start.\n"));
         fresh();
     }
+
+    file("tools/new", "#!/bin/sh\nexit 1\n");
+    assert(run() == 0);
+    assert(is("mnt/new", NULL) && is("mnt/etc/for-new", NULL) && is("mnt/etc/not-with-two", NULL));
+    fresh();
+
+    /* The look of the desktop is one digit. An answer without a look and a known look write nothing. */
+    char shown = 0;
+    file("tools/look-1", "dark settings");
+    file("tools/look-2", "light settings");
+    assert(!show_look(in("tools"), 1766600000, &shown));
+    assert(is("tools/look", NULL) && is("tools/look.db", NULL) && !shown);
+    assert(!show_look(in("tools"), 2, &shown));
+    assert(is("tools/look", "2") && is("tools/look.db", "light settings") && shown == '2');
+    /* A program with the open old file reads a zero there and opens the new one. */
+    int old = open(in("tools/look.db"), O_RDONLY);
+    char first = 'x';
+    assert(show_look(in("tools"), 1, &shown) && pread(old, &first, 1, 0) == 1 && first == 0);
+    close(old);
+    assert(!show_look(in("tools"), 0, &shown));
+    assert(is("tools/look", "1") && is("tools/look.db", "dark settings") && shown == '1');
+    file("tools/look", "x");
+    assert(!show_look(in("tools"), 1, &shown));
+    assert(is("tools/look", "x"));
+    /* A guest without the settings still learns the look. */
+    assert(!unlink(in("tools/look-2")) && show_look(in("tools"), 2, &shown));
+    assert(is("tools/look.db", "dark settings") && shown == '2');
 
     /* The package builder and a marked image keep their own tools. */
     const char *signs[] = {"image/arch_pkg.py", "image/etc/cran-own-tools"};

@@ -51,6 +51,11 @@ pub(super) struct Completion {
     pub(super) result: Result<u32, &'static str>,
 }
 
+/// The controller has no namespace with the number of the command.
+pub(super) const NO_NAMESPACE: &str = "NVMe namespace does not exist";
+/// The generic status "Invalid Namespace or Format".
+const INVALID_NAMESPACE: u32 = 0x0B;
+
 /// The controller publishes an entry with its phase bit. A volatile read of
 /// the whole entry can fetch an old result before it sees the new phase.
 pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -> Option<Completion> {
@@ -63,7 +68,11 @@ pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -
     Some(Completion {
         cid: status as u16,
         queue: (word(2) >> 16) as u16,
-        result: if status >> 17 != 0 { Err("NVMe command failed") } else { Ok(word(0)) },
+        result: match status >> 17 {
+            0 => Ok(word(0)),
+            fault if fault & 0x7FF == INVALID_NAMESPACE => Err(NO_NAMESPACE),
+            _ => Err("NVMe command failed"),
+        },
     })
 }
 

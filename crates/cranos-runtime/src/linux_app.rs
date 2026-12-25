@@ -79,6 +79,8 @@ pub struct Entry {
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
     pub vcpus: usize,
+    /// The switch "Keep programs after a close" of its container. See [`crate::kept_memory`].
+    pub keep_memory: bool,
     pub wine_launch: Option<WineLaunchSpec>,
 }
 
@@ -110,6 +112,7 @@ impl Entry {
         vcpus: usize,
     ) -> Result<Self, &'static str> {
         let entry = Self {
+            keep_memory: true,
             image,
             program,
             label: label.trim().into(),
@@ -151,6 +154,17 @@ impl Entry {
         self
     }
 
+    /// Sets the switch "Keep programs after a close".
+    pub fn with_keep_memory(mut self, keeps: bool) -> Self {
+        self.keep_memory = keeps;
+        self
+    }
+
+    /// Returns true for two programs of one shared container.
+    fn shares_container(&self, other: &Self) -> bool {
+        self.share_group.is_some() && (&self.image, &self.share_group) == (&other.image, &other.share_group)
+    }
+
     /// Applies and validates per-container mount, on-demand grant, and sharing policy.
     pub fn with_policy(
         mut self,
@@ -180,6 +194,11 @@ impl Entry {
     /// `CRANVOL1` home volume.
     pub fn has_persistent_home(&self) -> bool {
         self.home_dir.is_some() || self.home.is_some()
+    }
+
+    /// The program writes to a folder outside of its image, so its start waits for the storage service.
+    pub fn writes_to_folders(&self) -> bool {
+        self.home_dir.is_some() || self.mounts.iter().any(|m| m.mode == crate::vfs_bridge::MountMode::ReadWrite)
     }
 
     /// Returns the entry of the guest that runs all applications of this share group.
@@ -385,15 +404,33 @@ pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) 
 /// homes skips the line. It refuses a file with one home in two rows.
 const GROUP_HOME_LINE: &str = "#group-home";
 
+/// The container of the row after this line keeps no programs. An option in the row itself would make an
+/// older CranOS refuse the whole file.
+const NO_MEMORY_LINE: &str = "#keep-memory=off";
+
 /// Returns the saved home of the share group of `entry`.
 fn group_home<'a>(rows: &'a [Entry], entry: &Entry) -> Option<&'a String> {
-    entry.share_group.as_ref()?;
-    rows.iter()
-        .filter(|e| e.image == entry.image && e.share_group == entry.share_group)
-        .find_map(|e| e.home_dir.as_ref())
+    rows.iter().filter(|row| entry.shares_container(row)).find_map(|row| row.home_dir.as_ref())
 }
 
-/// Changes one row. The other rows with the saved home of its share group follow it.
+/// Adds a row. All programs of a container keep their memory, or none does.
+pub fn add_entry(entries: &mut Vec<Entry>, entry: Entry) {
+    let keeps = entry.keep_memory && entries.iter().all(|row| row.keep_memory || !entry.shares_container(row));
+    let index = entries.len();
+    entries.push(entry);
+    set_keep_memory(entries, index, keeps);
+}
+
+/// Changes the switch "Keep programs after a close" for the container of this row.
+fn set_keep_memory(entries: &mut [Entry], index: usize, keeps: bool) {
+    let entry = entries[index].clone();
+    entries.iter_mut().filter(|row| entry.shares_container(row)).for_each(|row| row.keep_memory = keeps);
+    entries[index].keep_memory = keeps;
+}
+
+/// Changes one row. The other rows with the saved home of its share group follow it. The switch "Keep
+/// programs after a close" changes for the whole container. A row that comes into a container takes the
+/// switch from there.
 pub fn replace_entry(entries: &mut [Entry], index: usize, entry: Entry) {
     let old = core::mem::replace(&mut entries[index], entry);
     let new = entries[index].clone();
@@ -408,6 +445,11 @@ pub fn replace_entry(entries: &mut [Entry], index: usize, entry: Entry) {
             row.home_dir.clone_from(&new.home_dir);
         }
     }
+    let mut rows = entries.iter().enumerate();
+    let of_container = rows.find(|(i, row)| *i != index && new.shares_container(row)).map(|(_, row)| row.keep_memory);
+    let is_new_choice = old.keep_memory != new.keep_memory;
+    let keeps = of_container.filter(|_| !is_new_choice).unwrap_or(new.keep_memory);
+    set_keep_memory(entries, index, keeps);
 }
 
 /// Validates a native host directory container home path (`+home=dir:<host_path>`).
@@ -595,6 +637,10 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
     let mut out = String::new();
     for (i, entry) in entries.iter().enumerate() {
         validate_entry(entry)?;
+        if !entry.keep_memory {
+            out.push_str(NO_MEMORY_LINE);
+            out.push('\n');
+        }
         if entry.home_dir.is_some() && group_home(&entries[..i], entry) == entry.home_dir.as_ref() {
             let mut row = entry.clone();
             row.home_dir = None;
@@ -745,7 +791,7 @@ pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> Insta
         n += 1;
     }
     let label = installed.label.clone();
-    entries.push(installed);
+    add_entry(entries, installed);
     InstalledEntry::Added(label)
 }
 
@@ -755,6 +801,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut uses_group_home = false;
+    let mut keep_memory = true;
     for line in core::str::from_utf8(data)
         .map_err(|_| "invalid Linux catalog encoding")?
         .lines()
@@ -762,6 +809,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let line = line.trim();
         if line == GROUP_HOME_LINE {
             uses_group_home = true;
+        }
+        if line == NO_MEMORY_LINE {
+            keep_memory = false;
         }
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -983,6 +1033,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             vr_grant,
             memory_mib: memory.unwrap_or(0),
             vcpus: vcpus.unwrap_or(0),
+            keep_memory: core::mem::replace(&mut keep_memory, true),
             wine_launch: None,
         };
         if core::mem::take(&mut uses_group_home) {
@@ -1601,6 +1652,54 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_for_the_memory_is_a_line_that_an_older_version_skips() {
+        let rows = "pkg_notes notes Notes\n#keep-memory=off\npkg_mail mail+share=work+home=dir:/vol0/homes/a Mail\n\
+                    #keep-memory=off\n#group-home\npkg_mail news+share=work News\npkg_gimp gimp GIMP\n";
+        let entries = parse(rows.as_bytes()).unwrap();
+        assert_eq!(keeps(&entries), [true, false, false, true]);
+        assert_eq!(entries[2].home_dir, entries[1].home_dir);
+        assert_eq!(format_catalog(&entries).unwrap(), rows);
+
+        // An older version reads each row without an option that it does not know.
+        let old: String = rows.lines().filter(|l| !l.starts_with("#keep")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(keeps(&parse(old.as_bytes()).unwrap()), [true; 4]);
+        assert!(!format_entry(&entries[1]).contains("memory"));
+    }
+
+    fn keeps(entries: &[Entry]) -> Vec<bool> {
+        entries.iter().map(|e| e.keep_memory).collect()
+    }
+
+    #[test]
+    fn the_switch_for_the_memory_belongs_to_the_container() {
+        let rows = "a one+share=work One\na two+share=work Two\na three Three\nb one+share=work Other image\n";
+        let mut entries = parse(rows.as_bytes()).unwrap();
+        let mut change = |index: usize, group: Option<&str>, keep: bool| {
+            let row = entries[index].clone().with_policy(true, Vec::new(), group.map(String::from)).unwrap();
+            replace_entry(&mut entries, index, row.with_keep_memory(keep));
+            assert_eq!(parse(format_catalog(&entries).unwrap().as_bytes()).unwrap(), entries);
+            keeps(&entries)
+        };
+        assert_eq!(change(1, Some("work"), false), [false, false, true, true]);
+        // A program that comes into the container takes its switch. One that leaves it keeps its own.
+        assert_eq!(change(2, Some("work"), true), [false, false, false, true]);
+        assert_eq!(change(2, None, true), [false, false, true, true]);
+        assert_eq!(change(0, Some("work"), true), [true, true, true, true]);
+        assert_eq!(change(2, None, false), [true, true, false, true]);
+
+        // The same holds for a new program.
+        let new = |keep: bool| parse(b"a four+share=work Four\n").unwrap().remove(0).with_keep_memory(keep);
+        let mut on = entries.clone();
+        register_install(&mut on, new(true));
+        assert_eq!(keeps(&on), [true, true, false, true, true]);
+        add_entry(&mut entries, new(false));
+        assert_eq!(keeps(&entries), [false, false, false, true, false]);
+        entries.pop();
+        add_entry(&mut entries, new(true));
+        assert_eq!(keeps(&entries), [false, false, false, true, false]);
+    }
+
+    #[test]
     fn container_mounts_grants_and_share_policy_round_trip_and_validate() {
         let raw = b"vrsteam steam+web+mount=steamwin=/ntfs2/steamwin:cow+mount=media=/ntfs2/Media:ro+share=desktop+grants=off+ram=6144+vcpus=6 Steam VR\n";
         let entries = parse(raw).unwrap();
@@ -1652,6 +1751,9 @@ mod tests {
         assert_eq!(entries[0].home_dir.as_deref(), Some("/vol0/cranos/homes/chrome"));
         assert!(entries[0].has_persistent_home());
         assert_eq!(entries[0].mounts[0].mode, MountMode::ReadWrite);
+        assert!(entries.iter().all(Entry::writes_to_folders));
+        let inside = parse(b"venus a A\nvenus b+mount=steam=/ntfs2/steam:ro B\nvenus c+mount=steam=/ntfs2/steam:rw C\n").unwrap();
+        assert_eq!(inside.iter().map(Entry::writes_to_folders).collect::<Vec<_>>(), [false, false, true]);
         let script = entries[0].script();
         assert!(script.contains("export CRANOS_DIR_HOME=1\n"));
         assert!(!script.contains("export CRANOS_HOME=1\n"));

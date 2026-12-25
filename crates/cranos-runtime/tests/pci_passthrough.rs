@@ -10,11 +10,20 @@ use cranos_runtime::pci_passthrough::{
 #[derive(Default)]
 struct RecordingBackend {
     cmd_writes: Vec<(PciAddress, u16)>,
+    may_reset: bool,
+    resets: Vec<PciAddress>,
 }
 
 impl HostConfigBackend for RecordingBackend {
     fn write_pci_command(&mut self, addr: PciAddress, cmd: u16) {
         self.cmd_writes.push((addr, cmd));
+    }
+
+    fn reset_function(&mut self, addr: PciAddress) -> bool {
+        if self.may_reset {
+            self.resets.push(addr);
+        }
+        self.may_reset
     }
 }
 
@@ -483,4 +492,37 @@ fn split_ram_above_3gib_allows_pci_hole_bars_and_blocks_low_and_high_ram_overlap
         maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(1) && m.guest_base == 0x2_0000_0000),
         "BAR above 7 GiB high RAM must be accepted"
     );
+}
+
+#[test]
+fn a_guest_resets_its_card_only_with_permission() {
+    let spec = |can_reset: u8| {
+        let mut spec = rtx2070_gpu_and_audio_specs().swap_remove(0);
+        spec.config_snapshot[0x81] = 0xA0;
+        spec.config_snapshot[0xA0] = 0x10; // PCI Express
+        spec.config_snapshot[0xA7] = can_reset;
+        spec
+    };
+    let card = PciAddress::new(0, 1, 0).unwrap();
+    let start = |bus: &mut PciPassthroughBus, backend: &mut RecordingBackend| {
+        // Linux reads the control register, sets the bit and writes 16 bits.
+        let control = bus.config_read(card, 0xA8, AccessWidth::Word);
+        bus.config_write(card, 0xA8, AccessWidth::Word, control | 1 << 15, backend)
+    };
+    let mut backend = RecordingBackend { may_reset: true, ..Default::default() };
+    let mut bus = PciPassthroughBus::new(vec![spec(1 << 4)], true).unwrap();
+    assert!(start(&mut bus, &mut backend).msi_changed);
+    assert_eq!(backend.resets, [PciAddress::new(7, 0, 0).unwrap()]);
+    // The bit reads as zero again, and another value of the register does nothing.
+    assert_eq!(bus.config_read(card, 0xA8, AccessWidth::Word) & 1 << 15, 0);
+    assert!(!bus.config_write(card, 0xA8, AccessWidth::Word, 0x20, &mut backend).msi_changed);
+
+    // The graphics service, a card outside of its domain and a card without this reset.
+    let mut service = RecordingBackend::default();
+    assert!(!start(&mut bus, &mut service).msi_changed);
+    let mut open = PciPassthroughBus::new(vec![spec(1 << 4)], false).unwrap();
+    assert!(!start(&mut open, &mut backend).msi_changed);
+    let mut old = PciPassthroughBus::new(vec![spec(0)], true).unwrap();
+    assert!(!start(&mut old, &mut backend).msi_changed);
+    assert_eq!((service.resets.len(), backend.resets.len()), (0, 1));
 }

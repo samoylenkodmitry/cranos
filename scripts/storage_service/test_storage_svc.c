@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #define STORAGE_ROOT "parts"
+#define SERIALS "serials"
 #define main service_main
 #include <fcntl.h>
 #include <sys/types.h>
@@ -20,17 +21,26 @@ static ssize_t read_text(const char *path, const char *name, void *value, size_t
 #define getxattr read_text
 /* The test has no ext4 of its own, so it tells the blocks of a file and the pages of it in memory. */
 #include <stdarg.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <unistd.h>
 static int tell_blocks(int fd, unsigned long request, void *map);
 static long tell_pages(int fd, ...);
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data);
+/* The test decides when a disk has its data. */
+static int wait_for_disk(int fd);
+#define syncfs wait_for_disk
+/* The test gives the answers of the desktop. */
+static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
+#define vmcall2 ask_desktop
 #define ioctl tell_blocks
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
 #include "storage_svc.c"
 #undef mount
+#undef syncfs
+#undef vmcall2
 #undef syscall
 #undef ioctl
 #undef fchown
@@ -665,7 +675,16 @@ static long tell_pages(int fd, ...) {
     pages[0] = told.pages;
     return 0;
 }
+static struct { int calls, error; char from[300], to[96]; unsigned long flags; } late;
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data) {
+    if (from) {
+        late.calls++;
+        late.flags = flags;
+        snprintf(late.from, sizeof(late.from), "%s", from);
+        snprintf(late.to, sizeof(late.to), "%s", to);
+        errno = late.error;
+        return late.error ? -1 : 0;
+    }
     assert(!from && !fs && !data && strcmp(to, "parts/vol0") == 0);
     assert((flags & (MS_REMOUNT | MS_RDONLY)) == (MS_REMOUNT | MS_RDONLY));
     told.remounts++;
@@ -868,6 +887,187 @@ static void test_gathered(void) {
     assert(unlink("parts" HOME "/g1/theirs") == 0 && unlink("parts" HOME "/g1/new") == 0 && rmdir("parts" HOME "/g1") == 0);
 }
 
+static struct { int calls, started, closed, error; } disk;
+static int wait_for_disk(int fd) {
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && S_ISDIR(st.st_mode));
+    __atomic_add_fetch(&disk.calls, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&disk.started, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&disk.closed, __ATOMIC_SEQ_CST)) usleep(100);
+    errno = disk.error;
+    return disk.error ? -1 : 0;
+}
+
+static int syncs(const char *volume, uint64_t number) {
+    size_t len = strlen(volume);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_SYNC_VOLUME);
+    wr_u64(buf + 8, number);
+    wr_u32(buf + 20, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, volume, len);
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
+/* The desktop asks until the disk has everything. */
+static int synced(const char *volume, uint64_t number) {
+    int status;
+    while ((status = syncs(volume, number)) == -EAGAIN) usleep(100);
+    return status;
+}
+static void starts(const char *volume, uint64_t number) {
+    disk.started = 0;
+    disk.closed = 1;
+    assert(syncs(volume, number) == -EAGAIN);
+    while (!__atomic_load_n(&disk.started, __ATOMIC_SEQ_CST)) usleep(100);
+}
+static void opens(int error) {
+    disk.error = error;
+    __atomic_store_n(&disk.closed, 0, __ATOMIC_SEQ_CST);
+}
+
+static int opens_volume(const char *serial, uint32_t *rw) {
+    size_t len = strlen(serial);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_OPEN_VOLUME);
+    wr_u32(buf + 20, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, serial, len);
+    handle_rpc(buf);
+    *rw = rd_u32(buf + 24);
+    return (int16_t)rd_u16(buf + 6);
+}
+
+/* A disk gave no answer at the start of the service. It answers now. */
+static void test_late_volume(void) {
+    uint32_t rw = 9;
+    memset(g_parts, 0, sizeof(g_parts));
+    g_part_count = 0;
+    assert(mkdir("serials", 0755) == 0 && mkdir("serials/vda", 0755) == 0 && mkdir("serials/vdb", 0755) == 0);
+    put("serials/vda/serial", "p0:vol0:ext4:rw");
+    put("serials/vdb/serial", "p1:vol1:ext4:rw");
+
+    /* The disk still fails. The volume stays closed. */
+    late.error = EIO;
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == -EIO && rw == 0 && g_part_count == 0 && late.calls > 1);
+    late.error = 0;
+    late.calls = 0;
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == 0 && rw == 1 && g_part_count == 1 && late.calls == 1);
+    assert(strcmp(late.from, "/dev/vdb") == 0 && strcmp(late.to, "parts/vol1") == 0 && !(late.flags & MS_RDONLY));
+    assert(strcmp(g_parts[0].vol, "vol1") == 0);
+    /* The desktop did not get the answer. */
+    assert(opens_volume("p1:vol1:ext4:rw", &rw) == 0 && rw == 1 && g_part_count == 1 && late.calls == 1);
+
+    /* A Linux sleeps there. The disk of the guest still has the old text. */
+    assert(opens_volume("p0:vol0:ext4:ro", &rw) == 0 && rw == 0 && g_part_count == 2);
+    assert(strcmp(late.from, "/dev/vda") == 0 && (late.flags & MS_RDONLY));
+
+    const char *wrong[] = {"", "p", "p2:vol2:ext4:rw", "p0:vol2:ext4:rw", "p0:vol2",
+                           "p0:a-volume-with-a-name-that-is-longer-than-the-text-of-a-disk:ext4:rw"};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) assert(opens_volume(wrong[i], &rw) < 0 && rw == 0);
+    assert(g_part_count == 2);
+}
+
+/* A program ended. The disk gets its files while the other programs work on. */
+static void test_volume_sync(void) {
+    const char *names[] = {"vol0", "vol1"};
+    memset(g_parts, 0, sizeof(g_parts));
+    g_part_count = 2;
+    assert(mkdir("parts/vol1", 0755) == 0 || errno == EEXIST);
+    for (int i = 0; i < 2; i++) {
+        struct mounted_part *part = &g_parts[i];
+        strcpy(part->vol, names[i]);
+        strcpy(part->fs, "ext4");
+        snprintf(part->mp, sizeof(part->mp), "parts/%s", names[i]);
+        char *root = realpath(part->mp, NULL);
+        assert(root && snprintf(part->root, sizeof(part->root), "%s", root) < (int)sizeof(part->root));
+        free(root);
+        part->rw = 1;
+    }
+    /* A closed program keeps its memory. The end of another one leaves its mark there. */
+    assert(mark(MARK_WATCH, HOME, 7, 5) == 0 && mark(MARK_KEEP, HOME, 7, 0) == 0);
+    disk.calls = 0;
+
+    starts("/vol0", 1);
+    assert(syncs("/vol0", 1) == -EAGAIN && disk.calls == 1);
+    /* The slow disk stops no request, and another disk is ready first. */
+    assert(host(OP_CREATE, "/vol0/other") == 0 && writes("/vol0/other", 0, 0) == 0);
+    assert(host(OP_READ, "/vol0/other") == 0 && host(OP_UNLINK, "/vol0/other") == 0);
+    opens(0);
+    assert(synced("/vol1", 2) == 0 && synced("/vol0", 1) == 0 && disk.calls == 2 && asks(7));
+
+    /* The desktop stopped its wait for number 3. Its thread can miss the change before number 4. */
+    starts("/vol0", 3);
+    assert(syncs("/vol0", 4) == -EAGAIN && disk.calls == 3);
+    opens(0);
+    assert(synced("/vol0", 4) == 0 && disk.calls == 4 && asks(7));
+
+    /* Linux tells an error once. The program and a later eject both hear of it. */
+    starts("/vol0", 5);
+    opens(ENOSPC);
+    assert(synced("/vol0", 5) == -ENOSPC && g_parts[0].failed == ENOSPC);
+    disk.error = 0;
+    assert(synced("/vol0", 6) == 0);
+    assert(syncs("/vol0", 0) == -EINVAL && syncs("/vol9", 8) == -ENOENT && syncs("/", 8) == -ENOENT);
+
+    /* An eject waits for the thread and says which volume has an old file. The folders are not mounted, so
+     * both fail. */
+    starts("/vol1", 9);
+    opens(0);
+    assert(eject(&g_parts[0]) == ENOSPC && host(OP_SYNC_UNMOUNT, "") < 0 && g_syncs[1].number == 0);
+}
+
+static struct { uint64_t answer; int questions, console; } desktop = {.console = -1};
+static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx) {
+    assert(nr == HC_STORAGE_SVC_RECV && rbx == 0 && rcx == 0);
+    desktop.questions++;
+    /* The desktop always writes this byte. It must end a read, and a terminal gives it a meaning. */
+    if (desktop.console >= 0) assert(write(desktop.console, "\0", 1) == 1);
+    return desktop.answer;
+}
+
+static uint64_t wait_us(unsigned empty) {
+    uint64_t began = now_ns();
+    wait_for_request(empty);
+    return (now_ns() - began) / 1000;
+}
+
+static void test_rest(void) {
+    /* A desktop without the console: the service asks again after 2 ms, as before. */
+    open_bell("missing");
+    assert(g_bell < 0 && wait_us(512) >= 2000 && desktop.questions == 0);
+    int console = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    assert(console >= 0 && grantpt(console) == 0 && unlockpt(console) == 0);
+    open_bell(ptsname(console));
+    assert(g_bell >= 0);
+    /* The next request often follows at once. */
+    wait_for_request(1);
+    assert(wait_us(64) >= 100 && desktop.questions == 0);
+    /* The byte ends the sleep. The service takes it, so the next sleep needs its own. */
+    desktop.console = console;
+    wait_for_request(512);
+    int left = -1;
+    assert(desktop.questions == 1 && ioctl(g_bell, FIONREAD, &left) == 0 && left == 0);
+    desktop.console = -1;
+    /* A request came in this moment. */
+    desktop.answer = 1;
+    uint64_t shortest = UINT64_MAX;
+    for (int i = 0; i < 50; i++) {
+        uint64_t us = wait_us(512);
+        if (us < shortest) shortest = us;
+    }
+    assert(shortest < 2000 && desktop.questions == 51);
+    /* A desktop that does not know the question. */
+    desktop.answer = UINT64_MAX;
+    assert(wait_us(512) >= 2000 && desktop.questions == 52);
+    /* A console that ends does not stop the service. */
+    desktop.answer = 0;
+    close(console);
+    assert(wait_us(512) >= 2000 && desktop.questions == 53);
+    close(g_bell);
+    g_bell = -1;
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -959,6 +1159,9 @@ int main(void) {
     test_sums("ext4");
     test_sums("ntfs3");
     test_claims();
+    test_late_volume();
+    test_volume_sync();
+    test_rest();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
     strcpy(g_parts[0].vol, "vol0");

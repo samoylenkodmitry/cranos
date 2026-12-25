@@ -7,7 +7,7 @@
  * optional `venus-output` DRM primary fd handoff):
  * - Decides eligibility BEFORE starting VFS, mounting anything, touching `/tmp/home`, staging
  *   `/tmp/open`, or spawning `/mnt/net`, falling back immediately to `/usr/bin/bash /mnt/launch.sh`
- *   for Wine, Steam, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
+ *   for images with a prepared folder, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
  *   legacy `.img` volumes, Venus+X11 fallback, or older prebuilt helpers.
  * - Executes scoped `vfs_ro --daemon`, direct `mount(MS_BIND)` syscalls, `~/Host/<alias>`
  *   symlinks, GTK/Qt bookmark seeding, atomic `CRANOS_OPEN_FILE` staging (preserving open inodes
@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
@@ -35,6 +36,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
 
@@ -406,10 +408,10 @@ static enum init_elig check_hot_path_eligibility(
     }
 
     if (!env_eq_one("CRANOS_SKIP_BASE_INIT")) return ELIG_FALLBACK_SHELL;
-    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0 ||
-        strcmp(prog, "wine") == 0 || strcmp(prog, "steam") == 0) {
-        return ELIG_FALLBACK_SHELL;
-    }
+    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0) return ELIG_FALLBACK_SHELL;
+    /* launch.sh puts the changes of the home on top of a folder that the image brings. */
+    snprintf(check, sizeof(check), "%s/prefix", cfg->mnt_dir);
+    if (access(check, F_OK) == 0) return ELIG_FALLBACK_SHELL;
 
     int mcnt = parse_mounts_csv(getenv("CRANOS_MOUNTS"), mounts, MAX_MOUNTS);
     if (mcnt < 0) return ELIG_BAD_MOUNT;
@@ -671,7 +673,7 @@ static int setup_web_network(const struct cranos_init_cfg *cfg, pid_t *out_net_p
     if (net_pid < 0) return 11;
     if (net_pid == 0) {
         setenv("CRANOS_NET_READY", net_ready, 1);
-        execl(cfg->net_bin, cfg->net_bin, (char *)NULL);
+        exec_guest_child((char *[]){ (char *)cfg->net_bin, NULL });
         _exit(127);
     }
 
@@ -898,6 +900,10 @@ static int status_to_code(int st) {
     return 1;
 }
 
+/* The graphics card can be busy with other programs, so a start takes its time. A server that ends does not
+ * use this time. */
+#define DISPLAY_WAIT_MS 20000
+
 static int wait_for_display_inproc(pid_t server_pid, const char *sock_path, int timeout_ms, int *server_status) {
     int64_t deadline = init_mono_ms() + timeout_ms;
     for (;;) {
@@ -984,7 +990,7 @@ static pid_t spawn_client_app(
             setenv("GDK_BACKEND", "x11", 1);
         }
         char *argv[] = { (char *)cfg->bash_bin, script, NULL };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     /* Both processes do this, so the group exists before the first signal. */
@@ -1108,11 +1114,11 @@ static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct se
             "-geometry", "1280x720", "-nolisten", "tcp", "-noreset",
             NULL,
         };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     st->xwl_pid = xp;
-    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, 2500, NULL);
+    (void)wait_for_display_inproc(xp, cfg->x11_sock_path, DISPLAY_WAIT_MS, NULL);
 }
 
 static void add_client(struct session_supervisor *st, pid_t pid, const char *name) {
@@ -1213,34 +1219,147 @@ static void record_reaped_child(
     }
 }
 
+struct guest_process {
+    char name[32];
+    char state;
+    int group;
+    unsigned long long start; /* In ticks since the start of this Linux. */
+};
+
+static int read_process(const char *proc_dir, const char *number, struct guest_process *p) {
+    char path[640], line[512];
+    struct stat owner;
+    snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, number);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = fstat(fd, &owner) == 0 ? read(fd, line, sizeof(line) - 1) : -1;
+    close(fd);
+    line[n > 0 ? n : 0] = '\0';
+    char *name = strchr(line, '('), *rest = strrchr(line, ')');
+    p->start = ULLONG_MAX;
+    if (!name || !rest ||
+        sscanf(rest + 1, " %c %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &p->state,
+               &p->group, &p->start) < 2) {
+        return -1;
+    }
+    *rest = '\0';
+    snprintf(p->name, sizeof(p->name), "%s", name + 1);
+    return owner.st_uid == geteuid();
+}
+
+/* The time since the start of this Linux, in ticks as in /proc/<number>/stat. */
+static unsigned long long read_uptime(const char *proc_dir) {
+    char path[640];
+    unsigned long long seconds = 0, hundredths = 0;
+    snprintf(path, sizeof(path), "%s/uptime", proc_dir);
+    FILE *file = fopen(path, "re");
+    if (!file) return 0;
+    if (fscanf(file, "%llu.%2llu", &seconds, &hundredths) != 2) seconds = hundredths = 0;
+    fclose(file);
+    return seconds * 100ULL + hundredths;
+}
+
+/* launch.sh has started its services before this moment. The first program starts later. */
+static unsigned long long session_began;
+
+#define BUS_WINDOW_TICKS 3000ULL /* A process from the message bus gets this time for its first window. */
+#define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a change. */
+
+static unsigned long long add_text(unsigned long long sum, const char *text) {
+    while (*text) sum = (sum ^ (unsigned char)*text++) * 1099511628211ULL;
+    return sum;
+}
+
+/* A sum of the files that a process has open for writing and of its places in them. Returns 0 when Linux
+ * tells nothing about this process. */
+static int sum_written_files(const char *proc_dir, const char *number, unsigned long long *sum) {
+    char path[640], line[80], place[80];
+    int told = 0;
+    *sum = 14695981039346656037ULL;
+    snprintf(path, sizeof(path), "%s/%s/fd", proc_dir, number);
+    DIR *fds = opendir(path);
+    struct dirent *entry;
+    while (fds && (entry = readdir(fds))) {
+        struct stat st;
+        if (!isdigit((unsigned char)entry->d_name[0])) continue;
+        told = 1;
+        if (fstatat(dirfd(fds), entry->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(path, sizeof(path), "%s/%s/fdinfo/%s", proc_dir, number, entry->d_name);
+        FILE *info = fopen(path, "re");
+        unsigned long long one = add_text(*sum, entry->d_name);
+        unsigned flags = 0;
+        while (info && fgets(line, sizeof(line), info)) {
+            if (sscanf(line, "pos: %79s", place) == 1 || sscanf(line, "ino: %79s", place) == 1) {
+                one = add_text(add_text(one, " "), place);
+            }
+            (void)sscanf(line, "flags: %o", &flags);
+        }
+        if (info) fclose(info);
+        if (flags & 3) *sum = one;
+    }
+    if (fds) closedir(fds);
+    return told;
+}
+
+/* See bus_process_works() in session.sh. */
+static int bus_process_works(const char *proc_dir, const char *number, const struct guest_process *p,
+                             unsigned long long now) {
+    static struct {
+        int process;
+        unsigned long long files, changed;
+    } known[32];
+    static unsigned next;
+    unsigned long long files;
+    if (!sum_written_files(proc_dir, number, &files)) return 1;
+    int process = atoi(number);
+    unsigned at = 0;
+    while (at < 32 && known[at].process != process) at++;
+    int is_new = at == 32;
+    if (is_new) at = next++ % 32;
+    if (is_new || known[at].files != files || p->state == 'D') {
+        known[at].process = process;
+        known[at].files = files;
+        known[at].changed = now;
+    }
+    return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;
+}
+
+/* See started_by_bus() in session.sh. */
+static int started_by_bus(const char *proc_dir, const char *number) {
+    char path[640], *entry = NULL;
+    size_t size = 0;
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/%s/environ", proc_dir, number);
+    FILE *file = fopen(path, "re");
+    while (file && !found && getdelim(&entry, &size, '\0', file) >= 0) {
+        found = strncmp(entry, "DBUS_STARTER_", 13) == 0;
+    }
+    free(entry);
+    if (file) fclose(file);
+    return found;
+}
+
 /* See any_program_runs() in session.sh. */
-static int any_program_runs(const char *proc_dir) {
+static int any_program_runs(const struct cranos_init_cfg *cfg) {
     static const char *const services[] = {
         "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
         "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
     };
-    DIR *proc = opendir(proc_dir);
+    DIR *proc = opendir(cfg->proc_dir);
     if (!proc) return 0;
+    const unsigned long long now = read_uptime(cfg->proc_dir);
     int found = 0;
     struct dirent *entry;
     while (!found && (entry = readdir(proc))) {
-        if (!isdigit((unsigned char)entry->d_name[0])) continue;
-        char path[640], line[512];
-        struct stat owner;
-        snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, entry->d_name);
-        if (stat(path, &owner) != 0 || owner.st_uid != geteuid()) continue;
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        ssize_t n = read(fd, line, sizeof(line) - 1);
-        close(fd);
-        line[n > 0 ? n : 0] = '\0';
-        const char *name = strchr(line, '('), *rest = strrchr(line, ')');
-        char state;
-        int group;
-        if (!name || !rest || sscanf(rest + 1, " %c %*d %d", &state, &group) != 2) continue;
-        found = state != 'Z' && group != (int)getpgrp();
+        struct guest_process process;
+        const char *number = entry->d_name;
+        if (!isdigit((unsigned char)number[0]) || read_process(cfg->proc_dir, number, &process) <= 0) continue;
+        found = process.state != 'Z' && process.group != (int)getpgrp() && process.start >= session_began;
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
-            found = strncmp(name + 1, services[i], strlen(services[i])) != 0;
+            found = strncmp(process.name, services[i], strlen(services[i])) != 0;
+        }
+        if (found && started_by_bus(cfg->proc_dir, number)) {
+            found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
     }
     closedir(proc);
@@ -1253,7 +1372,7 @@ static int any_program_runs(const char *proc_dir) {
 
 static int is_empty_session(const struct cranos_init_cfg *cfg, struct session_supervisor *sess) {
     if (!sess->seen_first_present || sess->running_cnt > 0 || access(cfg->no_window_path, F_OK) != 0 ||
-        (sess->failed_status == 0 && any_program_runs(cfg->proc_dir))) {
+        (sess->failed_status == 0 && any_program_runs(cfg))) {
         sess->quiet_since_ms = 0;
         return 0;
     }
@@ -1388,6 +1507,7 @@ static int run_session_supervisor(
 }
 
 static int prepare_session_process(const struct cranos_init_cfg *cfg) {
+    session_began = read_uptime(cfg->proc_dir);
     if (drop_to_unprivileged(cfg) != 0) return -1;
     if (!env_nonempty("XDG_DATA_DIRS")) {
         setenv("XDG_DATA_DIRS", "/usr/share:/usr/local/share", 1);
@@ -1460,12 +1580,12 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             "-extension", "GLX",
             NULL,
         };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
 
     int server_st = 0;
-    if (wait_for_display_inproc(server, cfg->x11_sock_path, 2500, &server_st) != 0) {
+    if (wait_for_display_inproc(server, cfg->x11_sock_path, DISPLAY_WAIT_MS, &server_st) != 0) {
         terminate_and_reap_child(server, 200);
         return 10;
     }
@@ -1483,7 +1603,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             setenv("CRANOS_X11_READY", ready_path, 1);
         }
         char *argv[] = { (char *)cfg->x11_bin, NULL };
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     write_pid_file(cfg->x11_pid_path, bridge);
@@ -1570,7 +1690,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     pid_t wl_pid = fork();
     if (wl_pid < 0) return 12;
     if (wl_pid == 0) {
-        execv(wl_argv[0], wl_argv);
+        exec_guest_child(wl_argv);
         _exit(127);
     }
     write_pid_file(cfg->wl_pid_path, wl_pid);
@@ -1583,7 +1703,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     char wl_sock[384];
     snprintf(wl_sock, sizeof(wl_sock), "%s/wayland-0", xdg_run);
     int wl_st = 0;
-    if (wait_for_display_inproc(wl_pid, wl_sock, 2500, &wl_st) != 0) {
+    if (wait_for_display_inproc(wl_pid, wl_sock, DISPLAY_WAIT_MS, &wl_st) != 0) {
         terminate_and_reap_child(wl_pid, 200);
         return 12;
     }
@@ -1600,7 +1720,7 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     if (obs_bin && obs_bin[0] && access(obs_bin, X_OK) == 0) {
         observer = fork();
         if (observer == 0) {
-            execl(obs_bin, obs_bin, (char *)NULL);
+            exec_guest_child((char *[]){ (char *)obs_bin, NULL });
             _exit(127);
         }
     }
@@ -1724,7 +1844,7 @@ static int run_vfs_daemon(const struct cranos_init_cfg *cfg, int rw) {
         argv[ac++] = (char *)cfg->vfs_base_dir;
         argv[ac++] = (char *)cfg->vfs_ready_file;
         argv[ac] = NULL;
-        execv(argv[0], argv);
+        exec_guest_child(argv);
         _exit(127);
     }
     int st = 0;
@@ -1746,7 +1866,7 @@ static void start_session_bus(const struct cranos_init_cfg *cfg) {
     pid_t p = fork();
     if (p == 0) {
         if (drop_to_unprivileged(cfg) != 0) _exit(1);
-        execl(helper, helper, "--start-bus", path, (char *)NULL);
+        exec_guest_child((char *[]){ helper, "--start-bus", path, NULL });
         _exit(127);
     }
     int st = 0;
@@ -1890,6 +2010,12 @@ int main(int argc, char **argv) {
     log_init_serial(trace);
 
     if (is_zygote) {
+        if (env_eq_one("CRANOS_LIVE_SNAP") && cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0) {
+            /* It saves the memory of the whole group. */
+            execl(cfg->snap_wait_bin, cfg->snap_wait_bin, "--live-session", "--",
+                  "/mnt/cranos_zygote", (char *)NULL);
+            perror("cranos_init: exec cranos_snap_wait for a group");
+        }
         execl("/mnt/cranos_zygote", "/mnt/cranos_zygote", (char *)NULL);
         perror("cranos_init: exec /mnt/cranos_zygote");
         return 127;

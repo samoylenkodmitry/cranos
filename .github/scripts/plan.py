@@ -2,7 +2,7 @@
 """Choose the CI jobs of a pull request from its changed files.
 
 The kernel, the applications and the boot tests do not read the folders in GUEST. The kernel holds
-the guest tools and the Linux kernel of the guests, so their sources select its jobs too.
+the guest tools, the Linux kernel of the guests and the Windows agent, so their sources select its jobs too.
 An unknown file selects every job. A push to main always runs every job.
 """
 import ast
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ("docs/", "scripts/gpu_service/", "scripts/guest_kernel/test_", "scripts/guest_windows/",
-         "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/", "tools/cranos-win-agent/")
+         "scripts/linux_app/", "scripts/storage_service/", "scripts/venus_test/")
 # A person starts this workflow by hand, so a change of it needs as few jobs as a document.
 MANUAL = ".github/workflows/guest-test.yml"
 GPU = ("scripts/gpu_service/", "scripts/venus_test/", ".github/")
@@ -75,7 +75,7 @@ def plan(files, draft=False):
         # The checkout cannot tell which removed or renamed files went into the previous EFI.
         if name.startswith(("scripts/linux_app/", "scripts/gpu_service/")) and not (ROOT / name).is_file():
             return False
-        test = re.fullmatch(r"scripts/(test_\w+)\.py", name)
+        test = re.fullmatch(r"scripts/((?:test|capture)_\w+)\.py", name)
         # A removed script can no longer show which job used it.
         unused = test and test[1] not in used and (ROOT / name).is_file()
         return name not in tools and (name.startswith(GUEST) or name.endswith(".md") or bool(unused))
@@ -102,8 +102,12 @@ def self_test():
     cases = [
         ([], every), (["crates/cranos-kernel/src/ui.rs"], kernel), (["scripts/new_folder/x.c"], kernel),
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
-        (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
+        (["tools/cranos-win-agent/src/main.rs"], kernel), (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
         (["scripts/test_removed_boot.py"], kernel), (["scripts/test_base_template_boot.py", "scripts/test_old_name.py"], kernel),
+        (["scripts/capture_shared_gpu.py", "scripts/test_venus_evidence.py"], host),
+        (["scripts/capture_venus_input.py", "scripts/capture_venus_scroll.py"], host),
+        (["scripts/capture_removed.py"], kernel),
+        (["scripts/capture_shared_gpu.py", "scripts/linux_guest.py"], kernel),
         (["scripts/linux_app/arch_pkg.py", "scripts/test_base_template_boot.py"], {**host, "builder": True}),
         (["scripts/linux_app/build_pkgbuilder.py"], {**host, "builder": True}),
         (["scripts/linux_app/pkgbuilder.sh"], {**host, "builder": True}),

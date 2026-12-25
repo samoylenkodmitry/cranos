@@ -646,6 +646,16 @@ pub fn quit(id: AppId) -> UiAction {
     UiAction::WinClose(id)
 }
 
+/// Text beside a command that closes a program, and beside one that ends it. Both are empty for a
+/// program without kept memory, because both commands end it.
+pub const fn close_hint(keeps: bool) -> &'static str {
+    if keeps { "Continues later" } else { "" }
+}
+
+pub const fn quit_hint(keeps: bool) -> &'static str {
+    if keeps { "Starts new" } else { "" }
+}
+
 /// Action of each "Quit" for a guest that uses the common window.
 pub fn quit_guest(surface: u64) -> UiAction {
     UiAction::QuitGuest(surface)
@@ -656,18 +666,28 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     match front {
         Front::Builtin(id) => {
             let name = front.name();
+            let keeps = *id == AppId::Guest
+                && crate::home_mark::can_keep(crate::live_window::common_surface());
             vec![
                 MenuItem::Title(String::from(id.summary())),
                 MenuItem::Separator,
                 Command::new(format!("Hide {name}"), act(shared, UiAction::WinMinimize(*id)))
                     .tag("menu:hide")
                     .into(),
-                Command::new(format!("Quit {name}"), act(shared, quit(*id))).tag("menu:quit").into(),
+                Command::new(format!("Quit {name}"), act(shared, quit(*id)))
+                    .tag("menu:quit")
+                    .hint(quit_hint(keeps))
+                    .into(),
             ]
         }
         Front::Guest(window, name) => vec![
+            Command::new("Close Window", act(shared, UiAction::CloseV2Window(*window)))
+                .tag("menu:close")
+                .hint(close_hint(crate::live_window::closes_program(*window).is_some()))
+                .into(),
             Command::new(format!("Quit {name}"), act(shared, UiAction::QuitProgram(*window)))
                 .tag("menu:quit")
+                .hint(quit_hint(crate::live_window::can_keep_program(*window)))
                 .into(),
         ],
         _ => vec![
@@ -805,7 +825,8 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
     items.push(Command::new("All Containers…", all).tag("menu:containers").into());
     items.push(MenuItem::Separator);
     let close = act(shared, UiAction::CloseGuest(surface));
-    items.push(Command::new("Close Container", close).tag("menu:close-container").into());
+    let hint = close_hint(crate::home_mark::can_keep(surface));
+    items.push(Command::new("Close Container", close).tag("menu:close-container").hint(hint).into());
     items
 }
 
@@ -1600,10 +1621,10 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
                     let label = if fits { label } else { "Show".into() };
                     PushButton(end_tag(panel, "session-end:show"), label, ButtonKind::Normal, true, show);
                 }
-                if cancel {
+                if let Some(label) = cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");
-                    PushButton(tag, "Cancel".into(), ButtonKind::Normal, true, cancel);
+                    PushButton(tag, label.into(), ButtonKind::Normal, true, cancel);
                 }
                 if let Some(label) = anyway {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));

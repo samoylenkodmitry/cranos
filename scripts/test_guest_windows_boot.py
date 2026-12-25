@@ -7,6 +7,7 @@ proves with the title of the other window that the other window still takes inpu
 runs on Linux with KVM, a C compiler, wayland-scanner and debugfs. The X11
 bridge needs the development files for X11, Xtst and Xdamage."""
 import argparse
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -558,9 +559,12 @@ def kept_in_dock(d, twins):
     d.post("/desktop", {"action": "close", "app": "files"})
 
     # The menu names each window. It opens the chosen one.
-    assert dock.menu(program) == {
+    commands = dock.menu(program)
+    # The text at the right of "Quit" tells that the program does not continue.
+    assert re.findall(r"\w+", commands.pop("item:quit")) == ["Quit", "Starts", "new"], commands
+    assert commands == {
         **{f"item:window:{host}": title for host in hosts}, "item:dock": "Remove from Dock",
-        "item:startup": "Open at Startup", "item:quit": "Quit"}
+        "item:startup": "Open at Startup"}, commands
     d.screen("kept-program-menu")
     dock.choose(f"item:window:{first}")
     focused(first)
@@ -919,10 +923,9 @@ def exercise(client, log_path, capture):
           flush=True)
     d.press(window_id=kept, tag="window:close")
     wait("no window", lambda ws: not ws)
-    # The container stays ready for the next program until the user closes it.
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    # The last window closes its program, so nobody has to close an empty container.
     wait_released(d)
-    print("PASS closed the empty container and released its memory", flush=True)
+    print("PASS the last window closed its container and released its memory", flush=True)
 
     # The container ends during a drag. The desktop takes the keys and the pointer back.
     session = start_entry(d, 0)

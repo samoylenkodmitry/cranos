@@ -124,20 +124,60 @@ def exercise(client, log_path, capture):
     ends(session)
     print("PASS a program that quits starts fresh", flush=True)
 
-    # 3. A program that hangs hangs again after a close. "Force Quit" helps.
+    def silent(button, *labels):
+        """Answer the question about a program that does not answer."""
+        wait("the question", lambda: panel("anyway"))
+        assert tuple(panel(name)[0]["label"] for name in ("anyway", "cancel")) == labels, d.controls()
+        d.screen("silent-" + labels[0].lower().replace(" ", "-"))
+        d.click(d.center(panel(button)[0]))
+        wait("no panel", lambda: not panel("anyway"))
+
+    # 3. CranOS does not keep a program that hangs, because it would hang again at each start. "Wait" changes
+    # nothing. "End" ends it, and the next start is fresh.
     session = start_entry(d, KEEPS)
-    wait_windows(d, "one window", lambda ws: len(ws) == 1)
+    [window] = wait_windows(d, "one window", lambda ws: len(ws) == 1 and ws)
     fresh = titles()
+    key("a")
+    wait("a key", lambda: titles() != fresh)
     key("h")
+    time.sleep(1)
+    close(session)
+    silent("cancel", "End", "Wait")
+    time.sleep(1)
+    assert list(windows(d)) == [window] and not saved(), (windows(d), saved())
+    close(session)
+    silent("anyway", "End", "Wait")
+    ends(session)
+    assert not saved(), saved()
+    session = start_entry(d, KEEPS)
+    wait_windows(d, "a new window", lambda ws: len(ws) == 1)
+    assert titles() == fresh, titles()
+    print("PASS a program that hangs is not kept, and it starts fresh", flush=True)
+
+    # The program hangs after the copy. "Start New" ends it, forgets its memory and starts it again.
+    key("a")
+    wait("a key", lambda: titles() != fresh)
+    key("j")
     time.sleep(1)
     close(session)
     wait_windows(d, "the end", lambda ws: not ws)
     wait("the saved memory", saved)
     session = start_entry(d, KEEPS)
     wait_windows(d, "the window again", lambda ws: len(ws) == 1)
+    assert titles() != fresh, titles()
+    silent("anyway", "Start New", "Wait")
+    ends(session)
+    wait_windows(d, "a new window", lambda ws: len(ws) == 1)
+    wait("the title of a new start", lambda: titles() == fresh)
+    assert not saved(), saved()
+    session = d.get("/vm/window")["surface_id"]
     key("a")
-    time.sleep(2)
-    assert titles() == fresh, ("it takes keys again", titles())
+    wait("a key", lambda: titles() != fresh)
+    print("PASS a kept program that hangs after its start starts new", flush=True)
+
+    # "Force Quit" helps as before.
+    key("h")
+    time.sleep(1)
     quit_menu()
     d.force()
     ends(session)

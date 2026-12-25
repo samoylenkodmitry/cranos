@@ -2160,6 +2160,13 @@ pub fn probe_report() -> String {
 
     out.push_str("ok=true\n");
     out.push_str(&format!("ready={}\n", is_ready()));
+    if let Some(pstate) = crate::nvgpu_exec::native_pstate() {
+        out.push_str(&format!(
+            "pstate={:#x} boost={}\n",
+            pstate,
+            crate::nvgpu_exec::is_compute_boost_active()
+        ));
+    }
     out.push_str(&format!(
         "pci={:02x}:{:02x}.{} id={:04x}:{:04x} sub={:#010x} cmd={:#06x}\n",
         d.bus, d.dev, d.func, d.vendor, d.device, pci_sub, pci_cmd
@@ -2479,6 +2486,21 @@ impl GspInitJob {
         }
     }
 
+    /// Cancels initialization if firmware is still being read or an AP core is still being
+    /// reclaimed and GPU hardware has not been touched yet. Returns `true` if cancelled cleanly,
+    /// `false` if hardware bring-up is already running on an AP core.
+    pub fn cancel_if_not_touching_hw(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            GspInitPhase::LoadingFirmware { .. } | GspInitPhase::ReclaimingAp { .. }
+        ) {
+            GSP_INITIALIZING.store(false, Ordering::Release);
+            self.phase = GspInitPhase::Done(None);
+            true
+        } else {
+            false
+        }
+    }
     /// Advances initialization by one bounded pass; returns `Some(res)` when complete.
     pub fn poll(&mut self) -> Option<Result<String, String>> {
         match &mut self.phase {

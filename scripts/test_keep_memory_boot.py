@@ -11,7 +11,8 @@ Two programs hold a known text in their memory. The test searches the raw disks 
 3. The person switches the memory on and off again. The copy comes and goes. Then the person does it
    while the safe runs. The next close is a Quit, so a program could ask about unsaved work.
 4. The computer restarts while the safe runs.
-5. The next start finds nothing. The safe starts new, and its switch is still off.
+5. The next start finds nothing. The safe starts new, and its switch is still off. The computer has more
+   memory in this start. The other program still goes on.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
@@ -176,8 +177,12 @@ def after_restart(session, notes, safe):
     assert not session.container(SAFE)["keep_memory"]
     surface, again = session.start(SAFE)
     assert again["run"] != safe["run"] and surface in surfaces(session.desktop.get("/vm/window")), (again, safe)
-    same(session.start(NOTES)[1], notes)
+    surface, again = session.start(NOTES)
     text = session.text()
+    # The programs have a chosen size. A clone of the common Linux has the automatic one.
+    assert "ignoring stale 'base:@linux' (mem_mib" in text, "the automatic memory size is the same as before"
+    same(again, notes)
+    print("PASS a program with a chosen memory size goes on after a change of the automatic size", flush=True)
     assert "started fresh" not in text, "a program without a copy has nothing to tell"
     print("PASS a restart keeps nothing", flush=True)
 
@@ -213,11 +218,11 @@ def main():
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (file, str(tmp / file)) for file in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
 
-        def boot(name, case, *more):
+        def boot(name, case, *more, memory_mib=8192):
             print(f"--- {name}", flush=True)
             try:
                 return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", volumes=[tmp / "homes.img"],
-                             memory_mib=8192, cpus=8,
+                             memory_mib=memory_mib, cpus=8,
                              exercise=lambda port: case(
                                  Session(port, tmp / "serial.log", args.capture, disks), *more))
             finally:
@@ -225,7 +230,8 @@ def main():
 
         notes = boot("switch-on", switch_on)
         reports = boot("switch-off", switch_off, notes)
-        boot("after-restart", after_restart, *reports)
+        # The computer has more memory now, so the common Linux gets another size.
+        boot("after-restart", after_restart, *reports, memory_mib=8448)
     print("PASS KEEP MEMORY")
 
 

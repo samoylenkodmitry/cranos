@@ -4,6 +4,7 @@ pub mod acpi_events;
 pub mod acpi_fields;
 pub mod acpi_sleep;
 pub mod ap_service;
+pub mod app_catalog_policy;
 pub mod app_model;
 pub mod application;
 pub mod audio;

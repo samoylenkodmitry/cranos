@@ -5,6 +5,7 @@ extern crate alloc;
 mod acpi;
 mod adb;
 mod ahci;
+mod app_catalog_policy;
 mod app_installer;
 mod app_registry;
 mod audio;

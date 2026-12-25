@@ -2637,8 +2637,8 @@ class CranosInitParityTests(unittest.TestCase):
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
                                  extra_env: dict[str, str] | None = None, others: tuple = ()):
-        """`others` are the processes outside the groups of the clients: (name, parent, start). They have the
-        numbers from 700. Their start is in hundredths of a second after the start of Linux."""
+        """`others` are the processes outside the groups of the clients: (name, from the bus, start). They
+        have the numbers from 700. Their start is in hundredths of a second after the start of Linux."""
         server = f"#!{sys.executable}\n" + """
 import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -2658,10 +2658,12 @@ sys.exit(4)
         for name, text in clients.items():
             (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
             (root / f"apps/{name}.sh").chmod(0o755)
-        for number, (name, parent, start) in enumerate(others, 700):
+        for number, (name, from_bus, start) in enumerate(others, 700):
             (root / f"proc/{number}").mkdir(parents=True)
             (root / f"proc/{number}/stat").write_text(
-                f"{number} ({name}) S {parent} {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
+                f"{number} ({name}) S 1 {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
+            starter = "DBUS_STARTER_BUS_TYPE=session\0" if from_bus else ""
+            (root / f"proc/{number}/environ").write_text(f"HOME={td}\0{starter}LANG=C\0", encoding="utf-8")
             # The process reads one file and has another one open for writing.
             for fd, flags in (("3", "0100000"), ("5", "0100002")):
                 for part in ("fd", "fdinfo"):
@@ -2764,7 +2766,7 @@ sys.exit(4)
         # it about the windows.
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
-        later, bus = 500008, ("dbus-daemon", 1, 500000)
+        later, bus = 500008, ("dbus-daemon", False, 500000)
         # A second of the guest takes a tenth of a second. One process writes for a minute, first one long
         # file and then small ones. The service only reads.
         clock = """
@@ -2781,14 +2783,14 @@ for ((n = 1; n < 250; n++)); do
 done"""
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
-            ("crash", crashed, (("editor", 1, later),), f"{empty} exit 134"),
-            ("clean end", [0, ["bye"]], (("dbus-daemon", 1, later), ("cranos_notify", 1, later)), empty),
-            ("a service of launch.sh", [0, ["bye"]], (("sound", 1, 500007),), empty),
-            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", 700, 500050)), empty),
-            ("a process of the bus before its first window", stays, (bus, ("terminal", 700, 500050)), empty),
+            ("crash", crashed, (("editor", False, later),), f"{empty} exit 134"),
+            ("clean end", [0, ["bye"]], (("dbus-daemon", False, later), ("cranos_notify", False, later)), empty),
+            ("a service of launch.sh", [0, ["bye"]], (("sound", False, 500007),), empty),
+            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", True, 500050)), empty),
+            ("a process of the bus before its first window", stays, (bus, ("terminal", True, 500050)), empty),
             ("a process of the bus that writes without a window", [0, ["bye", "last write"]],
-             (bus, ("settings", 700, 500050), ("files", 700, 500050)), empty),
-            ("the program outlives its start script", stays, (("sound", 1, 1), ("editor", 1, later)), empty),
+             (bus, ("settings", True, 500050), ("files", True, 500050)), empty),
+            ("the program outlives its start script", stays, (("sound", False, 1), ("editor", False, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),

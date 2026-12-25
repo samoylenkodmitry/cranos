@@ -1221,7 +1221,7 @@ static void record_reaped_child(
 struct guest_process {
     char name[32];
     char state;
-    int parent, group;
+    int group;
     unsigned long long start; /* In ticks since the start of this Linux. */
 };
 
@@ -1237,8 +1237,8 @@ static int read_process(const char *proc_dir, const char *number, struct guest_p
     char *name = strchr(line, '('), *rest = strrchr(line, ')');
     p->start = ULLONG_MAX;
     if (!name || !rest ||
-        sscanf(rest + 1, " %c %d %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &p->state,
-               &p->parent, &p->group, &p->start) < 3) {
+        sscanf(rest + 1, " %c %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &p->state,
+               &p->group, &p->start) < 2) {
         return -1;
     }
     *rest = '\0';
@@ -1261,7 +1261,7 @@ static unsigned long long read_uptime(const char *proc_dir) {
 /* launch.sh has started its services before this moment. The first program starts later. */
 static unsigned long long session_began;
 
-#define BUS_WINDOW_TICKS 3000ULL /* A process of the message bus gets this time for its first window. */
+#define BUS_WINDOW_TICKS 3000ULL /* A process from the message bus gets this time for its first window. */
 #define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a change. */
 
 static unsigned long long add_text(unsigned long long sum, const char *text) {
@@ -1323,6 +1323,21 @@ static int bus_process_works(const char *proc_dir, const char *number, const str
     return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;
 }
 
+/* See started_by_bus() in session.sh. */
+static int started_by_bus(const char *proc_dir, const char *number) {
+    char path[640], *entry = NULL;
+    size_t size = 0;
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/%s/environ", proc_dir, number);
+    FILE *file = fopen(path, "re");
+    while (file && !found && getdelim(&entry, &size, '\0', file) >= 0) {
+        found = strncmp(entry, "DBUS_STARTER_", 13) == 0;
+    }
+    free(entry);
+    if (file) fclose(file);
+    return found;
+}
+
 /* See any_program_runs() in session.sh. */
 static int any_program_runs(const struct cranos_init_cfg *cfg) {
     static const char *const services[] = {
@@ -1335,17 +1350,14 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
     int found = 0;
     struct dirent *entry;
     while (!found && (entry = readdir(proc))) {
-        struct guest_process process, parent;
+        struct guest_process process;
         const char *number = entry->d_name;
         if (!isdigit((unsigned char)number[0]) || read_process(cfg->proc_dir, number, &process) <= 0) continue;
         found = process.state != 'Z' && process.group != (int)getpgrp() && process.start >= session_began;
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
             found = strncmp(process.name, services[i], strlen(services[i])) != 0;
         }
-        char parent_number[16];
-        snprintf(parent_number, sizeof(parent_number), "%d", process.parent);
-        if (found && read_process(cfg->proc_dir, parent_number, &parent) >= 0 &&
-            strcmp(parent.name, "dbus-daemon") == 0) {
+        if (found && started_by_bus(cfg->proc_dir, number)) {
             found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
     }

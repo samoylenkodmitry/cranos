@@ -27,10 +27,10 @@ read_uptime() {
 read_uptime
 session_began=$uptime
 
-# The files that a process of the message bus writes, and the time of the last change.
+# The files that a process from the message bus writes, and the time of the last change.
 bus_files=() bus_changed=()
 
-# True while the process $1 of the message bus, started at $2, does the work of a program. A program can ask
+# True while the process $1 from the message bus, started at $2, does the work of a program. A program can ask
 # the bus to start the process with the window and end at once, so a young process gets 30 seconds for its
 # window. A process can also copy files without a window. It ends its work when it opens no new file for
 # writing and moves in none for 10 seconds. $3 is its state: D waits for a disk.
@@ -54,32 +54,37 @@ bus_process_works() {
     (( $2 + 3000 > uptime || bus_changed[$1] + 1000 > uptime ))
 }
 
+# True for a process that the message bus started, and for its children. The bus puts these names into their
+# environment. It does not stay their parent.
+started_by_bus() {
+    local entry
+    while IFS= read -r -d '' entry; do
+        [[ $entry != DBUS_STARTER_* ]] || return 0
+    done 2>/dev/null <"/proc/$1/environ"
+    return 1
+}
+
 # True while a process does the work of a program. A start script can end before its program, and a
 # program can leave its process group. The display processes have the group of this script. These
 # processes are services, they stay after the program:
 # - A service of launch.sh is older than this session.
-# - The message bus is the parent of each process that it starts. The caller asks only while no window is
-#   there, so such a process is a service when it does no work.
+# - The message bus starts services. The caller asks only while no window is there, so such a process is a
+#   service when it does no work.
 # - The names belong to services that a program can start itself.
 any_program_runs() {
-    local stat line fields pid name uptime names=() found=()
+    local stat line fields pid name uptime
     read_uptime
     for stat in /proc/[0-9]*/stat; do
-        read -r line <"$stat" || continue
+        { [[ -O $stat ]] && read -r line <"$stat"; } 2>/dev/null || continue
         fields=(${line##*) })
-        pid=${line%% *} name=${line#*(}
-        names[pid]=${name%)*}
-        [[ -O $stat && ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
+        [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
         (( ${fields[19]:-session_began} >= session_began )) || continue
-        found+=("$pid ${fields[1]} ${fields[19]:-0} ${fields[0]}")
-    done 2>/dev/null
-    for line in ${found[@]+"${found[@]}"}; do
-        fields=($line)
-        case ${names[${fields[0]}]} in
+        pid=${line%% *} name=${line#*(}
+        case ${name%)*} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *)
-                [[ ${names[${fields[1]}]:-} == dbus-daemon ]] || return 0
-                ! bus_process_works "${fields[0]}" "${fields[2]}" "${fields[3]}" || return 0
+                started_by_bus "$pid" || return 0
+                ! bus_process_works "$pid" "${fields[19]:-0}" "${fields[0]}" || return 0
                 ;;
         esac
     done

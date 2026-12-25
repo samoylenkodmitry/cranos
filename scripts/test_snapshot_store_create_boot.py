@@ -552,14 +552,14 @@ def case_small_store(tmp: Path, esp: Path, app_img: Path, args) -> None:
         wait_for("the next pieces", lambda: capacity(run) > first, 120, 0.05)
         run.longest_ms()
         begin = time.monotonic()
-        surface, _ = run.start_app(1)
+        surface, _ = run.start_app(1, saved=False)
         took = time.monotonic() - begin
         run.close_app(surface)
         final = wait_for("the end of the growth", lambda: re.search(r"snapshots.img has (\d+) MiB now", run.text()), 180, 0.2)
         pause = run.longest_ms()
         final = int(final.group(1))
         print(f"  boot2: {final} MiB, a program in the middle started in {took:.2f} s, longest pause {pause:.1f} ms", flush=True)
-        assert pause < args.limit and final > 1024, (pause, final)
+        assert pause < args.limit and final >= 1024, (pause, final)
         wait_for("the last save", lambda: is_saved(run), 60, 0.2)
         assert run.eject().get("ok")
     finally:

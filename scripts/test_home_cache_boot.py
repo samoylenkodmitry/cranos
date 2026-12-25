@@ -81,14 +81,14 @@ def requests(d):
     return sum(d.get("/storage/service")["file_requests"].values())
 
 
-def start(d, name, seen=None):
-    """Start the program of a case. Wait for its first file and its window. A temporary start has another home."""
+def start(d, name, seen=None, saved=True):
+    """Start the program of a case. Wait for its window or for its first file. A temporary start has another home."""
     index = next(i for i, e in enumerate(d.get("/config")["catalog"]) if e["program"] == name)
-    surface = start_entry(d, index, saved=True)
+    surface = start_entry(d, index, saved=saved)
     if seen:
         wait(f"start of {name}", 40, lambda: vfs(d, "stat", seen)["ok"])
-    # The desktop refuses the start of a second program while the first one gets its window.
-    wait_present(d, surface, max_rtt_ms=5000)
+    else:
+        wait_present(d, surface, max_rtt_ms=5000)
     return surface
 
 
@@ -196,7 +196,8 @@ def both(d, today):
     idle = live_bytes(d)
     must(vfs(d, "mkdir", SHARED))
     first = start(d, "a", seen=f"{SHARED}/a-0001")
-    second = start(d, "b", seen=f"{SHARED}/b-0001")
+    # This program has no home. It has only the folder of the first one, so CranOS refuses a start with a saved home.
+    second = start(d, "b", seen=f"{SHARED}/b-0001", saved=False)
     wait("end of both programs", 120, lambda: {"a-done", "b-done"} <= entries(d, SHARED).keys() or
          (whole(d, SHARED) and False))
     whole(d, SHARED)

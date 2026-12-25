@@ -95,9 +95,18 @@ impl ServiceSerialRing {
         }
     }
 
-    /// Returns a snapshot of the most recent completed console lines (oldest first).
+    /// Returns a snapshot of the most recent console lines (oldest first), including any
+    /// non-empty partial line buffered at the tail so late fault output is never hidden before `\n`.
     pub fn recent_lines(&self) -> Vec<String> {
-        self.lines.iter().cloned().collect()
+        let mut out: Vec<String> = self.lines.iter().cloned().collect();
+        let pending = self.pending.trim();
+        if !pending.is_empty() {
+            if out.len() >= MAX_RECENT_LINES {
+                out.remove(0);
+            }
+            out.push(String::from(pending));
+        }
+        out
     }
 
     fn finish_line(&mut self, alerts_out: &mut Vec<String>) {

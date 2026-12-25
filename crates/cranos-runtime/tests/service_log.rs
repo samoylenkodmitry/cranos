@@ -8,7 +8,10 @@ fn captures_split_xid_line_and_alerts_once() {
     let mut alerts = Vec::new();
     ring.push_bytes(b"[   12.345] NVRM: Xid (PCI:0000:00:04): 31, ", &mut alerts);
     assert!(alerts.is_empty());
-    assert!(ring.recent_lines().is_empty());
+    assert_eq!(
+        ring.recent_lines(),
+        vec!["[   12.345] NVRM: Xid (PCI:0000:00:04): 31,"]
+    );
 
     ring.push_bytes(b"faulted @ 0x2624a00000\r\n", &mut alerts);
     assert_eq!(
@@ -16,6 +19,42 @@ fn captures_split_xid_line_and_alerts_once() {
         vec!["[   12.345] NVRM: Xid (PCI:0000:00:04): 31, faulted @ 0x2624a00000"]
     );
     assert_eq!(ring.recent_lines(), alerts);
+}
+
+#[test]
+fn retains_late_xid_tail_after_exceeding_64k_early_boot_chatter() {
+    let mut ring = ServiceSerialRing::new();
+    let mut alerts = Vec::new();
+    // Stream > 96 KiB of early boot lines (exceeding both the 64 KiB UART capture buffer and
+    // MAX_RECENT_LINES) so we verify the ring always retains the newest tail rather than freezing
+    // on early boot lines.
+    for i in 0..1600usize {
+        let line = format!(
+            "[    1.{:06}] mce: early boot diagnostic line #{i:04} padding_payload_0123456789\n",
+            i % 1_000_000
+        );
+        ring.push_bytes(line.as_bytes(), &mut alerts);
+    }
+    assert!(alerts.is_empty());
+
+    let xid = "[  412.884120] NVRM: Xid (PCI:0000:00:04): 31, pid=412, name=cranos_compute_, Ch 00000018, intr 00000000. MMU Fault: ENGINE GRAPHICS GPCCLIENT_GCC faulted @ 0x20_0a3e_0000\n";
+    ring.push_bytes(xid.as_bytes(), &mut alerts);
+
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("NVRM: Xid (PCI:0000:00:04): 31"));
+    let recent = ring.recent_lines();
+    assert_eq!(recent.len(), MAX_RECENT_LINES);
+    assert!(
+        recent
+            .last()
+            .is_some_and(|l| l.contains("NVRM: Xid (PCI:0000:00:04): 31")),
+        "expected late NVRM Xid line at ring tail, got {:?}",
+        recent.last()
+    );
+    assert!(
+        !recent.iter().any(|l| l.contains("line #0000")),
+        "early boot lines must be evicted from the ring tail"
+    );
 }
 
 #[test]

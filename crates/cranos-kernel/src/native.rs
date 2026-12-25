@@ -411,6 +411,7 @@ pub fn shown(visible: impl Iterator<Item = WindowState>) {
         v.clock.present(seq, now);
         if v.open_to_frame_ns.is_none() && v.clock.presented > 0 {
             v.open_to_frame_ns = now.checked_sub(v.opened_ns);
+            crate::boot_trace::record_first_app_pixel();
         }
     }
 }

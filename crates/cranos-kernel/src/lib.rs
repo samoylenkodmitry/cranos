@@ -138,6 +138,7 @@ mod svm_mmio;
 mod svm_smp;
 mod svm_uefi;
 mod win_agent_host;
+mod workspace_window_policy;
 mod sandbox;
 mod search_index;
 mod serial;

@@ -2659,13 +2659,15 @@ fn sync_v2_windows(
             if let Some(frame) = sn.front.as_ref()
                 && let Some(hw) = st.windows.iter().find(|w| w.host_id == sn.host_id)
                 && !hw.minimized
-                && frame.commit_seq > hw.bitmap_seq
+                && let again = hw.window_state.is_some_and(|state| ui.wants_picture(state))
+                && (again || frame.commit_seq > hw.bitmap_seq)
                 && let Some(cropped) = frame.crop_visible_geometry()
             {
                 let same_size = hw.bitmap.is_some()
                     && hw.frame_geom_w == frame.geom_w
                     && hw.frame_geom_h == frame.geom_h;
                 let can_fb = allow_fast_blit
+                    && !again
                     && !changed
                     && rec_binding != Some(sn.binding)
                     && same_size
@@ -2681,7 +2683,8 @@ fn sync_v2_windows(
                     cropped,
                     hw.bar() as u32,
                     can_fb,
-                    sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
+                    // A person can have changed the size of the window since an older picture.
+                    frame.commit_seq > hw.bitmap_seq && sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
             }
         }
@@ -2749,6 +2752,9 @@ fn sync_v2_windows(
             continue;
         }
         if let Ok(img) = ImageBitmap::from_rgba8(picture.width, picture.height, picture.pixels) {
+            if let Some(state) = v2_window_state(hid) {
+                ui.use_scene(state);
+            }
             let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
             let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
@@ -4699,8 +4705,20 @@ pub fn sync(
         pending_frame = w.channel.take();
     }
     drop(slot);
+    let window = dedicated_guest_window_state();
+    let again = window.is_some_and(|state| ui.wants_picture(state));
+    if again
+        && pending_frame.is_none()
+        && let Some(state) = window
+    {
+        // It also puts the newest picture into the window.
+        let _ = capture_live_surface(id, 0);
+        ui.use_scene(state);
+        changed = true;
+    }
     if let Some(frame) = pending_frame {
         if can_fast_blit
+            && !again
             && prev_size == (frame.width, frame.height)
             && let Some(ws) = dedicated_guest_window_state()
             && ui.fast_blit_window_body_by_state(
@@ -4729,6 +4747,9 @@ pub fn sync(
         // Hash and scan the RGBA buffer outside the `WINDOWS` spinlock so AP vCPUs
         // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
         let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels.clone());
+        if let Some(state) = window {
+            ui.use_scene(state);
+        }
         let mut slot = windows();
         if let Some(w) = slot.find(id) {
             if let Ok(image) = built {

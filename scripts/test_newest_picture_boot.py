@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""A window shows the newest picture of its program after each new drawing of the desktop.
+
+The desktop copies most pictures of a program straight to the screen. This test makes the desktop draw the
+window again after such a copy: with the other look, with another size, and with a picture that the window had
+before the copy. The machine is the same as in test_guest_windows_boot.py."""
+import struct
+import time
+
+from linux_guest import start_entry, wait_released
+from test_guest_windows_boot import run, wait_windows
+from test_program_look_boot import look
+from test_rust_app import Desktop
+
+COLORS = [(0x2f, 0x6f, 0xde), (0x2e, 0x9e, 0x6b), (0xb0, 0x66, 0x2e)]
+
+
+def exercise(client, log_path, capture):
+    d = Desktop(client, capture)
+    failed = []
+
+    def shown(name):
+        """The number of the color in the middle of the window."""
+        bmp = d.screen(name, settle=0)
+        x, y = d.center(d.control(window_id=host, tag="guest:view"))
+        start, (width, height) = struct.unpack_from("<I", bmp, 10)[0], struct.unpack_from("<ii", bmp, 18)
+        at = start + ((width * 3 + 3) & ~3) * (height - 1 - round(y) if height > 0 else round(y)) + 3 * round(x)
+        color = bmp[at + 2], bmp[at + 1], bmp[at]
+        return COLORS.index(color) if color in COLORS else color
+
+    def key(code):
+        d.post("/input", {"type": "key", "code": code})
+
+    def becomes(number, name, seconds=5):
+        end = time.monotonic() + seconds
+        while (color := shown(name)) != number and time.monotonic() < end:
+            time.sleep(0.05)
+        print(f"{name}: color {color}, the program has {number}", flush=True)
+        if color != number:
+            failed.append(name)
+
+    def stays(number, name):
+        """The desktop needs some frames for its own change."""
+        time.sleep(1)
+        becomes(number, name, 0)
+
+    look(d, "dark")
+    session = start_entry(d, 0)
+    [host] = wait_windows(d, "one window", lambda ws: len(ws) == 1 and ws)
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    becomes(0, "first picture")
+    now = 0
+
+    def next_colors(name):
+        """The last of these pictures goes straight to the screen."""
+        nonlocal now
+        for step in range(2):
+            key("a")
+            now = (now + 1) % 3
+            becomes(now, f"{name} {step}")
+            time.sleep(0.3)
+
+    next_colors("copy")
+    look(d, "light")
+    stays(now, "other look")
+
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    next_colors("copy before another size")
+    d.press(window_id=host, tag="window:zoom")
+    wait_windows(d, "large window", lambda ws: ws[host]["maximized"])
+    stays(now, "large window")
+    d.press(window_id=host, tag="window:zoom")
+    wait_windows(d, "first size", lambda ws: not ws[host]["maximized"])
+    stays(now, "first size")
+
+    def color_before(name):
+        """The picture comes while a panel is open, so it takes the way through the scene."""
+        nonlocal now
+        d.click(d.center(d.control(window_id=host, tag="guest:view")))
+        key("t")
+        d.press(tag="bar:control")
+        d.control(tag="control:network", reachable=True)
+        now = (now + 2) % 3
+        time.sleep(1.5)
+        becomes(now, name)
+        d.press(tag="bar:control")
+
+    color_before("scene")
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    key("a")
+    now = (now + 1) % 3
+    becomes(now, "copy after the scene")
+    color_before("same picture as the scene")
+
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    assert not failed, failed
+    print("PASS each window shows the newest picture of its program", flush=True)
+
+
+if __name__ == "__main__":
+    run(__doc__, [("colors", "Colors")], exercise)

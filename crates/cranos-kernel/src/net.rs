@@ -5652,6 +5652,12 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/vr/stream/policy" {
+            let body = crate::vr_stream_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/stream/selftest" {
+            let body = crate::vr_stream_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vr/captures" {
             let body = format!("{}\n", crate::vr_captures::list_captures_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

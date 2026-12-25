@@ -13,21 +13,31 @@ clients=()
 # The display process asks this process to end the session.
 export CRANOS_SESSION_PID=$$
 trap 'exit 0' TERM
-rm -f /tmp/cranos-programs /tmp/cranos-no-window
+rm -f /tmp/cranos-programs /tmp/cranos-no-window /tmp/cranos-window-owners
 own_group=
 read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
 
-# The time since the start of this Linux in hundredths of a second, as in /proc/<number>/stat. launch.sh has
-# started its services before this moment, and every program starts later.
-session_began=0
-if read -r session_began _ </proc/uptime; then session_began=$((10#${session_began/./})); fi 2>/dev/null
+# Reads the time since the start of this Linux into "uptime", in hundredths of a second as in
+# /proc/<number>/stat.
+read_uptime() {
+    uptime=0
+    if read -r uptime _ </proc/uptime; then uptime=$((10#${uptime/./})); fi
+} 2>/dev/null
+# launch.sh has started its services before this moment. Every program starts later.
+read_uptime
+session_began=$uptime
 
 # True while a process does the work of a program. A start script can end before its program, and a
-# program can leave its process group. The display processes have the group of this script. A service of
-# launch.sh is older than this session. The message bus is the parent of the services that it starts. The
-# other names belong to services that a program starts itself. They stay after this program.
+# program can leave its process group. The display processes have the group of this script. These
+# processes are services, they stay after the program:
+# - A service of launch.sh is older than this session.
+# - The message bus is the parent of each process that it starts. Such a process can also be a program that
+#   shows its window later. So it is a service only after 10 seconds without a window of its own.
+# - The names belong to services that a program can start itself.
 any_program_runs() {
-    local stat line fields pid name names=() found=()
+    local stat line fields pid name uptime owners=" " names=() found=()
+    while read -r pid; do owners+="$pid "; done 2>/dev/null </tmp/cranos-window-owners || true
+    read_uptime
     for stat in /proc/[0-9]*/stat; do
         read -r line <"$stat" || continue
         fields=(${line##*) })
@@ -35,11 +45,13 @@ any_program_runs() {
         names[pid]=${name%)*}
         [[ -O $stat && ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
         (( ${fields[19]:-session_began + 1} > session_began )) || continue
-        found+=("$pid ${fields[1]}")
+        found+=("$pid ${fields[1]} ${fields[19]:-0}")
     done 2>/dev/null
     for line in ${found[@]+"${found[@]}"}; do
-        [[ ${names[${line#* }]:-} != dbus-* ]] || continue
-        case ${names[${line% *}]} in
+        fields=($line)
+        [[ ${names[${fields[1]}]:-} != dbus-* || $owners == *" ${fields[0]} "* ]] ||
+            (( fields[2] + 1000 > uptime )) || continue
+        case ${names[${fields[0]}]} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *) return 0 ;;
         esac

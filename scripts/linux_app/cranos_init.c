@@ -103,6 +103,7 @@ struct cranos_init_cfg {
     const char *wl_pid_path;
     const char *app_pid_path;
     const char *programs_path; /* open_again.sh writes the group of each later program here. */
+    const char *owners_path;   /* The display program writes the process of each window here. */
     const char *mode_marker_path;
     const char *xvfb_bin;
     const char *x11_bin;
@@ -146,6 +147,7 @@ static const struct cranos_init_cfg PROD_CFG = {
     .wl_pid_path = "/tmp/cranos-wl.pid",
     .app_pid_path = "/tmp/cranos-app.pid",
     .programs_path = "/tmp/cranos-programs",
+    .owners_path = "/tmp/cranos-window-owners",
     .mode_marker_path = "/tmp/cranos-init.mode",
     .xvfb_bin = "/usr/bin/Xvfb",
     .x11_bin = "/mnt/x11",
@@ -1246,43 +1248,57 @@ static int read_process(const char *proc_dir, const char *number, struct guest_p
     return owner.st_uid == geteuid();
 }
 
-/* launch.sh has started its services before this moment, and every program starts later. */
+/* The time since the start of this Linux, in ticks as in /proc/<number>/stat. */
+static unsigned long long read_uptime(const char *proc_dir) {
+    char path[640];
+    unsigned long long seconds = 0, hundredths = 0;
+    snprintf(path, sizeof(path), "%s/uptime", proc_dir);
+    FILE *file = fopen(path, "re");
+    if (!file) return 0;
+    if (fscanf(file, "%llu.%2llu", &seconds, &hundredths) != 2) seconds = hundredths = 0;
+    fclose(file);
+    return seconds * 100ULL + hundredths;
+}
+
+/* launch.sh has started its services before this moment. Every program starts later. */
 static unsigned long long session_began;
 
-static void note_session_begin(void) {
-#ifdef CLOCK_BOOTTIME
-    const clockid_t clock = CLOCK_BOOTTIME;
-#else
-    const clockid_t clock = CLOCK_MONOTONIC;
-#endif
-    struct timespec now = {0, 0};
-    unsigned long long ticks = (unsigned long long)sysconf(_SC_CLK_TCK);
-    if (clock_gettime(clock, &now) == 0) {
-        session_began =
-            (unsigned long long)now.tv_sec * ticks + (unsigned long long)now.tv_nsec * ticks / 1000000000ULL;
+static int has_owner(const char *owners_path, const char *number) {
+    char line[32];
+    int found = 0;
+    FILE *file = fopen(owners_path, "re");
+    while (file && !found && fgets(line, sizeof(line), file)) {
+        found = strtol(line, NULL, 10) == strtol(number, NULL, 10);
     }
+    if (file) fclose(file);
+    return found;
 }
 
 /* See any_program_runs() in session.sh. */
-static int any_program_runs(const char *proc_dir) {
+static int any_program_runs(const struct cranos_init_cfg *cfg) {
     static const char *const services[] = {
         "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
         "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
     };
-    DIR *proc = opendir(proc_dir);
+    DIR *proc = opendir(cfg->proc_dir);
     if (!proc) return 0;
+    const unsigned long long now = read_uptime(cfg->proc_dir);
     int found = 0;
     struct dirent *entry;
     while (!found && (entry = readdir(proc))) {
         struct guest_process process, parent;
-        if (!isdigit((unsigned char)entry->d_name[0]) || read_process(proc_dir, entry->d_name, &process) <= 0) continue;
+        const char *number = entry->d_name;
+        if (!isdigit((unsigned char)number[0]) || read_process(cfg->proc_dir, number, &process) <= 0) continue;
         found = process.state != 'Z' && process.group != (int)getpgrp() && process.start > session_began;
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
             found = strncmp(process.name, services[i], strlen(services[i])) != 0;
         }
-        char number[16];
-        snprintf(number, sizeof(number), "%d", process.parent);
-        found = found && (read_process(proc_dir, number, &parent) < 0 || strncmp(parent.name, "dbus-", 5) != 0);
+        char parent_number[16];
+        snprintf(parent_number, sizeof(parent_number), "%d", process.parent);
+        if (found && read_process(cfg->proc_dir, parent_number, &parent) >= 0 &&
+            strncmp(parent.name, "dbus-", 5) == 0) {
+            found = has_owner(cfg->owners_path, number) || process.start + 1000ULL > now;
+        }
     }
     closedir(proc);
     return found;
@@ -1294,7 +1310,7 @@ static int any_program_runs(const char *proc_dir) {
 
 static int is_empty_session(const struct cranos_init_cfg *cfg, struct session_supervisor *sess) {
     if (!sess->seen_first_present || sess->running_cnt > 0 || access(cfg->no_window_path, F_OK) != 0 ||
-        (sess->failed_status == 0 && any_program_runs(cfg->proc_dir))) {
+        (sess->failed_status == 0 && any_program_runs(cfg))) {
         sess->quiet_since_ms = 0;
         return 0;
     }
@@ -1429,7 +1445,7 @@ static int run_session_supervisor(
 }
 
 static int prepare_session_process(const struct cranos_init_cfg *cfg) {
-    note_session_begin();
+    session_began = read_uptime(cfg->proc_dir);
     if (drop_to_unprivileged(cfg) != 0) return -1;
     if (!env_nonempty("XDG_DATA_DIRS")) {
         setenv("XDG_DATA_DIRS", "/usr/share:/usr/local/share", 1);
@@ -1449,6 +1465,7 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     setenv("CRANOS_SESSION_PID", pid, 1);
     (void)unlink(cfg->programs_path);
+    (void)unlink(cfg->owners_path);
     (void)unlink(cfg->no_window_path);
 #ifdef __linux__
     /* Reap the processes that outlive the first process of a program. */

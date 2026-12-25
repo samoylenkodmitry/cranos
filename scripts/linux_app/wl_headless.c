@@ -4915,6 +4915,9 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     s->is_fullscreen = 0;
     s->wants_fullscreen = 0;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
+    pid_t owner = 0;
+    wl_client_get_credentials(client, &owner, NULL, NULL);
+    tell_owner(owner);
 }
 
 /* ---- Title bars ---- */

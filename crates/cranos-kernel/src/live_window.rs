@@ -670,6 +670,8 @@ struct Window {
     pings: bool,
     /// See [`SURFACE_META_ANSWERED`].
     answered: bool,
+    /// See [`SURFACE_META_BARE`].
+    bare: bool,
     /// The display program ends at its next poll.
     ending: bool,
     /// The X11 bridge of the session knows the event `CLOSE`.
@@ -904,6 +906,8 @@ pub const SURFACE_META_PINGS: u64 = 1 << 5;
 pub const SURFACE_META_ANSWERED: u64 = 1 << 6;
 /// The guest came back from its saved memory, or it goes on after a copy.
 pub const SURFACE_META_WOKE: u64 = 1 << 7;
+/// No program has a window with a frame, but one without a frame is there, for example a splash screen.
+pub const SURFACE_META_BARE: u64 = 1 << 8;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -3033,6 +3037,7 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32, front_l
         }
         w.restores |= (flags & SURFACE_META_RESTORES) != 0;
         w.answered |= (flags & SURFACE_META_ANSWERED) != 0;
+        w.bare = (flags & SURFACE_META_BARE) != 0;
         // A guest after a copy has told this before.
         let is_new = !w.pings && (flags & SURFACE_META_PINGS) != 0;
         w.pings |= is_new;
@@ -3118,6 +3123,12 @@ impl Window {
             Asks::EachWindow => self.asked_windows().next().is_some(),
             Asks::AllAtOnce { windows } => windows > 0,
         }
+    }
+
+    /// The programs have closed all their windows. A person sees nothing of them, also after a start from
+    /// kept memory.
+    fn shows_nothing(&self) -> bool {
+        self.pictures_drawn() > 0 && !self.is_open() && !self.bare
     }
 
     /// The windows that take a request. A popup closes with its window.
@@ -3850,6 +3861,7 @@ impl Lease {
             restores: false,
             pings: false,
             answered: false,
+            bare: false,
             ending: false,
             bridge_closes: false,
             ignores_end: false,
@@ -4139,7 +4151,11 @@ pub fn close(surface: u64) -> bool {
 
 fn close_now(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let mut why = crate::home_mark::why_not(surface);
+        // The prepared memory of a shared container has no window. Its next program starts there.
+        let shows_nothing = !crate::zygote_bridge::is_zygote_host(id)
+            && windows().find(id).is_some_and(|w| w.shows_nothing());
+        let empty = shows_nothing.then_some("it has no window");
+        let mut why = empty.or_else(|| crate::home_mark::why_not(surface));
         let save = why.is_none() && crate::home_mark::save(surface, true);
         if !save {
             let why = why.get_or_insert("the order did not reach it");

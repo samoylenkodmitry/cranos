@@ -161,6 +161,7 @@ mod math;
 pub mod measured_boot_policy;
 pub mod media_session_policy;
 pub mod memory_check;
+pub mod media_codec_arbiter;
 pub mod memory_pressure_policy;
 pub mod mp_table;
 pub mod net_driver_sdk;

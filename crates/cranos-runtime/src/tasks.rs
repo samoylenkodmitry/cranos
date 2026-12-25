@@ -13,6 +13,7 @@ pub enum Sensor {
     Gpu,
     CpuFan,
     GpuFan,
+    Power,
     Clock,
 }
 
@@ -23,6 +24,7 @@ impl Sensor {
             Self::Gpu => "gpu_c",
             Self::CpuFan => "cpu_fan_pct",
             Self::GpuFan => "gpu_fan_pct",
+            Self::Power => "cpu_w",
             Self::Clock => "cpu_mhz",
         }
     }
@@ -30,6 +32,7 @@ impl Sensor {
         match self {
             Self::Cpu | Self::Gpu => "°C",
             Self::CpuFan | Self::GpuFan => "%",
+            Self::Power => "W",
             Self::Clock => "MHz",
         }
     }
@@ -50,7 +53,7 @@ pub struct Program {
     pub plot: Plot,
 }
 
-pub const SYNTAX: &str = "Expected <cpu_c|gpu_c|cpu_fan_pct|gpu_fan_pct|cpu_mhz> <period_ms 250..60000> <samples 2..600> <mean 1..samples> <line|bars>";
+pub const SYNTAX: &str = "Expected <cpu_c|gpu_c|cpu_fan_pct|gpu_fan_pct|cpu_w|cpu_mhz> <period_ms 250..60000> <samples 2..600> <mean 1..samples> <line|bars>";
 
 impl Program {
     pub fn parse(source: &str) -> Result<Self> {
@@ -60,6 +63,7 @@ impl Program {
             Some("gpu_c") => Sensor::Gpu,
             Some("cpu_fan_pct") => Sensor::CpuFan,
             Some("gpu_fan_pct") => Sensor::GpuFan,
+            Some("cpu_w") => Sensor::Power,
             Some("cpu_mhz") => Sensor::Clock,
             _ => return Err(SYNTAX),
         };

@@ -31,6 +31,7 @@ pub mod driver_service;
 pub mod elf;
 pub mod elf_link;
 pub mod ended_program;
+pub mod energy;
 pub mod entropy;
 pub mod file_ops;
 pub mod files;

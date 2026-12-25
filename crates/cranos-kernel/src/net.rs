@@ -5131,6 +5131,17 @@ impl NetStack {
                 offset,
                 raw,
             });
+        } else if method == "GET" && path_base == "/desktop/text/policy" {
+            let body = crate::display_text_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/text/selftest" {
+            let (ok, body) = crate::display_text_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if (method == "GET" || method == "POST") && path_base == "/desktop" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::Desktop {

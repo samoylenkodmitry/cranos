@@ -35,6 +35,7 @@ pub mod cow_snapshot_pool;
 pub mod cpu_topology_policy;
 pub mod ddc_bootstrap;
 pub mod desktop_look;
+pub mod display_text_policy;
 pub mod display_topology;
 pub mod disk_look;
 pub mod disk_space;

@@ -1630,6 +1630,7 @@ struct ActiveApiStream {
     model: String,
     stream: bool,
     include_usage: bool,
+    return_token_ids: bool,
     external_tools: bool,
     stop: Vec<String>,
     prompt_tokens: usize,
@@ -1780,6 +1781,7 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
             &api.tool_calls,
             fr,
             usage,
+            api.return_token_ids.then(|| sess.completion_token_ids()),
         );
         net::finish_api_json(api.conn_idx, &body);
     }
@@ -4122,6 +4124,7 @@ fn kernel_main(
                         model,
                         stream: req.stream,
                         include_usage: req.include_usage,
+                        return_token_ids: req.return_token_ids,
                         external_tools,
                         stop: req.stop,
                         prompt_tokens,

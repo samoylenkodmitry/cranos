@@ -13,6 +13,8 @@ Verifies:
    `[CRANOS_READY]` (in < 1 s under KVM), preserves UEFI ACPI RSDP + GOP framebuffer + SMP +
    NVMe + networking, decrements Slot B tries cleanly, and supports `POST /boot/promote` on
    the warm-booted trial kernel.
+5. The key of the firmware goes to the next kernel. On a computer with a password no key goes there: the next kernel
+   starts locked, and the password opens the same keys from `STORE.KEY` (#415 point 110).
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -30,8 +33,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import boot_partition
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
+from test_lock_boot import PASSWORD, Person, key_file
 from test_task_boot import probe
 
 NET_CFG = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
@@ -230,6 +235,8 @@ def run(
             if has_kvm:
                 assert st2["online_cores"] == cpus, (cpus, st2)
 
+            assert st2["has_board_key"] == st1["has_board_key"], (st1, st2)
+
             slots2 = get_json(client, "/boot/slots")
             assert slots2["active_slot"] == "B", slots2
             assert slots2["trial_boot"] is True and slots2["healthy_trial"] is True, slots2
@@ -260,6 +267,73 @@ def run(
         )
 
 
+def run_with_password(efi: Path, kernel_elf: Path, cpus: int) -> None:
+    """The person unlocks the computer, another kernel takes over, and the person types the password again."""
+    key_files = ("STORE.KEY", "STORE.BAK")
+    with tempfile.TemporaryDirectory(prefix="cranos-warm-password-") as directory:
+        tmp = Path(directory)
+        kernel = kernel_elf.read_bytes() + b"cranos-warm-handoff-slot-b-password"
+        files = {
+            "CRANOS_B.ELF": kernel,
+            "SLOTB.MET": (
+                f"tries=0/1\npromoted=0\nsize={len(kernel)}\nsha256={hashlib.sha256(kernel).hexdigest()}\n"
+            ).encode(),
+            "LOCK.KEY": key_file(PASSWORD),
+        }
+        for name, content in files.items():
+            (tmp / name).write_bytes(content)
+        image, log, token = tmp / "boot.img", tmp / "serial.log", secrets.token_hex(16)
+        build_image(
+            str(efi),
+            str(image),
+            None,
+            token=token,
+            slot_b=str(tmp / "CRANOS_B.ELF"),
+            slot_b_meta=str(tmp / "SLOTB.MET"),
+            net_cfg=NET_CFG,
+            extra_esp_files=[("LOCK.KEY", str(tmp / "LOCK.KEY"))],
+        )
+        kept = []
+
+        def unlock(person: Person, offset: int) -> None:
+            person.shows_only_the_lock()
+            person.type(PASSWORD + "\n")
+            person.opened()
+            wait_log_after(log, offset, lambda s: "the password gave a key after" in s, timeout_s=30.0)
+            # The first unlock makes the keys and writes them.
+            time.sleep(3)
+            kept.append(boot_partition.files(image, *key_files))
+
+        def exercise(port: int) -> None:
+            person = Person(CranosClient("127.0.0.1", port, token=token), None, tmp / "keys.qmp")
+            unlock(person, 0)
+            assert get_json(person.client, "/boot/warm-handoff/status")["has_board_key"] is False
+            post_json(person.client, "/boot/arm_b", {"tries": 1})
+            offset = log.stat().st_size
+            post_json(person.client, "/boot/warm-reboot", {"target": "auto"})
+            wait_log_after(
+                log,
+                offset,
+                lambda s: any(line.startswith("[net] ") and "IP=10.0.2.15" in line for line in s.splitlines()),
+                timeout_s=60.0,
+            )
+            assert "[cranos-boot]" not in log.read_bytes()[offset:].decode(errors="replace"), "the firmware ran"
+            assert "the firmware keeps no key" in log.read_bytes()[offset:].decode(errors="replace")
+            unlock(person, offset)
+
+        probe(
+            tmp,
+            image,
+            cpus=cpus,
+            allow_reboot=False,
+            exercise=exercise,
+            extra_devices=("-qmp", f"unix:{tmp / 'keys.qmp'},server=on,wait=off"),
+        )
+        assert all(kept[0]), "the first unlock wrote no keys"
+        assert kept[0] == kept[1], "the next kernel does not use the same keys"
+        print("PASS the next kernel gets no key, and the password opens the same keys there", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path, help="path to cranos.efi")
@@ -283,6 +357,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     run(args.efi, args.kernel_elf, args.cpus, args.require_kvm, args.max_warm_ready_s)
+    run_with_password(args.efi, args.kernel_elf, args.cpus)
 
 
 if __name__ == "__main__":

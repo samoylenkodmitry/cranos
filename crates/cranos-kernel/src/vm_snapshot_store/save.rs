@@ -8,7 +8,9 @@
 //! 3. The new entry goes into the index. The older copy of a started system leaves it in the same step. Flush.
 //!
 //! A started system can hold the sign-in of a person, so its copy is encrypted, see [`cranos_runtime::sealed`].
-//! Each job takes a new key at its start and encrypts each chunk once.
+//! On a computer with a password the copies of programs are encrypted too. The common Linux holds nothing of a
+//! person and starts programs before the unlock, so it stays open. Each job takes a new key at its start and
+//! encrypts each chunk once.
 //!
 //! No index names the new chunks before step 3. A failure ends the job, and the copy in the RAM stays.
 //! A cancelled job can leave commands in the drive. An old write never lands on a newer copy or on the zeros
@@ -40,9 +42,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
 use cranos_runtime::sealed::{self, Block};
+use cranos_runtime::linux_base;
 use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::store_keys::Kind;
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, encode_packed_header,
+    DISK_SNAPSHOT_ALIGN, SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, encode_manifest,
+    encode_packed_header,
 };
 
 /// One step gives this many bytes to the disk. This takes less than a millisecond.
@@ -259,24 +264,44 @@ fn failed(error: &'static str) -> String {
     format!("write CRANDSK3: {error}")
 }
 
+/// What the save knows about the memory.
+enum About {
+    Program(SnapshotManifest),
+    System(Vec<u8>),
+}
+
 /// What stands before the chunks.
 enum Head {
-    Program(SnapshotManifest),
-    System(sealed::Save, Vec<u8>),
+    Open(SnapshotManifest),
+    Sealed(sealed::Save, Vec<u8>),
 }
 
 impl Head {
+    /// Waits for a key that comes soon. This save is the only user of the key of its copy.
+    async fn new(key: &str, about: About) -> Result<Self, &'static str> {
+        Ok(match about {
+            About::System(about) => {
+                Self::Sealed(crate::store_key::new_save(Kind::Systems).await?.ok_or("it has no key")?, about)
+            }
+            About::Program(manifest) if key == linux_base::KEY => Self::Open(manifest),
+            About::Program(manifest) => match crate::store_key::new_save(Kind::Programs).await? {
+                Some(save) => Self::Sealed(save, encode_manifest(&manifest)?),
+                None => Self::Open(manifest),
+            },
+        })
+    }
+
     /// The place of each chunk behind the start of the copy, and the length of the copy.
     fn places(&self, stored: &[u32]) -> Result<(Vec<u64>, u64), String> {
         match self {
             // The hashes come later. They do not change the size of the header.
-            Self::Program(manifest) => {
+            Self::Open(manifest) => {
                 let (header, offsets) = header(manifest, stored)?;
                 let end = offsets.last().zip(stored.last());
                 let end = end.map_or(header.len() as u64, |(&at, &len)| at + u64::from(len));
                 Ok((offsets, end))
             }
-            Self::System(_, about) => {
+            Self::Sealed(_, about) => {
                 let (_, places, end) = sealed::places(about.len(), stored.iter().copied());
                 Ok((places, end))
             }
@@ -285,14 +310,14 @@ impl Head {
 
     fn finish(self, key: &str, blocks: &[Block]) -> Result<Vec<u8>, String> {
         match self {
-            Self::Program(mut manifest) => {
+            Self::Open(mut manifest) => {
                 let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
                 for (chunk, block) in manifest.chunks.iter_mut().zip(blocks) {
                     chunk.sha256 = block.sha256;
                 }
                 Ok(header(&manifest, &stored)?.0)
             }
-            Self::System(save, about) => save.finish(key, &about, blocks).map_err(String::from),
+            Self::Sealed(save, about) => save.finish(key, &about, blocks).map_err(String::from),
         }
     }
 }
@@ -312,7 +337,7 @@ enum Rank {
 /// The work of one job.
 struct Source {
     memory: Arc<dyn Memory>,
-    head: Result<Head, &'static str>,
+    about: About,
     rank: Rank,
     version: u64,
     /// The entry for the index. Its place comes later.
@@ -335,7 +360,7 @@ impl Source {
                 vcpu_count: manifest.vcpus.len() as u8,
                 ..SnapshotStoreSlot::default()
             },
-            head: Ok(Head::Program(manifest)),
+            about: About::Program(manifest),
             memory: snap,
         }
     }
@@ -352,16 +377,14 @@ impl Source {
                 vcpu_count: 1,
                 ..SnapshotStoreSlot::default()
             },
-            // This job is the only user of the new key.
-            head: crate::store_key::new_save().map(|save| Head::System(save, about)),
+            about: About::System(about),
             memory,
         }
     }
 }
 
 async fn write(source: Source) -> Result<(), String> {
-    let Source { memory, head, rank, version, entry } = source;
-    let head = head?;
+    let Source { memory, about, rank, version, entry } = source;
     let key = entry.app_key.clone();
     let began = now_nanos();
     BEGAN_NS.store(began, Ordering::Relaxed);
@@ -369,7 +392,12 @@ async fn write(source: Source) -> Result<(), String> {
     if key.is_empty() || key.len() > 128 {
         return Err("invalid name".to_string());
     }
+    let head = Head::new(&key, about).await?;
     let mut out = Output::open().await?;
+    super::closed::look(out.number).await;
+    if out.store(|store| store.index.is_held(&key))? {
+        return Err("the disk has an older memory of this program, and this computer has no key for it".to_string());
+    }
     // The new copy can need the place of another one. A program that starts now may still read it.
     // Such a start ends before the last eject.
     let loads_end = async || {
@@ -413,8 +441,8 @@ async fn write(source: Source) -> Result<(), String> {
     };
 
     let save_key = match &head {
-        Head::System(save, _) => Some(save.key().clone()),
-        Head::Program(_) => None,
+        Head::Sealed(save, _) => Some(save.key().clone()),
+        Head::Open(_) => None,
     };
     let mut chunks = Chunks::new(&memory, save_key);
     let mut blocks = Vec::with_capacity(count);

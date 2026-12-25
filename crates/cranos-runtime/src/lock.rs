@@ -1,8 +1,11 @@
 //! The password of the lock screen and the state of the lock.
 //!
-//! The lock protects an open computer against a person who comes by. It does not protect the disk.
-//! The password file holds a salt and the result of PBKDF2 with HMAC-SHA256, never the password. A
-//! second file counts the wrong attempts, so an attempt never writes the password file.
+//! The lock protects an open computer against a person who comes by. The password file holds a salt and the
+//! result of PBKDF2 with HMAC-SHA256, never the password. A second file counts the wrong attempts, so an
+//! attempt never writes the password file.
+//!
+//! The password also opens the keys of the saved memory, see [`crate::store_keys`]. These keys need a second
+//! PBKDF2 with another salt, so the password file opens nothing on the disk.
 //!
 //! [`Screen`] holds the pages of the lock screen. The same screen sets, changes and removes the
 //! password, so no other part of the system sees one.
@@ -12,6 +15,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
+
+use cranos_boot_info::board_key::wipe;
 
 use crate::block_volume::crc32_ieee;
 
@@ -26,12 +31,13 @@ const CHECK_NS: u64 = 300_000_000;
 const MIN_ROUNDS: u32 = 600_000;
 /// A file with a higher number would block the computer.
 const MAX_ROUNDS: u32 = 50_000_000;
+pub(crate) const ROUNDS: core::ops::RangeInclusive<u32> = 1..=MAX_ROUNDS;
 /// The number of letters.
 pub const MAX_PASSWORD: usize = 64;
 
 type Hash = [u8; 32];
 
-/// PBKDF2 in small steps, so the desktop goes on.
+/// PBKDF2 in small steps, so the desktop goes on. Its memory is overwritten at the end.
 #[derive(Clone)]
 pub struct Derive {
     inner: Sha256,
@@ -76,6 +82,15 @@ impl Derive {
     }
 }
 
+impl Drop for Derive {
+    fn drop(&mut self) {
+        (self.inner, self.outer) = (Sha256::new(), Sha256::new());
+        core::hint::black_box((&mut self.inner, &mut self.outer));
+        wipe(&mut self.last);
+        wipe(&mut self.sum);
+    }
+}
+
 /// The number of rounds for a new password, from a sample of `rounds` that took `ns`.
 pub fn rounds_for(rounds: u32, ns: u64) -> u32 {
     let wanted = u64::from(rounds) * CHECK_NS / ns.max(1);
@@ -99,6 +114,16 @@ impl Key {
         Derive::new(password.as_bytes(), &self.salt, self.rounds)
     }
 
+    pub fn rounds(&self) -> u32 {
+        self.rounds
+    }
+
+    /// A number that belongs to this password file and to no other one.
+    pub fn id(&self) -> [u8; 16] {
+        let hash = Sha256::digest(encode(Some(self)));
+        core::array::from_fn(|at| hash[at])
+    }
+
     /// Takes the same time for each wrong result.
     pub fn accepts(&self, hash: &Hash) -> bool {
         let differ = self.hash.iter().zip(hash).fold(0, |differ, (a, b)| differ | (a ^ b));
@@ -108,7 +133,7 @@ impl Key {
     fn decode(file: &[u8]) -> Option<Self> {
         let body = open(file, KEY_MAGIC, KEY_LEN)?;
         let rounds = u32::from_le_bytes(body[..4].try_into().ok()?);
-        (1..=MAX_ROUNDS).contains(&rounds).then_some(Self {
+        ROUNDS.contains(&rounds).then_some(Self {
             rounds,
             salt: body[4..20].try_into().ok()?,
             hash: body[20..].try_into().ok()?,
@@ -197,11 +222,30 @@ pub fn wait_ns(count: u32) -> u64 {
     }
 }
 
-/// The files of the lock. A write returns after the data is on the disk.
+/// The files of the lock and the keys behind the password. A write returns after the data is on the disk.
 pub trait Disk {
     fn write_attempts(&mut self, count: u32) -> Result<(), String>;
     /// Replaces the password file and its copy.
     fn write_key(&mut self, key: Option<&Key>) -> Result<(), String>;
+    /// A person typed the present password `key`. Nobody knows yet if it is right.
+    fn typed(&mut self, _typed: &Typed, _key: &Key) {}
+    /// The answer to [`Self::typed`].
+    fn checked(&mut self, _right: bool) {}
+    /// A person typed the new password for [`Self::write_key`]. It can still be wrong.
+    fn typed_new(&mut self, _typed: &Typed, _rounds: u32) {}
+    /// The keys behind the password are ready for [`Self::write_key`].
+    fn is_ready(&mut self) -> bool {
+        true
+    }
+}
+
+/// The letters of a password in the field. Their user can only make a key from them.
+pub struct Typed<'a>(&'a Secret);
+
+impl Typed<'_> {
+    pub fn derive(&self, salt: &[u8; 16], rounds: u32) -> Derive {
+        self.0.derive(salt, rounds)
+    }
 }
 
 /// The work that opened the screen.
@@ -310,6 +354,8 @@ pub struct Screen {
     seed: ([u8; 16], u32),
     fresh: Option<Key>,
     work: Option<Derive>,
+    /// The result of the check while it waits for the keys behind the password.
+    answer: Option<Hash>,
     /// The check begins at this time. 0 means that the disk has the number of the attempt.
     check_ns: u64,
     message: &'static str,
@@ -327,6 +373,7 @@ impl Screen {
             seed: ([0; 16], MAX_ROUNDS),
             fresh: None,
             work: None,
+            answer: None,
             check_ns: 0,
             message: "",
         }
@@ -384,6 +431,7 @@ impl Screen {
             self.fresh = None;
         }
         self.work = None;
+        self.answer = None;
         self.page = page;
         self.message = message;
     }
@@ -433,6 +481,7 @@ impl Screen {
                     self.check_ns = now_ns.saturating_add(UNSAVED_WAIT);
                     self.message = "CranOS cannot save the number of attempts. Each attempt takes 30 seconds.";
                 }
+                disk.typed(&Typed(&self.typed), key);
                 self.work = Some(work);
                 self.typed.wipe();
             }
@@ -446,6 +495,9 @@ impl Screen {
             Page::Again | Page::Check => {
                 self.check_ns = 0;
                 self.work = Some(self.typed.derive(&self.seed.0, self.seed.1));
+                if page == Page::Check {
+                    disk.typed_new(&Typed(&self.typed), self.seed.1);
+                }
                 self.typed.wipe();
             }
         }
@@ -461,18 +513,35 @@ impl Screen {
         self.is_busy() && now_ns >= self.check_ns
     }
 
+    /// The check of the password itself has ended. The next [`Self::work`] can only look at the keys.
+    pub fn waits_for_keys(&self) -> bool {
+        self.answer.is_some()
+    }
+
     /// Does a part of the check.
     pub fn work(&mut self, rounds: u32, now_ns: u64, disk: &mut impl Disk) {
         if !self.has_work(now_ns) {
             return;
         }
-        let (Some(page), Some(hash)) = (self.page, self.work.as_mut().and_then(|work| work.step(rounds))) else {
-            return;
-        };
-        self.work = None;
-        match page {
+        if self.answer.is_none() {
+            self.answer = self.work.as_mut().and_then(|work| work.step(rounds));
+        }
+        let (Some(page), Some(hash)) = (self.page, self.answer) else { return };
+        let accepted = match page {
             Page::Unlock | Page::Current(_) => {
                 let accepted = matches!(&self.protection, Protection::Password(key) if key.accepts(&hash));
+                disk.checked(accepted);
+                accepted
+            }
+            _ => self.fresh.as_ref().is_some_and(|key| key.accepts(&hash)),
+        };
+        // The next step writes the keys too.
+        if accepted && matches!(page, Page::Check | Page::Current(Task::Remove)) && !disk.is_ready() {
+            return;
+        }
+        (self.work, self.answer) = (None, None);
+        match page {
+            Page::Unlock | Page::Current(_) => {
                 if !accepted {
                     self.free_ns = now_ns.saturating_add(wait_ns(self.attempts));
                     self.message = "Wrong password.";

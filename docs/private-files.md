@@ -116,6 +116,45 @@ The [reader](../crates/cranos-kernel/src/chunk_reader.rs) sends the requests on 
 
 The [driver test](../crates/cranos-runtime/tests/nvme_driver.rs) has a drive that answers in any order, loses commands, leaves the bus and stops during a load. The [store test](../crates/cranos-runtime/tests/vm_snapshot_store.rs) ends a load while a processor still works on its data. The [boot test](../scripts/test_stored_memory_boot.py) loads 518 MiB from a disk with 10 ms for each read. The log line `prefetched` names the time and the number of requests.
 
+### Saved memory with a password
+
+A computer without a password saves the memory of closed programs without encryption. The prepared Windows has the [key of the firmware](windows.md). A password for the [lock screen](architecture.md) changes this for each new copy:
+
+- A copy gets a [random key of its own](../crates/cranos-runtime/src/sealed.rs) at each save, also after a cancelled save. AES-256 encrypts each block of 2 MiB. The head of the copy has the SHA-256 of each encrypted block. AES-GCM protects the head.
+- A main key encrypts the key of the copy. [Two random main keys](../crates/cranos-runtime/src/store_keys.rs) exist, one for the programs and one for Windows. The head names its main key by a random number that says nothing about the key.
+- The file `EFI/cranos/STORE.KEY` has the main keys. The password opens them: PBKDF2 with a salt of its own makes a key, and this key encrypts the main keys. So a change of the password writes small files and no copy of a program. The file also says which main keys lay open one time. AES-GCM protects this mark, so nobody without the password can bring such a key back for new copies.
+- The common Linux has no data of a person. Its copy stays without encryption, so it loads before the password.
+
+**Two files.** `STORE.BAK` is a second `STORE.KEY`. Each one ends with a SHA-256 of its whole contents. A file with a wrong sum counts as missing, and the other one opens. CranOS writes `STORE.BAK`, then a flush, then `STORE.KEY` and a flush. When only one of them was good at the start, CranOS writes the other one first. So a power cut always leaves a good file.
+
+**A change of the password** has these steps. Each one ends with a flush:
+
+1. `STORE.BAK` and `STORE.KEY` get the main keys for the new password beside those for the old one.
+2. `LOCK.BAK` gets the old state, `LOCK.KEY` gets the new password, and `LOCK.BAK` gets it too.
+3. `STORE.BAK` and `STORE.KEY` lose the entry for the old password. After a power cut the next unlock does this.
+
+The first password and a removal have the same steps. The first password also makes the main keys and asks the loader for another key of the firmware. After a removal the main key of the programs lies in the file without encryption, so the kept programs go on. The next password makes a new main key for new copies.
+
+**A start before the unlock.** Programs that start with CranOS wait for the password. Another start of a program with saved memory ends with a message, and the memory stays. After the password CranOS still calculates the key for the main keys. A free processor does this at the same time as the check of the password. A start waits for it, at most 15 seconds.
+
+**A restart into another kernel without the firmware.** The main keys never move to the next kernel. The running kernel [removes them from its memory](../crates/cranos-runtime/src/store_keys.rs), and the next kernel reads `STORE.KEY` itself. So a person with a password types it again after such a restart. Only a computer without a password gives the key of the firmware to the next kernel, because the firmware gives it to each CranOS at a cold start too.
+
+**No free processor.** The desktop core then does both calculations one after the other. It takes at most 4 ms of a pass for the check and 2 ms of a pass for the second key. The desktop opens after the check.
+
+**A copy without its key** can belong to a lost `STORE.KEY`, a damaged file or a removed `LOCK.KEY`. CranOS leaves such a copy on the disk, and no other program takes its place. A start of its program begins new. The person reads this before the window opens. The program then changes its home, so this start uses up the old copy. A program without a home changes nothing, so its old copy stays. Its new memory then stays only in the RAM, and the question before a restart names the program. When CranOS only cannot read the file in this run, the program does not start, and the person can try again.
+
+Limits:
+
+- The homes, the images, the files and the names and sizes of the programs have no encryption.
+- CranOS does not overwrite the open copies from the time before the first password. The same is true for copies with a main key that lay open after a removal. A person with the disk can read them. The next save of a program is safe, but its old blocks stay until another copy takes their place.
+- An SSD can keep old blocks after each overwrite. No system can address them, but a laboratory can perhaps read them.
+- An older CranOS does not know encrypted copies of programs. After a return to an older version the program starts new, and its next close replaces the copy. Its files in the home stay.
+- An update and the installer leave the folder `EFI/cranos` as it is. A new image for a stick replaces the whole partition with all its keys.
+- The keys are in the RAM from the unlock to the power-off, also while the desktop is locked and while the computer sleeps.
+- A person who can change the boot partition can replace CranOS with a program that asks for the password.
+
+The [store test](../crates/cranos-runtime/tests/vm_snapshot_store.rs) searches the disk for readable memory. The [test of the keys](../crates/cranos-runtime/tests/store_keys.rs) cuts the power before, inside and after each write. The [boot test](../scripts/test_password_memory_boot.py) closes two programs, sets, changes and removes a password, starts the computer again after each step and takes the files with the keys away.
+
 ## Select a file for another process
 
 The desktop shows **Files** in the title bar after the loader verifies the installation against DATA.CFG. Open two registered programs. The owner can select a name with **Next file** and choose **Allow** for a running recipient. The dialog identifies installations by registered ELF filename because different applications can have the same display title. The trusted desktop can replace the one selection for each recipient. No program request or application tool argument can mint a grant. Anyone with full desktop input access can operate the picker. The remote console must therefore be trusted.

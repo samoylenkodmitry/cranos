@@ -22,7 +22,7 @@ mod queue;
 #[path = "fat32/snapshot.rs"]
 mod snapshot;
 pub(crate) use queue::{
-    finish, is_saving, number, poll, remove_later, replace_verified_later, result, save, save_new,
+    finish, is_saving, number, poll, remove_later, replace_only_later, replace_verified_later, result, save, save_new,
     settled, take_failure, wait_result, write_after_fault,
 };
 pub(crate) use snapshot::{Snapshot, read_complete_later};
@@ -1255,9 +1255,16 @@ impl Fat32Volume {
                 note = format!(" (backup saved to {copy} [{} B])", bytes.len());
             }
         }
-        self.update_or_create_in_dir(io, folder, name, data).await?;
-        self.verify(io, rel, data).await?;
+        self.replace_only(io, rel, data).await?;
         Ok(note)
+    }
+
+    /// Writes a file and no copy of its old contents.
+    async fn replace_only(&self, io: &mut Io, rel: &str, data: &[u8]) -> Result<()> {
+        let (folder, name) = split_name(rel)?;
+        let folder = self.folder(io, folder, "parent directory not found on ESP").await?;
+        self.update_or_create_in_dir(io, folder, name, data).await?;
+        self.verify(io, rel, data).await
     }
 }
 
@@ -1331,6 +1338,16 @@ pub(crate) fn read_complete(path: &str, limit: usize) -> Result<Vec<u8>> {
 /// person uses [`save`]. An existing file first gets a copy with the end `.BAK`.
 pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String> {
     replace_verified(path, data, MAX_SAFE_WRITE_BYTES)
+}
+
+/// Writes a small file and waits for the disk. The caller has a second file for the time of a power loss, so the
+/// old contents go nowhere. See also [`replace_only_later`].
+pub(crate) fn replace_only(path: &str, data: &[u8]) -> Result<()> {
+    if data.len() > MAX_SAFE_WRITE_BYTES {
+        return Err("ESP write exceeds size limit");
+    }
+    let (vol, rel) = resolve_esp(path)?;
+    change(async { vol.replace_only(&mut Io::new(vol, true)?, &rel, data).await })
 }
 
 /// Internal copy-on-write path for a caller that keeps its own previous generation.

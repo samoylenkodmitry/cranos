@@ -5656,6 +5656,10 @@ pub async fn run_installed_with_handoff_mode(
     }
     let app_key = crate::session_end::memory_name(target);
     let hidden = crate::live_window::is_hidden(id.surface);
+    let in_ram = || crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key)).is_some();
+    if !ephemeral && target.keep_memory && !in_ram() {
+        crate::vm_snapshot_store::key_comes(&app_key).await?;
+    }
     // The guest continues with its own copy or with a clone of the common system. A copy on the disk
     // needs its place in the memory first.
     let goes_on = !ephemeral && target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key);
@@ -5889,9 +5893,11 @@ pub async fn run_installed_with_handoff_mode(
         && target.keep_memory
         && (!is_zygote || is_group && requested_vcpus >= 2);
     crate::vm_snapshot_host::make_room(&[copy], room.room).await;
-    // A kept program continues with the size that it has, unless the person chose another one.
-    let kept = |(mem_mib, vcpus)| (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib), vcpus);
-    let (size, before) = (kept((guest_mem_mib, requested_vcpus)), kept(prior));
+    // A kept program continues with the size that it has, unless its guest gets another chosen size.
+    let kept = |(mem_mib, vcpus), is_common| {
+        (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib, is_common), vcpus)
+    };
+    let (size, before) = (kept((guest_mem_mib, requested_vcpus), common), kept(prior, false));
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {

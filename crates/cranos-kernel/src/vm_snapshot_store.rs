@@ -27,10 +27,13 @@ use crate::ext4;
 use crate::file_claim::{self, FileClaim};
 use crate::nvme;
 use crate::read_later::read_later;
+use crate::store_key::State;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
 // The host tests also load this file, from another folder.
+#[path = "vm_snapshot_store/closed.rs"]
+mod closed;
 #[path = "vm_snapshot_store/create.rs"]
 pub mod create;
 #[path = "vm_snapshot_store/grow.rs"]
@@ -46,6 +49,7 @@ pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
+pub use closed::{key_comes, look_now};
 use load::{Fault, Load};
 
 const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
@@ -66,6 +70,8 @@ struct StoreBacking {
     changes: u64,
     /// So many changes are on the disk for sure. A power cut can take the later ones back.
     saved: u64,
+    /// CranOS knows the copies without a key, see [`closed::look`].
+    looked: bool,
     prefetch: SnapshotPrefetch,
 }
 
@@ -293,6 +299,7 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
         index: SnapshotStoreIndex::default(),
         changes: 0,
         saved: 0,
+        looked: false,
         prefetch: SnapshotPrefetch::default(),
     };
     let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
@@ -326,6 +333,11 @@ pub fn prefetch_is_done() -> bool {
 pub fn step_prefetch() -> Option<String> {
     // A start has the disk for itself.
     if PREFETCH_DONE.load(Ordering::Acquire) || LOADS.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    if crate::store_key::state() != State::Ready {
+        // The copies come after the password. The store can already open its file.
+        let _ = ensure_store_open(&mut STORE.lock());
         return None;
     }
     let mut current = PREFETCH.lock();
@@ -484,6 +496,10 @@ impl Expected {
     }
 }
 
+fn log_refused(app_key: &str) {
+    crate::kprintln!("[vm-snapshot-store] '{app_key}' is of another guest, image or home");
+}
+
 fn begin_load(
     app_key: &str,
     expected: Expected,
@@ -503,7 +519,13 @@ fn begin_load(
         return None;
     }
     match adopted.filter(|state| state.store == store.number) {
-        Some(state) => state.manifest().is_none_or(accept).then_some(state),
+        Some(state) => {
+            let fits = state.manifest().is_none_or(accept);
+            if !fits {
+                log_refused(app_key);
+            }
+            fits.then_some(state)
+        }
         None => Some(Load::new(store, slot)),
     }
 }
@@ -528,7 +550,17 @@ pub async fn load_snapshot(
         match step {
             Ok(true) => break,
             Ok(false) => {}
-            Err(Fault::Refused) => return None,
+            Err(Fault::Refused) => {
+                log_refused(app_key);
+                return None;
+            }
+            Err(Fault::Closed) => {
+                // CranOS prepares a program again without a word.
+                if !is_prepared(app_key) {
+                    crate::vm_snapshot_host::tell_closed(app_key);
+                }
+                return None;
+            }
             // A reset of the disk also ends the request that runs. One more read shows if the disk has
             // the memory.
             Err(fault) if fault == Fault::StoreReopened || fault == Fault::Read && !failed => {
@@ -650,6 +682,11 @@ pub fn change_note(app_key: &str, change: impl FnOnce(&mut ProgramNote)) {
 /// Returns whether `app_key` has a persisted slot in `vol0:/cranos/snapshots.img`.
 pub fn has_slot(app_key: &str) -> bool {
     home_seq(app_key).is_some()
+}
+
+/// The disk has a copy of `app_key`, or the store does not know it yet.
+pub fn may_have_slot(app_key: &str) -> bool {
+    !has_answered() || STORE_COMES.load(Ordering::Acquire) || has_slot(app_key)
 }
 
 /// The memory that the persisted copy of `app_key` takes after its way back from the disk.

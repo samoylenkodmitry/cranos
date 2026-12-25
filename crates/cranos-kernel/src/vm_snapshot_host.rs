@@ -455,6 +455,15 @@ pub fn tell_unreadable(slot: &str) {
     }
 }
 
+/// Tells the person why a program starts new. The message comes before the first window of the program.
+pub fn tell_closed(slot: &str) {
+    let Some(label) = program_label(slot) else { return };
+    let catalog = crate::live_window::catalog();
+    let mut own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == slot);
+    let files = if own.any(Entry::has_persistent_home) { " Its files in the home are there." } else { "" };
+    tell(format!("CranOS cannot open the saved memory of {label}. {label} starts new.{files}"));
+}
+
 /// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
 pub fn tell_removed(slot: &str) {
     if slot == cranos_runtime::linux_base::KEY && get_snapshot(slot).is_none() {
@@ -520,23 +529,27 @@ pub fn keep(copy: save::Copy) {
 }
 
 /// The person can change the switch "Keep programs after a close" of a container at any time. The copies
-/// of a container with the switch off leave the RAM here and the disk soon. The rule for a password also
-/// works without a list of containers.
+/// of a container with the switch off leave the RAM here and the disk soon. The rule for a system with an old key
+/// also works without a list of containers.
 fn follow_catalog() {
     static SEEN: SpinMutex<(Option<Arc<[Entry]>>, bool)> = SpinMutex::new((None, false));
     let catalog = crate::live_window::saved_catalog();
-    let has_password = crate::lock_screen::has_password();
     let mut seen = SEEN.lock();
-    if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == has_password {
+    if seen.1 && crate::vm_snapshot_store::is_open() && !wipe::is_due() {
+        crate::store_key::old_system_left();
+        crate::svm_uefi::save_stored_again();
+    }
+    let old_system = crate::store_key::has_old_system();
+    if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == old_system {
         return;
     }
     let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
     let mut rules = Rules::new(catalog.iter().flat_map(|list| list.iter()).flat_map(rows).collect());
-    if has_password {
-        // The key of this copy needs no password, and the copy can hold the sign-in of the person.
+    if old_system {
+        // The firmware had the key of this copy, and the copy can hold the sign-in of the person.
         rules = rules.without_system(cranos_runtime::kept_memory::WINDOWS);
     }
-    *seen = (catalog, has_password);
+    *seen = (catalog, old_system);
     drop(seen);
     SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
     wipe::set_rules(rules);

@@ -254,6 +254,11 @@ class MediaBuilderTests(unittest.TestCase):
         builder, kernel, app_initrd, storage_initrd = self._assets(name="clean")
         esp = self.tmp / "clean-esp"
         cranos = self.tmp / "clean-cranos"
+        # The password of the lock screen and the keys for the saved memory of programs.
+        secret = {name: name.encode() for name in ("LOCK.KEY", "LOCK.BAK", "STORE.KEY", "STORE.BAK")}
+        esp.mkdir()
+        for name, content in secret.items():
+            (esp / name).write_bytes(content)
         res = media_builder.install_builder_media(
             builder_img=builder,
             guest_kernel=kernel,
@@ -270,6 +275,8 @@ class MediaBuilderTests(unittest.TestCase):
         self.assertEqual((esp / "CRANOSBL.CPO").read_bytes(), b"app-initrd")
         self.assertEqual((esp / "STORAGE.CPO").read_bytes(), b"storage-initrd")
         self.assertEqual((esp / "LINUX.CFG").read_text(encoding="utf-8"), media_builder.BUILDER_CATALOG_ROW)
+        for name, content in secret.items():
+            self.assertEqual((esp / name).read_bytes(), content)
 
     def test_upgrade_preserves_existing_builder_catalog_homes_and_matching_kernel(self) -> None:
         old_builder, old_kernel, old_app, old_st = self._assets(kernel_krel="6.18.60-1-lts", name="old")

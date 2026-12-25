@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import struct
 import tempfile
@@ -86,8 +87,23 @@ class Person(Desktop):
             time.sleep(0.1)
 
 
+def change_password(d, old, new):
+    """An empty `new` removes the password."""
+    d.post("/desktop", dict(action="open", app="triage"))
+    d.press(tag="settings:lock")
+    d.control(tag="lock:change")
+    d.screen("lock-page")
+    d.press(tag="lock:change" if new else "lock:remove")
+    for text in [old, new, new, new] if new else [old]:
+        d.type(text + "\n")
+        time.sleep(1)
+    d.opened()
+    d.control(tag="lock:change" if new else "lock:set")
+
+
 def set_password(d):
     d.press(tag="bar:system")
+    # Without a password this opens the page in the settings.
     d.press(tag="menu:lock")
     d.press(tag="lock:set")
     d.says("lock:title", "Choose a password")
@@ -136,13 +152,13 @@ def lock_and_open(d):
     d.opened()
     # The window is at its old place.
     assert d.controls(tag="lock:change") == before
-    for name in "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT":
+    for name in "LOCK.KEY", "LOCK.BAK", "LOCKTRY.DAT", "STORE.KEY", "STORE.BAK":
         for path in f"/esp/read?path=/esp/EFI/cranos/{name}", f"/fs?path=/esp/EFI/cranos/{name}":
             try:
                 text = d.client.get(path)[0]
             except HTTPError:
                 continue
-            assert b"CRN" not in text, (path, text)
+            assert b"CRN" not in text and b"CRANKEY" not in text, (path, text)
     # A message of the desktop stays behind the lock screen. It can hold private text.
     message = dict(action="snap", app="system", zone="left")
     d.post("/desktop", message)
@@ -192,9 +208,18 @@ def open_after_wait(d, log):
         time.sleep(0.5)
     # The typed letters stay in the field during the wait.
     assert not d.asks_for_city(), "a question shows behind the lock screen"
+    d.get("/desktop/pause")
     d.type("\n")
     d.opened()
     print("PASS a new start gives no new attempt", flush=True)
+    # This computer has one processor, so the desktop core also calculates the key for the saved memory.
+    end = time.monotonic() + 60
+    while not (made := re.findall(r"the password gave a key after (\d+) ms", log.read_text(errors="replace"))):
+        assert time.monotonic() < end, "the password gave no key for the saved memory"
+        time.sleep(0.2)
+    pause = d.get("/desktop/pause")["longest_us"] / 1000
+    assert pause < 100, f"the desktop stood still for {pause:.0f} ms"
+    print(f"PASS one processor makes the key in {made[0]} ms, longest pause {pause:.1f} ms", flush=True)
     end = time.monotonic() + 5
     while not d.asks_for_city():
         assert time.monotonic() < end, "nothing asks for the city"
@@ -288,10 +313,10 @@ def main():
         args.capture.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(16)
 
-    def boot(tmp, image, token, exercise):
+    def boot(tmp, image, token, exercise, cpus=2):
         # The socket of the last run is in the way.
         qmp = tmp / f"lock-{secrets.token_hex(4)}.qmp"
-        probe(tmp, image, virtual_clock=True, fast_forward_idle=False, no_vnc=True,
+        probe(tmp, image, cpus=cpus, virtual_clock=True, fast_forward_idle=False, no_vnc=True,
               extra_devices=("-device", "qemu-xhci,id=xhci", "-device", "usb-mouse,bus=xhci.0",
                              "-qmp", f"unix:{qmp},server=on,wait=off"),
               exercise=lambda port: exercise(Person(CranosClient("127.0.0.1", port, token=token), args.capture, qmp)))
@@ -312,7 +337,7 @@ def main():
         image = image_with(tmp, "own", token)
         boot(tmp, image, token, lambda d: (set_password(d), lock_and_open(d)))
         boot(tmp, image, token, guess)
-        boot(tmp, image, token, lambda d: open_after_wait(d, tmp / "serial.log"))
+        boot(tmp, image, token, lambda d: open_after_wait(d, tmp / "serial.log"), cpus=1)
         good = key_file(PASSWORD)
         broken = bytearray(good)
         broken[20] ^= 1

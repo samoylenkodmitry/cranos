@@ -264,10 +264,10 @@ The [rules](../crates/cranos-runtime/src/prepare.rs) have host tests. The [boot 
 | CranOS prepares a program before the click only after an install through CranOS or a first start by a person. It skips programs with granted folders, a headset or a graphics card of their own. Such a first start took about 0.6 s for a calculator and 3.6 s for Wine Notepad in the emulator. | 3, 4 | 112 |
 | Direct GPU passthrough requires its own device setup. Guests with only one processor or without the managed kernel or guest tools still use the old boot path. Hardware tests must cover accelerated games. | 3, 8 | 101, 112 |
 | A click on a Windows program waits while CranOS has no stored Windows. This happens after an update of CranOS or after a start of the installed Windows. The changes of a container are gone after its last program closes. Only one Windows container runs at a time. | 3, 4, 5 | 102 |
-| With a password for CranOS the stored Windows lies only in the RAM. CranOS then prepares it again after each power-on. | 3, 4 | 110 |
+| With a password for CranOS a click before the unlock starts no program with saved memory. After a removal of the password CranOS prepares Windows one more time. | 3, 4 | 110 |
 | Apps with mounted folders skip app snapshots. An app with a home on btrfs, XFS or F2FS starts new after a restart. | 3 | 87 |
-| The store holds the memory of apps without encryption. The homes have no encryption either. | 5 | 110 |
-| The key of the stored Windows lies in a variable of the firmware. A person with the drive alone cannot read this Windows. A person with the whole computer can start another system and read the key. A TPM could give the key only to an unchanged CranOS. | 5 | 110 |
+| Without a password the store holds the memory of apps without encryption. Memory from the time before the first password stays readable on the disk, also after the app replaced it. The homes, the images and the names of the apps have no encryption at all. | 5 | 110 |
+| Without a password the key of the stored Windows lies in a variable of the firmware. A person with the drive alone cannot read this Windows. A person with the whole computer can start another system and read the key. A TPM could give the key only to an unchanged CranOS. | 5 | 110 |
 | A close button drawn by an app can end the app without keeping its session. | 5, 9 | 108 |
 | Some paths still infer file types or display names from the program name. | 9 | 109 |
 | A closed program keeps its [graphics card](../crates/cranos-kernel/src/gpu_bridge/parking.rs) only until the graphics service ends. CranOS wakes it before a restart and asks it to close. After a power cut it starts new. CranOS does not see yet that the memory of the card becomes short. | 5, 9 | 111 |
@@ -403,9 +403,9 @@ flowchart LR
   - A person types a password only at this computer. Keys and clicks from the network do not reach the lock screen. The same screen sets, changes and removes the password.
   - A locked computer answers a remote caller only with its token. Without a configured token only `/health` and `GET /reboot` answer.
   - `EFI/cranos/LOCK.KEY` holds a salt and the result of PBKDF2 with HMAC-SHA256. One check takes about 0.3 seconds. `LOCKTRY.DAT` counts the wrong attempts before each check, so a restart gives no new attempt. When the disk does not take the number, the check begins 30 seconds after the key. A power cut then gives no fast attempts, and a bad disk does not lock the person out. After five wrong attempts the wait grows from 30 seconds to 15 minutes.
-  - A damaged password file uses its copy `LOCK.BAK`. Without a good copy the computer stays locked. The person starts another system and removes `LOCK.KEY`.
+  - A damaged password file uses its copy `LOCK.BAK`. Without a good copy the computer stays locked. The person starts another system and removes `LOCK.KEY`. The memory of the programs behind the password does not open then. These programs start new, and their files stay.
   - The display can turn off after 2 to 30 minutes without a key or a movement of the mouse. This is a black picture with the lowest brightness. The desktop locks then. Sound, a full screen program and an active headset keep the display on. CranOS cannot recognize a film without sound in a window, so a new installation has this setting on **Never**. Programs, installs and copies of memory go on behind the black picture. The first key or click only turns the display on. The [boot test](../scripts/test_idle_boot.py) closes a program behind it.
-  - The password does not encrypt the disk. Another system on this computer can read the files and the saved memory of programs.
+  - The password encrypts the saved memory of programs, see [saved memory with a password](private-files.md#saved-memory-with-a-password). It does not encrypt the files. Another system on this computer can read them.
   - The [boot test](../scripts/test_lock_boot.py) presses real keys in QEMU.
 
 ## 9. Crate & Module Map

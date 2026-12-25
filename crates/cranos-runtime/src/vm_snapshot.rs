@@ -725,9 +725,10 @@ impl SnapshotManifest {
 }
 
 /// The size that a start expects from kept memory. 0 stands for every size. The automatic size of a
-/// guest follows the size of CranOS and the memory map of the computer, so an update changes it.
-pub fn kept_size(configured_mib: usize, today_mib: usize) -> usize {
-    if configured_mib == 0 { 0 } else { today_mib }
+/// guest follows the size of CranOS and the memory map of the computer, so each start can change it.
+/// A clone of the common system has the automatic size, also when the person chose a size.
+pub fn kept_size(configured_mib: usize, today_mib: usize, is_common: bool) -> usize {
+    if configured_mib == 0 || is_common { 0 } else { today_mib }
 }
 
 fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
@@ -1618,6 +1619,9 @@ pub struct SnapshotStoreIndex {
     /// A wipe began and did not end. It overwrites all free blocks.
     pub wiping: bool,
     pub notes: Vec<ProgramNote>,
+    /// The computer has no key for these copies of a person. They stay, because the key can come back with its
+    /// file. Only the RAM has this list.
+    pub held: Vec<String>,
 }
 
 /// One pass over the slots present at mount. A failed launch or cache eviction
@@ -1753,7 +1757,9 @@ impl SnapshotStoreIndex {
         for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut index = next.clone();
             let place = index.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
-                (linux || slot.app_key != crate::linux_base::KEY) && (persons || index.rank(slot).0 < 2)
+                !index.is_held(&slot.app_key)
+                    && (linux || slot.app_key != crate::linux_base::KEY)
+                    && (persons || index.rank(slot).0 < 2)
             });
             if place.is_some() {
                 *self = index;
@@ -1834,6 +1840,9 @@ impl SnapshotStoreIndex {
 
     /// Returns false when a copy of this version had no place before and would get none now.
     pub fn can_prepare(&self, capacity_bytes: u64, key: &str, version: u64) -> bool {
+        if self.is_held(key) {
+            return false;
+        }
         let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
         known.is_none_or(|note| {
             let need_bytes = u64::from(note.mib) << 20;
@@ -1886,6 +1895,11 @@ impl SnapshotStoreIndex {
         (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
     }
 
+    /// See [`Self::held`].
+    pub fn is_held(&self, key: &str) -> bool {
+        self.held.iter().any(|held| held == key)
+    }
+
     pub fn note(&self, key: &str) -> Option<&ProgramNote> {
         self.notes.iter().find(|note| note.key == key)
     }
@@ -1899,6 +1913,7 @@ impl SnapshotStoreIndex {
     pub fn remove(&mut self, key: &str) -> bool {
         let before = self.slots.len();
         self.slots.retain(|slot| slot.app_key != key);
+        self.held.retain(|held| held != key);
         if let Some(note) = self.notes.iter_mut().find(|note| note.key == key) {
             note.prepared = false;
         }
@@ -2144,7 +2159,7 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     let (wiping, clean, notes) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
     slots.extend(later);
     slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
-    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(notes) })
+    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(notes), held: Vec::new() })
 }
 
 /// Reads the marks at the start of `rest` and returns the bytes behind them.

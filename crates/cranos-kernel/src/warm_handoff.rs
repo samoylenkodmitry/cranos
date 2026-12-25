@@ -483,7 +483,7 @@ pub fn status_json() -> String {
         bi.fb.stride_pixels,
         bi.kernel_phys_base,
         bi.kernel_size,
-        store_key::is_there(),
+        store_key::has_board_key(),
         has_pci_roots,
         boot_slots::mounted(),
         smp::online_cores(),

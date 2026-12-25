@@ -1,10 +1,13 @@
-//! Reads the saved memory of a program from the store, first the header and then the chunks.
+//! Reads the saved memory of a program from the store, first the header and then the chunks. With a password the
+//! copy is encrypted, see [`cranos_runtime::sealed`]. Its header then holds the manifest and the list of the chunks.
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use cranos_runtime::sealed::{self, SaveKey};
+use cranos_runtime::store_keys::Closed;
 use cranos_runtime::vm_snapshot::{
-    DiskSnapshotHeader, SnapshotManifest, SnapshotStoreSlot, decode_disk_header, has_disk_magic,
+    SnapshotManifest, SnapshotStoreSlot, decode_disk_header, decode_manifest, has_disk_magic,
 };
 
 use super::{STEP_NS, STORE, StoreBacking, cache_name, ensure_store_open};
@@ -13,8 +16,8 @@ use crate::cpu;
 use crate::nvme::Job;
 use crate::vm_snapshot_host::LiveVmSnapshot;
 
-/// The start of a header has the length of the whole header.
-const PREFIX: usize = 64;
+/// The start of a header has the length of the whole header. No header is shorter.
+const PREFIX: usize = sealed::PREFIX;
 const MAX_HEADER: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,8 +26,49 @@ pub(super) enum Fault {
     StoreReopened,
     /// The memory does not fit to the guest, or the RAM has no place for it.
     Refused,
+    /// The computer has no key for it.
+    Closed,
     Read,
     Hash,
+}
+
+/// What stands before the chunks.
+struct Header {
+    manifest: SnapshotManifest,
+    bytes: usize,
+    /// The place of each chunk behind the start of the copy, its length and its hash.
+    chunks: Vec<(u64, u32, [u8; 32])>,
+    key: Option<Arc<SaveKey>>,
+}
+
+impl Header {
+    fn open(name: &str, bytes: &[u8]) -> Result<Self, Fault> {
+        if has_disk_magic(bytes) {
+            let header = decode_disk_header(bytes).map_err(|_| Fault::Refused)?;
+            let places = header.chunk_offsets.iter().zip(&header.stored).zip(&header.manifest.chunks);
+            let chunks = places.map(|((&at, &len), chunk)| (at, len, chunk.sha256)).collect();
+            return Ok(Self { chunks, bytes: header.header_bytes, manifest: header.manifest, key: None });
+        }
+        let copy = crate::store_key::open(name, bytes).map_err(|why| {
+            crate::kprintln!("[vm-snapshot-store] '{name}' does not open: {}", why.text());
+            if why == Closed::Damaged { Fault::Hash } else { Fault::Closed }
+        })?;
+        let manifest = decode_manifest(&copy.about).map_err(|_| Fault::Refused)?;
+        if manifest.chunks.len() != copy.blocks.len() || copy.blocks.iter().any(|block| block.len as usize > CHUNK) {
+            return Err(Fault::Refused);
+        }
+        let chunks = copy.places.iter().zip(&copy.blocks).map(|(&at, block)| (at, block.len, block.sha256)).collect();
+        Ok(Self { manifest, bytes: bytes.len(), chunks, key: Some(copy.key) })
+    }
+}
+
+/// Reads the length of the whole header from its start.
+fn header_len(start: &[u8]) -> Option<usize> {
+    let open = || {
+        let len = start.get(8..).filter(|_| has_disk_magic(start))?.first_chunk()?;
+        Some(u32::from_le_bytes(*len) as usize)
+    };
+    sealed::head_len(start).or_else(open).filter(|len| (PREFIX..=MAX_HEADER).contains(len))
 }
 
 impl From<chunk_reader::Fault> for Fault {
@@ -47,7 +91,7 @@ pub(super) struct Load {
     request: Option<Job>,
     header_len: usize,
     /// `None` before the header is here.
-    parts: Option<(DiskSnapshotHeader, ChunkReader)>,
+    parts: Option<(Header, ChunkReader)>,
 }
 
 impl Load {
@@ -106,28 +150,25 @@ impl Load {
 
     /// Takes the start of the header or the whole header. Then the load gets its RAM.
     fn take_header(&mut self, bytes: &[u8], accept: &dyn Fn(&SnapshotManifest) -> bool) -> Result<(), Fault> {
-        let len = bytes.get(8..).filter(|_| has_disk_magic(bytes));
-        let len = len.and_then(|rest| rest.first_chunk()).map(|len| u32::from_le_bytes(*len) as usize);
-        self.header_len = len.filter(|len| (PREFIX..=MAX_HEADER).contains(len)).ok_or(Fault::Refused)?;
+        self.header_len = header_len(bytes).ok_or(Fault::Refused)?;
         if bytes.len() < self.header_len {
             return Ok(());
         }
-        let header = decode_disk_header(bytes).map_err(|_| Fault::Refused)?;
+        let header = Header::open(&self.app_key, bytes)?;
         if !accept(&header.manifest) {
             return Err(Fault::Refused);
         }
         let chunks = self.with_store(|store| {
-            let mut chunks = Vec::with_capacity(header.manifest.chunks.len());
-            let stored = header.chunk_offsets.iter().zip(&header.stored);
-            for (desc, (offset, &len)) in header.manifest.chunks.iter().zip(stored) {
+            let mut chunks = Vec::with_capacity(header.chunks.len());
+            for (desc, &(offset, len, sha256)) in header.manifest.chunks.iter().zip(&header.chunks) {
                 if desc.byte_len as usize != CHUNK {
                     return Err(Fault::Refused);
                 }
-                let place = self.slot.offset.saturating_add(*offset);
+                let place = self.slot.offset.saturating_add(offset);
                 let places = store.translate_slices(place, len as usize).ok_or(Fault::Read)?;
-                chunks.push(ChunkPlaces { places, sha256: desc.sha256 });
+                chunks.push(ChunkPlaces { places, sha256 });
             }
-            Ok(ChunkReader::new(store.disk, &chunks, None)?)
+            Ok(ChunkReader::new(store.disk, &chunks, header.key.clone())?)
         })??;
         self.parts = Some((header, chunks));
         Ok(())
@@ -148,7 +189,7 @@ impl Load {
             cache_name(&self.app_key),
             (header.manifest.mem_mib as usize) * 1024 * 1024,
             header.manifest,
-            header.header_bytes,
+            header.bytes,
             owner,
             frames,
         )))

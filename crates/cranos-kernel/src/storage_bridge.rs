@@ -1576,11 +1576,13 @@ pub fn partitions() -> Vec<LivePartitionStatus> {
 }
 
 /// Starts the service one time after a power-on, before the first click. A computer without a program for
-/// it keeps its disks closed.
+/// it keeps its disks closed. The store of the closed programs opens first, because the service would have
+/// to give it the place of its file.
 pub fn start_early() {
     static WAITS: AtomicBool = AtomicBool::new(true);
     if !WAITS.load(Ordering::Relaxed)
         || !crate::live_window::catalog().iter().any(cranos_runtime::linux_app::Entry::writes_to_folders)
+        || !crate::vm_snapshot_store::has_answered()
     {
         return;
     }

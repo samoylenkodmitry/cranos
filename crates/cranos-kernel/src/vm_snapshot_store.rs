@@ -410,12 +410,14 @@ pub async fn opened() {
 /// Waits for the disk while the store reads its file and its index.
 async fn answered() {
     let limit = crate::cpu::now_nanos() + OPEN_WAIT_NS;
-    while ensure_store_open(&mut STORE.lock()).is_none()
-        && OPENING.lock().is_some()
-        && crate::cpu::now_nanos() < limit
-    {
+    while !has_answered() && crate::cpu::now_nanos() < limit {
         checkpoint().await;
     }
+}
+
+/// The store is open, or CranOS knows why it is not.
+pub fn has_answered() -> bool {
+    ensure_store_open(&mut STORE.lock()).is_some() || OPENING.lock().is_none()
 }
 
 /// How much of the memory of a starting program came from the disk, in steps of 5 percent.

@@ -1742,6 +1742,9 @@ mod tests {
         assert_eq!(entries[0].home_dir.as_deref(), Some("/vol0/cranos/homes/chrome"));
         assert!(entries[0].has_persistent_home());
         assert_eq!(entries[0].mounts[0].mode, MountMode::ReadWrite);
+        assert!(entries.iter().all(Entry::writes_to_folders));
+        let inside = parse(b"venus a A\nvenus b+mount=steam=/ntfs2/steam:ro B\nvenus c+mount=steam=/ntfs2/steam:rw C\n").unwrap();
+        assert_eq!(inside.iter().map(Entry::writes_to_folders).collect::<Vec<_>>(), [false, false, true]);
         let script = entries[0].script();
         assert!(script.contains("export CRANOS_DIR_HOME=1\n"));
         assert!(!script.contains("export CRANOS_HOME=1\n"));

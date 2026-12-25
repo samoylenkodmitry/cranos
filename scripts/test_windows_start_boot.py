@@ -323,15 +323,21 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
     say(f"a click in the second preparation: the program opened from the early copy after {again:.2f} s")
     close_program(guest)
     wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
-    before, times = stored(guest, "?hash=1")["hash"], []
+    before, times, copies = stored(guest, "?hash=1")["hash"], [], []
     for seconds in (0, 30):
-        times.append(click(guest, disk, 90)["picture_s"])
+        known = stored(guest)["start_pages"]
+        first = click(guest, disk, 90)
+        times.append(first["picture_s"])
+        copies.append(first["memory_copies"])
         time.sleep(seconds)
         state = guest.call("/vm/uefi/status")
-        say(f"{seconds} s later the container has {state['memory_copied_mib']} MiB of its own in {state['memory_copies']} copies")
+        say(f"{known} known pages, {seconds} s later the container has {state['memory_copied_mib']} MiB of its own in {state['memory_copies']} copies")
         close_program(guest)
     # 30 s after the first picture Windows changed about 450 MiB. With whole pieces of 2 MiB the container had 3800 MiB.
-    assert state["memory_copied_mib"] < 1500, "a container copies much more than it changes"
+    # The first container of the quiet copy tells the pages that each container changes, so the second one stops less.
+    assert known > 10000, "CranOS did not learn the pages from the first container"
+    assert copies[1] < copies[0] / 3, "the known pages save no stops"
+    assert state["memory_copied_mib"] < 1000, "a container copies much more than it changes"
     assert stored(guest, "?hash=1")["hash"] == before, "a container changed the stored copy"
     say(f"first picture from the early copy {again:.2f} s, from the quiet copy {times[0]:.2f} s and {times[1]:.2f} s, first click {early:.0f} s")
     assert max(times) < again / 2, "the quiet copy is not faster"

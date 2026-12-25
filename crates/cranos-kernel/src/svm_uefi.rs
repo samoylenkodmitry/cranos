@@ -35,6 +35,7 @@ use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
 use cranos_runtime::guest_room::Need;
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
+use cranos_runtime::page_copies::StartPages;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::time_zone::Zone;
@@ -2932,7 +2933,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 
         // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
         let mut npt = match &copy {
-            Some(copy) => copy.memory()?,
+            Some(copy) => copy.memory(vm_id)?,
             None => NptTable::new_guest_ram_sparse(ram_bytes, 16 << 20, || {
                 mem::alloc_sparse_guest_frame(vm_id)
             })?,
@@ -3203,6 +3204,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             }
         }
         let mut flushed_moves = 0u64;
+        let mut looks_at_start = copy.is_some();
         let mut shutdown_reason = String::new();
         let mut reset_req: Option<WarmResetSource> = None;
 
@@ -3247,6 +3249,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         if deadline_ns.is_some_and(|dl| now_ns >= dl) {
             shutdown_reason = String::from("timeout");
             break;
+        }
+        if looks_at_start && now_ns.saturating_sub(boot_start_ns) >= StartPages::LOOK_NS {
+            looks_at_start = false;
+            if let Some(copy) = &copy {
+                copy.learn(npt.changed_pages());
+            }
         }
         // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
         // queued launches, and Wire ABI v2 window events).

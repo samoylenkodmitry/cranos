@@ -21,11 +21,13 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
-use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
+use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 
 const NPT_PRESENT: u64 = 1 << 0;
 const NPT_WRITABLE: u64 = 1 << 1;
 const NPT_USER: u64 = 1 << 2;
+/// The processor sets this bit when the guest writes to the page.
+const NPT_DIRTY: u64 = 1 << 6;
 const NPT_PS_HUGE: u64 = 1 << 7;
 const NPT_TABLE_FLAGS: u64 = NPT_PRESENT | NPT_WRITABLE | NPT_USER;
 const NPT_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -159,6 +161,15 @@ impl DemandRamBitmap {
         }
         false
     }
+}
+
+const NO_MEMORY: &str = "out of physical 2 MiB frames for CoW write fault";
+
+/// Copies one page of a stored guest or of its container to a place that no guest uses.
+fn copy_page(table: &GuestMemTable, piece: usize, page: usize, to: u64) -> Result<(), String> {
+    let from = table.page_hpa(piece, page).ok_or("internal NPT error: a shared page has no place")?;
+    unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_4K as usize) };
+    Ok(())
 }
 
 /// Owned 4-level AMD NPT hierarchy supporting mixed 2 MiB and 4 KiB mappings across 48-bit GPAs.
@@ -505,61 +516,129 @@ impl NptTable {
         alloc_frame: impl FnOnce() -> Option<u64>,
         mut flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
-        const NO_MEMORY: &str = "out of physical 2 MiB frames for CoW write fault";
         let (Some(offset), Some(small)) = (self.ram.gpa_to_offset(gpa, 1), self.small.as_mut()) else {
             return Ok(false);
         };
-        let (piece, page) = (offset >> 21, (offset >> 12) % PAGES);
-        let table = self.mem_table.clone();
-        let place = |page| table.page_hpa(piece, page);
-        let copy_page = |page: usize, to: u64| -> Result<(), String> {
-            let from = place(page).ok_or("internal NPT error: a shared page has no place")?;
-            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_4K as usize) };
-            Ok(())
-        };
-        let mut took_frame = false;
-        let counted = || alloc_frame().inspect(|_| took_frame = true);
-        match small.step(piece, page) {
+        let piece = offset >> 21;
+        match small.step(piece, (offset >> 12) % PAGES) {
             // The processor used an old entry of its TLB.
             Step::Nothing => {
                 flush_tlb();
                 Ok(true)
             }
-            Step::Join => {
-                let to = counted().ok_or_else(|| String::from(NO_MEMORY))?;
-                self.copy_frames += 1;
-                for page in 0..PAGES {
-                    copy_page(page, to + page as u64 * PAGE_4K)?;
-                }
-                small.joined(piece, place);
-                self.commit_cow_frame(gpa, to, flush_tlb)
-            }
+            Step::Join => self.copy_piece(piece, gpa, alloc_frame, flush_tlb),
             Step::Copy(pages) => {
-                let start = gpa & !(PAGE_2M - 1);
-                let mut pool = Vec::new();
-                // The steps that can fail come first.
-                let pd = self.ensure_pd_pa(start, &mut pool)?;
-                self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, &mut pool)?;
-                let small = self.small.as_mut().ok_or("internal NPT error: no table of the copies")?;
-                let has_place = small.reserve(pages.len(), counted);
-                self.copy_frames += u64::from(took_frame);
-                if !has_place || !(table.is_split(piece) || table.split_chunk(piece)) {
-                    return Err(String::from(NO_MEMORY));
-                }
-                for page in pages {
-                    let small = self.small.as_mut().ok_or("internal NPT error: no table of the copies")?;
-                    let to = small.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
-                    copy_page(page, to)?;
-                    let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
-                    self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, &mut pool)?;
-                    table.set_page_hpa(piece, page, to);
-                }
-                fence(Ordering::SeqCst);
+                self.copy_some(piece, gpa, pages, alloc_frame)?;
                 flush_tlb();
-                self.cow_faults += 1;
                 Ok(true)
             }
         }
+    }
+
+    /// Copies a whole piece. `gpa` lies in it.
+    fn copy_piece(
+        &mut self,
+        piece: usize,
+        gpa: u64,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+        flush_tlb: impl FnMut(),
+    ) -> Result<bool, String> {
+        let to = alloc_frame().ok_or_else(|| String::from(NO_MEMORY))?;
+        self.copy_frames += 1;
+        let table = self.mem_table.clone();
+        for page in 0..PAGES {
+            copy_page(&table, piece, page, to + page as u64 * PAGE_4K)?;
+        }
+        if let Some(small) = self.small.as_mut() {
+            small.joined(piece, |page| table.page_hpa(piece, page));
+        }
+        self.commit_cow_frame(gpa, to, flush_tlb)
+    }
+
+    /// Copies pages of a piece that are not private yet. `gpa` lies in this piece. Without enough memory
+    /// nothing changes. The caller flushes the TLB.
+    fn copy_some(
+        &mut self,
+        piece: usize,
+        gpa: u64,
+        pages: impl ExactSizeIterator<Item = usize>,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), String> {
+        const NO_TABLE: &str = "internal NPT error: no table of the copies";
+        let start = gpa & !(PAGE_2M - 1);
+        let table = self.mem_table.clone();
+        let mut pool = Vec::new();
+        // The steps that can fail come first.
+        let pd = self.ensure_pd_pa(start, &mut pool)?;
+        self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, &mut pool)?;
+        let mut took_frame = false;
+        let counted = || alloc_frame().inspect(|_| took_frame = true);
+        let has_place = self.small.as_mut().ok_or(NO_TABLE)?.reserve(pages.len(), counted);
+        self.copy_frames += u64::from(took_frame);
+        if !has_place || !(table.is_split(piece) || table.split_chunk(piece)) {
+            return Err(String::from(NO_MEMORY));
+        }
+        for page in pages {
+            let to = self.small.as_mut().ok_or(NO_TABLE)?.take(piece, page).ok_or_else(|| String::from(NO_MEMORY))?;
+            copy_page(&table, piece, page, to)?;
+            let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+            self.install_4k_leaf(start + page as u64 * PAGE_4K, entry, &mut pool)?;
+            table.set_page_hpa(piece, page, to);
+        }
+        fence(Ordering::SeqCst);
+        self.cow_faults += 1;
+        Ok(())
+    }
+
+    /// The place of a piece in the memory of the guest.
+    fn piece_gpa(&self, piece: usize) -> u64 {
+        let low = (self.ram.low_bytes() / PAGE_2M) as usize;
+        if piece < low { piece as u64 * PAGE_2M } else { HIGH_RAM_GPA_BASE + (piece - low) as u64 * PAGE_2M }
+    }
+
+    /// Copies pages before the first step of the guest, see [`cranos_runtime::page_copies::StartPages`].
+    /// Without enough memory the rest stays shared, and the container copies it at its first write.
+    pub fn copy_before_start(&mut self, known: &PageSet, mut alloc_frame: impl FnMut() -> Option<u64>) {
+        for (piece, pages) in known.pieces() {
+            let gpa = self.piece_gpa(piece);
+            if self.small.is_none() || !self.is_cow_gpa(gpa) {
+                continue;
+            }
+            let done = if pages.len() > PageCopies::MANY {
+                self.copy_piece(piece, gpa, &mut alloc_frame, || {}).map(|_| ())
+            } else {
+                self.copy_some(piece, gpa, pages.into_iter(), &mut alloc_frame)
+            };
+            if done.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The private pages that the processor of the guest changed. CranOS alone writes the other ones, for
+    /// example with the data of a disk. The processor marks a whole piece only once, so all its pages count.
+    pub fn changed_pages(&self) -> PageSet {
+        let mut changed = PageSet::default();
+        let Some(small) = &self.small else { return changed };
+        let (parts, whole) = small.private();
+        let entry = |table: u64, at: usize| {
+            // SAFETY: the page lives as long as `self`. The processor of the guest can write into it.
+            self.pages.get(&table).map_or(0, |table| unsafe { core::ptr::read_volatile(&table.0[at]) })
+        };
+        let in_directory = |piece: usize| {
+            let gpa = self.piece_gpa(piece);
+            self.lookup_pd_pa(gpa).map_or(0, |pd| entry(pd, ((gpa >> 21) & 511) as usize))
+        };
+        for (piece, pages) in parts.pieces() {
+            let table = in_directory(piece) & NPT_ADDR_MASK;
+            for page in pages.into_iter().filter(|&page| entry(table, page) & NPT_DIRTY != 0) {
+                changed.insert(piece, page);
+            }
+        }
+        for &piece in whole.iter().filter(|&&piece| in_directory(piece) & NPT_DIRTY != 0) {
+            changed.insert_piece(piece);
+        }
+        changed
     }
 
     /// Installs an already-copied private 2 MiB frame `dst_hpa` for the CoW chunk containing

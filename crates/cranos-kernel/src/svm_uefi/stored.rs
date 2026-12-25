@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
+use cranos_runtime::page_copies::PageSet;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
 use cranos_runtime::win_snapshot::{
@@ -49,6 +50,8 @@ pub(super) struct StoredGuest {
     agent: Option<LocalTcpServer>,
     /// Windows had ended the work after its start.
     quiet: bool,
+    /// What its containers changed after their start.
+    start_pages: SpinMutex<StartPages>,
     /// The copy is on the disk, or its save had its turn.
     saved: AtomicBool,
     starts: AtomicU64,
@@ -279,6 +282,7 @@ pub(super) fn keep(
         network_card: exec.pci.has_network_card(),
         agent: guest.agent,
         quiet,
+        start_pages: SpinMutex::default(),
         saved: AtomicBool::new(false),
         starts: AtomicU64::new(0),
     });
@@ -316,11 +320,20 @@ impl StoredGuest {
         self.manifest.bochs_fb_gpa
     }
 
-    /// The memory of a new container. It holds the pieces of the copy without the right to write. Nobody stores
-    /// a container again, so it can copy small groups of pages.
-    pub(super) fn memory(&self) -> Result<NptTable, String> {
+    /// The memory of a new container. It holds the pieces of the copy without the right to write, and own copies
+    /// of the pages that the containers before it changed. Nobody stores a container again, so it can copy small
+    /// groups of pages.
+    pub(super) fn memory(&self, vm_id: SparseVmId) -> Result<NptTable, String> {
         let bytes = (self.manifest.source.mem_mib as usize) << 20;
-        NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram).map(NptTable::with_small_copies)
+        let mut table = NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram)?.with_small_copies();
+        let known = self.start_pages.lock().known();
+        table.copy_before_start(&known, || mem::alloc_sparse_guest_frame(vm_id));
+        Ok(table)
+    }
+
+    /// A container changed these pages after its start.
+    pub(super) fn learn(&self, changed: PageSet) {
+        self.start_pages.lock().learn(changed);
     }
 
     /// # Safety
@@ -491,6 +504,8 @@ pub fn status_json(with_hash: bool) -> String {
         out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
         out.insert(String::from("quiet"), serde_json::json!(copy.quiet));
         out.insert(String::from("disk"), serde_json::json!(disk::state()));
+        let pages = copy.start_pages.lock().known().count();
+        out.insert(String::from("start_pages"), serde_json::json!(pages));
         out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
         if with_hash {
             let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();

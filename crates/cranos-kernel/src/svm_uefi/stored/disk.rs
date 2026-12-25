@@ -211,6 +211,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
         agent: record.agent,
         // No other copy goes to the disk.
         quiet: true,
+        start_pages: SpinMutex::default(),
         saved: AtomicBool::new(true),
         starts: AtomicU64::new(0),
     })

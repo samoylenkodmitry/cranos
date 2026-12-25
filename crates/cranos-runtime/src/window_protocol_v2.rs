@@ -692,6 +692,8 @@ pub struct MappedSurfaceV2 {
     pub local_win_id: u32,
     pub parent_host_id: Option<HostWindowId>,
     pub launch_id: u32,
+    /// The window came back with its guest, and the person opened another program of the guest.
+    pub is_behind: bool,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
     pub has_frame: bool,
@@ -803,6 +805,8 @@ pub struct WindowSurfaceTableV2 {
     /// Number of the last size request. All windows share the numbers, so a picture cannot answer
     /// the request of another window.
     size_request: u32,
+    /// See [`Self::comes_first`].
+    first: Option<u32>,
     pub dropped_events: u64,
     pub rejected_presents: u64,
 }
@@ -817,9 +821,17 @@ impl WindowSurfaceTableV2 {
             poll_queue: VecDeque::new(),
             // The numbers wrap around during the first long drag, so each test passes this place.
             size_request: u32::MAX - 8,
+            first: None,
             dropped_events: 0,
             rejected_presents: 0,
         }
+    }
+
+    /// The guest continues from its memory, because the person opened the program of this launch. The guest
+    /// shows all its windows again before its next poll, in their old order. Those of the other programs
+    /// are behind.
+    pub fn comes_first(&mut self, launch: u32) {
+        self.first = Some(launch);
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -896,6 +908,7 @@ impl WindowSurfaceTableV2 {
                     local_win_id: meta.local_win_id,
                     parent_host_id,
                     launch_id: meta.launch_id,
+                    is_behind: self.first.is_some_and(|first| first != meta.launch_id),
                     kind: meta.decoded_kind(),
                     modal_scope,
                     has_frame: (meta.flags & META_FLAG_HAS_FRAME) != 0,
@@ -1247,6 +1260,9 @@ impl WindowSurfaceTableV2 {
 
     /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).
     pub fn poll_event(&mut self) -> PollEventV2 {
+        if !self.windows.is_empty() {
+            self.first = None;
+        }
         self.poll_queue.pop_front().unwrap_or(PollEventV2::EMPTY)
     }
 

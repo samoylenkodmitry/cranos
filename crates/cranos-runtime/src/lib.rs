@@ -160,6 +160,8 @@ pub mod text_edit;
 pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
+#[forbid(unsafe_code)]
+pub mod toolchain_bootstrap;
 pub mod touchpad;
 pub mod unix_clock;
 pub mod unsaved_files;

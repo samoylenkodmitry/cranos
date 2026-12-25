@@ -2540,6 +2540,36 @@ impl NetStack {
                 Err(error) => ("422 Unprocessable Entity", serde_json::json!({"error":error}).to_string()),
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "GET" && path_base == "/build/bootstrap/status" {
+            let body = crate::toolchain_bootstrap::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if matches!(
+            (method, path_base),
+            (
+                "POST",
+                "/build/bootstrap/verify"
+                    | "/build/bootstrap/promote"
+                    | "/build/bootstrap/rollback"
+            )
+        ) {
+            let result = match path_base {
+                "/build/bootstrap/verify" => crate::toolchain_bootstrap::verify_json(body_part),
+                "/build/bootstrap/promote" => crate::toolchain_bootstrap::promote_json(body_part),
+                _ => crate::toolchain_bootstrap::rollback_json(body_part),
+            };
+            match result {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err((code, body)) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        dev_http_status(code),
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "GET" && path_base == "/models" {
             let models = crate::ext4::discover_models();
             let mut body = format!(

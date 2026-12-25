@@ -152,6 +152,7 @@ mod sandbox;
 mod search_index;
 mod secret_vault_policy;
 mod serial;
+mod service_supervisor;
 mod shader_pack_store;
 mod smp;
 mod smp_selftest;

@@ -12,6 +12,7 @@ pub mod bar1_console;
 pub mod battery;
 pub mod brightness;
 pub mod block_volume;
+pub mod boot_budget;
 pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;

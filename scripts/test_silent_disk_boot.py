@@ -9,6 +9,9 @@ goes on.
 order: the same with the silent disk in front of the disk with the programs. The volumes got other names
 than before, so CranOS changes nothing until the next power-on.
 never: the disk is silent from the power-on and stays so. The files are readable and an eject works.
+setup: the controller of the second disk refuses the queues of CranOS, so the disk does not start. A Linux
+sleeps there. CranOS cannot see it, so it changes nothing on all disks and names the place of the disk.
+sectors: the same with a disk whose sectors are too large for CranOS.
 
 QEMU stands still when CranOS resets the controller of a silent disk. This comes about 30 s after the
 first lost command, so each case ends its silence or its checks before. The host needs KVM with nested
@@ -16,6 +19,7 @@ AMD SVM.
 """
 import argparse
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -25,6 +29,7 @@ from fault_disk import FaultDisk
 from linux_guest import start_entry, surfaces
 from test_pooled_vfs_boot import wait_present
 from test_shared_partition_boot import FOLDER, LABELS, VOLUME, Test, build
+from test_sleeping_linux_boot import write_swap
 from test_uefi_vm_boot import build_ext4_with_files
 
 SILENCE = 10
@@ -34,6 +39,8 @@ READY = 8
 PAUSE_MS = 500
 LAUNCH = "[storage-service] launching"
 UNKNOWN = "gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers."
+NOT_STARTED = (r"The disk at PCI [0-9a-f]{2}:[0-9a-f]{2}\.\d did not start, and a Linux can sleep there\. "
+               r"CranOS only reads the disks\. Restart the computer or remove the disk\.")
 
 
 class Silent(Test):
@@ -161,11 +168,27 @@ def never(test, disk):
     test.check(test.took("the eject", 5, test.eject).get("ok"), "no eject with a silent disk")
 
 
+def not_started(device):
+    def case(test, disk):
+        write_swap(test.tmp / "second.img", 0, b"S1SUSPEND")
+        test.stores = False
+        test.boot(volumes=[disk.uri], volume_device=device)
+        test.service()
+        test.check(re.search(NOT_STARTED, test.text()), "no message")
+        test.check("Linux is asleep" not in test.text(), "CranOS says that a Linux sleeps")
+        test.check("error" in test.vfs("write", "note"), "CranOS writes, and a Linux sleeps on the other disk")
+        test.check(test.vfs("stat", "cranos").get("ok"), "the first disk is not readable")
+        test.start(FOLDER, works=False)
+        test.check(re.search(rf"'{FOLDER}' failed: .*did not start", test.text()), "the program names no reason")
+    return case
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel"):
         parser.add_argument("--" + option, required=True, type=Path)
-    cases = {"known": known, "start": start, "order": order, "never": never}
+    cases = {"known": known, "start": start, "order": order, "never": never,
+             "setup": not_started("nvme,mqes=1"), "sectors": not_started("nvme,logical_block_size=8192")}
     parser.add_argument("--case", choices=cases, help="run only one case")
     parser.add_argument("--old-storage", type=Path, help="an earlier STORAGE.CPO. It opens no volume after its start")
     parser.add_argument("--capture", type=Path)

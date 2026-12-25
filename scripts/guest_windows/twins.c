@@ -23,6 +23,9 @@
  * on its output. A shortcut looks like ^c and a dead key like [dead_acute]. Escape clears the text.
  * A click looks like [click] or [ctrl+shift+click] and a turn of the wheel like [ctrl+wheel].
  *
+ * With the argument "colors" the program opens one window. Each key gives it the next of three colors. The
+ * key T gives it the color before, 1.5 s later. The title stays the same.
+ *
  * With the argument "keep" this window stays open after a close request, like a program that asks
  * about unsaved work. Only the key Q ends it. After the key H it hangs. After the key J it answers
  * the desktop once more and then hangs at the next question. The key C crashes the program. The key W
@@ -65,7 +68,7 @@ static struct xdg_wm_dialog_v1 *dialogs;
 static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
-static int own_bar, slow, keep, late, fills, tiny, strip, pointer_x, pointer_y;
+static int own_bar, slow, keep, late, fills, tiny, strip, colors, pointer_x, pointer_y;
 static struct xkb_context *typing;
 static struct xkb_state *letters;
 static char text[80];
@@ -353,6 +356,15 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
         wl_surface_commit(keyboard_twin->surface);
         return;
     }
+    if (colors) {
+        static uint32_t now, all[TWINS] = {0xff2f6fdeu, 0xff2e9e6bu, 0xffb0662eu};
+        if (code == KEY_T)
+            usleep(1500000);
+        now += code == KEY_T ? TWINS - 1 : 1;
+        keyboard_twin->color = all[now % TWINS];
+        draw(keyboard_twin);
+        return;
+    }
     keyboard_twin->keys++;
     show_counts(keyboard_twin);
 }
@@ -461,6 +473,7 @@ int main(int argc, char **argv) {
     slow = argc > 1 && !strcmp(argv[1], "slow");
     typing = argc > 1 && !strcmp(argv[1], "typing") ? xkb_context_new(XKB_CONTEXT_NO_FLAGS) : NULL;
     keep = argc > 1 && !strcmp(argv[1], "keep");
+    colors = argc > 1 && !strcmp(argv[1], "colors");
     if (!display)
         return 1;
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
@@ -470,7 +483,7 @@ int main(int argc, char **argv) {
     xdg_wm_base_add_listener(shell, &shell_listener, NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
-    for (int i = 0; i < (own_bar || slow || typing || keep ? 1 : TWINS); i++)
+    for (int i = 0; i < (own_bar || slow || typing || keep || colors ? 1 : TWINS); i++)
         open_window(&twins[i], NULL);
     while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)

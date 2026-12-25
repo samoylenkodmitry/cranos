@@ -37,7 +37,8 @@ from linux_guest import surfaces
 
 MIB = 1 << 20
 FILES = 2000
-SLOW_SECONDS = 2
+# The last save of 2000 files needs about 30 flushes on a slow disk, so this is some seconds in all.
+SLOW_FLUSH = 0.25
 # The script writes files without the start of another program, so the guest does nothing else.
 MAKE = """#!/bin/bash
 cd "$HOME" || exit 1
@@ -222,7 +223,7 @@ def shared(run):
 def slow(run):
     must(vfs(run.d, "read", "/vol0/homes/writer/state"))
     surface = start_entry(run.d, 0, saved=True)
-    run.disk.slow = {"flush": SLOW_SECONDS}
+    run.disk.slow = {"flush": SLOW_FLUSH}
     wait("end of the program", 90, lambda: not run.is_open(surface))
     faults = [] if "Writer" in run.saving() else ["CranOS does not say that the program still saves"]
     began = time.monotonic()
@@ -232,8 +233,10 @@ def slow(run):
         faults.append("the new start waited for the last save")
     wait("end of the program", 90, lambda: not run.is_open(again))
     # CranOS stops the service before a restart in the same way.
+    began = time.monotonic()
     run.d.client.post_json("/storage/service/stop", {}, timeout=60)
     wait("end of the storage service", 60, lambda: run.d.get("/storage/service")["state"] == "stopped")
+    print(f"  the stop waited {time.monotonic() - began:.2f} s for the disk", flush=True)
     run.disk.slow = {}
     for kind, home in run.copies("writer"):
         faults += [f"the disk {kind}: {fault}" for fault in faults_in(home / "run3", FILES)]

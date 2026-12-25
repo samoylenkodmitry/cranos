@@ -31,6 +31,7 @@ mod last_save;
 mod live_window;
 mod keyboard;
 mod local_time;
+mod compiler_differential;
 mod compose_rt;
 mod container_mount_policy;
 mod core_tls;

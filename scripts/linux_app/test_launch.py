@@ -2632,8 +2632,9 @@ class CranosInitParityTests(unittest.TestCase):
                     self.assertEqual((rc, (root / "order").read_text().split()), (0, expected), errors)
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
-                                 extra_env: dict[str, str] | None = None, others: tuple[str, ...] = ()):
-        """`others` are the processes outside the groups of the clients."""
+                                 extra_env: dict[str, str] | None = None, others: tuple = ()):
+        """`others` are the processes outside the groups of the clients: (name, parent, start). They have the
+        numbers from 700. Their start is in hundredths of a second after the start of Linux."""
         server = f"#!{sys.executable}\n" + """
 import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -2653,9 +2654,11 @@ sys.exit(4)
         for name, text in clients.items():
             (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n", encoding="utf-8")
             (root / f"apps/{name}.sh").chmod(0o755)
-        for number, name in enumerate(others, 700):
+        for number, (name, parent, start) in enumerate(others, 700):
             (root / f"proc/{number}").mkdir(parents=True)
-            (root / f"proc/{number}/stat").write_text(f"{number} ({name}) S 1 {number} {number} 0 -1\n", encoding="utf-8")
+            (root / f"proc/{number}/stat").write_text(
+                f"{number} ({name}) S {parent} {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
+        (root / "uptime").write_text("5000.08 1.00\n", encoding="utf-8")
 
         first_name = next(iter(clients))
         env = {
@@ -2677,6 +2680,7 @@ sys.exit(4)
                 .replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
+                .replace("/proc/uptime", f"{td}/uptime")
                 # The first list of processes is the one of any_program_runs().
                 .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
                 .replace("/run/cranos-vfs-changes", f"{td}/vfs-changes")
@@ -2746,11 +2750,14 @@ sys.exit(4)
         # it about the windows.
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
+        later = 10 ** 15
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
-            ("crash", crashed, ("editor",), f"{empty} exit 134"),
-            ("clean end", [0, ["bye"]], ("dbus-daemon", "cranos_notify"), empty),
-            ("the program outlives its start script", stays, ("editor",), empty),
+            ("crash", crashed, (("editor", 1, later),), f"{empty} exit 134"),
+            ("clean end", [0, ["bye"]], (("dbus-daemon", 1, later), ("cranos_notify", 1, later)), empty),
+            ("a service of launch.sh", [0, ["bye"]], (("sound", 1, 1),), empty),
+            ("a service of the message bus", [0, ["bye"]], (("dbus-daemon", 1, 1), ("settings", 700, later)), empty),
+            ("the program outlives its start script", stays, (("sound", 1, 1), ("editor", 1, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),

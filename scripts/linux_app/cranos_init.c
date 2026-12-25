@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
@@ -1217,6 +1218,51 @@ static void record_reaped_child(
     }
 }
 
+struct guest_process {
+    char name[32];
+    char state;
+    int parent, group;
+    unsigned long long start; /* In ticks since the start of this Linux. */
+};
+
+static int read_process(const char *proc_dir, const char *number, struct guest_process *p) {
+    char path[640], line[512];
+    struct stat owner;
+    snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, number);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = fstat(fd, &owner) == 0 ? read(fd, line, sizeof(line) - 1) : -1;
+    close(fd);
+    line[n > 0 ? n : 0] = '\0';
+    char *name = strchr(line, '('), *rest = strrchr(line, ')');
+    p->start = ULLONG_MAX;
+    if (!name || !rest ||
+        sscanf(rest + 1, " %c %d %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &p->state,
+               &p->parent, &p->group, &p->start) < 3) {
+        return -1;
+    }
+    *rest = '\0';
+    snprintf(p->name, sizeof(p->name), "%s", name + 1);
+    return owner.st_uid == geteuid();
+}
+
+/* launch.sh has started its services before this moment, and every program starts later. */
+static unsigned long long session_began;
+
+static void note_session_begin(void) {
+#ifdef CLOCK_BOOTTIME
+    const clockid_t clock = CLOCK_BOOTTIME;
+#else
+    const clockid_t clock = CLOCK_MONOTONIC;
+#endif
+    struct timespec now = {0, 0};
+    unsigned long long ticks = (unsigned long long)sysconf(_SC_CLK_TCK);
+    if (clock_gettime(clock, &now) == 0) {
+        session_began =
+            (unsigned long long)now.tv_sec * ticks + (unsigned long long)now.tv_nsec * ticks / 1000000000ULL;
+    }
+}
+
 /* See any_program_runs() in session.sh. */
 static int any_program_runs(const char *proc_dir) {
     static const char *const services[] = {
@@ -1228,24 +1274,15 @@ static int any_program_runs(const char *proc_dir) {
     int found = 0;
     struct dirent *entry;
     while (!found && (entry = readdir(proc))) {
-        if (!isdigit((unsigned char)entry->d_name[0])) continue;
-        char path[640], line[512];
-        struct stat owner;
-        snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, entry->d_name);
-        if (stat(path, &owner) != 0 || owner.st_uid != geteuid()) continue;
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        ssize_t n = read(fd, line, sizeof(line) - 1);
-        close(fd);
-        line[n > 0 ? n : 0] = '\0';
-        const char *name = strchr(line, '('), *rest = strrchr(line, ')');
-        char state;
-        int group;
-        if (!name || !rest || sscanf(rest + 1, " %c %*d %d", &state, &group) != 2) continue;
-        found = state != 'Z' && group != (int)getpgrp();
+        struct guest_process process, parent;
+        if (!isdigit((unsigned char)entry->d_name[0]) || read_process(proc_dir, entry->d_name, &process) <= 0) continue;
+        found = process.state != 'Z' && process.group != (int)getpgrp() && process.start > session_began;
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
-            found = strncmp(name + 1, services[i], strlen(services[i])) != 0;
+            found = strncmp(process.name, services[i], strlen(services[i])) != 0;
         }
+        char number[16];
+        snprintf(number, sizeof(number), "%d", process.parent);
+        found = found && (read_process(proc_dir, number, &parent) < 0 || strncmp(parent.name, "dbus-", 5) != 0);
     }
     closedir(proc);
     return found;
@@ -1392,6 +1429,7 @@ static int run_session_supervisor(
 }
 
 static int prepare_session_process(const struct cranos_init_cfg *cfg) {
+    note_session_begin();
     if (drop_to_unprivileged(cfg) != 0) return -1;
     if (!env_nonempty("XDG_DATA_DIRS")) {
         setenv("XDG_DATA_DIRS", "/usr/share:/usr/local/share", 1);

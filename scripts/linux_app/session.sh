@@ -17,21 +17,33 @@ rm -f /tmp/cranos-programs /tmp/cranos-no-window
 own_group=
 read -r _ _ _ _ own_group _ 2>/dev/null </proc/$$/stat || true
 
+# The time since the start of this Linux in hundredths of a second, as in /proc/<number>/stat. launch.sh has
+# started its services before this moment, and every program starts later.
+session_began=0
+if read -r session_began _ </proc/uptime; then session_began=$((10#${session_began/./})); fi 2>/dev/null
+
 # True while a process does the work of a program. A start script can end before its program, and a
-# program can leave its process group. The display processes have the group of this script. Services
-# of the desktop stay after the program that started them, also the one for messages.
+# program can leave its process group. The display processes have the group of this script. A service of
+# launch.sh is older than this session. The message bus is the parent of the services that it starts. The
+# other names belong to services that a program starts itself. They stay after this program.
 any_program_runs() {
-    local stat line fields name
+    local stat line fields pid name names=() found=()
     for stat in /proc/[0-9]*/stat; do
-        [[ -O $stat ]] && read -r line <"$stat" || continue
+        read -r line <"$stat" || continue
         fields=(${line##*) })
-        [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
-        name=${line#*(}
-        case ${name%)*} in
+        pid=${line%% *} name=${line#*(}
+        names[pid]=${name%)*}
+        [[ -O $stat && ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
+        (( ${fields[19]:-session_began + 1} > session_began )) || continue
+        found+=("$pid ${fields[1]}")
+    done 2>/dev/null
+    for line in ${found[@]+"${found[@]}"}; do
+        [[ ${names[${line#* }]:-} != dbus-* ]] || continue
+        case ${names[${line% *}]} in
             cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
             *) return 0 ;;
         esac
-    done 2>/dev/null
+    done
     return 1
 }
 

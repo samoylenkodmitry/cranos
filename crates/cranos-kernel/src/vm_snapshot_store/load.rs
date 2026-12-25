@@ -127,7 +127,7 @@ impl Load {
                 let places = store.translate_slices(place, len as usize).ok_or(Fault::Read)?;
                 chunks.push(ChunkPlaces { places, sha256: desc.sha256 });
             }
-            Ok(ChunkReader::new(store.disk, &chunks)?)
+            Ok(ChunkReader::new(store.disk, &chunks, None)?)
         })??;
         self.parts = Some((header, chunks));
         Ok(())

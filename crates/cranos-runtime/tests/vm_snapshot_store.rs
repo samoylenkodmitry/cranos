@@ -81,6 +81,8 @@ struct Disk {
     read_bytes: usize,
     /// The disk gives no answer now.
     silent: bool,
+    /// Some bytes near the start of each write of a part of a chunk. The head of a copy has its key there.
+    heads: Vec<Vec<u8>>,
     now: u64,
     /// Simulated storage-service state for `/cranos/snapshots.img` auto-creation tests.
     svc_enabled: bool,
@@ -132,6 +134,7 @@ static DISK: Mutex<Disk> = Mutex::new(Disk {
     most: 0,
     read_bytes: 0,
     silent: false,
+    heads: Vec::new(),
     now: 0,
     svc_enabled: false,
     svc_running: false,
@@ -579,6 +582,9 @@ mod nvme {
                 }
                 Some(Some(parts)) => {
                     for (at, data) in parts {
+                        if data.len() > 4096 {
+                            self.heads.push(data[70..102].to_vec());
+                        }
                         self.data[at as usize..at as usize + data.len()].copy_from_slice(&data);
                         self.unflushed.push((at, data));
                     }
@@ -671,6 +677,32 @@ mod read_later {
 mod prepare {
     pub fn is_running() -> bool {
         false
+    }
+}
+
+/// The key of a computer.
+mod store_key {
+    use cranos_runtime::sealed::{Key, MainKey, Save, Sealed, Wrong};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    pub static COMPUTER: AtomicU8 = AtomicU8::new(1);
+    static RANDOM: AtomicU64 = AtomicU64::new(1);
+
+    fn main_key() -> MainKey {
+        let id = COMPUTER.load(Ordering::Relaxed);
+        MainKey { id: [id; 16], key: Key::take(&mut [id; 32]) }
+    }
+    fn random(out: &mut [u8]) -> Result<(), &'static str> {
+        for part in out.chunks_mut(8) {
+            let number = RANDOM.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            part.copy_from_slice(&number.to_le_bytes()[..part.len()]);
+        }
+        Ok(())
+    }
+    pub fn new_save() -> Result<Save, &'static str> {
+        Save::new(&main_key(), &random)
+    }
+    pub fn open(name: &str, head: &[u8]) -> Result<Sealed, Wrong> {
+        Sealed::open(name, &main_key(), head)
     }
 }
 
@@ -875,6 +907,8 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     smp::FREE_CORE.store(false, Ordering::Relaxed);
     disk.removed.clear();
     disk.cached.clear();
+    disk.heads.clear();
+    store_key::COMPUTER.store(1, Ordering::Relaxed);
     disk.svc_enabled = false;
     disk.svc_running = false;
     disk.svc_rw = false;
@@ -2192,4 +2226,249 @@ fn first_launch_never_waits_for_an_empty_store_to_be_created() {
     assert!(opening.as_mut().poll(&mut cx).is_ready());
     while pass() {}
     assert_eq!(load(cranos_runtime::linux_base::KEY), Some(3));
+}
+
+const SYSTEM: &str = "base:@other";
+
+/// A started system: a chunk that LZ4 cannot pack, a chunk with much empty memory, and a chunk from many
+/// places in the RAM.
+struct System(u8);
+
+impl System {
+    fn wanted(&self, number: usize) -> Vec<u8> {
+        let mut chunk = memory(if number == 1 { SPARSE } else { self.0 }).to_vec();
+        chunk[1] = number as u8;
+        chunk
+    }
+}
+
+impl vm_snapshot_store::pack::Memory for System {
+    fn chunks(&self) -> usize {
+        3
+    }
+    fn chunk(&self, number: usize) -> Option<&[u8]> {
+        static ALL: Mutex<Vec<(u8, usize, &[u8])>> = Mutex::new(Vec::new());
+        let mut all = ALL.lock().unwrap();
+        if number == 2 {
+            return None;
+        }
+        if let Some((.., chunk)) = all.iter().find(|(fill, n, _)| (*fill, *n) == (self.0, number)) {
+            return Some(chunk);
+        }
+        all.push((self.0, number, self.wanted(number).leak()));
+        all.last().map(|(.., chunk)| *chunk)
+    }
+    fn collect(&self, number: usize) -> Vec<u8> {
+        self.wanted(number)
+    }
+}
+
+fn start_system(fill: u8) {
+    let about = vec![fill; 6000];
+    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6 });
+}
+
+fn save_system(fill: u8) -> bool {
+    start_system(fill);
+    while pass() {}
+    save::is_saved(SYSTEM)
+}
+
+/// Loads the system and compares each byte.
+fn load_system() -> Result<u8, vm_snapshot_store::system::Missing> {
+    let loaded = wait(vm_snapshot_store::system::load(
+        SYSTEM,
+        async |about, bytes| {
+            assert_eq!((about.len(), bytes), (6000, 3 * 2 * MIB));
+            Ok(())
+        },
+        || false,
+    ))?;
+    let fill = loaded.about[0];
+    assert!(loaded.about.iter().all(|byte| *byte == fill));
+    assert_eq!(loaded.frames.len(), 3);
+    for (number, frame) in loaded.frames.iter().enumerate() {
+        let chunk = unsafe { std::slice::from_raw_parts(*frame as *const u8, 2 * MIB) };
+        assert!(chunk == System(fill).wanted(number), "chunk {number} of the system {fill} is wrong");
+    }
+    mem::release_all_sparse_guest_frames(loaded.owner);
+    Ok(fill)
+}
+
+/// How often the first bytes of the memory stand on the disk.
+fn readable(fill: u8) -> usize {
+    let parts = [&memory(fill)[64..80], &memory(SPARSE)[64..80], &[fill; 16][..]];
+    parts.iter().map(|part| disk().data.windows(16).step_by(16).filter(|at| at == part).count()).sum()
+}
+
+use vm_snapshot_store::system::Missing;
+
+#[test]
+fn a_started_system_comes_back_after_a_power_off() {
+    let _lock = boot();
+    save("mine", 9).unwrap();
+    assert_eq!(load_system(), Err(Missing::NoCopy));
+    assert!(save_system(5));
+    power_cut(|_, _| false);
+    assert_eq!(load_system(), Ok(5));
+    assert_eq!(readable(5), 0, "the memory is readable on the disk");
+    assert!(readable(9) > 0, "the test does not find open memory");
+    // A newer copy replaces the older one.
+    assert!(save_system(2));
+    power_cut(|_, _| false);
+    assert_eq!((load_system(), load("mine")), (Ok(2), Some(9)));
+    let system = entries().into_iter().find(|entry| entry.app_key == SYSTEM).unwrap();
+    assert!(system.byte_len < 5 * MIB as u64, "the empty memory takes {} bytes", system.byte_len);
+}
+
+#[test]
+fn a_copy_of_another_computer_or_a_damaged_one_never_starts() {
+    let _lock = boot();
+    assert!(save_system(1));
+    store_key::COMPUTER.store(2, Ordering::Relaxed);
+    assert!(matches!(load_system(), Err(Missing::Useless(_))));
+    store_key::COMPUTER.store(1, Ordering::Relaxed);
+    let place = START + entries()[0].offset;
+    let (head, end) = (8192, entries()[0].byte_len);
+    // The key, the list, and a byte in each chunk.
+    for at in [60, 200, head + 5000, head + 2 * MIB as u64 + 9, end - 4096] {
+        disk().data[(place + at) as usize] ^= 1;
+        assert!(matches!(load_system(), Err(Missing::Useless(_))), "byte {at}");
+        disk().data[(place + at) as usize] ^= 1;
+    }
+    assert_eq!(load_system(), Ok(1));
+    assert_eq!(mem::RAM.lock().unwrap().owned.values().map(Vec::len).sum::<usize>(), 0, "a load keeps frames");
+}
+
+#[test]
+fn a_copy_for_another_state_reads_no_memory() {
+    let _lock = boot();
+    assert!(save_system(1));
+    disk().read_bytes = 0;
+    let loaded = wait(vm_snapshot_store::system::load(SYSTEM, async |_, _| Err(Missing::Unfit), || true));
+    assert_eq!(loaded.err(), Some(Missing::Unfit));
+    assert_eq!(disk().read_bytes, 0);
+}
+
+#[test]
+fn a_power_cut_leaves_a_whole_system_or_none() {
+    let mut results = std::collections::BTreeSet::new();
+    let mut passes = 0;
+    loop {
+        for order in 0..3 {
+            let _lock = boot();
+            save("mine", 9).unwrap();
+            assert!(save_system(1));
+            start_system(2);
+            let ended = (0..passes).any(|_| !pass());
+            power_cut(|i, count| match order {
+                0 => true,
+                1 => i + 1 == count,
+                _ => i % 2 == 0,
+            });
+            let loaded = load_system();
+            assert!(matches!(loaded, Ok(1 | 2) | Err(Missing::NoCopy)), "{passes} {order}: {loaded:?}");
+            assert_eq!(load("mine"), Some(9), "{passes} {order}");
+            results.insert(loaded.ok());
+            if ended && order == 2 {
+                assert_eq!(loaded, Ok(2));
+                assert_eq!(results.into_iter().collect::<Vec<_>>(), [None, Some(1), Some(2)]);
+                return;
+            }
+        }
+        passes += 1;
+    }
+}
+
+/// The memory is the same in all saves. So equal bytes on the disk mean that a key came twice.
+#[test]
+fn a_save_that_starts_again_never_uses_its_key_again() {
+    let _lock = boot();
+    let mut passes = 0;
+    loop {
+        start_system(1);
+        let ended = (0..passes).any(|_| !pass());
+        if passes % 2 == 0 {
+            save::cancel(SYSTEM);
+        } else {
+            power_cut(|i, _| i % 2 == 0);
+        }
+        start_system(1);
+        while pass() {}
+        assert_eq!(load_system(), Ok(1));
+        if ended {
+            break;
+        }
+        passes += 1;
+    }
+    let heads = std::mem::take(&mut disk().heads);
+    let different: std::collections::HashSet<_> = heads.iter().collect();
+    assert!(heads.len() > 9 * passes, "{} writes in {passes} rounds", heads.len());
+    assert_eq!(different.len(), heads.len(), "two saves have the same bytes on the disk");
+}
+
+#[test]
+fn a_person_takes_the_place_of_the_system_at_any_time() {
+    let mut passes = 0;
+    let mut results = std::collections::BTreeSet::new();
+    loop {
+        let _lock = boot();
+        assert!(save_system(1));
+        disk().read_ns = 3_000_000;
+        // The copy of a person needs the whole store.
+        let mut load = Box::pin(vm_snapshot_store::system::load(SYSTEM, async |_, _| Ok(()), || false));
+        let mut poll = || load.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        let mut early = (0..passes).any(|_| {
+            disk().now += 1_000_000;
+            poll().is_ready()
+        });
+        if !early {
+            start_large("mine", 9, 30);
+            loop {
+                let answer = poll();
+                if let std::task::Poll::Ready(answer) = answer {
+                    early = answer.is_ok();
+                    results.insert(early);
+                    if let Ok(loaded) = answer {
+                        let first = unsafe { std::slice::from_raw_parts(loaded.frames[0] as *const u8, 2 * MIB) };
+                        assert!(first == System(1).wanted(0));
+                        mem::release_all_sparse_guest_frames(loaded.owner);
+                    }
+                    break;
+                }
+                pass();
+            }
+        }
+        drop(load);
+        while pass() {}
+        assert_eq!(self::load("mine"), Some(9));
+        assert_eq!(disk().removed, [SYSTEM]);
+        if early {
+            break;
+        }
+        passes += 1;
+    }
+    assert!(results.contains(&false));
+}
+
+#[test]
+fn a_refused_system_leaves_no_block_on_the_disk() {
+    let _lock = boot();
+    save("mine", 9).unwrap();
+    assert!(save_system(1) && save_system(2));
+    start_system(3);
+    for _ in 0..9 {
+        pass();
+    }
+    vm_snapshot_store::wipe::set_rules(Rules::unknown().without_system(SYSTEM));
+    while pass() {}
+    assert_eq!(load_system(), Err(Missing::NoCopy));
+    let program = START + entries()[0].offset;
+    let end = program + entries()[0].byte_len;
+    let disk_now = disk().data.clone();
+    let others = (START + 2 * MIB as u64..START + CAPACITY as u64).filter(|at| !(program..end).contains(at));
+    assert_eq!(entries().len(), 1);
+    assert!(others.step_by(512).all(|at| disk_now[at as usize] == 0), "a block of the system is on the disk");
+    assert!(!save_system(4), "a refused system goes to the disk");
+    assert_eq!(load("mine"), Some(9));
 }

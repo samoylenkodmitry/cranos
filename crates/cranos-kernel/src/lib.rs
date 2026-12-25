@@ -38,6 +38,7 @@ mod cranpose_host;
 pub mod cranpose_services_host;
 mod cranscript;
 mod crash_log;
+mod ddc_bootstrap;
 #[cfg(feature = "desktop-demo")]
 mod demo_host;
 mod desktop;

@@ -626,6 +626,8 @@ fn cow_reject_json(r: CowReject) -> serde_json::Value {
 
 /// Returns live JSON telemetry for `GET /vm/uefi/status`.
 pub fn status_json() -> String {
+    // A guest that waits for its copy from the disk has no state of its own yet.
+    let running = is_running();
     let st = UEFI_STATUS.lock();
     let vbe = serde_json::json!({
         "enabled": st.vbe_enabled,
@@ -647,7 +649,7 @@ pub fn status_json() -> String {
         "cr4": format!("{:#x}", st.last_cr4),
     });
     let mut out = serde_json::json!({
-        "running": st.running,
+        "running": running || st.running,
         "firmware": st.firmware,
         "disk": st.disk,
         "mem_mib": st.mem_mib,

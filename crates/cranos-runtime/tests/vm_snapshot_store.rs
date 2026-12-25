@@ -1493,7 +1493,7 @@ fn a_deleted_copy_never_comes_back() {
         let running = (0..steps).all(|_| pass());
         // The program starts again with its home. The old memory must not continue later.
         assert!(forget("new"));
-        assert!(!pass(), "the job goes on after a delete");
+        assert!(save::busy().is_empty(), "the job goes on after a delete");
         assert_eq!(load("new"), None, "after {steps} steps");
         power_cut(|_, _| false);
         assert_eq!(load("new"), None, "after {steps} steps and a power cut");
@@ -2987,9 +2987,126 @@ fn a_password_closes_the_memory_of_a_program() {
     assert_eq!((load("mine"), load("sparse"), load("before")), (Some(9), Some(SPARSE), Some(7)));
     assert_eq!(load_system(), Ok(5));
     assert_eq!(load_all("mine").unwrap(), memory(9).repeat(3));
-    // The next close of the older program closes its memory. Its old blocks stay for now.
     save("before", 6).unwrap();
     assert_eq!((readable(6), load("before")), (0, Some(6)));
+}
+
+fn slot(key: &str) -> SnapshotStoreSlot {
+    entries().into_iter().find(|slot| slot.app_key == key).unwrap()
+}
+
+/// CranOS does all its work without a person. No free block has old memory after it.
+fn all_closed(at: &str) {
+    for turn in 0.. {
+        idle(1);
+        if !pass() && vm_snapshot_store::close::open_copies() == Some(0) && !vm_snapshot_store::wipe::is_due() {
+            break;
+        }
+        assert!(turn < 1000, "{at}: the work does not end");
+    }
+    disk().flush();
+    check_free_blocks_are_zero(at);
+}
+
+/// The drive has these programs from the time before the password. Each one has a different memory.
+const EARLY: [(&str, u8, usize); 3] = [("early", 7, 3), ("sparse", SPARSE, 1), ("later", 8, 1)];
+
+fn save_early() {
+    EARLY.iter().for_each(|&(key, fill, chunks)| save_large(key, fill, chunks).unwrap());
+}
+
+fn check_early(at: &str) {
+    for (key, fill, chunks) in EARLY {
+        assert_eq!(load_all(key).unwrap(), memory(fill).repeat(chunks), "{at}: {key}");
+    }
+}
+
+fn readable_early() -> usize {
+    EARLY.iter().map(|&(_, fill, _)| readable(fill)).sum()
+}
+
+#[test]
+fn the_first_password_also_closes_the_older_copies() {
+    use cranos_runtime::linux_base::KEY;
+    let _lock = boot();
+    save(KEY, 4).unwrap();
+    save_early();
+    prepare("prepared", 5).unwrap();
+    // Without a password nothing happens.
+    idle(20);
+    let before = disk().data.clone();
+    while pass() {}
+    assert!(disk().data == before && vm_snapshot_store::close::open_copies().is_none());
+    let order = entries();
+    store_key::change("", PASSWORD);
+    all_closed("the first password");
+    assert_eq!((readable_early(), readable(5)), (0, 0));
+    check_early("the first password");
+    let ages = |slots: &[SnapshotStoreSlot]| -> Vec<_> { slots.iter().map(|s| (s.app_key.clone(), s.generation)).collect() };
+    assert_eq!(ages(&entries()), ages(&order), "the work changes the age of a copy");
+    assert!(vm_snapshot_store::is_prepared("prepared") && !vm_snapshot_store::is_prepared("early"));
+    // The common Linux loads before the password.
+    assert!(readable(4) > 0);
+    start_computer();
+    assert_eq!(load(KEY), Some(4));
+    assert!(store_key::unlock(PASSWORD));
+    idle(20);
+    let now = disk().data.clone();
+    all_closed("the next start");
+    assert!(disk().data == now, "the next start does the work again");
+    check_early("the next start");
+}
+
+/// The main key of the programs lies open after a removal of the password. The next password has another key.
+#[test]
+fn a_new_password_also_closes_the_copies_with_a_key_that_lay_open() {
+    let _lock = boot();
+    store_key::change("", PASSWORD);
+    save_early();
+    store_key::change(PASSWORD, "");
+    save("open", 3).unwrap();
+    while pass() {}
+    let key = |name: &str| {
+        let at = START as usize + slot(name).offset as usize;
+        cranos_runtime::sealed::key_id(&disk().data[at..at + 4096])
+    };
+    let old = key("early");
+    assert!(old.is_some() && key("open").is_none());
+    store_key::change("", "tomorrow");
+    all_closed("the new password");
+    let new = key("early");
+    assert!(new.is_some() && new != old, "the copy still has the key that lay open");
+    assert!(EARLY.iter().all(|&(name, ..)| key(name) == new) && key("open") == new);
+    start_computer();
+    assert!(store_key::unlock("tomorrow"));
+    check_early("the new password");
+    assert_eq!((load("open"), readable(3)), (Some(3), 0));
+}
+
+#[test]
+fn a_power_cut_while_older_copies_close_loses_none() {
+    let lost: [(&str, fn(usize, usize) -> bool); 3] =
+        [("no write", |_, _| false), ("all writes", |_, _| true), ("the last write", |i, len| i + 1 == len)];
+    for (name, kept) in lost {
+        for steps in (1..).step_by(3) {
+            let _lock = boot();
+            save_early();
+            store_key::change("", PASSWORD);
+            let running = (0..steps).all(|_| pass());
+            let at = format!("{name} after {steps} steps");
+            power_cut(kept);
+            store_key::restart();
+            assert!(store_key::unlock(PASSWORD));
+            check_early(&at);
+            all_closed(&at);
+            assert_eq!(readable_early(), 0, "{at}");
+            check_early(&at);
+            if !running {
+                break;
+            }
+            assert!(steps < 1000, "the work does not end");
+        }
+    }
 }
 
 /// A program that starts with CranOS asks before the first answer of the disk.

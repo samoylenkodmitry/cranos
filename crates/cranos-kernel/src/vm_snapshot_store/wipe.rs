@@ -135,6 +135,11 @@ async fn clear_heads() -> Result<(), String> {
     let mut out = Output::open().await?;
     while let Some(at) = out.store(|store| store.left.last().copied())? {
         wait_for_loads().await;
+        // After a failed flush the disk can name a copy that the RAM does not know.
+        write_index(out.number).await.map_err(String::from)?;
+        if !out.store(|store| store.saved == store.changes)? {
+            continue;
+        }
         let head = (at, sealed::PREFIX as u64);
         // Another copy can have this place now.
         if out.store(|store| store.index.next_free(store.capacity, at, head.1) == Some(head))? {

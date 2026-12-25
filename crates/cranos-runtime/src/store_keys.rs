@@ -1,6 +1,9 @@
-//! The main keys of the saved memory on a computer with a password, and the file that keeps them.
+//! The main keys of the saved memory, and the file that keeps them on a computer with a password.
 //!
-//! Two random main keys close the keys of all copies, see [`crate::sealed`]. One is for the programs. The other
+//! Without a password the memory of the programs lies open. The firmware of the computer keeps the key of the
+//! started systems, see [`cranos_boot_info::board_key`]. The first password takes this key away.
+//!
+//! With a password two random main keys close the keys of all copies, see [`crate::sealed`]. One is for the programs. The other
 //! one is for the started systems, for example Windows. The password opens the main keys: PBKDF2 with a salt of
 //! its own gives a key, and this key closes them with AES-256-GCM. So a change of the password writes one small
 //! file and no copy.
@@ -27,7 +30,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use crate::lock::{self, Derive, File, Protection, Typed};
-use crate::sealed::{Key, MainKey, Random};
+use crate::sealed::{self, Key, MainKey, Random, Sealed, Wrong};
 use crate::win_snapshot::{BinReader, BinWriter};
 
 pub type Id = [u8; 16];
@@ -42,6 +45,8 @@ const UNREADABLE: &str = "CranOS cannot read the file EFI/cranos/STORE.KEY";
 const UNFIT: &str = "the file EFI/cranos/STORE.KEY does not fit the password";
 const NOT_WRITTEN: &str = "the boot disk took no key for the saved memory";
 const BUSY: &str = "the keys are on their way to the disk";
+const LOCKED: &str = "this computer is locked";
+const NO_BOARD_KEY: &str = "the firmware keeps no key";
 
 /// The copies that a main key closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,13 +96,13 @@ pub type Write = (Name, Vec<u8>);
 pub trait Outside {
     /// Replaces one file and nothing else. It returns after a flush.
     fn write(&mut self, name: Name, data: &[u8]) -> Result<(), String>;
-    /// The key of a computer without a password goes away.
-    fn retire(&mut self) -> Result<(), String>;
+    /// The firmware gives this key to nobody any more.
+    fn retire(&mut self, board: &Id) -> Result<(), String>;
 }
 
 /// A main key that a password closes.
 #[derive(Clone, PartialEq, Eq)]
-struct Closed {
+struct ClosedKey {
     kind: Kind,
     lay_open: bool,
     id: Id,
@@ -111,7 +116,7 @@ struct Door {
     lock: Id,
     salt: [u8; 16],
     rounds: u32,
-    keys: Vec<Closed>,
+    keys: Vec<ClosedKey>,
 }
 
 /// The contents of the file.
@@ -158,14 +163,39 @@ pub enum State {
 }
 
 /// The answer to the question for the key of a copy.
-pub enum Found<'a> {
-    Key(&'a MainKey),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found<T> {
+    Key(T),
     /// The key comes with the password of a person.
     Later,
     /// The disk did not give the file. After a restart it can work.
     Unreadable,
-    /// The file has no such key for this password.
+    /// This computer has no such key.
     Nothing,
+}
+
+/// Why a copy does not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    /// See [`Found::Later`].
+    Later,
+    /// See [`Found::Unreadable`].
+    Unreadable,
+    /// See [`Found::Nothing`].
+    NoKey,
+    /// Somebody or a fault changed the copy.
+    Damaged,
+}
+
+impl Closed {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Later => "its key needs the password",
+            Self::Unreadable => UNREADABLE,
+            Self::NoKey => "this computer has no key for it",
+            Self::Damaged => "its head is damaged",
+        }
+    }
 }
 
 impl MainKey {
@@ -180,7 +210,7 @@ fn nonce(id: &Id) -> [u8; 12] {
     core::array::from_fn(|at| id[at])
 }
 
-impl Closed {
+impl ClosedKey {
     fn open(&self, door: &Key) -> Option<MainKey> {
         let key = door.unwrap(&self.closed, &nonce(&self.id), &[LABEL, &[self.kind as u8], &self.id])?;
         Some(MainKey { id: self.id, key })
@@ -193,7 +223,7 @@ impl Door {
     }
 
     fn fill(&mut self, key: &Key, all: &[&Main]) {
-        let close = |main: &&Main| Closed {
+        let close = |main: &&Main| ClosedKey {
             kind: main.kind,
             lay_open: main.lay_open,
             id: main.key.id,
@@ -252,7 +282,7 @@ impl Table {
             }
             for _ in 0..reader.take_u16()? {
                 let (kind, lay_open) = Kind::from_code(reader.take_u8()?).ok_or("an unknown key")?;
-                door.keys.push(Closed { kind, lay_open, id: reader.take_array()?, closed: reader.take_array()? });
+                door.keys.push(ClosedKey { kind, lay_open, id: reader.take_array()?, closed: reader.take_array()? });
             }
             table.doors.push(door);
         }
@@ -292,6 +322,10 @@ impl Table {
 
 /// All keys of the saved memory. The kernel holds one, and it has no `Debug`.
 pub struct Keys {
+    /// The key from the firmware of a computer without a password.
+    board: Option<MainKey>,
+    /// The disk can have a system under a key that [`Outside::retire`] took away.
+    old_system: bool,
     /// What the disk has. `None`: the disk gave no answer, so CranOS writes nothing over it.
     table: Option<Table>,
     /// This file is good. The other one gets new contents before it.
@@ -310,6 +344,8 @@ impl Keys {
     /// A computer without a password and without a boot disk.
     pub const fn new() -> Self {
         Self {
+            board: None,
+            old_system: false,
             table: Some(Table { open: Vec::new(), doors: Vec::new() }),
             good: Name::StoreKey,
             protection: Protection::Open,
@@ -323,8 +359,9 @@ impl Keys {
         }
     }
 
-    /// The state after the start of the computer. `store` and `copy` are `STORE.KEY` and `STORE.BAK`.
-    pub fn at_start(store: File, copy: File, protection: &Protection) -> Self {
+    /// The state after the start of the computer. `store` and `copy` are `STORE.KEY` and `STORE.BAK`, `board` is
+    /// the key from the firmware.
+    pub fn at_start(store: File, copy: File, protection: &Protection, board: Option<MainKey>) -> Self {
         let table = |file: &File| match file {
             File::Content(bytes) => Table::decode(bytes),
             _ => None,
@@ -337,11 +374,42 @@ impl Keys {
         };
         let is_open = *protection == Protection::Open;
         let problem = table.is_none().then_some(UNREADABLE);
-        let mut keys = Self { table, good, protection: protection.clone(), is_open, problem, ..Self::new() };
+        // A computer with a password needs no key without one.
+        let board = board.filter(|_| is_open);
+        let mut keys = Self { board, table, good, protection: protection.clone(), is_open, problem, ..Self::new() };
         if is_open {
             keys.ring = keys.open_keys();
         }
         keys
+    }
+
+    /// The key from the firmware, before CranOS knows if the computer has a password.
+    pub fn set_board(&mut self, key: Option<MainKey>) {
+        self.board = key;
+    }
+
+    pub fn take_board(&mut self) -> Option<MainKey> {
+        self.board.take()
+    }
+
+    /// Reads the files again after [`Found::Unreadable`]. With a password the keys then wait for it.
+    pub fn read_again(&mut self, store: File, copy: File) {
+        let new = Self::at_start(store, copy, &self.protection, None);
+        if self.table.is_none() && new.table.is_some() {
+            let (board, old_system, attempts) = (self.board.take(), self.old_system, self.attempts);
+            *self = Self { board, old_system, attempts, ..new };
+        }
+    }
+
+    /// The disk can have a system under a key that is gone. A person with a copy of the firmware could still open
+    /// it, so CranOS overwrites it.
+    pub fn has_old_system(&self) -> bool {
+        self.old_system
+    }
+
+    /// The disk has no such system any more.
+    pub fn old_system_left(&mut self) {
+        self.old_system = false;
     }
 
     /// The keys that need no password.
@@ -370,24 +438,45 @@ impl Keys {
     }
 
     /// Finds the main key with this number.
-    pub fn find(&self, id: &Id) -> Found<'_> {
-        match self.ring.iter().find(|main| main.key.id == *id) {
-            Some(main) => Found::Key(&main.key),
+    pub fn find(&self, id: &Id) -> Found<&MainKey> {
+        let mut all = self.ring.iter().map(|main| &*main.key).chain(&self.board);
+        match all.find(|key| key.id == *id) {
+            Some(key) => Found::Key(key),
             None if self.state() != State::Ready => Found::Later,
             None if self.table.is_none() => Found::Unreadable,
             None => Found::Nothing,
         }
     }
 
-    /// The keys for new copies come later.
-    pub fn waits(&self) -> bool {
-        self.state() != State::Ready || self.coming.is_some()
+    /// Opens the head of the copy `name`.
+    pub fn open(&self, name: &str, head: &[u8]) -> Result<Sealed, Closed> {
+        let id = sealed::key_id(head).ok_or(Closed::Damaged)?;
+        match self.find(&id) {
+            Found::Key(main) => Sealed::open(name, main, head).map_err(|wrong| match wrong {
+                Wrong::Key => Closed::NoKey,
+                Wrong::Data => Closed::Damaged,
+            }),
+            Found::Later => Err(Closed::Later),
+            Found::Unreadable => Err(Closed::Unreadable),
+            Found::Nothing => Err(Closed::NoKey),
+        }
     }
 
-    /// The key for new copies on a computer with a password.
-    pub fn for_save(&self, kind: Kind) -> Result<&MainKey, &'static str> {
-        let newest = self.ring.iter().rev().find(|main| main.kind == kind && !main.lay_open);
-        newest.map(|main| &*main.key).ok_or(self.problem.unwrap_or("this computer is locked"))
+    /// A processor or the disk works on the keys. This ends soon.
+    pub fn comes_soon(&self) -> bool {
+        self.state() == State::Opening || self.coming.is_some()
+    }
+
+    /// The key for new copies. `None`: the memory of the programs lies open on a computer without a password.
+    pub fn for_save(&self, kind: Kind) -> Result<Option<&MainKey>, &'static str> {
+        match (&self.protection, kind) {
+            (Protection::Open, Kind::Programs) => Ok(None),
+            (Protection::Open, Kind::Systems) => self.board.as_ref().map(Some).ok_or(NO_BOARD_KEY),
+            _ => {
+                let newest = self.ring.iter().rev().find(|main| main.kind == kind && !main.lay_open);
+                newest.map(|main| Some(&*main.key)).ok_or(self.problem.unwrap_or(LOCKED))
+            }
+        }
     }
 
     fn begin(&mut self, door: Door, typed: &Typed) -> (Attempt, Derive) {
@@ -548,7 +637,6 @@ impl Keys {
         if !self.is_ready() {
             return Err(BUSY.into());
         }
-        let was_open = self.protection == Protection::Open;
         let mut fresh = Vec::new();
         match key {
             Some(key) => {
@@ -567,9 +655,11 @@ impl Keys {
             }
         }
         self.write_table(wide, out)?;
-        if was_open {
+        if let Some(board) = &self.board {
             // After a power cut here the computer has neither a password nor this key.
-            out.retire()?;
+            out.retire(&board.id)?;
+            self.board = None;
+            self.old_system = true;
         }
         // The copy of the lock holds the old state while the lock changes.
         out.write(Name::LockCopy, &lock_file(&self.protection))?;
@@ -579,7 +669,11 @@ impl Keys {
         self.is_open = true;
         match key {
             Some(_) => self.ring.extend(fresh),
-            None => self.ring = self.open_keys(),
+            None => {
+                self.ring = self.open_keys();
+                // The next start of the computer makes a key for the systems.
+                self.problem = None;
+            }
         }
         // The change is on the disk. After an error here the next unlock does the rest.
         if out.write(Name::LockCopy, &lock_file(&self.protection)).is_ok()

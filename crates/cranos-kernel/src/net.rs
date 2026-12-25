@@ -3461,6 +3461,21 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/warm-handoff/status" {
             let body = crate::warm_handoff::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/warm-handoff/quiesce" {
+            let body = crate::warm_handoff_quiesce::readiness_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/warm-handoff/quiesce/selftest" {
+            match crate::warm_handoff_quiesce::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/boot/warm-reboot" {
             let target_str = query_param(path, "target")
                 .or_else(|| crate::tools::extract_json_str(body_part, "target"));

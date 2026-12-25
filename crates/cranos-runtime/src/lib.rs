@@ -80,6 +80,7 @@ pub mod vr_spatial_workspace;
 pub mod vtx_ept;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;
+pub mod warm_handoff_quiesce;
 pub mod guest;
 pub mod guest_acpi;
 pub mod guest_eth;

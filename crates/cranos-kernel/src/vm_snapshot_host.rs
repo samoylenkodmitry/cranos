@@ -513,22 +513,23 @@ pub fn keep(copy: save::Copy) {
 }
 
 /// The person can change the switch "Keep programs after a close" of a container at any time. The copies
-/// of a container with the switch off leave the RAM here and the disk soon.
+/// of a container with the switch off leave the RAM here and the disk soon. The rule for a password also
+/// works without a list of containers.
 fn follow_catalog() {
-    static SEEN: SpinMutex<Option<(Arc<[Entry]>, bool)>> = SpinMutex::new(None);
-    let Some(catalog) = crate::live_window::saved_catalog() else { return };
-    let mut seen = SEEN.lock();
+    static SEEN: SpinMutex<(Option<Arc<[Entry]>>, bool)> = SpinMutex::new((None, false));
+    let catalog = crate::live_window::saved_catalog();
     let has_password = crate::lock_screen::has_password();
-    if seen.as_ref().is_some_and(|(seen, before)| Arc::ptr_eq(seen, &catalog) && *before == has_password) {
+    let mut seen = SEEN.lock();
+    if seen.0.as_ref().map(Arc::as_ptr) == catalog.as_ref().map(Arc::as_ptr) && seen.1 == has_password {
         return;
     }
     let rows = |entry: &Entry| crate::session_end::memory_names(entry).zip(core::iter::repeat(entry.keep_memory));
-    let mut rules = Rules::new(catalog.iter().flat_map(rows).collect());
+    let mut rules = Rules::new(catalog.iter().flat_map(|list| list.iter()).flat_map(rows).collect());
     if has_password {
         // The key of this copy needs no password, and the copy can hold the sign-in of the person.
         rules = rules.without_system(cranos_runtime::kept_memory::WINDOWS);
     }
-    *seen = Some((catalog, has_password));
+    *seen = (catalog, has_password);
     drop(seen);
     SNAPSHOTS.lock().retain(|snap| !snap.name.starts_with("app:") || rules.allows(snap.store_key()));
     wipe::set_rules(rules);

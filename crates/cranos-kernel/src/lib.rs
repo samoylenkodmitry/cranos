@@ -2660,6 +2660,30 @@ fn kernel_main(
         // until full deferred discovery finishes so remote clients never see a partial catalog.
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
+            if s3_sleep::take_resume_repaint() {
+                idle.used(cpu::now_nanos());
+                if dark {
+                    dark = false;
+                    fb::set_dark(false);
+                }
+                if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                    key_tracker.forget_host_keys();
+                    delete_held = false;
+                }
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                } else {
+                    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+                }
+            } else if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                }
+            }
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
             if boot_autostart.is_done() {
                 prepare::poll(idle.rests_ns(polled_ns));
@@ -3457,7 +3481,8 @@ fn kernel_main(
                                 continue;
                             }
                             "repaint" => {
-                                repaint_full_cranpose(&mut ui, &mut hw_fb, false);
+                                let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                                repaint_full_cranpose(target, &mut hw_fb, false);
                                 let body = desktop::format_desktop_state_json(&shared.borrow());
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
@@ -6768,15 +6793,23 @@ fn kernel_main(
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
                 shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
             }
-            Some(Event::SleepButton) if !lock_screen::is_shown() => {
+            Some(Event::SleepButton) => {
                 if let Err(err) = s3_sleep::enter_s3() {
                     kprintln!("[buttons] S3 sleep refused: {}", err);
                 }
             }
-            Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
+            Some(Event::PowerButton | Event::Lid) | None => {}
         }
         if s3_sleep::take_resume_repaint() {
             idle.used(cpu::now_nanos());
+            if dark {
+                dark = false;
+                fb::set_dark(false);
+            }
+            if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+            }
             need_full_repaint = true;
             force_render = true;
         }

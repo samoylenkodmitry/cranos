@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "89c5a306b505351e902aa01e695632a29c87a05f", default-features = false }
 
 [lints]
 workspace = true

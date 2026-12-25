@@ -36,6 +36,7 @@ mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;
 mod cranpose_host;
+mod cranpose_platform;
 pub mod cranpose_services_host;
 mod cranscript;
 mod crash_log;
@@ -150,6 +151,7 @@ mod system_config;
 mod system_tray;
 mod system_ui;
 mod crandesk_app;
+mod crangram_app;
 mod cranvr_ui;
 mod vr_spatial_workspace;
 mod tls;
@@ -7042,6 +7044,7 @@ fn kernel_main(
         hda::poll();
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
+        cranpose_platform::poll_audio_input();
         if let Some(cover) = &mut cover {
             cover.poll(dark);
             if need_full_repaint {

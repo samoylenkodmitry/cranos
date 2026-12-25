@@ -9,8 +9,10 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
    the same.
 3. The drive is in a computer without the key. The guest starts from the firmware, and CranOS saves a new copy.
 4. The image of the guest has one changed byte. The guest starts from the firmware.
-5. A person sets a password. The copy leaves the drive, and zeros lie in its place.
-6. The next start makes another key. The guest stays in the RAM, and the drive gets no copy.
+5. A person sets a password. The copy leaves the drive, and zeros lie in its place. The person removes the
+   password again. The guest stays in the RAM, because CranOS has no key until the next start.
+6. The next start makes another key, and a new copy goes to the drive. Then the person sets a password.
+7. CranOS starts with the password. The drive gets no copy.
 
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
@@ -130,6 +132,20 @@ def check_drive(computer: Computer) -> None:
     assert key.hex() not in computer.log.lower(), "the log holds the key"
 
 
+def stays_in_ram(cranos: Cranos) -> None:
+    for _ in range(20):
+        seen = cranos.call("/vm/uefi/stored")
+        assert seen["present"] and seen["disk"] == "no copy", seen
+        time.sleep(0.5)
+
+
+def password_removes_the_copy(computer: Computer, cranos: Cranos) -> None:
+    set_password(computer.person)
+    computer.wait_for_log("no old memory of a program without copies is on the disk", 180)
+    seen = cranos.call("/vm/uefi/stored")
+    assert seen["present"] and seen["disk"] == "no copy", seen
+
+
 def exercise(computer: Computer) -> None:
     with computer.on() as cranos:
         last, stored = store_and_save(cranos, 8)
@@ -156,33 +172,46 @@ def exercise(computer: Computer) -> None:
 
     before, key = computer.store(), computer.key()
     at = before.index(b"CRANSEAL")
+    assert before.count(0, at, at + COPY) < COPY // 2, "the test looks at a wrong place"
     with computer.on() as cranos:
         goes_on(cranos, last, stored)
-        set_password(computer.person)
-        computer.wait_for_log("no old memory of a program without copies is on the disk", 180)
-        seen = cranos.call("/vm/uefi/stored")
-        assert seen["present"] and seen["disk"] == "no copy", seen
+        password_removes_the_copy(computer, cranos)
+        print("PASS a password removes the copy from the drive", flush=True)
+        person = computer.person
+        person.press(tag="lock:remove")
+        person.type(PASSWORD + "\n")
+        person.opened()
+        person.control(tag="lock:set")
+        stays_in_ram(cranos)
+        goes_on(cranos, last, stored)
     after = computer.store()
     assert b"CRANSEAL" not in after, "the drive still has a copy"
-    assert before.count(0, at, at + COPY) < COPY // 2, "the test looks at a wrong place"
     assert after.count(0, at, at + COPY) == COPY, "the drive still has blocks of the copy"
-    print("PASS a password removes the copy from the drive", flush=True)
+    print("PASS without the password the guest stays in the RAM until the next start", flush=True)
 
     with computer.on() as cranos:
-        computer.person.control(tag="lock:password")
+        store_and_save(cranos, 5)
+        password_removes_the_copy(computer, cranos)
+    second = computer.key()
+    assert second != key, "the old key is still valid"
+    for old in key, second:
+        assert old not in computer.esp.read_bytes() and old.hex() not in computer.log.lower(), "a key left the firmware"
+    print("PASS the next start makes another key and a new copy", flush=True)
+
+    with computer.on() as cranos:
+        # Without a token a locked computer answers only its health.
         computer.person.type(PASSWORD + "\n")
-        computer.person.opened()
+        end = time.monotonic() + 15
+        while computer.person.client.post_json("/input", dict(type="mouse", x=5, y=5))[0] == 423:
+            assert time.monotonic() < end, "the password does not open the desktop"
+            time.sleep(0.2)
         base = Run(cranos)
         base.until(lambda seen: seen[-1]["n"] >= 5, 120)
         base.take(cranos.store())
-        for _ in range(20):
-            seen = cranos.call("/vm/uefi/stored")
-            assert seen["present"] and seen["disk"] == "no copy", seen
-            time.sleep(0.5)
-    assert computer.key() != key, "the old key is still valid"
+        stays_in_ram(cranos)
     assert b"CRANSEAL" not in computer.store(), "a copy went to the drive"
-    assert key not in computer.esp.read_bytes() and key.hex() not in computer.log.lower(), "the old key left the firmware"
-    print("PASS with a password no copy goes to the drive, and the old key is gone", flush=True)
+    assert computer.key() not in (key, second), "the second old key is still valid"
+    print("PASS with a password no copy goes to the drive", flush=True)
 
 
 def main() -> None:

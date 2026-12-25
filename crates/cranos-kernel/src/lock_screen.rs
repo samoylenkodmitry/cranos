@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
 use cranos_runtime::lock::{self, Derive, Disk, Key, Press, Screen, Typed, View};
+use cranos_runtime::store_keys::Older;
 use cranos_runtime::session_end::{Goal, Origin};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
@@ -71,6 +72,14 @@ impl Disk for Files {
     fn is_ready(&mut self) -> bool {
         store_key::is_ready()
     }
+
+    fn typed_old(&mut self, typed: &Typed) {
+        store_key::typed_old(typed);
+    }
+
+    fn old_end(&mut self) -> Option<Older> {
+        store_key::old_end()
+    }
 }
 
 fn read(path: &str) -> Result<Vec<u8>, &'static str> {
@@ -89,7 +98,10 @@ fn with<T>(run: impl FnOnce(&mut Screen) -> T) -> T {
     let mut screen = SCREEN.lock();
     let result = run(&mut screen);
     LOCKED.store(screen.is_locked(), Ordering::Release);
-    SHOWN.store(screen.is_shown(), Ordering::Release);
+    if SHOWN.swap(screen.is_shown(), Ordering::AcqRel) && !screen.is_shown() {
+        // A person can leave the page before the answer.
+        store_key::drop_old();
+    }
     result
 }
 

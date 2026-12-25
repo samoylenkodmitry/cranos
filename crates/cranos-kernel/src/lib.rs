@@ -117,6 +117,7 @@ mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
+mod old_memory;
 mod open_wait;
 mod own_core;
 mod openai;
@@ -4402,7 +4403,8 @@ fn kernel_main(
                     input_triggered_render = true;
                     continue;
                 }
-                if asked.is_some() || shared.borrow().desktop.link_question.is_some() {
+                let waits = |d: &desktop::DesktopState| d.link_question.is_some() || d.memory_question.is_some();
+                if asked.is_some() || waits(&shared.borrow().desktop) {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
                         let mut s = shared.borrow_mut();
@@ -6044,6 +6046,7 @@ fn kernel_main(
                     shared.borrow_mut().notify();
                 }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
+                UiAction::OldMemory { question, answer } => old_memory::answer(&shared, question, answer),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
@@ -6813,7 +6816,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
+        force_render |= old_memory::poll(&shared) | links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
         force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared) | last_save::poll(&shared);
 

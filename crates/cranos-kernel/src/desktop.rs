@@ -371,6 +371,8 @@ pub struct DesktopState {
     /// The question before a restart or a power off.
     pub end_dialog: Option<Goal>,
     pub link_question: Option<crate::links::Question>,
+    /// The question about saved memory without a key.
+    pub memory_question: Option<crate::old_memory::Shown>,
     pub dock_overflow_open: bool,
     /// Tag of the dock icon with an open menu.
     pub dock_menu: Option<String>,
@@ -460,6 +462,7 @@ impl DesktopState {
             clipboard_target: None,
             end_dialog: None,
             link_question: None,
+            memory_question: None,
             clipboard_open: false,
             dock_overflow_open: false,
             dock_menu: None,
@@ -611,6 +614,7 @@ impl DesktopState {
             || self.notices.open
             || self.end_dialog.is_some()
             || self.link_question.is_some()
+            || self.memory_question.is_some()
             || self.clipboard_open
             || self.dock_overflow_open
             || self.dock_menu.is_some()
@@ -628,6 +632,7 @@ impl DesktopState {
         self.notices.open = false;
         self.end_dialog = None;
         self.link_question = None;
+        self.memory_question = None;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
         self.dock_menu = None;

@@ -1,5 +1,5 @@
 use cranos_runtime::user_message::{
-    InstallFailure, KEY_UNREADABLE, MAX_TOAST_CHARS, MEMORY_LOCKED, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
+    InstallFailure, KEY_UNREADABLE, MAX_TOAST_CHARS, MEMORY_LOCKED, MEMORY_NO_KEY, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
     file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, memory_refusal, network_refresh_failure,
     stick_not_opened, windows_vm_failure,
 };
@@ -433,6 +433,7 @@ fn a_program_behind_the_password_says_what_to_do() {
     let label = "A program with 28 characters";
     for (reason, wanted) in [
         (MEMORY_LOCKED, "cannot start: its saved memory needs the password. Type it at the lock screen first."),
+        (MEMORY_NO_KEY, "waits for your answer. CranOS cannot open its saved memory."),
         (KEY_UNREADABLE, "cannot start: CranOS cannot read the key of its saved memory now. Try it again."),
     ] {
         let message = app_launch_failure(label, &format!("error: {reason}"));

@@ -568,6 +568,9 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if let Some(question) = &d.link_question {
         crate::links::QuestionPanel(&shared, question, screen);
     }
+    if let Some(shown) = &d.memory_question {
+        crate::old_memory::QuestionPanel(&shared, shown, screen);
+    }
     Notifications(&shared, &s);
     if let Some(zone) = d.snap_preview {
         SnapPreview(zone, d);

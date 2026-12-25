@@ -1,8 +1,8 @@
 //! Reads chunks of guest memory from the drive. The drive works on several requests at a time.
 //!
 //! The desktop core only sends the requests and takes the answers. A free processor copies an answer into
-//! the memory of the guest, checks each chunk and unpacks it, see [`crate::spare_work`]. A reader that ends early drops
-//! its part. The memory goes back after the last processor has left it, so no other guest gets it before.
+//! the memory of the guest, checks each chunk, decrypts it when the copy has a key, and unpacks it, see
+//! [`crate::spare_work`]. A reader that ends early drops its part. The memory goes back after the last processor has left it, so no other guest gets it before.
 //! The owner of the chunks knows their places on the disk and keeps them in its own file.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::packed_chunk::{self, BLOCK};
+use cranos_runtime::sealed::SaveKey;
 use cranos_runtime::vm_snapshot::ChunkCheck;
 
 use crate::mem;
@@ -58,6 +59,7 @@ impl Chunk {
 struct Memory {
     id: SparseVmId,
     chunks: Vec<Chunk>,
+    key: Option<Arc<SaveKey>>,
     /// So many chunks have the right hash.
     checked: AtomicUsize,
     wrong: AtomicBool,
@@ -121,12 +123,42 @@ impl Memory {
         }
         if !check.ends_with(hash) {
             self.wrong.store(true, Ordering::Release);
-        } else if packed.is_empty() {
-            self.checked.fetch_add(1, Ordering::Release);
-        } else {
-            return Some(Work::new(move || self.unpack(chunk, packed, 0)));
+            return None;
         }
-        None
+        if self.key.is_some() {
+            return Some(Work::new(move || self.decrypt(chunk, packed, 0)));
+        }
+        self.after_check(chunk, packed)
+    }
+
+    /// Decrypts a part of a chunk with the right hash.
+    fn decrypt(self: Arc<Self>, chunk: usize, mut packed: Vec<u8>, at: usize) -> Option<Work> {
+        if self.is_useless() {
+            return None;
+        }
+        let end = self.chunks[chunk].len.min(at + BLOCK);
+        let bytes = if packed.is_empty() {
+            // SAFETY: only this work writes into the frame, and nobody reads it before the end of the load.
+            unsafe { &mut self.chunks[chunk].block(at / BLOCK)[..end - at] }
+        } else {
+            &mut packed[at..end]
+        };
+        if let Some(key) = &self.key {
+            key.crypt(chunk as u64, at, bytes);
+        }
+        if end < self.chunks[chunk].len {
+            return Some(Work::new(move || self.decrypt(chunk, packed, end)));
+        }
+        self.after_check(chunk, packed)
+    }
+
+    /// The bytes of a chunk are good and readable. A packed chunk goes into its frame now.
+    fn after_check(self: Arc<Self>, chunk: usize, packed: Vec<u8>) -> Option<Work> {
+        if packed.is_empty() {
+            self.checked.fetch_add(1, Ordering::Release);
+            return None;
+        }
+        Some(Work::new(move || self.unpack(chunk, packed, 0)))
     }
 
     fn unpack(self: Arc<Self>, chunk: usize, packed: Vec<u8>, number: usize) -> Option<Work> {
@@ -177,13 +209,15 @@ impl Drop for ChunkReader {
 }
 
 impl ChunkReader {
-    pub fn new(disk: OpenDisk, chunks: &[ChunkPlaces]) -> Result<Self, Fault> {
+    /// `key`: the key of an encrypted copy.
+    pub fn new(disk: OpenDisk, chunks: &[ChunkPlaces], key: Option<Arc<SaveKey>>) -> Result<Self, Fault> {
         let stream = Stream::new(disk);
         let piece = stream.piece().map_err(|_| Fault::Read)?;
         let mut left = Vec::new();
         let mut memory = Memory {
             id: mem::next_sparse_vm_id(),
             chunks: Vec::with_capacity(chunks.len()),
+            key,
             checked: AtomicUsize::new(0),
             wrong: AtomicBool::new(false),
             left: AtomicBool::new(false),

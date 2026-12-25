@@ -8,13 +8,13 @@
 //! The copy fits only the disk from which it came, because the memory of the guest holds parts of its
 //! file system. [`find`] compares the [`WinSourceFingerprint`] before each start.
 //!
-//! The copy lies in RAM. It can hold the logins of a person, so it goes to a disk only encrypted.
+//! The copy lies in RAM. It can hold the logins of a person, so it goes to a disk only encrypted, see [`disk`].
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
@@ -31,7 +31,11 @@ use cranos_runtime::windows_container::partitions;
 use super::*;
 use crate::svm::SAVE_ES;
 
+pub(super) mod disk;
+
 static STORED: SpinMutex<Option<Arc<StoredGuest>>> = SpinMutex::new(None);
+/// A copy without a use whose memory is not free yet, because its save ends first.
+static LEAVING: SpinMutex<Weak<StoredGuest>> = SpinMutex::new(Weak::new());
 
 pub(super) struct StoredGuest {
     manifest: WinSnapshotManifest,
@@ -43,6 +47,8 @@ pub(super) struct StoredGuest {
     agent: Option<LocalTcpServer>,
     /// Windows had ended the work after its start.
     quiet: bool,
+    /// The copy is on the disk, or its save had its turn.
+    saved: AtomicBool,
     starts: AtomicU64,
 }
 
@@ -270,6 +276,7 @@ pub(super) fn keep(
         network_card: exec.pci.has_network_card(),
         agent: guest.agent,
         quiet,
+        saved: AtomicBool::new(false),
         starts: AtomicU64::new(0),
     });
     kprintln!("[uefi] stored the guest: {}", copy.describe());
@@ -443,16 +450,25 @@ pub fn unused_bytes() -> u64 {
 
 /// Gives the memory of the copy to another program, but not while a container runs from it.
 pub fn forget_unused() -> bool {
-    let mut stored = STORED.lock();
-    let unused = stored.take_if(|copy| Arc::strong_count(copy) == 1);
-    drop(stored);
-    unused.is_some()
+    let saving = disk::is_saving();
+    let unused = STORED.lock().take_if(|copy| Arc::strong_count(copy) == 1 + saving as usize);
+    if let Some(copy) = unused.as_ref().filter(|_| saving) {
+        *LEAVING.lock() = Arc::downgrade(copy);
+        disk::cancel();
+    }
+    unused.is_some() || LEAVING.lock().strong_count() > 0
 }
 
-/// Drops the copy. A container that runs from it keeps its memory until its end.
+/// Like [`forget_unused`] for a copy that comes back from the disk.
+pub fn forget_saved() -> bool {
+    disk::is_saved() && forget_unused()
+}
+
+/// Drops the copy and deletes it from the disk. A container that runs from it keeps its memory until its end.
 pub fn forget() -> bool {
     let old = STORED.lock().take();
-    old.is_some()
+    let on_disk = disk::delete();
+    old.is_some() || on_disk
 }
 
 pub fn status_json(with_hash: bool) -> String {
@@ -463,6 +479,7 @@ pub fn status_json(with_hash: bool) -> String {
         out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
         out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
         out.insert(String::from("quiet"), serde_json::json!(copy.quiet));
+        out.insert(String::from("disk"), serde_json::json!(disk::state()));
         out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
         if with_hash {
             let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();

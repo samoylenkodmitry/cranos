@@ -36,9 +36,11 @@ pub mod create;
 #[path = "vm_snapshot_store/load.rs"]
 mod load;
 #[path = "vm_snapshot_store/pack.rs"]
-mod pack;
+pub mod pack;
 #[path = "vm_snapshot_store/save.rs"]
 pub mod save;
+#[path = "vm_snapshot_store/system.rs"]
+pub mod system;
 #[path = "vm_snapshot_store/wipe.rs"]
 pub mod wipe;
 
@@ -310,6 +312,11 @@ async fn open_store() -> Result<Option<StoreBacking>, &'static str> {
 
 fn cancel_prefetch_for(ends: impl Fn(&str) -> bool) {
     drop(PREFETCH.lock().take_if(|state| ends(&state.app_key)));
+}
+
+/// The programs of the person are in the RAM, as far as they fit.
+pub fn prefetch_is_done() -> bool {
+    PREFETCH_DONE.load(Ordering::Acquire)
 }
 
 /// Loads the saved programs into the RAM after a boot, one short step in each idle pass. The first start

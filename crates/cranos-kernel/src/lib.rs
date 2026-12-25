@@ -123,6 +123,7 @@ mod smp_selftest;
 mod spare_work;
 mod sticks;
 mod storage_bridge;
+mod store_key;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
 mod zygote_bridge;
@@ -2240,6 +2241,11 @@ fn kernel_main(
         }
     }
 
+    if has_update {
+        // SAFETY: the loader gives this page to the kernel, and nobody reads it yet.
+        store_key::take(unsafe { &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key });
+    }
+
     // Old loaders only provide the BootInfo prefix. The V2 entry tag
     // explicitly grants access to the initialized tail in the same page.
     let extended = has_update.then(|| unsafe {
@@ -2405,6 +2411,9 @@ fn kernel_main(
         persist::auto_load_if_present();
         system_config::restore();
         lock_screen::restore();
+        if lock_screen::has_password() {
+            store_key::forget();
+        }
         tasks::restore();
         interactive::restore();
         native::restore();

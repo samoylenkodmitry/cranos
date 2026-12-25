@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use crate::guest_eth::{GATEWAY_IP_ADDR, ipv4_checksum, ipv4_transport_checksum};
 use crate::tcp::append_record;
+use crate::win_snapshot::{BinReader, BinWriter};
 
 /// Default VM-private TCP port on gateway `10.77.0.1` for the Windows multi-window agent.
 pub const WIN_AGENT_TCP_PORT: u16 = 47701;
@@ -256,6 +257,34 @@ impl LocalTcpServer {
             self.stats.forced_resets = self.stats.forced_resets.saturating_add(1);
         }
         self.clear_conn_state();
+    }
+
+    /// Writes the numbers that the end of this connection needs. The data on its way does not go along: the
+    /// side of CranOS ends a connection from an earlier start with [`Self::force_reset`].
+    pub fn encode_end(&self) -> Vec<u8> {
+        let mut out = BinWriter::new();
+        out.put_bool(self.state != LocalTcpState::Listen);
+        out.put_u16(self.local_port);
+        out.put_raw(&self.peer_ip);
+        out.put_u16(self.peer_port);
+        out.put_u32(self.snd_nxt);
+        out.put_u32(self.rcv_nxt);
+        out.into_vec()
+    }
+
+    /// Reads a connection for [`Self::force_reset`].
+    pub fn decode_end(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut reader = BinReader::new(bytes);
+        let is_open = reader.take_bool()?;
+        let mut tcp = Self::new(reader.take_u16()?);
+        (tcp.peer_ip, tcp.peer_port) = (reader.take_array()?, reader.take_u16()?);
+        (tcp.snd_nxt, tcp.rcv_nxt) = (reader.take_u32()?, reader.take_u32()?);
+        (tcp.snd_una, tcp.snd_iss) = (tcp.snd_nxt, tcp.snd_nxt);
+        if is_open {
+            tcp.state = LocalTcpState::Established;
+        }
+        reader.finish()?;
+        Ok(tcp)
     }
 
     /// Handles retransmit timer expiry. Returns `true` if the connection timed out and closed.

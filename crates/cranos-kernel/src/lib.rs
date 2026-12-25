@@ -20,6 +20,7 @@ mod buttons;
 mod startup;
 mod build_job;
 mod build_service;
+mod capture_pipeline;
 mod card_test;
 mod chunk_reader;
 mod chunk_writer;

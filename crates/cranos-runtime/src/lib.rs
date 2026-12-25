@@ -16,6 +16,7 @@ pub mod boot_budget;
 pub mod boot_driver_guard;
 pub mod boot_profile;
 pub mod builder;
+pub mod capture_pipeline;
 pub mod capture_storage;
 pub mod card_link;
 pub mod card_queue;

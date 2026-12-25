@@ -155,6 +155,7 @@ mod tasks;
 mod interactive;
 mod app_window;
 mod applications;
+mod frame_pacer;
 mod native;
 mod private_volume;
 mod guest_volume;

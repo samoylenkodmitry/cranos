@@ -116,6 +116,23 @@ impl PixelRect {
         }
     }
 
+    /// Returns `true` when `self` completely covers `inner` (both non-empty).
+    #[inline]
+    pub const fn contains_rect(self, inner: Self) -> bool {
+        !self.is_empty()
+            && !inner.is_empty()
+            && self.x <= inner.x
+            && self.y <= inner.y
+            && self.right() >= inner.right()
+            && self.bottom() >= inner.bottom()
+    }
+
+    /// Number of pixels covered by this rectangle.
+    #[inline]
+    pub const fn area_px(self) -> u64 {
+        (self.width as u64).saturating_mul(self.height as u64)
+    }
+
     pub fn expand_clamped(self, pad: u32, max_w: u32, max_h: u32) -> Option<Self> {
         if self.is_empty() {
             return None;
@@ -1598,6 +1615,437 @@ pub fn rebuild_damaged_rect<'a, F>(
         let src_off = wy * work_stride + copy_x_off;
         let dst_off = y as usize * stride + clip.x as usize * 4;
         dst[dst_off..dst_off + copy_bytes].copy_from_slice(&work[src_off..src_off + copy_bytes]);
+    }
+}
+
+/// Pixel dirtiness reported for one composited surface on a frame sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceContentDirty {
+    /// Surface pixels did not change (pure move, z-order change, or idle).
+    Clean,
+    /// The entire surface backing was redrawn.
+    Full,
+    /// Only a sub-rectangle in surface-local pixel coordinates changed.
+    Rect(PixelRect),
+}
+
+/// Authoritative back-to-front surface snapshot passed to [`SurfaceDamageTracker::sync_surfaces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceLayerInput {
+    pub id: u64,
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub transparent: bool,
+    pub content_dirty: SurfaceContentDirty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedSurfaceEntry {
+    id: u64,
+    dst_x: i32,
+    dst_y: i32,
+    width: u32,
+    height: u32,
+    transparent: bool,
+}
+
+impl TrackedSurfaceEntry {
+    fn screen_bounds(self, screen_w: u32, screen_h: u32) -> Option<PixelRect> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        PixelRect::clip_signed(
+            self.dst_x,
+            self.dst_y,
+            self.dst_x.saturating_add(self.width as i32),
+            self.dst_y.saturating_add(self.height as i32),
+            screen_w,
+            screen_h,
+        )
+    }
+}
+
+/// One surface layer that must be composited onto the backbuffer for a damaged frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceCompositeLayer {
+    pub id: u64,
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub transparent: bool,
+    /// Clipped screen-space region to copy or blend (within both layer bounds and plan damage).
+    pub clip: PixelRect,
+    /// Matching top-left origin inside the source surface texture.
+    pub src_x: u32,
+    pub src_y: u32,
+}
+
+/// Damage-clipped backbuffer composition plan for one swapchain slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceCompositePlan {
+    pub back_slot: usize,
+    /// Screen-space region that must be rebuilt on `back_slot`.
+    pub damage: PixelRect,
+    /// `true` when primary background pixels inside `damage` are not occluded by an opaque layer.
+    pub needs_primary: bool,
+    /// Ordered back-to-front layers intersecting `damage`, omitting layers fully occluded below
+    /// an opaque cover.
+    pub layers: Vec<SurfaceCompositeLayer>,
+    /// Damage epoch covered by this plan.
+    pub damage_epoch: u64,
+}
+
+impl SurfaceCompositePlan {
+    /// Number of pixels covered by `self.damage`.
+    #[inline]
+    pub const fn damaged_pixels(&self) -> u64 {
+        self.damage.area_px()
+    }
+}
+
+/// Backend-independent per-slot damage tracker and partial-region compositor planner for
+/// multi-window hosts backed by an external ring swapchain (such as `CranposeWgpuHost`).
+///
+/// Tracks surface additions, removals, moves, resizes, transparency flips, z-order swaps,
+/// and per-surface full or partial content dirtiness across all [`SWAPCHAIN_SLOTS`] buffers.
+/// Returns `None` from [`Self::plan_slot`] when the live front buffer already reflects the
+/// latest damage epoch (zero-damage skip).
+pub struct SurfaceDamageTracker {
+    screen_w: u32,
+    screen_h: u32,
+    surfaces: Vec<TrackedSurfaceEntry>,
+    next_surfaces_scratch: Vec<TrackedSurfaceEntry>,
+    prev_indices_scratch: Vec<Option<usize>>,
+    slot_damage: [Option<PixelRect>; SWAPCHAIN_SLOTS],
+    slot_rendered_epoch: [u64; SWAPCHAIN_SLOTS],
+    damage_epoch: u64,
+    presented_epoch: u64,
+}
+
+impl SurfaceDamageTracker {
+    pub fn new(screen_w: u32, screen_h: u32) -> Self {
+        let full = (screen_w > 0 && screen_h > 0).then(|| PixelRect::new(0, 0, screen_w, screen_h));
+        let initial_epoch = u64::from(full.is_some());
+        Self {
+            screen_w,
+            screen_h,
+            surfaces: Vec::new(),
+            next_surfaces_scratch: Vec::new(),
+            prev_indices_scratch: Vec::new(),
+            slot_damage: [full; SWAPCHAIN_SLOTS],
+            slot_rendered_epoch: [0; SWAPCHAIN_SLOTS],
+            damage_epoch: initial_epoch,
+            presented_epoch: 0,
+        }
+    }
+
+    pub const fn screen_size(&self) -> (u32, u32) {
+        (self.screen_w, self.screen_h)
+    }
+
+    pub const fn damage_epoch(&self) -> u64 {
+        self.damage_epoch
+    }
+
+    pub const fn presented_epoch(&self) -> u64 {
+        self.presented_epoch
+    }
+
+    pub const fn has_unpresented_damage(&self) -> bool {
+        self.presented_epoch < self.damage_epoch
+    }
+
+    pub fn slot_pending_damage(&self, slot: usize) -> Option<PixelRect> {
+        self.slot_damage.get(slot).copied().flatten()
+    }
+
+    fn record_damage(&mut self, rect: Option<PixelRect>) {
+        let Some(r) = rect.filter(|r| !r.is_empty()) else {
+            return;
+        };
+        self.damage_epoch = self.damage_epoch.saturating_add(1);
+        for slot in &mut self.slot_damage {
+            *slot = union_opt_rect(*slot, Some(r));
+        }
+    }
+
+    /// Marks the primary surface dirty (`None` for full screen, `Some(r)` for a sub-rectangle).
+    pub fn mark_primary_dirty(&mut self, rect: Option<PixelRect>) {
+        let clipped = match rect {
+            None => PixelRect::clip_signed(
+                0,
+                0,
+                self.screen_w as i32,
+                self.screen_h as i32,
+                self.screen_w,
+                self.screen_h,
+            ),
+            Some(r) if r.is_empty() => None,
+            Some(r) => PixelRect::clip_signed(
+                r.x as i32,
+                r.y as i32,
+                r.right() as i32,
+                r.bottom() as i32,
+                self.screen_w,
+                self.screen_h,
+            ),
+        };
+        self.record_damage(clipped);
+    }
+
+    /// Forces full-screen damage across all swapchain slots.
+    pub fn mark_full_damage(&mut self) {
+        self.mark_primary_dirty(None);
+    }
+
+    /// Diffs the authoritative back-to-front `inputs` against the previous frame's tracked
+    /// surfaces, propagating removal, addition, move, resize, transparency, z-order overlap,
+    /// and local/full content damage into all swapchain slots.
+    ///
+    /// Returns the newly accumulated frame damage (`None` when nothing changed).
+    pub fn sync_surfaces(&mut self, inputs: &[SurfaceLayerInput]) -> Option<PixelRect> {
+        let (sw, sh) = (self.screen_w, self.screen_h);
+        let mut frame_damage = None;
+
+        // 1. Removed surfaces damage their previous screen bounds.
+        for old in &self.surfaces {
+            if !inputs.iter().any(|n| n.id == old.id) {
+                frame_damage = union_opt_rect(frame_damage, old.screen_bounds(sw, sh));
+            }
+        }
+
+        // 2. Added, moved, resized, transparency-changed, or content-dirty surfaces.
+        self.next_surfaces_scratch.clear();
+        self.prev_indices_scratch.clear();
+        for input in inputs {
+            let entry = TrackedSurfaceEntry {
+                id: input.id,
+                dst_x: input.dst_x,
+                dst_y: input.dst_y,
+                width: input.width,
+                height: input.height,
+                transparent: input.transparent,
+            };
+            let new_bounds = entry.screen_bounds(sw, sh);
+            let old_pos = self.surfaces.iter().position(|s| s.id == input.id);
+            self.prev_indices_scratch.push(old_pos);
+
+            if let Some(oi) = old_pos {
+                let old = self.surfaces[oi];
+                let old_bounds = old.screen_bounds(sw, sh);
+                if old.dst_x != entry.dst_x
+                    || old.dst_y != entry.dst_y
+                    || old.width != entry.width
+                    || old.height != entry.height
+                    || old.transparent != entry.transparent
+                {
+                    frame_damage = union_opt_rect(frame_damage, union_opt_rect(old_bounds, new_bounds));
+                }
+                match input.content_dirty {
+                    SurfaceContentDirty::Clean => {}
+                    SurfaceContentDirty::Full => {
+                        frame_damage = union_opt_rect(frame_damage, new_bounds);
+                    }
+                    SurfaceContentDirty::Rect(local) => {
+                        if !local.is_empty() && local.x < entry.width && local.y < entry.height {
+                            let lx1 = local.right().min(entry.width);
+                            let ly1 = local.bottom().min(entry.height);
+                            let screen_dirty = PixelRect::clip_signed(
+                                entry.dst_x.saturating_add(local.x as i32),
+                                entry.dst_y.saturating_add(local.y as i32),
+                                entry.dst_x.saturating_add(lx1 as i32),
+                                entry.dst_y.saturating_add(ly1 as i32),
+                                sw,
+                                sh,
+                            );
+                            frame_damage = union_opt_rect(frame_damage, screen_dirty);
+                        }
+                    }
+                }
+            } else {
+                frame_damage = union_opt_rect(frame_damage, new_bounds);
+            }
+            self.next_surfaces_scratch.push(entry);
+        }
+
+        // 3. Z-order swaps among surviving surfaces damage only their overlapping intersection.
+        for i in 0..self.next_surfaces_scratch.len() {
+            let Some(oi) = self.prev_indices_scratch[i] else {
+                continue;
+            };
+            let Some(bi) = self.next_surfaces_scratch[i].screen_bounds(sw, sh) else {
+                continue;
+            };
+            for j in (i + 1)..self.next_surfaces_scratch.len() {
+                let Some(oj) = self.prev_indices_scratch[j] else {
+                    continue;
+                };
+                if oi > oj
+                    && let Some(bj) = self.next_surfaces_scratch[j].screen_bounds(sw, sh)
+                {
+                    frame_damage = union_opt_rect(frame_damage, bi.intersect(bj));
+                }
+            }
+        }
+
+        core::mem::swap(&mut self.surfaces, &mut self.next_surfaces_scratch);
+        self.record_damage(frame_damage);
+        frame_damage
+    }
+
+    /// Computes the minimal damage-clipped composition plan for `back_slot`, or `None` when
+    /// zero damage requires compositing (the live front buffer or `back_slot` is already current).
+    ///
+    /// When `expand_transparent` is `true`, expands `damage` to cover any intersecting translucent
+    /// layer above the highest full opaque occluder so backends that blend whole translucent
+    /// surfaces never double-blend outside `damage`.
+    pub fn plan_slot(&self, back_slot: usize, expand_transparent: bool) -> Option<SurfaceCompositePlan> {
+        if back_slot >= SWAPCHAIN_SLOTS || self.presented_epoch >= self.damage_epoch {
+            return None;
+        }
+        if self.slot_rendered_epoch[back_slot] >= self.damage_epoch
+            && self.slot_damage[back_slot].is_none()
+        {
+            return None;
+        }
+        let mut damage = self.slot_damage[back_slot]?;
+        let mut occ: Option<usize>;
+        loop {
+            occ = None;
+            for (idx, s) in self.surfaces.iter().enumerate() {
+                if !s.transparent
+                    && let Some(sb) = s.screen_bounds(self.screen_w, self.screen_h)
+                    && sb.contains_rect(damage)
+                {
+                    occ = Some(idx);
+                }
+            }
+            if !expand_transparent {
+                break;
+            }
+            let start = occ.map_or(0, |o| o + 1);
+            let mut grew = false;
+            for s in &self.surfaces[start..] {
+                if !s.transparent {
+                    continue;
+                }
+                if let Some(sb) = s.screen_bounds(self.screen_w, self.screen_h)
+                    && sb.intersect(damage).is_some()
+                {
+                    let expanded = damage.union(sb);
+                    if expanded != damage {
+                        damage = expanded;
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let start = occ.unwrap_or(0);
+        let mut layers = Vec::new();
+        for s in &self.surfaces[start..] {
+            let Some(sb) = s.screen_bounds(self.screen_w, self.screen_h) else {
+                continue;
+            };
+            let Some(clip) = sb.intersect(damage) else {
+                continue;
+            };
+            let src_x = (clip.x as i32 - s.dst_x) as u32;
+            let src_y = (clip.y as i32 - s.dst_y) as u32;
+            layers.push(SurfaceCompositeLayer {
+                id: s.id,
+                dst_x: s.dst_x,
+                dst_y: s.dst_y,
+                width: s.width,
+                height: s.height,
+                transparent: s.transparent,
+                clip,
+                src_x,
+                src_y,
+            });
+        }
+
+        Some(SurfaceCompositePlan {
+            back_slot,
+            damage,
+            needs_primary: occ.is_none(),
+            layers,
+            damage_epoch: self.damage_epoch,
+        })
+    }
+
+    /// Marks `back_slot` as composited through `damage_epoch`, clearing its pending damage when
+    /// no newer damage arrived in the meantime.
+    pub fn commit_slot_rendered(&mut self, back_slot: usize, damage_epoch: u64) {
+        if back_slot >= SWAPCHAIN_SLOTS {
+            return;
+        }
+        self.slot_rendered_epoch[back_slot] = self.slot_rendered_epoch[back_slot].max(damage_epoch);
+        if damage_epoch == self.damage_epoch {
+            self.slot_damage[back_slot] = None;
+        }
+    }
+
+    /// Marks `slot` as visibly presented, advancing the presented epoch so idle subsequent
+    /// frames skip compositing until new damage arrives.
+    pub fn commit_slot_presented(&mut self, slot: usize) {
+        if slot >= SWAPCHAIN_SLOTS {
+            return;
+        }
+        self.presented_epoch = self.presented_epoch.max(self.slot_rendered_epoch[slot]);
+    }
+}
+
+/// Applies a [`SurfaceCompositePlan`] onto `dst` (`dst_w x dst_h`, RGBA8/BGRA8 premultiplied)
+/// strictly inside `plan.damage` and each layer's `clip` rectangle.
+pub fn apply_surface_plan_rgba<'a, F>(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    primary: &[u8],
+    plan: &SurfaceCompositePlan,
+    mut fetch_surface: F,
+) where
+    F: FnMut(u64) -> Option<(&'a [u8], u32, u32)>,
+{
+    if plan.damage.is_empty() || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    if plan.needs_primary {
+        let stride = dst_w as usize * 4;
+        let x0 = plan.damage.x as usize * 4;
+        let x1 = plan.damage.right() as usize * 4;
+        for y in plan.damage.y..plan.damage.bottom() {
+            let row = y as usize * stride;
+            if row + x1 <= dst.len() && row + x1 <= primary.len() {
+                dst[row + x0..row + x1].copy_from_slice(&primary[row + x0..row + x1]);
+            }
+        }
+    }
+    for layer in &plan.layers {
+        let Some((px, sw, sh)) = fetch_surface(layer.id) else {
+            continue;
+        };
+        composite_layer_rgba(
+            dst,
+            dst_w,
+            dst_h,
+            layer.clip,
+            px,
+            sw,
+            sh,
+            PixelRect::new(0, 0, layer.width, layer.height),
+            layer.dst_x,
+            layer.dst_y,
+            255,
+            layer.transparent,
+        );
     }
 }
 

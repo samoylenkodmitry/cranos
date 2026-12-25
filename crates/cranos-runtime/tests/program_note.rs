@@ -281,6 +281,30 @@ fn a_started_system_takes_no_place_of_a_person() {
 }
 
 #[test]
+fn a_copy_in_free_space_moves_no_other_copy() {
+    let mut index = index_of(&[("closed", false), (SYSTEM, false), ("fresh", true)]);
+    let before = index.clone();
+    // Without free space the other way decides.
+    for (key, system) in [("closed", false), (SYSTEM, true), ("mine", false)] {
+        assert_eq!(index.free_place(5 * UNIT, 2 * UNIT, key, system), None);
+        assert_eq!(index, before);
+    }
+    // The older system stays until the new one is complete.
+    assert_eq!(index.free_place(5 * UNIT, UNIT, SYSTEM, true), Some(4 * UNIT));
+    assert_eq!(keys(&index), ["closed", SYSTEM, "fresh"]);
+    index.add(slot(SYSTEM, 4, 1));
+    assert_eq!(keys(&index), ["closed", "fresh", SYSTEM]);
+    assert!(index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown().without_system(SYSTEM)));
+    // The older copy of a program has another home. It leaves first.
+    assert_eq!(index.free_place(5 * UNIT, 2 * UNIT, "closed", false), Some(UNIT));
+    assert_eq!(keys(&index), ["fresh", SYSTEM]);
+
+    // The common Linux replaces the systems of an older CranOS, see `make_room`.
+    let mut index = index_of(&[("base:old-image", false)]);
+    assert_eq!(index.free_place(9 * UNIT, UNIT, LINUX, true), None);
+}
+
+#[test]
 fn a_refused_system_leaves_the_disk() {
     let refused = cranos_runtime::kept_memory::Rules::unknown().without_system(SYSTEM);
     let mut index = index_of(&[("closed", false), (LINUX, false)]);

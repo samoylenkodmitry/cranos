@@ -1,6 +1,16 @@
 //! Direct bare-metal GPU host pairing Cranpose's `AppShell<WgpuRenderer>` with
 //! [`WindowRouter`] and CranOS's `wgpu::custom` backend, matching `desktop`,
 //! `ios`, and `web` `WgpuRenderer` initialization directly.
+//!
+//! Multi-window composition retains each window (and the primary desktop when secondary
+//! windows are active) in its own offscreen `wgpu::Texture` and tracks per-slot dirty
+//! rectangles through [`SurfaceDamageTracker`]:
+//! - When `nvgpu_ui` is attached, opaque damaged sub-rectangles copy directly in GDDR6 VRAM
+//!   via `TURING_DMA_COPY_A` (`copy_texture_to_texture`), translucent layers blend in VRAM via
+//!   `sm_75` `ui_composite_rect` (`composite_texture_over`), and unchanged regions or zero-damage
+//!   frames perform zero redundant renders and zero over-blits.
+//! - When no Turing GPU is attached (QEMU / headless software framebuffer), composition falls
+//!   back cleanly to the CPU shadow path while retaining per-surface redraw and zero-damage skips.
 
 use alloc::format;
 use alloc::string::String;
@@ -13,35 +23,53 @@ use cranpose_app_shell::{AppShell, RootId, default_root_key};
 use cranpose_core::NodeId;
 use cranpose_foundation::{PointerButton, PointerSource};
 use cranpose_render_common::{Renderer, text_fonts::TextFonts};
-use cranpose_render_wgpu::{GpuTarget, WgpuRenderer, WgpuTextSystem};
+use cranpose_render_wgpu::{
+    FrameDamage, GpuTarget, PresentOutcome, RenderStatsSnapshot, WgpuRenderer, WgpuTextSystem,
+};
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 use cranpose_ui::{KeyEventType, Modifiers, Point};
+use cranos_runtime::compositor::{
+    PixelRect, SWAPCHAIN_SLOTS, SurfaceCompositePlan, SurfaceContentDirty, SurfaceDamageTracker,
+    SurfaceLayerInput, union_opt_rect,
+};
 
 use crate::cranpose_host::WindowRouter;
 use crate::input::KeyCode;
 use crate::nvgpu_ui::PresentStats;
 use crate::wgpu_custom::{DoubleBufferedTarget, composite_texture_over, create_gpu_context};
 
-struct GpuWindowTarget {
-    id: NodeId,
+/// Per-host compositing diagnostics for `CranposeWgpuHost`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgpuCompositeStats {
+    pub gpu_composites: u64,
+    pub cpu_composites: u64,
+    pub layers_composited: u64,
+    pub damaged_px: u64,
+    pub zero_damage_skips: u64,
+    pub last_damage: Option<PixelRect>,
+}
+
+struct OffscreenTarget {
     width: u32,
     height: u32,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    rendered_once: bool,
+    force_redraw: bool,
 }
 
-impl GpuWindowTarget {
+impl OffscreenTarget {
     fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        id: NodeId,
+        label: &'static str,
         width: u32,
         height: u32,
     ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cranos_window_surface"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -60,11 +88,32 @@ impl GpuWindowTarget {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
-            id,
             width: w,
             height: h,
             texture,
             view,
+            rendered_once: false,
+            force_redraw: false,
+        }
+    }
+}
+
+struct GpuWindowTarget {
+    id: NodeId,
+    target: OffscreenTarget,
+}
+
+impl GpuWindowTarget {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        id: NodeId,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            id,
+            target: OffscreenTarget::new(device, format, "cranos_window_surface", width, height),
         }
     }
 }
@@ -88,6 +137,49 @@ fn new_wgpu_renderer(
     renderer
 }
 
+fn extract_wgpu_damage_rect(
+    stats: Option<RenderStatsSnapshot>,
+    width: u32,
+    height: u32,
+) -> Option<PixelRect> {
+    let FrameDamage::Part(rects) = stats?.damage else {
+        return None;
+    };
+    let mut acc = None;
+    for &[x, y, w, h] in rects.rects() {
+        let clipped = PixelRect::clip_signed(
+            x as i32,
+            y as i32,
+            x.saturating_add(w) as i32,
+            y.saturating_add(h) as i32,
+            width,
+            height,
+        );
+        acc = union_opt_rect(acc, clipped);
+    }
+    acc
+}
+
+fn ensure_encoder<'a>(
+    slot: &'a mut Option<wgpu::CommandEncoder>,
+    device: &wgpu::Device,
+) -> &'a mut wgpu::CommandEncoder {
+    slot.get_or_insert_with(|| {
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cranos_wgpu_composite"),
+        })
+    })
+}
+
+fn texel_copy_info(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d { x, y, z: 0 },
+        aspect: wgpu::TextureAspect::All,
+    }
+}
+
 /// Multi-window Cranpose GPU host backed directly by `AppShell<WgpuRenderer>` and `wgpu::custom`.
 pub struct CranposeWgpuHost {
     shell: AppShell<WgpuRenderer>,
@@ -100,7 +192,12 @@ pub struct CranposeWgpuHost {
     scale: f32,
     dirty: bool,
     target: DoubleBufferedTarget,
+    primary_target: Option<OffscreenTarget>,
     win_targets: Vec<GpuWindowTarget>,
+    damage: SurfaceDamageTracker,
+    layer_inputs: Vec<SurfaceLayerInput>,
+    stats: WgpuCompositeStats,
+    last_gpu_active: bool,
     pending_flip: bool,
 }
 
@@ -160,7 +257,12 @@ impl CranposeWgpuHost {
             scale,
             dirty: true,
             target,
+            primary_target: None,
             win_targets: Vec::new(),
+            damage: SurfaceDamageTracker::new(w, h),
+            layer_inputs: Vec::new(),
+            stats: WgpuCompositeStats::default(),
+            last_gpu_active: crate::nvgpu_ui::is_ready(),
             pending_flip: false,
         };
         host.sync_window_surfaces();
@@ -194,7 +296,13 @@ impl CranposeWgpuHost {
     }
 
     pub fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
-        self.router.key_event(&mut self.shell, key, shortcut, event_type)
+        self.router
+            .key_event(&mut self.shell, key, shortcut, event_type)
+    }
+
+    #[allow(dead_code)]
+    pub fn composite_stats(&self) -> WgpuCompositeStats {
+        self.stats
     }
 
     pub fn sync_window_surfaces(&mut self) -> bool {
@@ -220,8 +328,16 @@ impl CranposeWgpuHost {
             if let Some(mut surface) = self.shell.surface(RootId::Window(id)) {
                 surface.with_renderer(|r| r.set_transparent_background(transparent));
             }
+            if let Some(slot) = self.win_targets.iter_mut().find(|wt| wt.id == id) {
+                slot.target.force_redraw = true;
+            }
         }
         sync.layout_changed
+    }
+
+    #[inline]
+    fn current_back_slot(&self) -> usize {
+        ((self.target.flips().wrapping_add(1)) % (SWAPCHAIN_SLOTS as u64)) as usize
     }
 
     fn ensure_window_target(
@@ -231,21 +347,133 @@ impl CranposeWgpuHost {
         id: NodeId,
         width: u32,
         height: u32,
-    ) -> usize {
+    ) -> (usize, bool) {
+        let w = width.max(1);
+        let h = height.max(1);
         if let Some(idx) = win_targets.iter().position(|wt| wt.id == id) {
-            if win_targets[idx].width != width || win_targets[idx].height != height {
-                win_targets[idx] = GpuWindowTarget::new(device, format, id, width, height);
+            if win_targets[idx].target.width != w || win_targets[idx].target.height != h {
+                win_targets[idx] = GpuWindowTarget::new(device, format, id, w, h);
+                return (idx, true);
             }
-            idx
+            (idx, false)
         } else {
-            win_targets.push(GpuWindowTarget::new(device, format, id, width, height));
-            win_targets.len() - 1
+            win_targets.push(GpuWindowTarget::new(device, format, id, w, h));
+            (win_targets.len() - 1, true)
         }
+    }
+
+    fn composite_plan_gpu(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        back_tex: &wgpu::Texture,
+        primary_tex: &wgpu::Texture,
+        win_targets: &[GpuWindowTarget],
+        plan: &SurfaceCompositePlan,
+    ) -> Result<(), String> {
+        if !crate::vram_arbiter::can_submit_ui_gpu() {
+            return Err(String::from("wgpu_host: GPU busy with LLM compute"));
+        }
+        let mut encoder: Option<wgpu::CommandEncoder> = None;
+
+        if plan.needs_primary {
+            let enc = ensure_encoder(&mut encoder, device);
+            enc.copy_texture_to_texture(
+                texel_copy_info(primary_tex, plan.damage.x, plan.damage.y),
+                texel_copy_info(back_tex, plan.damage.x, plan.damage.y),
+                wgpu::Extent3d {
+                    width: plan.damage.width,
+                    height: plan.damage.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        for layer in &plan.layers {
+            let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+                continue;
+            };
+            if layer.transparent {
+                if let Some(enc) = encoder.take() {
+                    queue.submit([enc.finish()]);
+                }
+                // `composite_texture_over` executes `sm_75` `nvgpu_ui::composite_vram_rect`
+                // directly in GDDR6 VRAM (zero PCIe readback, zero CPU pixel loops); `plan.damage`
+                // was already expanded over intersecting translucent surfaces to prevent double-blending.
+                composite_texture_over(
+                    back_tex,
+                    &win.target.texture,
+                    layer.dst_x,
+                    layer.dst_y,
+                    true,
+                )?;
+            } else {
+                let enc = ensure_encoder(&mut encoder, device);
+                enc.copy_texture_to_texture(
+                    texel_copy_info(&win.target.texture, layer.src_x, layer.src_y),
+                    texel_copy_info(back_tex, layer.clip.x, layer.clip.y),
+                    wgpu::Extent3d {
+                        width: layer.clip.width,
+                        height: layer.clip.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        if let Some(enc) = encoder.take() {
+            queue.submit([enc.finish()]);
+        }
+        Ok(())
+    }
+
+    fn composite_plan_cpu(
+        back_tex: &wgpu::Texture,
+        primary_tex: &wgpu::Texture,
+        win_targets: &[GpuWindowTarget],
+        all_layers: &[SurfaceLayerInput],
+        plan: &SurfaceCompositePlan,
+        full_screen: PixelRect,
+    ) -> Result<u64, String> {
+        let full_occluded = !plan.needs_primary && plan.damage == full_screen;
+        if !full_occluded {
+            composite_texture_over(back_tex, primary_tex, 0, 0, false)?;
+            let mut composited = 0u64;
+            for layer in all_layers {
+                let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+                    continue;
+                };
+                composite_texture_over(
+                    back_tex,
+                    &win.target.texture,
+                    layer.dst_x,
+                    layer.dst_y,
+                    layer.transparent,
+                )?;
+                composited += 1;
+            }
+            return Ok(composited);
+        }
+        let mut composited = 0u64;
+        for layer in &plan.layers {
+            let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+                continue;
+            };
+            composite_texture_over(
+                back_tex,
+                &win.target.texture,
+                layer.dst_x,
+                layer.dst_y,
+                layer.transparent,
+            )?;
+            composited += 1;
+        }
+        Ok(composited)
     }
 
     pub fn render_at_nanos(&mut self, now_nanos: Option<u64>, force: bool) -> Result<bool, String> {
         let (width, height) = (self.width_px, self.height_px);
-        let should_draw = self.router.in_scope(|| {
+        let explicit_dirty = self.dirty;
+        let primary_dirty = self.router.in_scope(|| {
             self.shell.run_pending_tasks();
             match now_nanos {
                 Some(ns) => {
@@ -259,55 +487,235 @@ impl CranposeWgpuHost {
             self.dirty |= force || owed || self.shell.needs_redraw();
             self.dirty
         });
-        if should_draw {
-            let (tex, tv) = self.target.back();
-            let _ = self
-                .router
-                .in_scope(|| self.shell.renderer().render(tex, tv, width, height))
-                .map_err(|e| format!("WgpuRenderer::render failed: {e:?}"))?;
-            self.dirty = false;
-        }
         let changed = self.sync_window_surfaces();
-        let visible = self.router.visible_windows();
-        if !should_draw && !changed && visible.is_empty() {
-            return Ok(false);
-        }
-        if !visible.is_empty() {
+        if changed {
             self.router.in_scope(|| {
                 let _ = self.shell.update_without_frame();
             });
-            let (back_tex, _) = self.target.back();
-            for win in visible {
-                let idx = Self::ensure_window_target(
-                    &mut self.win_targets,
-                    &self.gpu.device,
-                    self.format,
-                    win.id,
-                    win.content_w_px,
-                    win.content_h_px,
-                );
-                let slot = &self.win_targets[idx];
-                let rendered = self.router.in_scope(|| {
-                    let Some(mut surface) = self.shell.surface(RootId::Window(win.id)) else {
-                        return false;
-                    };
-                    surface
-                        .renderer()
-                        .render(&slot.texture, &slot.view, slot.width, slot.height)
-                        .is_ok()
-                });
-                if rendered {
-                    composite_texture_over(
-                        back_tex,
-                        &slot.texture,
-                        win.content_x_px,
-                        win.content_y_px,
-                        win.transparent,
-                    )?;
-                    self.router.mark_presented(win.id);
+            let _ = self.sync_window_surfaces();
+        }
+        let visible = self.router.visible_windows();
+
+        // Single-surface fast path: render directly into the active swapchain slot with zero
+        // extra texture allocation or copy overhead when no secondary windows exist.
+        if visible.is_empty() && self.primary_target.is_none() {
+            if !primary_dirty {
+                self.stats.zero_damage_skips += 1;
+                crate::gpu_compositor::record_wgpu_zero_damage_skip();
+                return Ok(false);
+            }
+            let (tex, tv) = self.target.back();
+            let outcome = self
+                .router
+                .in_scope(|| self.shell.renderer().render(tex, tv, width, height))
+                .map_err(|e| format!("WgpuRenderer::render failed: {e:?}"))?;
+            match outcome {
+                PresentOutcome::Presented => {
+                    self.dirty = false;
+                    return Ok(true);
+                }
+                PresentOutcome::Unchanged => {
+                    self.dirty = false;
+                    if force || explicit_dirty {
+                        return Ok(true);
+                    }
+                    self.stats.zero_damage_skips += 1;
+                    crate::gpu_compositor::record_wgpu_zero_damage_skip();
+                    return Ok(false);
+                }
+                PresentOutcome::NotRun | PresentOutcome::Cancelled(_) => {
+                    return Ok(false);
                 }
             }
         }
+
+        // Re-allocate retained offscreen textures cleanly across runtime GPU attach/detach.
+        let gpu_active = crate::nvgpu_ui::is_ready();
+        if gpu_active != self.last_gpu_active {
+            self.last_gpu_active = gpu_active;
+            self.primary_target = None;
+            self.win_targets.clear();
+            self.damage.mark_full_damage();
+        }
+
+        // Multi-window retained surface path: render only changed surfaces, then composite
+        // strictly the damaged region onto the active swapchain backbuffer.
+        let mut primary_created = false;
+        if self.primary_target.is_none() {
+            self.primary_target = Some(OffscreenTarget::new(
+                &self.gpu.device,
+                self.format,
+                "cranos_primary_surface",
+                width,
+                height,
+            ));
+            primary_created = true;
+            self.damage.mark_full_damage();
+        }
+        let need_primary_render = {
+            let pt = self.primary_target.as_ref().unwrap();
+            primary_dirty || primary_created || !pt.rendered_once
+        };
+        if need_primary_render {
+            let pt = self.primary_target.as_mut().unwrap();
+            let outcome = self
+                .router
+                .in_scope(|| self.shell.renderer().render(&pt.texture, &pt.view, width, height))
+                .map_err(|e| format!("WgpuRenderer::render failed: {e:?}"))?;
+            match outcome {
+                PresentOutcome::Presented => {
+                    pt.rendered_once = true;
+                    self.dirty = false;
+                    let dirty_rect = if primary_created || force {
+                        None
+                    } else {
+                        extract_wgpu_damage_rect(
+                            self.shell.renderer().last_frame_stats(),
+                            width,
+                            height,
+                        )
+                    };
+                    self.damage.mark_primary_dirty(dirty_rect);
+                }
+                PresentOutcome::Unchanged => {
+                    self.dirty = false;
+                    if primary_created || force {
+                        pt.rendered_once = true;
+                        self.damage.mark_primary_dirty(None);
+                    }
+                }
+                PresentOutcome::NotRun | PresentOutcome::Cancelled(_) => {}
+            }
+        }
+
+        self.layer_inputs.clear();
+        for win in &visible {
+            let (idx, recreated) = Self::ensure_window_target(
+                &mut self.win_targets,
+                &self.gpu.device,
+                self.format,
+                win.id,
+                win.content_w_px,
+                win.content_h_px,
+            );
+            let (owed, needs_redraw) = self.router.in_scope(|| {
+                self.shell
+                    .surface(RootId::Window(win.id))
+                    .map_or((false, false), |mut s| {
+                        (s.take_frame_owed(), s.needs_redraw())
+                    })
+            });
+            let slot = &mut self.win_targets[idx];
+            let need_win_render = recreated
+                || !slot.target.rendered_once
+                || slot.target.force_redraw
+                || force
+                || owed
+                || needs_redraw;
+            let mut content_dirty = SurfaceContentDirty::Clean;
+            if need_win_render {
+                let render_res = self.router.in_scope(|| {
+                    let mut surface = self.shell.surface(RootId::Window(win.id))?;
+                    let res = surface.renderer().render(
+                        &slot.target.texture,
+                        &slot.target.view,
+                        slot.target.width,
+                        slot.target.height,
+                    );
+                    let stats = surface.renderer().last_frame_stats();
+                    Some((res, stats))
+                });
+                match render_res {
+                    Some((Ok(PresentOutcome::Presented), stats)) => {
+                        let was_first = recreated
+                            || !slot.target.rendered_once
+                            || slot.target.force_redraw
+                            || force;
+                        slot.target.rendered_once = true;
+                        slot.target.force_redraw = false;
+                        content_dirty = if was_first {
+                            SurfaceContentDirty::Full
+                        } else {
+                            match extract_wgpu_damage_rect(
+                                stats,
+                                slot.target.width,
+                                slot.target.height,
+                            ) {
+                                Some(r) => SurfaceContentDirty::Rect(r),
+                                None => SurfaceContentDirty::Full,
+                            }
+                        };
+                        self.router.mark_presented(win.id);
+                    }
+                    Some((Ok(PresentOutcome::Unchanged), _)) => {
+                        slot.target.force_redraw = false;
+                        if !slot.target.rendered_once {
+                            slot.target.rendered_once = true;
+                            content_dirty = SurfaceContentDirty::Full;
+                        }
+                        self.router.mark_presented(win.id);
+                    }
+                    Some((Ok(PresentOutcome::NotRun | PresentOutcome::Cancelled(_)), _))
+                    | Some((Err(_), _)) => {
+                        slot.target.force_redraw = true;
+                    }
+                    None => {}
+                }
+            }
+            self.layer_inputs.push(SurfaceLayerInput {
+                id: win.id.0 as u64,
+                dst_x: win.content_x_px,
+                dst_y: win.content_y_px,
+                width: slot.target.width,
+                height: slot.target.height,
+                transparent: win.transparent,
+                content_dirty,
+            });
+        }
+
+        let _ = self.damage.sync_surfaces(&self.layer_inputs);
+        if force {
+            self.damage.mark_full_damage();
+        }
+        let back_slot = self.current_back_slot();
+        let Some(plan) = self.damage.plan_slot(back_slot, true) else {
+            self.stats.zero_damage_skips += 1;
+            crate::gpu_compositor::record_wgpu_zero_damage_skip();
+            return Ok(false);
+        };
+
+        let (back_tex, _) = self.target.back();
+        let primary_tex = &self.primary_target.as_ref().unwrap().texture;
+        let damaged_px = plan.damaged_pixels();
+        let layers_composited = if gpu_active {
+            Self::composite_plan_gpu(
+                &self.gpu.device,
+                &self.gpu.queue,
+                back_tex,
+                primary_tex,
+                &self.win_targets,
+                &plan,
+            )?;
+            self.stats.gpu_composites += 1;
+            plan.layers.len() as u64
+        } else {
+            let count = Self::composite_plan_cpu(
+                back_tex,
+                primary_tex,
+                &self.win_targets,
+                &self.layer_inputs,
+                &plan,
+                PixelRect::new(0, 0, width, height),
+            )?;
+            self.stats.cpu_composites += 1;
+            count
+        };
+
+        self.stats.layers_composited += layers_composited;
+        self.stats.damaged_px = self.stats.damaged_px.saturating_add(damaged_px);
+        self.stats.last_damage = Some(plan.damage);
+        crate::gpu_compositor::record_wgpu_composite(gpu_active, damaged_px, layers_composited);
+        self.damage.commit_slot_rendered(back_slot, plan.damage_epoch);
         Ok(true)
     }
 
@@ -315,8 +723,22 @@ impl CranposeWgpuHost {
         self.render_at_nanos(None, false)
     }
 
+    fn flip_paced_tracked(
+        &mut self,
+        present_gop: bool,
+        pace_vsync: bool,
+    ) -> Result<Option<PresentStats>, String> {
+        let slot = self.current_back_slot();
+        let flips_before = self.target.flips();
+        let res = self.target.flip_paced(present_gop, pace_vsync)?;
+        if self.target.flips() > flips_before {
+            self.damage.commit_slot_presented(slot);
+        }
+        Ok(res)
+    }
+
     pub fn flip(&mut self, present_gop: bool) -> Result<Option<PresentStats>, String> {
-        self.target.flip(present_gop)
+        self.flip_paced_tracked(present_gop, false)
     }
 
     #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
@@ -331,7 +753,7 @@ impl CranposeWgpuHost {
 
     pub fn tick(&mut self) -> bool {
         if self.pending_flip {
-            match self.target.flip_paced(true, true) {
+            match self.flip_paced_tracked(true, true) {
                 Ok(Some(ps)) => {
                     self.pending_flip = ps.skipped_busy;
                     return !ps.skipped_busy;
@@ -347,7 +769,7 @@ impl CranposeWgpuHost {
             }
         }
         if let Ok(true) = self.render_frame() {
-            match self.target.flip_paced(true, true) {
+            match self.flip_paced_tracked(true, true) {
                 Ok(Some(ps)) => {
                     self.pending_flip = ps.skipped_busy;
                     return !ps.skipped_busy;

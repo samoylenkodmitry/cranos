@@ -1,12 +1,13 @@
-//! Large reads of the store for saved memory. A second queue of the controller does several of them at a
+//! Large requests of the store for saved memory. A second queue of the controller does several of them at a
 //! time. The first queue stays for everything else, so a guest never waits behind a long line.
 //!
 //! The drive gets only the buffers of this file. A buffer takes the next command after both events:
 //! 1. The drive has answered its last command, or a reset has stopped the drive. Only
 //!    [`NvmeController::reap`] and [`Bulk::drive_stopped`] drop a command.
-//! 2. No core reads the buffer. An [`Answer`] on any core holds it.
+//! 2. No core uses the buffer. A [`Blank`] and a [`Piece`] on any core hold it.
 //!
-//! A user that ends early only drops its ticket. The late answer reaches nobody.
+//! A user that ends early only drops its ticket. The late answer reaches nobody. A write without a user can
+//! still change the disk, so no new write starts before its end.
 use super::background::{self, COMMAND_LIMIT, WAIT};
 use super::controller::NvmeController;
 use super::disk::{OpenDisk, locate};
@@ -16,7 +17,7 @@ use super::{cpu, kprintln, mem};
 use std::sync::{Arc, OnceLock};
 
 type Result<T> = core::result::Result<T, &'static str>;
-type Reply = Arc<OnceLock<Result<Answer>>>;
+type Reply = Arc<OnceLock<Result<Piece>>>;
 
 /// The number of the second queue.
 pub(super) const QUEUE: u16 = 2;
@@ -38,8 +39,11 @@ struct Buffer {
     list: u64,
 }
 
-/// The data of a read.
-pub struct Answer(Data);
+/// Data in the memory of the driver. Nobody changes it: the data of a read, or the data for a write.
+pub struct Piece(Data);
+
+/// Empty memory of the driver for the data of a write. Any core can fill it.
+pub struct Blank(Data);
 
 enum Data {
     /// The length of the data in the buffer.
@@ -47,7 +51,23 @@ enum Data {
     Own(Vec<u8>),
 }
 
-impl Answer {
+impl Blank {
+    /// Copies the data. It is not longer than [`Stream::piece`].
+    pub fn fill(mut self, from: &[u8]) -> Piece {
+        match &mut self.0 {
+            Data::Place(buffer, len) => {
+                assert!(from.len() <= *len);
+                // SAFETY: no command and no other core has the buffer before the end of this function.
+                unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), buffer.data as *mut u8, from.len()) };
+                *len = from.len();
+            }
+            Data::Own(data) => *data = from.to_vec(),
+        }
+        Piece(self.0)
+    }
+}
+
+impl Piece {
     pub fn bytes(&self) -> &[u8] {
         match &self.0 {
             // SAFETY: the drive has ended its command, and the buffer gets no new one before the drop.
@@ -61,8 +81,16 @@ struct Command {
     cid: u16,
     buffer: Arc<Buffer>,
     len: usize,
+    writes: bool,
     /// `None`: the user already has an error.
     reply: Option<Reply>,
+}
+
+impl Command {
+    /// The drive can still write this data to the disk, and nobody waits for it.
+    fn is_lost_write(&self) -> bool {
+        self.writes && self.reply.as_ref().is_none_or(|reply| Arc::strong_count(reply) == 1)
+    }
 }
 
 pub(super) struct Bulk {
@@ -130,15 +158,15 @@ impl Buffer {
 }
 
 impl NvmeController {
-    /// The largest request of [`Stream::read`].
+    /// The largest request of a [`Stream`].
     fn piece(&self) -> usize {
         self.max_xfer_bytes.min(PIECE) / PAGE * PAGE
     }
 
-    fn send_read(&mut self, nsid: u32, sector: usize, at: u64, len: usize, buffer: Arc<Buffer>) -> Reply {
+    fn send(&mut self, nsid: u32, sector: usize, at: u64, len: usize, buffer: Arc<Buffer>, writes: bool) -> Reply {
         let lba = at / sector as u64;
         let mut cmd = NvmeCmd::ZERO;
-        (cmd.cdw0, cmd.nsid) = (2, nsid);
+        (cmd.cdw0, cmd.nsid) = (if writes { 1 } else { 2 }, nsid);
         (cmd.cdw10, cmd.cdw11, cmd.cdw12) = (lba as u32, (lba >> 32) as u32, (len / sector - 1) as u32);
         cmd.prp1 = buffer.data;
         cmd.prp2 = match len.div_ceil(PAGE) {
@@ -153,7 +181,7 @@ impl NvmeController {
         }
         let reply = Reply::default();
         let cid = queue.submit_beside(cmd, |cid| commands.iter().any(|command| command.cid == cid));
-        commands.push(Command { cid, buffer, len, reply: Some(reply.clone()) });
+        commands.push(Command { cid, buffer, len, writes, reply: Some(reply.clone()) });
         self.command_started_beside(now);
         background::set_busy();
         reply
@@ -178,7 +206,7 @@ impl NvmeController {
             answered = true;
             let Command { buffer, len, reply, .. } = self.bulk.commands.remove(at);
             if let Some(reply) = reply {
-                let _ = reply.set(done.result.map(|_| Answer(Data::Place(buffer, len))));
+                let _ = reply.set(done.result.map(|_| Piece(Data::Place(buffer, len))));
             }
         }
         if !self.bulk.is_busy() {
@@ -198,6 +226,16 @@ impl NvmeController {
         answered
     }
 
+    /// Returns true while the drive can still do a write that nobody waits for. A drive that left or failed
+    /// gives an error, because nobody learns the end of its write.
+    fn has_lost_write(&self) -> Result<bool> {
+        let lost = self.bulk.commands.iter().any(Command::is_lost_write);
+        if lost && !self.is_recovering() {
+            self.accepts()?;
+        }
+        Ok(lost)
+    }
+
     /// So many commands may be on their way.
     fn share(&self, urgent: bool) -> usize {
         match urgent {
@@ -208,9 +246,14 @@ impl NvmeController {
     }
 }
 
+/// Returns true while the drive can still do a write of the second queue that nobody waits for.
+pub fn has_lost_write(disk: OpenDisk) -> Result<bool> {
+    locate(disk.index, 0, 0)?.0.has_lost_write()
+}
+
 /// One user of the second queue. A controller with one queue does its requests one after the other.
 ///
-/// Only the desktop core uses it. An [`Answer`] can go to another core.
+/// Only the desktop core uses it. A [`Piece`] can go to another core.
 pub struct Stream {
     disk: OpenDisk,
     /// The recovery of the controller has time until then.
@@ -229,10 +272,10 @@ enum Way {
 }
 
 impl Ticket {
-    pub fn poll(&mut self) -> Option<Result<Answer>> {
+    pub fn poll(&mut self) -> Option<Result<Piece>> {
         match &mut self.0 {
             Way::Second(reply) => Arc::get_mut(reply)?.take(),
-            Way::First(job, _) => job.poll().map(|(_, data)| data.map(|data| Answer(Data::Own(data)))),
+            Way::First(job, _) => job.poll().map(|(_, data)| data.map(|data| Piece(Data::Own(data)))),
         }
     }
 }
@@ -258,17 +301,60 @@ impl Stream {
     /// Asks for whole sectors, at most for one [`Self::piece`]. `None`: no place is free now. A person waits
     /// for an `urgent` request. The other ones leave the drive to its other users.
     pub fn read(&mut self, at: u64, len: usize, urgent: bool) -> Result<Option<Ticket>> {
+        self.start(at, len, urgent, None)
+    }
+
+    /// Writes whole sectors. The data can stay in the write cache of the drive until [`Self::flush`]. `None`:
+    /// not now, see [`Self::read`].
+    pub fn write(&mut self, at: u64, piece: &Piece, urgent: bool) -> Result<Option<Ticket>> {
+        self.start(at, piece.bytes().len(), urgent, Some(piece))
+    }
+
+    /// Memory for a write. `None`: the loads need the rest, or no buffer is free.
+    pub fn blank(&mut self) -> Result<Option<Blank>> {
+        let (controller, ..) = locate(self.disk.index, 0, 0)?;
+        if !controller.bulk.works {
+            return Ok(Some(Blank(Data::Own(Vec::new()))));
+        }
+        let piece = controller.piece();
+        let used = controller.bulk.buffers.iter().filter(|buffer| Arc::strong_count(buffer) > 1).count();
+        if used >= PLACES / 2 {
+            return Ok(None);
+        }
+        Ok(controller.bulk.free_buffer(piece).map(|buffer| Blank(Data::Place(buffer, piece))))
+    }
+
+    /// Brings all writes with an answer from the cache of the drive to the disk.
+    pub async fn flush(&mut self) -> Result<()> {
+        self.disk.flush_later().await
+    }
+
+    fn start(&mut self, at: u64, len: usize, urgent: bool, data: Option<&Piece>) -> Result<Option<Ticket>> {
         let (controller, nsid, sector) = locate(self.disk.index, at, len as u64)?;
         if len == 0 || len > controller.piece() || at % sector as u64 != 0 || len % sector != 0 {
             return Err("invalid NVMe transfer");
         }
-        if !controller.bulk.works {
+        if data.is_some() && controller.has_lost_write()? {
+            return Ok(None);
+        }
+        // The second queue can end between the copy of the data and its write.
+        let place = match data.map(|piece| &piece.0) {
+            Some(Data::Place(buffer, _)) => Some(buffer.clone()),
+            Some(Data::Own(_)) | None => None,
+        };
+        if !controller.bulk.works || data.is_some() && place.is_none() {
             if Arc::strong_count(&self.turn) > 1 {
                 return Ok(None);
             }
             self.most = self.most.max(1);
-            let job = Job::read(self.disk, vec![(at, len)]).without_wait();
-            return Ok(Some(Ticket(Way::First(job, self.turn.clone()))));
+            let job = match data {
+                None => Job::read(self.disk, vec![(at, len)]),
+                Some(piece) => {
+                    self.disk.wrote(controller.epoch());
+                    Job::write(self.disk, vec![(at, len)], piece.bytes().to_vec())
+                }
+            };
+            return Ok(Some(Ticket(Way::First(job.without_wait(), self.turn.clone()))));
         }
         if let Err(error) = controller.accepts() {
             let now = cpu::now_nanos();
@@ -280,8 +366,12 @@ impl Stream {
         if controller.bulk.commands.len() >= controller.share(urgent) {
             return Ok(None);
         }
-        let Some(buffer) = controller.bulk.free_buffer(controller.piece()) else { return Ok(None) };
-        let reply = controller.send_read(nsid, sector, at, len, buffer);
+        let buffer = place.or_else(|| controller.bulk.free_buffer(controller.piece()));
+        let Some(buffer) = buffer else { return Ok(None) };
+        if data.is_some() {
+            self.disk.wrote(controller.epoch());
+        }
+        let reply = controller.send(nsid, sector, at, len, buffer, data.is_some());
         self.most = self.most.max(controller.bulk.commands.len());
         Ok(Some(Ticket(Way::Second(reply))))
     }

@@ -11,6 +11,7 @@ use cranos_runtime::sealed::SaveKey;
 use sha2::{Digest, Sha256};
 
 use super::STEP_NS;
+use crate::chunk_writer::Data;
 use crate::cpu::now_nanos;
 use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
@@ -46,7 +47,15 @@ pub(super) struct Packed {
     pub len: u32,
     pub sha256: [u8; 32],
     /// `None`: the chunk goes to the disk as it is.
-    pub bytes: Option<Vec<u8>>,
+    own: Option<Vec<u8>>,
+    memory: Arc<dyn Memory>,
+    number: usize,
+}
+
+impl Data for Packed {
+    fn bytes(&self) -> &[u8] {
+        self.own.as_deref().or_else(|| self.memory.chunk(self.number)).unwrap_or_default()
+    }
 }
 
 struct Shared {
@@ -107,8 +116,8 @@ impl Shared {
 
     fn end(&self, number: usize, bytes: Option<Vec<u8>>, sha256: [u8; 32]) {
         let len = bytes.as_ref().map_or(CHUNK, Vec::len) as u32;
-        let bytes = bytes.filter(|_| !self.measure);
-        self.ready.lock().insert(number, Packed { len, sha256, bytes });
+        let own = bytes.filter(|_| !self.measure);
+        self.ready.lock().insert(number, Packed { len, sha256, own, memory: self.memory.clone(), number });
     }
 }
 
@@ -142,33 +151,29 @@ impl Chunks {
         Self { shared: Arc::new(shared), given: 0, taken: 0 }
     }
 
+    /// The next chunk, when it is ready. Free processors work on some chunks behind it.
+    pub fn take(&mut self) -> Option<Packed> {
+        let end = self.shared.memory.chunks().min(self.taken + WINDOW);
+        let new = (self.given..end).map(|number| {
+            let shared = self.shared.clone();
+            Work::new(move || shared.begin(number))
+        });
+        spare_work::give(new.collect());
+        self.given = end;
+        let packed = self.shared.ready.lock().remove(&self.taken)?;
+        self.taken += 1;
+        Some(packed)
+    }
+
+    /// Waits for the next chunk. `None`: the caller has all of them.
     pub async fn next(&mut self) -> Option<Packed> {
-        let count = self.shared.memory.chunks();
-        if self.taken == count {
-            return None;
-        }
-        loop {
-            let end = count.min(self.taken + WINDOW);
-            spare_work::give(
-                (self.given..end)
-                    .map(|number| {
-                        let shared = self.shared.clone();
-                        Work::new(move || shared.begin(number))
-                    })
-                    .collect(),
-            );
-            self.given = end;
-            if let Some(packed) = self.shared.ready.lock().remove(&self.taken) {
-                self.taken += 1;
+        while self.taken < self.shared.memory.chunks() {
+            if let Some(packed) = self.take() {
                 return Some(packed);
             }
             spare_work::help(now_nanos() + STEP_NS);
             checkpoint().await;
         }
-    }
-
-    /// The bytes of the chunk that [`Self::next`] returned last, when it goes to the disk as it is.
-    pub fn raw(&self) -> &[u8] {
-        self.shared.raw(self.taken - 1, &None)
+        None
     }
 }

@@ -1303,7 +1303,9 @@ mod transmit;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
 
-pub use client::{AsyncTcpStream, block_on_net, dns_resolve_async, sntp_query_async};
+pub use client::{
+    AsyncTcpStream, TcpNonblockErr, block_on_net, dns_resolve_async, sntp_query_async,
+};
 
 const DEFERRED_HOST_RX_CAP: usize = 64;
 
@@ -6641,6 +6643,18 @@ pub fn shutdown_for_reboot() {
             ki.hw.shutdown_dma();
         }
     }
+}
+
+/// Allocates an ephemeral UDP/TCP port from the network stack's dynamic port counter.
+pub fn alloc_ephemeral_port() -> Result<u16, &'static str> {
+    if is_airgap() {
+        return Err("airgap mode active");
+    }
+    let mut guard = NET_STATE.lock();
+    let st = guard.as_mut().ok_or("network stack unavailable")?;
+    let port = st.ephemeral_port;
+    st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+    Ok(port)
 }
 
 /// Registers an independent UDP consumer on `port` across all active network interfaces.

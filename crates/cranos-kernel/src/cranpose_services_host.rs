@@ -341,6 +341,8 @@ pub fn install(logical_w: f32, logical_h: f32, scale: f32) {
     set_platform_screen_capture(Arc::new(CranosScreenCapture));
     set_platform_preferences(Arc::new(CranosPreferences::load()));
     set_platform_file_picker(Rc::new(CranosFilePicker));
+    crate::cranpose_platform::install();
     crate::crandesk_app::register();
+    crate::crangram_app::register();
     crate::embedded_apps::init_all();
 }

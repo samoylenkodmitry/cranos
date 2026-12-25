@@ -203,6 +203,16 @@ pub fn read_mic_pcm(surface: u64, dst: &mut [u8]) -> usize {
     st.mic.read_pcm(dst)
 }
 
+/// Reads buffered 48 kHz S16LE microphone PCM for a native CranOS host application (such as
+/// `cranpose-audio`'s input backend) without guest-window visibility gating.
+pub fn read_native_mic_pcm(dst: &mut [u8]) -> usize {
+    let mut st = AUDIO.lock();
+    if !st.cfg.mic_enabled || st.cfg.mic_source == MicSource::Off {
+        return 0;
+    }
+    st.mic.read_pcm(dst)
+}
+
 #[allow(dead_code)]
 pub fn register_mic_consumer() {
     let want = {

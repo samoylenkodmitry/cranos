@@ -80,15 +80,25 @@ pub const DEFAULT_GUEST_PAT: u64 = 0x0007_0406_0007_0406;
 pub const VMCS_LINK_POINTER_NONE: u64 = u64::MAX;
 pub const GUEST_CS_ACCESS_RIGHTS_64: u32 = 0xA09B;
 pub const GUEST_DATA_ACCESS_RIGHTS_64: u32 = 0xC093;
+pub const GUEST_CS_ACCESS_RIGHTS_REAL16: u32 = 0x009B;
+pub const GUEST_DATA_ACCESS_RIGHTS_REAL16: u32 = 0x0093;
 pub const GUEST_TR_ACCESS_RIGHTS_64_BUSY: u32 = 0x008B;
 pub const GUEST_SEG_UNUSABLE: u32 = 1 << 16;
+pub const MSR_IA32_TSC: u32 = 0x0010;
+pub const MSR_IA32_APIC_BASE: u32 = 0x001B;
 pub const MSR_IA32_SYSENTER_CS: u32 = 0x0174;
 pub const MSR_IA32_SYSENTER_ESP: u32 = 0x0175;
 pub const MSR_IA32_SYSENTER_EIP: u32 = 0x0176;
+pub const MSR_IA32_MISC_ENABLE: u32 = 0x01A0;
 pub const MSR_IA32_PAT: u32 = 0x0277;
 pub const MSR_IA32_EFER: u32 = 0xC000_0080;
+pub const MSR_IA32_STAR: u32 = 0xC000_0081;
+pub const MSR_IA32_LSTAR: u32 = 0xC000_0082;
+pub const MSR_IA32_CSTAR: u32 = 0xC000_0083;
+pub const MSR_IA32_FMASK: u32 = 0xC000_0084;
 pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
 pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 // Pin-based VM-execution control bits (SDM Table 25-5).
 pub const PIN_EXTERNAL_INT_EXITING: u32 = 1 << 0;
@@ -167,6 +177,19 @@ pub const MAX_EPT_4LEVEL_GPA: u64 = 1u64 << 48;
 pub const EPT_ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 /// Physical address bitmask for 2 MiB-aligned EPT leaf PDEs (`bits 51:21`).
 pub const EPT_ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
+/// `EPTP` bit 6: enables hardware tracking of EPT Accessed and Dirty flags.
+pub const EPTP_ENABLE_AD_BITS: u64 = 1 << 6;
+/// EPT leaf permission mask (`R | W | X`).
+pub const EPT_PRESENT_MASK: u64 = 0x7;
+/// EPT 2 MiB large-page leaf indicator (`PDE` bit 7).
+pub const EPT_PS_2M_BIT: u64 = 1 << 7;
+/// EPT Accessed flag (`bit 8`, set by hardware when `EPTP[6] = 1`).
+pub const EPT_ACCESSED_BIT: u64 = 1 << 8;
+/// EPT Dirty flag (`bit 9`, set by hardware on guest writes when `EPTP[6] = 1`).
+pub const EPT_DIRTY_BIT: u64 = 1 << 9;
+/// Preserved EPT leaf attribute bits when splitting a 2 MiB leaf into 4 KiB PTEs.
+pub const EPT_LEAF_ATTR_MASK: u64 =
+    EPT_PRESENT_MASK | (0x7 << 3) | (1 << 6) | EPT_ACCESSED_BIT | EPT_DIRTY_BIT;
 
 // ============================================================================
 // VMX Capability MSR Parser & Control Adjustment
@@ -236,6 +259,10 @@ pub enum VtxSupportError {
     InvalidControlRegister,
     /// Supplied `EPTP` value violates 4-level alignment, memory-type, or reserved-bit rules.
     InvalidEptPointer,
+    /// EPT leaf entry is not a valid present 2 MiB leaf eligible for 4 KiB splitting.
+    InvalidEptLeaf,
+    /// All non-zero 16-bit `VPID` identifiers (`1..=65535`) are currently allocated.
+    VpidExhausted,
 }
 
 impl VtxSupportError {
@@ -264,6 +291,8 @@ impl VtxSupportError {
             Self::InvalidEptPointer => {
                 "EPTP value is misaligned or has invalid walk/memory-type bits"
             }
+            Self::InvalidEptLeaf => "EPT entry is not a valid present 2 MiB leaf",
+            Self::VpidExhausted => "All non-zero VPID identifiers are currently allocated",
         }
     }
 }
@@ -1805,6 +1834,26 @@ impl VmcsGuestSegment {
             access_rights: GUEST_SEG_UNUSABLE,
         }
     }
+
+    /// 16-bit real-mode code segment (`base = selector << 4`, `limit = 0xFFFF`, `P=1, S=1, Type=0xB`).
+    pub const fn real16_code(selector: u16) -> Self {
+        Self {
+            selector,
+            base: (selector as u64) << 4,
+            limit: 0xFFFF,
+            access_rights: GUEST_CS_ACCESS_RIGHTS_REAL16,
+        }
+    }
+
+    /// 16-bit real-mode data/stack segment (`base = selector << 4`, `limit = 0xFFFF`, `P=1, S=1, Type=0x3`).
+    pub const fn real16_data(selector: u16) -> Self {
+        Self {
+            selector,
+            base: (selector as u64) << 4,
+            limit: 0xFFFF,
+            access_rights: GUEST_DATA_ACCESS_RIGHTS_REAL16,
+        }
+    }
 }
 
 /// Guest CPU state programmed into the VMCS guest-state area (SDM Section 27.3.1).
@@ -1904,6 +1953,64 @@ impl VmcsGuestState {
         }
     }
 
+    /// Builds a validated 16-bit real-mode guest state using Intel Unrestricted Guest
+    /// (`CR0.PE = 0`, `CR0.PG = 0`, `IA32_EFER = 0`).
+    pub const fn unrestricted_real_mode(
+        caps: &VmxCapabilities,
+        cs_selector: u16,
+        rip: u16,
+        ss_selector: u16,
+        rsp: u16,
+    ) -> Result<Self, VmcsValidationError> {
+        if !caps.unrestricted_guest {
+            return Err(VmcsValidationError::UnsupportedCapability(
+                VtxSupportError::MissingUnrestrictedGuest,
+            ));
+        }
+        let cr0 = match adjust_guest_cr0(CR0_ET | CR0_NE, caps.cr0_fixed0, caps.cr0_fixed1, true) {
+            Ok(v) => v,
+            Err(_) => return Err(VmcsValidationError::InvalidGuestControlRegister("cr0")),
+        };
+        let cr4 = adjust_vmx_fixed_cr(CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
+        let data = VmcsGuestSegment::real16_data(ss_selector);
+        let state = Self {
+            mode: GuestMode::UnrestrictedBoot,
+            es: data,
+            cs: VmcsGuestSegment::real16_code(cs_selector),
+            ss: data,
+            ds: data,
+            fs: data,
+            gs: data,
+            ldtr: VmcsGuestSegment::unusable(),
+            tr: VmcsGuestSegment::busy_tss64(0, 0, 0xFFFF),
+            gdtr_base: 0,
+            gdtr_limit: 0xFFFF,
+            idtr_base: 0,
+            idtr_limit: 0x03FF,
+            cr0,
+            cr3: 0,
+            cr4,
+            dr7: 0x400,
+            rsp: rsp as u64,
+            rip: rip as u64,
+            rflags: 0x2,
+            ia32_debugctl: 0,
+            ia32_pat: DEFAULT_GUEST_PAT,
+            ia32_efer: 0,
+            sysenter_cs: 0,
+            sysenter_esp: 0,
+            sysenter_eip: 0,
+            activity_state: 0,
+            interruptibility_state: 0,
+            pending_debug_exceptions: 0,
+            vmcs_link_pointer: VMCS_LINK_POINTER_NONE,
+        };
+        match state.validate(caps) {
+            Ok(()) => Ok(state),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Validates VMCS guest-state invariants (SDM Vol. 3C Section 27.3.1).
     pub const fn validate(&self, caps: &VmxCapabilities) -> Result<(), VmcsValidationError> {
         let relax_pe_pg = matches!(self.mode, GuestMode::UnrestrictedBoot);
@@ -1952,8 +2059,31 @@ impl VmcsGuestState {
             {
                 return Err(VmcsValidationError::InvalidGuestTrAccessRights);
             }
-        } else if (self.tr.access_rights & GUEST_SEG_UNUSABLE) != 0 {
-            return Err(VmcsValidationError::InvalidGuestTrAccessRights);
+        } else {
+            if !caps.unrestricted_guest {
+                return Err(VmcsValidationError::UnsupportedCapability(
+                    VtxSupportError::MissingUnrestrictedGuest,
+                ));
+            }
+            if (self.ia32_efer & EFER_LMA) != 0 {
+                return Err(VmcsValidationError::InvalidGuestEfer);
+            }
+            let cs_ar = self.cs.access_rights;
+            if (cs_ar & GUEST_SEG_UNUSABLE) != 0
+                || (cs_ar & (1 << 7)) == 0
+                || (cs_ar & (1 << 13)) != 0
+            {
+                return Err(VmcsValidationError::InvalidGuestCsAccessRights);
+            }
+            let tr_ar = self.tr.access_rights;
+            let tr_ty = tr_ar & 0xF;
+            if (tr_ar & GUEST_SEG_UNUSABLE) != 0
+                || (tr_ar & (1 << 7)) == 0
+                || (tr_ar & (1 << 4)) != 0
+                || (tr_ty != 3 && tr_ty != 0xB)
+            {
+                return Err(VmcsValidationError::InvalidGuestTrAccessRights);
+            }
         }
 
         // TR selector TI bit (bit 2) must always be 0; LDTR TI bit must be 0 when usable.
@@ -2324,4 +2454,483 @@ pub fn populate_vtx_probe_guest_ram(buf: &mut [u8]) -> Result<(), EptError> {
     let code_off = VTX_PROBE_CODE_GPA as usize;
     buf[code_off..code_off + VTX_PROBE_GUEST_CODE.len()].copy_from_slice(VTX_PROBE_GUEST_CODE);
     Ok(())
+}
+
+// ============================================================================
+// EPT Accessed/Dirty Tracking, 2 MiB -> 4 KiB Split & Multi-vCPU VPID Allocator
+// ============================================================================
+
+/// Returns `true` when the EPT leaf Accessed flag (`bit 8`) is set.
+pub const fn ept_entry_is_accessed(entry: u64) -> bool {
+    (entry & EPT_ACCESSED_BIT) != 0
+}
+
+/// Returns `true` when the EPT leaf Dirty flag (`bit 9`) is set.
+pub const fn ept_entry_is_dirty(entry: u64) -> bool {
+    (entry & EPT_DIRTY_BIT) != 0
+}
+
+/// Returns `entry` with the EPT Dirty bit (`bit 9`) cleared.
+pub const fn ept_entry_clear_dirty(entry: u64) -> u64 {
+    entry & !EPT_DIRTY_BIT
+}
+
+/// Returns `entry` with both EPT Accessed (`bit 8`) and Dirty (`bit 9`) bits cleared.
+pub const fn ept_entry_clear_ad(entry: u64) -> u64 {
+    entry & !(EPT_ACCESSED_BIT | EPT_DIRTY_BIT)
+}
+
+/// Clears the EPT Write permission (`bit 1`) on a readable leaf for Copy-on-Write protection.
+/// Returns `None` if `entry` is not present or lacks Read (`bit 0`).
+pub const fn ept_entry_make_read_only(entry: u64) -> Option<u64> {
+    if (entry & 1) == 0 {
+        return None;
+    }
+    Some(entry & !(1u64 << 1))
+}
+
+/// Splits a validated 2 MiB Intel EPT leaf PDE into 512 equivalent 4 KiB PTEs, preserving
+/// host physical addresses, permissions, memory type, ignore-PAT, and Accessed/Dirty bits.
+pub fn split_ept_2m_leaf_into_4k(leaf_entry: u64) -> Result<[u64; 512], VtxSupportError> {
+    if (leaf_entry & EPT_PRESENT_MASK) == 0 || (leaf_entry & EPT_PS_2M_BIT) == 0 {
+        return Err(VtxSupportError::InvalidEptLeaf);
+    }
+    let reserved_low_pa = EPT_ADDR_MASK_4K ^ EPT_ADDR_MASK_2M;
+    let reserved_high = !0x000F_FFFF_FFFF_FFFFu64;
+    if (leaf_entry & (reserved_low_pa | reserved_high)) != 0 {
+        return Err(VtxSupportError::InvalidEptLeaf);
+    }
+    let base_hpa = leaf_entry & EPT_ADDR_MASK_2M;
+    let attrs = leaf_entry & EPT_LEAF_ATTR_MASK;
+    let mut entries = [0u64; 512];
+    let mut i = 0usize;
+    while i < 512 {
+        let hpa = base_hpa + (i as u64) * PAGE_4K;
+        entries[i] = (hpa & EPT_ADDR_MASK_4K) | attrs;
+        i += 1;
+    }
+    Ok(entries)
+}
+
+/// Aggregated EPT Accessed/Dirty harvest report across one guest address space.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EptDirtySummary {
+    pub dirty_4k_gpas: Vec<u64>,
+    pub dirty_2m_gpas: Vec<u64>,
+    pub accessed_4k_count: usize,
+    pub accessed_2m_count: usize,
+}
+
+impl EptDirtySummary {
+    /// Total dirty guest memory in bytes (`4 KiB` + `2 MiB` leaves).
+    pub fn dirty_bytes(&self) -> u64 {
+        (self.dirty_4k_gpas.len() as u64) * PAGE_4K + (self.dirty_2m_gpas.len() as u64) * PAGE_2M
+    }
+
+    /// Total number of dirty leaf entries harvested.
+    pub fn total_dirty_pages(&self) -> usize {
+        self.dirty_4k_gpas.len() + self.dirty_2m_gpas.len()
+    }
+
+    /// Returns `true` when zero dirty leaves were observed.
+    pub fn is_empty(&self) -> bool {
+        self.dirty_4k_gpas.is_empty() && self.dirty_2m_gpas.is_empty()
+    }
+}
+
+/// Deterministic non-zero 16-bit `VPID` allocator (`1..=max_vpid`, up to `65535`).
+///
+/// Guarantees `VPID = 0` (reserved for VMX root operation) is never issued, never hands out
+/// an active `VPID` twice, advances round-robin to minimize TLB tag churn, and requires
+/// explicit release after `INVVPID` invalidation.
+#[derive(Clone, Debug)]
+pub struct VpidAllocator {
+    max_vpid: u16,
+    next_cursor: u16,
+    active_count: usize,
+    in_use: Vec<u64>,
+}
+
+impl Default for VpidAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VpidAllocator {
+    /// Creates an allocator managing the full architectural non-zero range `1..=65535`.
+    pub fn new() -> Self {
+        Self::with_max_vpid(u16::MAX)
+    }
+
+    /// Creates an allocator managing non-zero VPIDs in `1..=max_vpid`.
+    pub fn with_max_vpid(max_vpid: u16) -> Self {
+        let slots = (max_vpid as usize) + 1;
+        let words = slots.div_ceil(64);
+        Self {
+            max_vpid,
+            next_cursor: 1,
+            active_count: 0,
+            in_use: alloc::vec![0u64; words],
+        }
+    }
+
+    /// Maximum number of concurrently active VPIDs (`max_vpid as usize`).
+    pub fn capacity(&self) -> usize {
+        self.max_vpid as usize
+    }
+
+    /// Number of currently allocated VPIDs.
+    pub fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    /// Returns `true` when `vpid` is currently allocated.
+    pub fn is_allocated(&self, vpid: u16) -> bool {
+        if vpid == 0 || vpid > self.max_vpid {
+            return false;
+        }
+        let idx = vpid as usize;
+        (self.in_use[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    /// Allocates the next unused non-zero `VPID`, failing closed on exhaustion.
+    pub fn allocate(&mut self) -> Result<u16, VtxSupportError> {
+        if self.max_vpid == 0 || self.active_count >= self.max_vpid as usize {
+            return Err(VtxSupportError::VpidExhausted);
+        }
+        let max = self.max_vpid as usize;
+        let start = (self.next_cursor as usize).clamp(1, max);
+        for offset in 0..max {
+            let candidate = ((start - 1 + offset) % max) + 1;
+            let word = &mut self.in_use[candidate >> 6];
+            let bit = 1u64 << (candidate & 63);
+            if (*word & bit) == 0 {
+                *word |= bit;
+                self.active_count += 1;
+                self.next_cursor = ((candidate % max) + 1) as u16;
+                return Ok(candidate as u16);
+            }
+        }
+        Err(VtxSupportError::VpidExhausted)
+    }
+
+    /// Releases `vpid` back to the pool **after** the caller has executed `INVVPID`.
+    /// Returns `false` if `vpid` was `0`, out of range, or not currently allocated.
+    pub fn release_after_invvpid(&mut self, vpid: u16) -> bool {
+        if vpid == 0 || vpid > self.max_vpid {
+            return false;
+        }
+        let idx = vpid as usize;
+        let word = &mut self.in_use[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) == 0 {
+            return false;
+        }
+        *word &= !bit;
+        self.active_count -= 1;
+        true
+    }
+}
+
+// ============================================================================
+// 64-Bit Linux `bzImage` Direct-Boot Planner (`POST /vm/vtx_boot_linux`)
+// ============================================================================
+
+/// Minimum guest RAM required for Intel VT-x Linux direct boot (64 MiB).
+pub const VTX_LINUX_MIN_RAM_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum low-RAM identity ceiling for Intel VT-x Linux direct boot (2 GiB).
+pub const VTX_LINUX_MAX_RAM_BYTES: usize = 2048 * 1024 * 1024;
+/// Guest PML4 physical address for Linux direct boot.
+pub const VTX_LINUX_PML4_GPA: u64 = 0x0000_1000;
+/// Guest PDPT physical address for Linux direct boot.
+pub const VTX_LINUX_PDPT_GPA: u64 = 0x0000_2000;
+/// Base physical address of 4 contiguous guest PD pages covering `[0, 4 GiB)`.
+pub const VTX_LINUX_PD_BASE_GPA: u64 = 0x0000_3000;
+/// Guest GDT physical address for Linux direct boot.
+pub const VTX_LINUX_GDT_GPA: u64 = 0x0000_8000;
+/// Guest 64-bit Busy TSS physical address for Linux direct boot.
+pub const VTX_LINUX_TSS_GPA: u64 = 0x0000_9000;
+/// Linux `boot_params` zero-page GPA.
+pub const VTX_LINUX_BOOT_PARAMS_GPA: u64 = 0x0001_0000;
+/// Linux kernel command-line buffer GPA (`1024` bytes including NUL).
+pub const VTX_LINUX_CMDLINE_GPA: u64 = 0x0002_0000;
+/// Maximum command-line length excluding trailing NUL terminator.
+pub const VTX_LINUX_MAX_CMDLINE_BYTES: usize = 1023;
+/// Initial 64-bit stack top GPA for Linux `startup_64`.
+pub const VTX_LINUX_STACK_TOP_GPA: u64 = 0x0009_0000;
+/// Protected-mode `bzImage` payload load GPA (`16 MiB`).
+pub const VTX_LINUX_KERNEL_LOAD_GPA: u64 = 0x0100_0000;
+/// Linux x86-64 `startup_64` entry GPA (`kernel_load_gpa + 0x200`).
+pub const VTX_LINUX_ENTRY_GPA: u64 = VTX_LINUX_KERNEL_LOAD_GPA + 0x200;
+
+/// Errors returned while validating or populating a [`VtxLinuxBootPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtxLinuxBootError {
+    InvalidBzImageHeader,
+    TruncatedBzImagePayload,
+    RamTooSmall,
+    RamMisaligned,
+    RamTooLarge,
+    CommandLineTooLong,
+    KernelExceedsRam,
+    InitrdOverlapsKernel,
+    BufferTooSmall,
+}
+
+/// One Linux x86 E820 memory map entry (`struct boot_e820_entry`, 20 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtxE820Entry {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u32,
+}
+
+/// Validated non-overlapping guest memory layout for direct 64-bit Linux `bzImage` boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VtxLinuxBootPlan {
+    pub ram_bytes: usize,
+    pub setup_sects: usize,
+    pub boot_protocol: u16,
+    pub hdr_copy_end: usize,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+    pub pml4_gpa: u64,
+    pub pdpt_gpa: u64,
+    pub pd_base_gpa: u64,
+    pub gdt_gpa: u64,
+    pub tss_gpa: u64,
+    pub boot_params_gpa: u64,
+    pub cmdline_gpa: u64,
+    pub initial_rsp: u64,
+    pub kernel_load_gpa: u64,
+    pub entry_gpa: u64,
+    pub initrd_gpa: Option<u64>,
+    pub initrd_len: usize,
+    pub e820: [VtxE820Entry; 3],
+}
+
+impl VtxLinuxBootPlan {
+    /// Parses a Linux x86 `bzImage` header and computes a non-overlapping guest memory plan.
+    pub fn plan(
+        bzimage: &[u8],
+        initrd_len: usize,
+        cmdline: &str,
+        ram_bytes: usize,
+    ) -> Result<Self, VtxLinuxBootError> {
+        if ram_bytes < VTX_LINUX_MIN_RAM_BYTES {
+            return Err(VtxLinuxBootError::RamTooSmall);
+        }
+        if ram_bytes > VTX_LINUX_MAX_RAM_BYTES {
+            return Err(VtxLinuxBootError::RamTooLarge);
+        }
+        if !(ram_bytes as u64).is_multiple_of(PAGE_2M) {
+            return Err(VtxLinuxBootError::RamMisaligned);
+        }
+        if cmdline.len() > VTX_LINUX_MAX_CMDLINE_BYTES {
+            return Err(VtxLinuxBootError::CommandLineTooLong);
+        }
+        if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
+            return Err(VtxLinuxBootError::InvalidBzImageHeader);
+        }
+        let setup_sects = if bzimage[0x1F1] == 0 {
+            4
+        } else {
+            bzimage[0x1F1] as usize
+        };
+        let boot_protocol = u16::from_le_bytes([bzimage[0x206], bzimage[0x207]]);
+        let initrd_addr_max = u32::from_le_bytes([
+            bzimage[0x22C],
+            bzimage[0x22D],
+            bzimage[0x22E],
+            bzimage[0x22F],
+        ]) as u64;
+        let payload_offset = (setup_sects + 1) * 512;
+        if payload_offset + 0x200 >= bzimage.len() {
+            return Err(VtxLinuxBootError::TruncatedBzImagePayload);
+        }
+        let payload_len = bzimage.len() - payload_offset;
+        let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+            .clamp(0x268, 0x290)
+            .min(bzimage.len());
+
+        let ram_u64 = ram_bytes as u64;
+        let kernel_end = VTX_LINUX_KERNEL_LOAD_GPA
+            .checked_add(payload_len as u64)
+            .ok_or(VtxLinuxBootError::KernelExceedsRam)?;
+        if kernel_end > ram_u64 {
+            return Err(VtxLinuxBootError::KernelExceedsRam);
+        }
+        // Page-align kernel end upwards so initrd never shares a 4 KiB page with kernel payload.
+        let kernel_end_aligned = (kernel_end + (PAGE_4K - 1)) & !(PAGE_4K - 1);
+
+        let initrd_gpa = if initrd_len == 0 {
+            None
+        } else {
+            let cap_limit = if initrd_addr_max != 0 {
+                initrd_addr_max.saturating_add(1)
+            } else {
+                0x3800_0000
+            };
+            let cap = ram_u64.min(cap_limit);
+            let placed = cap
+                .checked_sub(initrd_len as u64)
+                .ok_or(VtxLinuxBootError::InitrdOverlapsKernel)?
+                & !(PAGE_4K - 1);
+            let initrd_end = placed
+                .checked_add(initrd_len as u64)
+                .ok_or(VtxLinuxBootError::InitrdOverlapsKernel)?;
+            if placed < kernel_end_aligned || initrd_end > ram_u64 {
+                return Err(VtxLinuxBootError::InitrdOverlapsKernel);
+            }
+            Some(placed)
+        };
+
+        let e820 = [
+            VtxE820Entry {
+                addr: 0,
+                size: 0x0009_F000,
+                kind: 1, // E820_RAM
+            },
+            VtxE820Entry {
+                addr: 0x0009_F000,
+                size: 0x0006_1000,
+                kind: 2, // E820_RESERVED (EBDA + BIOS)
+            },
+            VtxE820Entry {
+                addr: 0x0010_0000,
+                size: ram_u64 - 0x0010_0000,
+                kind: 1, // E820_RAM
+            },
+        ];
+
+        Ok(Self {
+            ram_bytes,
+            setup_sects,
+            boot_protocol,
+            hdr_copy_end,
+            payload_offset,
+            payload_len,
+            pml4_gpa: VTX_LINUX_PML4_GPA,
+            pdpt_gpa: VTX_LINUX_PDPT_GPA,
+            pd_base_gpa: VTX_LINUX_PD_BASE_GPA,
+            gdt_gpa: VTX_LINUX_GDT_GPA,
+            tss_gpa: VTX_LINUX_TSS_GPA,
+            boot_params_gpa: VTX_LINUX_BOOT_PARAMS_GPA,
+            cmdline_gpa: VTX_LINUX_CMDLINE_GPA,
+            initial_rsp: VTX_LINUX_STACK_TOP_GPA,
+            kernel_load_gpa: VTX_LINUX_KERNEL_LOAD_GPA,
+            entry_gpa: VTX_LINUX_ENTRY_GPA,
+            initrd_gpa,
+            initrd_len,
+            e820,
+        })
+    }
+
+    /// Writes 4-level guest identity page tables (`0..4 GiB`), 64-bit GDT + Busy TSS,
+    /// Linux `boot_params` zero-page + E820 table, command line, kernel payload, and optional
+    /// initrd into `ram` with full bounds checking and zero `unsafe`.
+    pub fn write_into_guest_ram(
+        &self,
+        ram: &mut [u8],
+        bzimage: &[u8],
+        initrd: &[u8],
+        cmdline: &str,
+    ) -> Result<(), VtxLinuxBootError> {
+        if ram.len() < self.ram_bytes {
+            return Err(VtxLinuxBootError::BufferTooSmall);
+        }
+        if bzimage.len() < self.payload_offset + self.payload_len
+            || bzimage.len() < self.hdr_copy_end
+        {
+            return Err(VtxLinuxBootError::TruncatedBzImagePayload);
+        }
+        if initrd.len() != self.initrd_len {
+            return Err(VtxLinuxBootError::BufferTooSmall);
+        }
+        if cmdline.len() > VTX_LINUX_MAX_CMDLINE_BYTES {
+            return Err(VtxLinuxBootError::CommandLineTooLong);
+        }
+
+        // Zero low boot metadata area [0, 0x30000) before populating page tables & boot_params.
+        ram[..0x0003_0000].fill(0);
+
+        let write_u64 = |mem: &mut [u8], off: u64, val: u64| {
+            let idx = off as usize;
+            mem[idx..idx + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let write_u32 = |mem: &mut [u8], off: u64, val: u32| {
+            let idx = off as usize;
+            mem[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let write_u16 = |mem: &mut [u8], off: u64, val: u16| {
+            let idx = off as usize;
+            mem[idx..idx + 2].copy_from_slice(&val.to_le_bytes());
+        };
+
+        // 4-level guest identity page tables mapping [0, 4 GiB) via 2 MiB leaf PDEs.
+        write_u64(ram, self.pml4_gpa, self.pdpt_gpa | 0x3);
+        for gib in 0u64..4 {
+            let pd_gpa = self.pd_base_gpa + gib * PAGE_4K;
+            write_u64(ram, self.pdpt_gpa + gib * 8, pd_gpa | 0x3);
+            for pde_idx in 0u64..512 {
+                let phys = (gib << 30) | (pde_idx << 21);
+                write_u64(ram, pd_gpa + pde_idx * 8, phys | 0x83);
+            }
+        }
+
+        // 64-bit guest GDT: Null, Code64 (0x08), Data64 (0x10), 64-bit Busy TSS (0x18..0x20).
+        let tss_limit = 0x67u64;
+        let tss_low = (tss_limit & 0xFFFF)
+            | ((self.tss_gpa & 0x00FF_FFFF) << 16)
+            | (0x8Bu64 << 40)
+            | (((tss_limit >> 16) & 0xF) << 48)
+            | (((self.tss_gpa >> 24) & 0xFF) << 56);
+        let tss_high = self.tss_gpa >> 32;
+        write_u64(ram, self.gdt_gpa, 0);
+        write_u64(ram, self.gdt_gpa + 8, 0x00AF_9B00_0000_FFFF);
+        write_u64(ram, self.gdt_gpa + 16, 0x00CF_9300_0000_FFFF);
+        write_u64(ram, self.gdt_gpa + 24, tss_low);
+        write_u64(ram, self.gdt_gpa + 32, tss_high);
+        write_u16(ram, self.tss_gpa + 102, 0x0068);
+
+        // Linux `boot_params` zero-page.
+        let bp = self.boot_params_gpa;
+        let hdr_len = self.hdr_copy_end - 0x1F1;
+        let bp_hdr_off = (bp as usize) + 0x1F1;
+        ram[bp_hdr_off..bp_hdr_off + hdr_len].copy_from_slice(&bzimage[0x1F1..self.hdr_copy_end]);
+        ram[(bp as usize) + 0x210] = 0xFF; // type_of_loader = undefined
+        ram[(bp as usize) + 0x211] |= 0x80; // CAN_USE_HEAP
+        write_u16(ram, bp + 0x224, 0xFE00); // heap_end_ptr
+        write_u32(ram, bp + 0x228, self.cmdline_gpa as u32);
+        ram[(bp as usize) + 0x1E8] = self.e820.len() as u8; // e820_entries
+        for (i, entry) in self.e820.iter().enumerate() {
+            let off = bp + 0x2D0 + (i as u64) * 20;
+            write_u64(ram, off, entry.addr);
+            write_u64(ram, off + 8, entry.size);
+            write_u32(ram, off + 16, entry.kind);
+        }
+
+        // Command line (NUL-terminated).
+        let cmd_off = self.cmdline_gpa as usize;
+        ram[cmd_off..cmd_off + cmdline.len()].copy_from_slice(cmdline.as_bytes());
+        ram[cmd_off + cmdline.len()] = 0;
+
+        // Protected-mode kernel payload at `kernel_load_gpa`.
+        let k_off = self.kernel_load_gpa as usize;
+        ram[k_off..k_off + self.payload_len]
+            .copy_from_slice(&bzimage[self.payload_offset..self.payload_offset + self.payload_len]);
+
+        // Optional initrd.
+        if let Some(initrd_gpa) = self.initrd_gpa {
+            let i_off = initrd_gpa as usize;
+            ram[i_off..i_off + initrd.len()].copy_from_slice(initrd);
+            write_u32(ram, bp + 0x218, initrd_gpa as u32);
+            write_u32(ram, bp + 0x21C, initrd.len() as u32);
+            write_u32(ram, bp + 0x0C0, (initrd_gpa >> 32) as u32);
+            write_u32(ram, bp + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+        }
+
+        Ok(())
+    }
 }

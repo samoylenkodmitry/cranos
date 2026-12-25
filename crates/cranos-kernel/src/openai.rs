@@ -25,6 +25,7 @@ pub struct OpenAiChatRequest {
     pub tool_mode: ToolMode,
     pub stream: bool,
     pub include_usage: bool,
+    pub return_token_ids: bool,
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -509,6 +510,8 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
     };
 
     let stream = root.get("stream").and_then(JsonVal::as_bool).unwrap_or(false);
+    let return_token_ids =
+        !stream && root.get("return_token_ids").and_then(JsonVal::as_bool) == Some(true);
     let include_usage = root
         .get("stream_options")
         .and_then(|so| so.get("include_usage"))
@@ -560,6 +563,7 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
         tool_mode,
         stream,
         include_usage,
+        return_token_ids,
         max_tokens,
         temperature,
         top_p,
@@ -728,6 +732,7 @@ pub fn format_completion_json(
     tool_calls: &[EmittedToolCall],
     finish_reason: &str,
     usage: UsageStats,
+    token_ids: Option<&[u32]>,
 ) -> String {
     let content_field = if content.is_empty() && !tool_calls.is_empty() {
         String::from("null")
@@ -739,8 +744,12 @@ pub fn format_completion_json(
     } else {
         format!(",\"tool_calls\":{}", format_tool_calls_array(tool_calls))
     };
+    let ids = token_ids.map_or_else(String::new, |tokens| {
+        let array = serde_json::to_string(tokens).expect("u32 token IDs are JSON numbers");
+        format!(",\"token_ids\":{array}")
+    });
     format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":\"{}\"}}],\"usage\":{}}}\n",
+        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":\"{}\"{ids}}}],\"usage\":{}}}\n",
         json_escape(req_id),
         created,
         json_escape_strict(model),

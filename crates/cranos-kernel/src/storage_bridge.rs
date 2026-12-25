@@ -29,8 +29,8 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, DirectRead, FsKind, FsProbe, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
-    Restarts, StorageLeaseTable,
+    CLAIMED_WRITE, DirectRead, Ext4Part, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc,
+    PartitionOwner, Restarts, StorageLeaseTable,
 };
 use cranos_runtime::unsaved_files::{self, Unsaved};
 use cranos_runtime::user_message;
@@ -524,43 +524,29 @@ fn look_at(disk: usize, with_windows: bool) -> DiskLook {
     DiskLook { disk, found, windows }
 }
 
-/// Looks at the disks in the computer after the power-on. A disk without an answer gives no partitions.
+/// Looks at the disks in the computer after the power-on. A disk without an answer gives no partitions. Returns the
+/// new ext4 volumes.
 /// [`crate::sticks`] does the same for USB sticks, because they come and go.
-pub fn refresh_partitions() {
+pub fn refresh_partitions() -> Vec<Ext4Part> {
     let looks = (0..crate::block::inside_count()).map(|disk| look_at(disk, false));
-    take_looks(looks.filter(|look| !nvme::is_silent(look.disk)).collect());
+    take_looks(looks.filter(|look| !nvme::is_silent(look.disk)).collect())
+}
+
+/// The first number that no ext4 volume of the computer has. `None`: a disk gave no answer yet, and its volumes can
+/// need the next numbers.
+pub fn free_ext4_number() -> Option<usize> {
+    let leases = LEASES.lock();
+    let number = leases.free_name(FsKind::Ext4)[FsKind::Ext4.vol_prefix().len()..].parse().ok();
+    number.filter(|_| leases.unknown_disk(crate::block::inside_count()).is_none())
 }
 
 /// Registers the new partitions in the [`StorageLeaseTable`] and keeps the rest of the looks there.
-fn take_looks(looks: Vec<DiskLook>) {
+fn take_looks(looks: Vec<DiskLook>) -> Vec<Ext4Part> {
     let mut guard = LEASES.lock();
-    for look in &looks {
-        let disk_idx = look.disk;
-        let Some(info) = crate::block::disk_info(disk_idx) else {
-            continue;
-        };
-        let writable_backing = crate::block::is_writable(disk_idx);
-        let named = look.found.parts.iter().filter(|(part, _)| !part.is_esp);
-        let kinds: Vec<_> = named.map(|(part, probe)| (part.part_num, probe.kind())).collect();
-        if guard.answers_too_late(disk_idx, &kinds) {
-            continue;
-        }
-        for (p, probe) in look.found.parts.iter().filter(|(_, probe)| probe.kind() != FsKind::Unknown) {
-            let fs_kind = probe.kind();
-            // The table keeps the name of a known partition. A disk that answers late gets the next names.
-            let vol_name = if p.is_esp { String::from("esp0") } else { guard.free_name(fs_kind) };
-            let _ = guard.register_partition(PartitionDesc {
-                vol_name,
-                disk_idx,
-                part_num: p.part_num,
-                byte_start: p.byte_start,
-                byte_len: p.byte_len,
-                sector_size: info.sector_size,
-                fs_kind,
-                is_esp: p.is_esp,
-                writable_backing,
-                volume_id: probe.volume_id().to_vec(),
-            });
+    let mut ext4 = Vec::new();
+    for DiskLook { disk, found, .. } in &looks {
+        if let Some(info) = crate::block::disk_info(*disk) {
+            ext4.extend(guard.name_volumes(*disk, found, info.sector_size, crate::block::is_writable(*disk)));
         }
     }
     for look in looks {
@@ -568,6 +554,7 @@ fn take_looks(looks: Vec<DiskLook>) {
             crate::kprintln!("[storage] {vol} is {state:?}, so the service only reads there");
         }
     }
+    ext4
 }
 
 /// The name that a person knows, for example the model of a drive.
@@ -1012,7 +999,7 @@ impl Service {
         let generation = self.generation();
         let (is_closed, unknown) = {
             let leases = LEASES.lock();
-            (leases.closed.is_closed(), leases.unknown_disk())
+            (leases.closed.is_closed(), leases.unknown_disk(crate::block::inside_count()))
         };
         if self.only_reads.load(Ordering::Relaxed) && !is_closed {
             *late = Some(Box::pin(self.start_again(generation)));
@@ -1037,7 +1024,7 @@ impl Service {
         look_for_linux();
         let (is_closed, unknown) = {
             let leases = LEASES.lock();
-            (leases.closed.is_closed(), leases.unknown_disk())
+            (leases.closed.is_closed(), leases.unknown_disk(crate::block::inside_count()))
         };
         if self.only_reads.load(Ordering::Relaxed) && !is_closed {
             // The next turn starts the service again, and it opens all volumes.

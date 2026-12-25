@@ -75,6 +75,8 @@ CranOS cannot look at a disk whose controller, namespace or SATA port did not st
 
 The names of the volumes follow the order of the disks that answer at the power-on. A silent disk in front of a named one would have taken an earlier name. The same is true for a partition without an answer. So a program can now find another volume behind the name of its home. In this case all volumes stay open only for reading until the next power-on, and the message asks for it.
 
+The first look after the power-on gives each ext4 volume its number. The reader in the kernel takes its volumes from this look and makes no scan of its own, so `vol0` is the same volume for the kernel and for the service. The kernel reads no ext4 volume of a disk that answers later. The service does.
+
 The [test of a silent disk](../scripts/test_silent_disk_boot.py) has a disk that is silent before the service starts, one that is silent from the power-on, one in front of the disk with the programs and one that never answers. Two other disks do not start. It needs nested AMD SVM.
 
 A disk can also stop its answers after its volume is open. The service then waits for this disk as long as the driver does, and requests to other volumes can wait with it.

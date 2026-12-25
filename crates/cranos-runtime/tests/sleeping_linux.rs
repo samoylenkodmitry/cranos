@@ -127,12 +127,12 @@ fn a_disk_that_did_not_start_closes_all_disks_until_the_next_power_on() {
     // CranOS still waits for the disk that can answer.
     let mut table = StorageLeaseTable::new();
     assert!(table.look_for_linux(None, 2, Some(place)));
-    assert_eq!((table.closed, table.unknown_disk()), (Closed::NotStarted(place), Some(0)));
+    assert_eq!((table.closed, table.unknown_disk(2)), (Closed::NotStarted(place), Some(0)));
     table.looked_at(0, awake, &[]);
-    assert_eq!(table.unknown_disk(), Some(1));
+    assert_eq!(table.unknown_disk(2), Some(1));
     table.looked_at(1, awake, &[]);
     assert!(!table.look_for_linux(None, 2, Some(place)));
-    assert_eq!((table.closed, table.unknown_disk()), (Closed::NotStarted(place), None));
+    assert_eq!((table.closed, table.unknown_disk(2)), (Closed::NotStarted(place), None));
 }
 
 #[test]

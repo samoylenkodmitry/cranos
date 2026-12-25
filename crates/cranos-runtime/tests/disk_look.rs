@@ -1,7 +1,8 @@
 //! The look at a disk of the computer.
 use cranos_runtime::disk_look::{DiskPartition, Look, SataPort, look, partitions, sata_port};
 use cranos_runtime::sleeping_linux::Closed;
-use cranos_runtime::storage_service::FsKind;
+use cranos_runtime::storage_service::{FsKind, StorageLeaseTable};
+use std::collections::BTreeMap;
 
 const MIB: usize = 1 << 20;
 const PAGE: usize = 4096;
@@ -28,8 +29,12 @@ fn gpt(disk: &mut [u8], sector: usize, parts: &[(usize, usize)]) {
 }
 
 fn ext4(disk: &mut [u8], at: usize) {
+    ext4_with(disk, at, UUID);
+}
+
+fn ext4_with(disk: &mut [u8], at: usize, uuid: [u8; 16]) {
     put(disk, at + 1024 + 56, &[0x53, 0xef]);
-    put(disk, at + 1024 + 104, &UUID);
+    put(disk, at + 1024 + 104, &uuid);
 }
 
 /// An ext4 partition with a swap file at page 7, a Btrfs partition and a swap partition.
@@ -98,6 +103,68 @@ fn a_partition_without_an_answer_has_no_file_system() {
         !(at..at + bytes.len() as u64).contains(&bad)
     });
     assert_eq!((names(&found), found.memory), (vec![(2, FsKind::Btrfs), (3, FsKind::Unknown)], None));
+}
+
+type Names = BTreeMap<String, Vec<u8>>;
+
+/// Looks at both disks. Returns the ext4 volumes for the reader of the kernel by their names.
+fn name(table: &mut StorageLeaseTable, disks: &[Vec<u8>; 2], fails: impl Fn(usize) -> bool) -> (Names, usize) {
+    let (mut names, mut before) = (Names::new(), 0);
+    for (number, disk) in disks.iter().enumerate() {
+        let (found, reads) = look_at(disk, None, |read| fails(before + read));
+        for volume in table.name_volumes(number, &found, SECTOR, true) {
+            assert_eq!(volume.disk, number);
+            names.insert(format!("vol{}", volume.number), volume.superblock[0x68..0x78].to_vec());
+        }
+        table.looked_at(number, found.memory, &[]);
+        before += reads;
+    }
+    table.look_for_linux(None, disks.len(), None);
+    (names, before)
+}
+
+/// The volumes of the service by their names, and whether it can write to one.
+fn service(table: &mut StorageLeaseTable) -> (Names, bool) {
+    let (generation, slots) = table.claim_partitions_for_service(|_| true);
+    table.release_service_generation(generation, 1);
+    let can_write = slots.iter().any(|slot| slot.rw);
+    (slots.into_iter().map(|slot| (slot.desc.vol_name, slot.desc.volume_id)).collect(), can_write)
+}
+
+#[test]
+fn a_lost_read_gives_no_name_to_two_volumes() {
+    let mut first = vec![0; 5 * MIB];
+    gpt(&mut first, SECTOR, &[(1, 2), (2, 3), (3, 5)]);
+    let mut second = vec![0; 2 * MIB];
+    gpt(&mut second, SECTOR, &[(1, 2)]);
+    ext4_with(&mut first, MIB, [1; 16]);
+    ext4_with(&mut first, 2 * MIB, [2; 16]);
+    put(&mut first, 3 * MIB + PAGE - 10, b"SWAPSPACE2");
+    ext4_with(&mut second, MIB, [3; 16]);
+    let disks = [first, second];
+
+    let mut table = StorageLeaseTable::new();
+    let (usual, reads) = name(&mut table, &disks, |_| false);
+    assert_eq!(usual.values().map(|id| id[0]).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(service(&mut table), (usual.clone(), true));
+    let mut renamed = 0;
+    for lost in 0..reads {
+        for only_one in [true, false] {
+            let mut table = StorageLeaseTable::new();
+            let kernel = name(&mut table, &disks, |read| read == lost || !only_one && read < lost).0;
+            assert_eq!(service(&mut table), (kernel.clone(), false), "read {lost} of {reads}");
+            // Each read of the next look has an answer. The reader of the kernel gets no new volume.
+            name(&mut table, &disks, |_| false);
+            let (names, can_write) = service(&mut table);
+            assert!(kernel.iter().all(|(name, id)| names.get(name) == Some(id)), "read {lost} of {reads}");
+            match table.closed {
+                Closed::Renamed(_) => renamed += 1,
+                closed => assert_eq!((closed, &names), (Closed::No, &usual), "read {lost} of {reads}"),
+            }
+            assert_eq!(can_write, names == usual, "read {lost} of {reads}");
+        }
+    }
+    assert!((1..2 * reads).contains(&renamed));
 }
 
 #[test]

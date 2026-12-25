@@ -112,15 +112,14 @@ static void write_file(const char *path, const char *text) {
 }
 
 /* A program reads files while Linux has not sent all their writes. */
-static void read_unsent_files(int cached) {
+static void read_unsent_files(const char *kind) {
     fflush(stdout);
     pid_t program = fork();
     if (program == 0) {
         int reads = 0;
-        /* Without the write cache Linux can show zeros for a moment at the end of a log. */
-        const char *fault = chdir(in(g_files, "home")) ? "the home" : check_unsent_files(cached ? &reads : NULL);
-        if (fault) fprintf(stderr, "test_vfs_layers: %s: %s\n", fault, strerror(errno));
-        else if (cached) printf("test_vfs_layers: %d reads of a growing log\n", reads);
+        const char *fault = chdir(in(g_files, "home")) ? "the home" : check_unsent_files(&reads);
+        if (fault) fprintf(stderr, "test_vfs_layers: %s: %s: %s\n", kind, fault, strerror(errno));
+        else printf("test_vfs_layers: %s: %d reads of a growing log\n", kind, reads);
         fflush(stdout);
         _exit(fault != NULL);
     }
@@ -445,7 +444,7 @@ static void test_write_cache(int own_times) {
     assert(close(fd) == 0);
     SAME(on_disk("/home/movie"), "short end");
 
-    read_unsent_files(1);
+    read_unsent_files("with the cache");
 
     /* A folder outside the home has no cache for writes. */
     fd = open(in(g_files, "mounts/docs/letter"), O_WRONLY | O_CREAT, 0644);
@@ -462,12 +461,12 @@ static void test_write_cache(int own_times) {
     put_text(fd, "at once");
     SAME(on_disk("/home/draft"), "at once");
     assert(close(fd) == 0);
-    for (const char **name = (const char *[]){"hole", "old", "mapped", NULL}; *name; ++name) {
+    for (const char **name = (const char *[]){"hole", "old", "mapped", "growing", NULL}; *name; ++name) {
         char path[64];
         snprintf(path, sizeof(path), "home/%s", *name);
         assert(unlink(in(g_files, path)) == 0);
     }
-    read_unsent_files(0);
+    read_unsent_files("without the cache");
     stop();
 }
 

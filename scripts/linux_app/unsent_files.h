@@ -26,12 +26,14 @@ static int put_letters(int file, size_t at, size_t end) {
     return pwrite(file, text, len, (off_t)at) != (ssize_t)len;
 }
 
-/* The place has its letters, or zeros when `letters` is 0. An errno of 0 means a wrong text. */
+/* The place has its letters, or zeros when `letters` is 0. An errno of 0 means a wrong text, and ENODATA means an end
+ * before the size of the file. */
 static int is_wrong(int file, size_t at, size_t end, int letters) {
     char text[16 * UNSENT_PAGE];
     while (at < end) {
         errno = 0;
         ssize_t len = pread(file, text, end - at < sizeof(text) ? end - at : sizeof(text), (off_t)at);
+        if (len == 0) errno = ENODATA;
         if (len <= 0) return 1;
         for (ssize_t i = 0; i < len; i++, at++) {
             if (text[i] != (letters ? letter_at(at) : 0)) return 1;
@@ -115,6 +117,8 @@ static const char *read_a_growing_log(int *reads) {
         if (fstat(log, &now) || (size_t)now.st_size < size) {
             fault = "the size of a growing log";
         } else if (is_wrong(log, size, (size_t)now.st_size, 1)) {
+            /* Without the write cache Linux can tell a new size just before it has the text. The next read has it. */
+            if (errno == ENODATA && !ended) continue;
             fault = "the new end of a log";
         }
         size = (size_t)now.st_size;
@@ -136,11 +140,11 @@ static const char *read_a_growing_log(int *reads) {
     return fault;
 }
 
-/* Returns NULL or the first fault. errno has its error. Without `reads` there is no log. */
+/* Returns NULL or the first fault. errno has its error. */
 static const char *check_unsent_files(int *reads) {
     const char *fault = write_behind_a_hole();
     fault = fault ? fault : append_to_an_old_file();
     fault = fault ? fault : write_to_the_last_page();
-    return fault || !reads ? fault : read_a_growing_log(reads);
+    return fault ? fault : read_a_growing_log(reads);
 }
 #endif

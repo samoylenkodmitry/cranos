@@ -50,6 +50,15 @@ impl GpuUploadJob {
         }
     }
 
+    /// Suppresses synchronous shared-card teardown in `Drop` when the caller hands cleanup
+    /// to asynchronous `mem::begin_release_model_arena`.
+    pub fn detach_for_async_reclaim(&mut self) {
+        match self {
+            Self::Dense(job) => job.detach_for_async_reclaim(),
+            Self::Qwen4(job) => job.detach_for_async_reclaim(),
+        }
+    }
+
     pub fn step(&mut self, model: &Model<'_>, budget_ns: u64) -> Result<UploadStep, String> {
         match self {
             Self::Dense(job) => job.step(model, budget_ns),
@@ -132,6 +141,28 @@ pub fn unload_active() {
             Ok(())
         });
         kprintln!("[nvgpu-llm] unloaded GPU model weights and reclaimed VRAM");
+    }
+}
+
+/// Detaches any active GPU model handle without issuing blocking shared-card RPCs.
+/// Native GSP rewinds its VRAM watermark immediately; shared-card teardown is handed to
+/// asynchronous `mem::begin_release_model_arena` (`CardClose`).
+pub fn detach_active_for_async_unload() {
+    crate::nvgpu_qwen4::detach_active_for_async_unload();
+    GPU_LLM_ACTIVE.store(false, Ordering::Release);
+    let had = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).take().is_some() };
+    if had {
+        if nvgpu_exec::is_compute_ready() {
+            let _ = nvgpu_exec::with_compute(|st| {
+                if st.is_native() {
+                    st.reset_model_arena();
+                }
+                Ok(())
+            });
+            kprintln!("[nvgpu-llm] unloaded native GPU model weights and reclaimed VRAM");
+        } else {
+            kprintln!("[nvgpu-llm] detached shared GPU model weights for async teardown");
+        }
     }
 }
 
@@ -221,13 +252,28 @@ fn repack_q8_chunk(
     wr64_le(&mut p, 16, mat.ds_va + (blk_done as u64) * 2);
     wr32_le(&mut p, 24, take_blks as u32);
     let repack_prog = st.kernels.repack_q8_0;
-    st.launch_single_sync(
+    let dst_qs = mat.qs_va + (blk_done as u64) * 32;
+    let dst_ds = mat.ds_va + (blk_done as u64) * 2;
+    let res = st.launch_single_sync(
         &nvgpu_kernels::K_REPACK_Q8_0,
         repack_prog,
         (take_blks as u32).div_ceil(128),
         128,
         &p,
-    )
+    );
+    if res.is_err() {
+        kprintln!(
+            "[nvgpu-llm] repack_q8_0 fault args: raw_stage_va={:#x} dst_qs={:#x} dst_ds={:#x} arena_gpu_va={:#x} blk_done={} take_blks={} prog_va={:#x}",
+            raw_stage_va,
+            dst_qs,
+            dst_ds,
+            arena_gpu_va,
+            blk_done,
+            take_blks,
+            repack_prog
+        );
+    }
+    res
 }
 
 struct GraphBuilder<'a> {
@@ -613,7 +659,8 @@ impl DenseUploadJob {
                         let max_act = dim.max(ffn);
                         match idx {
                             0 => {
-                                let sz = (self.chunk_blocks * 34) as u64;
+                                let sz = ((self.chunk_blocks * 34) as u64 + (2 << 20) - 1)
+                                    & !((2 << 20) - 1);
                                 let Some((va, _)) = st.step_vram_slab(&mut waiting, sz, 2 << 20)? else {
                                     self.stage = DenseStage::AllocSlab { idx, waiting };
                                     self.waiting_card_rpc = true;
@@ -1131,6 +1178,14 @@ impl DenseUploadJob {
             logits_va: self.logits_va,
             argmax_sys,
         })
+    }
+}
+
+impl DenseUploadJob {
+    /// Suppresses synchronous `close_weights_window` / `reset_model_arena` in `Drop` when
+    /// shared-card teardown is handed to asynchronous `mem::begin_release_model_arena`.
+    pub fn detach_for_async_reclaim(&mut self) {
+        self.allocated = false;
     }
 }
 

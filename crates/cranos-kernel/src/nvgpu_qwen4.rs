@@ -1620,13 +1620,48 @@ pub fn unload_active() {
     ACTIVE_FLAG.store(false, Ordering::Release);
     LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
     let mut old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
-    if let Some(ref mut g) = old {
+    if let Some(mut g) = old.take() {
         let _ = nvgpu_exec::with_compute(|st| {
             g.cache.flush_pending(st);
+            Ok(())
+        });
+        // Drop every `GpuSysBuf` (`Arc<SharedMemory>`) BEFORE resetting/returning the shared arena.
+        drop(g);
+        let _ = nvgpu_exec::with_compute(|st| {
             st.reset_model_arena();
             Ok(())
         });
         kprintln!("[nvgpu-qwen4] unloaded hybrid GPU weights and reclaimed VRAM");
+    }
+}
+
+/// Detaches any active hybrid Qwen4 handle without issuing blocking shared-card `CardGive` RPCs.
+/// Native GSP rewinds its VRAM watermark immediately; shared-card teardown is performed
+/// asynchronously by `mem::begin_release_model_arena` (`CardClose`).
+pub fn detach_active_for_async_unload() {
+    ACTIVE_FLAG.store(false, Ordering::Release);
+    LAST_RECONCILED_VENUS_CLIENTS.store(usize::MAX, Ordering::Release);
+    let old = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).take() };
+    if let Some(mut g) = old {
+        if nvgpu_exec::is_compute_ready() {
+            let _ = nvgpu_exec::with_compute(|st| {
+                if st.is_native() {
+                    g.cache.flush_pending(st);
+                }
+                Ok(())
+            });
+            drop(g);
+            let _ = nvgpu_exec::with_compute(|st| {
+                if st.is_native() {
+                    st.reset_model_arena();
+                }
+                Ok(())
+            });
+            kprintln!("[nvgpu-qwen4] unloaded native hybrid GPU weights and reclaimed VRAM");
+        } else {
+            drop(g);
+            kprintln!("[nvgpu-qwen4] detached shared hybrid GPU weights for async teardown");
+        }
     }
 }
 
@@ -3168,7 +3203,7 @@ impl Qwen4UploadJob {
                                 cache.set_limit_reclaim(st, limit);
                                 cache.last_ce_sem = 0;
                                 for (il, lg) in self.lgpus.iter_mut().enumerate() {
-                                    lg.has_gpu_cache = cache.layer_bucket[il] != u8::MAX;
+                                    lg.has_gpu_cache = cache.has_layer(il);
                                 }
                                 self.cache = Some(cache);
                                 self.stage = Q4UploadStage::Finish;
@@ -3810,6 +3845,14 @@ impl Qwen4UploadJob {
             st.vram_free_mib()
         );
         Ok(eng)
+    }
+}
+
+impl Qwen4UploadJob {
+    /// Suppresses synchronous `close_weights_window` / `reset_model_arena` in `Drop` when
+    /// shared-card teardown is handed to asynchronous `mem::begin_release_model_arena`.
+    pub fn detach_for_async_reclaim(&mut self) {
+        self.allocated = false;
     }
 }
 

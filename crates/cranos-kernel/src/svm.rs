@@ -791,7 +791,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=4 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 loglevel=5 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -2065,6 +2065,10 @@ impl Uart16550 {
     }
 
     pub(crate) fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
+        let _ = self.write_port_tx(port, val, out);
+    }
+
+    pub(crate) fn write_port_tx(&mut self, port: u16, val: u8, out: &mut Vec<u8>) -> Option<u8> {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
             0x3F8 if !dlab => {
@@ -2086,14 +2090,33 @@ impl Uart16550 {
                         &out[start..end],
                     );
                 }
+                Some(val)
             }
-            0x3F9 if !dlab => self.ier = val,
-            0x3FB => self.lcr = val,
-            0x3FC => self.mcr = val,
-            0x3FF => self.scr = val,
-            0x070 => self.rtc.write_index(val),
-            0x071 => self.rtc.write_data(val),
-            _ => {}
+            0x3F9 if !dlab => {
+                self.ier = val;
+                None
+            }
+            0x3FB => {
+                self.lcr = val;
+                None
+            }
+            0x3FC => {
+                self.mcr = val;
+                None
+            }
+            0x3FF => {
+                self.scr = val;
+                None
+            }
+            0x070 => {
+                self.rtc.write_index(val);
+                None
+            }
+            0x071 => {
+                self.rtc.write_data(val);
+                None
+            }
+            _ => None,
         }
     }
 
@@ -2614,15 +2637,19 @@ impl VmExecState<'_> {
                     if !is_in && port == 0x3F8 {
                         let is_rep = (self.exit_info1 & (1 << 3)) != 0;
                         let count = if is_rep { self.regs.rcx } else { 1 }.min(4096);
-                        let prev_len = self.serial_out.len();
+                        let mut pushed = Vec::new();
                         for _ in 0..count {
-                            if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) } {
-                                self.uart.write_port(port, b, &mut self.serial_out);
+                            if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) }
+                                && let Some(tx) =
+                                    self.uart.write_port_tx(port, b, &mut self.serial_out)
+                                && self.gpu_service_ctrl
+                            {
+                                pushed.push(tx);
                             }
                             self.regs.rsi = self.regs.rsi.wrapping_add(1);
                         }
-                        if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
-                            crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
+                        if !pushed.is_empty() {
+                            crate::gpu_bridge::push_service_serial(&pushed);
                         }
                         if is_rep {
                             self.regs.rcx = self.regs.rcx.saturating_sub(count);
@@ -2711,10 +2738,11 @@ impl VmExecState<'_> {
                                 _ => self.pic_imr = byte,
                             }
                         } else {
-                            let prev_len = self.serial_out.len();
-                            self.uart.write_port(port, byte, &mut self.serial_out);
-                            if self.gpu_service_ctrl && self.serial_out.len() > prev_len {
-                                crate::gpu_bridge::push_service_serial(&self.serial_out[prev_len..]);
+                            if let Some(tx) =
+                                self.uart.write_port_tx(port, byte, &mut self.serial_out)
+                                && self.gpu_service_ctrl
+                            {
+                                crate::gpu_bridge::push_service_serial(&[tx]);
                             }
                         }
                     }
@@ -2991,6 +3019,7 @@ impl VmExecState<'_> {
                         }
                         if copied {
                             if let Some(id) = self.surface {
+                                crate::boot_trace::maybe_record_first_app_pixel(id.surface);
                                 crate::live_window::publish(id, w, h, &mut self.window_rgba);
                             }
                             self.window_w = w;
@@ -3220,13 +3249,17 @@ impl VmExecState<'_> {
                     HC_WINDOW_PRESENT_V2 => {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
-                            handle_window_present_v2(
+                            let res = handle_window_present_v2(
                                 id,
                                 &self.mem,
                                 cr3,
                                 self.regs.rbx,
                                 self.regs.rcx as usize,
-                            )
+                            );
+                            if res == 0 {
+                                crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                            }
+                            res
                         } else {
                             u64::MAX
                         };
@@ -3497,6 +3530,9 @@ impl VmExecState<'_> {
                             }
                         }
                         if accepted {
+                            if let Some(Window::Application(id, ..)) = self.window {
+                                crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                            }
                             self.window_w = w;
                             self.window_h = h;
                             self.window_presents = self.window_presents.saturating_add(1);
@@ -3573,6 +3609,7 @@ impl VmExecState<'_> {
                                 }
                                 core::mem::swap(&mut self.window_rgba, &mut self.window_staging);
                                 if let Some(id) = self.surface {
+                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
                                     crate::live_window::publish(id, w, h, &mut self.window_rgba);
                                 }
                                 self.window_w = w;
@@ -5613,8 +5650,10 @@ pub async fn run_installed_with_handoff_mode(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
-    crate::cpu::final_rate().await;
     crate::vm_snapshot_store::opened().await;
+    if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+        crate::boot_trace::record_snapshot_store_ready();
+    }
     let app_key = crate::session_end::memory_name(target);
     let hidden = crate::live_window::is_hidden(id.surface);
     let in_ram = || crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key)).is_some();
@@ -5693,6 +5732,9 @@ pub async fn run_installed_with_handoff_mode(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         crate::vm_snapshot_store::opened().await;
+    if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+        crate::boot_trace::record_snapshot_store_ready();
+    }
         // A program that keeps no memory has no old one to miss.
         home_number = Some(match target.keep_memory {
             true => crate::home_mark::start(&app_key, &folder, &target.label).await,
@@ -5809,18 +5851,13 @@ pub async fn run_installed_with_handoff_mode(
         (None, Some(OpenHandoff::Link(address))) => Some(address.as_str()),
         _ => None,
     };
-    let script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
-    let script = if common { format!("export CRANOS_LINUX_FORK=1\n{script}") } else { script };
-    let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
-    ws_files.push((".cmd.sh", script.as_bytes()));
-    let disk_mib = if let Some(OpenHandoff::CopiedFile(rel, bytes)) = handoff {
+    let disk_mib = if let Some(OpenHandoff::CopiedFile(_, bytes)) = handoff {
         if bytes.len() > cranos_runtime::intent::MAX_INTENT_FILE_BYTES {
             return Err(format!(
                 "open file exceeds {} MiB container handoff limit",
                 cranos_runtime::intent::MAX_INTENT_FILE_BYTES >> 20
             ));
         }
-        ws_files.push((rel, bytes));
         (bytes.len() >> 20).saturating_add(4).clamp(8, 72)
     } else {
         8
@@ -5830,7 +5867,7 @@ pub async fn run_installed_with_handoff_mode(
     let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
     #[cfg(feature = "wgpu-custom")]
     let _shader_surface_guard = crate::wgpu_custom::SurfaceShaderGuard(id.surface);
-    let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
+    let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
             let image = file.as_mut().and_then(|file| file.snapshot_image());
@@ -5948,7 +5985,8 @@ pub async fn run_installed_with_handoff_mode(
             && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
         {
             let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, snap_vcpus);
-            let blk = match opened_blk_ro.as_ref() {
+            let taken = opened_blk_ro.take();
+            let blk = match taken.as_ref() {
                 Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                     len: f.size(),
                     channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
@@ -5956,9 +5994,9 @@ pub async fn run_installed_with_handoff_mode(
                 },
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
-            (blk, Some((reservation, opened_blk_ro)))
+            (blk, Some((reservation, taken)))
         } else {
-            let blk = match opened_blk_ro {
+            let blk = match opened_blk_ro.take() {
                 Some(f) => crate::svm_mmio::BlkBacking::File(f),
                 None => crate::svm_mmio::BlkBacking::Slice(&[]),
             };
@@ -5974,6 +6012,8 @@ pub async fn run_installed_with_handoff_mode(
             if let Some((handoff, path)) = handoff.zip(open_path_arg).filter(|_| !is_group) {
                 crate::live_window::expect_kept_open(id, handoff, path);
             }
+            // Wait until the calibrated TSC rate is known right before resuming guest clocks.
+            crate::cpu::final_rate().await;
             let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "");
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
@@ -6092,6 +6132,13 @@ pub async fn run_installed_with_handoff_mode(
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
+    let script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
+    let script = if common { format!("export CRANOS_LINUX_FORK=1\n{script}") } else { script };
+    let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+    ws_files.push((".cmd.sh", script.as_bytes()));
+    if let Some(OpenHandoff::CopiedFile(rel, bytes)) = handoff {
+        ws_files.push((rel, bytes));
+    }
     let live_snap_script = if direct_gpu_hw.is_none()
         && target.program() != "zygote"
         && target.program() != "pkgbuilder"
@@ -6129,10 +6176,11 @@ pub async fn run_installed_with_handoff_mode(
             image,
             copies: allow_app_snap,
         });
-    let res = workspace_job_ex(
+    let res = workspace_job_with_blk(
         guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
+        opened_blk_ro.take(),
         guest_mem_mib,
         disk_mib,
         if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
@@ -6228,8 +6276,6 @@ fn own_kernel() -> Result<KernelImage, String> {
 /// The kernel `name` for a guest, and true when it was already in the memory.
 async fn read_guest_kernel(name: &str) -> Result<(KernelImage, bool), String> {
     if name == guest_kernel::OWN {
-        // The guest gets the rate of the TSC on its command line and keeps it.
-        crate::cpu::final_rate().await;
         return own_kernel().map(|kernel| (kernel, true));
     }
     let (bytes, cached) = read_vm_boot_asset(name, MAX_BZIMAGE_BYTES).await?;
@@ -6249,8 +6295,6 @@ fn is_cacheable_boot_asset(path: &str) -> bool {
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
-    // The guest gets the rate of the TSC on its command line and keeps it.
-    crate::cpu::final_rate().await;
     let cacheable = is_cacheable_boot_asset(path);
     if cacheable {
         let guard = BOOT_ASSET_CACHE.lock();
@@ -6424,6 +6468,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         None
     };
     let x2apic_opt = if use_smp { " x2apic_phys" } else { "" };
+    crate::cpu::final_rate().await;
     let command_line = format!(
         "{GPU_SERVICE_LINUX_CMDLINE}{x2apic_opt} tsc_early_khz={}",
         crate::cpu::tsc_hz() / 1000
@@ -6632,6 +6677,46 @@ async fn workspace_job_ex(
     direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
     requested_vcpus: u8,
     linux_affinity: Option<u8>,
+    smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
+    capture_command: Option<&str>,
+    label: Option<&str>,
+) -> Result<VmExecOutput, String> {
+    workspace_job_with_blk(
+        kernel_path,
+        initrd_path,
+        blk_ro_path,
+        None,
+        mem_mib,
+        disk_mib,
+        max_exits,
+        files,
+        window,
+        venus_lease,
+        direct_gpu_hw,
+        requested_vcpus,
+        linux_affinity,
+        smp_snapshot_capture,
+        capture_command,
+        label,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn workspace_job_with_blk(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    preopened_blk_ro: Option<crate::svm_mmio::GuestDiskFile>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+    window: Option<Window>,
+    venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
+    direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
+    requested_vcpus: u8,
+    linux_affinity: Option<u8>,
     mut smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     capture_command: Option<&str>,
     label: Option<&str>,
@@ -6675,9 +6760,10 @@ async fn workspace_job_ex(
         k_cached,
         i_cached,
     );
-    let mut opened_blk_ro = match blk_ro_path {
-        Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
-        _ => None,
+    let mut opened_blk_ro = match (preopened_blk_ro, blk_ro_path) {
+        (Some(file), _) => Some(file),
+        (None, Some(p)) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
+        (None, _) => None,
     };
     if !diskless && let Some(cfg) = &smp_snapshot_capture {
         let current = match opened_blk_ro.as_mut() {
@@ -6823,6 +6909,8 @@ async fn workspace_job_ex(
     // Match the TSC rate exposed by SVM. Keep Local APIC enabled when booting SMP or Direct-GPU.
     // Force `x2apic_phys` on SMP guests so Linux routes both IPIs and PCI MSIs using direct
     // physical APIC IDs (`DM = 0`) without requiring an emulated IOMMU IRQ-remapping table.
+    // Defer clock wait until immediately before emitting TSC/LPJ parameters or resuming a VM.
+    crate::cpu::final_rate().await;
     let is_app = matches!(window, Some(Window::Application(..)));
     let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
     let base_cmd = if direct_gpu {
@@ -8081,6 +8169,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, vcpu_count);
     let leaf1 = ring0::cpuid_read(1, 0);
     let mp_tables = cranos_runtime::mp_table::build_mp_tables(vcpu_count, leaf1.0, leaf1.3 | (1 << 9))?;
+    crate::cpu::final_rate().await;
 
     let mut command_line = format!(
         "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on rdinit=/init x2apic_phys tsc_early_khz={} virtio_mmio.device=4K@0xd0007000:3 virtio_mmio.device=4K@0xd0005000:3",
@@ -8268,6 +8357,7 @@ pub async fn capture_linux_snapshot_http(
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };
     let mem_mib = mem_mib.clamp(192, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
+    crate::cpu::final_rate().await;
     let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
     let command_line = format!(
         "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj={} tsc=reliable no_timer_check panic=-1 rdinit=/init tsc_early_khz={}",

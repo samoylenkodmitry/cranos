@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::driver_sdk::{USB_MAX_BULK_LEN, USB_MAX_IFACE_EPS, UsbEndpointDesc};
-use crate::worker::{EAGAIN, EIO, EINVAL};
+use crate::worker::{EAGAIN, EINVAL, EIO};
 use crate::{usb_adb, usb_ncm};
 
 pub const MAX_GENERIC_USB_DEVICES: usize = 8;
@@ -33,7 +33,9 @@ pub struct ParsedGenericUsb {
     pub interfaces: Vec<ParsedGenericIface>,
 }
 
-fn is_reserved_usb_interface(cls: u8, sub: u8, proto: u8) -> bool {
+/// Returns `true` when `(cls, sub, proto)` belongs to a kernel-reserved USB class
+/// (HID, Mass Storage, Hub, CDC-NCM, or ADB).
+pub fn is_reserved_usb_interface(cls: u8, sub: u8, proto: u8) -> bool {
     // Reserve HID (class 3), ALL Mass Storage (class 8: BOT, UAS, CBI), Hubs (class 9),
     // CDC-NCM (02/0D), and ADB (FF/42/01) unconditionally, independent of kernel slot capacity.
     matches!(cls, 3 | 8 | 9)
@@ -582,7 +584,10 @@ pub fn run_bulk_out(
 
 /// Resets `ep` with bounded command waits; requires BOTH verified xHCI ring reset AND verified
 /// `CLEAR_FEATURE(ENDPOINT_HALT)` before marking the endpoint usable again.
-pub fn run_reset_ep(ep: &mut GenericUsbEpState, io: &mut impl GenericUsbTransport) -> Result<(), i64> {
+pub fn run_reset_ep(
+    ep: &mut GenericUsbEpState,
+    io: &mut impl GenericUsbTransport,
+) -> Result<(), i64> {
     let was_halted = ep.halted || ep.unusable;
     ep.active_in_trb = None;
     ep.in_zlp_seen = false;

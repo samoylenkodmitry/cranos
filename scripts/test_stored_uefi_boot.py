@@ -40,7 +40,8 @@ IMAGE = "/cranos/stored_probe.img"
 WORKING_IMAGE = "/cranos/working_probe.img"
 BLOCK = 1000
 FIELDS = "n born disk memory_wrong tsc hpet pm ref page clock".split()
-LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS))
+# The guest can print the last number of a line at this moment. Such a line has no end yet.
+LINE = re.compile("STORED_PROBE " + " ".join(rf"{name}=(\d+)" for name in FIELDS) + r"(?=[\r\n])")
 STEP = 0.2
 RESET_AT = 80
 
@@ -207,7 +208,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     assert "start" not in one.text and not state["debug_tail"], "the firmware ran in the first container"
     assert state["started_from"] == "copy", state["started_from"]
     print(f"first container: {state['start_us']} us to the first entry, "
-          f"{state['memory_copies']} pieces of memory copied", flush=True)
+          f"{state['memory_copied_mib']} MiB of memory in {state['memory_copies']} copies", flush=True)
     # A container of a copy cannot become the copy, because its disk needs the layer of the old one.
     cranos.call("/vm/uefi/store", {})
     count = one.seen[-1]["n"]

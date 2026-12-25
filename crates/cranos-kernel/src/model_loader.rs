@@ -261,7 +261,9 @@ impl LoadProfile {
             | "stop_idle_gpu"
             | "probe_gpu_policy"
             | "wait_shared_gpu" => self.gpu_init_us += us,
-            "open_card" | "close_lost_card" | "reopen_card" => self.card_open_us += us,
+            "open_card" | "close_lost_card" | "reopen_card" | "drain_prev_arena" => {
+                self.card_open_us += us
+            }
             "stream_disk" => self.stream_us += us,
             "parse" => self.parse_us += us,
             "zero_kv" => self.zkv_us += us,
@@ -295,6 +297,10 @@ enum LoadStage {
     Discovering {
         look: Look<Vec<DiscoveredModel>>,
         selector: String,
+    },
+    DrainingPreviousArena {
+        idx: usize,
+        model: DiscoveredModel,
     },
     ProbingGpuPolicy {
         idx: usize,
@@ -395,6 +401,7 @@ impl LoadStage {
     fn label(&self) -> &'static str {
         match self {
             Self::Discovering { .. } => "discover",
+            Self::DrainingPreviousArena { .. } => "drain_prev_arena",
             Self::ProbingGpuPolicy { .. } => "probe_gpu_policy",
             Self::StoppingIdleGpuService { .. } => "stop_idle_gpu",
             Self::InitializingGsp { .. } => "init_gsp",
@@ -588,24 +595,21 @@ impl ActiveModelLoad {
         crate::render_cranpose_frame(ui, hw_fb, show_cursor);
     }
 
-    /// Cancels any active model load, joining APs and draining disk copies before releasing RAM.
+    /// Cancels any active model load, joining APs and draining disk copies before initiating
+    /// non-blocking GPU teardown and Model Arena reclaim.
     pub fn cancel(&mut self, shared: &Rc<RefCell<UiShared>>, reason: &str) -> bool {
         let Some(mut task) = self.task.take() else {
             return false;
         };
-        // Drop the active stage BEFORE releasing the model arena so DiskModelStreamer,
-        // ParseApJob, GpuUploadJob, Model, and InferenceState never access freed RAM.
+        // Detach and drop the active stage BEFORE releasing the model arena so DiskModelStreamer,
+        // ParseApJob, GpuUploadJob, Model, and InferenceState never access freed RAM, without
+        // blocking Core 0 on shared-card teardown RPCs.
         let closing_window = matches!(task.stage, LoadStage::MappingWeightsWindow { .. });
         task.load_prof.log(reason, "cancel");
-        task.stage = LoadStage::Empty;
-        if closing_window || task.arena_acquired {
-            let _ = crate::nvgpu_exec::with_compute(|st| {
-                st.close_weights_window();
-                Ok(())
-            });
-        }
-        if task.arena_acquired {
-            mem::release_model_arena();
+        let old_stage = core::mem::replace(&mut task.stage, LoadStage::Empty);
+        detach_stage_for_async_reclaim(old_stage);
+        if closing_window || task.arena_acquired || mem::is_model_arena_release_pending() {
+            let _ = mem::begin_release_model_arena();
         }
         net::set_model_loading(false);
         let cancelled = reason == "Model load cancelled";
@@ -705,6 +709,16 @@ impl ActiveModelLoad {
                 } else {
                     task.stage = LoadStage::Discovering { look, selector };
                     self.task = Some(task);
+                }
+            }
+            LoadStage::DrainingPreviousArena { idx, model } => {
+                let _ = mem::poll_pending_model_arena_release();
+                if mem::is_model_arena_release_pending() {
+                    task.stage = LoadStage::DrainingPreviousArena { idx, model };
+                    self.task = Some(task);
+                } else {
+                    self.continue_after_arena_drain(idx, model, task, shared, session);
+                    redraw = true;
                 }
             }
             LoadStage::ProbingGpuPolicy {
@@ -1394,7 +1408,7 @@ impl ActiveModelLoad {
             s.notify();
         }
 
-        let mut task = LoadTask {
+        let task = LoadTask {
             max_seq_len,
             profile,
             http_client,
@@ -1405,7 +1419,54 @@ impl ActiveModelLoad {
             stage: LoadStage::Empty,
         };
 
-        if profile.backend != PreferredBackend::Cpu
+        // Detach any previously active session and kick off non-blocking GPU/arena reclaim BEFORE
+        // choosing the GPU load policy so model switches get a clean shared compute context and
+        // never reuse Model Arena pages while GPU DMA mappings are still draining.
+        if let Some(mut prev) = session.take() {
+            prev.stop();
+            drop(prev);
+            let _ = mem::begin_release_model_arena();
+            net::set_active_model(None);
+            net::record_model_unloaded();
+            vram_arbiter::set_llm_loaded(false);
+            let mut s = shared.borrow_mut();
+            crate::apply_session_summary(&mut s.sys, None);
+            s.active_model_idx = None;
+            s.gpu_ready = crate::model_has_gpu();
+            s.gpu_status =
+                crate::effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
+            s.messages.clear();
+            s.perf = PerfMetrics::default();
+            s.phase = SessionPhase::Idle;
+            s.notify();
+        }
+
+        if mem::is_model_arena_release_pending() {
+            {
+                let mut s = shared.borrow_mut();
+                if let Some(lp) = s.loading_progress.as_mut() {
+                    lp.stage = String::from("Finishing previous GPU unload...");
+                }
+                s.notify();
+            }
+            let mut task = task;
+            task.stage = LoadStage::DrainingPreviousArena { idx, model };
+            self.task = Some(task);
+            return;
+        }
+
+        self.continue_after_arena_drain(idx, model, task, shared, session);
+    }
+
+    fn continue_after_arena_drain(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        if task.profile.backend != PreferredBackend::Cpu
             && !crate::model_has_gpu()
             && !power::snapshot().is_hypervisor
             && nvgpu::has_supported_gpu()
@@ -1612,9 +1673,10 @@ impl ActiveModelLoad {
         session: &mut Option<LlmSession>,
     ) {
         // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
-        if session.is_some() {
-            *session = None;
-            mem::release_model_arena();
+        if let Some(mut prev) = session.take() {
+            prev.stop();
+            drop(prev);
+            let _ = mem::begin_release_model_arena();
             net::set_active_model(None);
             net::record_model_unloaded();
             vram_arbiter::set_llm_loaded(false);
@@ -1624,6 +1686,18 @@ impl ActiveModelLoad {
             s.messages.clear();
             s.perf = PerfMetrics::default();
             s.phase = SessionPhase::Idle;
+        }
+        if mem::is_model_arena_release_pending() {
+            {
+                let mut s = shared.borrow_mut();
+                if let Some(lp) = s.loading_progress.as_mut() {
+                    lp.stage = String::from("Finishing previous GPU unload...");
+                }
+                s.notify();
+            }
+            task.stage = LoadStage::DrainingPreviousArena { idx, model };
+            self.task = Some(task);
+            return;
         }
 
         let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
@@ -1985,9 +2059,10 @@ impl ActiveModelLoad {
         prefix_activation: bool,
     ) {
         task.load_prof.log(model_path, "err");
-        task.stage = LoadStage::Empty;
-        if task.arena_acquired {
-            mem::release_model_arena();
+        let old_stage = core::mem::replace(&mut task.stage, LoadStage::Empty);
+        detach_stage_for_async_reclaim(old_stage);
+        if task.arena_acquired || mem::is_model_arena_release_pending() {
+            let _ = mem::begin_release_model_arena();
         }
         net::set_model_loading(false);
         let cancelled = err == "Model load cancelled";
@@ -2015,6 +2090,29 @@ impl ActiveModelLoad {
             );
             client.answer_status("500 Internal Server Error", &body);
         }
+    }
+}
+
+fn detach_stage_for_async_reclaim(stage: LoadStage) {
+    let shared_active = crate::nvgpu_exec::is_shared_compute_ready()
+        || crate::nvgpu_exec::is_shared_compute_lost();
+    match stage {
+        LoadStage::UploadingGpu { mut job, .. } => {
+            if shared_active {
+                job.detach_for_async_reclaim();
+            }
+            drop(job);
+        }
+        LoadStage::ClosingLostCard { leave_job, .. } => {
+            mem::adopt_pending_leave_job(leave_job);
+        }
+        LoadStage::OpeningSharedCard { job, .. }
+        | LoadStage::ReopeningSharedCard { job, .. } => {
+            if let Some(leave_job) = job.into_leave_job() {
+                mem::adopt_pending_leave_job(leave_job);
+            }
+        }
+        other => drop(other),
     }
 }
 

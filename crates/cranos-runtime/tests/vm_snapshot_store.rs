@@ -2344,6 +2344,38 @@ fn a_store_grows_only_while_no_program_starts() {
     assert!(disk().svc_writes > writes);
 }
 
+/// A program closes, or its copy leaves, while the store is closed for a piece of the growth.
+#[test]
+fn a_piece_of_the_growth_ends_before_a_save_and_a_removal() {
+    for (saves, removes) in [(true, false), (false, true), (true, true)] {
+        let _lock = boot();
+        small_store(2 << 10);
+        save("early", 7).unwrap();
+        save("later", 8).unwrap();
+        disk().now += 61_000_000_000;
+        while disk().svc_writes < 10 {
+            step_prefetch();
+            pass();
+        }
+        assert_eq!(disk().claims, 0);
+        if saves {
+            start("mine", 9);
+        }
+        if removes {
+            vm_snapshot_store::delete_slot("later");
+        }
+        let mut passes = 0;
+        while pass() || disk().claims == 0 {
+            passes += 1;
+            assert!(passes < 20_000, "{saves} {removes}: the store does not open");
+        }
+        rest(1);
+        assert_eq!(load("mine"), saves.then_some(9), "{removes}");
+        assert_eq!(load("later"), (!removes).then_some(8), "{saves}");
+        assert_eq!(load("early"), Some(7));
+    }
+}
+
 #[test]
 fn a_full_disk_stops_the_growth_and_the_store_goes_on() {
     let _lock = boot();

@@ -17,7 +17,7 @@ type Handle = *mut u8;
 type Status = usize;
 
 const STEP_100NS: u64 = 2_000_000;
-/// A reset inside a container starts the firmware, not the stored copy.
+/// A reset inside a container starts the firmware, not the stored copy. The working guest has none.
 const RESET_AT: u64 = 80;
 /// A block before the first partition. No file system uses it.
 const BLOCK: u64 = 1000;
@@ -302,7 +302,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
             put_number(" page=", page_time(page.0.as_ptr()));
             put_number(" clock=", u64::from(time.hour) * 3600 + u64::from(time.minute) * 60 + u64::from(time.second));
             put("\r\n");
-            if n == RESET_AT {
+            if n == RESET_AT && !works {
                 (runtime.reset_system)(1, 0, 0, null());
             }
         }

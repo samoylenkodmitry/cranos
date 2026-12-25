@@ -42,6 +42,9 @@ READY = re.compile(r"\[storage-service\] ready (\d+) ms after its start, (\d+) m
 PREPARED, STORED = "[linux-base] ready in RAM", "[linux-base] ready from storage"
 SAVED = "[vm-snapshot-store] persisted 'base:@linux'"
 STORE_MIB = 1024
+# These cases start CranOS a second time. The first boot saves the prepared Linux. Without a store on the
+# disk CranOS starts the service itself, because it makes the store.
+LATER_DAY = ("click", "atonce", "without")
 LAUNCH, FAILED = "[storage-service] launching gen=", "[storage-service] failed: "
 
 
@@ -180,7 +183,7 @@ def main():
                 files = {"cranos_root/cranos/guest.img": tmp / "guest.img",
                          "cranos_root/cranos/vmlinuz-cranos-app": args.app_kernel,
                          "cranos_root/cranos/vmlinuz-cranos-storage": args.storage_kernel}
-                if case in ("click", "atonce"):
+                if case in LATER_DAY:
                     files["cranos_root/cranos/snapshots.img"] = tmp / "snapshots.img"
                 data = tmp / "data.img"
                 build_ext4_with_files(data, files)
@@ -198,7 +201,7 @@ def main():
                     data.unlink()
                     with data.open("xb") as file:
                         file.truncate(64 << 20)
-                if case in ("click", "atonce"):
+                if case in LATER_DAY:
                     run_boot(tmp, data, (), None, args.capture / f"{case}-{run}-before.log", save_linux)
 
                 def work(boot, log):

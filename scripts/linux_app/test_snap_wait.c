@@ -271,8 +271,8 @@ static int tests(void) {
     assert(g_seen->went_on && !g_seen->copied && g_seen->reason == SNAP_CANNOT_GRAPHICS);
     assert(g_seen->attached && has_text("/sys/bus/virtio/drivers/virtio_gpu/bind"));
     run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 0);
-    check_card_stayed();
-    assert(!g_seen->copied && g_seen->reason == SNAP_CANNOT_GRAPHICS);
+    assert(g_seen->asked_for_card && !g_seen->tries && !g_seen->flags && !g_seen->copied);
+    assert(g_seen->went_on && g_seen->reason == SNAP_CANNOT_GRAPHICS);
     put("/tmp/meminfo", "MemTotal: 1024 kB\nDirty: 0 kB\nWriteback: 0 kB\nWritebackTmp: 0 kB\n");
     run(0, 1, 2, NEW_DESKTOP);
     assert(g_seen->copied && !g_seen->reason);

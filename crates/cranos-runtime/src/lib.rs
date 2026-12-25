@@ -89,6 +89,7 @@ pub mod volume_path;
 pub mod vr_bus;
 pub mod vr_presentation;
 pub mod vr_spatial_workspace;
+pub mod vr_stream_policy;
 pub mod vtx_devices;
 pub mod vtx_ept;
 pub mod vtx_mmio;

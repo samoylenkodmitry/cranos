@@ -41,6 +41,7 @@ pub mod windows_container;
 pub mod work_state;
 pub mod frame_pool;
 pub mod futex;
+pub mod generated_app;
 pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod gpu_startup_policy;

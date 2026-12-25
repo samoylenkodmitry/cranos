@@ -1,0 +1,1805 @@
+//! Sandboxed generated-app registry, capability grants, staged preview, and
+//! atomic code+state commit and rollback.
+
+use crate::lifecycle::{ActionId, Command, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id};
+use crate::tasks::{ActionCaller, ActionLaunch, Program, Registry as TaskRegistry, Result as TaskResult, Sensor};
+use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
+use core::fmt;
+
+/// Immutable registration identifier for a generated app definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppId(pub u64);
+
+/// Monotonic revision identifier for a generated app source version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevisionId(pub u64);
+
+/// Bitmask controlling which hardware sensors an instance may read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SensorMask(u8);
+
+impl SensorMask {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self(0b0011_1111);
+
+    const fn bit(sensor: Sensor) -> u8 {
+        match sensor {
+            Sensor::Cpu => 1 << 0,
+            Sensor::Gpu => 1 << 1,
+            Sensor::CpuFan => 1 << 2,
+            Sensor::GpuFan => 1 << 3,
+            Sensor::Power => 1 << 4,
+            Sensor::Clock => 1 << 5,
+        }
+    }
+
+    pub const fn with(self, sensor: Sensor) -> Self {
+        Self(self.0 | Self::bit(sensor))
+    }
+
+    pub const fn contains(self, sensor: Sensor) -> bool {
+        (self.0 & Self::bit(sensor)) != 0
+    }
+}
+
+/// Explicit capability grants attached to a generated app or running instance.
+/// Ambient hardware and storage authority is always absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppRights {
+    pub allow_timers: bool,
+    pub allow_task_queries: bool,
+    pub allowed_sensors: SensorMask,
+    pub allowed_actions: BTreeSet<ActionId>,
+}
+
+impl AppRights {
+    pub fn isolated() -> Self {
+        Self::default()
+    }
+
+    pub fn standard_ui() -> Self {
+        Self {
+            allow_timers: true,
+            allow_task_queries: true,
+            allowed_sensors: SensorMask::NONE,
+            allowed_actions: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_timers(mut self, allow: bool) -> Self {
+        self.allow_timers = allow;
+        self
+    }
+
+    pub fn with_task_queries(mut self, allow: bool) -> Self {
+        self.allow_task_queries = allow;
+        self
+    }
+
+    pub fn with_sensor(mut self, sensor: Sensor) -> Self {
+        self.allowed_sensors = self.allowed_sensors.with(sensor);
+        self
+    }
+
+    pub fn with_action(mut self, action: ActionId) -> Self {
+        self.allowed_actions.insert(action);
+        self
+    }
+}
+
+/// Per-instance capability grants bound to an active [`Lifecycle`] run.
+#[derive(Clone, Debug, Default)]
+pub struct InstanceGrants {
+    timer: Option<Grant<()>>,
+    task_read: Option<Grant<()>>,
+    sensors: Vec<(Sensor, Grant<Sensor>)>,
+    actions: Vec<(ActionId, Grant<ActionId>)>,
+}
+
+impl InstanceGrants {
+    /// Issue explicit grants scoped to `life`'s active run.
+    pub fn issue(life: &Lifecycle, rights: &AppRights) -> Option<Self> {
+        let timer = if rights.allow_timers {
+            Some(life.grant(())?)
+        } else {
+            None
+        };
+        let task_read = if rights.allow_task_queries {
+            Some(life.grant(())?)
+        } else {
+            None
+        };
+        let mut sensors = Vec::new();
+        for sensor in [
+            Sensor::Cpu,
+            Sensor::Gpu,
+            Sensor::CpuFan,
+            Sensor::GpuFan,
+            Sensor::Power,
+            Sensor::Clock,
+        ] {
+            if rights.allowed_sensors.contains(sensor) {
+                sensors.push((sensor, life.grant(sensor)?));
+            }
+        }
+        let mut actions = Vec::new();
+        for &action in &rights.allowed_actions {
+            actions.push((action, life.grant(action)?));
+        }
+        Some(Self {
+            timer,
+            task_read,
+            sensors,
+            actions,
+        })
+    }
+
+    pub fn resolve_timer(&self, life: &Lifecycle) -> Result<(), PreviewDiagnostic> {
+        let grant = self
+            .timer
+            .ok_or_else(|| PreviewDiagnostic::rights("timer permission not granted"))?;
+        life.resolve(grant)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))
+    }
+
+    pub fn resolve_task_read(&self, life: &Lifecycle) -> Result<(), PreviewDiagnostic> {
+        let grant = self
+            .task_read
+            .ok_or_else(|| PreviewDiagnostic::rights("task query permission not granted"))?;
+        life.resolve(grant)
+            .ok_or_else(|| PreviewDiagnostic::rights("task query grant revoked"))
+    }
+
+    pub fn resolve_sensor(&self, life: &Lifecycle, sensor: Sensor) -> Result<Sensor, PreviewDiagnostic> {
+        let grant = self
+            .sensors
+            .iter()
+            .find(|(s, _)| *s == sensor)
+            .map(|(_, g)| *g)
+            .ok_or_else(|| {
+                PreviewDiagnostic::rights(format!(
+                    "sensor read '{}' requires explicit ReadSensor grant",
+                    sensor.key()
+                ))
+            })?;
+        life.resolve(grant)
+            .ok_or_else(|| PreviewDiagnostic::rights("sensor grant revoked"))
+    }
+
+    pub fn resolve_action(&self, life: &Lifecycle, id: ActionId) -> Result<ActionId, PreviewDiagnostic> {
+        let grant = self
+            .actions
+            .iter()
+            .find(|(a, _)| *a == id)
+            .map(|(_, g)| *g)
+            .ok_or_else(|| {
+                PreviewDiagnostic::rights(format!(
+                    "action {} requires explicit InvokeAction grant",
+                    id.0
+                ))
+            })?;
+        life.resolve(grant)
+            .ok_or_else(|| PreviewDiagnostic::rights("action grant revoked"))
+    }
+}
+
+/// Phase at which staged candidate verification or execution failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticPhase {
+    Parse,
+    Controls,
+    Rights,
+    FirstFrame,
+    Interaction,
+    Query,
+    Commit,
+}
+
+impl DiagnosticPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Controls => "controls",
+            Self::Rights => "rights",
+            Self::FirstFrame => "first_frame",
+            Self::Interaction => "interaction",
+            Self::Query => "query",
+            Self::Commit => "commit",
+        }
+    }
+}
+
+/// Structured error returned when candidate preview, capability checks, or commit fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewDiagnostic {
+    pub phase: DiagnosticPhase,
+    pub message: String,
+    pub control: Option<String>,
+}
+
+impl PreviewDiagnostic {
+    pub fn new(phase: DiagnosticPhase, message: impl Into<String>) -> Self {
+        Self {
+            phase,
+            message: message.into(),
+            control: None,
+        }
+    }
+
+    pub fn with_control(mut self, control: impl Into<String>) -> Self {
+        self.control = Some(control.into());
+        self
+    }
+
+    pub fn parse(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::Parse, message)
+    }
+
+    pub fn controls(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::Controls, message)
+    }
+
+    pub fn rights(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::Rights, message)
+    }
+
+    pub fn first_frame(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::FirstFrame, message)
+    }
+
+    pub fn interaction(control: Option<String>, message: impl Into<String>) -> Self {
+        Self {
+            phase: DiagnosticPhase::Interaction,
+            message: message.into(),
+            control,
+        }
+    }
+
+    pub fn query(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::Query, message)
+    }
+
+    pub fn commit(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticPhase::Commit, message)
+    }
+}
+
+impl fmt::Display for PreviewDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(ctrl) = &self.control {
+            write!(f, "[preview:{}:{ctrl}] {}", self.phase.as_str(), self.message)
+        } else {
+            write!(f, "[preview:{}] {}", self.phase.as_str(), self.message)
+        }
+    }
+}
+
+const AMBIENT_DENIED_PRIMITIVES: &[&str] = &[
+    "file_write",
+    "file_read",
+    "file_list",
+    "ssd_list",
+    "ssd_read",
+    "ssd_read_range",
+    "block_disks",
+    "block_read",
+    "usb_controllers",
+    "usb_disks",
+    "usb_control_in",
+    "usb_control_out",
+    "ventoy_info",
+    "gpu_bar0",
+    "gpu_bar1",
+    "gpu_bar3",
+    "jit_arena",
+    "pci_read32",
+    "pci_write32",
+    "mmio_map_uc",
+    "mmio_read32",
+    "mmio_write32",
+    "mem_read8",
+    "mem_read16",
+    "mem_read32",
+    "mem_read64",
+    "mem_write64",
+    "rdmsr",
+    "wrmsr",
+    "io_in8",
+    "io_in16",
+    "io_in32",
+    "io_out8",
+    "io_out16",
+    "io_out32",
+    "cpuid",
+    "exec_x86",
+    "acpi_rsdp",
+    "smbios_addr",
+    "efi_mmap",
+    "gop_info",
+    "cpu_regs",
+    "pci_ecam",
+    "dma_alloc",
+    "ring0_unlocked",
+    "elf_run",
+    "elf_run_last",
+    "elf_run_build",
+    "net_ip",
+    "net_info",
+    "net_ping",
+    "net_arp_scan",
+    "net_sniff",
+    "net_http_get",
+    "nvme_smart",
+    "acpi_audit",
+    "audio_ready",
+    "audio_beep",
+    "audio_wave",
+    "audio_sfx",
+    "audio_chord",
+    "audio_drum",
+    "audio_play",
+    "audio_stop",
+    "fb_width",
+    "width",
+    "fb_height",
+    "height",
+    "fb_begin",
+    "begin_frame",
+    "fb_present",
+    "present",
+    "fb_cursor",
+    "cursor",
+    "fb_rgb",
+    "rgb",
+    "fb_clear",
+    "clear",
+    "fb_pixel",
+    "pixel",
+    "fb_rect",
+    "rect",
+    "fb_grad_v",
+    "grad_v",
+    "fb_line",
+    "line",
+    "fb_circle",
+    "circle",
+    "fb_fill_circle",
+    "fill_circle",
+    "fb_tri",
+    "tri",
+    "fb_fill_tri",
+    "fill_tri",
+    "fb_raycast",
+    "raycast",
+    "fb_text",
+    "text",
+    "sleep_ms",
+    "wait_key",
+    "key_poll",
+    "mouse_x",
+    "mouse_y",
+    "mouse_btn",
+];
+
+/// Enforce zero ambient hardware or storage authority inside generated apps and previews.
+pub fn authorize_intrinsic(name: &str, rights: &AppRights) -> Result<(), PreviewDiagnostic> {
+    if AMBIENT_DENIED_PRIMITIVES.contains(&name) {
+        return Err(PreviewDiagnostic::rights(format!(
+            "permission denied: '{name}' has no ambient hardware or storage authority"
+        )));
+    }
+    match name {
+        "task_value" => {
+            if !rights.allow_task_queries {
+                return Err(PreviewDiagnostic::rights(
+                    "permission denied: 'task_value' requires task read grant",
+                ));
+            }
+        }
+        "temp_cpu" => require_sensor_right(rights, Sensor::Cpu)?,
+        "temp_gpu" => require_sensor_right(rights, Sensor::Gpu)?,
+        "fan_cpu" => require_sensor_right(rights, Sensor::CpuFan)?,
+        "fan_gpu" => require_sensor_right(rights, Sensor::GpuFan)?,
+        "cpu_mhz" => require_sensor_right(rights, Sensor::Clock)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn require_sensor_right(rights: &AppRights, sensor: Sensor) -> Result<(), PreviewDiagnostic> {
+    if rights.allowed_sensors.contains(sensor) {
+        Ok(())
+    } else {
+        Err(PreviewDiagnostic::rights(format!(
+            "sensor read '{}' requires explicit ReadSensor grant",
+            sensor.key()
+        )))
+    }
+}
+
+/// Typed state value preserved across compatible revisions and rollback.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<StateValue>),
+}
+
+impl StateValue {
+    pub fn from_optional_u32(val: Option<u32>) -> Self {
+        match val {
+            Some(v) => Self::Int(i64::from(v)),
+            None => Self::Null,
+        }
+    }
+}
+
+/// Cloneable, isolated snapshot of generated-app reactive state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppStateSnapshot {
+    pub schema_version: u64,
+    pub slots: Vec<(String, StateValue)>,
+    pub text_fields: Vec<(String, String)>,
+    pub scrolls: Vec<(String, f32)>,
+    pub effects: Vec<(String, String)>,
+    pub query_outputs: Vec<(String, StateValue)>,
+}
+
+impl AppStateSnapshot {
+    pub fn new(schema_version: u64) -> Self {
+        Self {
+            schema_version,
+            ..Self::default()
+        }
+    }
+
+    pub fn slot(&self, key: &str) -> Option<&StateValue> {
+        self.slots.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn set_slot(&mut self, key: impl Into<String>, value: StateValue) {
+        let key = key.into();
+        if let Some((_, existing)) = self.slots.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.slots.push((key, value));
+        }
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.text_fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_text(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let value = value.into();
+        if let Some((_, existing)) = self.text_fields.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.text_fields.push((key, value));
+        }
+    }
+
+    pub fn scroll(&self, key: &str) -> Option<f32> {
+        self.scrolls.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+    }
+
+    pub fn set_scroll(&mut self, key: impl Into<String>, offset: f32) {
+        let key = key.into();
+        if let Some((_, existing)) = self.scrolls.iter_mut().find(|(k, _)| k == &key) {
+            *existing = offset;
+        } else {
+            self.scrolls.push((key, offset));
+        }
+    }
+
+    pub fn effect(&self, key: &str) -> Option<&str> {
+        self.effects
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_effect(&mut self, key: impl Into<String>, dep: impl Into<String>) {
+        let key = key.into();
+        let dep = dep.into();
+        if let Some((_, existing)) = self.effects.iter_mut().find(|(k, _)| k == &key) {
+            *existing = dep;
+        } else {
+            self.effects.push((key, dep));
+        }
+    }
+
+    pub fn query(&self, key: &str) -> Option<&StateValue> {
+        self.query_outputs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn set_query(&mut self, key: impl Into<String>, value: StateValue) {
+        let key = key.into();
+        if let Some((_, existing)) = self.query_outputs.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.query_outputs.push((key, value));
+        }
+    }
+}
+
+/// Deterministic fake clock for sandboxed candidate preview and host tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeClock {
+    pub now_ms: u64,
+}
+
+impl FakeClock {
+    pub const fn new(now_ms: u64) -> Self {
+        Self { now_ms }
+    }
+
+    pub fn advance(&mut self, delta_ms: u64) {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+    }
+}
+
+/// Recorded optional telemetry values for isolated preview and tests.
+/// Missing values stay `None` and are never converted to `0`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordedTelemetry {
+    sensors: Vec<(Sensor, Option<u32>)>,
+    tasks: Vec<(String, Option<u32>, Option<u32>)>,
+}
+
+impl RecordedTelemetry {
+    pub fn set_sensor(&mut self, sensor: Sensor, value: Option<u32>) {
+        if let Some((_, slot)) = self.sensors.iter_mut().find(|(s, _)| *s == sensor) {
+            *slot = value;
+        } else {
+            self.sensors.push((sensor, value));
+        }
+    }
+
+    pub fn sensor(&self, sensor: Sensor) -> Option<u32> {
+        self.sensors
+            .iter()
+            .find(|(s, _)| *s == sensor)
+            .and_then(|(_, v)| *v)
+    }
+
+    pub fn set_task(&mut self, name: impl Into<String>, latest: Option<u32>, peak: Option<u32>) {
+        let name = name.into();
+        if let Some((_, l, p)) = self.tasks.iter_mut().find(|(n, _, _)| n == &name) {
+            *l = latest;
+            *p = peak;
+        } else {
+            self.tasks.push((name, latest, peak));
+        }
+    }
+
+    pub fn task_value(&self, name: &str, field: &str) -> Result<Option<u32>, &'static str> {
+        let (_, latest, peak) = self
+            .tasks
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .ok_or("task not found")?;
+        match field {
+            "latest" => Ok(*latest),
+            "peak" => Ok(*peak),
+            _ => Err("expected peak or latest"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScopedTimer {
+    id: u64,
+    interval_ms: u64,
+    grant: Grant<u64>,
+    cancelled: bool,
+}
+
+/// Fake/isolated services backing a staged candidate preview.
+/// All preview timers and grants are torn down automatically on drop.
+#[derive(Debug)]
+pub struct PreviewServices {
+    pub clock: FakeClock,
+    pub telemetry: RecordedTelemetry,
+    rights: AppRights,
+    life: Lifecycle,
+    grants: InstanceGrants,
+    timers: Vec<ScopedTimer>,
+    staged_writes: Vec<(String, String)>,
+    invoked_actions: Vec<(ActionId, ActionCaller)>,
+}
+
+impl PreviewServices {
+    pub fn new(rights: AppRights, clock: FakeClock, telemetry: RecordedTelemetry) -> Self {
+        let mut life = Lifecycle::register();
+        life.start();
+        let grants = InstanceGrants::issue(&life, &rights).expect("started lifecycle issues grants");
+        Self {
+            clock,
+            telemetry,
+            rights,
+            life,
+            grants,
+            timers: Vec::new(),
+            staged_writes: Vec::new(),
+            invoked_actions: Vec::new(),
+        }
+    }
+
+    pub fn rights(&self) -> &AppRights {
+        &self.rights
+    }
+
+    pub fn set_rights(&mut self, rights: AppRights) {
+        self.teardown();
+        self.life = Lifecycle::register();
+        self.life.start();
+        self.grants = InstanceGrants::issue(&self.life, &rights).expect("started lifecycle issues grants");
+        self.rights = rights;
+    }
+
+    pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
+        self.timers
+            .iter()
+            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
+            .map(|t| (t.id, t.interval_ms))
+            .collect()
+    }
+
+    pub fn active_timer_count(&self) -> usize {
+        self.active_timer_ids().len()
+    }
+
+    pub fn total_timers_scheduled(&self) -> usize {
+        self.timers.len()
+    }
+
+    pub fn staged_writes(&self) -> &[(String, String)] {
+        &self.staged_writes
+    }
+
+    pub fn invoked_actions(&self) -> &[(ActionId, ActionCaller)] {
+        &self.invoked_actions
+    }
+
+    /// Cancel all preview timers and revoke preview grants immediately.
+    pub fn teardown(&mut self) {
+        for timer in &mut self.timers {
+            timer.cancelled = true;
+        }
+        self.life.stop();
+    }
+}
+
+impl Drop for PreviewServices {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+/// Host abstraction shared uniformly by isolated preview and live instances.
+pub trait AppHost {
+    fn now_ms(&self) -> u64;
+    fn rights(&self) -> &AppRights;
+    fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic>;
+    fn read_task_value(&self, task: &str, field: &str) -> Result<Option<u32>, PreviewDiagnostic>;
+    fn schedule_timer(&mut self, interval_ms: u64) -> Result<u64, PreviewDiagnostic>;
+    fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+    ) -> Result<(), PreviewDiagnostic>;
+    fn stage_write(&mut self, path: &str, content: &str) -> Result<(), PreviewDiagnostic>;
+}
+
+impl AppHost for PreviewServices {
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms
+    }
+
+    fn rights(&self) -> &AppRights {
+        &self.rights
+    }
+
+    fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic> {
+        let verified = self.grants.resolve_sensor(&self.life, sensor)?;
+        Ok(self.telemetry.sensor(verified))
+    }
+
+    fn read_task_value(&self, task: &str, field: &str) -> Result<Option<u32>, PreviewDiagnostic> {
+        self.grants.resolve_task_read(&self.life)?;
+        self.telemetry
+            .task_value(task, field)
+            .map_err(PreviewDiagnostic::first_frame)
+    }
+
+    fn schedule_timer(&mut self, interval_ms: u64) -> Result<u64, PreviewDiagnostic> {
+        self.grants.resolve_timer(&self.life)?;
+        if interval_ms == 0 {
+            return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+        }
+        let grant = self
+            .life
+            .grant(interval_ms)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))?;
+        let id = allocate_id();
+        self.timers.push(ScopedTimer {
+            id,
+            interval_ms,
+            grant,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+    ) -> Result<(), PreviewDiagnostic> {
+        let verified = self.grants.resolve_action(&self.life, id)?;
+        self.invoked_actions.push((verified, caller));
+        Ok(())
+    }
+
+    fn stage_write(&mut self, path: &str, content: &str) -> Result<(), PreviewDiagnostic> {
+        let _ = (path, content);
+        Err(PreviewDiagnostic::rights(
+            "permission denied: generated apps have zero storage write authority",
+        ))
+    }
+}
+
+/// Optional live telemetry reader passed into live app instances.
+pub trait LiveTelemetry {
+    fn sensor(&self, sensor: Sensor) -> Option<u32>;
+    fn task_value(&self, name: &str, field: &str) -> Result<Option<u32>, &'static str>;
+}
+
+/// Optional live action dispatcher invoked by a running generated app.
+pub trait LiveActionSink {
+    fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+    ) -> Result<(), PreviewDiagnostic>;
+}
+
+/// Host services bound to a real running instance with per-instance `Grant`s.
+pub struct LiveInstanceHost<'a, 'b> {
+    now_ms: u64,
+    life: &'a Lifecycle,
+    rights: &'a AppRights,
+    grants: &'a InstanceGrants,
+    timers: &'a mut Vec<ScopedTimer>,
+    telemetry: &'a dyn LiveTelemetry,
+    action_sink: Option<&'b mut dyn LiveActionSink>,
+}
+
+impl AppHost for LiveInstanceHost<'_, '_> {
+    fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    fn rights(&self) -> &AppRights {
+        self.rights
+    }
+
+    fn read_sensor(&self, sensor: Sensor) -> Result<Option<u32>, PreviewDiagnostic> {
+        let verified = self.grants.resolve_sensor(self.life, sensor)?;
+        Ok(self.telemetry.sensor(verified))
+    }
+
+    fn read_task_value(&self, task: &str, field: &str) -> Result<Option<u32>, PreviewDiagnostic> {
+        self.grants.resolve_task_read(self.life)?;
+        self.telemetry
+            .task_value(task, field)
+            .map_err(PreviewDiagnostic::first_frame)
+    }
+
+    fn schedule_timer(&mut self, interval_ms: u64) -> Result<u64, PreviewDiagnostic> {
+        self.grants.resolve_timer(self.life)?;
+        if interval_ms == 0 {
+            return Err(PreviewDiagnostic::rights("timer interval must be positive"));
+        }
+        let grant = self
+            .life
+            .grant(interval_ms)
+            .ok_or_else(|| PreviewDiagnostic::rights("timer grant revoked"))?;
+        let id = allocate_id();
+        self.timers.push(ScopedTimer {
+            id,
+            interval_ms,
+            grant,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+    ) -> Result<(), PreviewDiagnostic> {
+        let verified = self.grants.resolve_action(self.life, id)?;
+        if let Some(sink) = self.action_sink.as_deref_mut() {
+            sink.invoke_action(verified, caller)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn stage_write(&mut self, _path: &str, _content: &str) -> Result<(), PreviewDiagnostic> {
+        Err(PreviewDiagnostic::rights(
+            "permission denied: generated apps have zero storage write authority",
+        ))
+    }
+}
+
+/// Strategy selecting which interaction a staged candidate preview exercises.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewInteraction {
+    AutoFirst,
+    Control { control: String, input: Option<String> },
+    Passive,
+}
+
+/// Observable output captured from evaluating one frame or interaction.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EvaluatedFrame {
+    pub node_count: usize,
+    pub interactive_controls: Vec<String>,
+    pub texts: Vec<String>,
+    pub queries: Vec<(String, StateValue)>,
+}
+
+/// Language runtime adapter plugged in by tests (mock/mini DSL) or `compose_rt` (CranScript).
+pub trait AppEvaluator {
+    fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic>;
+
+    fn eval_frame(
+        &mut self,
+        code: &str,
+        state: &mut AppStateSnapshot,
+        host: &mut dyn AppHost,
+    ) -> Result<EvaluatedFrame, PreviewDiagnostic>;
+
+    fn invoke_control(
+        &mut self,
+        code: &str,
+        control: &str,
+        input: Option<&str>,
+        state: &mut AppStateSnapshot,
+        host: &mut dyn AppHost,
+    ) -> Result<EvaluatedFrame, PreviewDiagnostic>;
+
+    fn query_output(
+        &mut self,
+        code: &str,
+        state: &AppStateSnapshot,
+        frame: &EvaluatedFrame,
+        host: &mut dyn AppHost,
+    ) -> Result<Vec<(String, StateValue)>, PreviewDiagnostic>;
+}
+
+/// Diagnostic summary returned for a verified candidate revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewReport {
+    pub node_count: usize,
+    pub interactive_controls: Vec<String>,
+    pub exercised_control: Option<String>,
+    pub queries: Vec<(String, StateValue)>,
+    pub timers_cancelled: usize,
+    pub staged_writes: usize,
+}
+
+/// Verified candidate produced solely by [`AppRegistry::stage_candidate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedCandidate {
+    name: String,
+    title: String,
+    schema_version: u64,
+    code: String,
+    rights: AppRights,
+    pre_interaction_state: AppStateSnapshot,
+    controls: Vec<String>,
+    report: PreviewReport,
+}
+
+impl VerifiedCandidate {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+    pub fn pre_interaction_state(&self) -> &AppStateSnapshot {
+        &self.pre_interaction_state
+    }
+    pub fn report(&self) -> &PreviewReport {
+        &self.report
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppRevision {
+    pub id: RevisionId,
+    pub code: String,
+    pub schema_version: u64,
+    pub controls: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppDefinition {
+    pub id: AppId,
+    pub name: String,
+    pub title: String,
+    pub rights: AppRights,
+    pub current: AppRevision,
+    pub previous: Option<AppRevision>,
+    pub live_state: AppStateSnapshot,
+    pub previous_state: Option<AppStateSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunningAppInstance {
+    pub app_id: AppId,
+    pub title: String,
+    pub life: Lifecycle,
+    pub rights: AppRights,
+    pub grants: Option<InstanceGrants>,
+    pub current_revision: AppRevision,
+    pub previous_revision: Option<AppRevision>,
+    pub state: AppStateSnapshot,
+    pub previous_state: Option<AppStateSnapshot>,
+    timers: Vec<ScopedTimer>,
+}
+
+impl RunningAppInstance {
+    pub fn status(&self) -> Status {
+        self.life.status()
+    }
+    pub fn instance_id(&self) -> Option<InstanceId> {
+        self.life.status().instance_id()
+    }
+    pub fn surface_id(&self) -> Option<SurfaceId> {
+        self.life.status().surface_id()
+    }
+    pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
+        self.timers
+            .iter()
+            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
+            .map(|t| (t.id, t.interval_ms))
+            .collect()
+    }
+
+    pub fn active_timer_count(&self) -> usize {
+        self.active_timer_ids().len()
+    }
+    fn clear_timers(&mut self) {
+        for timer in &mut self.timers {
+            timer.cancelled = true;
+        }
+        self.timers.clear();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppActionTarget {
+    TaskSampler {
+        task_name: String,
+        source: String,
+        open_surface: bool,
+        share_sampler: bool,
+    },
+    OpenApp {
+        app_name: String,
+        singleton: bool,
+        open_surface: bool,
+    },
+    InvokeAppControl {
+        app_name: String,
+        instance: Option<InstanceId>,
+        control: String,
+        input: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredAppAction {
+    pub id: ActionId,
+    pub key: String,
+    pub title: String,
+    pub target: AppActionTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitReceipt {
+    pub app_id: AppId,
+    pub revision_id: RevisionId,
+    pub undo_available: bool,
+    pub compatible_state_slots: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoReceipt {
+    pub app_id: AppId,
+    pub restored_revision: RevisionId,
+    pub restored_code: String,
+    pub restored_state: AppStateSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionDispatchResult {
+    Task(ActionLaunch),
+    AppInstance {
+        action_id: ActionId,
+        caller: ActionCaller,
+        handle: u64,
+        instance: InstanceId,
+        surface: Option<SurfaceId>,
+        reused_instance: bool,
+    },
+    AppControl {
+        action_id: ActionId,
+        caller: ActionCaller,
+        instance: InstanceId,
+        surface: SurfaceId,
+        frame: EvaluatedFrame,
+    },
+}
+
+fn validate_app_name(raw: &str) -> Result<String, PreviewDiagnostic> {
+    let clean = raw.trim().trim_end_matches(".cp.cs");
+    if clean.is_empty() || clean.len() > 40 {
+        return Err(PreviewDiagnostic::parse(
+            "app name must be 1..=40 characters",
+        ));
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(PreviewDiagnostic::parse(
+            "app name allows only ASCII letters, digits, '_' and '-'",
+        ));
+    }
+    Ok(String::from(clean))
+}
+
+/// Owns generated app definitions, same-title running instances, action bindings,
+/// candidate previews, and atomic code+state commits with undo.
+#[derive(Clone, Debug, Default)]
+pub struct AppRegistry {
+    apps: Vec<AppDefinition>,
+    instances: Vec<RunningAppInstance>,
+    actions: Vec<DeclaredAppAction>,
+    next_rev: u64,
+}
+
+/// Metadata and candidate code submitted to [`AppRegistry::stage_candidate`].
+#[derive(Clone, Debug)]
+pub struct CandidateSpec<'a> {
+    pub name: &'a str,
+    pub title: &'a str,
+    pub code: &'a str,
+    pub schema_version: u64,
+    pub rights: AppRights,
+    pub interaction: PreviewInteraction,
+}
+
+/// Live control interaction request targeting an immutable `(InstanceId, SurfaceId)`.
+#[derive(Clone, Copy, Debug)]
+pub struct InstanceControlInvoke<'a> {
+    pub instance: InstanceId,
+    pub surface: SurfaceId,
+    pub control: &'a str,
+    pub input: Option<&'a str>,
+    pub now_ms: u64,
+}
+
+/// Live subsystems provided when invoking a published action.
+pub struct ActionInvokeEnv<'a> {
+    pub tasks: &'a mut TaskRegistry,
+    pub evaluator: &'a mut dyn AppEvaluator,
+    pub now_ms: u64,
+    pub telemetry: &'a dyn LiveTelemetry,
+}
+
+struct PreviewStepOutput {
+    pre_interaction_state: AppStateSnapshot,
+    first_frame: EvaluatedFrame,
+    exercised_control: Option<String>,
+    queries: Vec<(String, StateValue)>,
+}
+
+impl AppRegistry {
+    pub const fn new() -> Self {
+        Self {
+            apps: Vec::new(),
+            instances: Vec::new(),
+            actions: Vec::new(),
+            next_rev: 0,
+        }
+    }
+
+    pub fn apps(&self) -> &[AppDefinition] {
+        &self.apps
+    }
+
+    pub fn app(&self, name: &str) -> Option<&AppDefinition> {
+        self.apps.iter().find(|a| a.name == name)
+    }
+
+    pub fn app_by_id(&self, id: AppId) -> Option<&AppDefinition> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+
+    pub fn instances(&self) -> &[RunningAppInstance] {
+        &self.instances
+    }
+
+    pub fn instance(&self, id: InstanceId) -> Option<&RunningAppInstance> {
+        self.instances.iter().find(|i| i.instance_id() == Some(id))
+    }
+
+    pub fn instance_by_handle(&self, handle: u64) -> Option<&RunningAppInstance> {
+        self.instances
+            .iter()
+            .find(|i| i.life.status().handle == handle)
+    }
+
+    pub fn instance_mut(&mut self, id: InstanceId) -> Option<&mut RunningAppInstance> {
+        self.instances.iter_mut().find(|i| i.instance_id() == Some(id))
+    }
+
+    pub fn update_instance_state(&mut self, id: InstanceId, state: AppStateSnapshot) -> bool {
+        if let Some(inst) = self.instance_mut(id) {
+            inst.state = state;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Route an `applications` lifecycle command (`Open`, `Start`, `Close`, `Stop`) by handle.
+    pub fn dispatch_handle(
+        &mut self,
+        handle: u64,
+        cmd: Command<'_>,
+    ) -> Result<Status, PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.life.status().handle == handle)
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown application handle"))?;
+        inst.life
+            .status()
+            .validate(cmd)
+            .map_err(PreviewDiagnostic::commit)?;
+        match cmd {
+            Command::Start => {
+                inst.life.start();
+                if inst.grants.is_none() {
+                    inst.grants = InstanceGrants::issue(&inst.life, &inst.rights);
+                }
+            }
+            Command::Open => {
+                inst.life.attach();
+                if inst.grants.is_none() {
+                    inst.grants = InstanceGrants::issue(&inst.life, &inst.rights);
+                }
+            }
+            Command::Close { .. } => {
+                inst.life.detach();
+                inst.clear_timers();
+            }
+            Command::Stop { .. } => {
+                inst.clear_timers();
+                inst.life.stop();
+                inst.grants = None;
+            }
+            Command::Invoke { .. } => {
+                return Err(PreviewDiagnostic::commit("invoke requires evaluator"));
+            }
+        }
+        Ok(inst.life.status())
+    }
+
+    pub fn instances_with_title(&self, title: &str) -> Vec<InstanceId> {
+        self.instances
+            .iter()
+            .filter(|i| i.title == title)
+            .filter_map(RunningAppInstance::instance_id)
+            .collect()
+    }
+
+    pub fn actions(&self) -> &[DeclaredAppAction] {
+        &self.actions
+    }
+
+    pub fn action_by_key(&self, key: &str) -> Option<ActionId> {
+        self.actions.iter().find(|a| a.key == key).map(|a| a.id)
+    }
+
+    pub fn update_live_state(&mut self, name: &str, state: AppStateSnapshot) -> bool {
+        if let Some(app) = self.apps.iter_mut().find(|a| a.name == name) {
+            app.live_state = state;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stage and verify a candidate revision against isolated services and a
+    /// cloned state snapshot before promoting it. Live state, active code,
+    /// storage, and active timers are untouched on any failure.
+    pub fn stage_candidate(
+        &self,
+        spec: CandidateSpec<'_>,
+        evaluator: &mut dyn AppEvaluator,
+        services: &mut PreviewServices,
+    ) -> Result<VerifiedCandidate, PreviewDiagnostic> {
+        let clean_name = validate_app_name(spec.name)?;
+        let title = if spec.title.trim().is_empty() {
+            clean_name.clone()
+        } else {
+            String::from(spec.title.trim())
+        };
+        let mut working_state = match self.app(&clean_name) {
+            Some(existing) => {
+                if existing.live_state.schema_version != spec.schema_version {
+                    return Err(PreviewDiagnostic::commit(format!(
+                        "incompatible state schema {} -> {}",
+                        existing.live_state.schema_version, spec.schema_version
+                    )));
+                }
+                existing.live_state.clone()
+            }
+            None => AppStateSnapshot::new(spec.schema_version),
+        };
+
+        services.set_rights(spec.rights.clone());
+        let outcome = self.run_preview_steps(
+            spec.code,
+            &spec.interaction,
+            &mut working_state,
+            evaluator,
+            services,
+        );
+        let cancelled = services.total_timers_scheduled();
+        services.teardown();
+        debug_assert_eq!(services.active_timer_count(), 0);
+        let PreviewStepOutput {
+            pre_interaction_state,
+            first_frame,
+            exercised_control,
+            queries,
+        } = outcome?;
+
+        Ok(VerifiedCandidate {
+            name: clean_name,
+            title,
+            schema_version: spec.schema_version,
+            code: String::from(spec.code),
+            rights: spec.rights,
+            pre_interaction_state,
+            controls: first_frame.interactive_controls.clone(),
+            report: PreviewReport {
+                node_count: first_frame.node_count,
+                interactive_controls: first_frame.interactive_controls,
+                exercised_control,
+                queries,
+                timers_cancelled: cancelled,
+                staged_writes: services.staged_writes().len(),
+            },
+        })
+    }
+
+    fn run_preview_steps(
+        &self,
+        code: &str,
+        interaction: &PreviewInteraction,
+        working_state: &mut AppStateSnapshot,
+        evaluator: &mut dyn AppEvaluator,
+        services: &mut PreviewServices,
+    ) -> Result<PreviewStepOutput, PreviewDiagnostic> {
+        evaluator.parse_and_check_controls(code)?;
+        let first_frame = evaluator.eval_frame(code, working_state, services)?;
+        if first_frame.node_count == 0 && first_frame.queries.is_empty() {
+            return Err(PreviewDiagnostic::query(
+                "first frame produced no UI controls or query output",
+            ));
+        }
+        let pre_interaction_state = working_state.clone();
+
+        let (post_frame, exercised_control) = match interaction {
+            PreviewInteraction::Passive => (first_frame.clone(), None),
+            PreviewInteraction::Control { control, input } => {
+                let frame = evaluator.invoke_control(
+                    code,
+                    control,
+                    input.as_deref(),
+                    working_state,
+                    services,
+                )?;
+                let verified_frame = evaluator.eval_frame(code, working_state, services)?;
+                let merged = if verified_frame.node_count > 0 {
+                    verified_frame
+                } else {
+                    frame
+                };
+                (merged, Some(control.clone()))
+            }
+            PreviewInteraction::AutoFirst => {
+                if let Some(first_ctrl) = first_frame.interactive_controls.first().cloned() {
+                    let frame = evaluator.invoke_control(
+                        code,
+                        &first_ctrl,
+                        None,
+                        working_state,
+                        services,
+                    )?;
+                    let verified_frame = evaluator.eval_frame(code, working_state, services)?;
+                    let merged = if verified_frame.node_count > 0 {
+                        verified_frame
+                    } else {
+                        frame
+                    };
+                    (merged, Some(first_ctrl))
+                } else {
+                    (first_frame.clone(), None)
+                }
+            }
+        };
+
+        let queries = evaluator.query_output(code, working_state, &post_frame, services)?;
+        Ok(PreviewStepOutput {
+            pre_interaction_state,
+            first_frame,
+            exercised_control,
+            queries,
+        })
+    }
+
+    /// Atomically commit a verified candidate's code and compatible state snapshot.
+    /// Persistence runs before mutating live state.
+    pub fn commit_candidate(
+        &mut self,
+        candidate: VerifiedCandidate,
+        persist: impl FnOnce(&str, &str, &AppStateSnapshot) -> Result<(), String>,
+    ) -> Result<CommitReceipt, PreviewDiagnostic> {
+        persist(
+            &candidate.name,
+            &candidate.code,
+            &candidate.pre_interaction_state,
+        )
+        .map_err(PreviewDiagnostic::commit)?;
+
+        self.next_rev = self.next_rev.saturating_add(1);
+        let rev_id = RevisionId(self.next_rev);
+        let next_rev = AppRevision {
+            id: rev_id,
+            code: candidate.code,
+            schema_version: candidate.schema_version,
+            controls: candidate.controls,
+        };
+        let compatible_slots = candidate.pre_interaction_state.slots.len()
+            + candidate.pre_interaction_state.text_fields.len();
+
+        if let Some(existing) = self.apps.iter_mut().find(|a| a.name == candidate.name) {
+            let prev_rev = existing.current.clone();
+            let prev_state = existing.live_state.clone();
+            existing.title = candidate.title;
+            existing.rights = candidate.rights.clone();
+            existing.previous = Some(prev_rev);
+            existing.previous_state = Some(prev_state);
+            existing.current = next_rev.clone();
+            existing.live_state = candidate.pre_interaction_state;
+
+            let app_id = existing.id;
+            for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
+                inst.previous_revision = Some(inst.current_revision.clone());
+                inst.previous_state = Some(inst.state.clone());
+                inst.current_revision = next_rev.clone();
+                inst.rights = existing.rights.clone();
+                if inst.life.status().run.is_some() {
+                    inst.grants = InstanceGrants::issue(&inst.life, &inst.rights);
+                }
+            }
+            return Ok(CommitReceipt {
+                app_id,
+                revision_id: rev_id,
+                undo_available: true,
+                compatible_state_slots: compatible_slots,
+            });
+        }
+
+        let app_id = AppId(allocate_id());
+        self.apps.push(AppDefinition {
+            id: app_id,
+            name: candidate.name,
+            title: candidate.title,
+            rights: candidate.rights,
+            current: next_rev,
+            previous: None,
+            live_state: candidate.pre_interaction_state,
+            previous_state: None,
+        });
+        Ok(CommitReceipt {
+            app_id,
+            revision_id: rev_id,
+            undo_available: false,
+            compatible_state_slots: compatible_slots,
+        })
+    }
+
+    /// Restore both the previous code revision and its previous state snapshot atomically.
+    pub fn undo(
+        &mut self,
+        name: &str,
+        persist: impl FnOnce(&str, &str, &AppStateSnapshot) -> Result<(), String>,
+    ) -> Result<UndoReceipt, PreviewDiagnostic> {
+        let app = self
+            .apps
+            .iter_mut()
+            .find(|a| a.name == name)
+            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?;
+        let (prev_rev, prev_state) = match (app.previous.as_ref(), app.previous_state.as_ref()) {
+            (Some(rev), Some(state)) => (rev, state),
+            _ => {
+                return Err(PreviewDiagnostic::commit(format!(
+                    "no previous revision for '{name}'"
+                )))
+            }
+        };
+
+        persist(&app.name, &prev_rev.code, prev_state).map_err(PreviewDiagnostic::commit)?;
+
+        core::mem::swap(&mut app.current, app.previous.as_mut().unwrap());
+        core::mem::swap(&mut app.live_state, app.previous_state.as_mut().unwrap());
+
+        let app_id = app.id;
+        let restored_rev = app.current.clone();
+        let restored_state = app.live_state.clone();
+        for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
+            if let (Some(inst_prev_rev), Some(inst_prev_state)) =
+                (inst.previous_revision.as_mut(), inst.previous_state.as_mut())
+            {
+                core::mem::swap(&mut inst.current_revision, inst_prev_rev);
+                core::mem::swap(&mut inst.state, inst_prev_state);
+            } else {
+                inst.current_revision = restored_rev.clone();
+                inst.state = restored_state.clone();
+            }
+        }
+
+        Ok(UndoReceipt {
+            app_id,
+            restored_revision: restored_rev.id,
+            restored_code: restored_rev.code,
+            restored_state,
+        })
+    }
+
+    pub fn remove_app(&mut self, name: &str) -> bool {
+        let Some(pos) = self.apps.iter().position(|a| a.name == name) else {
+            return false;
+        };
+        let app_id = self.apps.remove(pos).id;
+        for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
+            inst.clear_timers();
+            inst.life.stop();
+            inst.grants = None;
+        }
+        self.instances.retain(|i| i.app_id != app_id);
+        true
+    }
+
+    /// Spawn a running instance cleanly distinguished by immutable `InstanceId` /
+    /// `SurfaceId` even when multiple instances share the exact same window title.
+    pub fn spawn_instance(
+        &mut self,
+        name: &str,
+        title_override: Option<&str>,
+        open_surface: bool,
+    ) -> Result<Status, PreviewDiagnostic> {
+        let app = self
+            .app(name)
+            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?
+            .clone();
+        let title = title_override
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .unwrap_or(app.title);
+        let mut life = Lifecycle::register();
+        life.start();
+        if open_surface {
+            life.attach();
+        }
+        let grants = InstanceGrants::issue(&life, &app.rights);
+        let status = life.status();
+        self.instances.push(RunningAppInstance {
+            app_id: app.id,
+            title,
+            life,
+            rights: app.rights,
+            grants,
+            current_revision: app.current,
+            previous_revision: None,
+            state: app.live_state,
+            previous_state: None,
+            timers: Vec::new(),
+        });
+        Ok(status)
+    }
+
+    pub fn open_surface(&mut self, instance: InstanceId) -> Result<SurfaceId, PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        let surface = SurfaceId(inst.life.attach());
+        Ok(surface)
+    }
+
+    pub fn close_surface(
+        &mut self,
+        instance: InstanceId,
+        surface: SurfaceId,
+    ) -> Result<(), PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        inst.life
+            .status()
+            .validate(Command::Close {
+                run: instance.0,
+                surface: surface.0,
+            })
+            .map_err(PreviewDiagnostic::commit)?;
+        inst.life.detach();
+        inst.clear_timers();
+        Ok(())
+    }
+
+    pub fn stop_instance(&mut self, instance: InstanceId) -> Result<(), PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown or stopped app instance"))?;
+        inst.clear_timers();
+        inst.life.stop();
+        inst.grants = None;
+        Ok(())
+    }
+
+    /// Invoke a control strictly by immutable `(InstanceId, SurfaceId)`, never by title.
+    pub fn invoke_instance(
+        &mut self,
+        req: InstanceControlInvoke<'_>,
+        evaluator: &mut dyn AppEvaluator,
+        telemetry: &dyn LiveTelemetry,
+        action_sink: Option<&mut dyn LiveActionSink>,
+    ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
+        let inst = self
+            .instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(req.instance))
+            .ok_or_else(|| PreviewDiagnostic::commit("retired run or surface"))?;
+        inst.life
+            .status()
+            .validate(Command::Invoke {
+                run: req.instance.0,
+                surface: req.surface.0,
+                control: req.control,
+                input: req.input,
+            })
+            .map_err(PreviewDiagnostic::commit)?;
+        let grants = inst
+            .grants
+            .as_ref()
+            .ok_or_else(|| PreviewDiagnostic::rights("instance grants revoked"))?;
+        let mut host = LiveInstanceHost {
+            now_ms: req.now_ms,
+            life: &inst.life,
+            rights: &inst.rights,
+            grants,
+            timers: &mut inst.timers,
+            telemetry,
+            action_sink,
+        };
+        let frame = evaluator.invoke_control(
+            &inst.current_revision.code,
+            req.control,
+            req.input,
+            &mut inst.state,
+            &mut host,
+        )?;
+        let post = evaluator.eval_frame(&inst.current_revision.code, &mut inst.state, &mut host)?;
+        Ok(if post.node_count > 0 { post } else { frame })
+    }
+
+    /// Publish an action by stable `ActionId` for invocation by launcher, chat, or generated apps.
+    pub fn publish_action(
+        &mut self,
+        key: &str,
+        title: &str,
+        target: AppActionTarget,
+        tasks: &mut TaskRegistry,
+    ) -> Result<ActionId, PreviewDiagnostic> {
+        let key = key.trim();
+        let title = title.trim();
+        if key.is_empty() || key.len() > 64 || title.is_empty() || title.len() > 64 {
+            return Err(PreviewDiagnostic::commit(
+                "action key and title must be 1..=64 characters",
+            ));
+        }
+        if let AppActionTarget::TaskSampler {
+            ref task_name,
+            ref source,
+            share_sampler,
+            ..
+        } = target
+        {
+            Program::parse(source).map_err(PreviewDiagnostic::parse)?;
+            let task_action_id = tasks
+                .publish_action(key, title, task_name, source, share_sampler)
+                .map_err(PreviewDiagnostic::commit)?;
+            if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
+                existing.title = String::from(title);
+                existing.target = target;
+                return Ok(existing.id);
+            }
+            self.actions.push(DeclaredAppAction {
+                id: task_action_id,
+                key: String::from(key),
+                title: String::from(title),
+                target,
+            });
+            return Ok(task_action_id);
+        }
+
+        if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
+            existing.title = String::from(title);
+            existing.target = target;
+            return Ok(existing.id);
+        }
+        let id = ActionId(allocate_id());
+        self.actions.push(DeclaredAppAction {
+            id,
+            key: String::from(key),
+            title: String::from(title),
+            target,
+        });
+        Ok(id)
+    }
+
+    /// Invoke any declared action by stable `ActionId`. Task actions reuse an existing
+    /// running sampler instead of spawning duplicate samplers across callers.
+    pub fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        env: ActionInvokeEnv<'_>,
+        save_task: impl FnOnce(&str) -> TaskResult<()>,
+    ) -> Result<ActionDispatchResult, PreviewDiagnostic> {
+        let action = self
+            .actions
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or_else(|| PreviewDiagnostic::commit("unknown action id"))?;
+        match action.target {
+            AppActionTarget::TaskSampler { open_surface, .. } => {
+                let launch = env
+                    .tasks
+                    .invoke_action(id, caller, open_surface, env.now_ms, save_task)
+                    .map_err(PreviewDiagnostic::commit)?;
+                Ok(ActionDispatchResult::Task(launch))
+            }
+            AppActionTarget::OpenApp {
+                app_name,
+                singleton,
+                open_surface,
+            } => {
+                let app_id = self
+                    .app(&app_name)
+                    .ok_or_else(|| {
+                        PreviewDiagnostic::commit(format!("compose app '{app_name}' not found"))
+                    })?
+                    .id;
+                if singleton
+                    && let Some(idx) = self.instances.iter().position(|i| i.app_id == app_id)
+                {
+                    if open_surface {
+                        self.instances[idx].life.attach();
+                    }
+                    let status = self.instances[idx].life.status();
+                    return Ok(ActionDispatchResult::AppInstance {
+                        action_id: id,
+                        caller,
+                        handle: status.handle,
+                        instance: status.instance_id().unwrap(),
+                        surface: status.surface_id(),
+                        reused_instance: true,
+                    });
+                }
+                let status = self.spawn_instance(&app_name, None, open_surface)?;
+                Ok(ActionDispatchResult::AppInstance {
+                    action_id: id,
+                    caller,
+                    handle: status.handle,
+                    instance: status.instance_id().unwrap(),
+                    surface: status.surface_id(),
+                    reused_instance: false,
+                })
+            }
+            AppActionTarget::InvokeAppControl {
+                app_name,
+                instance,
+                control,
+                input,
+            } => {
+                let target_inst = if let Some(inst_id) = instance {
+                    inst_id
+                } else {
+                    let app_id = self
+                        .app(&app_name)
+                        .ok_or_else(|| {
+                            PreviewDiagnostic::commit(format!(
+                                "compose app '{app_name}' not found"
+                            ))
+                        })?
+                        .id;
+                    self.instances
+                        .iter()
+                        .find(|i| i.app_id == app_id)
+                        .and_then(RunningAppInstance::instance_id)
+                        .ok_or_else(|| PreviewDiagnostic::commit("no running app instance"))?
+                };
+                let surface = self
+                    .instance(target_inst)
+                    .and_then(RunningAppInstance::surface_id)
+                    .ok_or_else(|| PreviewDiagnostic::commit("instance has no attached surface"))?;
+                let frame = self.invoke_instance(
+                    InstanceControlInvoke {
+                        instance: target_inst,
+                        surface,
+                        control: &control,
+                        input: input.as_deref(),
+                        now_ms: env.now_ms,
+                    },
+                    env.evaluator,
+                    env.telemetry,
+                    None,
+                )?;
+                Ok(ActionDispatchResult::AppControl {
+                    action_id: id,
+                    caller,
+                    instance: target_inst,
+                    surface,
+                    frame,
+                })
+            }
+        }
+    }
+}

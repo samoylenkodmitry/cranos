@@ -1,11 +1,45 @@
 //! Bounded, read-only tasks. A revision describes the view. A sampler runs even
 //! when there is no composition or model. Only an explicit start acquires a source.
-use crate::lifecycle::{Grant, Lifecycle, Status};
+use crate::lifecycle::{ActionId, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use core::fmt::Write;
 
 pub const MAX_TASKS: usize = 8;
+pub const MAX_ACTIONS: usize = 32;
 pub type Result<T> = core::result::Result<T, &'static str>;
+
+/// Who invoked a published action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionCaller {
+    Launcher,
+    Chat,
+    GeneratedApp(InstanceId),
+}
+
+/// Stable action entry bound to a declarative telemetry sampler specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedAction {
+    pub id: ActionId,
+    pub key: String,
+    pub title: String,
+    pub task_name: String,
+    pub program: Program,
+    pub share_sampler: bool,
+}
+
+/// Outcome returned when invoking a published telemetry action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionLaunch {
+    pub action_id: ActionId,
+    pub caller: ActionCaller,
+    pub task_name: String,
+    pub handle: u64,
+    pub instance: InstanceId,
+    pub surface: Option<SurfaceId>,
+    pub sensor: Sensor,
+    pub reused_sampler: bool,
+    pub pinned: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensor {
@@ -98,6 +132,12 @@ impl Program {
             plot,
         })
     }
+    pub fn period_ms(self) -> u64 {
+        self.period_ms
+    }
+    pub fn count(self) -> usize {
+        self.count
+    }
     pub fn source(self) -> String {
         format!(
             "{} {} {} {} {}",
@@ -122,6 +162,7 @@ struct Revision {
 #[derive(Clone, Debug)]
 struct Instance {
     source: Grant<Sensor>,
+    timer: Grant<u64>,
     next_ms: u64,
     pending: Option<u64>,
     samples: VecDeque<Option<u32>>,
@@ -172,8 +213,14 @@ impl Task {
     pub fn instance(&self) -> Option<u64> {
         self.life.status().run
     }
+    pub fn instance_id(&self) -> Option<InstanceId> {
+        self.life.status().instance_id()
+    }
     pub fn surface(&self) -> Option<u64> {
         self.life.status().surface
+    }
+    pub fn surface_id(&self) -> Option<SurfaceId> {
+        self.life.status().surface_id()
     }
     pub fn peak(&self) -> Option<u32> {
         self.instance.as_ref()?.peak
@@ -260,6 +307,7 @@ pub enum Action<'a> {
 #[derive(Clone, Debug)]
 pub struct Registry {
     tasks: Vec<Task>,
+    actions: Vec<PublishedAction>,
     serial: u64,
 }
 impl Default for Registry {
@@ -267,21 +315,191 @@ impl Default for Registry {
         Self::new()
     }
 }
+
+fn valid_task_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn valid_action_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 impl Registry {
     pub const fn new() -> Self {
         Self {
             tasks: Vec::new(),
+            actions: Vec::new(),
             serial: 0,
         }
     }
     pub fn tasks(&self) -> &[Task] {
         &self.tasks
     }
+    pub fn actions(&self) -> &[PublishedAction] {
+        &self.actions
+    }
+    pub fn action(&self, id: ActionId) -> Result<&PublishedAction> {
+        self.actions
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or("unknown action id")
+    }
+    pub fn action_by_key(&self, key: &str) -> Option<ActionId> {
+        self.actions.iter().find(|a| a.key == key).map(|a| a.id)
+    }
     pub fn get(&self, name: &str) -> Result<&Task> {
         self.tasks
             .iter()
             .find(|t| t.name == name)
             .ok_or("task not found")
+    }
+
+    /// Stage and validate a task edit on a cloned copy without modifying live state.
+    pub fn preview_run(&self, name: &str, source: &str) -> Result<String> {
+        let mut preview = self.clone();
+        preview.change(name, Action::Run(source), 0)?;
+        preview.get(name).map(Task::report)
+    }
+
+    /// Read raw telemetry sample (`latest` or `peak`), preserving `None` gaps.
+    pub fn read_value(&self, name: &str, field: &str) -> Result<Option<u32>> {
+        let task = self.get(name)?;
+        match field {
+            "peak" => Ok(task.peak()),
+            "latest" => Ok(task.latest()),
+            _ => Err("expected peak or latest"),
+        }
+    }
+
+    /// Publish a declared telemetry action returning an immutable `ActionId`.
+    /// Republishing the same key updates metadata compatibly while keeping the same ID.
+    pub fn publish_action(
+        &mut self,
+        key: &str,
+        title: &str,
+        task_name: &str,
+        source: &str,
+        share_sampler: bool,
+    ) -> Result<ActionId> {
+        if !valid_action_key(key) {
+            return Err("action key must be 1..64 ASCII letters, digits, ., - or _");
+        }
+        if !valid_task_name(task_name) {
+            return Err("task name must be 1..32 ASCII letters, digits, - or _");
+        }
+        let title = title.trim();
+        if title.is_empty() || title.len() > 64 {
+            return Err("action title must be 1..64 characters");
+        }
+        let program = Program::parse(source)?;
+        if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
+            if let Some(task) = self.tasks.iter().find(|t| t.name == task_name) {
+                let old = task.program();
+                if (old.sensor, old.period_ms, old.count)
+                    != (program.sensor, program.period_ms, program.count)
+                {
+                    return Err("new sampler requires a new name; existing data retained");
+                }
+            }
+            existing.title = String::from(title);
+            existing.task_name = String::from(task_name);
+            existing.program = program;
+            existing.share_sampler = share_sampler;
+            return Ok(existing.id);
+        }
+        if self.actions.len() >= MAX_ACTIONS {
+            return Err("action registry full");
+        }
+        let id = ActionId(allocate_id());
+        self.actions.push(PublishedAction {
+            id,
+            key: String::from(key),
+            title: String::from(title),
+            task_name: String::from(task_name),
+            program,
+            share_sampler,
+        });
+        Ok(id)
+    }
+
+    /// Invoke a declared action by stable `ActionId` from launcher, chat, or a
+    /// generated app, reusing an existing compatible running sampler instead of
+    /// spawning duplicate samplers on repeated requests.
+    pub fn invoke_action(
+        &mut self,
+        id: ActionId,
+        caller: ActionCaller,
+        open_surface: bool,
+        now: u64,
+        save: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<ActionLaunch> {
+        let spec = self.action(id)?.clone();
+        let target_name = if let Some(task) = self.tasks.iter().find(|t| t.name == spec.task_name) {
+            let old = task.program();
+            if (old.sensor, old.period_ms, old.count)
+                != (spec.program.sensor, spec.program.period_ms, spec.program.count)
+            {
+                return Err("new sampler requires a new name; existing data retained");
+            }
+            if task.instance.is_none()
+                && spec.share_sampler
+                && let Some(shared) = self.tasks.iter().find(|t| {
+                    t.instance.is_some()
+                        && (t.program().sensor, t.program().period_ms, t.program().count)
+                            == (spec.program.sensor, spec.program.period_ms, spec.program.count)
+                })
+            {
+                shared.name.clone()
+            } else {
+                spec.task_name.clone()
+            }
+        } else if spec.share_sampler
+            && let Some(shared) = self.tasks.iter().find(|t| {
+                t.instance.is_some()
+                    && (t.program().sensor, t.program().period_ms, t.program().count)
+                        == (spec.program.sensor, spec.program.period_ms, spec.program.count)
+            })
+        {
+            shared.name.clone()
+        } else {
+            spec.task_name.clone()
+        };
+
+        let existing_running = self
+            .tasks
+            .iter()
+            .find(|t| t.name == target_name)
+            .is_some_and(|t| t.instance.is_some());
+
+        if !existing_running {
+            let source = spec.program.source();
+            self.apply(&target_name, Action::Run(&source), now, save)?;
+        }
+        if open_surface {
+            self.change(&target_name, Action::Open, now)?;
+        }
+
+        let task = self.get(&target_name)?;
+        let instance = task.instance_id().ok_or("failed to start task sampler")?;
+        Ok(ActionLaunch {
+            action_id: id,
+            caller,
+            task_name: target_name,
+            handle: task.status().handle,
+            instance,
+            surface: task.surface_id(),
+            sensor: task.program().sensor,
+            reused_sampler: existing_running,
+            pinned: task.pinned(),
+        })
     }
 
     /// Changes to a pinned definition only take effect after the backing store
@@ -311,12 +529,7 @@ impl Registry {
     }
 
     fn change(&mut self, name: &str, action: Action<'_>, now: u64) -> Result<()> {
-        if name.is_empty()
-            || name.len() > 32
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
+        if !valid_task_name(name) {
             return Err("task name must be 1..32 ASCII letters, digits, - or _");
         }
         let mut index = self.tasks.iter().position(|t| t.name == name);
@@ -363,11 +576,13 @@ impl Registry {
             Action::Run(_) | Action::Start | Action::Open => {
                 task.life.start();
                 if task.instance.is_none() {
+                    let program = task.program();
                     task.instance = Some(Instance {
-                        source: task.life.grant(task.program().sensor).unwrap(),
+                        source: task.life.grant(program.sensor).unwrap(),
+                        timer: task.life.grant(program.period_ms).unwrap(),
                         next_ms: now,
                         pending: None,
-                        samples: VecDeque::with_capacity(task.program().count),
+                        samples: VecDeque::with_capacity(program.count),
                         readings: 0,
                         peak: None,
                     });
@@ -404,8 +619,9 @@ impl Registry {
                 return None;
             }
             let sensor = t.life.resolve(i.source)?;
-            let skipped = (now - i.next_ms) / p.period_ms;
-            i.next_ms = now.saturating_add(p.period_ms - (now - i.next_ms) % p.period_ms);
+            let period_ms = t.life.resolve(i.timer)?;
+            let skipped = (now - i.next_ms) / period_ms;
+            i.next_ms = now.saturating_add(period_ms - (now - i.next_ms) % period_ms);
             for _ in 0..=skipped.min(p.count as u64 - 1) {
                 if i.samples.len() == p.count {
                     i.samples.pop_front();

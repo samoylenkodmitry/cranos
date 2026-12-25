@@ -1,0 +1,1134 @@
+//! Non-blocking bare-metal model loader and model-list rescan orchestrator (`#415`).
+//!
+//! Replaces the old synchronous `load_discovered_model` stall with a main-loop state machine:
+//! 1. Optional async model discovery (`read_later`) for HTTP requests before the first scan.
+//! 2. Non-blocking idle `gpu-service` stop (or immediate shared-compute attach when programs hold the card).
+//! 3. Non-blocking native GSP bring-up (`nvgpu::GspInitJob`: `read_later` firmware + AP HW init).
+//! 4. Pipelined NVMe Queue #2 + AP-memcpy streaming (`model_stream::DiskModelStreamer`).
+//! 5. Off-BSP GGUF parsing on a dedicated AP core (`ParseApJob`).
+//! 6. Incremental dense KV cache zeroing (`mem::reserve_dense_kv_unzeroed`).
+//! 7. Stepped GPU weight upload (`nvgpu_llm::GpuUploadJob`, `<= 6 ms` per desktop pass).
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_llm::{InferenceState, Model};
+use cranos_runtime::boot_profile::{BootProfile, PreferredBackend};
+use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
+
+use crate::cpu;
+use crate::ext4::{self, DiscoveredModel};
+use crate::fb;
+use crate::gpu_bridge;
+use crate::input;
+use crate::iommu;
+use crate::kprintln;
+use crate::llm_session::{
+    self, Compute, InitialGpuUpload, LlmSession, ParsedModel, PerfMetrics, SessionPhase,
+};
+use crate::mem;
+use crate::model_stream::DiskModelStreamer;
+use crate::net::{self, HttpClient};
+use crate::nvgpu::{self, GspInitJob};
+use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
+use crate::power;
+use crate::read_later::Look;
+use crate::smp::{self, ApHandle};
+use crate::tools;
+use crate::ui::{ModelLoadProgress, UiShared};
+use crate::vram_arbiter;
+
+const STOP_IDLE_GPU_TIMEOUT_NS: u64 = 2_500_000_000;
+const UI_PROGRESS_INTERVAL_NS: u64 = 50_000_000;
+const KV_ZERO_CHUNK_ELEMS: usize = 2_097_152; // 4 MiB of f16 (u16) per sub-step
+const KV_ZERO_STEP_BUDGET_NS: u64 = 3_000_000;
+
+struct ParsePayload {
+    phys_addr: u64,
+    size: u64,
+    max_seq_len: usize,
+    result: Option<Result<ParsedModel, &'static str>>,
+    finished: AtomicBool,
+}
+
+// SAFETY: `phys_addr..phys_addr+size` points to the exclusively owned model arena which stays
+// alive and immutable until `ParseApJob` finishes or is dropped (`Drop` joins the AP first).
+unsafe impl Send for ParsePayload {}
+unsafe impl Sync for ParsePayload {}
+
+extern "C" fn parse_ap_entry(ctx: *mut ()) {
+    let payload = unsafe { &mut *(ctx as *mut ParsePayload) };
+    let res = unsafe {
+        LlmSession::parse_from_phys(payload.phys_addr, payload.size, payload.max_seq_len)
+    };
+    payload.result = Some(res);
+    payload.finished.store(true, Ordering::Release);
+    smp::wake_bsp();
+}
+
+enum ParseApPhase {
+    Running {
+        handle: ApHandle,
+        payload: Box<ParsePayload>,
+    },
+    Done(Option<Result<ParsedModel, &'static str>>),
+}
+
+struct ParseApJob {
+    phase: ParseApPhase,
+}
+
+impl ParseApJob {
+    /// Parses a resident GGUF buffer on a dedicated AP core when available, falling back to BSP.
+    ///
+    /// # Safety
+    /// `phys_addr..phys_addr+size` must remain mapped and immutable while this job is alive and
+    /// for `'static` if the returned `ParsedModel` is kept.
+    unsafe fn start(phys_addr: u64, size: u64, max_seq_len: usize) -> Self {
+        if let Some(handle) = smp::alloc_dedicated_ap() {
+            let mut payload = Box::new(ParsePayload {
+                phys_addr,
+                size,
+                max_seq_len,
+                result: None,
+                finished: AtomicBool::new(false),
+            });
+            let ptr = (&mut *payload) as *mut ParsePayload as *mut ();
+            unsafe { smp::start_dedicated_aps(&[(handle, parse_ap_entry, ptr)]) };
+            Self {
+                phase: ParseApPhase::Running { handle, payload },
+            }
+        } else {
+            let res = unsafe { LlmSession::parse_from_phys(phys_addr, size, max_seq_len) };
+            Self {
+                phase: ParseApPhase::Done(Some(res)),
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Option<Result<ParsedModel, &'static str>> {
+        match &mut self.phase {
+            ParseApPhase::Done(res) => res.take(),
+            ParseApPhase::Running { handle, payload } => {
+                if !payload.finished.load(Ordering::Acquire) || !smp::is_ap_done(*handle) {
+                    return None;
+                }
+                let h = *handle;
+                let res = payload
+                    .result
+                    .take()
+                    .unwrap_or(Err("model parse AP aborted"));
+                smp::release_dedicated_ap_handle(h);
+                self.phase = ParseApPhase::Done(None);
+                Some(res)
+            }
+        }
+    }
+}
+
+impl Drop for ParseApJob {
+    fn drop(&mut self) {
+        if let ParseApPhase::Running { handle, payload } = &mut self.phase {
+            while !payload.finished.load(Ordering::Acquire) || !smp::is_ap_done(*handle) {
+                core::hint::spin_loop();
+            }
+            smp::release_dedicated_ap_handle(*handle);
+        }
+    }
+}
+
+enum LoadStage {
+    Discovering {
+        look: Look<Vec<DiscoveredModel>>,
+        selector: String,
+    },
+    StoppingIdleGpuService {
+        idx: usize,
+        model: DiscoveredModel,
+        deadline_ns: u64,
+    },
+    InitializingGsp {
+        idx: usize,
+        model: DiscoveredModel,
+        job: GspInitJob,
+    },
+    StreamingDisk {
+        idx: usize,
+        model: DiscoveredModel,
+        arena_phys: u64,
+        streamer: DiskModelStreamer,
+        t_start: u64,
+        last_ui_ns: u64,
+    },
+    ParsingModel {
+        idx: usize,
+        model: DiscoveredModel,
+        job: ParseApJob,
+        load_ms: u64,
+    },
+    ZeroingKv {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        slice: &'static mut [u16],
+        offset: usize,
+        parse_ms: u64,
+        load_ms: u64,
+    },
+    UploadingGpu {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        job: GpuUploadJob,
+        parse_ms: u64,
+        load_ms: u64,
+        last_ui_ns: u64,
+    },
+    Empty,
+}
+
+struct LoadTask {
+    max_seq_len: usize,
+    profile: BootProfile,
+    http_client: Option<HttpClient>,
+    arena_acquired: bool,
+    stage: LoadStage,
+}
+
+/// Main-loop orchestrator for non-blocking model loads and model-list rescans.
+pub struct ActiveModelLoad {
+    task: Option<LoadTask>,
+    rescan: Option<Look<Vec<DiscoveredModel>>>,
+}
+
+impl ActiveModelLoad {
+    pub fn new() -> Self {
+        Self {
+            task: None,
+            rescan: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// True when the active stage can make immediate progress on Core 0 without sleeping for an AP.
+    pub fn wants_immediate_poll(&self) -> bool {
+        matches!(
+            self.task.as_ref().map(|t| &t.stage),
+            Some(
+                LoadStage::StreamingDisk { .. }
+                    | LoadStage::ZeroingKv { .. }
+                    | LoadStage::UploadingGpu { .. }
+            )
+        )
+    }
+
+    /// Starts a non-blocking model-list rescan (`UiAction::RescanModels`).
+    pub fn start_rescan(&mut self) {
+        if self.rescan.is_some() {
+            return;
+        }
+        let mut look = Look::new();
+        look.start(ext4::discover_models_later());
+        self.rescan = Some(look);
+    }
+
+    /// Starts a non-blocking model load triggered from the desktop UI.
+    pub fn start_ui(
+        &mut self,
+        idx: usize,
+        max_seq_len: usize,
+        profile: BootProfile,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        self.cancel(shared, "Model load cancelled");
+        let Some(model) = shared.borrow().discovered_models.get(idx).cloned() else {
+            return;
+        };
+        input::clear_live_cancel();
+        net::set_model_loading(true);
+        self.begin_with_resolved_model(idx, model, max_seq_len, profile, None, shared, session);
+    }
+
+    /// Starts a non-blocking model load triggered by `POST /models/load`.
+    pub fn start_http(
+        &mut self,
+        conn_idx: usize,
+        selector: String,
+        max_seq_len: usize,
+        profile: BootProfile,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        self.cancel(shared, "Superseded by new model load");
+        let http_client = HttpClient::new(conn_idx);
+        input::clear_live_cancel();
+        net::set_model_loading(true);
+
+        if !shared.borrow().models_scanned {
+            {
+                let mut s = shared.borrow_mut();
+                s.queued_prompt.cancel();
+                net::set_queued_prompt_pending(false);
+                s.load_error = None;
+                s.loading_progress = Some(ModelLoadProgress {
+                    title: selector.clone(),
+                    path: String::from("Scanning storage volumes..."),
+                    done_bytes: 0,
+                    total_bytes: 0,
+                    mb_per_sec: 0,
+                    stage: String::from("Scanning disks for models..."),
+                });
+                s.notify();
+            }
+            let mut look = Look::new();
+            look.start(ext4::discover_models_later());
+            self.task = Some(LoadTask {
+                max_seq_len,
+                profile,
+                http_client,
+                arena_acquired: false,
+                stage: LoadStage::Discovering { look, selector },
+            });
+            return;
+        }
+
+        let resolved = {
+            let s = shared.borrow();
+            resolve_model_selector(&s.discovered_models, &selector)
+        };
+        match resolved {
+            Some((idx, model)) => {
+                self.begin_with_resolved_model(
+                    idx,
+                    model,
+                    max_seq_len,
+                    profile,
+                    http_client,
+                    shared,
+                    session,
+                );
+            }
+            None => {
+                net::set_model_loading(false);
+                if let Some(client) = http_client {
+                    let body = format!(
+                        "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
+                        tools::json_escape(&selector)
+                    );
+                    client.answer_status("404 Not Found", &body);
+                }
+            }
+        }
+    }
+
+    /// Runs a boot-time `BootModelPlan::Discovered` load to completion through the same state
+    /// machine before `[CRANOS_READY]` is emitted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_boot_to_completion(
+        idx: usize,
+        max_seq_len: usize,
+        profile: BootProfile,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+        ui: &mut crate::CranposeHost,
+        hw_fb: &mut fb::Framebuffer,
+        show_cursor: bool,
+    ) {
+        let mut loader = Self::new();
+        loader.start_ui(idx, max_seq_len, profile, shared, session);
+        crate::render_cranpose_frame(ui, hw_fb, show_cursor);
+        while loader.is_active() {
+            let _ = tools::poll_guest();
+            fb::pump_live_mid_inference();
+            if loader.poll(shared, session) {
+                crate::render_cranpose_frame(ui, hw_fb, show_cursor);
+            }
+            if !loader.wants_immediate_poll() && loader.is_active() {
+                cpu::busy_wait_us(200);
+            }
+        }
+        crate::render_cranpose_frame(ui, hw_fb, show_cursor);
+    }
+
+    /// Cancels any active model load, joining APs and draining disk copies before releasing RAM.
+    pub fn cancel(&mut self, shared: &Rc<RefCell<UiShared>>, reason: &str) -> bool {
+        let Some(mut task) = self.task.take() else {
+            return false;
+        };
+        // Drop the active stage BEFORE releasing the model arena so DiskModelStreamer,
+        // ParseApJob, GpuUploadJob, Model, and InferenceState never access freed RAM.
+        task.stage = LoadStage::Empty;
+        if task.arena_acquired {
+            mem::release_model_arena();
+        }
+        net::set_model_loading(false);
+        let cancelled = reason == "Model load cancelled";
+        net::cancel_pending_api_prompt(reason);
+        net::set_queued_prompt_pending(false);
+        net::record_boot_recovery(reason, cancelled);
+        kprintln!("[llm] Model load stopped: {}", reason);
+        {
+            let mut s = shared.borrow_mut();
+            s.queued_prompt.cancel();
+            s.load_error = Some(String::from(reason));
+            s.loading_progress = None;
+            s.notify();
+        }
+        if let Some(client) = task.http_client {
+            let body = format!(
+                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                tools::json_escape(reason)
+            );
+            client.answer_status("500 Internal Server Error", &body);
+        }
+        true
+    }
+
+    /// Advances active model discovery, loading, parsing, KV zeroing, and GPU upload by one
+    /// bounded desktop pass. Returns `true` when UI state changed and should be redrawn.
+    pub fn poll(
+        &mut self,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) -> bool {
+        let mut redraw = false;
+
+        if let Some(look) = self.rescan.as_mut()
+            && let Some(models) = look.poll()
+        {
+            self.rescan = None;
+            let mut s = shared.borrow_mut();
+            s.discovered_models = models;
+            s.models_scanned = true;
+            s.load_error = None;
+            s.notify();
+            redraw = true;
+        }
+
+        if input::take_live_cancel() && self.task.is_some() {
+            self.cancel(shared, "Model load cancelled");
+            return true;
+        }
+
+        let Some(mut task) = self.task.take() else {
+            return redraw;
+        };
+        let stage = core::mem::replace(&mut task.stage, LoadStage::Empty);
+        match stage {
+            LoadStage::Empty => {}
+            LoadStage::Discovering { mut look, selector } => {
+                if let Some(models) = look.poll() {
+                    let resolved = resolve_model_selector(&models, &selector);
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.discovered_models = models;
+                        s.models_scanned = true;
+                        s.notify();
+                    }
+                    redraw = true;
+                    match resolved {
+                        Some((idx, model)) => {
+                            self.begin_with_resolved_model(
+                                idx,
+                                model,
+                                task.max_seq_len,
+                                task.profile,
+                                task.http_client,
+                                shared,
+                                session,
+                            );
+                        }
+                        None => {
+                            net::set_model_loading(false);
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.loading_progress = None;
+                                s.notify();
+                            }
+                            if let Some(client) = task.http_client {
+                                let body = format!(
+                                    "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
+                                    tools::json_escape(&selector)
+                                );
+                                client.answer_status("404 Not Found", &body);
+                            }
+                        }
+                    }
+                } else {
+                    task.stage = LoadStage::Discovering { look, selector };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::StoppingIdleGpuService {
+                idx,
+                model,
+                deadline_ns,
+            } => {
+                if !iommu::is_gpu_assigned() {
+                    self.enter_gsp_init(idx, model, task, shared, session);
+                    redraw = true;
+                } else if cpu::now_nanos() >= deadline_ns {
+                    let msg = cranos_runtime::user_message::gpu_busy_notice();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.gpu_ready = false;
+                        s.gpu_status =
+                            crate::effective_gpu_status(false, gpu_bridge::desktop_status());
+                        s.desktop.show_toast(msg.clone(), cpu::now_nanos());
+                        s.load_error = Some(msg);
+                        s.notify();
+                    }
+                    self.enter_disk_stream(idx, model, task, shared, session);
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::StoppingIdleGpuService {
+                        idx,
+                        model,
+                        deadline_ns,
+                    };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::InitializingGsp {
+                idx,
+                model,
+                mut job,
+            } => {
+                if let Some(res) = job.poll() {
+                    match res {
+                        Ok(msg) => {
+                            #[cfg(feature = "wgpu-custom")]
+                            crate::wgpu_custom::reset_gr_fault();
+                            kprintln!("[nvgpu] {}", msg);
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = true;
+                            s.gpu_status =
+                                crate::effective_gpu_status(true, gpu_bridge::desktop_status());
+                            s.load_error = None;
+                            s.notify();
+                        }
+                        Err(e) => {
+                            kprintln!("[nvgpu] init skipped/failed: {}", e);
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = false;
+                            s.gpu_status = String::from("The graphics card did not start");
+                            s.desktop.show_toast(
+                                format!(
+                                    "The graphics card did not start. The processor does its work: {e}"
+                                ),
+                                cpu::now_nanos(),
+                            );
+                            s.load_error = Some(e);
+                            s.notify();
+                        }
+                    }
+                    self.enter_disk_stream(idx, model, task, shared, session);
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::InitializingGsp { idx, model, job };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::StreamingDisk {
+                idx,
+                model,
+                arena_phys,
+                mut streamer,
+                t_start,
+                mut last_ui_ns,
+            } => match streamer.poll(FOREGROUND_STEP_BUDGET_NS) {
+                None => {
+                    let now = cpu::now_nanos();
+                    if now.saturating_sub(last_ui_ns) >= UI_PROGRESS_INTERVAL_NS {
+                        last_ui_ns = now;
+                        let done = streamer.done_bytes();
+                        let total = streamer.total_bytes();
+                        let elapsed_ms = (now.saturating_sub(t_start) / 1_000_000).max(1);
+                        let mb_per_sec =
+                            (done.saturating_mul(1000)) / (elapsed_ms.saturating_mul(1024 * 1024));
+                        let mut s = shared.borrow_mut();
+                        if let Some(lp) = s.loading_progress.as_mut() {
+                            lp.done_bytes = done;
+                            lp.total_bytes = total;
+                            lp.mb_per_sec = mb_per_sec;
+                        }
+                        s.thermal_pill = power::format_header_pill();
+                        s.notify();
+                        redraw = true;
+                    }
+                    task.stage = LoadStage::StreamingDisk {
+                        idx,
+                        model,
+                        arena_phys,
+                        streamer,
+                        t_start,
+                        last_ui_ns,
+                    };
+                    self.task = Some(task);
+                }
+                Some(Ok(())) => {
+                    drop(streamer);
+                    let load_ms = cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
+                    {
+                        let mut s = shared.borrow_mut();
+                        if let Some(lp) = s.loading_progress.as_mut() {
+                            lp.done_bytes = model.size_bytes;
+                            lp.stage = String::from("Parsing GGUF weights and KV buffers...");
+                        }
+                        s.notify();
+                    }
+                    let job =
+                        unsafe { ParseApJob::start(arena_phys, model.size_bytes, task.max_seq_len) };
+                    task.stage = LoadStage::ParsingModel {
+                        idx,
+                        model,
+                        job,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                    redraw = true;
+                }
+                Some(Err(err)) => {
+                    drop(streamer);
+                    self.fail_task(task, shared, &model.path, err, false);
+                    redraw = true;
+                }
+            },
+            LoadStage::ParsingModel {
+                idx,
+                model: model_meta,
+                mut job,
+                load_ms,
+            } => match job.poll() {
+                None => {
+                    task.stage = LoadStage::ParsingModel {
+                        idx,
+                        model: model_meta,
+                        job,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                }
+                Some(Ok(parsed)) => {
+                    drop(job);
+                    redraw = true;
+                    if let Some(state) = parsed.state {
+                        self.enter_gpu_upload(
+                            idx,
+                            model_meta,
+                            parsed.model,
+                            state,
+                            parsed.parse_ms,
+                            load_ms,
+                            task,
+                            shared,
+                            session,
+                        );
+                    } else {
+                        match unsafe { mem::reserve_dense_kv_unzeroed(parsed.dense_kv_elements) } {
+                            Ok(slice) => {
+                                kprintln!(
+                                    "[llm] Dense KV cache in model arena: {} bytes",
+                                    core::mem::size_of_val(slice)
+                                );
+                                task.stage = LoadStage::ZeroingKv {
+                                    idx,
+                                    model_meta,
+                                    model: parsed.model,
+                                    slice,
+                                    offset: 0,
+                                    parse_ms: parsed.parse_ms,
+                                    load_ms,
+                                };
+                                self.task = Some(task);
+                            }
+                            Err(err) => {
+                                drop(parsed.model);
+                                self.fail_task(task, shared, &model_meta.path, err, true);
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    drop(job);
+                    self.fail_task(task, shared, &model_meta.path, err, true);
+                    redraw = true;
+                }
+            },
+            LoadStage::ZeroingKv {
+                idx,
+                model_meta,
+                model,
+                slice,
+                mut offset,
+                parse_ms,
+                load_ms,
+            } => {
+                let deadline = cpu::now_nanos().saturating_add(KV_ZERO_STEP_BUDGET_NS);
+                while offset < slice.len() && cpu::now_nanos() < deadline {
+                    let end = offset.saturating_add(KV_ZERO_CHUNK_ELEMS).min(slice.len());
+                    slice[offset..end].fill(0);
+                    offset = end;
+                }
+                if offset < slice.len() {
+                    task.stage = LoadStage::ZeroingKv {
+                        idx,
+                        model_meta,
+                        model,
+                        slice,
+                        offset,
+                        parse_ms,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                } else {
+                    match model.new_state_with_dense_kv(|_| Ok(slice)) {
+                        Ok(state) => {
+                            self.enter_gpu_upload(
+                                idx,
+                                model_meta,
+                                model,
+                                Box::new(state),
+                                parse_ms,
+                                load_ms,
+                                task,
+                                shared,
+                                session,
+                            );
+                        }
+                        Err(err) => {
+                            drop(model);
+                            self.fail_task(task, shared, &model_meta.path, err, true);
+                        }
+                    }
+                    redraw = true;
+                }
+            }
+            LoadStage::UploadingGpu {
+                idx,
+                model_meta,
+                model,
+                state,
+                mut job,
+                parse_ms,
+                load_ms,
+                mut last_ui_ns,
+            } => match job.step(&model, FOREGROUND_STEP_BUDGET_NS) {
+                Ok(UploadStep::Pending { done, total }) => {
+                    let now = cpu::now_nanos();
+                    if now.saturating_sub(last_ui_ns) >= UI_PROGRESS_INTERVAL_NS {
+                        last_ui_ns = now;
+                        let mut s = shared.borrow_mut();
+                        if let Some(lp) = s.loading_progress.as_mut() {
+                            lp.stage = format!(
+                                "Uploading weights to graphics card ({done}/{total})..."
+                            );
+                        }
+                        s.thermal_pill = power::format_header_pill();
+                        s.notify();
+                        redraw = true;
+                    }
+                    task.stage = LoadStage::UploadingGpu {
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        job,
+                        parse_ms,
+                        load_ms,
+                        last_ui_ns,
+                    };
+                    self.task = Some(task);
+                }
+                Ok(UploadStep::Done(ok)) => {
+                    drop(job);
+                    let compute = llm_session::compute_from_upload_result(Ok(ok));
+                    self.finish_session(
+                        idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
+                        session,
+                    );
+                    redraw = true;
+                }
+                Err(err) => {
+                    drop(job);
+                    let compute = llm_session::compute_from_upload_result(Err(err));
+                    self.finish_session(
+                        idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
+                        session,
+                    );
+                    redraw = true;
+                }
+            },
+        }
+
+        redraw
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with_resolved_model(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        max_seq_len: usize,
+        profile: BootProfile,
+        http_client: Option<HttpClient>,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        let title = if model.title.is_empty() {
+            model.filename.clone()
+        } else {
+            model.title.clone()
+        };
+        {
+            let mut s = shared.borrow_mut();
+            s.queued_prompt.cancel();
+            net::set_queued_prompt_pending(false);
+            s.load_error = None;
+            s.loading_progress = Some(ModelLoadProgress {
+                title,
+                path: model.display_path(),
+                done_bytes: 0,
+                total_bytes: model.size_bytes,
+                mb_per_sec: 0,
+                stage: String::from("Preparing model load (Esc to cancel)"),
+            });
+            s.notify();
+        }
+
+        let task = LoadTask {
+            max_seq_len,
+            profile,
+            http_client,
+            arena_acquired: false,
+            stage: LoadStage::Empty,
+        };
+
+        if profile.backend != PreferredBackend::Cpu
+            && !crate::model_has_gpu()
+            && !power::snapshot().is_hypervisor
+            && nvgpu::has_supported_gpu()
+        {
+            if iommu::is_gpu_assigned() {
+                match gpu_bridge::stop_idle_service(false) {
+                    Ok(true) => {
+                        {
+                            let mut s = shared.borrow_mut();
+                            if let Some(lp) = s.loading_progress.as_mut() {
+                                lp.stage = String::from("Releasing idle graphics service...");
+                            }
+                            s.notify();
+                        }
+                        let mut task = task;
+                        task.stage = LoadStage::StoppingIdleGpuService {
+                            idx,
+                            model,
+                            deadline_ns: cpu::now_nanos().saturating_add(STOP_IDLE_GPU_TIMEOUT_NS),
+                        };
+                        self.task = Some(task);
+                        return;
+                    }
+                    Err(reason) => {
+                        let ready = crate::nvgpu_exec::try_attach_shared_compute();
+                        kprintln!(
+                            "[llm] keeping the graphics service: {reason}. The model shares the card: {ready}"
+                        );
+                        let mut s = shared.borrow_mut();
+                        s.gpu_ready = ready;
+                        s.gpu_status =
+                            crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
+                        if !ready {
+                            s.desktop.show_toast(
+                                cranos_runtime::user_message::gpu_busy_notice(),
+                                cpu::now_nanos(),
+                            );
+                        }
+                        s.notify();
+                        self.enter_disk_stream(idx, model, task, shared, session);
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+            }
+            if !iommu::is_gpu_assigned() {
+                self.enter_gsp_init(idx, model, task, shared, session);
+                return;
+            }
+        }
+
+        self.enter_disk_stream(idx, model, task, shared, session);
+    }
+
+    fn enter_gsp_init(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        if nvgpu::is_ready() {
+            self.enter_disk_stream(idx, model, task, shared, session);
+            return;
+        }
+        {
+            let mut s = shared.borrow_mut();
+            s.gpu_status = String::from("The graphics card starts");
+            if let Some(lp) = s.loading_progress.as_mut() {
+                lp.stage = String::from("Starting graphics card...");
+            }
+            s.notify();
+        }
+        let job = GspInitJob::start();
+        task.stage = LoadStage::InitializingGsp { idx, model, job };
+        self.task = Some(task);
+    }
+
+    fn enter_disk_stream(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
+        if session.is_some() {
+            *session = None;
+            mem::release_model_arena();
+            net::set_active_model(None);
+            net::record_model_unloaded();
+            vram_arbiter::set_llm_loaded(false);
+            let mut s = shared.borrow_mut();
+            crate::apply_session_summary(&mut s.sys, None);
+            s.active_model_idx = None;
+            s.messages.clear();
+            s.perf = PerfMetrics::default();
+            s.phase = SessionPhase::Idle;
+        }
+
+        let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
+            Ok(p) => p,
+            Err(err) => {
+                kprintln!("[llm] Model arena error for {}: {}", model.path, err);
+                self.fail_task(task, shared, &model.path, err, false);
+                return;
+            }
+        };
+        task.arena_acquired = true;
+
+        let t_start = cpu::now_nanos();
+        {
+            let mut s = shared.borrow_mut();
+            if let Some(lp) = s.loading_progress.as_mut() {
+                lp.done_bytes = 0;
+                lp.total_bytes = model.size_bytes;
+                lp.mb_per_sec = 0;
+                lp.stage = String::from("Streaming model via async NVMe DMA (Esc to cancel)");
+            }
+            s.notify();
+        }
+        kprintln!(
+            "[llm] Streaming {} ({} MiB) -> arena {:#x}...",
+            model.display_path(),
+            model.size_bytes / (1024 * 1024),
+            arena_phys
+        );
+        power::tick(true);
+        let streamer = unsafe { DiskModelStreamer::start(model.clone(), arena_phys) };
+        task.stage = LoadStage::StreamingDisk {
+            idx,
+            model,
+            arena_phys,
+            streamer,
+            t_start,
+            last_ui_ns: t_start,
+        };
+        self.task = Some(task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_gpu_upload(
+        &mut self,
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        match llm_session::begin_gpu_upload_for_model(&model, task.profile) {
+            InitialGpuUpload::Immediate(compute) => {
+                self.finish_session(
+                    idx, model_meta, model, state, parse_ms, load_ms, compute, task, shared,
+                    session,
+                );
+            }
+            InitialGpuUpload::Job(job) => {
+                {
+                    let mut s = shared.borrow_mut();
+                    if let Some(lp) = s.loading_progress.as_mut() {
+                        lp.stage = String::from("Uploading weights to graphics card...");
+                    }
+                    s.notify();
+                }
+                task.stage = LoadStage::UploadingGpu {
+                    idx,
+                    model_meta,
+                    model,
+                    state,
+                    job,
+                    parse_ms,
+                    load_ms,
+                    last_ui_ns: cpu::now_nanos(),
+                };
+                self.task = Some(task);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_session(
+        &mut self,
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        compute: Compute,
+        task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        match LlmSession::from_parts(model, state, parse_ms, task.profile, compute) {
+            Ok(sess) => {
+                net::set_model_loading(false);
+                kprintln!(
+                    "[MODEL_LOADED] name='{}' size_mib={} load_ms={} parse_ms={}",
+                    sess.model_name(),
+                    sess.model_size_mib(),
+                    load_ms,
+                    sess.parse_ms
+                );
+                let http_body = task.http_client.map(|_| {
+                    format!(
+                        "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{},\"inference\":{}}}\n",
+                        idx,
+                        tools::json_escape(sess.model_name()),
+                        sess.model_size_mib(),
+                        sess.parse_ms,
+                        net::inference_json(Some(sess.inference()))
+                    )
+                });
+                let queued = {
+                    let mut s = shared.borrow_mut();
+                    crate::activate_session(&mut s, &sess, Some(idx), task.profile);
+                    s.gpu_ready = crate::model_has_gpu();
+                    s.gpu_status =
+                        crate::effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
+                    if task.profile.open_chat {
+                        crate::show_chat(&mut s);
+                    }
+                    let prompt = s.queued_prompt.take_ready();
+                    net::set_queued_prompt_pending(false);
+                    prompt
+                };
+                *session = Some(sess);
+                if let (Some(client), Some(body)) = (task.http_client, http_body) {
+                    client.answer(&body);
+                }
+                if let Some(prompt) = queued {
+                    let (max_tok, preserved_draft) = {
+                        let mut s = shared.borrow_mut();
+                        (s.max_gen_tokens, core::mem::take(&mut s.draft))
+                    };
+                    crate::start_prompt(shared, session, prompt, false, false, max_tok);
+                    if !preserved_draft.is_empty() {
+                        let mut s = shared.borrow_mut();
+                        s.draft = preserved_draft;
+                        s.notify();
+                    }
+                }
+            }
+            Err(err) => {
+                self.fail_task(task, shared, &model_meta.path, err, true);
+            }
+        }
+    }
+
+    fn fail_task(
+        &mut self,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        model_path: &str,
+        err: &str,
+        prefix_activation: bool,
+    ) {
+        task.stage = LoadStage::Empty;
+        if task.arena_acquired {
+            mem::release_model_arena();
+        }
+        net::set_model_loading(false);
+        let cancelled = err == "Model load cancelled";
+        net::cancel_pending_api_prompt(err);
+        net::set_queued_prompt_pending(false);
+        net::record_boot_recovery(err, cancelled);
+        let ui_msg = if prefix_activation {
+            kprintln!("[llm] GGUF activation failed for {}: {}", model_path, err);
+            format!("GGUF activation failed: {}", err)
+        } else {
+            kprintln!("[llm] Model stream stopped for {}: {}", model_path, err);
+            String::from(err)
+        };
+        {
+            let mut s = shared.borrow_mut();
+            s.queued_prompt.cancel();
+            s.load_error = Some(ui_msg.clone());
+            s.loading_progress = None;
+            s.notify();
+        }
+        if let Some(client) = task.http_client {
+            let body = format!(
+                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                tools::json_escape(&ui_msg)
+            );
+            client.answer_status("500 Internal Server Error", &body);
+        }
+    }
+}
+
+fn resolve_model_selector(
+    models: &[DiscoveredModel],
+    selector: &str,
+) -> Option<(usize, DiscoveredModel)> {
+    if let Ok(idx) = selector.trim().parse::<usize>()
+        && let Some(m) = models.get(idx)
+    {
+        return Some((idx, m.clone()));
+    }
+    let needle = selector.trim().to_ascii_lowercase();
+    models.iter().enumerate().find_map(|(idx, m)| {
+        if m.title.to_ascii_lowercase().contains(&needle)
+            || m.filename.to_ascii_lowercase().contains(&needle)
+            || m.path.to_ascii_lowercase().contains(&needle)
+        {
+            Some((idx, m.clone()))
+        } else {
+            None
+        }
+    })
+}

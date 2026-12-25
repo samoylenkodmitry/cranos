@@ -38,6 +38,25 @@ fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
 }
 
 #[test]
+fn the_opened_program_comes_before_the_others_of_its_guest() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let map = |table: &mut WindowSurfaceTableV2, number: u32, launch_id: u32| {
+        let meta = WindowMetaV2 { launch_id, ..zero_meta(MetaOpV2::Map, number) };
+        assert!(matches!(table.handle_meta(&meta, || HostWindowId(u64::from(number))), MetaResultV2::Mapped { .. }));
+    };
+    table.comes_first(4);
+    // The guest can ask once before it knows that it continues.
+    table.poll_event();
+    map(&mut table, 1, 4);
+    map(&mut table, 2, 5);
+    // From now on a program opens a window itself, and this window comes to the front.
+    table.poll_event();
+    map(&mut table, 3, 5);
+    let behind: Vec<bool> = table.windows().iter().map(|window| window.is_behind).collect();
+    assert_eq!(behind, [false, true, false]);
+}
+
+#[test]
 fn a_full_shifted_text_request_fits_both_guest_queues_before_the_first_poll() {
     let id = Binding {
         instance: 1,

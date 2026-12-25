@@ -204,6 +204,7 @@ mod guest_volume;
 mod services;
 mod ended_programs;
 mod session_end;
+mod session_idle_policy;
 mod process;
 mod program_icons;
 mod work_state;

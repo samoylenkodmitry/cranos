@@ -197,6 +197,7 @@ pub mod service_ipc;
 pub mod service_log;
 pub mod service_supervisor;
 pub mod session_end;
+pub mod session_idle_policy;
 pub mod shader_handles;
 pub mod shader_pack_store;
 pub mod silence;

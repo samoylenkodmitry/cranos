@@ -4987,6 +4987,12 @@ impl NetStack {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
             }
+        } else if method == "GET" && path_base == "/power/idle/policy" {
+            let body = crate::session_idle_policy::policy_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/power/idle/selftest" {
+            let body = crate::session_idle_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/reboot" {
             let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

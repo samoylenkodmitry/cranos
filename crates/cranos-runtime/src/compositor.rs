@@ -23,6 +23,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backdrop_effect::{
+    BackdropClientId, BackdropEffectSpec, BackdropGrant, BackdropGrantTable, BackdropRejectReason,
+    BackdropScratchPool, BackdropScratchStats, DEFAULT_PROTECTED_REDACTION_RGBA,
+    MAX_CUMULATIVE_MARGIN_PX, ValidatedBackdropEffect,
+};
 use crate::focus_contract::{HostWindowId, MenuOwnerId, RunId};
 
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
@@ -245,12 +250,44 @@ pub struct WindowSurfaceEntry {
     pub translucent: bool,
     /// Backdrop frosted-glass blur radius in pixels (`0` = disabled).
     pub backdrop_blur_radius: u8,
+    /// Whether this surface carries protected content (e.g. lock screen, credentials, DRM)
+    /// that must be redacted whenever an overlapping backdrop effect samples beneath it.
+    pub protected: bool,
+    /// Proof-carrying validated scoped backdrop effect attached via
+    /// [`CompositorScene::set_window_backdrop_effect`].
+    pub backdrop_effect: Option<ValidatedBackdropEffect>,
     pub visible: bool,
     /// Screen-space bounds as of the previous frame plan (for move/hide damage).
     pub prev_screen_bounds: Option<PixelRect>,
 }
 
 impl WindowSurfaceEntry {
+    /// Returns `true` when this window requests any scoped backdrop sampling (validated
+    /// effect chain or legacy box-frost radius).
+    #[inline]
+    pub const fn has_backdrop_effect(&self) -> bool {
+        self.backdrop_effect.is_some() || self.backdrop_blur_radius > 0
+    }
+
+    /// Returns the validated cumulative sampling margin in pixels (always `<= MAX_CUMULATIVE_MARGIN_PX`).
+    #[inline]
+    pub fn effective_backdrop_margin_px(&self) -> u32 {
+        if let Some(eff) = self.backdrop_effect {
+            eff.cumulative_margin_px().min(MAX_CUMULATIVE_MARGIN_PX)
+        } else {
+            u32::from(self.backdrop_blur_radius).min(MAX_CUMULATIVE_MARGIN_PX)
+        }
+    }
+
+    /// Returns the opaque substitution color used when this layer samples over protected surfaces.
+    #[inline]
+    pub fn protected_fallback_rgba(&self) -> [u8; 4] {
+        self.backdrop_effect
+            .map_or(DEFAULT_PROTECTED_REDACTION_RGBA, |eff| {
+                eff.protected_fallback_rgba()
+            })
+    }
+
     pub fn screen_bounds(&self, screen_w: u32, screen_h: u32) -> Option<PixelRect> {
         if !self.visible || self.src_crop.is_empty() {
             return None;
@@ -287,6 +324,17 @@ pub struct PlannedLayer {
     pub opacity: u8,
     pub translucent: bool,
     pub backdrop_blur_radius: u8,
+    /// `true` when this surface carries protected content that backdrop samplers must redact.
+    pub protected: bool,
+    /// `true` when a scoped backdrop effect (even 0-px radius) is active on this layer.
+    pub has_backdrop_effect: bool,
+    /// Validated cumulative sampling margin in pixels (`<= MAX_CUMULATIVE_MARGIN_PX`).
+    pub backdrop_margin_px: u32,
+    /// Opaque redaction color substituted when sampling over protected surfaces below.
+    pub protected_fallback_rgba: [u8; 4],
+    /// `true` when at least one protected surface lies within this layer's backdrop sampling
+    /// neighborhood in the current frame plan.
+    pub substitutes_protected: bool,
 }
 
 /// Active multi-button pointer capture bound strictly to [`HostWindowId`] until the last
@@ -434,10 +482,23 @@ pub struct CompositorScene {
     stale_completions_rejected: u64,
     skipped_presents: u64,
     aborted_frames: u64,
+    backdrop_grants: BackdropGrantTable,
+    backdrop_scratch: BackdropScratchPool,
+    backdrop_denied_requests: u64,
+    protected_substitutions: u64,
 }
 
 impl CompositorScene {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
+        Self::with_backdrop_pool(screen_w, screen_h, BackdropScratchPool::with_defaults())
+    }
+
+    /// Creates a compositor scene with an explicit size-classed backdrop VRAM scratch pool.
+    pub fn with_backdrop_pool(
+        screen_w: u32,
+        screen_h: u32,
+        backdrop_scratch: BackdropScratchPool,
+    ) -> Self {
         let full = PixelRect::new(0, 0, screen_w, screen_h);
         let mut slots = [SlotDamageState::default(); SWAPCHAIN_SLOTS];
         for s in &mut slots {
@@ -469,6 +530,10 @@ impl CompositorScene {
             stale_completions_rejected: 0,
             skipped_presents: 0,
             aborted_frames: 0,
+            backdrop_grants: BackdropGrantTable::new(),
+            backdrop_scratch,
+            backdrop_denied_requests: 0,
+            protected_substitutions: 0,
         }
     }
 
@@ -514,6 +579,139 @@ impl CompositorScene {
 
     pub const fn next_backing_gen(&self) -> u64 {
         self.next_backing_gen
+    }
+
+    pub fn backdrop_grants(&self) -> &BackdropGrantTable {
+        &self.backdrop_grants
+    }
+
+    pub fn backdrop_scratch_stats(&self) -> BackdropScratchStats {
+        self.backdrop_scratch.stats()
+    }
+
+    pub const fn backdrop_denied_requests(&self) -> u64 {
+        self.backdrop_denied_requests
+    }
+
+    pub const fn protected_substitutions(&self) -> u64 {
+        self.protected_substitutions
+    }
+
+    /// Grants a client application bounded scoped-backdrop sampling capability.
+    pub fn grant_backdrop(&mut self, grant: BackdropGrant) {
+        self.backdrop_grants.grant(grant);
+    }
+
+    /// Revokes a client application's backdrop capability, strips active backdrop effects from
+    /// all of its windows, damages their bounds, and reclaims all of its scratch VRAM bytes.
+    pub fn revoke_backdrop(&mut self, client_id: BackdropClientId) -> u64 {
+        let _ = self.backdrop_grants.revoke(client_id);
+        let run_id = RunId(client_id.0);
+        let mut dmg = None;
+        for win in &mut self.windows {
+            if win.run_id == run_id && win.has_backdrop_effect() {
+                win.backdrop_effect = None;
+                win.backdrop_blur_radius = 0;
+                dmg = union_opt_rect(dmg, win.screen_bounds(self.screen_w, self.screen_h));
+            }
+        }
+        self.add_damage(dmg);
+        self.backdrop_scratch.reclaim_client(client_id)
+    }
+
+    /// Marks or clears protected-content isolation on a mapped window (damaging its screen
+    /// bounds so any overlapping backdrop samplers immediately switch to redaction).
+    pub fn set_window_protected(&mut self, id: HostWindowId, protected: bool) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if win.protected == protected {
+            return false;
+        }
+        win.protected = protected;
+        let bounds = win.screen_bounds(self.screen_w, self.screen_h);
+        self.add_damage(bounds);
+        true
+    }
+
+    /// Validates and attaches a scoped backdrop effect to `id` fail-closed:
+    /// checks the window's owning client grant, hard pass/margin/uniform/read-only ceilings,
+    /// and reserves size-classed scratch memory. On any failure, increments
+    /// `backdrop_denied_requests` and leaves the window untouched.
+    pub fn set_window_backdrop_effect(
+        &mut self,
+        id: HostWindowId,
+        spec: BackdropEffectSpec,
+    ) -> Result<ValidatedBackdropEffect, BackdropRejectReason> {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
+            self.backdrop_denied_requests += 1;
+            return Err(BackdropRejectReason::UnknownWindow);
+        };
+        let client_id = BackdropClientId(self.windows[idx].run_id.0);
+        let (surface_w, surface_h) = (self.windows[idx].surface_w, self.windows[idx].surface_h);
+        let (validated, grant) = match self.backdrop_grants.validate_for_client(client_id, &spec) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.backdrop_denied_requests += 1;
+                return Err(reason);
+            }
+        };
+        let Some(req_bytes) = validated.required_scratch_bytes(surface_w, surface_h) else {
+            self.backdrop_denied_requests += 1;
+            return Err(BackdropRejectReason::InvalidScratchExtent);
+        };
+        if let Err(reason) = self.backdrop_scratch.replace_window_reservation(
+            client_id,
+            id,
+            req_bytes,
+            grant.max_scratch_bytes,
+        ) {
+            self.backdrop_denied_requests += 1;
+            return Err(reason);
+        }
+        let win = &mut self.windows[idx];
+        win.backdrop_effect = Some(validated);
+        win.backdrop_blur_radius = validated
+            .cumulative_margin_px()
+            .min(MAX_CUMULATIVE_MARGIN_PX) as u8;
+        let bounds = win.screen_bounds(self.screen_w, self.screen_h);
+        self.add_damage(bounds);
+        Ok(validated)
+    }
+
+    /// Removes any scoped backdrop effect from `id` and reclaims its scratch reservation.
+    pub fn clear_window_backdrop_effect(&mut self, id: HostWindowId) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let had = self.windows[idx].has_backdrop_effect();
+        self.windows[idx].backdrop_effect = None;
+        self.windows[idx].backdrop_blur_radius = 0;
+        let _ = self.backdrop_scratch.reclaim_window(id);
+        if had {
+            let bounds = self.windows[idx].screen_bounds(self.screen_w, self.screen_h);
+            self.add_damage(bounds);
+        }
+        had
+    }
+
+    /// Handles client death/termination: unmaps all windows belonging to `client_id`, revokes
+    /// its backdrop grant, and reclaims 100% of its VRAM scratch bytes.
+    pub fn on_client_died(&mut self, client_id: BackdropClientId) -> u64 {
+        let run_id = RunId(client_id.0);
+        let mut reclaimed = self.backdrop_scratch.reclaim_client(client_id);
+        let owned_ids: Vec<HostWindowId> = self
+            .windows
+            .iter()
+            .filter(|w| w.run_id == run_id)
+            .map(|w| w.id)
+            .collect();
+        for wid in owned_ids {
+            let _ = self.unmap_window(wid);
+        }
+        let _ = self.backdrop_grants.revoke(client_id);
+        reclaimed = reclaimed.saturating_add(self.backdrop_scratch.reclaim_client(client_id));
+        reclaimed
     }
 
     /// Returns `true` when scene mutations exist that have not yet been committed to the live
@@ -589,7 +787,11 @@ impl CompositorScene {
             src_crop: PixelRect::new(0, 0, w, h),
             opacity: spec.opacity,
             translucent: spec.translucent,
-            backdrop_blur_radius: spec.backdrop_blur_radius,
+            backdrop_blur_radius: spec
+                .backdrop_blur_radius
+                .min(MAX_CUMULATIVE_MARGIN_PX as u8),
+            protected: false,
+            backdrop_effect: None,
             visible: true,
             prev_screen_bounds: None,
         };
@@ -645,6 +847,7 @@ impl CompositorScene {
             return false;
         };
         let removed = self.windows.remove(idx);
+        let _ = self.backdrop_scratch.reclaim_window(removed.id);
         self.retired_window_ids.push(removed.id);
         let cur = removed.screen_bounds(self.screen_w, self.screen_h);
         let prev = removed.prev_screen_bounds;
@@ -753,7 +956,29 @@ impl CompositorScene {
         win.src_crop = PixelRect::new(0, 0, new_w, new_h);
         win.backing_gen = new_gen;
         win.content_rev += 1;
+        let run_id = win.run_id;
+        let active_effect = win.backdrop_effect;
         let new_bounds = win.screen_bounds(self.screen_w, self.screen_h);
+
+        if let Some(eff) = active_effect {
+            let client_id = BackdropClientId(run_id.0);
+            let keep = self
+                .backdrop_grants
+                .get(client_id)
+                .and_then(|grant| {
+                    let req = eff.required_scratch_bytes(new_w, new_h)?;
+                    self.backdrop_scratch
+                        .replace_window_reservation(client_id, id, req, grant.max_scratch_bytes)
+                        .ok()
+                })
+                .is_some();
+            if !keep {
+                self.windows[idx].backdrop_effect = None;
+                self.windows[idx].backdrop_blur_radius = 0;
+                let _ = self.backdrop_scratch.reclaim_window(id);
+                self.backdrop_denied_requests += 1;
+            }
+        }
 
         self.retired_backings.push(RetiredBacking {
             window_id: id,
@@ -944,18 +1169,18 @@ impl CompositorScene {
             })?;
         let raw_damage = self.slots[back_slot].pending_damage?;
 
-        // Pass 1 (bottom-to-top): expand output damage into any frosted glass window whose
-        // backdrop sampling neighborhood intersects the changed pixels (including changes just
-        // outside the glass edge within `backdrop_blur_radius`!).
+        // Pass 1 (bottom-to-top): propagate damage upward through every stacked backdrop window
+        // whose validated sampling neighborhood intersects the changed pixels (including changes
+        // outside the window edge within `effective_backdrop_margin_px()`).
         let mut damage = raw_damage;
         for win in &self.windows {
-            if !win.visible || win.backdrop_blur_radius == 0 {
+            let r = win.effective_backdrop_margin_px();
+            if !win.visible || r == 0 {
                 continue;
             }
             let Some(wb) = win.screen_bounds(self.screen_w, self.screen_h) else {
                 continue;
             };
-            let r = u32::from(win.backdrop_blur_radius);
             let Some(influence) = wb.expand_clamped(r, self.screen_w, self.screen_h) else {
                 continue;
             };
@@ -968,22 +1193,21 @@ impl CompositorScene {
             }
         }
 
-        // Pass 2 (top-to-bottom): expand clean backdrop read bounds so every frosted layer
-        // evaluates its blur kernel from clean pre-layer backdrop pixels with zero seam artifacts.
+        // Pass 2 (top-to-bottom): expand clean backdrop read bounds so every stacked backdrop
+        // layer evaluates its sampling kernel from clean pre-layer backdrop pixels with zero seams.
         let mut read_bounds = damage;
         for win in self.windows.iter().rev() {
-            if !win.visible || win.backdrop_blur_radius == 0 {
+            let r = win.effective_backdrop_margin_px();
+            if !win.visible || r == 0 {
                 continue;
             }
             let Some(wb) = win.screen_bounds(self.screen_w, self.screen_h) else {
                 continue;
             };
-            if wb.intersect(read_bounds).is_some() {
-                let r = u32::from(win.backdrop_blur_radius);
-                if let Some(expanded) = read_bounds.expand_clamped(r, self.screen_w, self.screen_h)
-                {
-                    read_bounds = expanded;
-                }
+            if wb.intersect(read_bounds).is_some()
+                && let Some(expanded) = read_bounds.expand_clamped(r, self.screen_w, self.screen_h)
+            {
+                read_bounds = expanded;
             }
         }
 
@@ -992,6 +1216,7 @@ impl CompositorScene {
         self.unflushed_damage = None;
 
         let mut layers = Vec::with_capacity(self.windows.len());
+        let mut protected_rects: Vec<PixelRect> = Vec::new();
         for win in &mut self.windows {
             if !win.visible {
                 win.prev_screen_bounds = None;
@@ -1003,6 +1228,24 @@ impl CompositorScene {
                 && wb.intersect(read_bounds).is_some()
             {
                 let needs_upload = win.uploaded_rev != win.content_rev;
+                let has_backdrop = win.has_backdrop_effect();
+                let margin = win.effective_backdrop_margin_px();
+                let substitutes_protected = if has_backdrop && !protected_rects.is_empty() {
+                    let scope = if margin > 0 {
+                        wb.expand_clamped(margin, self.screen_w, self.screen_h)
+                            .unwrap_or(wb)
+                    } else {
+                        wb
+                    };
+                    protected_rects
+                        .iter()
+                        .any(|pr| pr.intersect(scope).is_some())
+                } else {
+                    false
+                };
+                if substitutes_protected {
+                    self.protected_substitutions += 1;
+                }
                 layers.push(PlannedLayer {
                     window_id: win.id,
                     backing_gen: win.backing_gen,
@@ -1013,8 +1256,16 @@ impl CompositorScene {
                     src_crop: win.src_crop,
                     opacity: win.opacity,
                     translucent: win.translucent,
-                    backdrop_blur_radius: win.backdrop_blur_radius,
+                    backdrop_blur_radius: margin.min(MAX_CUMULATIVE_MARGIN_PX) as u8,
+                    protected: win.protected,
+                    has_backdrop_effect: has_backdrop,
+                    backdrop_margin_px: margin,
+                    protected_fallback_rgba: win.protected_fallback_rgba(),
+                    substitutes_protected,
                 });
+                if win.protected {
+                    protected_rects.push(wb);
+                }
             }
         }
 
@@ -1055,6 +1306,7 @@ impl CompositorScene {
         }
         let full = PixelRect::new(0, 0, self.screen_w, self.screen_h);
         let mut layers = Vec::with_capacity(self.windows.len());
+        let mut protected_rects: Vec<PixelRect> = Vec::new();
         for win in &self.windows {
             if !win.visible {
                 continue;
@@ -1063,6 +1315,21 @@ impl CompositorScene {
                 && wb.intersect(full).is_some()
             {
                 let needs_upload = win.uploaded_rev != win.content_rev;
+                let has_backdrop = win.has_backdrop_effect();
+                let margin = win.effective_backdrop_margin_px();
+                let substitutes_protected = if has_backdrop && !protected_rects.is_empty() {
+                    let scope = if margin > 0 {
+                        wb.expand_clamped(margin, self.screen_w, self.screen_h)
+                            .unwrap_or(wb)
+                    } else {
+                        wb
+                    };
+                    protected_rects
+                        .iter()
+                        .any(|pr| pr.intersect(scope).is_some())
+                } else {
+                    false
+                };
                 layers.push(PlannedLayer {
                     window_id: win.id,
                     backing_gen: win.backing_gen,
@@ -1073,8 +1340,16 @@ impl CompositorScene {
                     src_crop: win.src_crop,
                     opacity: win.opacity,
                     translucent: win.translucent,
-                    backdrop_blur_radius: win.backdrop_blur_radius,
+                    backdrop_blur_radius: margin.min(MAX_CUMULATIVE_MARGIN_PX) as u8,
+                    protected: win.protected,
+                    has_backdrop_effect: has_backdrop,
+                    backdrop_margin_px: margin,
+                    protected_fallback_rgba: win.protected_fallback_rgba(),
+                    substitutes_protected,
                 });
+                if win.protected {
+                    protected_rects.push(wb);
+                }
             }
         }
         let plan_serial = self.next_plan_serial;
@@ -1382,11 +1657,17 @@ pub fn composite_layer_rgba(
 /// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels to `buf`
 /// strictly behind translucent pixels (`0 < effective_alpha < 255`) of `src`.
 ///
-/// Opaque pixels (`effective_alpha == 255`) and transparent pixels (`effective_alpha == 0`)
-/// leave `buf` untouched, matching `fb::Framebuffer::frost_shadow_behind_rgba_rect` semantics.
+/// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels,
+/// sampling strictly from `backdrop_src` and writing blurred pixels into `dst` strictly
+/// behind translucent pixels (`0 < effective_alpha < 255`) of `src`.
+///
+/// Separating `backdrop_src` from `dst` allows protected-surface redaction to substitute an
+/// opaque fallback color over protected regions before sampling while keeping uncovered
+/// protected pixels intact in `dst`.
 #[allow(clippy::too_many_arguments)]
-pub fn frost_backdrop_rgba(
-    buf: &mut [u8],
+pub fn frost_backdrop_from_rgba(
+    backdrop_src: &[u8],
+    dst: &mut [u8],
     buf_w: u32,
     buf_h: u32,
     src: &[u8],
@@ -1440,10 +1721,10 @@ pub fn frost_backdrop_rgba(
             let mut sa = 0u32;
             for sx in x0..x1 {
                 let p = row_off + sx * 4;
-                sr += u32::from(buf[p]);
-                sg += u32::from(buf[p + 1]);
-                sb += u32::from(buf[p + 2]);
-                sa += u32::from(buf[p + 3]);
+                sr += u32::from(backdrop_src[p]);
+                sg += u32::from(backdrop_src[p + 1]);
+                sb += u32::from(backdrop_src[p + 2]);
+                sa += u32::from(backdrop_src[p + 3]);
             }
             let half = cnt / 2;
             let o = out_row + col * 4;
@@ -1497,17 +1778,126 @@ pub fn frost_backdrop_rgba(
                 sa += u32::from(horiz[ho + 3]);
             }
             let doff = d_row + x as usize * 4;
-            buf[doff] = ((sr + half) / cnt) as u8;
-            buf[doff + 1] = ((sg + half) / cnt) as u8;
-            buf[doff + 2] = ((sb + half) / cnt) as u8;
-            buf[doff + 3] = ((sa + half) / cnt) as u8;
+            dst[doff] = ((sr + half) / cnt) as u8;
+            dst[doff + 1] = ((sg + half) / cnt) as u8;
+            dst[doff + 2] = ((sb + half) / cnt) as u8;
+            dst[doff + 3] = ((sa + half) / cnt) as u8;
+        }
+    }
+}
+
+/// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels to `buf`
+/// strictly behind translucent pixels (`0 < effective_alpha < 255`) of `src`.
+///
+/// Opaque pixels (`effective_alpha == 255`) and transparent pixels (`effective_alpha == 0`)
+/// leave `buf` untouched, matching `fb::Framebuffer::frost_shadow_behind_rgba_rect` semantics.
+#[allow(clippy::too_many_arguments)]
+pub fn frost_backdrop_rgba(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    radius: u8,
+) {
+    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let snapshot = buf.to_vec();
+    frost_backdrop_from_rgba(
+        &snapshot,
+        buf,
+        buf_w,
+        buf_h,
+        src,
+        src_w,
+        src_h,
+        src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+        radius,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_protected_mask(
+    mask: &mut [u8],
+    work_w: u32,
+    work_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    translucent: bool,
+    is_protected: bool,
+) {
+    if opacity == 0 || src_crop.is_empty() {
+        return;
+    }
+    let Some(vis) = PixelRect::clip_signed(
+        dst_x,
+        dst_y,
+        dst_x.saturating_add(src_crop.width as i32),
+        dst_y.saturating_add(src_crop.height as i32),
+        work_w,
+        work_h,
+    ) else {
+        return;
+    };
+    let op = u32::from(opacity);
+    let blend = translucent || opacity < 255;
+    let ww = work_w as usize;
+    let s_stride = src_w as usize * 4;
+    for y in vis.y..vis.bottom() {
+        let sy = src_crop.y + (y as i32 - dst_y) as u32;
+        if sy >= src_h {
+            continue;
+        }
+        let s_row = sy as usize * s_stride;
+        let m_row = y as usize * ww;
+        for x in vis.x..vis.right() {
+            let sx = src_crop.x + (x as i32 - dst_x) as u32;
+            if sx >= src_w {
+                continue;
+            }
+            let so = s_row + sx as usize * 4;
+            if so + 4 > src.len() {
+                continue;
+            }
+            if !blend {
+                mask[m_row + x as usize] = u8::from(is_protected);
+                continue;
+            }
+            let raw_a = u32::from(src[so + 3]);
+            let eff_a = if op == 255 {
+                raw_a
+            } else {
+                (raw_a * op + 127) / 255
+            };
+            if is_protected {
+                if eff_a > 0 {
+                    mask[m_row + x as usize] = 1;
+                }
+            } else if eff_a == 255 {
+                mask[m_row + x as usize] = 0;
+            }
         }
     }
 }
 
 /// Rebuilds `clip` inside `dst` cleanly back-to-front from `bg` through `layers`, using
-/// `read_bounds` as the clean pre-frost evaluation window whenever any intersecting layer
-/// requests backdrop frost (`backdrop_blur_radius > 0`).
+/// `read_bounds` as the clean pre-backdrop evaluation window whenever any intersecting layer
+/// requests a scoped backdrop effect, and substituting `protected_fallback_rgba` over any
+/// protected pixels in a backdrop sampler's neighborhood.
 #[allow(clippy::too_many_arguments)]
 pub fn rebuild_damaged_rect<'a, F>(
     dst: &mut [u8],
@@ -1524,10 +1914,12 @@ pub fn rebuild_damaged_rect<'a, F>(
     if clip.is_empty() || dst_w == 0 || dst_h == 0 {
         return;
     }
-    let has_frost = layers.iter().any(|l| l.backdrop_blur_radius > 0);
+    let has_backdrop = layers
+        .iter()
+        .any(|l| l.has_backdrop_effect || l.backdrop_blur_radius > 0 || l.backdrop_margin_px > 0);
     let stride = dst_w as usize * 4;
 
-    if !has_frost {
+    if !has_backdrop {
         for y in clip.y..clip.bottom() {
             let row = y as usize * stride;
             let x0 = clip.x as usize * 4;
@@ -1555,9 +1947,9 @@ pub fn rebuild_damaged_rect<'a, F>(
         return;
     }
 
-    // Evaluate into a local scratch covering `read_bounds` so frosted glass samples clean
-    // pre-layer backdrop pixels with zero seam bleed from previously-composited frames, then
-    // copy strictly `clip` into `dst`.
+    // Evaluate into a local scratch covering `read_bounds` so scoped backdrop effects sample
+    // clean pre-layer backdrop pixels with zero seam bleed and full protected-surface redaction,
+    // then commit strictly `clip` into `dst`.
     let rb = read_bounds.union(clip);
     let work_w = rb.width;
     let work_h = rb.height;
@@ -1568,14 +1960,142 @@ pub fn rebuild_damaged_rect<'a, F>(
         let dy = wy as usize * work_stride;
         work[dy..dy + work_stride].copy_from_slice(&bg[sy..sy + work_stride]);
     }
+    let track_protected = layers.iter().any(|l| l.protected);
+    let mut redacted_mask = if track_protected {
+        vec![0u8; (work_w as usize) * (work_h as usize)]
+    } else {
+        Vec::new()
+    };
     let work_full = PixelRect::new(0, 0, work_w, work_h);
     let ox = rb.x as i32;
     let oy = rb.y as i32;
     for layer in layers {
-        if let Some((px, sw, sh)) = fetch_pixels(layer.window_id, layer.backing_gen) {
-            let lx = layer.dst_x - ox;
-            let ly = layer.dst_y - oy;
-            if layer.backdrop_blur_radius > 0 {
+        let Some((px, sw, sh)) = fetch_pixels(layer.window_id, layer.backing_gen) else {
+            continue;
+        };
+        let lx = layer.dst_x - ox;
+        let ly = layer.dst_y - oy;
+        let radius = layer
+            .backdrop_margin_px
+            .max(u32::from(layer.backdrop_blur_radius))
+            .min(MAX_CUMULATIVE_MARGIN_PX) as u8;
+        let backdrop_active = (layer.has_backdrop_effect || radius > 0) && layer.opacity > 0;
+        if backdrop_active
+            && let Some(vis) = PixelRect::clip_signed(
+                lx,
+                ly,
+                lx.saturating_add(layer.src_crop.width as i32),
+                ly.saturating_add(layer.src_crop.height as i32),
+                work_w,
+                work_h,
+            )
+        {
+            let scope = if radius > 0 {
+                vis.expand_clamped(u32::from(radius), work_w, work_h)
+                    .unwrap_or(vis)
+            } else {
+                vis
+            };
+            let has_protected_in_scope = track_protected
+                && (scope.y..scope.bottom()).any(|y| {
+                    let row = y as usize * work_w as usize;
+                    redacted_mask[row + scope.x as usize..row + scope.right() as usize]
+                        .iter()
+                        .any(|&m| m != 0)
+                });
+            if has_protected_in_scope {
+                let mut sanitized = work.clone();
+                let fallback = layer.protected_fallback_rgba;
+                for y in scope.y..scope.bottom() {
+                    let m_row = y as usize * work_w as usize;
+                    let p_row = y as usize * work_stride;
+                    for x in scope.x..scope.right() {
+                        if redacted_mask[m_row + x as usize] != 0 {
+                            let off = p_row + x as usize * 4;
+                            sanitized[off..off + 4].copy_from_slice(&fallback);
+                        }
+                    }
+                }
+                if radius > 0 {
+                    frost_backdrop_from_rgba(
+                        &sanitized,
+                        &mut work,
+                        work_w,
+                        work_h,
+                        px,
+                        sw,
+                        sh,
+                        layer.src_crop,
+                        lx,
+                        ly,
+                        layer.opacity,
+                        radius,
+                    );
+                } else {
+                    let op = u32::from(layer.opacity);
+                    let s_stride = sw as usize * 4;
+                    for y in vis.y..vis.bottom() {
+                        let sy = layer.src_crop.y + (y as i32 - ly) as u32;
+                        if sy >= sh {
+                            continue;
+                        }
+                        let s_row = sy as usize * s_stride;
+                        let m_row = y as usize * work_w as usize;
+                        let p_row = y as usize * work_stride;
+                        for x in vis.x..vis.right() {
+                            let sx = layer.src_crop.x + (x as i32 - lx) as u32;
+                            if sx >= sw || redacted_mask[m_row + x as usize] == 0 {
+                                continue;
+                            }
+                            let so = s_row + sx as usize * 4;
+                            if so + 4 > px.len() {
+                                continue;
+                            }
+                            let raw_a = u32::from(px[so + 3]);
+                            let eff_a = if op == 255 {
+                                raw_a
+                            } else {
+                                (raw_a * op + 127) / 255
+                            };
+                            if eff_a > 0 && eff_a < 255 {
+                                let off = p_row + x as usize * 4;
+                                work[off..off + 4].copy_from_slice(&fallback);
+                            }
+                        }
+                    }
+                }
+                // Translucent pixels written by this backdrop layer now contain strictly
+                // sanitized backdrop data (zero protected pixel bits), so clear their taint.
+                let op = u32::from(layer.opacity);
+                let s_stride = sw as usize * 4;
+                for y in vis.y..vis.bottom() {
+                    let sy = layer.src_crop.y + (y as i32 - ly) as u32;
+                    if sy >= sh {
+                        continue;
+                    }
+                    let s_row = sy as usize * s_stride;
+                    let m_row = y as usize * work_w as usize;
+                    for x in vis.x..vis.right() {
+                        let sx = layer.src_crop.x + (x as i32 - lx) as u32;
+                        if sx >= sw {
+                            continue;
+                        }
+                        let so = s_row + sx as usize * 4;
+                        if so + 4 > px.len() {
+                            continue;
+                        }
+                        let raw_a = u32::from(px[so + 3]);
+                        let eff_a = if op == 255 {
+                            raw_a
+                        } else {
+                            (raw_a * op + 127) / 255
+                        };
+                        if eff_a > 0 && eff_a < 255 {
+                            redacted_mask[m_row + x as usize] = 0;
+                        }
+                    }
+                }
+            } else if radius > 0 {
                 frost_backdrop_rgba(
                     &mut work,
                     work_w,
@@ -1587,14 +2107,29 @@ pub fn rebuild_damaged_rect<'a, F>(
                     lx,
                     ly,
                     layer.opacity,
-                    layer.backdrop_blur_radius,
+                    radius,
                 );
             }
-            composite_layer_rgba(
-                &mut work,
+        }
+        composite_layer_rgba(
+            &mut work,
+            work_w,
+            work_h,
+            work_full,
+            px,
+            sw,
+            sh,
+            layer.src_crop,
+            lx,
+            ly,
+            layer.opacity,
+            layer.translucent,
+        );
+        if track_protected {
+            update_protected_mask(
+                &mut redacted_mask,
                 work_w,
                 work_h,
-                work_full,
                 px,
                 sw,
                 sh,
@@ -1603,6 +2138,7 @@ pub fn rebuild_damaged_rect<'a, F>(
                 ly,
                 layer.opacity,
                 layer.translucent,
+                layer.protected,
             );
         }
     }

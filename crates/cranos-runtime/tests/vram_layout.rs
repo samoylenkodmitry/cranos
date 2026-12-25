@@ -1,9 +1,9 @@
 use cranos_runtime::vram_layout::{
-    CacheLimit, DEFAULT_PT_VRAM_BYTES, PartClass, SHARED_CACHE_HEADROOM_MIB,
-    SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
-    VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
-    align_up_checked, divide_parts, resolve_slab_slot_va, shared_cache_limit_mib,
-    shared_llm_budget_mib,
+    ACTIVE_COMPOSITOR_DEADLINE_US, CacheLimit, DEFAULT_PT_VRAM_BYTES, IDLE_COMPOSITOR_DEADLINE_US,
+    PartClass, SHARED_CACHE_HEADROOM_MIB, SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange,
+    TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN, VRAM_REGION_ALIGN, VramAllocError, VramLayout,
+    VramLayoutError, VramLayoutRequest, align_up_checked, divide_parts, plan_prefill_chunk_tokens,
+    resolve_slab_slot_va, responsive_ui_vram_budget, shared_cache_limit_mib, shared_llm_budget_mib,
 };
 
 fn memory(counts: &[usize], classes: &[PartClass]) -> u64 {
@@ -365,4 +365,127 @@ fn resolve_slab_slot_va_handles_partial_slab_growth_without_oob() {
     );
     assert_eq!(resolve_slab_slot_va(&slabs, stride, 350), None);
     assert_eq!(resolve_slab_slot_va(&[], stride, 0), None);
+}
+
+#[test]
+fn responsive_ui_vram_budget_scales_with_resolution_displays_and_gpu_size() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    // 8 GiB RTX-class GPU: 1080p single-display vs 1440p vs 4K single vs 4K dual-display.
+    let b_8g_1080 = responsive_ui_vram_budget(8 * GIB, 1920, 1080, 1, 0);
+    let b_8g_1440 = responsive_ui_vram_budget(8 * GIB, 2560, 1440, 1, 0);
+    let b_8g_4k_1 = responsive_ui_vram_budget(8 * GIB, 3840, 2160, 1, 0);
+    let b_8g_4k_2 = responsive_ui_vram_budget(8 * GIB, 3840, 2160, 2, 0);
+    let b_8g_1080_v2 = responsive_ui_vram_budget(8 * GIB, 1920, 1080, 1, 2);
+
+    assert_eq!(b_8g_1080.buffers_per_display, 3);
+    assert!(
+        (64 * MIB..=96 * MIB).contains(&b_8g_1080.ui_reserve_bytes),
+        "expected 64..=96 MiB on 8 GiB 1080p, got {} MiB",
+        b_8g_1080.ui_reserve_mib()
+    );
+    assert!(
+        (64 * MIB..=96 * MIB).contains(&b_8g_1440.ui_reserve_bytes),
+        "expected 64..=96 MiB on 8 GiB 1440p, got {} MiB",
+        b_8g_1440.ui_reserve_mib()
+    );
+    assert!(b_8g_1080.ui_reserve_bytes < b_8g_1440.ui_reserve_bytes);
+    assert!(b_8g_1440.ui_reserve_bytes < b_8g_4k_1.ui_reserve_bytes);
+    assert!(b_8g_4k_1.ui_reserve_bytes < b_8g_4k_2.ui_reserve_bytes);
+    assert!(b_8g_1080_v2.ui_reserve_bytes > b_8g_1080.ui_reserve_bytes);
+    assert!(b_8g_1080_v2.model_budget_bytes < b_8g_1080.model_budget_bytes);
+
+    // 4 GiB and 2 GiB GPUs: proportionally bounded so models still fit cleanly.
+    let b_4g_1080 = responsive_ui_vram_budget(4 * GIB, 1920, 1080, 1, 0);
+    let b_4g_4k_2 = responsive_ui_vram_budget(4 * GIB, 3840, 2160, 2, 0);
+    let b_2g_1080 = responsive_ui_vram_budget(2 * GIB, 1920, 1080, 1, 0);
+    let b_2g_4k_2 = responsive_ui_vram_budget(2 * GIB, 3840, 2160, 2, 0);
+
+    assert_eq!(b_2g_1080.buffers_per_display, 2);
+    assert_eq!(b_4g_1080.buffers_per_display, 3);
+    assert!(b_2g_1080.ui_reserve_bytes <= b_4g_1080.ui_reserve_bytes);
+    assert!(b_4g_1080.ui_reserve_bytes <= b_8g_1080.ui_reserve_bytes);
+    assert!(b_2g_4k_2.ui_reserve_bytes < b_8g_4k_2.ui_reserve_bytes);
+    assert!(b_2g_4k_2.ui_reserve_bytes <= (2 * GIB) / 8);
+    assert!(b_4g_4k_2.ui_reserve_bytes <= (4 * GIB) / 8);
+    // Small GPUs retain >85% of VRAM for models/KV even on dual 4K!
+    assert!(b_2g_4k_2.model_budget_bytes >= 1700 * MIB);
+    assert!(b_4g_4k_2.model_budget_bytes >= 3600 * MIB);
+
+    // Exact partition invariant and non-underflowing KV remainder across all configurations.
+    for b in [
+        b_8g_1080,
+        b_8g_1440,
+        b_8g_4k_1,
+        b_8g_4k_2,
+        b_8g_1080_v2,
+        b_4g_1080,
+        b_4g_4k_2,
+        b_2g_1080,
+        b_2g_4k_2,
+        responsive_ui_vram_budget(0, 0, 0, 0, 0),
+        responsive_ui_vram_budget(64 * MIB, 3840, 2160, 4, 4),
+    ] {
+        assert_eq!(
+            b.ui_reserve_bytes,
+            b.scanout_bytes + b.scratch_bytes + b.window_pool_bytes
+        );
+        assert_eq!(
+            b.ui_reserve_bytes + b.runtime_overhead_bytes + b.model_budget_bytes,
+            b.total_vram_bytes
+        );
+        assert!(b.kv_budget_bytes <= b.model_budget_bytes);
+        // Oversized model weights must saturate KV remainder to 0 without starving UI reserve.
+        assert_eq!(b.remaining_kv_budget_bytes(b.total_vram_bytes, 64 * MIB), 0);
+        let half = b.model_budget_bytes / 2;
+        assert_eq!(b.remaining_kv_budget_bytes(half, 0), b.model_budget_bytes - half);
+    }
+}
+
+#[test]
+fn prefill_chunk_planner_enforces_frame_deadline_when_compositor_active_and_full_batch_when_idle() {
+    // Active compositor with 8 ms deadline: clamps batch to stay within deadline.
+    let c_2ms = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 2.0, 8, true);
+    assert_eq!(c_2ms.chunk_tokens, 4);
+    assert_eq!(c_2ms.effective_deadline_us, 8_000);
+    assert!(c_2ms.estimated_chunk_us <= 8_000);
+    assert!(c_2ms.clamped_for_compositor);
+    assert!(c_2ms.yield_after_chunk);
+
+    let c_3_5ms = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 3.5, 8, true);
+    assert_eq!(c_3_5ms.chunk_tokens, 2);
+    assert!(c_3_5ms.estimated_chunk_us <= 8_000);
+    assert!(c_3_5ms.clamped_for_compositor);
+
+    // Slow model (> deadline per token): still guarantees 1 token forward progress then yields.
+    let c_slow = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 15.0, 8, true);
+    assert_eq!(c_slow.chunk_tokens, 1);
+    assert!(c_slow.clamped_for_compositor);
+    assert!(c_slow.yield_after_chunk);
+
+    // Fast model fitting entire batch inside 8 ms deadline: uses full batch without clamping.
+    let c_fast = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 0.5, 8, true);
+    assert_eq!(c_fast.chunk_tokens, 8);
+    assert!(!c_fast.clamped_for_compositor);
+    assert!(c_fast.estimated_chunk_us <= 8_000);
+
+    // Idle desktop: allows full batch even for slower models while keeping boundary yield enabled.
+    let c_idle = plan_prefill_chunk_tokens(0, 15.0, 8, false);
+    assert_eq!(c_idle.chunk_tokens, 8);
+    assert_eq!(c_idle.effective_deadline_us, IDLE_COMPOSITOR_DEADLINE_US);
+    assert!(!c_idle.clamped_for_compositor);
+    assert!(c_idle.yield_after_chunk);
+
+    // Cold-start / unmeasured / NaN timing uses conservative estimate instead of stalling UI.
+    let c_cold = plan_prefill_chunk_tokens(0, 0.0, 8, true);
+    assert_eq!(c_cold.chunk_tokens, 2);
+    assert!(c_cold.clamped_for_compositor);
+    let c_nan = plan_prefill_chunk_tokens(0, f32::NAN, 8, true);
+    assert_eq!(c_nan.chunk_tokens, 2);
+
+    // Zero batch returns zero tokens cleanly.
+    let c_zero = plan_prefill_chunk_tokens(ACTIVE_COMPOSITOR_DEADLINE_US, 2.0, 0, true);
+    assert_eq!(c_zero.chunk_tokens, 0);
+    assert!(!c_zero.yield_after_chunk);
 }

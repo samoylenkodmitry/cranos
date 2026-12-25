@@ -211,12 +211,12 @@ pub fn last_error() -> String {
     UEFI_STATUS.lock().last_error.clone()
 }
 
-/// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
-/// The disk has more room for the stored Windows now.
+/// The stored Windows goes to the disk again when the disk does not have it any more.
 pub fn save_stored_again() {
     stored::disk::save_again();
 }
 
+/// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
 }

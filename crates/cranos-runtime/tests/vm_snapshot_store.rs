@@ -1241,6 +1241,7 @@ fn boot() -> std::sync::MutexGuard<'static, ()> {
     save::abandon();
     reset_probe();
     vm_snapshot_store::wipe::set_rules(Rules::unknown());
+    svm_uefi::AGAIN.store(0, Ordering::Relaxed);
     let mut disk = disk();
     disk.data = vec![0; START as usize + CAPACITY];
     disk.flushed = vec![0; START as usize + CAPACITY];

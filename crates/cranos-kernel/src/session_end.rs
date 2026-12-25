@@ -260,18 +260,13 @@ pub fn poll_quits() {
     if QUITS.lock().is_empty() {
         return;
     }
-    let running = programs();
+    let running = programs(false);
     let (mut steps, mut ends_of_one, mut starts) = (Vec::new(), Vec::new(), Vec::new());
     QUITS.lock().retain_mut(|quit| {
-        let mut program: Vec<Program> = match quit.one_of {
+        let program: Vec<Program> = match quit.one_of {
             Some((guest, launch)) => one_of(quit.id, guest, launch).into_iter().collect(),
             None => running.iter().filter(|p| p.id == quit.id).cloned().collect(),
         };
-        for program in &mut program {
-            if let Way::Snapshot { kept } = &mut program.way {
-                *kept = false;
-            }
-        }
         let mut next = quit.end.update(now_nanos(), program, Disks::Clean);
         let ended = next.contains(&Step::Finish(Goal::Quit));
         next.retain(|step| *step != Step::Finish(Goal::Quit));
@@ -403,7 +398,7 @@ pub fn poll() -> Option<Goal> {
     if !SAVES_DISKS.load(Ordering::Acquire) {
         crate::kept_cards::wake_all();
     }
-    let programs = programs();
+    let programs = programs(true);
     let disks = if SAVES_DISKS.load(Ordering::Acquire) {
         match storage_bridge::poll_last_eject() {
             // The last pictures, settings, and kernel updates go to the FAT volumes.
@@ -515,14 +510,15 @@ fn stop(id: u64) {
     }
 }
 
-fn programs() -> Vec<Program> {
+/// `keeps`: a program can come back from its memory. A program that a person quits starts new.
+fn programs(keeps: bool) -> Vec<Program> {
     let now = now_nanos();
     let without_window =
         |id, name, way| Program { id, name, way, alive_ns: now, open: true, ignores_end: false, picture: None };
     let mut out: Vec<Program> = live_window::running()
         .into_iter()
         .filter(|guest| app_installer::builder_job_for_session(guest.id.instance) == 0)
-        .map(program)
+        .map(|guest| program(guest, keeps))
         .collect();
     for (closed_ns, name) in crate::kept_cards::asleep() {
         out.push(without_window(KEPT | closed_ns, name, Way::Nothing));
@@ -554,21 +550,24 @@ fn programs() -> Vec<Program> {
     out
 }
 
-fn program(mut guest: Running) -> Program {
+fn program(mut guest: Running, keeps: bool) -> Program {
     let wakes = crate::kept_cards::is_waking(guest.id.surface);
     guest.open |= wakes;
+    let copies = || crate::home_mark::can_keep_over_restart(guest.id.surface) && crate::vm_snapshot_store::is_open();
     let way = if !guest.app || wakes {
         Way::Nothing
-    } else if guest.asks_windows || !guest.open {
+    } else if !guest.open {
         Way::Request
+    } else if keeps && copies() {
+        // The same as a close: the program comes back with its unsaved work, so it asks nothing.
+        Way::Snapshot { kept: true }
+    } else if guest.asks_windows {
+        Way::Request
+    } else if zygote_bridge::is_zygote_host(guest.id) {
+        // Its supervisor asks each program.
+        Way::Signal
     } else {
-        let keeps = crate::home_mark::can_keep_over_restart(guest.id.surface) && crate::vm_snapshot_store::is_open();
-        if !keeps && zygote_bridge::is_zygote_host(guest.id) {
-            // Its supervisor asks each program.
-            Way::Signal
-        } else {
-            Way::Snapshot { kept: keeps }
-        }
+        Way::Snapshot { kept: false }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };
@@ -615,7 +614,7 @@ pub fn status_json() -> String {
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
-    let names = programs().into_iter().map(|program| program.name).collect();
+    let names = programs(true).into_iter().map(|program| program.name).collect();
     let (goal, begun) = match wish {
         RemoteEnd::Cancel => {
             cancel(SESSION);

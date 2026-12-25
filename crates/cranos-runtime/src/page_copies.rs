@@ -140,17 +140,20 @@ impl PageCopies {
         (&self.private, &self.whole)
     }
 
-    /// What a write to `page` of `piece` needs first.
+    /// What a write to `page` of `piece` needs first. A copy always has `page` in it and no private page. The known
+    /// pages of a container can be single ones, so a part of a group can be private.
     pub fn step(&self, piece: usize, page: usize) -> Step {
-        if self.is_private(piece, page) {
+        let private = |&page: &usize| self.is_private(piece, page);
+        if private(&page) {
             return Step::Nothing;
         }
-        let first = page - page % Self::GROUP;
-        let before = (0..first).rev().take(Self::LONGEST).take_while(|&page| self.is_private(piece, page)).count();
-        let end = (first + before.max(Self::GROUP)).min(PAGES);
-        let end = (first..end).find(|&page| self.is_private(piece, page)).unwrap_or(end);
-        let private = self.private.0.get(&piece).map_or(0, count);
-        if private + (end - first) > Self::MANY { Step::Join } else { Step::Copy(first..end) }
+        let group = page - page % Self::GROUP;
+        let first = (group..page).rev().find(private).map_or(group, |page| page + 1);
+        let before = (0..first).rev().take(Self::LONGEST).take_while(private).count();
+        let end = (first + before).max(group + Self::GROUP).min(PAGES);
+        let end = (page..end).find(private).unwrap_or(end);
+        let count = self.private.0.get(&piece).map_or(0, count);
+        if count + (end - first) > Self::MANY { Step::Join } else { Step::Copy(first..end) }
     }
 
     /// Makes sure that `count` places are free. It takes at most one piece of memory. `false`: there is none,

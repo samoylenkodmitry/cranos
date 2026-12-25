@@ -13,7 +13,8 @@ disk and prints one line for each step. The test does this in one run of CranOS:
 5. Another memory size starts the firmware and keeps the copy.
 6. One changed byte on the disk starts the firmware. CranOS names the reason and drops the copy.
 7. A second guest never halts. CranOS stores it in the middle of its work, and two containers go on with
-   the same values in all registers.
+   the same values in all registers. CranOS looks at the first one 30 s after its start. The second one gets
+   the pages that the first one changed before it runs.
 
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
@@ -260,14 +261,20 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     state = working.take(cranos.store())
     assert state["shutdown_reason"] == "stored", state["store_error"]
     last = working.seen[-1]
-    for what in ("first container of the working guest", "second container of the working guest"):
+    hash_before, copies = cranos.call("/vm/uefi/stored?hash=1")["hash"], []
+    for what, seconds in (("first container of the working guest", 33), ("container with known pages", 5)):
+        known = cranos.call("/vm/uefi/stored")["start_pages"]
         container = Run(cranos, image=WORKING_IMAGE)
-        state = container.until(lambda seen: seen[-1]["n"] >= last["n"] + 15)
+        state = container.until(lambda seen: time.monotonic() > container.begin + seconds)
         assert state["started_from"] == "copy", state["copy_refused"]
         first = container.seen[0]
         assert (first["born"], first["n"], first["disk"]) == (last["born"], last["n"] + 1, last["n"]), (first, last)
         check_steps(container.seen, what)
+        copies.append(state["memory_copies"])
+        print(f"{what}: {known} known pages, {copies[-1]} copies", flush=True)
         cranos.stop()
+    assert known, "CranOS did not learn the pages from the first container"
+    assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == hash_before, "a container changed the stored copy"
 
 
 def main() -> None:

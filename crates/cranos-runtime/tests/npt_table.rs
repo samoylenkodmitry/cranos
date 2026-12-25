@@ -794,6 +794,29 @@ fn a_copy_grows_only_behind_private_pages() {
 }
 
 #[test]
+fn each_copy_has_the_written_page_and_no_private_one() {
+    use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
+
+    // Each mix of private pages in three groups, in the middle and at the end of a piece.
+    for (start, mix) in [8, PAGES - 12].into_iter().flat_map(|start| (0..1u32 << 12).map(move |mix| (start, mix))) {
+        let private = |page: usize| page >= start && page < start + 12 && mix >> (page - start) & 1 != 0;
+        let mut copies = PageCopies::default();
+        assert!(copies.reserve(12, || Some(0)));
+        (start..start + 12).filter(|&page| private(page)).for_each(|page| _ = copies.take(3, page));
+        for page in start..start + 12 {
+            match copies.step(3, page) {
+                Step::Nothing => assert!(private(page)),
+                Step::Copy(pages) => {
+                    assert!(pages.contains(&page) && pages.end <= PAGES, "{mix:#b} {page} {pages:?}");
+                    assert!(!pages.clone().any(private), "{mix:#b} {page} {pages:?}");
+                }
+                Step::Join => panic!("{mix:#b} {page}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_container_copies_the_pages_of_the_last_two_containers() {
     use cranos_runtime::page_copies::{PAGES, PageSet, StartPages};
 
@@ -852,6 +875,7 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
         if leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2 == 0 {
             stops = 1;
             assert_eq!(npt.fault_cow_write_with(gpa(piece, page), || pool.alloc_sparse_frame(vm, 0), || {}), Ok(true));
+            assert_eq!(leaf_of(npt.root_pa(), gpa(piece, page)).0 & 2, 2, "piece {piece}: page {page} is not private");
         }
         unsafe { *leaf_entry(npt.root_pa(), gpa(piece, page)).0 |= DIRTY };
         unsafe { *(leaf_of(npt.root_pa(), gpa(piece, page)).1 as *mut u8) = 0xEE };
@@ -891,6 +915,12 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
     let stops: usize = writes.iter().map(|&(piece, page)| write(&mut npt, &mut pool, second, piece, page)).sum();
     assert_eq!(stops, 0);
     assert_eq!(npt.changed_pages(), wanted);
+    // The known pages are single ones. A write beside them, of the guest or of CranOS, still gets a copy.
+    for (piece, page) in [(0, 7), (0, 4), (0, 10), (1, 509)] {
+        assert_eq!(write(&mut npt, &mut pool, second, piece, page), 1);
+    }
+    npt.ensure_ram_range_writable_with(gpa(0, 11), 8192, || pool.alloc_sparse_frame(second, 0), || {}).unwrap();
+    assert_eq!([11, 12].map(|page| leaf_of(npt.root_pa(), gpa(0, page)).0 & 2), [2, 2]);
     drop((npt, mem));
     pool.release_all_sparse(second);
 

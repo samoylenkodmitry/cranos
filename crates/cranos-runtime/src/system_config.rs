@@ -259,15 +259,15 @@ impl Default for VrConfig {
 impl VrConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !SCALE_PRESETS.contains(&self.stream.scale_pct) {
-            return Err("VR scale_pct must be 60, 70, 85, or 100");
+            return Err("VR scale_pct must be 40, 50, 60, 70, 85, 100, or 125");
         }
         if !REFRESH_PRESETS.contains(&self.stream.refresh_hz) {
-            return Err("VR refresh_hz must be 72, 90, or 120");
+            return Err("VR refresh_hz must be 72, 80, 90, or 120");
         }
         if let Some(mbps) = self.stream.bitrate_mbps
             && !BITRATE_PRESETS_MBPS.contains(&mbps)
         {
-            return Err("VR bitrate_mbps must be auto or a supported preset (40..=150)");
+            return Err("VR bitrate_mbps must be auto or a supported preset (40..=300)");
         }
         if !(MIN_FLOOR_OFFSET_MM..=MAX_FLOOR_OFFSET_MM).contains(&self.floor_offset_mm) {
             return Err("VR floor offset out of range (-1000..=1000 mm)");
@@ -806,6 +806,25 @@ impl SystemConfig {
             if self.audio.mic_enabled { "on" } else { "off" },
             self.audio.mic_source.as_str(),
         );
+        let default_audio = AudioConfig::default_const();
+        if self.audio.speakers_volume_pct != default_audio.speakers_volume_pct {
+            body.push_str(&format!("audio.speakers_volume_pct={}\n", self.audio.speakers_volume_pct));
+        }
+        if self.audio.speakers_muted != default_audio.speakers_muted {
+            body.push_str(&format!(
+                "audio.speakers_muted={}\n",
+                if self.audio.speakers_muted { "on" } else { "off" }
+            ));
+        }
+        if self.audio.headset_volume_pct != default_audio.headset_volume_pct {
+            body.push_str(&format!("audio.headset_volume_pct={}\n", self.audio.headset_volume_pct));
+        }
+        if self.audio.headset_muted != default_audio.headset_muted {
+            body.push_str(&format!(
+                "audio.headset_muted={}\n",
+                if self.audio.headset_muted { "on" } else { "off" }
+            ));
+        }
         // A system from before the look rejects a file with a key that it does not know, so the
         // file names the look only after a change.
         let usual = DesktopLook::default();
@@ -1072,6 +1091,28 @@ impl SystemConfig {
                 "audio.mic_source" => {
                     cfg.audio.mic_source =
                         MicSource::parse(value).ok_or("invalid audio.mic_source")?;
+                }
+                "audio.speakers_volume_pct" => {
+                    cfg.audio.speakers_volume_pct =
+                        value.parse().map_err(|_| "invalid audio.speakers_volume_pct")?;
+                }
+                "audio.speakers_muted" => {
+                    cfg.audio.speakers_muted = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid audio.speakers_muted"),
+                    };
+                }
+                "audio.headset_volume_pct" => {
+                    cfg.audio.headset_volume_pct =
+                        value.parse().map_err(|_| "invalid audio.headset_volume_pct")?;
+                }
+                "audio.headset_muted" => {
+                    cfg.audio.headset_muted = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid audio.headset_muted"),
+                    };
                 }
                 _ if key.starts_with("container.") => {
                     let ckey = &key["container.".len()..];

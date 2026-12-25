@@ -37,7 +37,7 @@ use cranvr_host_core::app_model::{AppModel, AppSettings};
 use cranvr_host_core::bitrate;
 use cranvr_host_core::game_pace::GamePacer;
 use cranvr_host_core::hand_controller;
-use cranvr_host_core::ltr::{LtrTracker, Recovery as LtrRecovery};
+use cranvr_host_core::ltr::LtrTracker;
 use cranvr_host_core::pages::{self as core_pages, Effect};
 use cranvr_host_core::pose::{DeviceMotion, Pose as CorePose, Quat, Vec3};
 use cranvr_host_core::recommend::{BenchmarkReport, RecommendState};
@@ -438,6 +438,8 @@ struct VrHostState {
 
     // Diagnostic counters, unified `cranvr-host-core` settings, and RTX NVENC benchmark state.
     stream_prefs: StreamPreferences,
+    active_game_prefs: Option<StreamPreferences>,
+    last_game_running: bool,
     vr_settings: AppSettings,
     recommend: RecommendState,
     recommend_bench: Option<RecommendBench>,
@@ -479,6 +481,8 @@ impl VrHostState {
             scale_scratch: Vec::new(),
             nal_scratch: Vec::new(),
             stream_prefs: StreamPreferences::new(),
+            active_game_prefs: None,
+            last_game_running: false,
             vr_settings: AppSettings::default(),
             recommend: RecommendState::Idle,
             recommend_bench: None,
@@ -532,6 +536,19 @@ impl VrHostState {
 
     fn any_channel_active(&self) -> bool {
         self.channels.iter().any(|c| !c.is_idle())
+    }
+
+    fn effective_stream_prefs(&self) -> StreamPreferences {
+        self.active_game_prefs.unwrap_or(self.stream_prefs)
+    }
+
+    fn sync_game_exit_override(&mut self) {
+        let running = vr_runtime::is_game_running();
+        if self.last_game_running && !running && self.active_game_prefs.is_some() {
+            self.active_game_prefs = None;
+            let _ = self.apply_stream_prefs();
+        }
+        self.last_game_running = running;
     }
 
     /// Returns `true` only when NVENC setup, teardown, an in-flight encode slot, or a
@@ -1030,13 +1047,14 @@ impl VrHostState {
         now_ns: u64,
         outbox: &mut Vec<Ipv4Outbound>,
     ) {
+        let active_prefs = self.effective_stream_prefs();
         let Some(sess) = self.session.as_mut() else {
             return;
         };
         let transport = sess.transport;
         let is_cable = transport.is_cable() || caps.cable;
         let mut out_tcp = Vec::new();
-        let stream = match negotiate_stream(self.stream_prefs, &caps, is_cable) {
+        let stream = match negotiate_stream(active_prefs, &caps, is_cable) {
             Ok(s) => s,
             Err(reason) => {
                 sess.core.reject(reason, &mut out_tcp);
@@ -1091,6 +1109,7 @@ impl VrHostState {
     }
 
     fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        let active_prefs = self.effective_stream_prefs();
         let Some(sess) = self.session.as_mut() else {
             return;
         };
@@ -1101,7 +1120,7 @@ impl VrHostState {
         let mut reconciled_stream_update: Option<StreamParams> = None;
         if let Some(caps) = sess.caps.clone() {
             let is_cable = transport.is_cable() || caps.cable;
-            if let Ok(desired) = negotiate_stream(self.stream_prefs, &caps, is_cable)
+            if let Ok(desired) = negotiate_stream(active_prefs, &caps, is_cable)
                 && sess.stream.as_ref() != Some(&desired)
             {
                 sess.stream = Some(desired.clone());
@@ -1263,21 +1282,13 @@ impl VrHostState {
             ClientMsg::Bye => {
                 self.teardown_session("client Bye", now_ns, outbox);
             }
-            ClientMsg::RequestKeyFrame { stream, .. } => {
+            ClientMsg::RequestKeyFrame { stream, frame } => {
                 if stream == 0 {
-                    if let Some(sess) = self.session.as_mut() {
-                        match sess.ltr.request_recovery_ns(now_ns) {
-                            LtrRecovery::LtrRefresh => {
-                                sess.ltr_refreshes_total =
-                                    sess.ltr_refreshes_total.saturating_add(1);
-                            }
-                            LtrRecovery::Idr => {
-                                sess.idr_recoveries_total =
-                                    sess.idr_recoveries_total.saturating_add(1);
-                            }
-                        }
+                    if vr_runtime::request_eye_recovery_at(now_ns, Some(frame))
+                        && let Some(sess) = self.session.as_mut()
+                    {
+                        sess.idr_recoveries_total = sess.idr_recoveries_total.saturating_add(1);
                     }
-                    vr_runtime::request_eye_keyframe();
                 } else {
                     if stream == DESKTOP_STREAM {
                         self.desktop_idle_slept_seq = 0;
@@ -1303,7 +1314,7 @@ impl VrHostState {
             ClientMsg::Focus(focus) => {
                 vr_runtime::push_focus(focus);
                 if focus == Focus::Focused {
-                    vr_runtime::request_eye_keyframe();
+                    vr_runtime::request_mandatory_eye_keyframe();
                     self.desktop_idle_slept_seq = 0;
                     for ch in &mut self.channels {
                         if let ChannelPhase::Ready { force_idr, .. } = ch {
@@ -1403,6 +1414,7 @@ impl VrHostState {
                 }
             }
             ClientDatagram::Tracking(mut t) => {
+                let predict_poses = self.effective_stream_prefs().predict_poses;
                 if let Some(sess) = self.session.as_mut() {
                     // Shared macOS/CranOS hand-tracking -> controller fallback when controllers
                     // are idle and fresh hand joints (< 250 ms) are tracked.
@@ -1447,7 +1459,7 @@ impl VrHostState {
                     }
                     sess.game_horizon
                         .note_tracking_sample(t.sample_time, t.display_time);
-                    if self.stream_prefs.predict_poses && vr_runtime::is_game_running() {
+                    if predict_poses && vr_runtime::is_game_running() {
                         let horizon_s = sess.game_horizon.median_seconds().unwrap_or(0.0);
                         if horizon_s > 0.0 {
                             t.head = pose_to_motion(GamePredictor::predict_head(
@@ -1489,6 +1501,7 @@ impl VrHostState {
                     sess.game_horizon
                         .on_frame_shown(ft.tracking_sample, ft.display_time);
                     sess.ltr.on_frame_confirmed(ft.frame);
+                    vr_runtime::confirm_eye_frame(ft.frame);
                     sess.sec_frames = sess.sec_frames.saturating_add(1);
                     if ft.picked > ft.display_time || ft.decode_end > ft.display_time {
                         sess.sec_missed = sess.sec_missed.saturating_add(1);
@@ -2077,6 +2090,8 @@ impl VrHostState {
         }
 
         // 2. Canonical shared CranVR menu request engine (`cranvr-host-core::pages::apply`).
+        let sys_audio = crate::audio::config();
+        vr_menu::sync_audio_config_to_settings(&sys_audio, &mut self.vr_settings);
         let model = build_unified_model(
             self.session.as_ref(),
             &self.paired_keys,
@@ -2085,6 +2100,7 @@ impl VrHostState {
             self.log_watching,
         );
         let prev_desktop = self.vr_settings.desktop;
+        let prev_audio_output = self.vr_settings.audio_output;
         let outcome = core_pages::apply(&mut self.vr_settings, &model, &req);
         if let Some(refusal) = outcome.refused {
             notice = Some(refusal);
@@ -2096,6 +2112,14 @@ impl VrHostState {
                 kprintln!("[vr] {warn}");
             }
             let _ = crate::system_config::save_vr_stream(self.stream_prefs);
+            if self.vr_settings.audio_output != prev_audio_output
+                && !outcome
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::TellAudioOutput(_)))
+            {
+                crate::audio::on_vr_audio_output_choice(self.vr_settings.audio_output);
+            }
             if self.vr_settings.desktop != prev_desktop
                 && let Some(mut wish) = self.session.as_ref().map(|s| s.desktop_wish)
             {
@@ -2128,8 +2152,18 @@ impl VrHostState {
                     } else {
                         entry.app_id.as_str()
                     };
-                    if let Some(game_fps) = opts.refresh_rate {
-                        self.stream_prefs.refresh_hz = game_fps;
+                    let prev_game_prefs = self.active_game_prefs.take();
+                    if opts.refresh_rate.is_some() || opts.render_scale.is_some() {
+                        let mut game_prefs = self.stream_prefs;
+                        if let Some(game_fps) = opts.refresh_rate {
+                            game_prefs.refresh_hz = game_fps;
+                        }
+                        if let Some(game_scale) = opts.render_scale {
+                            game_prefs.scale_pct = StreamPreferences::snap_scale_pct(game_scale);
+                        }
+                        self.active_game_prefs = Some(game_prefs);
+                    }
+                    if self.active_game_prefs != prev_game_prefs {
                         let _ = self.apply_stream_prefs();
                     }
                     let msg = match crate::vr_games::launch_vr_game_with_options(
@@ -2142,7 +2176,13 @@ impl VrHostState {
                             let _ = vr_menu::save_vr_settings(&self.vr_settings);
                             m
                         }
-                        Err(e) => e,
+                        Err(e) => {
+                            if self.active_game_prefs != prev_game_prefs {
+                                self.active_game_prefs = prev_game_prefs;
+                                let _ = self.apply_stream_prefs();
+                            }
+                            e
+                        }
                     };
                     self.push_menu_log(msg.clone());
                     notice = Some(msg);
@@ -2155,6 +2195,9 @@ impl VrHostState {
                     notice = Some(msg);
                 }
                 Effect::StopAll => {
+                    if self.active_game_prefs.take().is_some() {
+                        let _ = self.apply_stream_prefs();
+                    }
                     let msg = match crate::vr_games::stop_vr_container() {
                         Ok(m) | Err(m) => m,
                     };
@@ -2339,9 +2382,12 @@ impl VrHostState {
                 }
                 Effect::ResetBrokenSettings => {
                     self.vr_settings = AppSettings::default();
+                    self.active_game_prefs = None;
                     vr_menu::sync_settings_to_stream_prefs(&self.vr_settings, &mut self.stream_prefs);
                     let _ = vr_menu::save_vr_settings(&self.vr_settings);
                     let _ = crate::system_config::save_vr_stream(self.stream_prefs);
+                    crate::audio::on_vr_audio_output_choice(self.vr_settings.audio_output);
+                    let _ = self.apply_stream_prefs();
                     notice = Some(String::from("Reset CranVR settings to defaults."));
                 }
                 Effect::TellGameScale(_) => {
@@ -2410,7 +2456,18 @@ impl VrHostState {
 
     fn build_link_snapshot(&self) -> cranvr_host_core::recommend::LinkSnapshot {
         let Some(sess) = self.session.as_ref().filter(|s| s.core.is_running()) else {
-            return vr_menu::build_link_snapshot(false, false, None, &[], None, None, None, None);
+            return vr_menu::build_link_snapshot(
+                false,
+                false,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
         };
         let is_cable = sess.transport.is_cable() || sess.caps.as_ref().is_some_and(|c| c.cable);
         let refresh_rates = sess
@@ -2421,6 +2478,8 @@ impl VrHostState {
         let eye_size = sess.caps.as_ref().map(|c| c.eye_size);
         let stream_fps = sess.stream.as_ref().map(|s| s.refresh_hz);
         let decode_ms = sess.timing.mean_decode_ms();
+        let sent_mbps = Some(f64::from(sess.video(vr_runtime::is_game_running()).mbps));
+        let mbps_active = sess.bitrate_ctrl.as_ref().map(|c| c.target() / 1_000_000);
         let mbps_set = sess
             .stream
             .as_ref()
@@ -2434,6 +2493,8 @@ impl VrHostState {
             eye_size,
             stream_fps,
             decode_ms,
+            sent_mbps,
+            mbps_active,
             mbps_set,
         )
     }
@@ -2478,6 +2539,7 @@ impl VrHostState {
     }
 
     fn apply_stream_prefs(&mut self) -> Result<String, String> {
+        let active_prefs = self.effective_stream_prefs();
         let Some(sess) = self.session.as_mut() else {
             return Ok(String::from(
                 "Stream settings saved (apply on next headset connect).",
@@ -2492,7 +2554,7 @@ impl VrHostState {
             return Ok(String::from("Stream settings saved."));
         };
         let is_cable = sess.transport.is_cable() || caps.cable;
-        let new_stream = negotiate_stream(self.stream_prefs, &caps, is_cable)
+        let new_stream = negotiate_stream(active_prefs, &caps, is_cable)
             .map_err(|r| format!("Stream settings rejected: {r:?}"))?;
         let prev_refresh = sess.stream.as_ref().map(|s| s.refresh_hz);
         let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
@@ -2507,7 +2569,7 @@ impl VrHostState {
             bitrate::start_for(new_stream.bitrate_bps, is_cable, new_stream.refresh_hz),
             new_stream.refresh_hz,
         ));
-        if !self.stream_prefs.predict_poses {
+        if !active_prefs.predict_poses {
             sess.game_predictor.reset();
         }
         let game_runs = vr_runtime::update_base_stream(new_stream.clone());
@@ -2606,7 +2668,7 @@ impl VrHostState {
             let w = stream.eye_size[0].saturating_mul(2).max(2);
             let h = stream.eye_size[1].max(2);
             let fps = (stream.refresh_hz.round() as u32).clamp(30, 120);
-            vr_runtime::request_eye_keyframe();
+            vr_runtime::request_mandatory_eye_keyframe();
             ActiveMp4Recording::start(
                 RecordingTarget::Stream(0),
                 "cranvr-game",
@@ -3697,6 +3759,7 @@ impl VrHostState {
         }
 
         // 3. Universal VR bus outbound eye frames, audio, haptics, and game state
+        let auto_bitrate = self.effective_stream_prefs().bitrate_mbps.is_none();
         let outbound = vr_runtime::take_outbound(now_ns);
         let mut out_tcp = Vec::new();
         let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
@@ -3779,7 +3842,7 @@ impl VrHostState {
                     |raw| udp_pkts.push(raw.to_vec()),
                 );
                 if result.is_err() {
-                    vr_runtime::request_eye_keyframe();
+                    let _ = vr_runtime::request_eye_recovery_at(now_ns, Some(eye.meta.frame));
                 }
                 sess.eyes.record(result.ok().map(|stats| stats.bytes));
             }
@@ -3874,7 +3937,7 @@ impl VrHostState {
                     },
                 };
                 if vr_runtime::is_game_running()
-                    && self.stream_prefs.bitrate_mbps.is_none()
+                    && auto_bitrate
                     && let Some(ctrl) = sess.bitrate_ctrl.as_mut()
                     && let Some(change) = ctrl.tick(Some(sec))
                 {
@@ -4184,6 +4247,7 @@ pub fn poll() {
         }
 
         st.poll_usb_transport(now_ns, &mut outbox);
+        st.sync_game_exit_override();
         st.poll_gpu_lease(now_ns);
         st.poll_nvenc_events(now_ns, &mut outbox);
         st.poll_recommend_bench(now_ns, &mut outbox);
@@ -4346,6 +4410,8 @@ pub fn status_json() -> String {
                 "game_name": rt.game_name,
                 "game_fps": st.session.as_ref().filter(|_| rt.game_runs).map_or(0.0, |s| s.eyes.input_fps),
                 "eye_queue_overflows": rt.eye_queue_overflows,
+                "idr_requests_issued": rt.idr_requests_issued,
+                "idr_requests_suppressed": rt.idr_requests_suppressed,
                 "ipv4_udp_attempted": udp.0,
                 "ipv4_udp_rejected": udp.1,
                 "usb_udp_attempted": st.usb_udp_attempted,
@@ -4588,9 +4654,11 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
 /// same `cranvr_menu_ui::CranvrApp` (`UiState`) rendered on macOS `cranvr-app`.
 pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
     let sys_cfg = crate::system_config::snapshot();
-    let guard = host_lock();
-    let Some(st) = guard.as_ref().filter(|st| st.initialized) else {
-        let settings = vr_menu::load_vr_settings(&sys_cfg.vr);
+    let sys_audio = crate::audio::config();
+    let mut guard = host_lock();
+    let Some(st) = guard.as_mut().filter(|st| st.initialized) else {
+        let mut settings = vr_menu::load_vr_settings(&sys_cfg.vr);
+        vr_menu::sync_audio_config_to_settings(&sys_audio, &mut settings);
         let empty_log = VecDeque::new();
         let view = session_menu_view(None);
         let model = vr_menu::build_app_model(
@@ -4616,6 +4684,7 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
             ui_state,
         };
     };
+    vr_menu::sync_audio_config_to_settings(&sys_audio, &mut st.vr_settings);
     let sess = st.session.as_ref();
     let connected = sess.is_some_and(|s| s.core.is_running());
     let headset_name = sess.and_then(|s| s.caps.as_ref().map(|c| c.name.clone()));
@@ -4657,6 +4726,7 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
             Codec::Eac => cranvr_common::codec::StreamCodec::Eac,
             Codec::H264 | Codec::Av1 => cranvr_common::codec::StreamCodec::Auto,
         });
+        let foveation = stream.and_then(|p| p.foveation.as_ref().map(|_| st.vr_settings.foveation_level));
         let path = Some(cranvr_host_core::recommend::StreamPath::of(
             s.transport.is_cable(),
         ));
@@ -4677,7 +4747,7 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
             eye,
             fps,
             codec,
-            foveation: None,
+            foveation,
             path,
             stats,
             page: headset_page,
@@ -5083,9 +5153,15 @@ fn session_menu_view(sess: Option<&ActiveSession>) -> SessionMenuView<'_> {
         Some(s) => {
             let connected = s.core.is_running();
             let is_cable = s.transport.is_cable() || s.caps.as_ref().is_some_and(|c| c.cable);
+            let codec = s.stream.as_ref().map(|p| match p.codec {
+                Codec::Hevc => cranvr_common::codec::StreamCodec::Hevc,
+                Codec::Eac => cranvr_common::codec::StreamCodec::Eac,
+                Codec::H264 | Codec::Av1 => cranvr_common::codec::StreamCodec::Auto,
+            });
             SessionMenuView {
                 connected,
                 is_cable,
+                codec,
                 headset_name: s.caps.as_ref().map(|c| c.name.as_str()),
                 link_kbps: (connected && is_cable).then_some(5_000_000),
                 desktop_enabled: Some(s.desktop_wish.enabled),
@@ -5100,6 +5176,7 @@ fn session_menu_view(sess: Option<&ActiveSession>) -> SessionMenuView<'_> {
         None => SessionMenuView {
             connected: false,
             is_cable: false,
+            codec: None,
             headset_name: None,
             link_kbps: None,
             desktop_enabled: None,
@@ -5130,12 +5207,14 @@ fn build_unified_menu_json(
     log_watching: bool,
     local_notice: Option<&str>,
 ) -> String {
+    let mut synced = vr_settings.clone();
+    vr_menu::sync_audio_config_to_settings(&crate::audio::config(), &mut synced);
     let view = session_menu_view(sess);
     let model = vr_menu::build_app_model(&view, paired_keys, recommend, menu_log, log_watching);
     let notice = sess
         .and_then(|s| s.menu_notice.as_deref())
         .or(local_notice);
-    vr_menu::build_menu_json(vr_settings, &model, view.pending_approval.as_ref(), notice)
+    vr_menu::build_menu_json(&synced, &model, view.pending_approval.as_ref(), notice)
 }
 
 fn negotiate_stream(

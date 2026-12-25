@@ -82,6 +82,10 @@ impl App {
         }
     }
     fn close(&mut self) {
+        #[cfg(feature = "wgpu-custom")]
+        if let Some(surface) = self.life.status().surface {
+            crate::wgpu_custom::revoke_surface_shaders(surface);
+        }
         self.panel = None;
         self.view = None;
         self.life.detach();

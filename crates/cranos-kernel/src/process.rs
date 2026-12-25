@@ -5,7 +5,7 @@ use alloc::alloc::{alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::arch::asm;
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
-use cranos_runtime::{audio, files, service};
+use cranos_runtime::{audio, files, service, service_ipc};
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -556,7 +556,13 @@ impl Process {
         let buffer = self.space.region_bytes_mut(self.output);
         if matches!(
             op,
-            files::READ | files::WRITE | files::READ_SELECTED | audio::PLAY | audio::STREAM | audio::STOP
+            files::READ
+                | files::WRITE
+                | files::READ_SELECTED
+                | audio::PLAY
+                | audio::STREAM
+                | audio::STOP
+                | service_ipc::EXCHANGE_CALL
         ) {
             if !work.budget.request() {
                 return Err("too many service requests in one frame".into());
@@ -568,6 +574,8 @@ impl Process {
                     Ok(request) => work.io = Some((start, request)),
                     Err(error) => work.event = error,
                 }
+            } else if op == service_ipc::EXCHANGE_CALL {
+                work.event = self.services.ipc_request(len, buffer);
             } else {
                 work.event = self.services.audio_request(op, len, buffer);
             }

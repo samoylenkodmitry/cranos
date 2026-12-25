@@ -261,6 +261,34 @@ pub fn resume_after_s3() {
     }
 }
 
+/// Arms, pets, or disarms the hardware watchdog immediately before jumping into a warm-handed-off
+/// kernel so a trial boot receives the same safety deadline as a cold `cranos-boot` handoff.
+pub fn prepare_for_warm_handoff(effective_secs: u32) {
+    let mut st = STATE.lock();
+    let Some(mut io) = st.dev else {
+        return;
+    };
+    if effective_secs > 0 {
+        match arm_i6300esb(&mut io, effective_secs) {
+            Ok(_) => {
+                pet_i6300esb(&mut io, false);
+                st.armed = true;
+                st.hw_timeout_secs = effective_secs;
+            }
+            Err(_) if st.armed => {
+                pet_i6300esb(&mut io, false);
+            }
+            Err(_) => {}
+        }
+    } else if st.armed {
+        if disarm_i6300esb(&mut io).is_ok() {
+            st.armed = false;
+            st.hw_timeout_secs = 0;
+        } else {
+            pet_i6300esb(&mut io, false);
+        }
+    }
+}
 /// Ends only the Slot B trial deadline after promotion, preserving any explicit ESP watchdog.
 pub fn on_trial_promoted() {
     let mut st = STATE.lock();

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from capture_shared_gpu import measure as measure_chat, sample as sample_chat
+from capture_shared_gpu import measure as measure_chat, sample as sample_chat, sample_windows
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import check_flip_trace, check_live_output, compositor_fences, verify
@@ -92,6 +92,46 @@ class EvidenceTests(unittest.TestCase):
             measure_chat([a, b], 0, [1, 3, 5], 4)
         b["retired"] += 6
         self.assertEqual(measure_chat([a, b], 0, [1, 3, 5], 4)["commits"], 27)
+
+    def test_chat_matches_two_live_windows_beside_a_saved_session(self):
+        def session(n):
+            return dict(surface_id=n, instance=n+10, saved=False)
+
+        def view(n):
+            return dict(host_id=n+20, launch_id=0, minimized=False, focused=False,
+                        picture_w=320, picture_h=240, commit_seq=n*5)
+
+        def owner(n):
+            return dict(host_id=n+20, launch_id=0, session_surface=n, hidden_by_recovery=False)
+
+        sessions = [session(1), session(2), session(3) | dict(saved=True)]
+        views = [view(3), view(2), view(1)]
+        owners = [owner(2), owner(3), owner(1)]
+        clients = [session(1) | dict(generation=8), session(2) | dict(generation=7)]
+        fences = [dict(generation=7, retired=31), dict(generation=8, retired=64)]
+        replies = {
+            "/health": dict(inference=dict(backend="gpu"), gpu_llm=True, loading=False, model="m"),
+            "/gpu/service/status": dict(alive=True, ready=True, card_open=True, card_lost=False,
+                                        stopping=False, display_clients=clients, fence_clients=fences),
+            "/vm/window": dict(active=True, saved=True, sessions=sessions, v2_windows=views),
+            "/desktop": dict(managed_windows=owners),
+        }
+
+        class Server:
+            def get(self, path, timeout):
+                return json.dumps(replies[path]), {}
+
+        a, b = sample_windows(Server(), [1, 2])
+        self.assertEqual((a["commits"], a["retired"], b["commits"], b["retired"]), (5, 64, 10, 31))
+        self.assertEqual((a["start"], a["end"]), (b["start"], b["end"]))
+        for target, change in ((views[1], dict(minimized=True)), (owners[0], dict(session_surface=3)),
+                               (owners[0], dict(launch_id=1)), (owners[0], dict(hidden_by_recovery=True)),
+                               (clients[1], dict(generation=8)), (sessions[0], dict(saved=True))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
+                sample_windows(Server(), [1, 2])
+        for choice in ([1, 1], [1, 3], [1, 4]):
+            with self.subTest(choice=choice), self.assertRaises(ValueError):
+                sample_windows(Server(), choice)
 
     def test_qemu_fences_match_context_id_and_reply_even_across_minute_rollover(self):
         lines = [

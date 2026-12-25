@@ -193,6 +193,11 @@ impl Entry {
         self.home_dir.is_some() || self.home.is_some()
     }
 
+    /// The program writes to a folder outside of its image, so its start waits for the storage service.
+    pub fn writes_to_folders(&self) -> bool {
+        self.home_dir.is_some() || self.mounts.iter().any(|m| m.mode == crate::vfs_bridge::MountMode::ReadWrite)
+    }
+
     /// Returns the entry of the guest that runs all applications of this share group.
     pub fn group_host(&self) -> Option<Self> {
         let group = self.share_group.as_deref()?;

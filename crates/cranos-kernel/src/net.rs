@@ -4900,6 +4900,15 @@ impl NetStack {
         } else if method == "GET" && path_base == "/desktop/work_state" {
             let body = format!("{}\n", crate::work_state::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/desktop/tray" {
+            let body = crate::system_tray::tray_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/desktop/tray/invoke" {
+            let (status, body) = crate::system_tray::invoke_tray_json(body_part);
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/desktop/hotkeys" {
+            let body = crate::system_tray::hotkeys_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/storage/service" {
             let body = format!("{}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

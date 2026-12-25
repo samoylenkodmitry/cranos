@@ -3411,6 +3411,41 @@ fn a_store_that_opens_again_does_not_end_the_work() {
     }
 }
 
+/// The growth closes the store. It waits for the open copies, the zeros and the heads of removed copies.
+#[test]
+fn a_small_store_grows_after_the_work_of_the_password() {
+    use cranos_runtime::sealed::PREFIX;
+    for steps in (0..40).step_by(4) {
+        let _lock = boot();
+        small_store(2 << 10);
+        first_password();
+        // The time for the growth comes in the middle of the work.
+        disk().now += 61_000_000_000;
+        (0..steps).for_each(|_| _ = pass());
+        disk().now += 61_000_000_000;
+        let is_closed = || vm_snapshot_store::close::open_copies() == Some(0) && !vm_snapshot_store::wipe::is_due();
+        while !is_closed() {
+            assert_eq!(disk().svc_writes, 0, "{steps}: the growth comes before the work");
+            step_prefetch();
+            pass();
+        }
+        assert_eq!((readable_early(), svc_mib()), (0, 64), "{steps}");
+        // A person quits a program at the same time.
+        let place = START as usize + slot("later").offset as usize;
+        assert!(vm_snapshot_store::delete_slot("later"));
+        disk().now += 2_000_000_000;
+        while svc_mib() == 64 {
+            step_prefetch();
+            pass();
+        }
+        assert!(disk().flushed[place..place + PREFIX] == [0; PREFIX], "{steps}: the head stays");
+        rest(75);
+        assert_eq!(svc_mib(), (2048 - 64 - 819 + 64) / 2);
+        assert_eq!(vm_snapshot_store::close::open_copies(), Some(0));
+        assert_eq!(load_all("early").unwrap(), memory(7).repeat(3));
+    }
+}
+
 #[test]
 fn a_removal_of_the_password_ends_the_work() {
     for steps in (0..60).step_by(6) {

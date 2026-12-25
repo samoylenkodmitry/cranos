@@ -279,6 +279,19 @@ static uint64_t create_in(VfsState *st, const char *const *folders, const char *
     return ent.nodeid;
 }
 
+/* The flags of an open file. The kernel asks the bridge at a close only without FOPEN_NOFLUSH. */
+static uint32_t flags_of_open(VfsState *st, uint64_t node) {
+    static uint8_t resp[4096];
+    uint8_t release[24] = {0};
+    struct fuse_open_in open = {.flags = O_RDWR};
+    struct fuse_open_out out;
+    send_msg(st, FUSE_OPEN, 1, node, &open, sizeof(open), resp, sizeof(resp));
+    assert(error_of(resp) == 0);
+    memcpy(&out, resp + sizeof(struct fuse_out_header), sizeof(out));
+    send_msg(st, FUSE_RELEASE, 1, node, release, sizeof(release), resp, sizeof(resp));
+    return out.open_flags;
+}
+
 /* A program that saves a document learns at the close if the disk took it. */
 static void test_close_flushes_a_document(void) {
     static uint8_t resp[4096];
@@ -319,10 +332,55 @@ static void test_close_flushes_a_document(void) {
     uint64_t other = create_in(&st, home, "cache.bin");
     send_msg(&st, FUSE_FLUSH, 7, other, release, sizeof(release), resp, sizeof(resp));
     assert(error_of(resp) == 0 && g_flushes == 4);
+    assert(flags_of_open(&st, other) == FOPEN_NOFLUSH && flags_of_open(&st, document) == 0);
 
     vfs_state_free(&st);
     g_rw_created = 0;
     g_rw_file_len = 0;
+}
+
+/* A home can have many files, and each request looks for its node. */
+static void check_node_table(void) {
+    enum { FILES = 20000 };
+    VfsState st;
+    char path[64], other[64];
+    assert(vfs_state_init(&st) == 0);
+    uint64_t folder = inode_intern(&st, FUSE_ROOT_ID, "/home/a", 1, 0)->ino, first = 0;
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof(path), "/home/a/%d", i);
+        const VfsInode *node = inode_intern(&st, folder, path, 0, (uint64_t)i);
+        assert(node && strcmp(node->path, path) == 0);
+        if (i == 0) first = node->ino;
+        assert(node->ino == first + (uint64_t)i);
+    }
+    size_t longest = 0;
+    for (size_t bucket = 0; bucket < st.cap; bucket++) {
+        size_t length = 0;
+        for (uint32_t at = st.by_path[bucket]; at != NO_NODE; at = st.nodes[at].path_next) length++;
+        if (length > longest) longest = length;
+    }
+    assert(longest < 20);
+    /* A move of the folder, then every second file goes. */
+    inode_move_path(&st, "/home/a", "/home/moved");
+    assert(!inode_find_by_path(&st, "/home/a/7") && inode_find_by_id(&st, folder));
+    for (int i = 0; i < FILES; i += 2) {
+        snprintf(path, sizeof(path), "/home/moved/%d", i);
+        if (i % 4) inode_remove_path(&st, path);
+        else inode_forget(&st, first + (uint64_t)i, 1);
+    }
+    for (int i = 0; i < FILES; i++) {
+        snprintf(path, sizeof(path), "/home/moved/%d", i);
+        const VfsInode *by_path = inode_find_by_path(&st, path), *by_ino = inode_find_by_id(&st, first + (uint64_t)i);
+        assert(by_path == by_ino && (by_path != NULL) == (i % 2 == 1));
+    }
+    /* The free places come back before the table grows. */
+    size_t cap = st.cap;
+    for (int i = 0; i < FILES; i += 2) {
+        snprintf(other, sizeof(other), "/home/b/%d", i);
+        assert(inode_intern(&st, folder, other, 0, 0));
+    }
+    assert(st.cap == cap);
+    vfs_state_free(&st);
 }
 
 int main(void) {
@@ -496,6 +554,8 @@ int main(void) {
     send_msg(&st, FUSE_DESTROY, 14, 0, NULL, 0, resp, sizeof(resp));
     assert(st.destroyed == 1);
     vfs_state_free(&st);
+
+    check_node_table();
 
     /* 8. VFS2 RW mode: create, write, truncate, mkdir, rename, statfs, unlink. */
     VfsState rw;

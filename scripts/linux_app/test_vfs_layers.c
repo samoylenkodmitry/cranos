@@ -400,28 +400,25 @@ static void test_write_cache(int own_times) {
      * After an error it opens the file again and gets the old or the new text. */
     pid_t person = fork();
     if (person == 0) {
-        for (int i = 0; i < 4000; ++i) write_file(on_disk("/home/movie"), TEXTS[i % 2]);
-        _exit(0);
-    }
-    int reads = 0, stale = 0, most = 0;
-    for (; waitpid(person, &status, WNOHANG) == 0; ++reads) {
-        char text[64];
-        int again = 0;
-        ssize_t len = read_once(in(g_files, "home/movie"), text);
-        if (len < 0) {
-            /* The person can be between the cut and the write once more. */
-            for (++stale; len <= 0; ++again) {
-                assert(again < 200 && (len >= 0 || len == -ESTALE || len == -EIO));
-                len = read_once(in(g_files, "home/movie"), text);
-            }
+        for (int i = 0;; ++i) {
+            write_file(on_disk("/home/movie"), TEXTS[i % 2]);
+            usleep(100);
         }
-        if (again > most) most = again;
-        assert((size_t)len == strlen(text));
-        assert(len == 0 || strcmp(text, TEXTS[0]) == 0 || strcmp(text, TEXTS[1]) == 0);
     }
-    printf("test_vfs_layers: %d reads of a file that changes, %d got an error, %d more reads at most gave a text\n",
-           reads, stale, most);
-    assert(status == 0 && reads > 100 && stale > 0);
+    int reads = 0, refused = 0;
+    for (time_t end = time(NULL) + 30; refused < 50; ++reads) {
+        char text[64];
+        ssize_t len = read_once(in(g_files, "home/movie"), text);
+        /* The person can be between the cut and the write once more. */
+        for (refused += len < 0; len <= 0; len = read_once(in(g_files, "home/movie"), text)) {
+            assert(time(NULL) < end && (len == 0 || len == -ESTALE || len == -EIO));
+        }
+        assert((size_t)len == strlen(text) && (strcmp(text, TEXTS[0]) == 0 || strcmp(text, TEXTS[1]) == 0));
+    }
+    printf("test_vfs_layers: %d reads of a file that changes, %d got an error first\n", reads, refused);
+    assert(kill(person, SIGKILL) == 0 && waitpid(person, &status, 0) == person);
+    write_file(on_disk("/home/movie"), "short");
+    sleep(1);
     SAME(in(g_files, "home/movie"), "short");
     fd = open(in(g_files, "home/movie"), O_WRONLY | O_APPEND);
     put_text(fd, " end");

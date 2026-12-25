@@ -3709,6 +3709,17 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/dev/acceptance/status" {
+            let body = crate::dev_acceptance::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/dev/acceptance/run" {
+            match crate::dev_acceptance::run_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/dev/status" {
             let body = crate::dev_loop::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

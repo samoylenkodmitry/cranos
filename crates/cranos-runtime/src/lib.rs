@@ -35,6 +35,7 @@ pub mod compositor;
 pub mod config_backup_policy;
 pub mod container_mount_policy;
 pub mod container_net_firewall;
+pub mod controller_input_policy;
 pub mod cow_snapshot_pool;
 pub mod cpu_topology_policy;
 pub mod ddc_bootstrap;

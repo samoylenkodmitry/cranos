@@ -42,6 +42,7 @@ mod compose_rt;
 mod config_backup_policy;
 mod container_mount_policy;
 mod container_net_firewall;
+mod controller_input_policy;
 mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;

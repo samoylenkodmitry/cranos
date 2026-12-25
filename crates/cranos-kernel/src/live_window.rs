@@ -11,7 +11,7 @@ use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
+    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible, is_v2_focus_eligible,
     purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
@@ -58,8 +58,12 @@ pub fn is_dedicated_guest_window(state: cranpose::WindowState) -> bool {
 /// Binds a Cranpose [`cranpose::WindowState`] directly to its authoritative v2 [`HostWindowId`].
 pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState) {
     let mut st = V2_HOST_WINDOWS.lock();
-    if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
-        hw.window_state = Some(state);
+    let st = &mut *st;
+    let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) else { return };
+    let is_new = hw.window_state.replace(state) != Some(state);
+    // Cranpose puts each new window in front. The window with the focus goes back above it.
+    if is_new && is_v2_focus_eligible(hw.kind) && st.pending_raise.is_none() {
+        st.pending_raise = st.focused.filter(|focused| *focused != host_id);
     }
 }
 

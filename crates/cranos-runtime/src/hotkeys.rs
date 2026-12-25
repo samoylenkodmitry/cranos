@@ -229,13 +229,13 @@ impl HotkeyAction {
 
     pub fn label(&self) -> String {
         match self {
-            Self::Screenshot => String::from("Screenshot / Cranshot"),
-            Self::OpenLauncher => String::from("Open App Launcher"),
-            Self::ToggleLayout => String::from("Toggle Tiled / Floating Layout"),
-            Self::ToggleClipboard => String::from("Open Clipboard Manager"),
+            Self::Screenshot => String::from("Screenshot"),
+            Self::OpenLauncher => String::from("Applications"),
+            Self::ToggleLayout => String::from("Tile Windows"),
+            Self::ToggleClipboard => String::from("Clipboard"),
             Self::SwitchKeyboard => String::from("Next Keyboard Layout"),
             Self::LockScreen => String::from("Lock Screen"),
-            Self::OpenBuiltin(app) => format!("Open {}", app.id()),
+            Self::OpenBuiltin(app) => format!("Open {}", app.name()),
             Self::LaunchApp(id) => format!("Launch app '{id}'"),
         }
     }

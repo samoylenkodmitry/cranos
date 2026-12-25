@@ -13,13 +13,10 @@ fn builder_readiness_blocks_missing_stale_and_official_into_aur_shared_image() {
     // 1. Missing builder reports upfront notice and blocks Install.
     let missing = BuilderCapabilities::default();
     assert!(!missing.is_ready());
-    assert!(
-        missing
-            .readiness_notice()
-            .unwrap()
-            .contains("pkgbuilder.img")
-    );
-    assert!(missing.block_reason(false, false, false, false).is_some());
+    let notice = missing.readiness_notice().unwrap();
+    assert_eq!(notice, "App Installer needs one more file before it can install programs.");
+    assert_eq!(missing.block_reason(false, false, false, false), Some(notice));
+    assert!(missing.file_note().contains("pkgbuilder.img"));
 
     // The page does not call the builder missing while the disk has no answer yet.
     let unknown = BuilderCapabilities { presence: BuilderPresence::Unknown, ..BuilderCapabilities::default() };
@@ -35,8 +32,9 @@ fn builder_readiness_blocks_missing_stale_and_official_into_aur_shared_image() {
     };
     assert!(!stale.is_ready());
     let notice = stale.readiness_notice().unwrap();
-    assert!(notice.contains("/cranos/pkgbuilder.img"));
-    assert!(!notice.contains("vol0:"));
+    assert!(!notice.contains("pkgbuilder.img"), "{notice}");
+    let file = stale.file_note();
+    assert!(file.contains("LINUX.CFG names /cranos/pkgbuilder.img.") && !file.contains("vol0:"), "{file}");
     assert!(stale.block_reason(false, false, false, false).is_some());
 
     // 3. Builder without AUR marker allows fresh official install, but BLOCKS an official package

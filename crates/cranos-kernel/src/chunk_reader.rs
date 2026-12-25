@@ -172,6 +172,7 @@ impl ChunkReader {
 
     /// The new owner of the memory and its frames in the order of the chunks. Call it after the last step.
     pub fn keep(self) -> (SparseVmId, Vec<u64>) {
+        assert_eq!(self.memory.checked.load(Ordering::Acquire), self.memory.chunks.len(), "unchecked memory");
         self.memory.kept.store(true, Ordering::Release);
         (self.memory.id, self.memory.chunks.iter().map(|chunk| chunk.frame).collect())
     }

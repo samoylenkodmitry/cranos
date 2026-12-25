@@ -199,6 +199,9 @@ jobs:
       - name: Build and exercise the pinned Venus renderer and server
         run: |
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          # The software driver gives its memory to another process through this device.
+          sudo modprobe udmabuf || true
+          ls -l /dev/udmabuf && sudo chmod 666 /dev/udmabuf
           python3 scripts/gpu_service/test_virgl_image.py
 
   pkgbuilder:
@@ -470,7 +473,11 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_guest_tools.c -o "$RUNNER_TEMP/test-guest-tools"
           sudo "$RUNNER_TEMP/test-guest-tools"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
+          python3 -m py_compile scripts/test_linux_base_boot.py scripts/test_base_template_boot.py
           python3 -m py_compile scripts/test_home_files_boot.py scripts/test_file_dates_boot.py
+          cc -O2 -Wall -Wextra -Werror scripts/test_unsaved.c -lX11 -o "$RUNNER_TEMP/unsaved"
+          cc -O2 -Wall -Wextra -Werror scripts/home_speed.c -o "$RUNNER_TEMP/home-speed"
+          python3 -m py_compile scripts/day_steps.py scripts/test_restart_loss_boot.py scripts/test_work_day_boot.py scripts/check_hardware_day.py scripts/measure_storage.py
           python3 -m py_compile scripts/test_ntfs_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           python3 -m py_compile scripts/test_home_requests_boot.py

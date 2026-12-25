@@ -1897,3 +1897,20 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     assert!(save("two", 4).is_err());
     assert_eq!(disk().svc_writes, writes_before);
 }
+
+#[test]
+fn first_launch_never_waits_for_an_empty_store_to_be_created() {
+    let _lock = boot();
+    enable_service(1024, 320, true);
+    start(cranos_runtime::linux_base::KEY, 3);
+    for _ in 0..10 {
+        assert!(pass());
+    }
+    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    // Creation pauses while a guest starts. This lookup must finish without another write.
+    let mut opening = std::pin::pin!(vm_snapshot_store::opened());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(opening.as_mut().poll(&mut cx).is_ready());
+    while pass() {}
+    assert_eq!(load(cranos_runtime::linux_base::KEY), Some(3));
+}

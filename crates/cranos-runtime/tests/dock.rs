@@ -30,14 +30,29 @@ fn dock(cfg: &SystemConfig) -> Vec<String> {
     cfg.dock.programs().iter().map(|app| app.encode().unwrap()).collect()
 }
 
-const USUAL: [&str; 3] = ["builtin:files", "builtin:chat", "builtin:models"];
+const FIRST: [&str; 4] = ["builtin:files", "builtin:chat", "builtin:installer", "builtin:triage"];
+/// The dock before the App Installer came into it.
+const EARLIER: [&str; 3] = ["builtin:files", "builtin:chat", "builtin:models"];
 
 #[test]
-fn a_file_without_a_dock_has_the_usual_programs() {
-    let cfg = read("vr.fps=90\n");
-    assert_eq!(dock(&cfg), USUAL);
+fn an_old_file_keeps_its_dock_and_a_new_computer_gets_the_first_one() {
+    let mut old = read("vr.fps=90\n");
+    assert_eq!(dock(&old), EARLIER);
     // An older system does not know the line, so an unchanged dock writes none.
-    assert!(!body(&cfg).contains("dock"));
+    assert!(!body(&old).contains("dock"));
+
+    let new = SystemConfig::default();
+    assert_eq!(dock(&new), FIRST);
+    assert_eq!(dock(&read(&body(&new))), FIRST);
+
+    // The person can bring the old dock to the order of the new one, and back.
+    for app in EARLIER {
+        old.dock.keep(&BootApp::parse(app).unwrap(), false).unwrap();
+    }
+    for app in FIRST {
+        old.dock.keep(&BootApp::parse(app).unwrap(), true).unwrap();
+    }
+    assert_eq!((dock(&old), dock(&read(&body(&old)))), (FIRST.map(String::from).to_vec(), FIRST.map(String::from).to_vec()));
 }
 
 #[test]
@@ -45,7 +60,7 @@ fn the_dock_comes_back_from_the_file() {
     let mut cfg = SystemConfig::default();
     cfg.dock.keep(&linux("arch/usr/bin/gimp"), true).unwrap();
     cfg.dock.keep(&builtin(BuiltinBootApp::Chat), false).unwrap();
-    let order = ["builtin:files", "builtin:models", "container:arch/usr/bin/gimp"];
+    let order = ["builtin:files", "builtin:installer", "builtin:triage", "container:arch/usr/bin/gimp"];
     assert_eq!(dock(&cfg), order);
     assert_eq!(dock(&read(&body(&cfg))), order);
 
@@ -55,8 +70,7 @@ fn the_dock_comes_back_from_the_file() {
     }
     assert_eq!(dock(&read(&body(&cfg))), [""; 0]);
 
-    // The usual order needs no line again.
-    for app in USUAL {
+    for app in FIRST {
         cfg.dock.keep(&BootApp::parse(app).unwrap(), true).unwrap();
     }
     assert_eq!(cfg, SystemConfig::default());
@@ -83,7 +97,7 @@ fn a_program_stays_in_the_dock_once() {
     items.keep(&linux("a/b"), false).unwrap();
     assert_eq!(items, before);
 
-    for n in 3..MAX_DOCK_ITEMS {
+    for n in FIRST.len()..MAX_DOCK_ITEMS {
         items.keep(&linux(&format!("arch/{n}")), true).unwrap();
     }
     assert!(items.keep(&linux("arch/last"), true).is_err());
@@ -99,13 +113,13 @@ fn a_program_takes_the_place_of_another_one() {
         items.move_to(&BootApp::parse(app).unwrap(), &BootApp::parse(onto).unwrap());
         items.programs().iter().map(|app| app.encode().unwrap()).collect::<Vec<_>>()
     };
-    let [files, chat, models] = USUAL;
+    let [files, chat, models] = EARLIER;
     assert_eq!(order(files, models), [chat, models, files]);
     assert_eq!(order(files, chat), [chat, files, models]);
     assert_eq!(order(models, files), [models, files, chat]);
-    assert_eq!(order(chat, chat), USUAL);
-    assert_eq!(order(chat, "container:a/b"), USUAL);
-    assert_eq!(order("container:a/b", chat), USUAL);
+    assert_eq!(order(chat, chat), EARLIER);
+    assert_eq!(order(chat, "container:a/b"), EARLIER);
+    assert_eq!(order("container:a/b", chat), EARLIER);
 }
 
 #[test]

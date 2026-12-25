@@ -37,6 +37,7 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod disk_space;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;
@@ -194,6 +195,11 @@ use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
 use crate::ui::{
     ChatMessage, CranosApp, ModelLoadProgress, SystemSummary, UiAction, UiHandle, UiShared,
 };
+
+/// The version of the workspace without its last part, for the pages and the API.
+pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+pub(crate) const RELEASE: &str =
+    concat!("CranOS v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
 
 /// Generic entrypoint allowing an external Cranpose application crate to boot
 /// directly on bare-metal CranOS without linking into the desktop shell crate.
@@ -965,7 +971,7 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
         None => {
             sys.model_name = String::from("No Model Loaded");
             sys.model_detail = String::from(
-                "Choose a discovered GGUF model from NVMe SSD or place /model.gguf on a FAT32 USB drive",
+                "Open Models and load one of the models on the disks.",
             );
             sys.has_model = false;
             sys.is_looped = false;
@@ -977,17 +983,13 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
 
 fn effective_gpu_status(bare_metal_ready: bool, venus_gpu: gpu_status::GpuStatus) -> String {
     if bare_metal_ready {
-        if nvgpu_ui::is_ready() {
-            String::from("RTX 2070 · LLM + DMA")
-        } else {
-            String::from("RTX 2070 · LLM Compute")
-        }
+        String::from("Runs on the graphics card")
     } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
-        String::from("RTX 2070 · Venus")
+        String::from("An app uses the graphics card")
     } else if nvgpu::has_supported_gpu() {
-        String::from("RTX 2070 · Auto")
+        String::from("The graphics card is free")
     } else {
-        String::from("CPU mode")
+        String::from("Runs on the processor")
     }
 }
 
@@ -1015,7 +1017,7 @@ fn init_gpu_and_update_ui(
     }
     {
         let mut s = shared.borrow_mut();
-        s.gpu_status = String::from("Activating RTX GPU...");
+        s.gpu_status = String::from("The graphics card starts");
         s.notify();
     }
     render_cranpose_frame(ui, hw_fb, show_cursor);
@@ -1036,7 +1038,7 @@ fn init_gpu_and_update_ui(
             let mut s = shared.borrow_mut();
             s.gpu_ready = false;
             s.gpu_status = if record_error {
-                String::from("GPU init failed")
+                String::from("The graphics card did not start")
             } else {
                 effective_gpu_status(false, gpu_bridge::desktop_status())
             };
@@ -1326,8 +1328,7 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
-    warmed_base_pool: bool,
-    base_pool_after_ns: u64,
+    prepare_linux: bool,
 }
 
 impl BootAutostart {
@@ -1340,8 +1341,7 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
-            warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
-            base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
+            prepare_linux: enabled,
         }
     }
 
@@ -1350,30 +1350,12 @@ impl BootAutostart {
         shared: &Rc<core::cell::RefCell<ui::UiShared>>,
         ui: &mut CranposeHost,
     ) -> bool {
+        // The first launch of any app can use the same guest, even after a power-off.
+        // Check again after installation when the catalog was empty at startup.
+        if self.prepare_linux {
+            svm::linux_base::poll();
+        }
         if self.pending.is_empty() {
-            if !live_window::has_apps() {
-                tools::renew_old_template();
-            }
-            if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
-                self.warmed_base_pool = true;
-                if !live_window::has_apps() {
-                    let catalog = live_window::catalog();
-                    if let Some(primary) = catalog.iter().find(|e| {
-                        e.vr_grant.is_none()
-                            && !e.vrbus
-                            && e.render != Some(cranos_runtime::render::Backend::DirectGpu)
-                            && !cranos_runtime::app_model::is_demo_or_combo_entry(e)
-                    }) {
-                        let image = primary.image();
-                        if !vm_snapshot_host::has_base_snapshot(image) {
-                            match tools::make_template(image, None) {
-                                Ok(_) => kprintln!("[base-pool] warming base:{image} in background"),
-                                Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
-                            }
-                        }
-                    }
-                }
-            }
             return false;
         }
         let now = cpu::now_nanos();
@@ -1399,7 +1381,10 @@ impl BootAutostart {
         for app in core::mem::take(&mut self.pending) {
             match app {
                 cranos_runtime::system_config::BootApp::Builtin(b) => {
-                    let id = desktop::AppId::from_builtin_boot_app(b);
+                    let Some(id) = desktop::AppId::from_builtin_boot_app(b) else {
+                        shared.borrow_mut().actions.push(UiAction::OpenAppInstaller);
+                        continue;
+                    };
                     refresh_app_open_state(shared, id);
                     {
                         let mut s = shared.borrow_mut();
@@ -2203,7 +2188,7 @@ fn kernel_main(
 
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.22 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
+    kprintln!("  {RELEASE} — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
     kprintln!("======================================================");
 
     let boot_info = unsafe { &*(boot_info_ptr as *const BootInfo) };
@@ -2330,6 +2315,7 @@ fn kernel_main(
     forensics::init(boot_info);
     let pending_smp = smp::begin_init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    local_time::follow_hardware_clock();
     trace.mark("smp_init");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
@@ -2810,7 +2796,7 @@ fn kernel_main(
             if let Some(msg) = app_installer::poll_install_completion() {
                 program_icons::look_again();
                 let mut s = shared.borrow_mut();
-                s.desktop.show_toast(msg, cpu::now_nanos());
+                s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
                 s.notify();
             } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
                 shared.borrow_mut().notify();
@@ -4028,64 +4014,14 @@ fn kernel_main(
                     net_tasks.spawn_http_app_search(conn_idx, query);
                 }
                 net::PendingHttpAction::AppInstall { conn_idx, payload } => {
-                    let res: Result<String, String> = (|| {
-                        let val: serde_json::Value = serde_json::from_str(&payload)
-                            .map_err(|_| String::from("invalid JSON"))?;
-                        let package = val
-                            .get("package")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| String::from("missing package name"))?;
-                        let source = val
-                            .get("source")
-                            .and_then(|v| v.as_str())
-                            .and_then(app_installer::PackageSource::parse)
-                            .unwrap_or(app_installer::PackageSource::Official);
-                        let opts = app_installer::InstallOptions {
-                            package: String::from(package),
-                            source,
-                            target_container: val
-                                .get("target_container")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from),
-                            web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
-                            gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
-                            audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
-                            persistent_home: val
-                                .get("persistent_home")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true),
-                            auto_clipboard: val
-                                .get("auto_clipboard")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                        };
-                        let msg = app_installer::start_install(opts)?;
-                        Ok(format!(
-                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        ))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
-                        Err(e) => {
-                            let b = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&e)
-                            );
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                b.as_bytes(),
-                            );
-                        }
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::http_install(client, &payload);
+                        shared.borrow_mut().notify();
+                    }
+                }
+                net::PendingHttpAction::AppInstallStatus { conn_idx } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        app_installer::answer_status(client);
                     }
                 }
                 net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
@@ -4291,15 +4227,7 @@ fn kernel_main(
                 }
                 api_req_seq = api_req_seq.wrapping_add(1);
                 let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
-                let rtc = power::rtc_utc();
-                let created = openai::rtc_to_unix_secs(
-                    rtc.year,
-                    rtc.month,
-                    rtc.day,
-                    rtc.hour,
-                    rtc.minute,
-                    rtc.second,
-                );
+                let created = local_time::unix_or_built();
                 let model = String::from(sess.model_name());
                 let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
                 let stream_ok = if req.stream {
@@ -4695,9 +4623,10 @@ fn kernel_main(
                                     s.actions.push(UiAction::LockScreen);
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
-                                    s.actions.push(UiAction::WinOpen(
-                                        desktop::AppId::from_builtin_boot_app(b),
-                                    ));
+                                    s.actions.push(
+                                        desktop::AppId::from_builtin_boot_app(b)
+                                            .map_or(UiAction::OpenAppInstaller, UiAction::WinOpen),
+                                    );
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::LaunchApp(app_id) => {
                                     s.actions.push(UiAction::LaunchAppRecord(app_id));
@@ -5498,7 +5427,7 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(format!("Demo failed: {}", err), cpu::now_nanos());
+                            s.desktop.show_toast(format!("The demo did not start: {err}"), cpu::now_nanos());
                             s.notify();
                         }
                     }
@@ -5671,7 +5600,7 @@ fn kernel_main(
                     let msg = app_installer::install_selected(confirmed);
                     let mut s = shared.borrow_mut();
                     if let Some(msg) = msg {
-                        s.desktop.show_toast(msg, cpu::now_nanos());
+                        s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
                     }
                     s.notify();
                 }
@@ -6058,10 +5987,9 @@ fn kernel_main(
                         open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
                         continue;
                     }
-                    let result = tools::start_guest(entry, temporary);
-                    if result.starts_with("error:") {
+                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
                         let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
@@ -6084,10 +6012,10 @@ fn kernel_main(
                         let temporary = catalog
                             .get(idx)
                             .is_some_and(system_config::default_temporary);
-                        let result = tools::start_guest(Some(idx), temporary);
-                        if result.starts_with("error:") {
+                        let answer = tools::start_guest(Some(idx), temporary);
+                        if let Some(text) = tools::start_error(Some(idx), &answer) {
                             let mut s = shared.borrow_mut();
-                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.desktop.show_toast(text, cpu::now_nanos());
                             s.notify();
                         } else {
                             open_builtin_window(&mut ui, &shared, desktop::AppId::Guest);
@@ -6365,9 +6293,9 @@ fn kernel_main(
                             s.editor.ram_files = cranscript::ram_list();
                             s.editor.output_ok = true;
                             s.editor.last_error.clear();
-                            s.editor.status = format!("Reloaded {} ({} B)", target, n);
+                            s.editor.status = format!("Saved, {}", cranos_shell::files::bytes_text(n as u64));
                             s.desktop.show_toast(
-                                format!("Loaded {target} again, {}", cranos_shell::files::bytes_text(n as u64)),
+                                format!("Saved {} until the restart", target.trim_start_matches("/ram/")),
                                 cpu::now_nanos(),
                             );
                             s.notify();
@@ -6379,11 +6307,11 @@ fn kernel_main(
                             );
                             let mut s = shared.borrow_mut();
                             s.editor.output = format!(
-                                "Atomic reload rejected (prior /ram file kept):\n{}",
+                                "The text has an error, so the saved file did not change:\n{}",
                                 e
                             );
                             s.editor.last_error = e;
-                            s.editor.status = String::from("Reload rejected (prior kept)");
+                            s.editor.status = String::from("Not saved");
                             s.editor.output_ok = false;
                             s.notify();
                         }
@@ -6405,12 +6333,12 @@ fn kernel_main(
                                     .unwrap_or_else(|| format!("{} bytes code", ok.code_bytes));
                                 let mut s = shared.borrow_mut();
                                 s.editor.output = format!(
-                                    "Ring-3 W^X+NX OK\nRAX = {} ({:#x})  |  {}\nElapsed: {} ns",
+                                    "RAX = {} ({:#x})  |  {}\n{} ns",
                                     ok.rax, ok.rax, sc0, ok.elapsed_ns
                                 );
                                 s.editor.output_ok = true;
                                 s.editor.last_error.clear();
-                                s.editor.status = format!("Ring-3 OK ({} ns)", ok.elapsed_ns);
+                                s.editor.status = format!("Finished in {} ns", ok.elapsed_ns);
                                 s.notify();
                             }
                             Err(e) => {
@@ -6419,7 +6347,7 @@ fn kernel_main(
                                 s.editor.output = msg.clone();
                                 s.editor.last_error = msg;
                                 s.editor.output_ok = false;
-                                s.editor.status = String::from("Ring-3 fault/error");
+                                s.editor.status = String::from("Stopped with an error");
                                 s.notify();
                             }
                         }
@@ -6438,7 +6366,7 @@ fn kernel_main(
                                 s.editor.output = msg;
                                 s.editor.output_ok = true;
                                 s.editor.last_error.clear();
-                                s.editor.status = format!("CranScript OK ({} us)", r.elapsed_us);
+                                s.editor.status = format!("Finished in {} us", r.elapsed_us);
                                 s.notify();
                                 if r.drew_canvas {
                                     need_full_repaint = true;
@@ -6450,7 +6378,7 @@ fn kernel_main(
                                 s.editor.output = e.message.clone();
                                 s.editor.last_error = e.message;
                                 s.editor.output_ok = false;
-                                s.editor.status = String::from("CranScript error");
+                                s.editor.status = String::from("Stopped with an error");
                                 s.notify();
                             }
                         }
@@ -6962,6 +6890,7 @@ fn kernel_main(
 
         force_render |= links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
         force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
+        force_render |= disk_space::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

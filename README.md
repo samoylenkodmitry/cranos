@@ -12,7 +12,7 @@ The design borrows the idea of Android's Zygote. CranOS should keep one booted L
 
 The design allows an installed Windows system to supply storage and serve as a prewarmed Windows container. CranOS must never mount the user's installed Arch Linux system as the runtime or enter it with `chroot`. The partition can still store CranOS files in its `cranos` folder. A disk supplies files. A container runs the app.
 
-The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). Windows 11 still boots cold today. An app from an image without a stored container still boots Linux.
+The [container model](docs/architecture.md#the-container-model) describes the lifecycle and [remaining gaps](docs/architecture.md#implementation-gaps). CranOS prepares one Linux snapshot on NVMe for managed apps. The snapshot contains no app disk. A newly installed app can use it on its first launch. The host can release the cached pages under memory pressure. A fast fork still leaves work before the first window appears. Windows 11 still boots cold today.
 
 ```mermaid
 flowchart TB
@@ -21,7 +21,7 @@ flowchart TB
     KERN["CranOS Ring-0 Kernel (cranos-kernel + cranos-runtime)<br/>FramePool 2 MiB · SMP vcpu_pool · AMD SVM/NPT · AMD-Vi IOMMU · NVMe/ext4/NTFS · TCP/TLS 1.3/Wi-Fi"]
 
     subgraph NATIVE["Native Execution"]
-        UI["Cranpose Desktop & Built-in Apps<br/>AI Chat · Files · Kiwix · Models · CranVR · System"]
+        UI["Cranpose Desktop & Built-in Apps<br/>AI Chat · Files · Kiwix · Models · CranVR · System Settings"]
         PROC["Isolated User Processes<br/>Ring-3 W^X+NX · Preemptive Scheduler · Private Storage"]
         LLM["Native GGUF LLM Engine<br/>Bare-Metal GSP-RM 570.144 · sm_75 SASS · DFlash2 · 16c AVX2"]
         VR["Bare-Metal CranVR Host<br/>UDP/Wi-Fi/USB · Virtual Desktop · Stereo Stream"]

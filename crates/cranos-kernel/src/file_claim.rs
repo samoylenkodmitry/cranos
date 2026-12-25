@@ -224,7 +224,9 @@ impl Opening {
         }
         let mut opening = Self { generation, volumes, claims: Vec::new() };
         let mut files = LEASES.lock().files_of_service(generation);
-        files.retain(|(path, ..)| opening.volumes.iter().any(|(vol, _)| path.split('/').nth(1) == Some(vol)));
+        // The service changes nothing on a volume for reading, so a claim there has no use.
+        let needs_claim = |path: &str| opening.volumes.iter().any(|(vol, rw)| *rw && path.split('/').nth(1) == Some(vol));
+        files.retain(|(path, ..)| needs_claim(path));
         // Each request waits for the ones before it.
         let mut deadline = now_ns;
         for (path, bytes, parts) in files {

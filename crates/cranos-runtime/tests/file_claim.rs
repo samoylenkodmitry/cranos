@@ -298,7 +298,15 @@ fn a_late_volume_asks_only_for_its_own_files() {
     // The volume with the file still asks for it.
     let mut again = Opening::new(&mut RPC_BROKER.lock(), generation, true, vec![("vol0".into(), true)], 0);
     assert!(!again.poll(&mut RPC_BROKER.lock()) && is(&[TAKE]) && again.poll(&mut RPC_BROKER.lock()));
-    drop((claim, again));
+    drop(again);
+    unmount(generation);
+
+    // The service changes nothing on a volume for reading. It refuses each claim there.
+    let (generation, mut opening) = start(true, false);
+    assert!(is(&[]) && opening.poll(&mut RPC_BROKER.lock()));
+    opening.finish();
+    assert_eq!(volume(), Some(false));
+    drop(claim);
     unmount(generation);
 }
 

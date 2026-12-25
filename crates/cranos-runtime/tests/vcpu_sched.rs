@@ -1,5 +1,5 @@
 use cranos_runtime::vcpu_sched::{
-    PickDecision, PoolScheduler, VcpuKey, YieldOutcome,
+    InitialVcpuState, PickDecision, PoolScheduler, VcpuKey, YieldOutcome,
 };
 
 #[test]
@@ -465,4 +465,334 @@ fn a_warm_cache_does_not_bring_a_background_guest_forward() {
     pool.yield_vcpu(second, other, YieldOutcome::Preempted);
     pool.yield_vcpu(first, background, YieldOutcome::Preempted);
     assert_eq!(run(&mut pool, first), other);
+}
+
+#[test]
+fn waking_audio_vcpu_jumps_ahead_of_four_cpu_bound_vcpus() {
+    // 1 physical AP shared by 4 CPU-bound vCPUs (burning 2 ms slices) and 1 audio vCPU.
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..4 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    sched
+        .register_vm_with_states(4, &[InitialVcpuState::Halted])
+        .unwrap();
+    let audio = VcpuKey::new(4, 0);
+
+    // Let all 4 CPU-bound vCPUs burn a full 2 ms slice so they sit in the normal queue.
+    let mut now = 0u64;
+    for _ in 0..4 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected cpu-bound vCPU");
+        };
+        assert!(key.slot < 4);
+        now += 2_000;
+        sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+    }
+
+    // Start the next CPU-bound slice (so ap has a warm CPU-bound vCPU in the normal queue too),
+    // then wake the audio vCPU while all 4 CPU-bound vCPUs are active/queued.
+    let PickDecision::Run { key: running, .. } = sched.pick_next(ap, now) else {
+        panic!("expected running cpu-bound vCPU");
+    };
+    assert_eq!(sched.wake_vcpu(4, 0), None);
+    now += 2_000;
+    sched.yield_vcpu(ap, running, YieldOutcome::Preempted);
+
+    // Audio MUST run immediately ahead of all 4 queued CPU-bound vCPUs (even warm ones).
+    let PickDecision::Run { key: picked, .. } = sched.pick_next(ap, now) else {
+        panic!("expected waking audio vCPU");
+    };
+    assert_eq!(picked, audio);
+    now += 80;
+    sched.yield_vcpu(ap, audio, YieldOutcome::Halted { deadline_tsc: Some(now + 5_000) });
+
+    // Exercise periodic 5 ms audio timer wakeups over 250 ms alongside 4 CPU-bound guests:
+    // worst-case wakeup latency stays bounded by 1 single 2 ms slice (<= 2_000 us),
+    // never 4 * 2_000 = 8_000 us.
+    let mut pool = Pool::new(1, &[&[0], &[0], &[0], &[0], &[5_000]]);
+    pool.run(20_000);
+    pool.latest = 0;
+    pool.run(270_000);
+    assert!(
+        pool.latest <= 2_000,
+        "audio timer wakeup waited {} us behind 4 CPU-bound vCPUs",
+        pool.latest
+    );
+}
+
+#[test]
+fn sleep_spamming_guest_cannot_starve_cpu_bound_vcpus() {
+    // Pattern 1: Burn 95% of a 2 ms slice (1_900 us) then HLT briefly (100 us) against 4 CPU-bound vCPUs.
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let spammer = VcpuKey::new(4, 0);
+    let mut now = 0u64;
+    let mut cpu_us = [0u64; 5];
+    for _ in 0..200 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        if key == spammer {
+            now += 1_900;
+            cpu_us[4] += 1_900;
+            sched.yield_vcpu(
+                ap,
+                key,
+                YieldOutcome::Halted {
+                    deadline_tsc: Some(now + 100),
+                },
+            );
+        } else {
+            now += 2_000;
+            cpu_us[key.slot as usize] += 2_000;
+            sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+        }
+    }
+    let total_us: u64 = cpu_us.iter().sum();
+    assert!(
+        cpu_us[4] * 100 <= total_us * 25,
+        "burn-then-halt spammer exceeded fair share: {cpu_us:?}"
+    );
+    for (slot, &us) in cpu_us[..4].iter().enumerate() {
+        assert!(
+            us * 100 >= total_us * 18,
+            "CPU-bound slot {slot} starved by spammer: {cpu_us:?}"
+        );
+    }
+
+    // Pattern 2: Immediate wake_vcpu spam (0 peer turns between halt and wake) against 4 CPU-bound vCPUs.
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let mut now = 0u64;
+    let mut turns = [0u32; 5];
+    for _ in 0..200 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        turns[key.slot as usize] += 1;
+        if key == spammer {
+            now += 50;
+            sched.yield_vcpu(ap, key, YieldOutcome::Halted { deadline_tsc: None });
+            let _ = sched.wake_vcpu(4, 0);
+        } else {
+            now += 2_000;
+            sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+        }
+    }
+    assert!(
+        turns[4] <= 45,
+        "immediate wake spammer took too many dispatches: {turns:?}"
+    );
+    for (slot, &t) in turns[..4].iter().enumerate() {
+        assert!(t >= 38, "CPU-bound slot {slot} starved: {turns:?}");
+    }
+
+    // Pattern 3: Discrete unit-time sleep-spammer (`now += 1` per turn).
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let mut turns = [0u32; 5];
+    for now in 0..200u64 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        turns[key.slot as usize] += 1;
+        if key == spammer {
+            sched.yield_vcpu(
+                ap,
+                key,
+                YieldOutcome::Halted {
+                    deadline_tsc: Some(now + 1),
+                },
+            );
+        } else {
+            sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+        }
+    }
+    assert!(
+        turns[4] <= 45,
+        "unit-time sleep spammer exceeded fair share: {turns:?}"
+    );
+    for (slot, &t) in turns[..4].iter().enumerate() {
+        assert!(t >= 38, "CPU-bound slot {slot} starved: {turns:?}");
+    }
+
+    // Pattern 4: A flood of distinct waking vCPUs cannot starve queued CPU-bound vCPUs past the global boost cap.
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    let cpu_bound = VcpuKey::new(0, 0);
+    for slot in 1..=6 {
+        sched
+            .register_vm_with_states(slot, &[InitialVcpuState::Halted])
+            .unwrap();
+        let _ = sched.wake_vcpu(slot, 0);
+    }
+    let mut saw_cpu_bound_within_cap = false;
+    for now in 0..6u64 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+        if key == cpu_bound {
+            saw_cpu_bound_within_cap = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cpu_bound_within_cap,
+        "queued CPU-bound vCPU waited past global consecutive boost cap"
+    );
+}
+
+#[test]
+fn waking_vcpu_prefers_warm_idle_ap_and_avoids_redundant_migration() {
+    let mut sched = PoolScheduler::new(1024);
+    let ap0 = sched.add_worker(10).unwrap();
+    let ap1 = sched.add_worker(11).unwrap();
+    let ap2 = sched.add_worker(12).unwrap();
+
+    sched.register_vm(0, 1).unwrap(); // busy on ap0
+    sched.register_vm(1, 1).unwrap(); // warm on ap1
+    sched.register_vm(2, 1).unwrap(); // warm on ap2
+    assert!(matches!(sched.pick_next(ap0, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0)));
+    assert!(matches!(sched.pick_next(ap1, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0)));
+    assert!(matches!(sched.pick_next(ap2, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0)));
+
+    // Put vCPUs 1 and 2 to sleep; ap1 holds a timer alarm while ap2 has no alarm.
+    sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Halted { deadline_tsc: Some(10_000) });
+    sched.yield_vcpu(ap2, VcpuKey::new(2, 0), YieldOutcome::Halted { deadline_tsc: None });
+    assert_eq!(sched.pick_next(ap1, 100), PickDecision::Sleep { alarm: Some(10_000) });
+    assert_eq!(sched.pick_next(ap2, 100), PickDecision::Sleep { alarm: None });
+
+    // Back-to-back wakeups target each vCPU's own warm idle AP without colliding on one AP.
+    assert_eq!(sched.wake_vcpu(1, 0), Some(11));
+    assert_eq!(sched.wake_vcpu(2, 0), Some(12));
+
+    // When both boosted vCPUs are runnable and ap1 is still idle, ap2 picks its warm vCPU (2, 0)
+    // and worker_to_wake() wakes ap1 for (1, 0) with zero migrations.
+    let before_migrations = sched.stats().migrations;
+    assert!(matches!(sched.pick_next(ap2, 150), PickDecision::Run { key, .. } if key == VcpuKey::new(2, 0)));
+    assert_eq!(sched.worker_to_wake(), Some(11));
+    assert!(matches!(sched.pick_next(ap1, 155), PickDecision::Run { key, .. } if key == VcpuKey::new(1, 0)));
+    assert_eq!(sched.stats().migrations, before_migrations);
+
+    // If a vCPU whose warm AP is busy wakes while one idle AP holds an alarm and another has none,
+    // prefer the idle AP without an alarm first.
+    sched.register_vm_with_states(3, &[InitialVcpuState::Halted]).unwrap();
+    sched.yield_vcpu(ap1, VcpuKey::new(1, 0), YieldOutcome::Halted { deadline_tsc: Some(20_000) });
+    sched.yield_vcpu(ap2, VcpuKey::new(2, 0), YieldOutcome::Halted { deadline_tsc: None });
+    assert_eq!(sched.pick_next(ap1, 200), PickDecision::Sleep { alarm: Some(20_000) });
+    assert_eq!(sched.pick_next(ap2, 200), PickDecision::Sleep { alarm: None });
+    assert_eq!(sched.wake_vcpu(3, 0), Some(12));
+}
+
+#[test]
+fn equal_cpu_bound_guests_preserve_round_robin_fairness() {
+    for (workers, vms, min_turns, max_turns) in [
+        (1usize, 5usize, 39u32, 41u32),
+        (2, 4, 50, 50),
+        (2, 5, 32, 52),
+    ] {
+        let mut sched = PoolScheduler::new(1024);
+        for apic in 0..workers {
+            sched.add_worker(10 + apic as u32).unwrap();
+        }
+        for slot in 0..vms {
+            sched.register_vm(slot, 1).unwrap();
+        }
+        let mut turns = vec![0u32; vms];
+        let mut running = vec![None; workers];
+        let mut now = 0u64;
+        for step in 0..200usize {
+            let ap = step % workers;
+            if let Some(prev) = running[ap].take() {
+                sched.yield_vcpu(ap, prev, YieldOutcome::Preempted);
+            }
+            let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+                panic!("expected runnable vCPU");
+            };
+            running[ap] = Some(key);
+            turns[key.slot as usize] += 1;
+            now += 2_000;
+        }
+        for (slot, &count) in turns.iter().enumerate() {
+            assert!(
+                (min_turns..=max_turns).contains(&count),
+                "unfair round-robin count on {workers} worker(s) / {vms} VMs for slot {slot}: {turns:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn waking_audio_under_multi_ap_load_and_halt_race_keeps_priority() {
+    // 2 APs serving 6 CPU-bound vCPUs plus a 5 ms periodic audio vCPU:
+    // worst-case timer wakeup latency stays bounded by <= 1 slice (2_000 us).
+    let mut pool = Pool::new(2, &[&[0], &[0], &[0], &[0], &[0], &[0], &[5_000]]);
+    pool.run(20_000);
+    pool.latest = 0;
+    pool.run(270_000);
+    assert!(
+        pool.latest <= 2_000,
+        "multi-AP audio timer waited {} us behind 6 CPU-bound vCPUs",
+        pool.latest
+    );
+
+    // Concurrent wake_vcpu arriving while an audio vCPU is about to execute HLT must keep
+    // wake priority ahead of queued slice-exhausted CPU-bound vCPUs.
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let audio = VcpuKey::new(4, 0);
+    let mut now = 0u64;
+    loop {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        if key == audio {
+            break;
+        }
+        now += 2_000;
+        sched.yield_vcpu(ap, key, YieldOutcome::Preempted);
+    }
+    assert_eq!(sched.wake_vcpu(4, 0), Some(10));
+    now += 60;
+    assert_eq!(
+        sched.yield_vcpu(ap, audio, YieldOutcome::Halted { deadline_tsc: None }),
+        None
+    );
+    let PickDecision::Run { key: next, .. } = sched.pick_next(ap, now) else {
+        panic!("expected raced audio vCPU");
+    };
+    assert_eq!(next, audio);
+}
+
+#[test]
+fn background_guest_waking_from_halt_never_preempts_foreground_guest() {
+    let mut sched = PoolScheduler::new(64);
+    let ap = sched.add_worker(1).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    sched.set_vm_background(0, true);
+    assert!(matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == VcpuKey::new(0, 0)));
+    sched.yield_vcpu(ap, VcpuKey::new(0, 0), YieldOutcome::Halted { deadline_tsc: None });
+
+    sched.register_vm(1, 1).unwrap();
+    assert_eq!(sched.wake_vcpu(0, 0), None);
+    let PickDecision::Run { key, .. } = sched.pick_next(ap, 100) else {
+        panic!("expected foreground vCPU");
+    };
+    assert_eq!(key.slot, 1);
 }

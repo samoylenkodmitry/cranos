@@ -99,6 +99,7 @@ mod llm_worker;
 mod lock_screen;
 mod mem;
 mod memory_check;
+mod memory_pressure_policy;
 mod model_loader;
 mod model_stream;
 mod net;

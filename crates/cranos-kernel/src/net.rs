@@ -5227,6 +5227,24 @@ impl NetStack {
                     );
                 }
             }
+        } else if method == "GET" && path_base == "/memory/pressure/policy" {
+            let body = crate::memory_pressure_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/memory/pressure/selftest" {
+            match crate::memory_pressure_policy::selftest_json() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "GET" && path_base == "/zygote/status" {
             let body = format!("{}\n", crate::zygote_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -3790,6 +3790,9 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/vtx_probe" {
+            let (status, body) = crate::vtx::run_vtx_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/window_probe" {
             match crate::svm::run_window_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

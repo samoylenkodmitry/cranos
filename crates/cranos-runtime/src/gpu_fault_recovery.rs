@@ -1062,6 +1062,14 @@ impl GpuFaultController {
         let cid = client_id.ok_or(FaultRecoveryError::InvalidConfig(
             "per-client fault requires a client_id",
         ))?;
+        let vas_id = self
+            .channels
+            .get(&cid)
+            .ok_or(FaultRecoveryError::UnknownClient(cid))?
+            .vas_id;
+        // Initiate two-phase VAS teardown before mutating channel or strike state so a failed
+        // VAS lookup leaves the controller completely untouched for retry.
+        let ticket = vas_mgr.begin_destroy_vas(vas_id)?;
         let channel = self
             .channels
             .remove(&cid)
@@ -1106,9 +1114,6 @@ impl GpuFaultController {
                 preserve_scanout: true,
             }
         };
-
-        // Initiate two-phase VAS teardown: VRAM and root PDB stay quarantined until TLB flush.
-        let ticket = vas_mgr.begin_destroy_vas(channel.vas_id)?;
 
         self.total_faults = self.total_faults.saturating_add(1);
         self.total_kills = self.total_kills.saturating_add(1);
@@ -1234,14 +1239,15 @@ impl GpuFaultController {
         &mut self,
         vas_mgr: &mut GpuVasManager,
     ) -> Result<DeviceResetReclaim, FaultRecoveryError> {
-        let tickets = core::mem::take(&mut self.pending_device_tickets);
         let mut out = DeviceResetReclaim {
             confirmed_tickets: 0,
             reclaimed_phys_bytes: 0,
             reclaimed_va_bytes: 0,
             reclaimed_pdbs: 0,
         };
-        for ticket in tickets {
+        // Each successful confirmation removes its own ticket; an error leaves the remaining
+        // tickets queued for retry before the device reopens.
+        while let Some(ticket) = self.pending_device_tickets.first().copied() {
             let r = self.confirm_fault_tlb_invalidate(vas_mgr, ticket)?;
             out.confirmed_tickets += 1;
             out.reclaimed_phys_bytes = out

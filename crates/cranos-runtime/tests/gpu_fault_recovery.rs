@@ -741,3 +741,53 @@ fn hundred_cycle_hostile_fault_storm_preserves_four_siblings_with_zero_leaks() {
     assert_eq!(final_vas.pending_tlb_tickets, 0);
     assert_eq!(vas.pdb_pool_available_pages(), Some(pool_pages));
 }
+
+#[test]
+fn reset_retries_all_pending_tickets_after_a_failed_confirmation() {
+    let mut vas = GpuVasManager::new(GpuVasConfig::default())
+        .unwrap()
+        .with_pdb_pool(0x0400_0000, 0x0410_0000)
+        .unwrap();
+    let mut ctrl = GpuFaultController::default();
+
+    for (id, role) in [
+        (1, GpuClientRole::VenusGuest),
+        (2, GpuClientRole::LlmCompute),
+    ] {
+        let client = GpuClientId::new(id).unwrap();
+        let (vid, _) = vas.create_vas_from_pool(client, "retry-client").unwrap();
+        ctrl.register_client(client, vid, role, 1).unwrap();
+    }
+
+    // Per-client fault against an unrelated VAS manager fails without mutating channel or strikes.
+    let mut other = GpuVasManager::new(GpuVasConfig::default()).unwrap();
+    let per_client_fault = GpuFaultKind::Xid13GraphicsException {
+        engine: GpuEngine::Graphics,
+        detail: 1,
+    };
+    assert!(
+        ctrl.handle_fault_begin(&mut other, Some(GpuClientId(1)), per_client_fault, 2)
+            .is_err()
+    );
+    assert!(ctrl.is_client_active(GpuClientId(1)));
+    assert_eq!(ctrl.summary(2).total_faults, 0);
+
+    // Bus-wide Xid 79 drains both clients and queues 2 pending TLB tickets.
+    let loss = GpuFaultKind::Xid79FallenOffBus { detail: 0x00FF };
+    let reset = ctrl.handle_fault_begin(&mut vas, None, loss, 3).unwrap();
+    assert_eq!(reset.pending_tlb_tickets.len(), 2);
+
+    // A failed confirmation against the wrong manager must keep the device lost and leave both
+    // tickets outstanding for retry against the real manager.
+    assert!(ctrl.confirm_device_reset(&mut other).is_err());
+    assert!(ctrl.is_device_lost());
+    assert_eq!(ctrl.summary(4).pending_tlb_reclaims, 2);
+
+    // Retry against the real manager confirms both tickets and reclaims both PDBs with zero leaks.
+    let report = ctrl.confirm_device_reset(&mut vas).unwrap();
+    assert_eq!(report.confirmed_tickets, 2);
+    assert_eq!(report.reclaimed_pdbs, 2);
+    assert_eq!(ctrl.summary(5).pending_tlb_reclaims, 0);
+    assert_eq!(vas.summary().pending_tlb_tickets, 0);
+    assert!(!ctrl.is_device_lost());
+}

@@ -13,9 +13,14 @@ presses the keys for the password, because the lock screen takes no key from the
    Both programs go on, and a new copy lies open again.
 4. The computer starts without a question, and both programs go on. The person sets a password again. The
    open copies go away without a start of a program.
-5. The files with the keys are gone. CranOS tells the person before the notes start new. Their files are
-   there. The memory of the safe stays on the disk.
+5. The files with the keys are gone. CranOS asks before it starts a program without its memory. No answer
+   changes nothing, also after the next start of the computer. Then the person lets the notes start new, and a
+   second question comes before that. Their files are there. The memory of the safe stays on the disk.
 6. The files are back. The safe goes on.
+7. Somebody removed the password with another system. CranOS asks for the password from before. A wrong one
+   changes nothing. With the right one the notes start by themselves, and both programs go on. The person sets
+   another password.
+8. The same again, but the person deletes the memory. No text is on the disk, and both programs start new.
 
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
@@ -30,7 +35,7 @@ import time
 
 import boot_partition
 from cranos_ctl import CranosClient
-from linux_guest import surfaces
+from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_close_copy_boot import build_program_image, same, wait_for
 from test_keep_memory_boot import LIMIT, NOTES, PROGRAMS, SAFE, TEXTS, Session as KeepSession, count_text
@@ -41,7 +46,7 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 NEW_PASSWORD = "tomorrow 2"
 KEY_FILES = "STORE.KEY", "STORE.BAK"
-NO_KEY = "CranOS cannot open the saved memory of Notes. Notes starts new. Its files in the home are there."
+CLOSED = "CranOS cannot open the saved memory of "
 
 
 class Session(KeepSession):
@@ -192,19 +197,70 @@ def password_removed(session, reports):
     session.restart()
 
 
+def question(session, *names, second=False):
+    """Wait for the question about these programs. Return its text."""
+    wait_for("question", lambda: session.desktop.controls(tag="old-memory:title"), 30)
+    title = session.desktop.control(tag="old-memory:title")["label"]
+    begin = "Delete the saved memory of " if second else CLOSED
+    assert title.startswith(begin) and all(name in title for name in names), title
+    assert title.count(" and ") == len(names) - 1, title
+    # The answers come one second later, so a click for something else gives none.
+    time.sleep(1.5)
+    return session.desktop.control(tag="old-memory:text")["label"]
+
+
+def begin_program(session, program):
+    """Click on a program that cannot open its memory."""
+    def asked():
+        wait_for("question", lambda: session.desktop.controls(tag="old-memory:title"), 30)
+
+    start_entry(session.desktop, list(PROGRAMS).index(program), saved=True, wait=asked)
+
+
+def no_program_runs(session, seconds=5):
+    time.sleep(seconds)
+    assert not surfaces(session.desktop.get("/vm/window")), "a program started without its memory"
+
+
 def without_keys(session, reports):
     session.service()
     session.unlock(PASSWORD)
-
-    def told():
-        return any(NO_KEY in c["label"] for c in session.desktop.controls())
-
-    wait_for("message", told, 30)
-    assert not session.desktop.get("/vm/window")["presented"], "the program came before the message"
-    surface, again = session.notes_by_themselves()
+    before = session.on_disk()
+    assert "No password opens this memory" in question(session, "Notes", "Safe")
+    assert not session.desktop.controls(tag="old-memory:password")
+    no_program_runs(session)
     session.desktop.screen("no-key")
+    session.desktop.press(tag="old-memory:later")
+    no_program_runs(session)
+    assert not session.desktop.controls(tag="old-memory:title"), "the question comes again by itself"
+    assert session.on_disk() == before
+    print("PASS a program without its key waits for the person, and the desktop goes on", flush=True)
+    session.restart()
+
+
+def starts_new(session, reports):
+    session.service()
+    session.unlock(PASSWORD)
+    question(session, "Notes", "Safe")
+    session.desktop.press(tag="old-memory:later")
+    before = session.on_disk()
+    begin_program(session, NOTES)
+    question(session, "Notes")
+    session.desktop.press(tag="old-memory:delete")
+    question(session, "Notes", second=True)
+    session.desktop.screen("start-new")
+    session.desktop.press(tag="old-memory:later")
+    no_program_runs(session)
+    assert session.on_disk() == before
+    begin_program(session, NOTES)
+    question(session, "Notes")
+    session.desktop.press(tag="old-memory:delete")
+    question(session, "Notes", second=True)
+    session.desktop.press(tag="old-memory:sure")
+    surface, again = session.notes_by_themselves()
     assert again["run"] != reports[NOTES]["run"], again
-    print("PASS the person reads why the program starts new, before it starts", flush=True)
+    reports[NOTES] = again
+    print("PASS a program starts new only after two answers", flush=True)
     # The files of the program are there: this run found the report of the last one.
     assert session.report(NOTES), "the home is empty"
     session.close(NOTES, surface, LIMIT)
@@ -216,11 +272,75 @@ def without_keys(session, reports):
 
 
 def with_keys(session, reports):
+    """The notes have a new copy with a new key, and the old file does not have it."""
     session.service()
     session.unlock(PASSWORD)
-    _, again = session.start(SAFE)
-    same(again, reports[SAFE])
+    question(session, "Notes")
+    session.desktop.press(tag="old-memory:delete")
+    question(session, "Notes", second=True)
+    session.desktop.press(tag="old-memory:sure")
+    surface, reports[NOTES] = session.notes_by_themselves()
+    session.close(NOTES, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    reports[SAFE] = same(session.use(SAFE), reports[SAFE])
     print("PASS the memory goes on when the files with the keys come back", flush=True)
+    session.restart()
+
+
+def password_from_before(session, reports):
+    session.service()
+    session.desktop.opened()
+    assert "It needs the password that this computer had before" in question(session, "Notes", "Safe")
+    no_program_runs(session)
+    session.desktop.screen("old-password")
+    session.desktop.press(tag="old-memory:password")
+    session.desktop.says("lock:title", "Enter the password from before")
+    session.desktop.shows_only_the_lock()
+    before = session.on_disk()
+    session.desktop.type("guess\n")
+    session.desktop.says("lock:message", "This password opens no saved memory.")
+    assert session.on_disk() == before
+    session.desktop.type(PASSWORD + "\n")
+    session.desktop.opened()
+    surface, again = session.notes_by_themselves()
+    reports[NOTES] = same(again, reports[NOTES])
+    print("PASS the program goes on by itself after the password from before", flush=True)
+    session.close(NOTES, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    reports[SAFE] = same(session.use(SAFE), reports[SAFE])
+    print("PASS the other program goes on too", flush=True)
+    set_password(session.desktop)
+    session.wait_closed()
+    session.expect_texts("after the next password", safe=False, notes=False)
+    session.restart()
+
+
+def deletes_memory(session, reports):
+    session.service()
+    session.desktop.opened()
+    question(session, "Notes", "Safe")
+    session.desktop.press(tag="old-memory:delete")
+    text = question(session, "Notes", "Safe", second=True)
+    assert "Nobody can bring this memory back" in text and "Their files stay" in text, text
+    session.desktop.press(tag="old-memory:sure")
+    surface, again = session.notes_by_themselves()
+    assert again["run"] != reports[NOTES]["run"], again
+    # The files of the program are there: this run found the report of the last one.
+    assert session.report(NOTES), "the home is empty"
+    session.close(NOTES, surface, LIMIT)
+    session.wait_saved(LIMIT)
+    assert session.use(SAFE)["run"] != reports[SAFE]["run"]
+    assert not session.desktop.controls(tag="old-memory:title")
+    print("PASS a deletion takes the memory away, and both programs start new", flush=True)
+    session.restart()
+
+
+def after_the_deletion(session, reports):
+    session.service()
+    session.desktop.opened()
+    session.notes_by_themselves()
+    assert not session.desktop.controls(tag="old-memory:title")
+    print("PASS the question does not come again", flush=True)
 
 
 def main():
@@ -286,9 +406,15 @@ def main():
         boot("password-removed", password_removed)
         boot_partition.rename(image, {name: "X" + name[1:] for name in KEY_FILES})
         boot("without-keys", without_keys)
+        boot("starts-new", starts_new)
         boot_partition.rename(image, {name: "Y" + name[1:] for name in KEY_FILES})
         boot_partition.rename(image, {"X" + name[1:]: name for name in KEY_FILES})
         boot("with-keys", with_keys)
+        boot_partition.rename(image, {"LOCK.KEY": "XOCK.KEY"})
+        boot("password-from-before", password_from_before)
+        boot_partition.rename(image, {"LOCK.KEY": "YOCK.KEY"})
+        boot("deletes-memory", deletes_memory)
+        boot("after-the-deletion", after_the_deletion)
     print("PASS PASSWORD MEMORY")
 
 

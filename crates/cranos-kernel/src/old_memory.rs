@@ -123,7 +123,7 @@ pub fn answer(shared: &Shared, question: Question, answer: Answer) {
 
 /// The height of a text in a field of this width.
 fn height(line: &str, size: f32) -> f32 {
-    let lines = 1.0 + libm::floorf(crate::parts::text_width(line, size) / (WIDTH - 3.0 * space::L));
+    let lines = 1.0 + libm::floorf(cranos_shell::shell::text_width(line, size) / (WIDTH - 3.0 * space::L));
     lines * libm::ceilf(size * 1.4)
 }
 

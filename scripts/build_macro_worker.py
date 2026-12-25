@@ -32,7 +32,7 @@ def prepare(rust, work):
     for rel, digest in SOURCES.items():
         if rust is None:
             raw = subprocess.check_output([
-                "curl", "--fail", "--silent", "--show-error", "--retry", "3", "--max-time", "60",
+                "curl", "--fail", "--silent", "--show-error", "--retry", "7", "--max-time", "60",
                 f"https://raw.githubusercontent.com/rust-lang/rust/{PINNED_COMMIT}/{rel}",
             ])
         else:

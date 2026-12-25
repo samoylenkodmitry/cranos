@@ -385,6 +385,26 @@ static void test_write_cache(int own_times) {
         SAME(in(g_files, "home/movie"), TEXTS[i]);
         assert(strcmp(text, TEXTS[i]) == 0);
     }
+    /* The same at any moment of a read. The program sees a part of one text or an error, but no zeros. */
+    pid_t person = fork();
+    if (person == 0) {
+        for (int i = 0; i < 4000; ++i) write_file(on_disk("/home/movie"), TEXTS[i % 2]);
+        _exit(0);
+    }
+    int reads = 0, stale = 0;
+    for (; waitpid(person, &status, WNOHANG) == 0; ++reads) {
+        fd = open(in(g_files, "home/movie"), O_RDONLY);
+        char text[64] = "";
+        ssize_t len = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+        assert(len >= 0 || errno == ESTALE || errno == EIO);
+        stale += len < 0;
+        assert(strncmp(text, TEXTS[0], strlen(text)) == 0 || strncmp(text, TEXTS[1], strlen(text)) == 0);
+        assert(len < 0 || (size_t)len == strlen(text));
+        assert(fd < 0 || close(fd) == 0);
+    }
+    printf("test_vfs_layers: %d reads of a file that changes, %d got an error\n", reads, stale);
+    assert(status == 0 && reads > 100);
+    SAME(in(g_files, "home/movie"), "short");
     fd = open(in(g_files, "home/movie"), O_WRONLY | O_APPEND);
     put_text(fd, " end");
     assert(close(fd) == 0);

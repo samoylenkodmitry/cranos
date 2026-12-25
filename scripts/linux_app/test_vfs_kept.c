@@ -464,6 +464,16 @@ static void linux_hears_of_changes_by_others(void) {
     put("/home/note", "a longer text");
     next = look(g_home, "note");
 
+    /* The file gets shorter after the open. Linux must not fill it with zeros. */
+    open_node(next);
+    put("/home/note", "cut");
+    struct fuse_read_in all = {.fh = next, .size = 4096};
+    assert(ask(FUSE_READ, next, &all, sizeof(all), NULL, 0) == -ESTALE);
+    put("/home/note", "a longer text");
+    assert(ask(FUSE_READ, next, &all, sizeof(all), NULL, 0) == 0);
+    release(next);
+    next = look(g_home, "note");
+
     /* A late request for the old number changes nothing. Linux gives the number back. */
     assert(set_file(node, FATTR_MTIME, 0, 5) == -ESTALE && write_node(node, "lost") == -ESTALE);
     assert(strcmp(read_node(node), "no file") == 0 && time_of("/home/note") != 5);

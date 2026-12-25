@@ -417,26 +417,12 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/host-tests
           CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
           CARGO_BUILD_FINGERPRINT: content
-          CACHE_RESTORED: ${{ steps.deps.outputs.cache-matched-key != '' }}
         run: |
-          crates=(cranos-runtime cranos-window cranos-shell cranos-boot-info)
-          args=()
-          for crate in "${crates[@]}"; do
-            args+=(-p "$crate")
-          done
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ "$CACHE_RESTORED" == true ]]; then
-              # Keep the dependency profile from main. Only the local crates need a build.
-              for crate in "${crates[@]}"; do
-                args+=(--config "profile.test.package.$crate.opt-level=0")
-              done
-            else
-              export CARGO_PROFILE_TEST_OPT_LEVEL=0
-            fi
-          fi
           # A test of FAT32 folders uses fsck.fat.
           command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
-          cargo +nightly test --locked "${args[@]}"
+          # The snapshot recovery tests save more time at the workspace profile than
+          # a pull request saves by compiling them at opt-level 0.
+          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |

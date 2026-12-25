@@ -1143,6 +1143,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         op: crate::boot_slots::HttpOp,
     },
+    WarmReboot {
+        conn_idx: usize,
+        req: crate::warm_handoff::WarmRebootRequest,
+    },
     DevKernelOp {
         conn_idx: usize,
         caller: cranos_runtime::dev_loop::DevCaller,
@@ -3339,6 +3343,82 @@ impl NetStack {
                 conn_idx,
                 op: crate::boot_slots::HttpOp::ClearB,
             });
+        } else if method == "GET" && path_base == "/boot/warm-handoff/status" {
+            let body = crate::warm_handoff::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/warm-reboot" {
+            let target_str = query_param(path, "target")
+                .or_else(|| crate::tools::extract_json_str(body_part, "target"));
+            let path_param = query_param(path, "path")
+                .or_else(|| crate::tools::extract_json_str(body_part, "path"));
+            let sha_str = query_param(path, "sha256")
+                .or_else(|| crate::tools::extract_json_str(body_part, "sha256"));
+            let dry_run = query_param(path, "dry_run")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || crate::tools::extract_json_bool(body_part, "dry_run") == Some(true);
+            let consume_try = query_param(path, "consume_try")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .or_else(|| crate::tools::extract_json_bool(body_part, "consume_try"))
+                .unwrap_or(true);
+
+            let expected_sha256 = match sha_str {
+                Some(ref s) if !s.trim().is_empty() => {
+                    match cranos_runtime::warm_handoff::parse_sha256_hex(s) {
+                        Some(d) => Some(d),
+                        None => {
+                            self.send_api_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                "{\"ok\":false,\"error\":\"sha256 must be 64 hex characters\"}\n",
+                            );
+                            return;
+                        }
+                    }
+                }
+                _ => None,
+            };
+
+            let target = match target_str.as_deref() {
+                None | Some("") => match path_param {
+                    Some(p) if !p.trim().is_empty() => crate::boot_slots::WarmTarget::Path { path: p },
+                    _ => crate::boot_slots::WarmTarget::Auto,
+                },
+                Some("auto") => crate::boot_slots::WarmTarget::Auto,
+                Some("slot_b") | Some("b") | Some("B") => crate::boot_slots::WarmTarget::SlotB,
+                Some("stable") | Some("Stable") => crate::boot_slots::WarmTarget::Stable,
+                Some("path") => match path_param {
+                    Some(p) if !p.trim().is_empty() => crate::boot_slots::WarmTarget::Path { path: p },
+                    _ => {
+                        self.send_api_http_response(
+                            conn_idx,
+                            "400 Bad Request",
+                            "application/json",
+                            "{\"ok\":false,\"error\":\"target=path requires path parameter\"}\n",
+                        );
+                        return;
+                    }
+                },
+                Some(other) => {
+                    let body = format!(
+                        "{{\"ok\":false,\"error\":\"unknown warm-reboot target '{}' (want auto|slot_b|stable|path)\"}}\n",
+                        json_escape(other)
+                    );
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                    return;
+                }
+            };
+
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::WarmReboot {
+                conn_idx,
+                req: crate::warm_handoff::WarmRebootRequest {
+                    target,
+                    expected_sha256,
+                    dry_run,
+                    consume_try,
+                },
+            });
         } else if method == "GET" && path_base == "/clipboard" {
             let body = crate::clipboard::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5243,7 +5323,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

@@ -154,11 +154,16 @@ impl Lease {
     }
 }
 
-#[derive(Default)]
 pub struct Arena {
     slots: [Option<Lease>; SLOTS],
     generation: u64,
     quarantined: [bool; SLOTS],
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Arena {

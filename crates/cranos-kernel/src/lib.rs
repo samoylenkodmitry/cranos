@@ -6653,6 +6653,10 @@ fn kernel_main(
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
                 UiAction::CloseEnded(panel) => ended_programs::close(panel),
+                UiAction::OpenAgain(panel) if ended_programs::shows_programs(panel) => {
+                    ended_programs::close(panel);
+                    open_containers(&mut ui, &shared);
+                }
                 UiAction::OpenAgain(panel) => {
                     if let Err(why) = ended_programs::open_again(panel) {
                         zygote_bridge::set_notice(why);

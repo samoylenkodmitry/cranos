@@ -39,7 +39,12 @@ pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lea
             let mut reserves = RESERVES.lock();
             let room = (need.start + reserves.held()) as usize;
             match reserves.claim(id, need, memory(own)) {
-                Ok(()) => return Ok(Lease { id, room }),
+                Ok(()) => {
+                    if waits {
+                        crate::ended_programs::forget_refusal();
+                    }
+                    return Ok(Lease { id, room });
+                }
                 Err(missing) => missing,
             }
         };

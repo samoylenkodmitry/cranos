@@ -1,6 +1,6 @@
 use cranos_runtime::user_message::{
     InstallFailure, MAX_TOAST_CHARS, NetFailure, app_ended, app_launch_failure, did_not_start, file_not_saved,
-    file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, network_refresh_failure,
+    file_open_status, gpu_busy_notice, home_closed, install_notice, memory_is_missing, memory_refusal, network_refresh_failure,
     stick_not_opened, windows_vm_failure,
 };
 
@@ -438,6 +438,15 @@ fn a_program_without_memory_does_not_start_and_names_the_missing_size() {
     assert_clean_toast(&near);
     assert!(near.contains("it needs 1 MB more memory"), "{near:?}");
     assert!(memory_is_missing(1 << 30).ends_with("1.0 GB more memory"));
+
+    // The panel has the same words for a new guest and for one more program in a shared guest.
+    for message in [&linux, &did_not_start("Notes", &format!("error: {}", memory_is_missing(62 << 20)))] {
+        let (title, text) = memory_refusal(message).unwrap();
+        assert!(title == "Notes cannot start" || title == "Notes did not start", "{title:?}");
+        assert!(text.starts_with("It needs 62 MB more memory. Close a program"), "{text:?}");
+    }
+    assert_eq!(memory_refusal(&app_launch_failure("Notes", "guest window busy")), None);
+    assert_eq!(memory_refusal("Files: it needs a disk"), None);
 }
 
 #[test]
@@ -491,4 +500,23 @@ fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
         assert!(text.contains(words), "{text:?}");
         assert!(text.ends_with('.'), "the text is too long: {text:?}");
     }
+}
+
+#[test]
+fn each_limit_of_the_open_programs_has_its_reason() {
+    let raws = [
+        "no free guest slot",
+        "all SVM control page slots are busy",
+        "too many programs are open. Close one and try again.",
+    ];
+    for raw in raws {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: too many programs are open. Close another program and retry.", "{raw}");
+    }
+    for raw in ["alloc SVM control pages failed", "insufficient contiguous arena RAM for micro-VM"] {
+        let text = app_launch_failure("Notes", raw);
+        assert_eq!(text, "Notes cannot start: other programs use the memory. Close another program.", "{raw}");
+    }
+    let card = app_launch_failure("Notes", "GPU client limit (8) reached");
+    assert_eq!(card, "Notes cannot start: too many programs use the graphics card. Close one and try again.");
 }

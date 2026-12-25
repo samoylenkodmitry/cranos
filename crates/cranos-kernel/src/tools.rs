@@ -224,6 +224,7 @@ type BuildSlot = crate::build_job::Slot<(String, String)>;
 // Interactive application slots leave space for a compiler and GPU service.
 // Compiler IDs and application instance IDs have independent namespaces.
 pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2 - sticks::OPEN;
+pub const TOO_MANY: &str = "too many programs are open. Close one and try again.";
 struct GuestJobs {
     build: BuildSlot,
     apps: [crate::build_job::Slot<()>; APP_SLOTS],
@@ -253,7 +254,7 @@ fn free_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'
 }
 
 fn empty_slot(jobs: &mut GuestJobs) -> Result<&mut crate::build_job::Slot<()>, &'static str> {
-    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or("too many programs are open. Close one and try again.")
+    jobs.apps.iter_mut().find(|s| !s.busy()).ok_or(TOO_MANY)
 }
 
 /// So many programs can start now.

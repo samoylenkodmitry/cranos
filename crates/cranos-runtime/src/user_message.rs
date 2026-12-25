@@ -40,7 +40,7 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
         format!("{name} cannot start: Windows waits for its sign-in. CranOS can use only a Windows that signs in by itself.")
     } else if lower.contains("windows ended before it was ready") {
         format!("{name} cannot start: Windows ended during its start. CranOS tries it again after the next click.")
-    } else if lower.contains("other programs use the memory") {
+    } else if has_no_memory(&lower) {
         format!("{name} cannot start: other programs use the memory. Close another program.")
     } else if is_windows_already_running(&lower) {
         format!("{name} cannot start: Windows 11 is already running. Close it first.")
@@ -143,6 +143,15 @@ pub fn memory_is_missing(bytes: u64) -> String {
 }
 
 const MEMORY_NEED: &str = "it needs ";
+
+/// The title and the text of the panel for a refusal because of the memory. `message` comes from
+/// [`app_launch_failure`] or [`did_not_start`]. Each other message has no panel.
+pub fn memory_refusal(message: &str) -> Option<(String, String)> {
+    let (title, reason) = message.split_once(": ")?;
+    let size = reason.strip_prefix(MEMORY_NEED)?.split_once(" more memory")?.0;
+    let text = format!("It needs {size} more memory. Close a program that you do not use and start it again.");
+    Some((title.into(), text))
+}
 
 /// The message for a click that starts nothing. `reason` is a plain sentence of the desktop.
 pub fn did_not_start(app_label: &str, reason: &str) -> String {
@@ -502,8 +511,13 @@ fn is_storage_unavailable(lower: &str) -> bool {
         || lower.contains("home write failed")
 }
 
+fn has_no_memory(lower: &str) -> bool {
+    ["other programs use the memory", "control pages failed", "arena ram"].iter().any(|reason| lower.contains(reason))
+}
+
 fn is_slots_busy(lower: &str) -> bool {
     lower.contains("too many programs")
+        || lower.contains("no free guest slot")
         || lower.contains("smp pool slots")
         || lower.contains("control page slots")
         || (lower.contains("already running") && lower.contains("slot"))

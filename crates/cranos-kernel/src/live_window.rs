@@ -3687,10 +3687,11 @@ impl Lease {
         } = spec;
         let mut slots = windows();
         let is_multi = app.is_some() || shared_title.is_some();
-        if (!hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi))
-            || slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS
-        {
+        if !hidden && slots.items.iter().any(|w| !w.is_app_window() || !is_multi) {
             return Err("guest window busy");
+        }
+        if slots.items.len() + slots.hidden.len() >= crate::tools::APP_SLOTS {
+            return Err(crate::tools::TOO_MANY);
         }
         if saved
             && let Some(candidate) = app

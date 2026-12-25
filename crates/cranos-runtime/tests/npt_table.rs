@@ -10,6 +10,7 @@ extern crate alloc;
 mod npt;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,6 +30,11 @@ const CLIENT: ClientGrant = ClientGrant {
 
 static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 static FAIL_4K_ZEROED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Pages of a table that this thread gave back.
+    static FREED_4K: Cell<usize> = const { Cell::new(0) };
+}
 
 struct PageFaultInjector;
 
@@ -51,6 +57,9 @@ unsafe impl GlobalAlloc for PageFaultInjector {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.align() == 4096 && layout.size() == 4096 {
+            FREED_4K.set(FREED_4K.get() + 1);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -239,6 +248,26 @@ fn mixed_unmap_and_remap_preallocates_pruned_paths_before_first_flush() {
     res.unwrap();
     assert_eq!(npt.table_page_count(), count_before);
     assert_eq!(flushes, 2);
+}
+
+#[test]
+fn a_page_of_the_table_stays_until_each_processor_left_it() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+    let gpa = 1u64 << 39;
+    let whole = NptSpan { page_size: NptPageSize::Page2M, ..leaf_4k(gpa, SVC_RAM_HPA) };
+    let mut change = |map_spans: Vec<NptSpan>, unmap_guest_ranges, freed_after| {
+        let before = FREED_4K.get();
+        npt.apply_diff(&NptDiff { map_spans, unmap_guest_ranges }, || assert_eq!(FREED_4K.get(), before)).unwrap();
+        assert_eq!(FREED_4K.get() - before, freed_after);
+    };
+    change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
+    // The last entry of three tables leaves with this range.
+    change(vec![], vec![gpa..gpa + PAGE_4K], 3);
+    change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
+    change(vec![], vec![gpa..gpa + PAGE_2M], 3);
+    change(vec![whole], vec![], 0);
+    change(vec![], vec![gpa..gpa + PAGE_2M], 2);
 }
 
 #[test]
@@ -606,13 +635,20 @@ fn cow_snapshot_host_dma_write_privatizes_chunk_without_mutating_shared_frame() 
     // Host DMA write touching chunk 1 (shared CoW) + chunk 2 (unmapped demand) must privatize
     // chunk 1, demand-zero chunk 2, flush TLB, and leave immutable `snap_hpa1` untouched!
     let mut flushes = 0usize;
+    let root_pa = npt.root_pa();
     npt.ensure_ram_range_writable_with(
         PAGE_2M + (FRAME_2M as u64) - 64,
         128,
         || pool.alloc_sparse_frame(clone_vm, 0),
-        || flushes += 1,
+        || {
+            flushes += 1;
+            // Another processor can still use the shared page, so the private one has no entry yet.
+            assert_eq!(walk_npt_gpa(root_pa, PAGE_2M), None);
+            assert_eq!(walk_npt_gpa(root_pa, 0), Some(snap_hpa0));
+        },
     )
     .unwrap();
+    assert_eq!(walk_npt_gpa(root_pa, PAGE_2M), mem.chunk_hpa(1));
     assert_eq!(flushes, 1);
     assert!(npt.is_cow_gpa(0));
     assert!(!npt.is_cow_gpa(PAGE_2M));

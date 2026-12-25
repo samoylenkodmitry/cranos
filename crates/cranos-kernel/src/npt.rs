@@ -4,7 +4,9 @@
 //! map guest RAM (2 MiB WB leaves), PCIe passthrough BARs (2 MiB/4 KiB WC/UC/RO leaves with
 //! 4 KiB MSI-X trap holes), and future host-visible Venus blobs while guaranteeing:
 //! - Guest RAM `[0, ram_end)` is immutable after construction (no BAR or blob diff can clobber it).
-//! - Unmaps execute and issue a full fence + TLB flush callback before any replacement mapping.
+//! - Unmaps execute and issue a full fence + TLB flush callback before any replacement mapping. When a
+//!   `flush_tlb` callback returns, no processor of the guest uses an entry that left the table, see
+//!   [`cranos_runtime::page_change`].
 //! - Dynamically allocated PDPT/PD/PT pages live in CranOS's identity-mapped 4 KiB slab and are
 //!   reclaimed automatically on [`Drop`] once `VMRUN` has exited.
 
@@ -21,6 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
+use cranos_runtime::page_change;
 use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 
 const NPT_PRESENT: u64 = 1 << 0;
@@ -176,6 +179,8 @@ fn copy_page(table: &GuestMemTable, piece: usize, page: usize, to: u64) -> Resul
 pub struct NptTable {
     pml4: Box<NptPage>,
     pages: BTreeMap<u64, Box<NptPage>>,
+    /// Pages that left the table. A processor can read them until the next `flush_tlb` returns.
+    old_pages: Vec<Box<NptPage>>,
     ram: GuestRamLayout,
     mem_table: Arc<GuestMemTable>,
     demand: Option<Arc<DemandRamBitmap>>,
@@ -228,6 +233,7 @@ impl NptTable {
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
+            old_pages: Vec::new(),
             ram,
             mem_table,
             demand,
@@ -291,6 +297,7 @@ impl NptTable {
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
+            old_pages: Vec::new(),
             ram,
             mem_table,
             demand: Some(demand),
@@ -365,6 +372,7 @@ impl NptTable {
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
+            old_pages: Vec::new(),
             ram,
             mem_table,
             demand,
@@ -664,18 +672,24 @@ impl NptTable {
         if !dst_hpa.is_multiple_of(PAGE_2M) {
             return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
         }
-        let chunk_gpa = gpa & !(PAGE_2M - 1);
         let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-        let mut pool = Vec::new();
-        self.install_2m_leaf(chunk_gpa, rw_entry, &mut pool)?;
-        self.mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
+        let pd_pa = self.ensure_pd_pa(gpa, &mut Vec::new())?;
+        let table = self.mem_table.clone();
+        let entry = &mut self.page_mut(pd_pa)?[((gpa >> 21) & 0x1FF) as usize];
+        // SAFETY: the entry stays where it is during the call. The processors of the guest read it.
+        let old = page_change::replace(unsafe { AtomicU64::from_ptr(entry) }, rw_entry, || {
+            flush_tlb();
+            table.set_chunk_hpa(chunk_idx, dst_hpa);
+        });
+        if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
+            self.pages.remove(&(old & NPT_ADDR_MASK));
+        }
         // Publish copied bytes, GuestMemTable HPA, and writable leaf before clearing CoW bit.
         fence(Ordering::SeqCst);
         if let Some(ref cbm) = self.cow_shared {
             cbm.clear_chunk_mapped(chunk_idx);
         }
         fence(Ordering::SeqCst);
-        flush_tlb();
         self.cow_faults = self.cow_faults.saturating_add(1);
         Ok(true)
     }
@@ -786,8 +800,10 @@ impl NptTable {
         let chunk_gpa = gpa & !(PAGE_2M - 1);
         let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
         let mut pool = Vec::new();
-        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
+        self.ensure_pd_pa(chunk_gpa, &mut pool)?;
+        // The guest can use the piece as soon as it has an entry. The devices of CranOS then need the place.
         self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
+        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
         fence(Ordering::SeqCst);
         if let Some(ref bitmap) = self.demand {
             bitmap.mark_chunk_mapped(chunk_idx);
@@ -980,6 +996,7 @@ impl NptTable {
             }
             fence(Ordering::SeqCst);
             flush_tlb();
+            self.old_pages.clear();
         }
 
         if !diff.map_spans.is_empty() {
@@ -988,6 +1005,7 @@ impl NptTable {
             }
             fence(Ordering::SeqCst);
             flush_tlb();
+            self.old_pages.clear();
         }
 
         Ok(())
@@ -1127,6 +1145,11 @@ impl NptTable {
         Ok(pa)
     }
 
+    /// The page left the table.
+    fn take_out(&mut self, pa: u64) {
+        self.old_pages.extend(self.pages.remove(&pa));
+    }
+
     fn page_mut(&mut self, pa: u64) -> Result<&mut [u64; 512], String> {
         self.pages
             .get_mut(&pa)
@@ -1235,8 +1258,7 @@ impl NptTable {
         let old = self.page_mut(pd_pa)?[i2];
         self.page_mut(pd_pa)?[i2] = leaf_entry;
         if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
-            let old_pt_pa = old & NPT_ADDR_MASK;
-            self.pages.remove(&old_pt_pa);
+            self.take_out(old & NPT_ADDR_MASK);
         }
         Ok(())
     }
@@ -1293,8 +1315,7 @@ impl NptTable {
             if cur.is_multiple_of(PAGE_2M) && rem >= PAGE_2M {
                 self.page_mut(pd_pa)?[i2] = 0;
                 if (pde & NPT_PS_HUGE) == 0 {
-                    let old_pt_pa = pde & NPT_ADDR_MASK;
-                    self.pages.remove(&old_pt_pa);
+                    self.take_out(pde & NPT_ADDR_MASK);
                 }
                 self.prune_empty_ancestors(cur);
                 cur += PAGE_2M;
@@ -1312,7 +1333,7 @@ impl NptTable {
             }
             if pt.iter().all(|&e| (e & NPT_PRESENT) == 0) {
                 self.page_mut(pd_pa)?[i2] = 0;
-                self.pages.remove(&pt_pa);
+                self.take_out(pt_pa);
                 self.prune_empty_ancestors(page_gpa);
             }
         }
@@ -1355,14 +1376,14 @@ impl NptTable {
         if let Some(pdpt) = self.pages.get_mut(&pdpt_pa) {
             pdpt.0[i3] = 0;
         }
-        self.pages.remove(&pd_pa);
+        self.take_out(pd_pa);
         let pdpt_empty = self
             .pages
             .get(&pdpt_pa)
             .is_some_and(|pdpt| pdpt.0.iter().all(|&e| (e & NPT_PRESENT) == 0));
         if pdpt_empty {
             self.pml4.0[i4] = 0;
-            self.pages.remove(&pdpt_pa);
+            self.take_out(pdpt_pa);
         }
     }
 }

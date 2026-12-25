@@ -87,13 +87,6 @@ pub(in crate::svm_uefi) fn waits_for_key() -> bool {
     !store_key::is_settled() && crate::vm_snapshot_store::may_have_slot(WINDOWS)
 }
 
-/// The disk lost the copy, because its key is gone. The copy in the RAM goes there again with the new key.
-pub(super) fn save_again() {
-    if let Some(copy) = current() {
-        copy.saved.store(false, Ordering::Relaxed);
-    }
-}
-
 /// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
     let Some(copy) = current().filter(|copy| copy.quiet) else { return };
@@ -120,7 +113,8 @@ pub(in crate::svm_uefi) fn save() {
     }
 }
 
-/// The store has more room now. The memory of closed programs can have pushed the copy out before.
+/// The disk does not have the copy any more, and the copy in the RAM can go there again. The memory of closed
+/// programs pushed it out and the store has more room now, or CranOS removed it together with its old key.
 pub(in crate::svm_uefi) fn save_again() {
     if let Some(copy) = current().filter(|_| !is_saving() && !save::is_saved(WINDOWS)) {
         copy.saved.store(false, Ordering::Relaxed);

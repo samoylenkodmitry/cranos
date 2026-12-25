@@ -48,6 +48,8 @@ use wgpu::custom::{
 
 #[path = "wgpu_naga_hash.rs"]
 mod naga_hash;
+#[path = "wgpu_wgsl.rs"]
+mod wgsl_compiler;
 
 use crate::gpu_hal;
 use crate::nvgpu_3d::{
@@ -64,6 +66,11 @@ use cranos_runtime::shader_handles::{
     SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, wgsl_source_hash,
 };
 pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
+use cranos_runtime::wgsl_pipeline::{
+    ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError, bind_session_shader,
+    json_escape, parse_compile_wgsl_http_input, resolve_target_sm, validate_entry_identifier,
+    validate_spirv_binary, validate_wgsl_request,
+};
 
 #[derive(Debug, Default)]
 struct Stats {
@@ -370,33 +377,209 @@ pub fn load_shader_pack_from_path(path: &str) -> Result<usize, String> {
     load_shader_pack(&bytes).map_err(String::from)
 }
 
-fn validate_compile_request(
+/// Result metadata from compiling live WGSL source via SPIR-V and Mesa NAK into a
+/// surface-scoped `ShaderPackScope::Session` archive and opaque handle.
+#[derive(Clone, Debug)]
+pub struct CompiledWgslSessionShader {
+    pub pack_id: u64,
+    pub surface_id: u64,
+    pub sm: u32,
+    pub wgsl_hash: u64,
+    pub naga_hash: u64,
+    pub compiler_id: u64,
+    pub spirv_bytes: usize,
+    pub crnv_bytes: usize,
+    pub stage: ShaderStage,
+    pub entry: String,
+    pub policy: ShaderCompilePolicy,
+}
+
+fn run_nak_builder_guest(
+    target_sm: u32,
+    stage: ShaderStage,
+    entry: &str,
+    spirv: &[u8],
+) -> Result<Vec<u8>, WgslPipelineError> {
+    let stage_arg = stage.nak_arg();
+    let script = format!(
+        "#!/usr/bin/bash\nset -euo pipefail\nmkdir -p /work/out\nexec cranos-nak-compile --sm {target_sm} --stage {stage_arg} --entry {entry} --crnv /work/out/stage.crnv /work/stage.spv\n"
+    );
+    let files = [(".cmd.sh", script.as_bytes()), ("stage.spv", spirv)];
+    let output = crate::build_service::run_workspace_sync(
+        crate::build_service::WorkspaceRequest::with_defaults(
+            cranos_runtime::builder::BuildBackend::LinuxGuest,
+            &files,
+        ),
+    )
+    .map_err(WgslPipelineError::BuilderCompilationFailed)?;
+    let crnv = cranos_runtime::builder::select_named_output(&output.out_files, "stage.crnv")
+        .map_err(|_| {
+            WgslPipelineError::BuilderCompilationFailed(String::from(
+                "builder guest did not emit stage.crnv",
+            ))
+        })?;
+    let parsed = nvgpu_3d::parse_crnv(crnv).ok_or_else(|| {
+        WgslPipelineError::BuilderCompilationFailed(String::from(
+            "builder guest emitted malformed CRNV binary",
+        ))
+    })?;
+    if parsed.sm != target_sm {
+        return Err(WgslPipelineError::BuilderCompilationFailed(format!(
+            "builder guest emitted SM {} instead of requested SM {target_sm}",
+            parsed.sm
+        )));
+    }
+    Ok(crnv.to_vec())
+}
+
+fn bind_crnv_session_stage(
+    owner: SurfaceId,
+    wgsl_hash: u64,
+    naga_hash: Option<u64>,
+    stage: ShaderStage,
+    entry: &str,
+    target_sm: u32,
+    policy: ShaderCompilePolicy,
+    crnv: &[u8],
+) -> Result<(u64, u64), WgslPipelineError> {
+    let parsed = nvgpu_3d::parse_crnv(crnv)
+        .ok_or(WgslPipelineError::Registry(ShaderRegistryError::InvalidCrnvBlob))?;
+    let uploaded = if nvgpu_exec::is_compute_ready() {
+        upload_crnv_blob_parsed(&parsed)
+    } else {
+        None
+    };
+    let mut stage_slot = Some(uploaded);
+    let validated = cranos_runtime::wgsl_pipeline::ValidatedWgslRequest {
+        owner,
+        source: "",
+        wgsl_hash,
+        stage,
+        entry,
+        target_sm,
+        policy,
+    };
+    let bind_res = with_shader_registry(|reg| {
+        bind_session_shader(reg, &validated, naga_hash, crnv, |_| {
+            Ok::<Option<UploadedStage>, WgslPipelineError>(stage_slot.take().flatten())
+        })
+    });
+    if let Some(Some(unused_stage)) = stage_slot {
+        reclaim_uploaded_stages(vec![(
+            ShaderHandleAttribution {
+                scope: ShaderPackScope::Session,
+                owner_surface: SurfaceScope::Surface(owner),
+                compiler_id: expected_compiler_id(),
+                source_kind: ShaderSourceKind::Wgsl,
+                source_hash: wgsl_hash,
+                overrides_hash: 0,
+                entry_hash: nvgpu_3d::fnv1a64(entry.as_bytes()),
+                target_sm,
+                pack_id: None,
+                origin: TrustedShaderOrigin::TrustedBuilderCompiler,
+            },
+            Some(unused_stage),
+        )]);
+    }
+    let (binding, reclaimed) = match bind_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return Err(err),
+        Err(msg) => return Err(WgslPipelineError::BuilderCompilationFailed(String::from(msg))),
+    };
+    reclaim_uploaded_stages(reclaimed);
+    Ok((binding.pack_id.raw(), binding.compiler_id))
+}
+
+/// Validates WGSL source and lowers it to verified SPIR-V 1.3 bytes via in-kernel `naga`.
+#[allow(dead_code)]
+pub fn wgsl_to_spirv(
+    source: &str,
+    stage: &str,
+    entry: &str,
+    policy: ShaderCompilePolicy,
+) -> Result<(Vec<u8>, u64), WgslPipelineError> {
+    let parsed_stage = ShaderStage::parse(stage)?;
+    let lowered = wgsl_compiler::compile_wgsl_to_spirv(source, parsed_stage, entry, policy)?;
+    Ok((lowered.spirv, lowered.naga_hash))
+}
+
+/// Compiles live WGSL shader source through in-kernel `naga` validation/policy checking,
+/// lowers it to SPIR-V 1.3, compiles SPIR-V inside the ephemeral Linux SVM builder guest via
+/// `cranos-nak-compile`, stamps `expected_compiler_id()`, and binds the resulting `CRNP` v2 pack
+/// and opaque handle exclusively to `surface_id`.
+pub fn compile_wgsl_in_builder_guest(
+    surface_id: u64,
+    source: &str,
     stage: &str,
     entry: &str,
     requested_sm: Option<u32>,
-) -> Result<u32, String> {
-    if !matches!(stage, "vs" | "fs" | "cs") {
-        return Err(String::from("stage must be one of vs, fs, cs"));
-    }
-    if entry.is_empty()
-        || entry.len() > 128
-        || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(String::from("entry must be a non-empty ASCII identifier"));
-    }
+    policy: ShaderCompilePolicy,
+) -> Result<CompiledWgslSessionShader, WgslPipelineError> {
     let active_sm = crate::gpu_hal::active_nvidia_sm();
-    let target_sm = requested_sm.or(active_sm).unwrap_or(75);
-    if !nvgpu_3d::is_supported_sm(target_sm) {
-        return Err(format!("unsupported SM target {target_sm}"));
-    }
-    if let Some(gpu_sm) = active_sm
-        && target_sm != gpu_sm
-    {
-        return Err(format!(
-            "requested SM {target_sm} does not match active GPU SM {gpu_sm}"
-        ));
-    }
-    Ok(target_sm)
+    let req = validate_wgsl_request(
+        WgslCompileRequest {
+            surface_id,
+            source,
+            stage,
+            entry,
+            requested_sm,
+            policy,
+        },
+        active_sm,
+    )?;
+    let lowering = wgsl_compiler::compile_wgsl_to_spirv(req.source, req.stage, req.entry, req.policy)?;
+    let crnv = run_nak_builder_guest(req.target_sm, req.stage, req.entry, &lowering.spirv)?;
+    let (pack_id, compiler_id) = bind_crnv_session_stage(
+        req.owner,
+        req.wgsl_hash,
+        Some(lowering.naga_hash),
+        req.stage,
+        req.entry,
+        req.target_sm,
+        req.policy,
+        &crnv,
+    )?;
+    Ok(CompiledWgslSessionShader {
+        pack_id,
+        surface_id: req.owner.get(),
+        sm: req.target_sm,
+        wgsl_hash: req.wgsl_hash,
+        naga_hash: lowering.naga_hash,
+        compiler_id,
+        spirv_bytes: lowering.spirv.len(),
+        crnv_bytes: crnv.len(),
+        stage: req.stage,
+        entry: String::from(req.entry),
+        policy: req.policy,
+    })
+}
+
+/// Parses and executes a `POST /gpu/compile_wgsl` HTTP request, formatting the HTTP 200 JSON body
+/// or returning a fail-closed [`WgslPipelineError`] for HTTP 422 JSON error serialization.
+pub fn compile_wgsl_http_request(path_or_query: &str, body: &str) -> Result<String, WgslPipelineError> {
+    let input = parse_compile_wgsl_http_input(path_or_query, body)?;
+    let compiled = compile_wgsl_in_builder_guest(
+        input.surface_id,
+        &input.wgsl,
+        &input.stage,
+        &input.entry,
+        input.sm,
+        input.policy,
+    )?;
+    Ok(format!(
+        "{{\"ok\":true,\"pack_id\":{},\"surface_id\":{},\"handle_bound\":true,\"sm\":{},\"stage\":\"{}\",\"entry\":\"{}\",\"policy\":\"{}\",\"wgsl_hash\":\"{:#018x}\",\"naga_hash\":\"{:#018x}\",\"compiler_id\":\"{:#018x}\",\"spirv_bytes\":{},\"crnv_bytes\":{}}}\n",
+        compiled.pack_id,
+        compiled.surface_id,
+        compiled.sm,
+        compiled.stage.nak_arg(),
+        json_escape(&compiled.entry),
+        compiled.policy.as_str(),
+        compiled.wgsl_hash,
+        compiled.naga_hash,
+        compiled.compiler_id,
+        compiled.spirv_bytes,
+        compiled.crnv_bytes,
+    ))
 }
 
 /// Compiles one SPIR-V shader binary inside an ephemeral Linux SVM guest via
@@ -411,47 +594,28 @@ pub fn compile_spirv_in_builder_guest(
     requested_sm: Option<u32>,
     spirv: &[u8],
 ) -> Result<(u64, u32, usize), String> {
-    const SPIRV_MAGIC: u32 = 0x0723_0203;
     let owner = SurfaceId::new(surface_id)
         .ok_or_else(|| String::from("session shader compilation requires a non-zero surface_id"))?;
-    let target_sm = validate_compile_request(stage, entry, requested_sm)?;
-    if spirv.len() < 20 || spirv.len() % 4 != 0 {
-        return Err(String::from("invalid SPIR-V byte length"));
-    }
-    let magic = u32::from_le_bytes([spirv[0], spirv[1], spirv[2], spirv[3]]);
-    if magic != SPIRV_MAGIC {
-        return Err(String::from("invalid SPIR-V magic header"));
-    }
-    let script = format!(
-        "#!/usr/bin/bash\nset -euo pipefail\nmkdir -p /work/out\nexec cranos-nak-compile --sm {target_sm} --stage {stage} --entry {entry} --crnv /work/out/stage.crnv /work/stage.spv\n"
-    );
-    let files = [(".cmd.sh", script.as_bytes()), ("stage.spv", spirv)];
-    let output = crate::build_service::run_workspace_sync(
-        crate::build_service::WorkspaceRequest::with_defaults(
-            cranos_runtime::builder::BuildBackend::LinuxGuest,
-            &files,
-        ),
-    )?;
-    let crnv = cranos_runtime::builder::select_named_output(&output.out_files, "stage.crnv")
-        .map_err(|_| String::from("builder guest did not emit stage.crnv"))?;
-    let parsed = nvgpu_3d::parse_crnv(crnv)
-        .ok_or_else(|| String::from("builder guest emitted malformed CRNV binary"))?;
-    if parsed.sm != target_sm {
-        return Err(format!(
-            "builder guest emitted SM {} instead of requested SM {target_sm}",
-            parsed.sm
-        ));
-    }
-    let stage_key = nvgpu_3d::CrnpStageKey {
-        source_hash: wgsl_hash,
-        overrides_hash: 0,
-        entry_hash: nvgpu_3d::fnv1a64(entry.as_bytes()),
-    };
-    let compiler_id = expected_compiler_id();
-    let pack = nvgpu_3d::encode_crnp_v2_pack(target_sm, compiler_id, &[(stage_key, crnv)]);
-    let (pack_id, _) =
-        register_shader_pack_for_surface(ShaderPackScope::Session, owner.get(), &pack)?;
-    Ok((pack_id.raw(), target_sm, crnv.len()))
+    let parsed_stage = ShaderStage::parse(stage).map_err(|e| format!("{e}"))?;
+    validate_entry_identifier(entry).map_err(|e| format!("{e}"))?;
+    let target_sm = resolve_target_sm(requested_sm, crate::gpu_hal::active_nvidia_sm())
+        .map_err(|e| format!("{e}"))?;
+    validate_spirv_binary(spirv, None, None, ShaderCompilePolicy::Standard)
+        .map_err(|e| format!("{e}"))?;
+    let crnv = run_nak_builder_guest(target_sm, parsed_stage, entry, spirv)
+        .map_err(|e| format!("{e}"))?;
+    let (pack_id, _) = bind_crnv_session_stage(
+        owner,
+        wgsl_hash,
+        None,
+        parsed_stage,
+        entry,
+        target_sm,
+        ShaderCompilePolicy::Standard,
+        &crnv,
+    )
+    .map_err(|e| format!("{e}"))?;
+    Ok((pack_id, target_sm, crnv.len()))
 }
 
 /// Reads a SPIR-V shader file from ext4 or ESP and compiles it for `surface_id` in the
@@ -467,7 +631,10 @@ pub fn compile_spirv_from_path(
     if SurfaceId::new(surface_id).is_none() {
         return Err(String::from("session shader compilation requires a non-zero surface_id"));
     }
-    let target_sm = validate_compile_request(stage, entry, requested_sm)?;
+    ShaderStage::parse(stage).map_err(|e| format!("{e}"))?;
+    validate_entry_identifier(entry).map_err(|e| format!("{e}"))?;
+    let target_sm = resolve_target_sm(requested_sm, crate::gpu_hal::active_nvidia_sm())
+        .map_err(|e| format!("{e}"))?;
     let spirv = read_volume_or_esp(path, MAX_SHADER_PACK_BYTES)?;
     compile_spirv_in_builder_guest(surface_id, wgsl_hash, stage, entry, Some(target_sm), &spirv)
 }

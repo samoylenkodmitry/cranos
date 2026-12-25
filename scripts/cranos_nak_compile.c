@@ -310,6 +310,34 @@ write_rust(const char *path, const char *prefix, const struct nak_shader_bin *bi
    return fclose(f) == 0;
 }
 
+static uint64_t
+fnv1a64_step(uint64_t h, const uint8_t *data, size_t len)
+{
+   for (size_t i = 0; i < len; i++) {
+      h ^= (uint64_t)data[i];
+      h *= 0x00000100000001B3ull;
+   }
+   return h;
+}
+
+static uint64_t
+compute_compiler_id(void)
+{
+   uint64_t h = 0xCBF29CE484222325ull;
+   FILE *f = fopen("/proc/self/exe", "rb");
+   if (f) {
+      uint8_t buf[4096];
+      size_t n;
+      while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+         h = fnv1a64_step(h, buf, n);
+      fclose(f);
+      return h ? h : 1ull;
+   }
+   static const char fallback[] = "cranos-nak-compile-v1";
+   h = fnv1a64_step(h, (const uint8_t *)fallback, sizeof(fallback) - 1);
+   return h ? h : 1ull;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -322,17 +350,20 @@ main(int argc, char **argv)
    const char *rust_prefix = "SHADER";
    bool dump_asm = false;
    bool print_nir = false;
+   bool print_compiler_id = false;
+   const uint64_t compiler_id = compute_compiler_id();
 
    static const struct option opts[] = {
-      { "sm",        required_argument, 0, 'm' },
-      { "stage",     required_argument, 0, 's' },
-      { "entry",     required_argument, 0, 'e' },
-      { "out",       required_argument, 0, 'o' },
-      { "crnv",      required_argument, 0, 'c' },
-      { "rust",      required_argument, 0, 'r' },
-      { "name",      required_argument, 0, 'n' },
-      { "asm",       no_argument,       0, 'a' },
-      { "nir",       no_argument,       0, 'i' },
+      { "sm",                required_argument, 0, 'm' },
+      { "stage",             required_argument, 0, 's' },
+      { "entry",             required_argument, 0, 'e' },
+      { "out",               required_argument, 0, 'o' },
+      { "crnv",              required_argument, 0, 'c' },
+      { "rust",              required_argument, 0, 'r' },
+      { "name",              required_argument, 0, 'n' },
+      { "asm",               no_argument,       0, 'a' },
+      { "nir",               no_argument,       0, 'i' },
+      { "print-compiler-id", no_argument,       0, 256 },
       { 0, 0, 0, 0 },
    };
 
@@ -357,10 +388,16 @@ main(int argc, char **argv)
       case 'n': rust_prefix = optarg; break;
       case 'a': dump_asm = true; break;
       case 'i': print_nir = true; break;
+      case 256: print_compiler_id = true; break;
       default:
-         fprintf(stderr, "usage: %s --stage vs|fs|cs [--sm 75] [--entry main] [--out file.bin] [--crnv file.crnv] [--rust file.rs --name PREFIX] [--asm] [--nir] input.spv\n", argv[0]);
+         fprintf(stderr, "usage: %s --stage vs|fs|cs [--sm 75] [--entry main] [--out file.bin] [--crnv file.crnv] [--rust file.rs --name PREFIX] [--asm] [--nir] [--print-compiler-id] input.spv\n", argv[0]);
          return 2;
       }
+   }
+
+   if (print_compiler_id) {
+      printf("0x%016llx\n", (unsigned long long)compiler_id);
+      return 0;
    }
 
    if (optind >= argc || !stage_str) {
@@ -563,12 +600,12 @@ main(int argc, char **argv)
          return 1;
    }
 
-   printf("{\"ok\":true,\"sm\":%u,\"cls_eng3d\":\"0x%04x\",\"stage\":\"%s\",\"entry\":\"%s\","
+   printf("{\"ok\":true,\"sm\":%u,\"cls_eng3d\":\"0x%04x\",\"compiler_id\":\"0x%016llx\",\"stage\":\"%s\",\"entry\":\"%s\","
           "\"hdr_bytes\":%u,\"code_bytes\":%u,\"const_bytes\":%u,"
           "\"num_gprs\":%u,\"slm_size\":%u,\"crs_size\":%u,"
           "\"num_instrs\":%u,\"num_static_cycles\":%llu,"
           "\"spills_mem\":%u,\"fills_mem\":%u}\n",
-          bin->info.sm, dev.cls_eng3d, stage_name(stage), entry,
+          bin->info.sm, dev.cls_eng3d, (unsigned long long)compiler_id, stage_name(stage), entry,
           hdr_bytes, bin->code_size, nir->constant_data_size,
           bin->info.num_gprs, bin->info.slm_size, bin->info.crs_size,
           bin->info.num_instrs, (unsigned long long)bin->info.num_static_cycles,

@@ -13,7 +13,7 @@ venus-output = []
 # Embed Cranpose's full `desktop-demo` library crate over `PixelsRenderer` + HDA + TLS 1.3.
 desktop-demo = ["dep:desktop-app", "dep:cranpose-audio"]
 # Activate Cranpose's `wgpu::custom` external GPU backend dispatch traits without Vulkan.
-wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose-ui-graphics", "dep:wgpu"]
+wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose-ui-graphics", "dep:naga", "dep:wgpu"]
 
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
@@ -39,6 +39,7 @@ cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = 
 cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, optional = true }
 desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, features = ["renderer-pixels"], optional = true }
 getrandom = "0.4.4"
+naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "e028fd430cb59a1d0728e7c845b45533b5109cf5", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
 serde_json = "1"
 wgpu = { package = "cranpose-wgpu", version = "31.0.1", default-features = false, features = ["std", "custom"], optional = true }
 libm = "0.2"

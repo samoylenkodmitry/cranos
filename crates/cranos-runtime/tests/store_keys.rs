@@ -296,6 +296,24 @@ fn a_password_closes_new_copies() {
     assert!(!thief_opens(&files, None, "", &program) && !thief_opens(&files, None, "", &system));
 }
 
+/// Another kernel takes over in the running computer.
+#[test]
+fn the_next_kernel_gets_only_the_key_of_the_firmware() {
+    let (files, program, system) = with_password();
+    let mut computer = Computer::start_and_unlock(&files, OLD);
+    assert!(computer.opens(&program) && computer.opens(&system));
+    assert!(computer.hands.keys.leave().is_none(), "a key behind the password goes to the next kernel");
+    assert!(!computer.opens(&program) && !computer.opens(&system));
+    assert!([Kind::Programs, Kind::Systems].iter().all(|&kind| computer.hands.keys.for_save(kind).is_err()));
+
+    let mut open = Computer::start(&Files::new());
+    let system = open.save(Kind::Systems);
+    let key = open.hands.keys.leave();
+    assert!(!open.opens(&system) && open.hands.keys.for_save(Kind::Systems).is_err());
+    open.hands.keys = Keys::at_start(File::Missing, File::Missing, &Protection::Open, key);
+    assert!(open.opens(&system));
+}
+
 #[test]
 fn a_wrong_password_opens_nothing_and_writes_nothing() {
     let (files, program, _) = with_password();

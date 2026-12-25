@@ -137,6 +137,8 @@ The first password and a removal have the same steps. The first password also ma
 
 **A start before the unlock.** Programs that start with CranOS wait for the password. Another start of a program with saved memory ends with a message, and the memory stays. After the password CranOS still calculates the key for the main keys. A free processor does this at the same time as the check of the password. A start waits for it, at most 15 seconds.
 
+**A restart into another kernel without the firmware.** The main keys never move to the next kernel. The running kernel [removes them from its memory](../crates/cranos-runtime/src/store_keys.rs), and the next kernel reads `STORE.KEY` itself. So a person with a password types it again after such a restart. Only a computer without a password gives the key of the firmware to the next kernel, because the firmware gives it to each CranOS at a cold start too.
+
 **No free processor.** The desktop core then does both calculations one after the other. It takes at most 4 ms of a pass for the check and 2 ms of a pass for the second key. The desktop opens after the check.
 
 **A copy without its key** can belong to a lost `STORE.KEY`, a damaged file or a removed `LOCK.KEY`. CranOS leaves such a copy on the disk, and no other program takes its place. A start of its program begins new. The person reads this before the window opens. The program then changes its home, so this start uses up the old copy. A program without a home changes nothing, so its old copy stays. Its new memory then stays only in the RAM, and the question before a restart names the program. When CranOS only cannot read the file in this run, the program does not start, and the person can try again.

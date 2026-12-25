@@ -206,6 +206,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
         ram,
         picture,
         disks,
+        read: Arc::default(),
         network_card: record.network_card,
         agent: record.agent,
         // No other copy goes to the disk.

@@ -45,6 +45,10 @@ def exercise(port, disk):
     done = wait("more reads", 30, lambda st: st["nvme_reads"] > after["nvme_reads"] + 2 and st)
     each = (done["nvme_read_us"] - after["nvme_read_us"]) / (done["nvme_reads"] - after["nvme_reads"])
     print(f"{done['nvme_reads']} reads, {each:.0f} us for each later one", flush=True)
+    print(f"{done['nvme_image_bytes']} bytes from the image, {done['nvme_image_bytes_again']} of them again, "
+          f"{done['nvme_requests']} requests at {done['nvme_doorbells']} doorbells", flush=True)
+    assert done["nvme_image_bytes"] >= 512 * done["nvme_reads"], "the status misses reads of the image"
+    assert done["nvme_requests"] >= done["nvme_doorbells"] > 0, "the status misses doorbells"
     assert first >= ANSWER_S * 900, "the disk was not slow"
     assert "CranOS Virtual NVMe Disk" in done["serial_tail"] or not done["last_error"], done
     assert pause < PAUSE_MS, f"the desktop stood still for {pause:.0f} ms"

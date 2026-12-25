@@ -1699,37 +1699,61 @@ fn start_prompt(
         if force_tools && s.sys.has_tools {
             s.tools_enabled = true;
         }
+        if session.is_none() {
+            if s.loading_progress.is_some() {
+                match s.queued_prompt.enqueue(&prompt_trimmed) {
+                    Ok(()) => {
+                        net::set_queued_prompt_pending(true);
+                        kprintln!(
+                            "[llm] Queued prompt during model load ({} bytes)",
+                            prompt_trimmed.len()
+                        );
+                        s.draft.clear();
+                        s.messages.push(ChatMessage {
+                            is_user: true,
+                            text: prompt_trimmed.clone(),
+                            meta: String::new(),
+                        });
+                        s.messages.push(ChatMessage {
+                            is_user: false,
+                            text: String::from(
+                                "Prompt queued while model is loading (press Esc to cancel load).",
+                            ),
+                            meta: String::from("queued"),
+                        });
+                        s.request_scroll_to_bottom(true);
+                        s.notify();
+                    }
+                    Err(reason) => {
+                        // Preserve the user's unsent draft when one prompt is already queued.
+                        kprintln!("[llm] Rejected extra queued prompt: {}", reason);
+                    }
+                }
+                return;
+            }
+            s.draft.clear();
+            s.messages.push(ChatMessage {
+                is_user: true,
+                text: prompt_trimmed.clone(),
+                meta: String::new(),
+            });
+            s.messages.push(ChatMessage {
+                is_user: false,
+                text: String::from(
+                    "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
+                ),
+                meta: String::from("offline"),
+            });
+            s.request_scroll_to_bottom(true);
+            s.notify();
+            return;
+        }
         s.draft.clear();
         s.messages.push(ChatMessage {
             is_user: true,
             text: prompt_trimmed.clone(),
             meta: String::new(),
         });
-        if session.is_none() {
-            if s.loading_progress.is_some() {
-                if s.queued_prompt.enqueue(&prompt_trimmed).is_ok() {
-                    net::set_queued_prompt_pending(true);
-                }
-                s.messages.push(ChatMessage {
-                    is_user: false,
-                    text: String::from(
-                        "Prompt queued while model is loading (press Esc to cancel load).",
-                    ),
-                    meta: String::from("queued"),
-                });
-            } else {
-                s.messages.push(ChatMessage {
-                    is_user: false,
-                    text: String::from(
-                        "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
-                    ),
-                    meta: String::from("offline"),
-                });
-            }
-            s.request_scroll_to_bottom(true);
-            s.notify();
-            return;
-        }
         s.messages.push(ChatMessage {
             is_user: false,
             text: String::new(),

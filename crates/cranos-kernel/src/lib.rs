@@ -195,6 +195,7 @@ mod vr_runtime;
 mod vram_arbiter;
 mod vulkan_host;
 pub mod warm_handoff;
+mod warm_handoff_quiesce;
 mod web;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_custom;

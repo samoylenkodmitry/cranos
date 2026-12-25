@@ -1,8 +1,9 @@
-//! The part of ACPI that turns the computer off: the control registers from the FADT and the sleep
-//! type from the `_S5_` package.
+//! The part of ACPI that puts the computer to sleep (S3) or turns it off (S5): the control
+//! registers and FACS pointer from the FADT, the `_S3_` and `_S5_` sleep-type packages from the
+//! DSDT/SSDTs, FACS waking-vector validation, and the real-mode -> long-mode S3 waking trampoline.
 //!
-//! The package is data in the byte code of the DSDT. This module reads only this one package. It runs
-//! no byte code, so it cannot call `_PTS`, the method that some firmware wants before the power goes.
+//! The sleep packages are data in the byte code of the DSDT/SSDTs. This module reads only those
+//! static packages without interpreting AML byte code.
 
 pub(crate) const HEADER: usize = 36;
 const SLEEP_TYPE: u16 = 0b111 << 10;
@@ -10,15 +11,42 @@ const SLEEP_ENABLE: u16 = 1 << 13;
 
 /// `PM1_STS`: the person pressed the power button.
 pub const POWER_BUTTON_STATUS: u16 = 1 << 8;
+/// `PM1_STS`: the person pressed the sleep button.
+pub const SLEEP_BUTTON_STATUS: u16 = 1 << 9;
 /// `PM1_STS`: the computer woke up. A one clears it.
 pub const WAKE_STATUS: u16 = 1 << 15;
 /// `PM1_CNT`: the firmware leaves the power events to the system.
 pub const ACPI_MODE: u16 = 1;
 
+/// Minimum architectural length of an ACPI Firmware ACPI Control Structure (`FACS`).
+pub const FACS_MIN_LEN: usize = 64;
+/// Byte offset of `Firmware_Waking_Vector` (`u32`) inside `FACS`.
+pub const FACS_WAKING_VECTOR_OFFSET: usize = 12;
+/// Byte offset of `X_Firmware_Waking_Vector` (`u64`) inside `FACS`.
+pub const FACS_X_WAKING_VECTOR_OFFSET: usize = 24;
+/// Byte offset of `OSPM_Flags` (`u32`) inside `FACS`.
+pub const FACS_OSPM_FLAGS_OFFSET: usize = 36;
+/// `FACS.Flags`: firmware supports 64-bit protected/long-mode wake via `X_Firmware_Waking_Vector`.
+pub const FACS_FLAG_64BIT_WAKE_SUPPORTED: u32 = 1 << 1;
+/// `FACS.OSPM_Flags`: requests 64-bit wake; must be cleared when using the 32-bit real-mode vector.
+pub const FACS_OSPM_FLAG_64BIT_WAKE: u32 = 1 << 0;
+/// Exclusive upper bound of x86 real-mode physical memory (`1 MiB`) for `Firmware_Waking_Vector`.
+pub const REAL_MODE_LIMIT: u32 = 0x0010_0000;
+/// Highest 4 KiB-aligned conventional page below EBDA (`0x9F000`) eligible for the waking trampoline.
+pub const TRAMPOLINE_MAX_PAGE: u32 = 0x0009_E000;
+/// Byte size of the 16-bit real-mode -> 32-bit protected-mode -> 64-bit long-mode S3 waking trampoline.
+pub const S3_TRAMPOLINE_LEN: usize = 198;
+/// Byte offset of `S3WakeState` within the 4 KiB S3 waking page (`base + 0x100`).
+pub const S3_WAKE_STATE_OFFSET: u32 = 0x100;
+/// Byte offset of `woke_flag` (`u32`) within the 4 KiB S3 waking page (`base + 0x1BC`).
+pub const S3_WAKE_WOKE_FLAG_OFFSET: u32 = S3_WAKE_STATE_OFFSET + 0xBC;
+/// Magic marker stored in `S3WakeState` (`"S3WAKEUP"`).
+pub const S3_WAKE_MAGIC: u64 = 0x5333_5741_4B45_5550;
+
 const FLAG_CONTROL_METHOD_BUTTON: u32 = 1 << 4;
 const FLAG_HARDWARE_REDUCED: u32 = 1 << 20;
 
-/// The sleep types of S5 for the two control registers.
+/// The sleep types (`SLP_TYPa`, `SLP_TYPb`) for the two PM1 control registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepType {
     pub a: u8,
@@ -33,7 +61,32 @@ pub enum SleepError {
     Ambiguous,
 }
 
-/// The I/O ports for power off and for the power button.
+/// Errors encountered while validating or updating an ACPI `FACS` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacsError {
+    /// Buffer is shorter than [`FACS_MIN_LEN`] (64 bytes).
+    TooShort,
+    /// Table signature does not match `"FACS"`.
+    BadSignature,
+    /// Declared `Length` field is below 64 bytes or exceeds the available buffer.
+    InvalidLength,
+    /// Waking vector is not a valid 16-byte-aligned real-mode address in `[0x1000, 1 MiB)`.
+    InvalidWakingVector,
+}
+
+/// Validated fields of the ACPI Firmware ACPI Control Structure (`FACS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FacsHeader {
+    pub length: u32,
+    pub hardware_signature: u32,
+    pub firmware_waking_vector: u32,
+    pub flags: u32,
+    pub x_firmware_waking_vector: u64,
+    pub version: u8,
+    pub ospm_flags: u32,
+}
+
+/// The I/O ports for sleep, power off, and the power button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerPorts {
     pub control_a: u16,
@@ -45,6 +98,23 @@ pub struct PowerPorts {
     pub enable: Option<(u16, u8)>,
     /// The power button sets a bit in `PM1_STS`. Without it the button needs byte code.
     pub fixed_button: bool,
+}
+
+/// Two-step (`prepare` then `trigger`) PM1 control register writes for one PM1 block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepRegisterWrites {
+    pub port: u16,
+    pub prepare: u16,
+    pub trigger: u16,
+}
+
+/// Complete PM1 status-clear and control-register write plan for entering ACPI S3 sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3SleepWrites {
+    pub clear_status_a: Option<u16>,
+    pub clear_status_b: Option<u16>,
+    pub pm1a: SleepRegisterWrites,
+    pub pm1b: Option<SleepRegisterWrites>,
 }
 
 /// Reads the ports from the bytes of the FADT.
@@ -74,6 +144,79 @@ pub fn power_ports(fadt: &[u8]) -> Option<PowerPorts> {
     })
 }
 
+/// Extracts the physical address of the ACPI `FACS` table from the FADT (`FACP`).
+///
+/// Per ACPI 6.5 Section 5.2.9, prefers the 64-bit `X_FIRMWARE_CTRL` field (offset 132) when
+/// present and non-zero, falling back to 32-bit `FIRMWARE_CTRL` (offset 36). Returns `None`
+/// for non-FADT tables, hardware-reduced ACPI platforms (`HW_REDUCED_ACPI`), or zero addresses.
+pub fn facs_address(fadt: &[u8]) -> Option<u64> {
+    if fadt.get(..4)? != b"FACP" {
+        return None;
+    }
+    let flags = u32_at(fadt, 112).unwrap_or(0);
+    if flags & FLAG_HARDWARE_REDUCED != 0 {
+        return None;
+    }
+    u64_at(fadt, 132)
+        .filter(|&addr| addr != 0)
+        .or_else(|| u32_at(fadt, 36).filter(|&addr| addr != 0).map(u64::from))
+}
+
+/// Validates and parses an ACPI `FACS` table buffer (minimum 64 bytes).
+pub fn parse_facs(facs: &[u8]) -> Result<FacsHeader, FacsError> {
+    if facs.len() < FACS_MIN_LEN {
+        return Err(FacsError::TooShort);
+    }
+    if &facs[..4] != b"FACS" {
+        return Err(FacsError::BadSignature);
+    }
+    let length = u32_at(facs, 4).ok_or(FacsError::TooShort)?;
+    if (length as usize) < FACS_MIN_LEN || (length as usize) > facs.len() {
+        return Err(FacsError::InvalidLength);
+    }
+    Ok(FacsHeader {
+        length,
+        hardware_signature: u32_at(facs, 8).unwrap_or(0),
+        firmware_waking_vector: u32_at(facs, FACS_WAKING_VECTOR_OFFSET).unwrap_or(0),
+        flags: u32_at(facs, 20).unwrap_or(0),
+        x_firmware_waking_vector: u64_at(facs, FACS_X_WAKING_VECTOR_OFFSET).unwrap_or(0),
+        version: facs[32],
+        ospm_flags: u32_at(facs, FACS_OSPM_FLAGS_OFFSET).unwrap_or(0),
+    })
+}
+
+/// Validates a physical address for use as a 16-bit real-mode `FACS.firmware_waking_vector`.
+///
+/// Must lie above page 0 (`>= 0x1000`), strictly below `1 MiB`, and be 16-byte aligned so
+/// firmware enters with `CS = vector >> 4` and `IP = 0`.
+pub fn validate_waking_vector(phys: u64) -> Option<u32> {
+    if (0x1000..u64::from(REAL_MODE_LIMIT)).contains(&phys) && (phys & 0x0F) == 0 {
+        Some(phys as u32)
+    } else {
+        None
+    }
+}
+
+/// Updates `FACS.firmware_waking_vector` for legacy real-mode S3 wakeup (or clears it to `0`),
+/// zeroing `X_Firmware_Waking_Vector` and clearing `OSPM_Flags.64BIT_WAKE_F` per ACPI 6.5.
+pub fn set_facs_waking_vector(facs: &mut [u8], waking_vector: u32) -> Result<(), FacsError> {
+    let _hdr = parse_facs(facs)?;
+    if waking_vector != 0 && validate_waking_vector(u64::from(waking_vector)).is_none() {
+        return Err(FacsError::InvalidWakingVector);
+    }
+    facs[FACS_WAKING_VECTOR_OFFSET..FACS_WAKING_VECTOR_OFFSET + 4]
+        .copy_from_slice(&waking_vector.to_le_bytes());
+    facs[FACS_X_WAKING_VECTOR_OFFSET..FACS_X_WAKING_VECTOR_OFFSET + 8].fill(0);
+    let ospm = u32_at(facs, FACS_OSPM_FLAGS_OFFSET).unwrap_or(0) & !FACS_OSPM_FLAG_64BIT_WAKE;
+    facs[FACS_OSPM_FLAGS_OFFSET..FACS_OSPM_FLAGS_OFFSET + 4].copy_from_slice(&ospm.to_le_bytes());
+    Ok(())
+}
+
+/// Computes the standard ACPI byte-wrapping checksum (a valid SDT table sums to `0`).
+pub fn acpi_checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
 /// The extended address wins when it names an I/O port. Older tables have only the short one.
 fn port(fadt: &[u8], block: usize, extended: usize) -> Option<u16> {
     const SYSTEM_IO: u8 = 1;
@@ -95,13 +238,29 @@ fn u32_at(table: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(table.get(at..at + 4)?.try_into().ok()?))
 }
 
+fn u64_at(table: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(table.get(at..at + 8)?.try_into().ok()?))
+}
+
 /// Finds `Name (_S5_, Package () { .. })` in the DSDT and the SSDTs.
 pub fn find_s5<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Result<SleepType, SleepError> {
+    find_sleep_package(tables, b"_S5_")
+}
+
+/// Finds `Name (_S3_, Package () { .. })` in the DSDT and the SSDTs.
+pub fn find_s3<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Result<SleepType, SleepError> {
+    find_sleep_package(tables, b"_S3_")
+}
+
+fn find_sleep_package<'a>(
+    tables: impl IntoIterator<Item = &'a [u8]>,
+    name: &[u8; 4],
+) -> Result<SleepType, SleepError> {
     let mut found = None;
     for table in tables {
         let code = table.get(HEADER..).unwrap_or(&[]);
         for at in 0..code.len() {
-            let Some(next) = s5_at(&code[at..]) else { continue };
+            let Some(next) = sleep_package_at(&code[at..], name) else { continue };
             if found.is_some_and(|earlier| earlier != next) {
                 return Err(SleepError::Ambiguous);
             }
@@ -111,13 +270,13 @@ pub fn find_s5<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Result<SleepTy
     found.ok_or(SleepError::Missing)
 }
 
-fn s5_at(code: &[u8]) -> Option<SleepType> {
+fn sleep_package_at(code: &[u8], name: &[u8; 4]) -> Option<SleepType> {
     const NAME: u8 = 0x08;
     const ROOT: u8 = b'\\';
     const PACKAGE: u8 = 0x12;
     let code = code.strip_prefix(&[NAME])?;
     let code = code.strip_prefix(&[ROOT]).unwrap_or(code);
-    let code = code.strip_prefix(b"_S5_")?.strip_prefix(&[PACKAGE])?;
+    let code = code.strip_prefix(name)?.strip_prefix(&[PACKAGE])?;
     let (len, len_bytes) = package_length(code)?;
     let body = code.get(len_bytes..len)?;
     let (&count, mut rest) = body.split_first()?;
@@ -173,4 +332,142 @@ pub fn sleep_writes(control: u16, sleep_type: u8) -> [u16; 2] {
     let kept = control & !(SLEEP_TYPE | SLEEP_ENABLE);
     let ready = kept | (u16::from(sleep_type) << 10 & SLEEP_TYPE);
     [ready, ready | SLEEP_ENABLE]
+}
+
+/// Builds the complete PM1 status-clear and PM1a/PM1b `SLP_TYP | SLP_EN` write sequence for S3.
+pub fn build_s3_writes(
+    ports: PowerPorts,
+    sleep: SleepType,
+    cur_pm1a: u16,
+    cur_pm1b: u16,
+) -> S3SleepWrites {
+    let [prep_a, trig_a] = sleep_writes(cur_pm1a, sleep.a);
+    let pm1b = ports.control_b.map(|port| {
+        let [prepare, trigger] = sleep_writes(cur_pm1b, sleep.b);
+        SleepRegisterWrites { port, prepare, trigger }
+    });
+    S3SleepWrites {
+        clear_status_a: ports.status_a,
+        clear_status_b: ports.status_b,
+        pm1a: SleepRegisterWrites {
+            port: ports.control_a,
+            prepare: prep_a,
+            trigger: trig_a,
+        },
+        pm1b,
+    }
+}
+
+/// Selects a 4 KiB-aligned low-memory physical page in `[0x1000, 0x9E000]` for the S3 waking
+/// trampoline from UEFI memory map entries `(start, len, preferred_usable)`.
+///
+/// Prefers `0x9000` (immediately above the AP startup trampoline at `0x8000`) when it lies wholly
+/// inside a usable region and is not listed in `forbidden_pages`; otherwise scans usable regions
+/// first and reclaimable regions second while skipping every page in `forbidden_pages`.
+pub fn select_trampoline_page(
+    regions: &[(u64, u64, bool)],
+    forbidden_pages: &[u64],
+) -> Option<u32> {
+    const PAGE: u64 = 0x1000;
+    const PREFERRED: u64 = 0x9000;
+    const MAX_END: u64 = (TRAMPOLINE_MAX_PAGE as u64) + PAGE;
+
+    let is_forbidden = |page: u64| {
+        forbidden_pages
+            .iter()
+            .any(|&f| (f & !0xFFF) == page)
+    };
+    let covered = |page: u64, want_preferred: bool| {
+        regions.iter().any(|&(start, len, preferred)| {
+            preferred == want_preferred
+                && start <= page
+                && page + PAGE <= start.saturating_add(len)
+        })
+    };
+
+    for want_preferred in [true, false] {
+        if !is_forbidden(PREFERRED) && covered(PREFERRED, want_preferred) {
+            return Some(PREFERRED as u32);
+        }
+        let mut page = PAGE;
+        while page < MAX_END {
+            if !is_forbidden(page) && covered(page, want_preferred) {
+                return Some(page as u32);
+            }
+            page += PAGE;
+        }
+    }
+    None
+}
+
+// Machine-verified 16-bit real-mode -> 32-bit protected-mode -> 64-bit long-mode S3 waking
+// trampoline template assembled with base=0x9000 and state=0x9100. Relocated for any 4 KiB-aligned
+// low-memory base in [0x1000, 0x9E000] by `build_s3_trampoline`.
+const S3_TRAMPOLINE_TEMPLATE: [u8; S3_TRAMPOLINE_LEN] = [
+    // 0x00 (.code16): cli; cld; mov ax, (BASE >> 4); mov ds/es/ss, ax
+    0xFA, 0xFC, 0xB8, 0x00, 0x09, 0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0,
+    // 0x0B: mov dword ptr [0x01BC], 1  (S3WakeState.woke_flag = 1)
+    0x66, 0xC7, 0x06, 0xBC, 0x01, 0x01, 0x00, 0x00, 0x00,
+    // 0x14: Fast A20 enable via port 0x92 if bit 1 clear (masking bit 0 reset)
+    0xE4, 0x92, 0xA8, 0x02, 0x75, 0x06, 0x0C, 0x02, 0x24, 0xFE, 0xE6, 0x92,
+    // 0x20: data32 lgdt [0x00C0]
+    0x66, 0x0F, 0x01, 0x16, 0xC0, 0x00,
+    // 0x26: mov eax, cr0; or eax, 1; mov cr0, eax  (CR0.PE)
+    0x0F, 0x20, 0xC0, 0x66, 0x83, 0xC8, 0x01, 0x0F, 0x22, 0xC0,
+    // 0x30: ljmpl 0x0008:(BASE + 0x38)
+    0x66, 0xEA, 0x38, 0x90, 0x00, 0x00, 0x08, 0x00,
+    // 0x38 (.code32): mov eax, 0x10; mov ds/es/ss/fs/gs, eax
+    0xB8, 0x10, 0x00, 0x00, 0x00, 0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0, 0x8E, 0xE0, 0x8E, 0xE8,
+    // 0x47: mov eax, cr4; or eax, 0x20; mov cr4, eax  (CR4.PAE)
+    0x0F, 0x20, 0xE0, 0x83, 0xC8, 0x20, 0x0F, 0x22, 0xE0,
+    // 0x50: mov eax, dword ptr [STATE + 0x00]; mov cr3, eax  (PML4)
+    0xA1, 0x00, 0x91, 0x00, 0x00, 0x0F, 0x22, 0xD8,
+    // 0x58: rdmsr(IA32_EFER); merge saved (SCE|LME|NXE) | LME; wrmsr
+    0xB9, 0x80, 0x00, 0x00, 0xC0, 0x0F, 0x32,
+    0x8B, 0x1D, 0x18, 0x91, 0x00, 0x00,
+    0x81, 0xE3, 0x01, 0x09, 0x00, 0x00,
+    0x81, 0xCB, 0x00, 0x01, 0x00, 0x00,
+    0x09, 0xD8, 0x0F, 0x30,
+    // 0x75: mov eax, cr0; or eax, 0x80000000; mov cr0, eax  (CR0.PG)
+    0x0F, 0x20, 0xC0, 0x0D, 0x00, 0x00, 0x00, 0x80, 0x0F, 0x22, 0xC0,
+    // 0x80: ljmp 0x0018:(BASE + 0x87)
+    0xEA, 0x87, 0x90, 0x00, 0x00, 0x18, 0x00,
+    // 0x87 (.code64): mov eax, 0x10; mov ds/es/ss, eax
+    0xB8, 0x10, 0x00, 0x00, 0x00, 0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0,
+    // 0x92: mov edi, STATE; mov rax, qword ptr [rdi + 0x20]; jmp rax
+    0xBF, 0x00, 0x91, 0x00, 0x00, 0x48, 0x8B, 0x47, 0x20, 0xFF, 0xE0,
+    // 0x9D (.balign 8 padding)
+    0x00, 0x00, 0x00,
+    // 0xA0 (__s3_gdt): null, 32-bit code (0x08), data (0x10), 64-bit code (0x18)
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xCF, 0x00,
+    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x92, 0xCF, 0x00,
+    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xAF, 0x00,
+    // 0xC0 (__s3_gdt_desc): limit=31, base=(BASE + 0xA0)
+    0x1F, 0x00, 0xA0, 0x90, 0x00, 0x00,
+];
+
+/// Builds the relocated 16-bit -> 32-bit -> 64-bit S3 waking trampoline for a 4 KiB-aligned
+/// physical page `base_phys` in `[0x1000, 0x9E000]`.
+pub fn build_s3_trampoline(base_phys: u32) -> Option<[u8; S3_TRAMPOLINE_LEN]> {
+    if (base_phys & 0xFFF) != 0 || !(0x1000..=TRAMPOLINE_MAX_PAGE).contains(&base_phys) {
+        return None;
+    }
+    const PM32_OFF: u32 = 0x38;
+    const LM64_OFF: u32 = 0x87;
+    const GDT_OFF: u32 = 0xA0;
+    const EFER_FIELD_OFF: u32 = 0x18;
+
+    let mut out = S3_TRAMPOLINE_TEMPLATE;
+    let seg = (base_phys >> 4) as u16;
+    let state_phys = base_phys + S3_WAKE_STATE_OFFSET;
+
+    out[0x03..0x05].copy_from_slice(&seg.to_le_bytes());
+    out[0x32..0x36].copy_from_slice(&(base_phys + PM32_OFF).to_le_bytes());
+    out[0x51..0x55].copy_from_slice(&state_phys.to_le_bytes());
+    out[0x61..0x65].copy_from_slice(&(state_phys + EFER_FIELD_OFF).to_le_bytes());
+    out[0x81..0x85].copy_from_slice(&(base_phys + LM64_OFF).to_le_bytes());
+    out[0x93..0x97].copy_from_slice(&state_phys.to_le_bytes());
+    out[0xC2..0xC6].copy_from_slice(&(base_phys + GDT_OFF).to_le_bytes());
+    Some(out)
 }

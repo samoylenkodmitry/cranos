@@ -288,14 +288,31 @@ fn paths_collide(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Byte and file breakdown of a [`Workspace`] across compilation and link stages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceUsage {
+    pub total_files: usize,
+    pub total_bytes: usize,
+    pub source_files: usize,
+    pub source_bytes: usize,
+    pub macro_worker_files: usize,
+    pub macro_worker_bytes: usize,
+    pub archive_files: usize,
+    pub archive_bytes: usize,
+    pub sysroot_files: usize,
+    pub sysroot_bytes: usize,
+}
+
 /// Owned, quota-enforced workspace file store shared only with the active worker tree.
 #[derive(Clone, Debug)]
 pub struct Workspace {
     files: BTreeMap<String, Vec<u8>>,
     inputs: BTreeSet<String>,
+    mounted: BTreeSet<String>,
     step_inputs: Vec<String>,
     dirs: BTreeSet<String>,
     total_bytes: usize,
+    mounted_bytes: usize,
     max_files: usize,
     max_bytes: usize,
     has_mount: bool,
@@ -312,9 +329,11 @@ impl Workspace {
         Self {
             files: BTreeMap::new(),
             inputs: BTreeSet::new(),
+            mounted: BTreeSet::new(),
             step_inputs: Vec::new(),
             dirs: BTreeSet::new(),
             total_bytes: 0,
+            mounted_bytes: 0,
             max_files,
             max_bytes,
             has_mount: false,
@@ -333,28 +352,81 @@ impl Workspace {
         self.max_files - self.files.len()
     }
 
-    /// Raises workspace file and byte budgets monotonically for large self-hosted builds.
+    /// Writable byte budget excluding bytes permanently held by an attached read-only mount.
+    pub fn writable_budget_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.mounted_bytes)
+    }
+
+    /// Computes a deterministic breakdown of workspace files and bytes by role.
+    pub fn usage(&self) -> WorkspaceUsage {
+        let mut usage = WorkspaceUsage {
+            total_files: self.files.len(),
+            total_bytes: self.total_bytes,
+            ..WorkspaceUsage::default()
+        };
+        for (path, data) in &self.files {
+            let len = data.len();
+            if path.starts_with("macros/") {
+                usage.macro_worker_files += 1;
+                usage.macro_worker_bytes += len;
+            } else if path.starts_with("tmp/") {
+                usage.archive_files += 1;
+                usage.archive_bytes += len;
+            } else if path.starts_with("lib/")
+                || (!path.contains('/') && path.ends_with(".json"))
+            {
+                usage.sysroot_files += 1;
+                usage.sysroot_bytes += len;
+            } else if path.starts_with("cranos/")
+                || path.starts_with("vendor/")
+                || path.starts_with("gen/")
+            {
+                usage.source_files += 1;
+                usage.source_bytes += len;
+            }
+        }
+        usage
+    }
+
+    /// Raises workspace file and writable byte budgets monotonically for large self-hosted builds.
     pub fn raise_limits(&mut self, max_files: usize, max_bytes: usize) {
         if max_files > self.max_files {
             self.max_files = max_files;
         }
-        if max_bytes > self.max_bytes {
-            self.max_bytes = max_bytes;
+        let target = max_bytes.saturating_add(self.mounted_bytes);
+        if target > self.max_bytes {
+            self.max_bytes = target;
         }
     }
 
     /// Reclaims intermediate compiler archives, mounted sysroot metadata, and macro workers
-    /// outside `keep` before launching the static linker, preserving user workspace files.
-    pub fn prune_for_link(&mut self, keep: &[&str]) {
+    /// outside `keep` before launching the static linker, preserving user workspace files
+    /// and returning the total bytes reclaimed.
+    pub fn prune_for_link(&mut self, keep: &[&str]) -> usize {
+        let before_bytes = self.total_bytes;
+        let mut dropped_mounted_bytes = 0usize;
         let should_drop = |name: &str| {
             (name.starts_with("tmp/")
                 || name.starts_with("lib/")
                 || name.starts_with("macros/"))
                 && !keep.contains(&name)
         };
-        self.inputs.retain(|name| !should_drop(name));
-        self.files.retain(|name, _| !should_drop(name));
+        self.files.retain(|name, data| {
+            if should_drop(name) {
+                if self.mounted.remove(name) {
+                    dropped_mounted_bytes += data.len();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.inputs.retain(|name| self.files.contains_key(name));
+        self.step_inputs.retain(|name| self.files.contains_key(name));
+        self.mounted_bytes = self.mounted_bytes.saturating_sub(dropped_mounted_bytes);
+        self.max_bytes = self.max_bytes.saturating_sub(dropped_mounted_bytes);
         self.total_bytes = self.files.values().map(Vec::len).sum();
+        before_bytes.saturating_sub(self.total_bytes)
     }
 
     /// Attach one independently bounded set of read-only files. The two
@@ -373,12 +445,15 @@ impl Workspace {
         if inputs.total_bytes > self.max_bytes || inputs.file_count() > self.remaining_files() {
             return Err(ENOSPC);
         }
+        let added_bytes = inputs.total_bytes;
         self.max_bytes = self
             .max_bytes
-            .checked_add(inputs.total_bytes)
+            .checked_add(added_bytes)
             .ok_or(ENOSPC)?;
+        self.mounted_bytes = added_bytes;
         for (name, bytes) in inputs.files {
             self.insert_input(&name, bytes)?;
+            self.mounted.insert(name);
         }
         self.has_mount = true;
         Ok(self)

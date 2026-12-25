@@ -2,8 +2,12 @@
 //!
 //! Replaces the old synchronous `load_discovered_model` stall with a main-loop state machine:
 //! 1. Optional async model discovery (`read_later`) for HTTP requests before the first scan.
-//! 2. Non-blocking idle `gpu-service` stop (or immediate shared-compute attach when programs hold the card).
-//! 3. Non-blocking native GSP bring-up (`nvgpu::GspInitJob`: `read_later` firmware + AP HW init).
+//! 2. Capability-based GPU ownership selection (`cranos_runtime::gpu_startup_policy`): keeps an
+//!    active/idle `gpu-service` running for shared-card LLM compute (never tearing it down unless
+//!    explicitly forced to native-only mode or unsupported) and overlaps `gpu-service` startup with
+//!    NVMe streaming on >= 16 GiB hosts, while keeping bare-metal native GSP first-class otherwise.
+//! 3. Non-blocking native GSP bring-up (`nvgpu::GspInitJob`: `read_later` firmware + AP HW init)
+//!    or non-blocking shared-card attach (`SharedCardOpenJob`).
 //! 4. Pipelined NVMe Queue #2 + AP-memcpy streaming (`model_stream::DiskModelStreamer`).
 //! 5. Off-BSP GGUF parsing on a dedicated AP core (`ParseApJob`).
 //! 6. Incremental dense KV cache zeroing (`mem::reserve_dense_kv_unzeroed`).
@@ -19,12 +23,18 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_llm::{InferenceState, Model};
 use cranos_runtime::boot_profile::{BootProfile, PreferredBackend};
+use cranos_runtime::gpu_startup_policy::{
+    ModelLoadGpuAction, ModelLoadGpuInputs, SHARED_GPU_SERVICE_READY_TIMEOUT_NS,
+    SharedServiceState, evaluate_model_load_gpu, select_gpu_startup_mode,
+};
 use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
 
 use crate::cpu;
 use crate::ext4::{self, DiscoveredModel};
 use crate::fb;
 use crate::gpu_bridge;
+use crate::gpu_status::GpuStatus;
+use crate::gsp_autostart;
 use crate::input;
 use crate::iommu;
 use crate::kprintln;
@@ -37,6 +47,7 @@ use crate::net::{self, HttpClient};
 use crate::nvgpu::{self, GspInitJob};
 use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
+use crate::nvme;
 use crate::power;
 use crate::read_later::Look;
 use crate::smp::{self, ApHandle};
@@ -245,7 +256,11 @@ impl LoadProfile {
             self.max_stage = stage;
         }
         match stage {
-            "init_gsp" | "stop_idle_gpu" => self.gpu_init_us += us,
+            "init_gsp"
+            | "init_gsp_after_parse"
+            | "stop_idle_gpu"
+            | "probe_gpu_policy"
+            | "wait_shared_gpu" => self.gpu_init_us += us,
             "open_card" | "close_lost_card" | "reopen_card" => self.card_open_us += us,
             "stream_disk" => self.stream_us += us,
             "parse" => self.parse_us += us,
@@ -280,6 +295,11 @@ enum LoadStage {
     Discovering {
         look: Look<Vec<DiscoveredModel>>,
         selector: String,
+    },
+    ProbingGpuPolicy {
+        idx: usize,
+        model: DiscoveredModel,
+        look: Look<bool>,
     },
     StoppingIdleGpuService {
         idx: usize,
@@ -323,6 +343,24 @@ enum LoadStage {
         parse_ms: u64,
         load_ms: u64,
     },
+    WaitingSharedGpuService {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        deadline_ns: u64,
+    },
+    InitializingGspAfterParse {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        job: GspInitJob,
+        parse_ms: u64,
+        load_ms: u64,
+    },
     ReopeningSharedCard {
         idx: usize,
         model_meta: DiscoveredModel,
@@ -357,6 +395,7 @@ impl LoadStage {
     fn label(&self) -> &'static str {
         match self {
             Self::Discovering { .. } => "discover",
+            Self::ProbingGpuPolicy { .. } => "probe_gpu_policy",
             Self::StoppingIdleGpuService { .. } => "stop_idle_gpu",
             Self::InitializingGsp { .. } => "init_gsp",
             Self::ClosingLostCard { .. } => "close_lost_card",
@@ -364,6 +403,8 @@ impl LoadStage {
             Self::StreamingDisk { .. } => "stream_disk",
             Self::ParsingModel { .. } => "parse",
             Self::ZeroingKv { .. } => "zero_kv",
+            Self::WaitingSharedGpuService { .. } => "wait_shared_gpu",
+            Self::InitializingGspAfterParse { .. } => "init_gsp_after_parse",
             Self::ReopeningSharedCard { .. } => "reopen_card",
             Self::MappingWeightsWindow { .. } => "map_window",
             Self::UploadingGpu { .. } => "upload_gpu",
@@ -378,6 +419,7 @@ struct LoadTask {
     http_client: Option<HttpClient>,
     arena_acquired: bool,
     shared_card_retried: bool,
+    await_shared_service: bool,
     load_prof: LoadProfile,
     stage: LoadStage,
 }
@@ -479,6 +521,7 @@ impl ActiveModelLoad {
                 http_client,
                 arena_acquired: false,
                 shared_card_retried: false,
+                await_shared_service: false,
                 load_prof: LoadProfile::new(cpu::now_nanos()),
                 stage: LoadStage::Discovering { look, selector },
             });
@@ -531,6 +574,8 @@ impl ActiveModelLoad {
         loader.start_ui(idx, max_seq_len, profile, shared, session);
         crate::render_cranpose_frame(ui, hw_fb, show_cursor);
         while loader.is_active() {
+            cpu::poll_rate();
+            nvme::background::poll();
             let _ = tools::poll_guest();
             fb::pump_live_mid_inference();
             if loader.poll(shared, session) {
@@ -659,6 +704,20 @@ impl ActiveModelLoad {
                     }
                 } else {
                     task.stage = LoadStage::Discovering { look, selector };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::ProbingGpuPolicy {
+                idx,
+                model,
+                mut look,
+            } => {
+                if let Some(avail) = look.poll() {
+                    gsp_autostart::set_gpu_service_image_available(avail);
+                    self.apply_gpu_load_policy(idx, model, task, shared, session);
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::ProbingGpuPolicy { idx, model, look };
                     self.task = Some(task);
                 }
             }
@@ -996,6 +1055,110 @@ impl ActiveModelLoad {
                     redraw = true;
                 }
             }
+            LoadStage::WaitingSharedGpuService {
+                idx,
+                model_meta,
+                model,
+                state,
+                parse_ms,
+                load_ms,
+                deadline_ns,
+            } => {
+                if gpu_bridge::is_card_service_ready()
+                    && !crate::nvgpu_card::is_shared_card_unsupported()
+                {
+                    redraw = true;
+                    self.begin_reopen_shared_card(
+                        idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                    );
+                } else if !matches!(gpu_bridge::desktop_status(), GpuStatus::Starting)
+                    || cpu::now_nanos() >= deadline_ns
+                {
+                    kprintln!(
+                        "[llm] shared graphics service did not become ready during load; checking native GSP fallback"
+                    );
+                    redraw = true;
+                    if !iommu::is_gpu_assigned()
+                        && !nvgpu::is_ready()
+                        && !power::snapshot().is_hypervisor
+                        && nvgpu::has_supported_gpu()
+                    {
+                        self.begin_fallback_gsp_after_parse(
+                            idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                        );
+                    } else {
+                        self.start_gpu_upload_job(
+                            idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                            session,
+                        );
+                    }
+                } else {
+                    task.stage = LoadStage::WaitingSharedGpuService {
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        parse_ms,
+                        load_ms,
+                        deadline_ns,
+                    };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::InitializingGspAfterParse {
+                idx,
+                model_meta,
+                model,
+                state,
+                mut job,
+                parse_ms,
+                load_ms,
+            } => {
+                if let Some(res) = job.poll() {
+                    match res {
+                        Ok(msg) => {
+                            #[cfg(feature = "wgpu-custom")]
+                            crate::wgpu_custom::reset_gr_fault();
+                            kprintln!("[nvgpu] {}", msg);
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = true;
+                            s.gpu_status =
+                                crate::effective_gpu_status(true, gpu_bridge::desktop_status());
+                            s.load_error = None;
+                            s.notify();
+                        }
+                        Err(e) => {
+                            kprintln!("[nvgpu] init skipped/failed: {}", e);
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = false;
+                            s.gpu_status = String::from("The graphics card did not start");
+                            s.desktop.show_toast(
+                                format!(
+                                    "The graphics card did not start. The processor does its work: {e}"
+                                ),
+                                cpu::now_nanos(),
+                            );
+                            s.load_error = Some(e);
+                            s.notify();
+                        }
+                    }
+                    self.start_gpu_upload_job(
+                        idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
+                    );
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::InitializingGspAfterParse {
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        job,
+                        parse_ms,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                }
+            }
             LoadStage::ReopeningSharedCard {
                 idx,
                 model_meta,
@@ -1231,12 +1394,13 @@ impl ActiveModelLoad {
             s.notify();
         }
 
-        let task = LoadTask {
+        let mut task = LoadTask {
             max_seq_len,
             profile,
             http_client,
             arena_acquired: false,
             shared_card_retried: false,
+            await_shared_service: false,
             load_prof: LoadProfile::new(cpu::now_nanos()),
             stage: LoadStage::Empty,
         };
@@ -1246,7 +1410,89 @@ impl ActiveModelLoad {
             && !power::snapshot().is_hypervisor
             && nvgpu::has_supported_gpu()
         {
-            if iommu::is_gpu_assigned() {
+            if gsp_autostart::current_shared_service_state() == SharedServiceState::Idle
+                && gsp_autostart::gpu_service_image_available().is_none()
+            {
+                let mut look = Look::new();
+                look.start(gsp_autostart::probe_gpu_service_assets_later());
+                task.stage = LoadStage::ProbingGpuPolicy { idx, model, look };
+                self.task = Some(task);
+                return;
+            }
+            self.apply_gpu_load_policy(idx, model, task, shared, session);
+            return;
+        }
+
+        self.enter_disk_stream(idx, model, task, shared, session);
+    }
+
+    fn apply_gpu_load_policy(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        let image_avail = gsp_autostart::gpu_service_image_available().unwrap_or(false);
+        let capabilities = gsp_autostart::host_capabilities(image_avail);
+        vram_arbiter::set_startup_gpu_mode(select_gpu_startup_mode(&capabilities));
+        let inputs = ModelLoadGpuInputs {
+            capabilities,
+            requested_backend: task.profile.backend,
+            compute_already_ready: crate::model_has_gpu(),
+            native_gsp_ready: nvgpu::is_ready(),
+            iommu_gpu_assigned: iommu::is_gpu_assigned(),
+            direct_gpu_active: gpu_bridge::is_direct_gpu_active(),
+            shared_service: gsp_autostart::current_shared_service_state(),
+            shared_card_unsupported: crate::nvgpu_card::is_shared_card_unsupported(),
+        };
+
+        match evaluate_model_load_gpu(&inputs) {
+            ModelLoadGpuAction::CpuOnly | ModelLoadGpuAction::UseExistingCompute => {
+                self.enter_disk_stream(idx, model, task, shared, session);
+            }
+            ModelLoadGpuAction::AttachSharedCard => {
+                kprintln!("[llm] keeping shared gpu-service; attaching shared compute worker");
+                self.begin_shared_card_open(idx, model, task, shared, session);
+            }
+            ModelLoadGpuAction::StartSharedServiceAndAttach => {
+                if gpu_bridge::prewarm_service_if_idle()
+                    || matches!(
+                        gpu_bridge::desktop_status(),
+                        GpuStatus::Starting | GpuStatus::Venus(_)
+                    )
+                {
+                    kprintln!(
+                        "[llm] starting shared gpu-service asynchronously in parallel with model stream"
+                    );
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.gpu_status = crate::effective_gpu_status(
+                            crate::model_has_gpu(),
+                            gpu_bridge::desktop_status(),
+                        );
+                        s.notify();
+                    }
+                    task.await_shared_service = true;
+                    self.enter_disk_stream(idx, model, task, shared, session);
+                } else if gpu_bridge::is_card_service_ready()
+                    && !crate::nvgpu_card::is_shared_card_unsupported()
+                {
+                    self.begin_shared_card_open(idx, model, task, shared, session);
+                } else {
+                    self.enter_gsp_init(idx, model, task, shared, session);
+                }
+            }
+            ModelLoadGpuAction::WaitSharedServiceAndAttach => {
+                kprintln!("[llm] overlapping model stream with booting shared gpu-service");
+                task.await_shared_service = true;
+                self.enter_disk_stream(idx, model, task, shared, session);
+            }
+            ModelLoadGpuAction::InitNativeGsp => {
+                self.enter_gsp_init(idx, model, task, shared, session);
+            }
+            ModelLoadGpuAction::StopIdleServiceThenInitNativeGsp => {
                 match gpu_bridge::stop_idle_service(false) {
                     Ok(true) => {
                         {
@@ -1256,65 +1502,79 @@ impl ActiveModelLoad {
                             }
                             s.notify();
                         }
-                        let mut task = task;
                         task.stage = LoadStage::StoppingIdleGpuService {
                             idx,
                             model,
                             deadline_ns: cpu::now_nanos().saturating_add(STOP_IDLE_GPU_TIMEOUT_NS),
                         };
                         self.task = Some(task);
-                        return;
                     }
                     Err(reason) => {
                         kprintln!(
-                            "[llm] keeping the graphics service: {reason}. Attaching shared card..."
+                            "[llm] keeping the graphics service: {reason}. Checking shared card..."
                         );
                         if !crate::nvgpu_exec::is_compute_ready()
-                            && crate::gpu_bridge::is_card_service_ready()
+                            && gpu_bridge::is_card_service_ready()
                             && !crate::nvgpu_card::is_shared_card_unsupported()
                         {
-                            {
-                                let mut s = shared.borrow_mut();
-                                if let Some(lp) = s.loading_progress.as_mut() {
-                                    lp.stage = String::from("Attaching shared graphics card...");
-                                }
-                                s.notify();
-                            }
-                            let mut task = task;
-                            if crate::nvgpu_exec::is_shared_compute_lost()
-                                || !crate::gpu_bridge::is_card_link_closed()
-                            {
-                                if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
-                                    task.stage = LoadStage::ClosingLostCard {
-                                        leave_job,
-                                        after: PostCloseAction::OpenAndStream { idx, model },
-                                    };
-                                    self.task = Some(task);
-                                    return;
-                                }
-                            }
-                            task.stage = LoadStage::OpeningSharedCard {
-                                idx,
-                                model,
-                                job: SharedCardOpenJob::start(),
-                            };
-                            self.task = Some(task);
-                            return;
+                            self.begin_shared_card_open(idx, model, task, shared, session);
+                        } else {
+                            let ready = crate::nvgpu_exec::is_shared_compute_ready();
+                            update_shared_card_status(shared, ready);
+                            self.enter_disk_stream(idx, model, task, shared, session);
                         }
-                        let ready = crate::nvgpu_exec::is_shared_compute_ready();
-                        update_shared_card_status(shared, ready);
-                        self.enter_disk_stream(idx, model, task, shared, session);
-                        return;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if !iommu::is_gpu_assigned() {
+                            self.enter_gsp_init(idx, model, task, shared, session);
+                        } else {
+                            self.enter_disk_stream(idx, model, task, shared, session);
+                        }
+                    }
                 }
             }
-            if !iommu::is_gpu_assigned() {
-                self.enter_gsp_init(idx, model, task, shared, session);
+        }
+    }
+
+    fn begin_shared_card_open(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        if !crate::nvgpu_exec::is_compute_ready()
+            && gpu_bridge::is_card_service_ready()
+            && !crate::nvgpu_card::is_shared_card_unsupported()
+        {
+            {
+                let mut s = shared.borrow_mut();
+                if let Some(lp) = s.loading_progress.as_mut() {
+                    lp.stage = String::from("Attaching shared graphics card...");
+                }
+                s.notify();
+            }
+            if (crate::nvgpu_exec::is_shared_compute_lost() || !gpu_bridge::is_card_link_closed())
+                && let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared()
+            {
+                task.stage = LoadStage::ClosingLostCard {
+                    leave_job,
+                    after: PostCloseAction::OpenAndStream { idx, model },
+                };
+                self.task = Some(task);
                 return;
             }
+            task.stage = LoadStage::OpeningSharedCard {
+                idx,
+                model,
+                job: SharedCardOpenJob::start(),
+            };
+            self.task = Some(task);
+            return;
         }
-
+        let ready = crate::nvgpu_exec::is_shared_compute_ready();
+        update_shared_card_status(shared, ready);
         self.enter_disk_stream(idx, model, task, shared, session);
     }
 
@@ -1407,6 +1667,86 @@ impl ActiveModelLoad {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn begin_reopen_shared_card(
+        &mut self,
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+    ) {
+        if !gpu_bridge::is_card_link_closed()
+            && let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared()
+        {
+            task.stage = LoadStage::ClosingLostCard {
+                leave_job,
+                after: PostCloseAction::ReopenAndUpload {
+                    idx,
+                    model_meta,
+                    model,
+                    state,
+                    parse_ms,
+                    load_ms,
+                },
+            };
+            self.task = Some(task);
+            return;
+        }
+        {
+            let mut s = shared.borrow_mut();
+            if let Some(lp) = s.loading_progress.as_mut() {
+                lp.stage = String::from("Attaching shared graphics card...");
+            }
+            s.notify();
+        }
+        task.stage = LoadStage::ReopeningSharedCard {
+            idx,
+            model_meta,
+            model,
+            state,
+            job: SharedCardOpenJob::start(),
+            parse_ms,
+            load_ms,
+        };
+        self.task = Some(task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_fallback_gsp_after_parse(
+        &mut self,
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+    ) {
+        {
+            let mut s = shared.borrow_mut();
+            s.gpu_status = String::from("The graphics card starts");
+            if let Some(lp) = s.loading_progress.as_mut() {
+                lp.stage = String::from("Starting graphics card...");
+            }
+            s.notify();
+        }
+        task.stage = LoadStage::InitializingGspAfterParse {
+            idx,
+            model_meta,
+            model,
+            state,
+            job: GspInitJob::start(),
+            parse_ms,
+            load_ms,
+        };
+        self.task = Some(task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn enter_gpu_upload(
         &mut self,
         idx: usize,
@@ -1419,6 +1759,49 @@ impl ActiveModelLoad {
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
     ) {
+        if core::mem::take(&mut task.await_shared_service)
+            && task.profile.backend != PreferredBackend::Cpu
+            && !crate::model_has_gpu()
+        {
+            if gpu_bridge::is_card_service_ready()
+                && !crate::nvgpu_card::is_shared_card_unsupported()
+            {
+                self.begin_reopen_shared_card(
+                    idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                );
+                return;
+            }
+            if matches!(gpu_bridge::desktop_status(), GpuStatus::Starting) {
+                {
+                    let mut s = shared.borrow_mut();
+                    if let Some(lp) = s.loading_progress.as_mut() {
+                        lp.stage = String::from("Waiting for shared graphics card...");
+                    }
+                    s.notify();
+                }
+                task.stage = LoadStage::WaitingSharedGpuService {
+                    idx,
+                    model_meta,
+                    model,
+                    state,
+                    parse_ms,
+                    load_ms,
+                    deadline_ns: cpu::now_nanos().saturating_add(SHARED_GPU_SERVICE_READY_TIMEOUT_NS),
+                };
+                self.task = Some(task);
+                return;
+            }
+            if !iommu::is_gpu_assigned()
+                && !nvgpu::is_ready()
+                && !power::snapshot().is_hypervisor
+                && nvgpu::has_supported_gpu()
+            {
+                self.begin_fallback_gsp_after_parse(
+                    idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                );
+                return;
+            }
+        }
         if task.profile.backend != PreferredBackend::Cpu
             && !task.shared_card_retried
             && crate::nvgpu_exec::is_shared_compute_lost()

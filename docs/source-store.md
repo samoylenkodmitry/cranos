@@ -95,23 +95,33 @@ in dependency order. The index pins each list along with the plan.
 Each line contains one UTF-8 path under `cranos/` or `vendor/` with
 a final LF. Paths follow strict byte order. Each list must include the
 unit entry point. A list cannot grant the plan or a worker executable.
-Version 5 accepts typed `cargo:` settings and inline `proc-macro:`
-dependencies. Version 3 or 4 handles pre-expansion through `macro:`.
+Version 5 accepts typed `cargo:` settings, explicit `generated:<path> <sha256>`
+input pins, and inline `proc-macro:` dependencies (`proc-macro:priv:<alias> <worker>`
+for stage-local macros reclaimed on seal, or `proc-macro:<alias> <worker>` for
+re-exported macros visible to downstream dependents). Version 3 or 4 handles
+pre-expansion through `macro:`.
 
-The kernel reads and verifies the list immediately before each compiler
-invocation. It grants the selected files and the inline macro workers
-required by that unit and its dependencies. Sealing the declared output
-removes the grants and scratch files. The sysroot and all sealed outputs
-remain available. A failed read or cancellation drops the entire workspace.
+Before compiling unit 0, the kernel runs a pre-flight closure check across all
+units: every `inputs/N` list must cover the unit entry point, all non-executable
+generated files under its `OUT_DIR` or `ISLE_DIR`, and any declared `generated:`
+entries (whose on-disk SHA-256 payloads are verified up front). Before each
+compiler invocation, the kernel re-reads and verifies `inputs/N` and grants the
+selected files plus the inline macro workers live for that unit. Sealing the
+declared output revokes both the scoped sources and live macro workers, keeping
+stage-boundary macro residency strictly bounded while preserving sealed archives
+and mounted sysroot libraries. A failed read or cancellation drops the entire
+workspace.
 
-Version 5 accepts up to 256 units with a 128 KiB plan. The plan and
-sources share 128 MiB on disk. Each list can occupy 256 KiB and select
-up to 16 MiB of source data. The publisher limits each selection to 960
-files. The volume can hold up to 16 macro workers with 16 MiB per worker
-and 32 MiB combined. Each live workspace still has a 1,024-file limit
-including the sysroot. The 128 MiB workspace budget covers the selected
-sources, loaded workers and compiler products. The sysroot has its own
-byte budget. A large graph can still exhaust the workspace with archives.
+Version 5 accepts up to 256 units with a 256 KiB plan and a 4 MiB index. The
+plan and sources share 256 MiB on disk. Each list can occupy 256 KiB and select
+up to 960 files and 16 MiB of source data. The volume can store up to 24 macro
+workers (16 MiB per worker, 64 MiB combined on disk), while standard hosted
+builds enforce the 32 MiB combined live macro-worker limit at every compilation
+stage via stage-boundary reclamation (self-hosted `x86_64-cranos-none-elf`
+compiler bootstrap plans retain the 64 MiB ceiling). A stage budget tracker
+accounts for live and peak intermediate archives across units and reclaims
+intermediate `.rlib`s and unused sysroot metadata via `prune_for_link` without
+leaking mounted sysroot capacity into the writable linker budget.
 
 ### Frozen compiler settings
 

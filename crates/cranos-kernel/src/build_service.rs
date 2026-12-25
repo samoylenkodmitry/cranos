@@ -14,7 +14,9 @@ use cranos_runtime::builder::{
     NativeToolRole, format_backends_report,
 };
 use cranos_runtime::guest::Window;
-use cranos_runtime::source_store::frozen::{Plan, TargetSpec, decode_macro_reply};
+use cranos_runtime::source_store::frozen::{
+    Plan, StageBudgetTracker, TargetSpec, decode_macro_reply,
+};
 
 use crate::mem;
 use crate::process;
@@ -277,7 +279,7 @@ async fn run_native_workspace(
         if !files.is_empty() || is_sandbox {
             return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
         }
-        let (loaded, inputs) = toolchain::load_frozen(source, pin)
+        let (loaded, mut inputs) = toolchain::load_frozen(source, pin)
             .await
             .map_err(String::from)?;
         let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -289,6 +291,21 @@ async fn run_native_workspace(
         }
         if inline_count > 0 {
             macro_tag.push_str(&format!(" proc_macros={inline_count}"));
+        }
+        if let Some(ref mut scoped_inputs) = inputs {
+            let closure = scoped_inputs
+                .verify_closure(&loaded.plan)
+                .await
+                .map_err(|e| format!("frozen build closure verification failed: {e}"))?;
+            if closure.generated_files > 0 {
+                macro_tag.push_str(&format!(" gen_files={}", closure.generated_files));
+            }
+            if closure.peak_live_macro_bytes > 0 {
+                macro_tag.push_str(&format!(
+                    " macro_peak_kib={}",
+                    closure.peak_live_macro_bytes.div_ceil(1024)
+                ));
+            }
         }
         let info = format!(
             " frozen={} snapshot={} toolchain={} units={}{macro_tag}",
@@ -480,6 +497,16 @@ async fn run_native_workspace(
             .await
             .map_err(|e| format!("native toolchain load failed: {e}"))?
     };
+    let mut budget = StageBudgetTracker::new(
+        inputs.is_some(),
+        plan.live_macro_worker_limit(),
+        ws.writable_budget_bytes(),
+        match spec.layout {
+            NativeLayout::Standalone => cranos_runtime::worker::WORKER_IMAGE_LIMIT,
+            NativeLayout::Kernel => cranos_boot_info::slots::MAX_IMAGE,
+            NativeLayout::Sandbox => 128 * 1024,
+        },
+    );
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
@@ -517,6 +544,9 @@ async fn run_native_workspace(
             ws = source.grant(&plan, i, ws).await
                 .map_err(|err| format!("native source grant for unit {i} failed: {err}"))?;
         }
+        budget
+            .begin_stage(&ws)
+            .map_err(|err| format!("native build stage {i} budget failed: {err}"))?;
         let unit_start = crate::cpu::now_nanos();
         let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
         let (comp, next) = worker::run_loaded_worker(rustc_proc, ws).await?;
@@ -558,6 +588,9 @@ async fn run_native_workspace(
         ws = next
             .seal_output(&output)
             .map_err(|_| format!("native compiler did not produce {output}"))?;
+        budget
+            .finish_stage(&ws)
+            .map_err(|err| format!("native build stage {i} seal budget failed: {err}"))?;
         const MAX_COMPILER_LOG_BYTES: usize = 256 * 1024;
         for chunk in [comp_out, comp_err] {
             let text = chunk.trim_end();
@@ -594,7 +627,16 @@ async fn run_native_workspace(
     };
     let (link_core, link_builtins) = self_hosted_core.unwrap_or((sysroot.core_rlib, sysroot.builtins_rlib));
     let mut ws = ws;
-    ws.prune_for_link(&[Plan::output(spec.layout), &link_core, &link_builtins]);
+    let _reclaimed = ws.prune_for_link(&[Plan::output(spec.layout), &link_core, &link_builtins]);
+    budget.record_link_prune(&ws);
+    if spec.frozen.is_some() {
+        let s = budget.summary();
+        provenance.push_str(&format!(
+            " archive_peak_kib={} archive_reclaimed_kib={}",
+            s.peak_archive_bytes.div_ceil(1024),
+            s.reclaimed_archive_bytes.div_ceil(1024)
+        ));
+    }
     let mut ld_args = alloc::vec![
         String::from("cranos-ld"),
         String::from("--layout"),
@@ -680,6 +722,11 @@ async fn run_native_workspace(
             && !rel.contains('/')
         {
             if rel == expected_name && data.starts_with(b"\x7fELF") {
+                budget.check_link_output(data.len()).map_err(|e| {
+                    format!(
+                        "exit_status=1 {metrics}\nnative linker output out/{expected_name} rejected: {e}"
+                    )
+                })?;
                 if spec.layout == NativeLayout::Kernel {
                     cranos_runtime::kernel_guest::plan_candidate_kernel(&data).map_err(|e| {
                         format!(

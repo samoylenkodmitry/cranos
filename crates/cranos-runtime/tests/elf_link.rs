@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cranos_runtime::elf;
-use cranos_runtime::elf_link::{LinkConfig, LinkInput, LinkLayout, link};
+use cranos_runtime::elf_link::{LinkConfig, LinkInput, LinkLayout, link, link_within_budget};
 use cranos_runtime::interactive::Program;
 use cranos_runtime::kernel_guest::{plan_candidate_kernel, populate_guest_memory};
 use cranos_runtime::worker::worker_image;
+use sha2::{Digest, Sha256};
 
 fn rustc_bin() -> std::ffi::OsString {
     std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"))
@@ -579,4 +580,187 @@ pub extern "C" fn _start(x: u64) -> u64 {
     }
 
     let _ = std::fs::remove_dir_all(Path::new(&tmp));
+}
+
+fn wrap_ar_with_metadata(
+    members: &[(&str, u64, u32, u32, u32, &[u8])],
+    include_symtab: bool,
+    rmeta_bytes: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut ar = b"!<arch>\n".to_vec();
+    let push_entry = |out: &mut Vec<u8>,
+                      raw_name: &str,
+                      mtime: u64,
+                      uid: u32,
+                      gid: u32,
+                      mode: u32,
+                      data: &[u8]| {
+        let mut hdr = [b' '; 60];
+        let nb = raw_name.as_bytes();
+        hdr[..nb.len().min(16)].copy_from_slice(&nb[..nb.len().min(16)]);
+        let mt = format!("{mtime}");
+        hdr[16..16 + mt.len().min(12)].copy_from_slice(&mt.as_bytes()[..mt.len().min(12)]);
+        let u = format!("{uid}");
+        hdr[28..28 + u.len().min(6)].copy_from_slice(&u.as_bytes()[..u.len().min(6)]);
+        let g = format!("{gid}");
+        hdr[34..34 + g.len().min(6)].copy_from_slice(&g.as_bytes()[..g.len().min(6)]);
+        let m = format!("{mode:o}");
+        hdr[40..40 + m.len().min(8)].copy_from_slice(&m.as_bytes()[..m.len().min(8)]);
+        let sz = format!("{}", data.len());
+        hdr[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+        hdr[58..60].copy_from_slice(b"`\n");
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        if data.len() & 1 != 0 {
+            out.push(b'\n');
+        }
+    };
+    if include_symtab {
+        push_entry(&mut ar, "/", 1_700_000_000, 0, 0, 0o100644, &[0, 0, 0, 0]);
+    }
+    if let Some(rmeta) = rmeta_bytes {
+        push_entry(&mut ar, "lib.rmeta/", 1_799_999_999, 999, 999, 0o100644, rmeta);
+    }
+    for &(name, mtime, uid, gid, mode, data) in members {
+        let tag = format!("{name}/");
+        push_entry(&mut ar, &tag, mtime, uid, gid, mode, data);
+    }
+    ar
+}
+
+#[test]
+fn repeated_clean_links_produce_identical_sha256_despite_archive_metadata_and_order_drift() {
+    // Entry object calls alpha() then beta(), loads local .rodata via GOTPCREL, and shares COMMON.
+    let main_code = [
+        0xE8, 0, 0, 0, 0, // call alpha (PLT32 @ 1)
+        0xE8, 0, 0, 0, 0, // call beta  (PLT32 @ 6)
+        0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + disp32] (GOTPCREL @ 13 -> .Lbanner)
+        0xC3,
+    ];
+    let main_obj = build_synthetic_obj(
+        &main_code,
+        b"CRANOS_DETERMINISTIC_LINK\0",
+        &[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
+        &[
+            (".Lbanner", 0, 4, 0, 26),
+            ("_start", 1, 3, 0, main_code.len() as u64),
+            ("alpha", 1, 0, 0, 0),
+            ("beta", 1, 0, 0, 0),
+            ("shared_bss", 1, 0xfff2, 16, 128),
+        ],
+        &[
+            (1, 3, 4, -4),  // PLT32 -> alpha
+            (6, 4, 4, -4),  // PLT32 -> beta
+            (13, 1, 9, -4), // GOTPCREL -> .Lbanner
+        ],
+    );
+    let alpha_obj = build_synthetic_obj(
+        &[0xB8, 10, 0, 0, 0, 0xC3],
+        b"ALPHA\0",
+        &[],
+        &[("alpha", 1, 3, 0, 6)],
+        &[],
+    );
+    let beta_obj = build_synthetic_obj(
+        &[0xB8, 32, 0, 0, 0, 0xC3],
+        b"BETA\0",
+        &[9, 8, 7, 6],
+        &[("beta", 1, 3, 0, 6)],
+        &[],
+    );
+    let dead_obj = build_synthetic_obj(
+        &[0x90; 512],
+        b"DEAD_MEMBER_MUST_BE_SKIPPED\0",
+        &[],
+        &[("unused_symbol", 1, 3, 0, 512)],
+        &[],
+    );
+
+    // Five clean link builds with varying ar timestamps, uid/gid/mode, member ordering,
+    // symbol tables, and non-ELF lib.rmeta payloads must all yield byte-identical ELF SHA-256s.
+    let archives = [
+        wrap_ar_with_metadata(
+            &[
+                ("dead.o", 0, 0, 0, 0o100644, &dead_obj),
+                ("alpha.o", 0, 0, 0, 0o100644, &alpha_obj),
+                ("beta.o", 0, 0, 0, 0o100644, &beta_obj),
+            ],
+            false,
+            None,
+        ),
+        wrap_ar_with_metadata(
+            &[
+                ("beta.o", 1_700_000_001, 1000, 1000, 0o100755, &beta_obj),
+                ("dead.o", 1_700_000_002, 501, 20, 0o100600, &dead_obj),
+                ("alpha.o", 1_700_000_003, 1000, 1000, 0o100644, &alpha_obj),
+            ],
+            true,
+            Some(b"RMETA_BUILD_1_TIMESTAMP_1700000001"),
+        ),
+        wrap_ar_with_metadata(
+            &[
+                ("alpha.o", 1_799_999_999, 0, 0, 0o100644, &alpha_obj),
+                ("beta.o", 1_799_999_998, 42, 42, 0o100644, &beta_obj),
+                ("dead.o", 1_799_999_997, 7, 7, 0o100644, &dead_obj),
+            ],
+            true,
+            Some(b"RMETA_BUILD_2_DIFFERENT_HOST_AND_CLOCK_999999"),
+        ),
+    ];
+
+    for layout in [LinkLayout::Standalone, LinkLayout::Kernel, LinkLayout::Sandbox] {
+        let cfg = LinkConfig {
+            layout,
+            entry: String::from("_start"),
+            gc_sections: true,
+        };
+        let mut baseline_elf: Option<Vec<u8>> = None;
+        let mut baseline_sha: Option<[u8; 32]> = None;
+
+        for (run_idx, archive) in archives.iter().enumerate() {
+            let inputs = [
+                LinkInput { name: "main.o", bytes: &main_obj },
+                LinkInput { name: "libdeps.rlib", bytes: archive },
+            ];
+            let out = link(&inputs, &cfg)
+                .unwrap_or_else(|e| panic!("layout {layout:?} run {run_idx} failed: {e}"));
+
+            // Verify internal SHA-256 matches independent Sha256::digest over exact output bytes.
+            let independent: [u8; 32] = Sha256::digest(&out.elf).into();
+            assert_eq!(out.sha256(), independent);
+            assert_eq!(out.sha256_hex(), format!("{:x}", Sha256::digest(&out.elf)));
+            assert_eq!(out.stats.output_bytes, out.elf.len());
+
+            // Verify archive budget accounting: only alpha.o + beta.o loaded, dead.o skipped.
+            assert_eq!(out.stats.archive_members_loaded, 2);
+            assert_eq!(out.stats.input_archive_bytes, archive.len());
+            assert_eq!(out.stats.loaded_member_bytes, alpha_obj.len() + beta_obj.len());
+            assert_eq!(out.stats.skipped_member_bytes, dead_obj.len());
+
+            match (&baseline_elf, &baseline_sha) {
+                (None, None) => {
+                    baseline_elf = Some(out.elf.clone());
+                    baseline_sha = Some(out.sha256());
+                }
+                (Some(prev_elf), Some(prev_sha)) => {
+                    assert_eq!(
+                        &out.elf, prev_elf,
+                        "layout {layout:?} run {run_idx} diverged from baseline ELF"
+                    );
+                    assert_eq!(
+                        out.sha256(),
+                        *prev_sha,
+                        "layout {layout:?} run {run_idx} SHA-256 diverged"
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            // Budget enforcement: exact size succeeds; 1 byte tighter fails closed before output.
+            let exact = link_within_budget(&inputs, &cfg, out.elf.len()).unwrap();
+            assert_eq!(exact.sha256(), out.sha256());
+            let err = link_within_budget(&inputs, &cfg, out.elf.len() - 1).unwrap_err();
+            assert!(err.contains("exceeds output budget"), "{err}");
+        }
+    }
 }

@@ -957,6 +957,44 @@ pub fn stop() {
     }
 }
 
+/// Stops stream, CORB, and RIRB DMA engines before ACPI S3 sleep while keeping controller
+/// metadata intact so [`resume_after_s3`] can restore the codec without reallocation.
+pub fn suspend_for_s3() {
+    let Some((bus, dev, func)) = claimed_pci_bdf() else {
+        return;
+    };
+    ASYNC_STOP_NS.store(0, Ordering::Release);
+    if let Some(mut device) = DEVICE.try_lock()
+        && let Some(c) = device.as_mut()
+    {
+        c.stop_stream();
+        mmio_w32(c.bar0, REG_INTCTL, 0);
+        mmio_w8(c.bar0, REG_CORBCTL, 0);
+        mmio_w8(c.bar0, REG_RIRBCTL, 0);
+    }
+    pci::pci_disable_bus_master(bus, dev, func);
+}
+
+/// Restores the Intel HD Audio controller and codec verbs after ACPI S3 resume.
+pub fn resume_after_s3() -> bool {
+    if !is_ready() {
+        return false;
+    }
+    if let Some(c) = DEVICE.lock().as_mut() {
+        match c.restore() {
+            Attempt::Restored => {
+                LOST.store(false, Ordering::Release);
+                return true;
+            }
+            other => {
+                c.retry.tried(cpu::now_nanos(), other);
+                LOST.store(true, Ordering::Release);
+            }
+        }
+    }
+    false
+}
+
 /// Stops stream, CORB, and RIRB DMA engines and clears PCI bus-mastering before reboot.
 pub fn shutdown() {
     let Some((bus, dev, func)) = claimed_pci_bdf() else {

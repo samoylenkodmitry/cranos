@@ -4345,7 +4345,34 @@ pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
     done
 }
 
+static RESUME_PML4: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Kicks off non-blocking xHCI USB controller re-initialization after ACPI S3 resume so
+/// USB HID/storage/NCM devices come back without delaying desktop interactivity.
+pub fn resume_after_s3(pml4_phys: u64) {
+    let had_any = unsafe {
+        !(*(&raw const XHCI_CONTROLLERS)).is_empty() || (*(&raw const XHCI_INIT)).is_some()
+    };
+    if !had_any {
+        return;
+    }
+    unsafe {
+        (*(&raw mut XHCI_CONTROLLERS)).clear();
+        XHCI_INIT = None;
+    }
+    RESUME_PML4.store(pml4_phys, core::sync::atomic::Ordering::Release);
+    if begin_init(pci::devices()) {
+        RESUME_PML4.store(0, core::sync::atomic::Ordering::Release);
+    } else {
+        let _ = step_init(pml4_phys, false);
+    }
+}
+
 pub fn poll() {
+    let resume_pml4 = RESUME_PML4.load(core::sync::atomic::Ordering::Acquire);
+    if resume_pml4 != 0 && step_init(resume_pml4, false) {
+        RESUME_PML4.store(0, core::sync::atomic::Ordering::Release);
+    }
     unsafe {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll();

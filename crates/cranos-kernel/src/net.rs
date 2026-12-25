@@ -192,6 +192,9 @@ pub(crate) trait NetDevice: Send {
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
     fn counters(&self) -> (u64, u64);
     fn shutdown_dma(&self);
+    fn resume_dma(&mut self, _pml4_phys: u64) -> bool {
+        false
+    }
 }
 
 enum NicKind {
@@ -203,6 +206,7 @@ struct NicHw {
     kind: NicKind,
     name: &'static str,
     pci_loc: (u8, u8, u8),
+    pci_bars: [u32; 6],
     vendor: u16,
     device: u16,
     mmio: u64,
@@ -217,6 +221,29 @@ struct NicHw {
     tx_pending: usize,
     tx_packets: u64,
     rx_packets: u64,
+}
+
+fn read_pci_bars(bus: u8, dev: u8, func: u8) -> [u32; 6] {
+    let mut bars = [0u32; 6];
+    for (i, slot) in bars.iter_mut().enumerate() {
+        *slot = pci_read32(bus, dev, func, 0x10 + (i as u8) * 4);
+    }
+    bars
+}
+
+fn restore_pci_bars_and_enable(bus: u8, dev: u8, func: u8, bars: &[u32; 6]) {
+    for (i, &saved) in bars.iter().enumerate() {
+        if saved == 0 || saved == 0xFFFF_FFFF {
+            continue;
+        }
+        let reg = 0x10 + (i as u8) * 4;
+        let cur = pci_read32(bus, dev, func, reg);
+        if (cur & !0xF) == 0 {
+            pci_write32(bus, dev, func, reg, saved);
+        }
+    }
+    let cmd = pci_read32(bus, dev, func, 0x04) & 0xFFFF;
+    pci_write32(bus, dev, func, 0x04, (cmd | 0x06) | (1 << 10));
 }
 
 impl NicHw {
@@ -511,6 +538,32 @@ impl NetDevice for NicHw {
     fn shutdown_dma(&self) {
         NicHw::shutdown_dma(self);
     }
+
+    fn resume_dma(&mut self, pml4_phys: u64) -> bool {
+        let (bus, dev, func) = self.pci_loc;
+        if pci_read32(bus, dev, func, 0) as u16 != self.vendor {
+            return false;
+        }
+        match self.kind {
+            NicKind::Rtl8168 => {
+                rtl_ensure_pci_d0(bus, dev, func);
+                restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
+                cpu::set_identity_range_cache_attr(pml4_phys, self.mmio, 16 * 1024, cpu::PAT_UC_BITS);
+                if !configure_rtl8168_hw(self.mmio, self.rx_ring, self.tx_ring, self.rx_bufs, self.tx_bufs) {
+                    return false;
+                }
+            }
+            NicKind::E1000 => {
+                restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
+                cpu::set_identity_range_cache_attr(pml4_phys, self.mmio, 128 * 1024, cpu::PAT_UC_BITS);
+                configure_e1000_hw(self.mmio, &self.mac, self.rx_ring, self.tx_ring, self.rx_bufs, self.tx_bufs);
+            }
+        }
+        self.rx_cur = 0;
+        self.tx_cur = 0;
+        self.tx_pending = 0;
+        true
+    }
 }
 
 fn rtl_phy_read(mmio: u64, reg: u8) -> Option<u16> {
@@ -692,33 +745,15 @@ fn rtl8411b_fix_phy_down(mmio: u64) {
     rtl_mac_ocp_write(mmio, 0xFC36, 0x012D);
 }
 
-fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
-    rtl_ensure_pci_d0(d.bus, d.dev, d.func);
-
-    // Realtek RTL8168 puts I/O in BAR0 (0x10) and 4 KiB MMIO registers in BAR2 (0x18).
-    let mut mmio = 0u64;
-    for reg in [0x18u8, 0x14, 0x10, 0x20] {
-        let cand = read_mmio_bar(d.bus, d.dev, d.func, reg);
-        if is_device_range(cand, 16 * 1024) {
-            mmio = cand;
-            break;
-        }
-    }
-    if mmio == 0 {
-        return None;
-    }
-    let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
-    pci_write32(d.bus, d.dev, d.func, 0x04, (cmd | 0x06) | (1 << 10));
-    cpu::set_identity_range_cache_attr(pml4_phys, mmio, 16 * 1024, cpu::PAT_UC_BITS);
-
+fn configure_rtl8168_hw(
+    mmio: u64,
+    rx_ring: u64,
+    tx_ring: u64,
+    rx_bufs: u64,
+    tx_bufs: u64,
+) -> bool {
     let xid = (r32(mmio, 0x40) >> 20) & 0xFCF;
     let is_8168g_plus = matches!(xid, 0x4C0 | 0x500 | 0x508 | 0x540 | 0x548 | 0x5C8);
-    kprintln!("[net] Probing Realtek RTL8168 {:02x}:{:02x}.{} BAR={:#x} XID={:#x}", d.bus, d.dev, d.func, mmio, xid);
-
-    let mut mac = [0u8; 6];
-    for i in 0..6 {
-        mac[i] = r8(mmio, i);
-    }
 
     // RTL8168G / RTL8411B: exit OOB MCU mode & hand share FIFO over to host PCIe DMA
     if is_8168g_plus {
@@ -732,7 +767,7 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rtl_wait_ll_share_fifo_ready(mmio);
     }
 
-    // Wake Gigabit PHY BEFORE reset & rtl_hw_start_8411_2 (matches Linux r8169 rtl8169_init_phy -> rtl_reset_work -> rtl_hw_start)
+    // Wake Gigabit PHY BEFORE reset & rtl_hw_start_8411_2
     if (r8(mmio, 0x6C) & 0x02) == 0 {
         if is_8168g_plus {
             if let Some(bmcr) = rtl_gphy_ocp_read(mmio, 0xA400) {
@@ -750,15 +785,10 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     let d0 = cpu::now_nanos() + 50_000_000;
     while (r8(mmio, 0x37) & 0x10) != 0 {
         if cpu::now_nanos() >= d0 {
-            return None;
+            return false;
         }
         core::hint::spin_loop();
     }
-
-    let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
-    let tx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
-    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * RTL_RX_BUF_STRIDE, 4096)?;
-    let tx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
 
     for i in 0..RING_SIZE {
         let eor = if i + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
@@ -778,15 +808,13 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     fence(Ordering::SeqCst);
 
     w8(mmio, 0x50, 0xC0); // Unlock Cfg9346
-    w8(mmio, 0x53, r8(mmio, 0x53) & !0x80); // Config2 &= ~ClkReqEn (disable ASPM clkreq)
+    w8(mmio, 0x53, r8(mmio, 0x53) & !0x80); // Config2 &= ~ClkReqEn
     w8(mmio, 0x56, r8(mmio, 0x56) & !0x01); // Config5 &= ~ASPM_en
-    // Clear RxChkSum (0x20) & RxVlan (0x40); preserve C+Cmd base flags
     let cplus = (r16(mmio, 0xE0) & !0x0060) | if is_8168g_plus { 0x2001 } else { 0x0008 };
     w16(mmio, 0xE0, cplus);
-    w8(mmio, 0xEC, 0x27); // MaxTxPacketSize (EarlySize, exact r8169 rtl_hw_start_8168)
+    w8(mmio, 0xEC, 0x27); // MaxTxPacketSize
 
     if is_8168g_plus {
-        // Exact rtl_hw_start_8168g FIFO, pause thresholds, packet filter reset, and RXDV ungate
         rtl_eri_write(mmio, 0xC8, 0xF, (0x08 << 16) | 0x02);
         rtl_eri_write(mmio, 0xE8, 0xF, (0x10 << 16) | 0x06);
         rtl_eri_write(mmio, 0xCC, 0x1, 0x38);
@@ -795,14 +823,14 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         rtl_eri_write(mmio, 0xDC, 0xF, dc & !1);
         rtl_eri_write(mmio, 0xDC, 0xF, dc | 1);
         rtl_eri_write(mmio, 0x2F8, 0x3, 0x1D8F);
-        w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19)); // rtl_disable_rxdvgate
+        w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19));
         rtl_eri_write(mmio, 0xC0, 0x3, 0x0000);
         rtl_eri_write(mmio, 0xB8, 0x3, 0x0000);
         let e2fc = rtl_eri_read(mmio, 0x2FC);
         rtl_eri_write(mmio, 0x2FC, 0xF, (e2fc & !0x06) | 0x01);
         let e1b0 = rtl_eri_read(mmio, 0x1B0);
         rtl_eri_write(mmio, 0x1B0, 0xF, e1b0 & !(1 << 12));
-        w8(mmio, 0x54, r8(mmio, 0x54) & !(1 << 1)); // Config3 &= ~Rdy_to_L23
+        w8(mmio, 0x54, r8(mmio, 0x54) & !(1 << 1));
         if xid == 0x5C8 {
             const E_INFO_8411_2: &[(u8, u16, u16)] = &[
                 (0x00, 0x0008, 0x0000),
@@ -822,39 +850,78 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
             }
             rtl8411b_fix_phy_down(mmio);
         }
-        w16(mmio, 0xE2, 0x0000); // Disable IntrMitigate
-        rtl_mac_ocp_modify(mmio, 0xC0AC, 0, 0x1F80); // rtl_enable_exit_l1
+        w16(mmio, 0xE2, 0x0000);
+        rtl_mac_ocp_modify(mmio, 0xC0AC, 0, 0x1F80);
     } else {
         w16(mmio, 0xE2, 0x0000);
         w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19));
     }
 
-    w16(mmio, 0xDA, (RTL_RX_BUF_LIMIT + 1) as u16); // RxMaxSize = 0x4000 (exact Linux r8169)
-    // Program High before Low per Linux rtl_set_rx_tx_desc_registers
+    w16(mmio, 0xDA, (RTL_RX_BUF_LIMIT + 1) as u16);
     w32(mmio, 0x24, (tx_ring >> 32) as u32);
     w32(mmio, 0x20, tx_ring as u32);
     w32(mmio, 0x2C, 0);
     w32(mmio, 0x28, 0);
     w32(mmio, 0xE8, (rx_ring >> 32) as u32);
     w32(mmio, 0xE4, rx_ring as u32);
-    w32(mmio, 0x4C, 0); // Clear RxMissed
-    w16(mmio, 0x3C, 0x0000); // Mask all IRQs (polling mode)
-    w16(mmio, 0x3E, 0xFFFF); // Clear pending ISR
-    w8(mmio, 0x50, 0x00); // Lock Cfg9346
-    let _ = r8(mmio, 0x50); // PCI write commit
+    w32(mmio, 0x4C, 0);
+    w16(mmio, 0x3C, 0x0000);
+    w16(mmio, 0x3E, 0xFFFF);
+    w8(mmio, 0x50, 0x00);
+    let _ = r8(mmio, 0x50);
     fence(Ordering::SeqCst);
 
-    w8(mmio, 0x37, 0x0C); // Enable TX + RX BEFORE writing RxConfig/TxConfig per r8169
-    w32(mmio, 0x44, 0x0000_0F00); // Single-descriptor RX: RX_EARLY_OFF | RX_DMA_BURST (no RX_MULTI_EN / RX128_INT_EN)
-    w32(mmio, 0x40, 0x0300_0780); // TxConfig: IFG normal + unlimited DMA burst + TX_AUTO_FIFO
-    w32(mmio, 0x0C, 0xFFFF_FFFF); // MAR4..7
-    w32(mmio, 0x08, 0xFFFF_FFFF); // MAR0..3: accept all multicast
-    w32(mmio, 0x44, 0x0000_0F0E); // |= AcceptBroadcast | AcceptMulticast | AcceptMyPhys
+    w8(mmio, 0x37, 0x0C);
+    w32(mmio, 0x44, 0x0000_0F00);
+    w32(mmio, 0x40, 0x0300_0780);
+    w32(mmio, 0x0C, 0xFFFF_FFFF);
+    w32(mmio, 0x08, 0xFFFF_FFFF);
+    w32(mmio, 0x44, 0x0000_0F0E);
+    true
+}
+
+fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
+    rtl_ensure_pci_d0(d.bus, d.dev, d.func);
+
+    // Realtek RTL8168 puts I/O in BAR0 (0x10) and 4 KiB MMIO registers in BAR2 (0x18).
+    let mut mmio = 0u64;
+    for reg in [0x18u8, 0x14, 0x10, 0x20] {
+        let cand = read_mmio_bar(d.bus, d.dev, d.func, reg);
+        if is_device_range(cand, 16 * 1024) {
+            mmio = cand;
+            break;
+        }
+    }
+    if mmio == 0 {
+        return None;
+    }
+    let pci_bars = read_pci_bars(d.bus, d.dev, d.func);
+    let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
+    pci_write32(d.bus, d.dev, d.func, 0x04, (cmd | 0x06) | (1 << 10));
+    cpu::set_identity_range_cache_attr(pml4_phys, mmio, 16 * 1024, cpu::PAT_UC_BITS);
+
+    let xid = (r32(mmio, 0x40) >> 20) & 0xFCF;
+    kprintln!("[net] Probing Realtek RTL8168 {:02x}:{:02x}.{} BAR={:#x} XID={:#x}", d.bus, d.dev, d.func, mmio, xid);
+
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = r8(mmio, i);
+    }
+
+    let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
+    let tx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
+    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * RTL_RX_BUF_STRIDE, 4096)?;
+    let tx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
+
+    if !configure_rtl8168_hw(mmio, rx_ring, tx_ring, rx_bufs, tx_bufs) {
+        return None;
+    }
 
     Some(NicHw {
         kind: NicKind::Rtl8168,
         name: "Realtek RTL8168",
         pci_loc: (d.bus, d.dev, d.func),
+        pci_bars,
         vendor: d.vendor,
         device: d.device,
         mmio,
@@ -885,15 +952,14 @@ fn e1000_read_eeprom(mmio: u64, addr: u8) -> Option<u16> {
     None
 }
 
-fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
-    let mmio = read_mmio_bar(d.bus, d.dev, d.func, 0x10);
-    if !is_device_range(mmio, 128 * 1024) {
-        return None;
-    }
-    let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
-    pci_write32(d.bus, d.dev, d.func, 0x04, (cmd | 0x06) | (1 << 10));
-    cpu::set_identity_range_cache_attr(pml4_phys, mmio, 128 * 1024, cpu::PAT_UC_BITS);
-
+fn configure_e1000_hw(
+    mmio: u64,
+    mac: &[u8; 6],
+    rx_ring: u64,
+    tx_ring: u64,
+    rx_bufs: u64,
+    tx_bufs: u64,
+) {
     // Mask interrupts & reset NIC
     w32(mmio, 0x00D8, 0xFFFF_FFFF);
     let ctrl = r32(mmio, 0x0000);
@@ -906,41 +972,12 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     let ctrl2 = r32(mmio, 0x0000);
     w32(mmio, 0x0000, (ctrl2 | (1 << 6) | (1 << 5)) & !(1 << 31));
 
-    let mut mac = [0u8; 6];
-    let ral = r32(mmio, 0x5400);
-    let rah = r32(mmio, 0x5404);
-    if ral != 0 || (rah & 0xFFFF) != 0 {
-        mac[0] = (ral & 0xFF) as u8;
-        mac[1] = ((ral >> 8) & 0xFF) as u8;
-        mac[2] = ((ral >> 16) & 0xFF) as u8;
-        mac[3] = ((ral >> 24) & 0xFF) as u8;
-        mac[4] = (rah & 0xFF) as u8;
-        mac[5] = ((rah >> 8) & 0xFF) as u8;
-    } else if let (Some(w0), Some(w1), Some(w2)) = (
-        e1000_read_eeprom(mmio, 0),
-        e1000_read_eeprom(mmio, 1),
-        e1000_read_eeprom(mmio, 2),
-    ) {
-        mac = [
-            (w0 & 0xFF) as u8,
-            (w0 >> 8) as u8,
-            (w1 & 0xFF) as u8,
-            (w1 >> 8) as u8,
-            (w2 & 0xFF) as u8,
-            (w2 >> 8) as u8,
-        ];
-        w32(mmio, 0x5400, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
-        w32(mmio, 0x5404, (u16::from_le_bytes([mac[4], mac[5]]) as u32) | (1 << 31));
-    }
+    w32(mmio, 0x5400, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+    w32(mmio, 0x5404, (u16::from_le_bytes([mac[4], mac[5]]) as u32) | (1 << 31));
 
     for i in 0..128 {
         w32(mmio, 0x5200 + i * 4, 0);
     }
-
-    let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
-    let tx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
-    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
-    let tx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
 
     for i in 0..RING_SIZE {
         unsafe {
@@ -981,11 +1018,63 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     // TCTL: EN (1) | PSP (3) | CT=0x10 (4..11) | COLD=0x40 (12..21)
     w32(mmio, 0x0400, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
     w32(mmio, 0x0410, 0x0060_200A); // TIPG
+}
+
+fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
+    let mmio = read_mmio_bar(d.bus, d.dev, d.func, 0x10);
+    if !is_device_range(mmio, 128 * 1024) {
+        return None;
+    }
+    let pci_bars = read_pci_bars(d.bus, d.dev, d.func);
+    let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
+    pci_write32(d.bus, d.dev, d.func, 0x04, (cmd | 0x06) | (1 << 10));
+    cpu::set_identity_range_cache_attr(pml4_phys, mmio, 128 * 1024, cpu::PAT_UC_BITS);
+
+    // Mask interrupts & reset NIC before reading MAC from RAL/RAH or EEPROM.
+    w32(mmio, 0x00D8, 0xFFFF_FFFF);
+    let ctrl = r32(mmio, 0x0000);
+    w32(mmio, 0x0000, ctrl | (1 << 26));
+    cpu::busy_wait_us(12_000);
+    w32(mmio, 0x00D8, 0xFFFF_FFFF);
+    let _ = r32(mmio, 0x00C0);
+
+    let mut mac = [0u8; 6];
+    let ral = r32(mmio, 0x5400);
+    let rah = r32(mmio, 0x5404);
+    if ral != 0 || (rah & 0xFFFF) != 0 {
+        mac[0] = (ral & 0xFF) as u8;
+        mac[1] = ((ral >> 8) & 0xFF) as u8;
+        mac[2] = ((ral >> 16) & 0xFF) as u8;
+        mac[3] = ((ral >> 24) & 0xFF) as u8;
+        mac[4] = (rah & 0xFF) as u8;
+        mac[5] = ((rah >> 8) & 0xFF) as u8;
+    } else if let (Some(w0), Some(w1), Some(w2)) = (
+        e1000_read_eeprom(mmio, 0),
+        e1000_read_eeprom(mmio, 1),
+        e1000_read_eeprom(mmio, 2),
+    ) {
+        mac = [
+            (w0 & 0xFF) as u8,
+            (w0 >> 8) as u8,
+            (w1 & 0xFF) as u8,
+            (w1 >> 8) as u8,
+            (w2 & 0xFF) as u8,
+            (w2 >> 8) as u8,
+        ];
+    }
+
+    let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
+    let tx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
+    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
+    let tx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
+
+    configure_e1000_hw(mmio, &mac, rx_ring, tx_ring, rx_bufs, tx_bufs);
 
     Some(NicHw {
         kind: NicKind::E1000,
         name: "Intel e1000",
         pci_loc: (d.bus, d.dev, d.func),
+        pci_bars,
         vendor: d.vendor,
         device: d.device,
         mmio,
@@ -1298,6 +1387,8 @@ struct NetStack {
     receive: listener::ReceiveStats,
     /// A forced end of the session and its time. The answer leaves the computer first.
     pending_end: Option<(u64, Goal)>,
+    /// A scheduled ACPI S3 sleep timestamp so the HTTP 200 response drains over TCP before suspend.
+    pending_sleep: Option<u64>,
     deferred_host_rx: DeferredHostRx,
     client: client::ClientPool,
     next_vr_conn_id: u32,
@@ -4306,6 +4397,54 @@ impl NetStack {
                     );
                 }
             }
+        } else if method == "GET" && path_base == "/power/sleep/status" {
+            let body = crate::s3_sleep::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/power/sleep" {
+            let dry_run = crate::tools::extract_json_bool(body_part, "dry_run").unwrap_or(false);
+            let delay_ms = crate::tools::extract_json_u64(body_part, "delay_ms")
+                .unwrap_or(200)
+                .clamp(50, 5_000);
+            match crate::s3_sleep::preflight_check() {
+                Ok(pf) => {
+                    if dry_run {
+                        let body = format!(
+                            "{{\"ok\":true,\"dry_run\":true,\"entering_s3\":false,\"supported\":true,\"ready\":true,\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\",\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{}}}\n",
+                            pf.plan.ports.control_a,
+                            pf.plan.facs_phys,
+                            pf.trampoline_phys,
+                            pf.plan.sleep.a,
+                            pf.plan.sleep.b
+                        );
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    } else {
+                        self.pending_sleep =
+                            Some(cpu::now_nanos().saturating_add(delay_ms.saturating_mul(1_000_000)));
+                        let body = format!(
+                            "{{\"ok\":true,\"entering_s3\":true,\"delay_ms\":{},\"pm1a_cnt\":\"{:#x}\",\"facs_addr\":\"{:#x}\",\"trampoline_phys\":\"{:#x}\"}}\n",
+                            delay_ms,
+                            pf.plan.ports.control_a,
+                            pf.plan.facs_phys,
+                            pf.trampoline_phys
+                        );
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                }
+                Err(rej) => {
+                    let status = if rej.supported {
+                        "409 Conflict"
+                    } else {
+                        "501 Not Implemented"
+                    };
+                    let body = format!(
+                        "{{\"ok\":false,\"entering_s3\":false,\"supported\":{},\"active_blockers\":{},\"error\":\"{}\"}}\n",
+                        rej.supported,
+                        crate::s3_sleep::blockers_json(&rej.active_blockers),
+                        json_escape(&rej.reason)
+                    );
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/reboot" {
             let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5075,7 +5214,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -5666,6 +5805,7 @@ pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
             api_requests_served: 0,
             receive: listener::ReceiveStats::default(),
             pending_end: None,
+            pending_sleep: None,
             deferred_host_rx: DeferredHostRx::new(),
             client: client::ClientPool::new(),
             next_vr_conn_id: 1,
@@ -5916,7 +6056,7 @@ pub fn has_pending_tx() -> bool {
         return false;
     }
     if let Some(st) = NET_STATE.lock().as_ref() {
-        if st.pending_end.is_some() {
+        if st.pending_end.is_some() || st.pending_sleep.is_some() {
             return true;
         }
         return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
@@ -5969,6 +6109,7 @@ pub fn poll() {
         return;
     }
     let forced;
+    let sleep_due;
     {
         let mut guard = NET_STATE.lock();
         let Some(st) = guard.as_mut() else {
@@ -6019,6 +6160,7 @@ pub fn poll() {
             }
         }
         forced = st.pending_end.take_if(|(at, _)| now >= *at);
+        sleep_due = st.pending_sleep.take_if(|at| now >= *at);
     }
     if let Some((_, goal)) = forced {
         kprintln!("[net] {} without the programs, for a remote caller", goal.verb());
@@ -6026,6 +6168,48 @@ pub fn poll() {
         crate::storage_bridge::unmount_before_restart();
         cpu::finish(goal);
     }
+    if sleep_due.is_some()
+        && let Err(err) = crate::s3_sleep::enter_s3()
+    {
+        kprintln!("[net] scheduled S3 sleep refused: {}", err);
+    }
+}
+
+/// Quiesces NIC RX/TX DMA rings and clears bus-mastering before ACPI S3 sleep while
+/// preserving interface state, IPv4 leases, and router configuration for fast resume.
+pub fn suspend_for_s3() {
+    NET_READY.store(false, Ordering::Release);
+    if let Some(st) = NET_STATE.lock().as_mut() {
+        for i in 0..MAX_TCP_CONNS {
+            if st.api_conns[i].state != ApiConnState::Free {
+                st.on_vr_close(i);
+                st.api_conns[i].reset();
+            }
+        }
+        for ki in &st.ifaces {
+            ki.hw.shutdown_dma();
+        }
+    }
+}
+
+/// Restores wired Ethernet NICs after ACPI S3 resume using existing DMA rings and leases.
+pub fn resume_after_s3(pml4_phys: u64) -> usize {
+    if is_airgap() {
+        return 0;
+    }
+    let mut resumed = 0usize;
+    let mut guard = NET_STATE.lock();
+    if let Some(st) = guard.as_mut() {
+        for ki in &mut st.ifaces {
+            if ki.hw.resume_dma(pml4_phys) {
+                resumed += 1;
+            }
+        }
+        let now = cpu::now_nanos();
+        st.poll_interfaces(now);
+        NET_READY.store(st.router.is_ready(), Ordering::Release);
+    }
+    resumed
 }
 
 /// Disables NIC RX/TX DMA rings, masks NIC interrupts, and clears PCI bus-mastering before reboot.

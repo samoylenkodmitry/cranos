@@ -150,6 +150,8 @@ The [hardware run for point 117](https://github.com/samoylenkodmitry/cranos/issu
 
 The [hardware probe](../scripts/capture_shared_gpu.py) needs one moving Venus app and a loaded model in a disposable chat session. The command `python3 scripts/capture_shared_gpu.py HOST` starts a fresh conversation. It checks for an active GPU backend and samples the window between streamed text chunks. A V2 window reports changes to its commit sequence. The probe also requires completed fences for the matching service client. The original window protocol reports direct Venus imports and presentation counters. A CPU fallback or a change of client invalidates the run.
 
+The reload test keeps the moving window open after a failed compute request. The tester records the uptime and the window identity before retrying a model load with GPU required. One run replaces the failed session directly. Another run unloads it before the retry. Both paths must return a result without a restart. An unavailable card must produce a load error. A successful retry must pass the same streaming probe on the original window.
+
 The full test must also compare model results with CPU inference and measure frame intervals with each client alone and both together. It must cover memory pressure and cancellation. It must confirm that inference speeds up again when the window goes idle. The long-term driver belongs in CranOS. It must serve these same queues through the native Vulkan and compute paths.
 
 ## 5. Containers and app sessions

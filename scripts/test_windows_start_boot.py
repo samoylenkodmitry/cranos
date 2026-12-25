@@ -247,6 +247,10 @@ def click(guest: Guest, disk: int, seconds: int) -> dict:
     assert "guest" not in windows, "the desktop shows the screen of Windows"
     say(f"first picture of the program {now:.2f} s after the click, the stored Windows was there after {stored:.2f} s, "
         f"first entry after {state['start_us'] / 1000:.0f} ms, {state['memory_copies']} pieces of memory copied, the clock is {off} ms off")
+    if state["elapsed_ms"]:
+        rests = state["yield_wait_us"] / 10 / state["elapsed_ms"]
+        say(f"the processor of Windows worked {100 - rests:.0f} % of {state['elapsed_ms'] / 1000:.1f} s, "
+            f"{state['nvme_read_us'] / 1e6:.2f} s of it for {state['nvme_reads']} reads of the disk")
     return state | {"picture_s": now}
 
 

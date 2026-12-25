@@ -155,22 +155,61 @@ static int keeps_own_tools(const char *image) {
     return 0;
 }
 
-/* The programs learn from this file if the desktop is dark or light (cranos_look.c). It holds one digit.
- * A write only at a change lets them sleep. An older desktop answers with the time. */
-static void show_look(const char *path, uint64_t answer, char *shown) {
-    char digit = (char)('0' + answer);
-    if ((answer != 1 && answer != 2) || digit == *shown) return;
+/* Gives dconf the settings for one look: `look-1` or `look-2` becomes `look.db`. A program keeps the old file
+ * open. A zero at its start tells the program to open the new one. */
+static int show_settings(const char *tools, char digit) {
+    char path[PATH_MAX], fresh[PATH_MAX], data[4096];
+    snprintf(path, sizeof(path), "%s/look-%c", tools, digit);
+    int from = open(path, O_RDONLY | O_CLOEXEC);
+    if (from < 0) return -1;
+    ssize_t size = read(from, data, sizeof(data));
+    close(from);
+    if (size <= 0 || join(fresh, tools, "look.new") || join(path, tools, "look.db")) return -1;
+    int to = open(fresh, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (to < 0) return -1;
+    int old = open(path, O_WRONLY | O_CLOEXEC);
+    int bad = write(to, data, (size_t)size) != size || rename(fresh, path);
+    close(to);
+    if (old >= 0) {
+        bad = bad || pwrite(old, "\0\0\0\0\0\0\0", 8, 0) != 8;
+        close(old);
+    }
+    return bad;
+}
+
+/* The programs learn from `look` if the desktop is dark or light (cranos_look.c). It holds one digit.
+ * A write only at a change lets them sleep. An older desktop answers with the time. Returns 1 for a change
+ * of the look that programs saw before. */
+static int show_look(const char *tools, uint64_t answer, char *shown) {
+    char digit = (char)('0' + answer), path[PATH_MAX];
+    if ((answer != 1 && answer != 2) || digit == *shown || join(path, tools, "look")) return 0;
     int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    if (pwrite(fd, &digit, 1, 0) == 1) *shown = digit;
+    if (fd < 0) return 0;
+    int changed = 0;
+    (void)show_settings(tools, digit);
+    if (pwrite(fd, &digit, 1, 0) == 1) {
+        changed = *shown != 0;
+        *shown = digit;
+    }
     close(fd);
+    return changed;
 }
 
 #ifndef CRANOS_TEST
+/* The programs wait for a message of dconf on their bus. */
+static void tell_programs(void) {
+    if (access("/tmp/run/bus", F_OK) || fork() != 0) return;
+    char *const environment[] = {"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/run/bus", "GSETTINGS_BACKEND=memory", NULL};
+    char *const command[] = {"/mnt/cranos_look", "--changed", NULL};
+    for (int fd = 0; fd < 3; fd++) (void)!open("/dev/null", O_RDWR);
+    if (!setgid(1000) && !setuid(1000)) execve(command[0], command, environment);
+    _exit(127);
+}
+
 static void follow_look(char *shown) {
     uint64_t answer = HC_CLOCK;
     __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(2ULL) : "memory", "cc");
-    show_look("/tools/look", answer, shown);
+    if (show_look("/tools", answer, shown)) tell_programs();
 }
 
 /* One small process sets the clock of the guest while programs run, also after a start from memory. It
@@ -197,6 +236,7 @@ static void follow_clock(void) {
     }
     setsid();
     prctl(PR_SET_NAME, "cranos-clock");
+    signal(SIGCHLD, SIG_IGN);
     for (int fd = 0; fd < 3; fd++) close(fd);
     for (;;) {
         follow_host_clock();

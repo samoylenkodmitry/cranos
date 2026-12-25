@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from guest_tools import PORTAL_BACKEND, PORTAL_FILES
+from guest_tools import LOOKS, PORTAL_BACKEND, PORTAL_FILES, TITLE_BARS, dconf_file
 
 HERE = Path(__file__).resolve().parent
 OBJECT = "/org/freedesktop/portal/desktop"
@@ -27,6 +27,7 @@ SCHEMAS = """<schemalist>
 <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
 <key name="color-scheme" enum="look"><default>'default'</default></key>
 <key name="cursor-size" type="i"><default>24</default></key>
+<key name="gtk-theme" type="s"><default>'Adwaita'</default></key>
 <key name="font-name" type="s"><default>'Sans 11'</default></key></schema>
 <schema id="org.gnome.desktop.wm.preferences" path="/org/gnome/desktop/wm/preferences/">
 <key name="button-layout" type="s"><default>'appmenu:close'</default></key></schema>
@@ -62,6 +63,52 @@ class Watch:
         self.run.kill()
         self.run.wait()
         return self.path.read_text()
+
+
+def check_dconf(tool, root):
+    """GTK 3 follows the settings of dconf. This test shows the files as guest_tools.c does."""
+    folder, shown = root / "run/dconf-service", root / "look.db"
+    folder.mkdir(parents=True)
+    (folder / "cranos_look").symlink_to(shown)
+    (root / "database").write_bytes(TITLE_BARS["cranos/window/dconf"])
+    profile = TITLE_BARS["cranos/window/dconf-profile"].decode()
+    (root / "profile").write_text(profile.replace("/mnt/cranos/window/dconf", f"{root}/database"))
+    env = os.environ | {"GSETTINGS_BACKEND": "dconf", "XDG_RUNTIME_DIR": str(root / "run"),
+                        "DCONF_PROFILE": str(root / "profile")}
+
+    def show(answer):
+        old = shown.open("r+b") if shown.exists() else None
+        (root / "look.new").write_bytes(LOOKS[f"look-{answer}"])
+        (root / "look.new").rename(shown)
+        if old:
+            with old:
+                old.write(bytes(8))
+
+    def get(key, space=GNOME):
+        done = subprocess.run(["gsettings", "get", space, key], env=env, capture_output=True, text=True, check=True)
+        return done.stdout.strip() + done.stderr.strip()
+
+    show(2)
+    if "dconf" in get("gtk-theme"):
+        return print("SKIP GIO has no module for dconf", flush=True)
+    assert (get("gtk-theme"), get("color-scheme")) == ("'Adwaita'", "'default'")
+    log = root / "dconf-changes"
+    monitor = subprocess.Popen(["gsettings", "monitor", GNOME], env=env, stdout=log.open("w"))
+    time.sleep(1)
+    show(1)
+    assert subprocess.run([tool, "--changed"]).returncode == 0
+    wait(lambda: "gtk-theme: 'Adwaita-dark'" in log.read_text(), "no change of the theme")
+    wait(lambda: "color-scheme: 'prefer-dark'" in log.read_text(), "no change of the color scheme")
+    assert get("button-layout", WINDOWS) == "':appmenu'"
+    monitor.kill()
+    monitor.wait()
+
+    own = root / "home/dconf/user"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(dconf_file({"/org/gnome/desktop/interface/gtk-theme": "Mine"}))
+    assert (get("gtk-theme"), get("color-scheme")) == ("'Mine'", "'prefer-dark'"), "the choice of the person is lost"
+    own.unlink()
+    print("PASS a program without a portal learns the look from dconf", flush=True)
 
 
 def check(tool, root):
@@ -132,6 +179,7 @@ def check(tool, root):
     keyfile.unlink()
     service.kill()
     service.wait()
+    check_dconf(tool, root)
     print("PASS a program learns the look of the desktop and each change", flush=True)
 
     service = subprocess.Popen([tool, "--backend"])

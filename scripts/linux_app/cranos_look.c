@@ -10,6 +10,9 @@
  * GTK 4 takes all settings of the desktop from the portal as soon as one answers. This program thus also
  * gives the settings of GNOME from GSettings and those of a settings.ini in the home. A value of the
  * person comes before a value of CranOS.
+ *
+ * GTK 3 asks no portal. It follows the settings of dconf. guest_tools.c writes those and starts
+ * `cranos_look --changed`. This sends the message of dconf for a change and ends.
  */
 #include <gio/gio.h>
 #include <string.h>
@@ -238,9 +241,20 @@ static void lost(GDBusConnection *from, const char *name, void *loop) {
     g_main_loop_quit(loop);
 }
 
+/* The profile of dconf names the database "cranos_look" (guest_tools.py). */
+static int tell_dconf(void) {
+    static const char *const keys[] = {SCHEME, "gtk-theme", NULL};
+    g_autoptr(GDBusConnection) programs = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    return !programs ||
+           !g_dbus_connection_emit_signal(programs, NULL, "/ca/desrt/dconf/cranos_look", "ca.desrt.dconf.Writer", "Notify",
+                                          g_variant_new("(s^ass)", "/org/gnome/desktop/interface/", keys, "cranos"), NULL) ||
+           !g_dbus_connection_flush_sync(programs, NULL, NULL);
+}
+
 int main(int argc, char **argv) {
     /* A guest asks a new copy of this program if it starts with the libraries of its image. */
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
+    if (argc == 2 && !strcmp(argv[1], "--changed")) return tell_dconf();
     const char *name = "org.freedesktop.portal.Desktop";
     if (argc == 2 && !strcmp(argv[1], "--backend")) {
         name = "org.freedesktop.impl.portal.desktop.cranos";

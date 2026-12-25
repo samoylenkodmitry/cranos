@@ -1,5 +1,5 @@
 //! One controller: its registers, its DMA memory and the hardware steps of its recovery.
-use super::queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+use super::queue::{NO_NAMESPACE, NvmeCmd, NvmeQueue, Q_DEPTH};
 use super::bulk::{self, Bulk};
 use super::{background, cpu, kprintln, log, pci_read32, pci_write32, rd32, wr32, wr64};
 use cranos_runtime::nvme_recovery::{
@@ -15,6 +15,7 @@ const BAR: u8 = 0x10;
 const MEMORY_SPACE: u32 = 0x0002;
 const BUS_MASTER: u32 = 0x0004;
 const SECOND: u64 = 1_000_000_000;
+const SILENCE: u64 = 2 * SECOND;
 
 pub(super) struct NvmeController {
     pub(super) pci_loc: (u8, u8, u8),
@@ -39,6 +40,9 @@ pub(super) struct NvmeController {
     next_check: u64,
     /// The time of the last command in the first queue.
     used: u64,
+    /// The first queue waits for an answer since this time. A lost command counts until the controller works
+    /// again.
+    waits_since: Option<u64>,
 }
 
 /// Values of the firmware. A device that comes back has lost them.
@@ -108,6 +112,16 @@ pub(super) fn geometry(reply: &[u8]) -> Option<(usize, u64)> {
     (sectors != 0 && (9..=12).contains(&shift)).then(|| (1usize << shift, sectors))
 }
 
+/// Reads the answer to an Identify Namespace command at the power-on. `None`: no namespace has this number.
+pub(super) fn namespace(answer: Result<u32>, reply: &[u8]) -> Result<Option<(usize, u64)>> {
+    match answer {
+        Err(NO_NAMESPACE) => Ok(None),
+        Err(why) => Err(why),
+        Ok(_) if reply[..8] == [0; 8] => Ok(None),
+        Ok(_) => geometry(reply).map(Some).ok_or("a namespace has a sector size without support"),
+    }
+}
+
 impl NvmeController {
     pub(super) fn new(
         pci_loc: (u8, u8, u8),
@@ -139,6 +153,7 @@ impl NvmeController {
             setup: SetupProgress::default(),
             next_check: 0,
             used: 0,
+            waits_since: None,
         }
     }
 
@@ -241,6 +256,18 @@ impl NvmeController {
     pub(super) fn command_started(&mut self, now: u64) {
         self.next_check = now + SECOND / 100;
         self.used = now;
+        self.waits_since.get_or_insert(now);
+    }
+
+    /// The first queue got an answer.
+    pub(super) fn answered(&mut self) {
+        self.recovery.answered();
+        self.waits_since = None;
+    }
+
+    /// The disk gives no answer for a longer time than a slow one needs.
+    pub(super) fn is_silent(&self) -> bool {
+        self.waits_since.is_some_and(|since| cpu::now_nanos() >= since + SILENCE)
     }
 
     /// The first queue got a command in this time, or it still works on one.
@@ -297,6 +324,11 @@ impl NvmeController {
             None
         };
         self.recovery = recovery;
+        if !self.recovery.is_ready() {
+            self.waits_since.get_or_insert(now);
+        } else if event.is_some() {
+            self.waits_since = None;
+        }
         if let Some(event) = event {
             log(self.pci_loc, event);
         }

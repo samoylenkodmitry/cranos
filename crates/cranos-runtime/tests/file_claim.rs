@@ -103,7 +103,7 @@ mod read_later {
 }
 
 mod storage_bridge {
-    use super::{Poll, RpcTicket, StorageRpcBroker, VfsMessage, partition, rpc::RpcMailbox, world};
+    use super::{Poll, RpcTicket, StorageRpcBroker, VfsMessage, rpc::RpcMailbox, world};
     use crate::sync::SpinMutex;
     use cranos_runtime::storage_service::StorageLeaseTable;
     pub static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
@@ -111,9 +111,6 @@ mod storage_bridge {
     pub static RPC: RpcMailbox = RpcMailbox::new();
     pub const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
 
-    pub fn refresh_partitions() {
-        assert!(LEASES.lock().register_partition(partition()));
-    }
     fn enqueue(generation: u64, op: u16, request: VfsMessage) -> Result<RpcTicket, i16> {
         // The kernel reads this table before each request. Its lock never ends when the caller has it.
         assert!(LEASES.try_lock().is_some(), "the caller holds the table");
@@ -210,6 +207,8 @@ fn boot() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *LEASES.lock() = Default::default();
+    // CranOS looks at the partitions after the power-on.
+    assert!(LEASES.lock().register_partition(partition()));
     *RPC_BROKER.lock() = Default::default();
     RPC.start(0);
     RPC.abort(0);
@@ -219,9 +218,6 @@ fn boot() -> MutexGuard<'static, ()> {
 
 /// The service starts and names its volumes. They are not open yet.
 fn start(protects_files: bool, rw: bool) -> (u64, Opening) {
-    if LEASES.lock().file_map(0, START).is_none() {
-        storage_bridge::refresh_partitions();
-    }
     let (generation, _) = LEASES.lock().claim_partitions_for_service(|_| true);
     RPC.start(generation);
     let volumes = vec![("vol0".into(), rw)];
@@ -279,6 +275,38 @@ fn a_new_service_opens_its_volumes_after_the_open_claims() {
     assert!(is(&[RELEASE]) && opening.poll(&mut RPC_BROKER.lock()));
     opening.finish();
     assert_eq!(volume(), Some(true));
+    unmount(generation);
+}
+
+#[test]
+fn a_late_volume_asks_only_for_its_own_files() {
+    let _lock = boot();
+    let late = PartitionDesc { vol_name: "vol1".into(), disk_idx: 1, ..partition() };
+    assert!(LEASES.lock().register_partition(late));
+    let claim = result(&mut take()).unwrap();
+    // The disk of `vol1` gives no answer at the start of the service.
+    let generation = mount(true, true);
+    assert!(is(&[TAKE]) && volume() == Some(true));
+    assert!(LEASES.lock().active_service_vol("vol1").is_none());
+
+    // The disk answers. A second claim of the open file could fail and take the rights of `vol0`.
+    let mut opening = Opening::new(&mut RPC_BROKER.lock(), generation, true, vec![("vol1".into(), true)], 0);
+    assert!(is(&[]) && opening.poll(&mut RPC_BROKER.lock()));
+    opening.finish();
+    assert_eq!(LEASES.lock().active_service_vol("vol1"), Some((generation, true)));
+    assert_eq!(volume(), Some(true));
+    // The volume with the file still asks for it.
+    let mut again = Opening::new(&mut RPC_BROKER.lock(), generation, true, vec![("vol0".into(), true)], 0);
+    assert!(!again.poll(&mut RPC_BROKER.lock()) && is(&[TAKE]) && again.poll(&mut RPC_BROKER.lock()));
+    drop(again);
+    unmount(generation);
+
+    // The service changes nothing on a volume for reading. It refuses each claim there.
+    let (generation, mut opening) = start(true, false);
+    assert!(is(&[]) && opening.poll(&mut RPC_BROKER.lock()));
+    opening.finish();
+    assert_eq!(volume(), Some(false));
+    drop(claim);
     unmount(generation);
 }
 
@@ -485,11 +513,11 @@ fn take_from_service_claims_without_ext4_locate_and_checks_guards() {
     unmount(old_gen);
 
     // A read-only volume reports ASLEEP when Linux is asleep, or READ_ONLY otherwise.
-    LEASES.lock().linux_is_asleep = true;
+    LEASES.lock().closed = cranos_runtime::sleeping_linux::Closed::Asleep;
     let ro_gen = mount(true, false);
     assert_eq!(error(&mut from_svc()), cranos_runtime::sleeping_linux::ASLEEP);
     unmount(ro_gen);
-    LEASES.lock().linux_is_asleep = false;
+    LEASES.lock().closed = cranos_runtime::sleeping_linux::Closed::No;
 
     // A writable protecting service claims `/vol0/cranos/snapshots.img` without calling ext4::locate.
     let rw_gen = mount(true, true);

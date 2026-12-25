@@ -33,6 +33,7 @@ use cranos_runtime::vr_presentation::StreamPreferences;
 
 use crate::ext4::DiscoveredContainerImage;
 use crate::guest_volume::discover_all_homes;
+use crate::read_later::look_later;
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, kprintln, live_window, nvme, vr_host};
 
@@ -552,9 +553,17 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn status_json() -> String {
+/// The answer to `GET /config` and to each change of the settings.
+pub async fn status_reply() -> Result<String, String> {
+    Ok(format!("{}\n", status_json().await))
+}
+
+async fn status_json() -> String {
+    // A silent disk gives no homes and no images. The desktop goes on during the looks.
+    let sizes = fat32::sizes_later().await;
+    let images = look_later(ext4::discover_container_images).await;
+    let storage = look_later(|| storage_snapshot(images.clone(), sizes.clone())).await;
     let cfg = snapshot();
-    let storage = storage_snapshot(ext4::discover_container_images(), fat32::sizes());
     let catalog = live_window::catalog();
 
     let disks_json: Vec<serde_json::Value> = storage
@@ -761,7 +770,7 @@ pub fn status_json() -> String {
 }
 
 /// Applies a validated JSON update to `/esp/CRANCFG.DAT` and syncs live VR runtime state.
-pub fn apply_json_patch(body: &str) -> Result<String, String> {
+pub fn apply_json_patch(body: &str) -> Result<(), String> {
     let val: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
     let obj = val
@@ -896,12 +905,12 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         cfg.vr.validate()
     })?;
 
-    Ok(status_json())
+    Ok(())
 }
 
 /// Applies `POST /config/containers` (`{"action":"upsert"|"remove", ...}`) directly to
-/// `/esp/EFI/cranos/LINUX.CFG` with live reload and returns updated `status_json()`.
-pub fn apply_container_json(body: &str) -> Result<String, String> {
+/// `/esp/EFI/cranos/LINUX.CFG` with live reload.
+pub fn apply_container_json(body: &str) -> Result<(), String> {
     let val: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
     let obj = val
@@ -919,7 +928,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| String::from("missing numeric 'index'"))? as usize;
             remove_container_entry(idx)?;
-            Ok(status_json())
+            Ok(())
         }
         "upsert" => {
             let index = match obj.get("index") {
@@ -1100,7 +1109,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;
-            Ok(status_json())
+            Ok(())
         }
         other => Err(format!("unknown container action: {other}")),
     }

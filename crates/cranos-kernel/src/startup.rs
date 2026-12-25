@@ -104,9 +104,8 @@ impl Startup {
             }
             Probe::CoreVolumes => {
                 self.ntfs = ntfs::init();
-                self.ext4 = ext4::init();
+                self.ext4 = ext4::init(crate::storage_bridge::refresh_partitions());
                 self.usb_disk_start = block::disk_count();
-                crate::storage_bridge::refresh_partitions();
                 trace.mark("core_volumes");
                 Probe::Audio
             }
@@ -139,9 +138,11 @@ impl Startup {
                 if self.waits_for_sticks() {
                     return;
                 }
-                if block::disk_count() > self.usb_disk_start {
+                if block::disk_count() > self.usb_disk_start
+                    && let Some(number) = crate::storage_bridge::free_ext4_number()
+                {
                     // `sticks` shows these disks to a person.
-                    ext4::scan_additional_disks(self.usb_disk_start);
+                    ext4::scan_additional_disks(self.usb_disk_start, number);
                 }
                 let exfat = exfat::init();
                 let iso = iso9660::init(info);

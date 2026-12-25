@@ -14,7 +14,7 @@ impl NvmeController {
         loop {
             if let Some(result) = self.io_q.completion(cid) {
                 if self.io_q.fault().is_none() {
-                    self.recovery.answered();
+                    self.answered();
                 }
                 return result.map(|_| ());
             }

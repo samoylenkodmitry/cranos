@@ -10,6 +10,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::disk_look::{SataPort, sata_port};
+use cranos_runtime::sleeping_linux::Place;
+
+use crate::block;
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
@@ -17,7 +21,6 @@ use crate::pci;
 
 const BOUNCE_BYTES: usize = 128 * 1024;
 const MAX_PRDT_ENTRIES: usize = 128;
-const SATA_SIG_ATA: u32 = 0x0000_0101;
 
 // HBA Generic Host Control offsets (BAR5 / ABAR)
 const HBA_CAP: u64 = 0x00;
@@ -47,6 +50,11 @@ const PORT_CMD_POD: u32 = 1 << 2;
 const PORT_CMD_FRE: u32 = 1 << 4;
 const PORT_CMD_FR: u32 = 1 << 14;
 const PORT_CMD_CR: u32 = 1 << 15;
+/// The port lets an idle connection sleep: `ASP` selects slumber.
+const PORT_CMD_ALPE: u32 = 1 << 26;
+const PORT_CMD_ASP: u32 = 1 << 27;
+const PORT_CMD_ICC: u32 = 0xF << 28;
+const PORT_CMD_ICC_ACTIVE: u32 = 1 << 28;
 const PORT_IS_TFES: u32 = 1 << 30;
 
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
@@ -387,17 +395,17 @@ fn probe_port(
     abar: u64,
     port_num: u8,
     s64a: bool,
-) -> Option<AhciPort> {
+) -> Result<Option<AhciPort>, &'static str> {
     let pb = abar + 0x100 + (port_num as u64) * 0x80;
-    let ssts = rd32(pb + PORT_SSTS);
-    let det = ssts & 0x0F;
-    let ipm = (ssts >> 8) & 0x0F;
-    if det != 3 || ipm != 1 {
-        return None;
+    let device = || sata_port(rd32(pb + PORT_SSTS), rd32(pb + PORT_SIG));
+    if device() == SataPort::Asleep {
+        // The port keeps the connection awake from now on.
+        let cmd = rd32(pb + PORT_CMD) & !(PORT_CMD_ICC | PORT_CMD_ALPE | PORT_CMD_ASP);
+        wr32(pb + PORT_CMD, cmd | PORT_CMD_ICC_ACTIVE | PORT_CMD_SUD | PORT_CMD_POD);
+        let _ = wait_mask(pb + PORT_SSTS, 0xF00, 0x100, 100);
     }
-    let sig = rd32(pb + PORT_SIG);
-    if sig != SATA_SIG_ATA {
-        return None;
+    if device() == SataPort::NoDisk {
+        return Ok(None);
     }
 
     // Stop any running UEFI command engine cleanly before replacing DMA tables.
@@ -406,23 +414,24 @@ fn probe_port(
         cmd &= !PORT_CMD_ST;
         wr32(pb + PORT_CMD, cmd);
         if !wait_mask(pb + PORT_CMD, PORT_CMD_CR, 0, 500) {
-            return None;
+            return Err("the port does not stop its commands");
         }
     }
     if (cmd & (PORT_CMD_FRE | PORT_CMD_FR)) != 0 {
         cmd &= !PORT_CMD_FRE;
         wr32(pb + PORT_CMD, cmd);
         if !wait_mask(pb + PORT_CMD, PORT_CMD_FR, 0, 500) {
-            return None;
+            return Err("the port does not stop its answers");
         }
     }
 
-    let clb_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-    let fb_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-    let ctba_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-    let bounce_phys = mem::alloc_dma_zeroed(BOUNCE_BYTES, 4096)?;
+    let memory = |bytes| mem::alloc_dma_zeroed(bytes, 4096).ok_or("CranOS has no memory for it");
+    let clb_phys = memory(4096)?;
+    let fb_phys = memory(4096)?;
+    let ctba_phys = memory(4096)?;
+    let bounce_phys = memory(BOUNCE_BYTES)?;
     if !s64a && (clb_phys >= 0x1_0000_0000 || fb_phys >= 0x1_0000_0000 || ctba_phys >= 0x1_0000_0000 || bounce_phys >= 0x1_0000_0000) {
-        return None;
+        return Err("the controller cannot use this memory");
     }
 
     wr32(pb + PORT_CLB, clb_phys as u32);
@@ -436,8 +445,13 @@ fn probe_port(
     let mut start_cmd = rd32(pb + PORT_CMD) | PORT_CMD_FRE | PORT_CMD_SUD | PORT_CMD_POD;
     wr32(pb + PORT_CMD, start_cmd);
     let _ = wait_mask(pb + PORT_CMD, PORT_CMD_FR, PORT_CMD_FR, 200);
-    if !wait_mask(pb + PORT_TFD, 0x88, 0, 500) {
-        return None;
+    let is_free = wait_mask(pb + PORT_TFD, 0x88, 0, 500);
+    // The signature of a device that the firmware did not use arrives here.
+    match device() {
+        // The device can let its connection sleep again. The next command wakes it.
+        SataPort::Disk | SataPort::Asleep if is_free => {}
+        SataPort::NoDisk => return Ok(None),
+        _ => return Err("the port has no working device"),
     }
     start_cmd |= PORT_CMD_ST;
     wr32(pb + PORT_CMD, start_cmd);
@@ -446,17 +460,7 @@ fn probe_port(
     id_fis[0] = 0x27;
     id_fis[1] = 0x80;
     id_fis[2] = ATA_CMD_IDENTIFY;
-    if let Err(e) = issue_fis_read(pb, clb_phys, ctba_phys, &id_fis, bounce_phys, 512, 2000) {
-        kprintln!(
-            "[ahci] {:02x}:{:02x}.{} port {} IDENTIFY failed: {}",
-            pci_loc.0,
-            pci_loc.1,
-            pci_loc.2,
-            port_num,
-            e
-        );
-        return None;
-    }
+    issue_fis_read(pb, clb_phys, ctba_phys, &id_fis, bounce_phys, 512, 2000)?;
 
     let mut words = [0u16; 256];
     unsafe {
@@ -477,7 +481,7 @@ fn probe_port(
         (words[60] as u64) | ((words[61] as u64) << 16)
     };
     if total_sectors == 0 {
-        return None;
+        return Err("the disk has no sectors");
     }
     let sector_size = if (words[106] & 0xC000) == 0x4000 && (words[106] & (1 << 12)) != 0 {
         let wps = ((words[117] as u32) | ((words[118] as u32) << 16)) as usize;
@@ -507,7 +511,7 @@ fn probe_port(
         if is_ssd { "SSD" } else { "HDD" }
     );
 
-    Some(AhciPort {
+    Ok(Some(AhciPort {
         pci_loc,
         port_num,
         port_base: pb,
@@ -522,7 +526,7 @@ fn probe_port(
         clb_phys,
         ctba_phys,
         bounce_phys,
-    })
+    }))
 }
 
 static mut AHCI_PORTS: Vec<AhciPort> = Vec::new();
@@ -549,7 +553,9 @@ pub fn init(pml4_phys: u64) -> usize {
         cpu::set_identity_range_cache_attr(pml4_phys, abar, 8192, cpu::PAT_UC_BITS);
 
         let cap = rd32(abar + HBA_CAP);
+        let pci = (d.bus, d.dev, d.func);
         if cap == 0 || cap == u32::MAX {
+            block::did_not_start(Place { pci, sata_port: None }, "its registers do not answer");
             continue;
         }
         // Enable AHCI mode without triggering HBA reset.
@@ -573,14 +579,15 @@ pub fn init(pml4_phys: u64) -> usize {
             }
         }
         ctrl_count += 1;
-        ctrls.push(((d.bus, d.dev, d.func), abar));
+        ctrls.push((pci, abar));
         let s64a = (cap & (1 << 31)) != 0;
         let pi = rd32(abar + HBA_PI);
         for p in 0..32u8 {
-            if (pi & (1u32 << p)) != 0
-                && let Some(port) = probe_port((d.bus, d.dev, d.func), abar, p, s64a)
-            {
-                ports.push(port);
+            if (pi & (1u32 << p)) != 0 {
+                match probe_port(pci, abar, p, s64a) {
+                    Ok(port) => ports.extend(port),
+                    Err(why) => block::did_not_start(Place { pci, sata_port: Some(p) }, why),
+                }
             }
         }
     }

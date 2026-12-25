@@ -287,7 +287,7 @@ impl NvmeController {
             },
         };
         if !self.has_fault() {
-            self.recovery.answered();
+            self.answered();
         }
         let _ = command.reply.set(result);
         false

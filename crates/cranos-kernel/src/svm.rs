@@ -5800,6 +5800,8 @@ pub async fn run_installed_with_handoff_mode(
     // An ephemeral Temporary session of a persistent-home app must never delete or overwrite
     // the Saved session's kept memory on Quit or close.
     let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
+    #[cfg(feature = "wgpu-custom")]
+    let _shader_surface_guard = crate::wgpu_custom::SurfaceShaderGuard(id.surface);
     let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();

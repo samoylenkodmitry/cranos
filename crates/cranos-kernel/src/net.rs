@@ -3102,6 +3102,29 @@ impl NetStack {
                         return;
                     }
                 };
+                let surface_id = match query_param(path, "surface_id") {
+                    Some(raw) => match raw.parse::<u64>().ok().filter(|&v| v != 0) {
+                        Some(val) => val,
+                        None => {
+                            self.send_api_http_response(
+                                conn_idx,
+                                "422 Unprocessable Entity",
+                                "application/json",
+                                "{\"ok\":false,\"error\":\"invalid surface_id parameter\"}\n",
+                            );
+                            return;
+                        }
+                    },
+                    None => {
+                        self.send_api_http_response(
+                            conn_idx,
+                            "422 Unprocessable Entity",
+                            "application/json",
+                            "{\"ok\":false,\"error\":\"missing surface_id parameter\"}\n",
+                        );
+                        return;
+                    }
+                };
                 if spv_path.is_empty() {
                     self.send_api_http_response(
                         conn_idx,
@@ -3112,6 +3135,7 @@ impl NetStack {
                     return;
                 }
                 match crate::wgpu_custom::compile_spirv_from_path(
+                    surface_id,
                     &spv_path,
                     wgsl_hash,
                     &stage,
@@ -3120,7 +3144,7 @@ impl NetStack {
                 ) {
                     Ok((pack_id, target_sm, crnv_bytes)) => {
                         let body = format!(
-                            "{{\"ok\":true,\"pack_id\":{pack_id},\"sm\":{target_sm},\"crnv_bytes\":{crnv_bytes}}}\n"
+                            "{{\"ok\":true,\"pack_id\":{pack_id},\"surface_id\":{surface_id},\"sm\":{target_sm},\"crnv_bytes\":{crnv_bytes}}}\n"
                         );
                         self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                     }

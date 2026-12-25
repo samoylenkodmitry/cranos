@@ -3216,6 +3216,8 @@ fn kernel_main(
                                     let close = if act == "quit" { live_window::quit } else { live_window::close };
                                     let mut s = shared.borrow_mut();
                                     if id == desktop::AppId::Guest && surface != 0 {
+                                        #[cfg(feature = "wgpu-custom")]
+                                        crate::wgpu_custom::revoke_surface_shaders(surface);
                                         live_window::close_and_show_next(surface, close);
                                     } else {
                                         s.desktop.close(id);
@@ -5807,6 +5809,8 @@ fn kernel_main(
                 }
                 action @ (UiAction::CloseGuest(surface) | UiAction::QuitGuest(surface)) => {
                     let quits = matches!(action, UiAction::QuitGuest(_));
+                    #[cfg(feature = "wgpu-custom")]
+                    crate::wgpu_custom::revoke_surface_shaders(surface);
                     live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
                     shared.borrow_mut().notify();
                 }
@@ -7042,6 +7046,8 @@ fn kernel_main(
 
         // Only a completed input pass after startup may certify this boot.
         for surface in live_window::poll_pending_closes(cpu::now_nanos()) {
+            #[cfg(feature = "wgpu-custom")]
+            crate::wgpu_custom::revoke_surface_shaders(surface);
             // The program can show a question now. The next pass opens the common window for it.
             if live_window::focus_surface(surface) {
                 shared.borrow_mut().notify();

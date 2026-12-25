@@ -860,8 +860,7 @@ pub(crate) async fn commit_trial_debit_later(debit: PendingTrialDebit) -> Result
         .tries
         .checked_sub(1)
         .ok_or_else(|| String::from("Slot B has no remaining trial attempts"))?;
-    let mut updated = debit.raw;
-    let text = core::str::from_utf8(&updated)
+    let text = core::str::from_utf8(&debit.raw)
         .map_err(|_| String::from("SLOTB.MET is not valid UTF-8"))?;
     let mut rebuilt = String::with_capacity(text.len());
     let mut patched = false;
@@ -890,7 +889,7 @@ pub(crate) async fn commit_trial_debit_later(debit: PendingTrialDebit) -> Result
     if !patched {
         return Err(String::from("SLOTB.MET missing tries field"));
     }
-    updated = rebuilt.into_bytes();
+    let updated = rebuilt.into_bytes();
     if Candidate::decode(&updated).is_none() {
         return Err(String::from("decremented SLOTB.MET failed validation"));
     }

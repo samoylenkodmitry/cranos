@@ -1456,12 +1456,6 @@ fn park_for_warm_handoff() -> ! {
     }
 }
 
-/// Returns `true` if any dedicated AP core is currently reserved by a guest VM or service.
-pub fn has_reserved_dedicated_aps() -> bool {
-    let phys = physical_cores().min(MAX_WORKERS);
-    (1..phys).any(|slot| DEDICATED_SLOTS[slot].gate.is_reserved())
-}
-
 /// Quiesces and parks every Application Processor before warm kernel handoff, then sends an
 /// architectural `INIT` IPI to every MADT APIC ID (including parked SMT siblings) so all APs
 /// sit in hardware Wait-for-SIPI state, completely decoupled from Boot 1 page tables and code.

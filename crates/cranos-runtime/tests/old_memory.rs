@@ -22,7 +22,7 @@ fn one_question_comes_for_all_programs() {
     let mut desktop = OldMemory::new();
     assert_eq!(desktop.next(Vec::new()), None);
     let question = asked(desktop.next(all()));
-    assert_eq!((&question.programs, &question.start), (&all(), &None));
+    assert_eq!((&question.programs, &question.starts), (&all(), &vec![]));
     assert!(question.has_password() && !question.is_second);
     // Another menu closed it before the person could read it.
     assert_eq!(asked(desktop.next(all())), question);
@@ -40,7 +40,7 @@ fn the_start_of_a_program_brings_its_own_question() {
     // The first question can already have a start behind it.
     desktop.start_waits(start("safe"));
     let question = asked(desktop.next(all()));
-    assert_eq!((question.programs.len(), question.start.clone()), (2, Some(start("safe"))));
+    assert_eq!((question.programs.len(), question.starts.clone()), (2, vec![start("safe")]));
     desktop.was_seen();
     // The person closed the question, so the program stays closed.
     assert_eq!(desktop.next(all()), None);
@@ -49,7 +49,7 @@ fn the_start_of_a_program_brings_its_own_question() {
     assert_eq!((&question.programs, question.delete_button()), (&vec![kept("safe")], "Start New…"));
     // The key came in the meantime.
     desktop.start_waits(start("safe"));
-    assert_eq!(desktop.next(vec![kept("notes")]), Some(Next::Start("container/safe".into())));
+    assert_eq!(desktop.next(vec![kept("notes")]), Some(Next::Start(vec!["container/safe".into()])));
     assert_eq!(desktop.next(vec![kept("notes")]), None);
 }
 
@@ -62,9 +62,50 @@ fn a_program_starts_after_the_right_password_and_stays_closed_after_no_password(
         assert_eq!(desktop.answer(question, Answer::TypePassword, |_| true), Act::ShowPassword);
         assert!(desktop.is_due());
         let left = if is_right { vec![] } else { vec![kept("notes")] };
-        assert_eq!(desktop.next(left.clone()), is_right.then(|| Next::Start("container/notes".into())));
+        assert_eq!(desktop.next(left.clone()), is_right.then(|| Next::Start(vec!["container/notes".into()])));
         assert!(!desktop.is_due() && desktop.next(left).is_none());
     }
+}
+
+/// More than one program can start with the computer. Their starts can fail before or after the question opens.
+#[test]
+fn all_programs_that_wait_start_after_the_answer() {
+    let all = || vec![kept("notes"), kept("safe"), kept("other")];
+    let both = || vec!["container/safe".to_string(), "container/notes".into()];
+    for answer in [Answer::TypePassword, Answer::Sure] {
+        let mut desktop = OldMemory::new();
+        desktop.start_waits(start("safe"));
+        let mut question = asked(desktop.next(all()));
+        assert!(!desktop.join(&mut question));
+        desktop.start_waits(start("notes"));
+        desktop.start_waits(start("notes"));
+        assert!(desktop.join(&mut question) && !desktop.join(&mut question));
+        // "Later" leaves both closed and brings no other question.
+        let mut later = desktop;
+        later.was_seen();
+        assert!(!later.is_due() && later.next(all()).is_none());
+        let started = match later.answer(question, answer, |_| true) {
+            Act::ShowPassword => match later.next(vec![kept("other")]) {
+                Some(Next::Start(programs)) => programs,
+                next => panic!("nothing starts: {next:?}"),
+            },
+            Act::Delete { starts, .. } => starts,
+            Act::Ask(question) => panic!("one more question: {question:?}"),
+        };
+        assert_eq!(started, both(), "{answer:?}");
+        assert!(!later.is_due());
+    }
+}
+
+/// One password opens one of two programs. The other one stays closed.
+#[test]
+fn only_programs_with_a_key_start_after_a_password() {
+    let mut desktop = OldMemory::new();
+    ["notes", "safe"].into_iter().for_each(|name| desktop.start_waits(start(name)));
+    let question = asked(desktop.next(vec![kept("notes"), kept("safe")]));
+    assert_eq!(desktop.answer(question, Answer::TypePassword, |_| true), Act::ShowPassword);
+    assert_eq!(desktop.next(vec![kept("safe")]), Some(Next::Start(vec!["container/notes".into()])));
+    assert!(!desktop.is_due() && desktop.next(vec![kept("safe")]).is_none());
 }
 
 #[test]
@@ -78,12 +119,12 @@ fn nothing_goes_away_without_a_second_question() {
     assert_eq!(desktop.next(question.programs.clone()), None);
     assert_eq!(
         desktop.answer(second.clone(), Answer::Sure, |_| true),
-        Act::Delete { names: vec!["notes".into(), "safe".into()], start: Some("container/safe".into()) }
+        Act::Delete { names: vec!["notes".into(), "safe".into()], starts: vec!["container/safe".into()] }
     );
     // A key came while the question was open, so this memory stays.
     assert_eq!(
         desktop.answer(second, Answer::Sure, |name| name != "safe"),
-        Act::Delete { names: vec!["notes".into()], start: Some("container/safe".into()) }
+        Act::Delete { names: vec!["notes".into()], starts: vec!["container/safe".into()] }
     );
 }
 

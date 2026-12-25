@@ -47,7 +47,7 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     pub programs: Vec<Kept>,
-    pub start: Option<Start>,
+    pub starts: Vec<Start>,
     /// The second question, before the copies go away.
     pub is_second: bool,
 }
@@ -56,8 +56,8 @@ pub struct Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
     Ask(Question),
-    /// The key is here now. The program of [`Start::program`] can start.
-    Start(String),
+    /// The keys are here now. The programs of [`Start::program`] can start.
+    Start(Vec<String>),
 }
 
 /// What an answer does.
@@ -66,54 +66,69 @@ pub enum Act {
     /// Opens the page for the password.
     ShowPassword,
     Ask(Question),
-    /// Deletes these copies and then starts a program.
-    Delete { names: Vec<String>, start: Option<String> },
+    /// Deletes these copies and then starts these programs.
+    Delete { names: Vec<String>, starts: Vec<String> },
 }
 
 /// The state since the start of the computer.
 #[derive(Default)]
 pub struct OldMemory {
     seen: bool,
-    start: Option<Start>,
+    /// More than one program can start with the computer.
+    starts: Vec<Start>,
     /// The page for the password is open.
     typing: bool,
 }
 
 impl OldMemory {
     pub const fn new() -> Self {
-        Self { seen: false, start: None, typing: false }
+        Self { seen: false, starts: Vec::new(), typing: false }
     }
 
     /// A program did not start, because its copy has no key here.
     pub fn start_waits(&mut self, start: Start) {
-        self.start = Some(start);
+        self.starts.retain(|one| one.name != start.name);
+        self.starts.push(start);
+    }
+
+    /// A start can fail while the question about its program is already open. Returns true for a change.
+    pub fn join(&mut self, question: &mut Question) -> bool {
+        let (late, other): (Vec<_>, Vec<_>) = core::mem::take(&mut self.starts)
+            .into_iter()
+            .partition(|start| question.programs.iter().any(|one| one.name == start.name));
+        self.starts = other;
+        let before = question.starts.len();
+        question.starts.extend(late);
+        question.starts.len() > before
     }
 
     /// [`Self::next`] can have something to do.
     pub fn is_due(&self) -> bool {
-        !self.seen || self.start.is_some() || self.typing
+        !self.seen || !self.starts.is_empty() || self.typing
     }
 
     /// The desktop calls this while no other question and no page for a password is open. `kept`: all copies
     /// without a key.
     pub fn next(&mut self, kept: Vec<Kept>) -> Option<Next> {
         let is_kept = |start: &Start| kept.iter().any(|one| one.name == start.name);
-        let start = self.start.take();
-        if core::mem::take(&mut self.typing) {
-            // The person did not type the right password. The program stays closed.
-            return start.filter(|start| !is_kept(start)).map(|start| Next::Start(start.program));
+        let (waiting, free): (Vec<_>, Vec<_>) = core::mem::take(&mut self.starts).into_iter().partition(is_kept);
+        let is_typed = core::mem::take(&mut self.typing);
+        if !is_typed {
+            self.starts = waiting;
         }
-        if let Some(start) = start {
-            if !is_kept(&start) {
-                return Some(Next::Start(start.program));
-            }
-            let mut programs = kept;
-            if self.seen {
-                programs.retain(|one| one.name == start.name);
-            }
-            return Some(Next::Ask(Question { programs, start: Some(start), is_second: false }));
+        // Otherwise the person did not type the password of the waiting programs. They stay closed.
+        if !free.is_empty() {
+            return Some(Next::Start(free.into_iter().map(|start| start.program).collect()));
         }
-        (!self.seen && !kept.is_empty()).then_some(Next::Ask(Question { programs: kept, start: None, is_second: false }))
+        if is_typed {
+            return None;
+        }
+        let starts = core::mem::take(&mut self.starts);
+        let mut programs = kept;
+        if self.seen {
+            programs.retain(|one| starts.iter().any(|start| start.name == one.name));
+        }
+        (!programs.is_empty()).then_some(Next::Ask(Question { programs, starts, is_second: false }))
     }
 
     /// The person saw the question. It comes again only with the start of such a program.
@@ -126,13 +141,14 @@ impl OldMemory {
         self.seen = true;
         match answer {
             Answer::TypePassword => {
-                (self.start, self.typing) = (question.start, true);
+                self.typing = true;
+                self.starts.extend(question.starts);
                 Act::ShowPassword
             }
             Answer::Delete => Act::Ask(Question { is_second: true, ..question }),
             Answer::Sure => Act::Delete {
                 names: question.programs.into_iter().map(|one| one.name).filter(|name| is_kept(name)).collect(),
-                start: question.start.map(|start| start.program),
+                starts: question.starts.into_iter().map(|start| start.program).collect(),
             },
         }
     }
@@ -161,7 +177,7 @@ pub fn names<'a>(programs: impl Iterator<Item = &'a Kept>) -> String {
 impl Question {
     /// The question from Settings, about all programs.
     pub fn about_all(programs: Vec<Kept>) -> Self {
-        Self { programs, start: None, is_second: false }
+        Self { programs, starts: Vec::new(), is_second: false }
     }
 
     /// A password from before can open at least one copy.
@@ -171,7 +187,7 @@ impl Question {
 
     /// The question belongs to the start of one program.
     fn is_start(&self) -> bool {
-        self.start.is_some() && self.programs.len() == 1
+        !self.starts.is_empty() && self.programs.len() == 1
     }
 
     pub fn title(&self) -> String {

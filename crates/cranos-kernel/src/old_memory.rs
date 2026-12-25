@@ -58,7 +58,7 @@ pub fn programs() -> Option<Vec<Kept>> {
 /// Shows the question when nothing else is open. Returns `true` when the desktop changed.
 pub fn poll(shared: &Shared) -> bool {
     if shared.borrow().desktop.has_popover() {
-        return turn_gate(shared);
+        return turn(shared);
     }
     if !STATE.lock().is_due() || lock_screen::is_shown() || session_end::is_active() {
         return false;
@@ -68,20 +68,25 @@ pub fn poll(shared: &Shared) -> bool {
     match next {
         None => return false,
         Some(Next::Ask(question)) => show(shared, question),
-        Some(Next::Start(program)) => start(shared, &program),
+        Some(Next::Start(programs)) => programs.iter().for_each(|program| start(shared, program)),
     }
     true
 }
 
-fn turn_gate(shared: &Shared) -> bool {
+/// The answers become free, and a late start joins the question.
+fn turn(shared: &Shared) -> bool {
     let mut s = shared.borrow_mut();
-    let now = crate::cpu::now_nanos();
-    let is_free = s.desktop.memory_question.as_mut().is_some_and(|shown| shown.gate.turn(now));
+    let Some(shown) = s.desktop.memory_question.as_mut() else { return false };
+    let is_free = shown.gate.turn(crate::cpu::now_nanos());
+    let mut state = STATE.lock();
     if is_free {
-        STATE.lock().was_seen();
+        state.was_seen();
+    }
+    let is_new = is_free | state.join(&mut shown.question);
+    if is_new {
         s.notify();
     }
-    is_free
+    is_new
 }
 
 fn show(shared: &Shared, question: Question) {
@@ -116,12 +121,10 @@ pub fn answer(shared: &Shared, question: Question, answer: Answer) {
     match act {
         Act::ShowPassword => lock_screen::open(cranos_runtime::lock::Task::Old),
         Act::Ask(question) => show(shared, question),
-        Act::Delete { names, start: program } => {
+        Act::Delete { names, starts } => {
             names.iter().for_each(|name| session_end::delete_memory(name));
             store_key::forget_old();
-            if let Some(program) = program {
-                start(shared, &program);
-            }
+            starts.iter().for_each(|program| start(shared, program));
         }
     }
     shared.borrow_mut().notify();

@@ -177,6 +177,30 @@ pub const fn advance_thermal_tier_for_workload(
     tier
 }
 
+/// Up to this power of the whole processor only few cores work.
+const LIGHT_W: u32 = 55;
+/// Light work ends at this power. The distance keeps the speed steady.
+const HEAVY_W: u32 = 75;
+/// From this temperature on the fans get loud, so the tiers count for light work too.
+const LIGHT_LIMIT_C: u8 = 95;
+
+/// Returns `true` while only few cores work. Without a power meter all work counts as heavy.
+pub const fn is_light_work(was_light: bool, cpu_w: Option<u32>) -> bool {
+    match cpu_w {
+        Some(watts) => watts <= LIGHT_W || was_light && watts < HEAVY_W,
+        None => false,
+    }
+}
+
+/// The tier for the speed of the cores.
+///
+/// The quiet fan curve lets a resting computer stay at 93 C. The tiers alone then hold the slowest speed
+/// for ever, because they need 88 C to go down. A few cores at the base speed heat the processor little, so
+/// light work gets it (tier 1) below [`LIGHT_LIMIT_C`].
+pub const fn speed_tier(tier: u8, eff_cpu_c: u8, light: bool) -> u8 {
+    if light && eff_cpu_c < LIGHT_LIMIT_C && tier > 1 { 1 } else { tier }
+}
+
 /// Computes the AMD Zen P-state (`0..=max_p`) and CPB boost enable flag for
 /// the current profile, workload activity, and thermal tier (`0..=3`).
 pub const fn select_pstate(

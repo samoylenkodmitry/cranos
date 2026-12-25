@@ -61,6 +61,15 @@ use cranos_runtime::vtx_mmio::{
     extract_mmio_store, populate_vtx_snapshot_probe_ram, snapshot_probe_guest_state,
 };
 
+use cranos_runtime::vtx_virtio::{
+    VIRTIO_BLK_S_OK, VIRTIO_BLK_SECTOR_BYTES, VIRTIO_DEVICE_ID_BLK, VIRTIO_MMIO_MAGIC,
+    VIRTIO_MMIO_VERSION_MODERN, VTX_VIO_PROBE_DISK_SECTORS, VTX_VIO_RAM_BYTES,
+    VTX_VIO_READ_SEC2_BUF_GPA, VTX_VIO_SCRATCH_GPA, VTX_VIO_SECTOR0_MAGIC, VTX_VIO_VMCALL_REPORT,
+    VTX_VIO_WRITE_BUF_GPA, VTX_VIO_WRITE_SIGNATURE, VTX_VIRTIO_GSI, VTX_VIRTIO_MMIO_GPA,
+    VtxMemDisk, VtxVirtioBlk, VtxVirtioBlkSnapshot, build_vtx_virtio_probe_disk,
+    populate_vtx_virtio_probe_ram, virtio_probe_guest_state,
+};
+
 use crate::sync::SpinMutex;
 use crate::{core_tls, cpu, idt, mem, ring0, svm};
 
@@ -2342,6 +2351,93 @@ impl VtxVcpu {
         }
     }
 
+    fn read_guest_gpa_slice(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let Some(cur_gpa) = gpa.checked_add(done as u64) else {
+                return false;
+            };
+            let Some(hpa) = self.ept_translate_gpa(cur_gpa) else {
+                return false;
+            };
+            let page_rem = (PAGE_4K as usize) - ((cur_gpa as usize) & ((PAGE_4K as usize) - 1));
+            let take = (dst.len() - done).min(page_rem);
+            unsafe {
+                core::ptr::copy_nonoverlapping(hpa as *const u8, dst.as_mut_ptr().add(done), take);
+            }
+            done += take;
+        }
+        true
+    }
+
+    fn write_guest_gpa_slice(&self, gpa: u64, src: &[u8]) -> bool {
+        let mut done = 0usize;
+        while done < src.len() {
+            let Some(cur_gpa) = gpa.checked_add(done as u64) else {
+                return false;
+            };
+            let Some(hpa) = self.ept_translate_gpa(cur_gpa) else {
+                return false;
+            };
+            let page_rem = (PAGE_4K as usize) - ((cur_gpa as usize) & ((PAGE_4K as usize) - 1));
+            let take = (src.len() - done).min(page_rem);
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(done), hpa as *mut u8, take);
+            }
+            done += take;
+        }
+        true
+    }
+
+    fn dispatch_virtio_mmio(
+        &mut self,
+        virtio: &mut VtxVirtioBlk,
+        bus: &mut VtxDeviceBus,
+        gpa: u64,
+        guest_rip: u64,
+    ) -> Result<bool, String> {
+        if !virtio.contains_gpa(gpa) {
+            return Ok(false);
+        }
+        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let mut insn_buf = [0u8; 15];
+        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn_buf);
+        let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+            format!("VirtIO MMIO decode failed at rip={guest_rip:#x} gpa={gpa:#x}: {err:?}")
+        })?;
+        let off = gpa - virtio.mmio_base();
+        let width = access.width.bytes() as u8;
+        if access.is_write {
+            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+            let written = extract_mmio_store(reg_val, &access) as u32;
+            let eff = virtio.mmio_write(off, width, written);
+            bus.set_ioapic_irq(virtio.gsi(), eff.irq_level);
+            if eff.notify_queue == Some(0) {
+                let qres = virtio.process_queue(
+                    |g, d| self.read_guest_gpa_slice(g, d),
+                    |g, s| self.write_guest_gpa_slice(g, s),
+                );
+                bus.set_ioapic_irq(virtio.gsi(), qres.irq_level);
+            }
+        } else {
+            let val = u64::from(virtio.mmio_read(off, width));
+            if let Some(reg) = access.reg {
+                let old = self.regs.read_mmio_reg(reg);
+                self.regs
+                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+            }
+        }
+        let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32).ok_or_else(|| {
+            format!(
+                "invalid decoded VirtIO MMIO insn_len={} at rip={guest_rip:#x}",
+                access.insn_len
+            )
+        })?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|err| format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"))?;
+        Ok(true)
+    }
+
     fn dispatch_device_pio(&mut self, bus: &mut VtxDeviceBus, io: IoExitInfo) {
         let width: u8 = match io.size {
             IoAccessSize::Byte1 => 1,
@@ -2483,6 +2579,11 @@ impl VtxVcpu {
         let irq_guard = IrqDisableGuard::acquire();
         let max_intr_exits = max_exits.saturating_mul(8).max(4096);
         let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+        let mut virtio_blk = VtxVirtioBlk::new(
+            VTX_VIRTIO_MMIO_GPA,
+            VTX_VIRTIO_GSI,
+            VtxMemDisk::new(VTX_VIO_PROBE_DISK_SECTORS, true),
+        );
         let mut last_ns = cpu::now_nanos();
         let mut exits = 0u32;
         let mut intr_exits = 0u32;
@@ -2688,6 +2789,14 @@ impl VtxVcpu {
                 VmxExitReason::EptViolation => {
                     let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
                     let info = EptViolationInfo::from_qualification(qual);
+                    match self.dispatch_virtio_mmio(&mut virtio_blk, &mut bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
                     match self.dispatch_device_mmio(&mut bus, gpa, guest_rip) {
                         Ok(true) => continue,
                         Ok(false) => {
@@ -4023,6 +4132,467 @@ fn format_device_probe_err(supported: bool, error: String) -> String {
         "pit_irq_count": 0,
         "lapic_eois": 0,
         "device_snapshot_crc_ok": false,
+        "halted": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Live Intel VT-x Modern `virtio-mmio` v2 Block Probe (`POST /vm/vtx_virtio_probe`)
+// ============================================================================
+
+#[derive(Default)]
+struct VirtioProbeTelemetry {
+    exits: u32,
+    intr_exits: u32,
+    irqs_injected: u32,
+    irq_window_exits: u32,
+    hlt_waits: u32,
+    halted: bool,
+    report_irq_count: Option<u64>,
+    report_sec2_sig: Option<u64>,
+    report_sec0_magic: Option<u64>,
+    vm_error: Option<u32>,
+    error: Option<String>,
+}
+
+impl VtxVcpu {
+    fn run_virtio_probe_loop(
+        &mut self,
+        virtio: &mut VtxVirtioBlk,
+        bus: &mut VtxDeviceBus,
+        max_exits: u32,
+    ) -> VirtioProbeTelemetry {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(1024);
+        let mut last_ns = cpu::now_nanos();
+        let mut t = VirtioProbeTelemetry::default();
+
+        while t.exits < max_exits {
+            let now = cpu::now_nanos();
+            let elapsed = now.saturating_sub(last_ns);
+            last_ns = now;
+            bus.poll_interrupts(elapsed, &mut self.irq_injector);
+
+            match self.prepare_irq_injection() {
+                Ok(true) => t.irqs_injected += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    t.error = Some(err);
+                    break;
+                }
+            }
+
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            if status != 0 {
+                if status == 2 {
+                    t.vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                t.error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!(
+                        "VMLAUNCH/VMRESUME failed (VMfailValid, err={:?})",
+                        t.vm_error
+                    ),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    t.error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+
+            if decoded.vm_entry_failure {
+                t.error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                t.intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if t.intr_exits >= max_intr_exits {
+                    t.error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({}) at rip={guest_rip:#x}",
+                        t.intr_exits
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            t.exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => {
+                    t.irq_window_exits += 1;
+                    continue;
+                }
+                VmxExitReason::IoInstruction => {
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        t.error = Some(format!("invalid IO_INSTRUCTION qualification {qual:#x}"));
+                        break;
+                    };
+                    self.dispatch_device_pio(bus, io);
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    match self.dispatch_virtio_mmio(virtio, bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_device_mmio(bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            t.error = Some(format!(
+                                "unexpected EPT violation at GPA {gpa:#x} (r={} w={} x={} not_present={} wp={})",
+                                info.read,
+                                info.write,
+                                info.execute,
+                                info.is_not_present(),
+                                info.is_write_protect()
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    if args.nr == VTX_VIO_VMCALL_REPORT {
+                        t.report_irq_count = Some(args.arg0);
+                        t.report_sec2_sig = Some(args.arg1);
+                        t.report_sec0_magic = Some(args.arg2);
+                    }
+                    self.regs.rax = 0;
+                }
+                VmxExitReason::Hlt => {
+                    match self.handle_interruptible_hlt(
+                        bus,
+                        &mut last_ns,
+                        guest_rip,
+                        inst_len,
+                        VTX_HLT_TIMER_WAIT_CAP_NS,
+                    ) {
+                        Ok(true) => {
+                            t.halted = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            t.hlt_waits += 1;
+                            continue;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    t.error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                t.error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
+            }
+        }
+        t
+    }
+}
+
+/// Runs the end-to-end Intel VT-x modern `virtio-mmio` v2 block I/O probe
+/// (`POST /vm/vtx_virtio_probe`), returning `(http_status, json_body)`.
+///
+/// On AMD or non-VMX hosts, fails closed with HTTP `501 Not Implemented` without `#GP`.
+pub fn run_vtx_virtio_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let body = format_virtio_probe_err(false, format!("Intel VT-x unavailable: {reason}"));
+        return ("501 Not Implemented", body);
+    }
+    let Some(caps) = probe_info.caps else {
+        let body = format_virtio_probe_err(
+            false,
+            String::from("Intel VT-x unavailable: capability snapshot missing"),
+        );
+        return ("501 Not Implemented", body);
+    };
+
+    let mut ram = match GuestRam2M::new() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = populate_vtx_virtio_probe_ram(ram.as_mut_slice()) {
+        return (
+            "500 Internal Server Error",
+            format_virtio_probe_err(true, format!("populate virtio probe RAM failed: {err:?}")),
+        );
+    }
+
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: ram.phys_addr(),
+            size: VTX_VIO_RAM_BYTES as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_probe_err(true, format!("virtio probe EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_probe_err(true, err),
+            );
+        }
+    };
+    let guest_state = match virtio_probe_guest_state(&caps) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_probe_err(true, format!("virtio probe guest state failed: {err:?}")),
+            );
+        }
+    };
+
+    let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+    let mut virtio = VtxVirtioBlk::new(
+        VTX_VIRTIO_MMIO_GPA,
+        VTX_VIRTIO_GSI,
+        build_vtx_virtio_probe_disk(),
+    );
+
+    let (t, vpid) = {
+        let mut vcpu = match VtxVcpu::new_configured(
+            caps,
+            ept,
+            GuestRamBacking::ExternalBorrowed,
+            guest_state,
+            VtxGuestRegs::default(),
+            VtxIrqInjector::new(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    "500 Internal Server Error",
+                    format_virtio_probe_err(true, err),
+                );
+            }
+        };
+        let t = vcpu.run_virtio_probe_loop(&mut virtio, &mut bus, 256);
+        (t, vcpu.vpid())
+    };
+
+    // Verify `CRNVTXV1` VirtIO snapshot capture, CRC32 decode, and restore round-trip.
+    let captured_snap = virtio.capture_snapshot();
+    let encoded_snap = captured_snap.encode();
+    let (snap_crc_ok, snap_restore_err) = match VtxVirtioBlkSnapshot::decode(&encoded_snap) {
+        Ok(decoded) => {
+            let mut restored = VtxVirtioBlk::new(0, 0, virtio.disk().clone());
+            match restored.restore_snapshot(&decoded) {
+                Ok(()) => (decoded == captured_snap, None),
+                Err(err) => (false, Some(format!("CRNVTXV1 restore failed: {err:?}"))),
+            }
+        }
+        Err(err) => (false, Some(format!("CRNVTXV1 decode failed: {err:?}"))),
+    };
+
+    let ram_bytes = ram.as_mut_slice();
+    let read_scratch_u64 = |off: usize| -> u64 {
+        let base = (VTX_VIO_SCRATCH_GPA as usize) + off;
+        u64::from_le_bytes(ram_bytes[base..base + 8].try_into().unwrap_or([0; 8]))
+    };
+    let guest_irq_count = read_scratch_u64(0x00);
+    let mmio_magic = read_scratch_u64(0x08);
+    let mmio_version = read_scratch_u64(0x10);
+    let mmio_device_id = read_scratch_u64(0x18);
+    let capacity_sectors = read_scratch_u64(0x20);
+    let write_status = read_scratch_u64(0x28);
+    let read_sec2_status = read_scratch_u64(0x30);
+    let read_sec0_status = read_scratch_u64(0x38);
+    let read_sec2_sig = read_scratch_u64(0x40);
+    let read_sec0_magic = read_scratch_u64(0x48);
+    let used_idx = read_scratch_u64(0x50);
+
+    let wr_off = VTX_VIO_WRITE_BUF_GPA as usize;
+    let rd2_off = VTX_VIO_READ_SEC2_BUF_GPA as usize;
+    let sector2_full_match = ram_bytes[wr_off..wr_off + VIRTIO_BLK_SECTOR_BYTES]
+        == ram_bytes[rd2_off..rd2_off + VIRTIO_BLK_SECTOR_BYTES];
+    let sector0_magic_match = read_sec0_magic == VTX_VIO_SECTOR0_MAGIC;
+
+    let vstats = virtio.stats();
+    let bstats = bus.stats();
+    let dirty_sectors = virtio.disk().dirty_sectors().to_vec();
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    let id_ok = mmio_magic == u64::from(VIRTIO_MMIO_MAGIC)
+        && mmio_version == u64::from(VIRTIO_MMIO_VERSION_MODERN)
+        && mmio_device_id == u64::from(VIRTIO_DEVICE_ID_BLK)
+        && capacity_sectors == VTX_VIO_PROBE_DISK_SECTORS;
+    let io_ok = write_status == u64::from(VIRTIO_BLK_S_OK)
+        && read_sec2_status == u64::from(VIRTIO_BLK_S_OK)
+        && read_sec0_status == u64::from(VIRTIO_BLK_S_OK)
+        && read_sec2_sig == VTX_VIO_WRITE_SIGNATURE
+        && sector2_full_match
+        && sector0_magic_match
+        && used_idx == 3
+        && vstats.requests_ok == 3
+        && vstats.requests_ioerr == 0
+        && vstats.sectors_written == 1
+        && vstats.sectors_read == 2
+        && dirty_sectors.as_slice() == [2];
+    let irq_ok = guest_irq_count == 2
+        && t.report_irq_count == Some(2)
+        && t.report_sec2_sig == Some(VTX_VIO_WRITE_SIGNATURE)
+        && t.report_sec0_magic == Some(VTX_VIO_SECTOR0_MAGIC)
+        && bstats.lapic_eois >= 2
+        && vstats.irqs_raised >= 2
+        && vstats.irqs_acked >= 2;
+    let ok = t.error.is_none()
+        && snap_restore_err.is_none()
+        && snap_crc_ok
+        && id_ok
+        && io_ok
+        && irq_ok
+        && t.halted;
+
+    let error: Option<String> = t.error.or(snap_restore_err).or_else(|| {
+        (!ok).then(|| {
+            format!(
+                "virtio probe mismatch: id_ok={id_ok} io_ok={io_ok} irq_ok={irq_ok} crc={snap_crc_ok} halted={} used={used_idx} irqs={guest_irq_count} eois={}",
+                t.halted, bstats.lapic_eois
+            )
+        })
+    });
+
+    let mut out = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "vpid": vpid,
+        "mmio_magic": mmio_magic,
+        "mmio_version": mmio_version,
+        "mmio_device_id": mmio_device_id,
+        "capacity_sectors": capacity_sectors,
+        "write_status": write_status,
+        "read_sec2_status": read_sec2_status,
+        "read_sec0_status": read_sec0_status,
+        "sector2_full_match": sector2_full_match,
+        "sector0_magic_match": sector0_magic_match,
+        "used_idx": used_idx,
+        "guest_irq_count": guest_irq_count,
+        "irqs_injected": t.irqs_injected,
+        "irq_window_exits": t.irq_window_exits,
+        "hlt_waits": t.hlt_waits,
+        "lapic_eois": bstats.lapic_eois,
+        "requests_ok": vstats.requests_ok,
+        "requests_ioerr": vstats.requests_ioerr,
+        "sectors_written": vstats.sectors_written,
+        "sectors_read": vstats.sectors_read,
+        "dirty_sectors": dirty_sectors,
+        "virtio_snapshot_bytes": encoded_snap.len(),
+        "virtio_snapshot_crc_ok": snap_crc_ok,
+        "exits": t.exits,
+        "intr_exits": t.intr_exits,
+        "halted": t.halted,
+        "arena_bytes_after": arena_bytes_after,
+        "vm_error": t.vm_error,
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_virtio_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "mmio_magic": 0,
+        "mmio_version": 0,
+        "mmio_device_id": 0,
+        "capacity_sectors": 0,
+        "sector2_full_match": false,
+        "sector0_magic_match": false,
+        "used_idx": 0,
+        "guest_irq_count": 0,
+        "virtio_snapshot_crc_ok": false,
         "halted": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,

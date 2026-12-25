@@ -3583,6 +3583,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/drivers/camera/status" {
             let body = crate::driver_host::camera_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers/net/status" {
+            let body = crate::net_driver_sdk::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/net/selftest" {
+            match crate::net_driver_sdk::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/drivers/status" {
             let id = query_param(path, "id")
                 .and_then(|s| s.parse::<u64>().ok())

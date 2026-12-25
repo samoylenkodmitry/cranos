@@ -110,6 +110,7 @@ pub mod lock;
 mod math;
 pub mod memory_check;
 pub mod mp_table;
+pub mod net_driver_sdk;
 pub mod net_iface;
 pub mod net_tasks;
 pub mod notices;

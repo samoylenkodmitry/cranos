@@ -2,7 +2,9 @@
 
 use alloc::string::String;
 
+use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_room::{Memory, Need, Reserves};
+use cranos_runtime::surface::Binding;
 use cranos_runtime::user_message::memory_is_missing;
 
 use crate::cpu::now_nanos;
@@ -51,11 +53,28 @@ pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lea
             }
         };
         let time_left = limit.saturating_sub(now_nanos());
-        if !waits || !(prepare::gives_memory() || crate::svm_uefi::gives_memory() || time_left > 0 && copies::saves_within(time_left)) {
+        let comes = || prepare::gives_memory() || crate::svm_uefi::gives_memory() || copies::saves_within(time_left);
+        if !waits || time_left == 0 || !comes() {
             crate::kprintln!("[guest-room] refused: {} MiB are missing, {} MiB are free", missing >> 20, mem::free_guest_ram_bytes() >> 20);
             return Err(memory_is_missing(missing));
         }
         cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Waits for the first picture of a guest. The guest then has the memory for its start.
+pub struct FirstPicture(Option<(Binding, SparseVmId)>);
+
+impl FirstPicture {
+    pub fn of(window: Option<Binding>, memory: Option<SparseVmId>) -> Self {
+        Self(window.zip(memory))
+    }
+
+    pub fn look(&mut self) {
+        if let Some((id, memory)) = self.0.take_if(|(id, _)| crate::live_window::has_shown(*id, None)) {
+            mem::guest_shows_picture(memory);
+            started(id.instance);
+        }
     }
 }
 

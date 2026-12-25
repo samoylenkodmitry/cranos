@@ -18,12 +18,14 @@ use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
 use cranos_runtime::gpu_startup_policy::GpuModePreference;
+use cranos_runtime::home_volume::HomeVolumeCandidate;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
 use cranos_runtime::keyboard::Layout;
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
+use cranos_runtime::storage_service::{FsKind, PartitionOwner};
 use cranos_runtime::system_config::{
     BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
     VrRuntimePref, codec_as_str, container_key, parse_codec,
@@ -31,6 +33,7 @@ use cranos_runtime::system_config::{
 use cranos_runtime::time_zone::{ClockStyle, TimeConfig, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 use cranos_runtime::vr_presentation::StreamPreferences;
+use cranos_runtime::windows_disk::WindowsDisk;
 
 use crate::ext4::DiscoveredContainerImage;
 use crate::guest_volume::discover_all_homes;
@@ -452,6 +455,52 @@ pub fn storage_snapshot(discovered_images: Vec<DiscoveredContainerImage>, sizes:
         writable_volumes: sizes.data,
         shares: share_folders(),
     }
+}
+
+/// Snapshots internal physical partitions from the storage lease table for ext4-first home
+/// volume selection and NTFS constraint clarity.
+pub(crate) fn home_volume_candidates() -> Vec<HomeVolumeCandidate> {
+    let service_running = crate::storage_bridge::is_service_ready();
+    let leases = crate::storage_bridge::LEASES.lock();
+    let linux_closed = leases.closed.why().map(String::from);
+    leases
+        .snapshot()
+        .into_iter()
+        .filter(|(desc, _)| !cranos_runtime::sticks::is_stick(&desc.vol_name))
+        .map(|(desc, owner)| {
+            let (mounted_by_service, service_rw, legacy_cranvol) = match owner {
+                PartitionOwner::StorageService { rw, mounted, .. } => (mounted, rw, false),
+                PartitionOwner::LegacyCranvol => (false, false, true),
+                PartitionOwner::HostReadOnly | PartitionOwner::Unmounting { .. } => {
+                    (false, false, false)
+                }
+            };
+            let windows_state = leases.windows.iter().find_map(|(name, state)| {
+                if *state == WindowsDisk::Asleep
+                    && matches!(desc.fs_kind, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat)
+                {
+                    Some(*state)
+                } else if name == &desc.vol_name {
+                    Some(*state)
+                } else {
+                    None
+                }
+            });
+            HomeVolumeCandidate {
+                vol: desc.vol_name,
+                fs: desc.fs_kind,
+                mib: desc.byte_len >> 20,
+                is_esp: desc.is_esp,
+                writable_backing: desc.writable_backing,
+                service_running,
+                mounted_by_service,
+                service_rw,
+                legacy_cranvol,
+                linux_closed: linux_closed.clone(),
+                windows_state,
+            }
+        })
+        .collect()
 }
 
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)

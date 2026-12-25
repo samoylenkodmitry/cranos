@@ -79,6 +79,7 @@ pub mod guest_user;
 pub mod health;
 pub mod hid_mouse;
 pub mod home_mark;
+pub mod home_volume;
 pub mod hotkeys;
 pub mod idle;
 pub mod image_lease;

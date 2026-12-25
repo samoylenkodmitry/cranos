@@ -63,6 +63,8 @@
  * width of the work area and its height << 16. The guest keeps menus inside of the work area. */
 #define CRANOS_EV_PLACE              12U
 #define CRANOS_PLACE_ZERO            (1U << 20)
+/* 11 and 13 are CRANOS_EV_KEYBOARD and CRANOS_EV_SHOW. */
+#define CRANOS_EV_PING               14U /* Ask all programs if they still answer. */
 
 /* POLL_V2 r10 state flags */
 #define CRANOS_STATE_ACTIVATED       (1ULL << 0)

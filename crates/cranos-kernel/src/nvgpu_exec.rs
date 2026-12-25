@@ -994,6 +994,29 @@ pub fn resume_compute() {
     crate::nvgpu_card::set_compute_paused(false);
 }
 
+/// Installs an already opened [`SharedCardState`] into the global compute slot (unless native
+/// bare-metal compute took ownership in the meantime).
+pub fn install_shared_compute(shared: SharedCardState) -> bool {
+    if is_compute_ready() {
+        shared.teardown();
+        return false;
+    }
+    if is_shared_compute_ready() || is_shared_compute_lost() {
+        teardown_shared();
+    }
+    let kernels = shared.kernels;
+    let stage_bytes = shared.stage_bytes();
+    unsafe {
+        COMPUTE = Some(ComputeState {
+            backend: ComputeBackend::Shared(Box::new(shared)),
+            kernels,
+            stage_bytes,
+            guest_target_va: 0,
+        });
+    }
+    true
+}
+
 /// Opens a hardware shared compute worker on the running `gpu_service` if native compute is not
 /// active and the service is ready. Rejects `software=true` workers cleanly.
 pub fn try_attach_shared_compute() -> bool {
@@ -1009,19 +1032,7 @@ pub fn try_attach_shared_compute() -> bool {
         return false;
     }
     match SharedCardState::open_hardware() {
-        Ok(shared) => {
-            let kernels = shared.kernels;
-            let stage_bytes = shared.stage_bytes();
-            unsafe {
-                COMPUTE = Some(ComputeState {
-                    backend: ComputeBackend::Shared(Box::new(shared)),
-                    kernels,
-                    stage_bytes,
-                    guest_target_va: 0,
-                });
-            }
-            true
-        }
+        Ok(shared) => install_shared_compute(shared),
         Err(err) => {
             kprintln!("[nvgpu-card] shared compute attach skipped: {}", err);
             false
@@ -1266,7 +1277,24 @@ impl ComputeState {
         Ok(va)
     }
 
-    /// Closes any active shared-card weights `ReadWindow` once upload no longer reads host RAM.
+    /// Starts non-blocking read-only model-arena mapping for shared compute (`Ok(None)` while
+    /// `CardTake(Window)` is in flight; `Ok(Some(va))` when immediately ready).
+    pub fn start_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<Option<u64>, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => self.ensure_model_arena_ro(phys, cap).map(Some),
+            ComputeBackend::Shared(s) => s.start_model_arena_ro(phys, cap),
+        }
+    }
+
+    /// Polls an in-flight shared `CardTake(Window)` started by [`start_model_arena_ro`].
+    pub fn poll_model_arena_ro(&mut self) -> Option<Result<u64, String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_model_arena_ro(),
+        }
+    }
+
+    /// Closes any active or pending shared-card weights `ReadWindow` once upload no longer reads host RAM.
     pub fn close_weights_window(&mut self) {
         if let ComputeBackend::Shared(s) = &mut self.backend {
             let _ = s.ensure_weights_window_closed();

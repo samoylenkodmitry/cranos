@@ -5665,7 +5665,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_quit(app, temporary, None)) {
+                    if entry.is_some_and(|app| live_window::open_after_close(app, temporary, None)) {
                         continue;
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
@@ -5694,7 +5694,7 @@ fn kernel_main(
                     let temporary = catalog
                         .get(idx)
                         .is_some_and(system_config::default_temporary);
-                    if live_window::open_after_quit(idx, temporary, None) {
+                    if live_window::open_after_close(idx, temporary, None) {
                         continue;
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
@@ -5743,6 +5743,7 @@ fn kernel_main(
                 }
                 UiAction::EndKeptCard(program) => kept_cards::close(&program),
                 UiAction::QuitProgram(window) => live_window::quit_programs(&[window]),
+                UiAction::CloseV2Window(window) => live_window::close_v2_window(window),
                 UiAction::RelaunchGuest(surface, app) => session_end::relaunch(surface, app),
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
@@ -6968,6 +6969,7 @@ fn kernel_main(
         } else if !guest_busy
             && !checks_password
             && !active_model_load.wants_immediate_poll()
+            && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()

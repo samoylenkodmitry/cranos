@@ -2387,10 +2387,24 @@ enum GspInitPhase {
         pci: GpuDeviceInfo,
         look: crate::read_later::Look<Result<GspFirmwareBlobs, String>>,
     },
+    ReclaimingAp {
+        pci: GpuDeviceInfo,
+        blobs: Option<GspFirmwareBlobs>,
+        ap_look: crate::read_later::Look<Option<crate::smp::ApHandle>>,
+    },
     RunningOnAp {
         handle: crate::smp::ApHandle,
         payload: Box<GspHwInitPayload>,
     },
+}
+
+fn start_reclaim_one_ap() -> crate::read_later::Look<Option<crate::smp::ApHandle>> {
+    let mut look = crate::read_later::Look::new();
+    look.start(async {
+        let _claim = crate::svm_smp::reclaim_pool_aps_for_dedicated(1).await;
+        crate::smp::alloc_dedicated_ap()
+    });
+    look
 }
 
 impl GspInitJob {
@@ -2439,6 +2453,32 @@ impl GspInitJob {
         }
     }
 
+    fn launch_with_ap(
+        &mut self,
+        pci: GpuDeviceInfo,
+        blobs: GspFirmwareBlobs,
+        handle: Option<crate::smp::ApHandle>,
+    ) -> Option<Result<String, String>> {
+        if let Some(handle) = handle {
+            let mut payload = Box::new(GspHwInitPayload {
+                pci,
+                blobs: Some(blobs),
+                result: None,
+                finished: AtomicBool::new(false),
+            });
+            let ptr = (&mut *payload) as *mut GspHwInitPayload as *mut ();
+            unsafe { crate::smp::start_dedicated_aps(&[(handle, gsp_hw_init_ap_entry, ptr)]) };
+            self.phase = GspInitPhase::RunningOnAp { handle, payload };
+            None
+        } else {
+            let res = init_gsp_hw_from_blobs(pci, blobs);
+            GSP_INITIALIZING.store(false, Ordering::Release);
+            let final_res = finish_gsp_ui_attach(res);
+            self.phase = GspInitPhase::Done(None);
+            Some(final_res)
+        }
+    }
+
     /// Advances initialization by one bounded pass; returns `Some(res)` when complete.
     pub fn poll(&mut self) -> Option<Result<String, String>> {
         match &mut self.phase {
@@ -2453,24 +2493,35 @@ impl GspInitJob {
                         return Some(Err(e));
                     }
                 };
-                if let Some(handle) = crate::smp::alloc_dedicated_ap() {
-                    let mut payload = Box::new(GspHwInitPayload {
-                        pci,
-                        blobs: Some(blobs),
-                        result: None,
-                        finished: AtomicBool::new(false),
-                    });
-                    let ptr = (&mut *payload) as *mut GspHwInitPayload as *mut ();
-                    unsafe { crate::smp::start_dedicated_aps(&[(handle, gsp_hw_init_ap_entry, ptr)]) };
-                    self.phase = GspInitPhase::RunningOnAp { handle, payload };
-                    None
+                if crate::smp::physical_cores() >= 2 && crate::smp::lapic_timer_ready() {
+                    let mut ap_look = start_reclaim_one_ap();
+                    if let Some(handle) = ap_look.poll() {
+                        self.launch_with_ap(pci, blobs, handle)
+                    } else {
+                        self.phase = GspInitPhase::ReclaimingAp {
+                            pci,
+                            blobs: Some(blobs),
+                            ap_look,
+                        };
+                        None
+                    }
                 } else {
-                    let res = init_gsp_hw_from_blobs(pci, blobs);
-                    GSP_INITIALIZING.store(false, Ordering::Release);
-                    let final_res = finish_gsp_ui_attach(res);
-                    self.phase = GspInitPhase::Done(None);
-                    Some(final_res)
+                    self.launch_with_ap(pci, blobs, None)
                 }
+            }
+            GspInitPhase::ReclaimingAp {
+                pci,
+                blobs,
+                ap_look,
+            } => {
+                let handle = ap_look.poll()?;
+                let pci = pci.clone();
+                let Some(blobs) = blobs.take() else {
+                    GSP_INITIALIZING.store(false, Ordering::Release);
+                    self.phase = GspInitPhase::Done(None);
+                    return Some(Err(String::from("missing GSP firmware blobs")));
+                };
+                self.launch_with_ap(pci, blobs, handle)
             }
             GspInitPhase::RunningOnAp { handle, payload } => {
                 if !payload.finished.load(Ordering::Acquire) || !crate::smp::is_ap_done(*handle) {
@@ -2494,7 +2545,7 @@ impl GspInitJob {
 impl Drop for GspInitJob {
     fn drop(&mut self) {
         match &mut self.phase {
-            GspInitPhase::LoadingFirmware { .. } => {
+            GspInitPhase::LoadingFirmware { .. } | GspInitPhase::ReclaimingAp { .. } => {
                 GSP_INITIALIZING.store(false, Ordering::Release);
             }
             GspInitPhase::RunningOnAp { handle, payload } => {

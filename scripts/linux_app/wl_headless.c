@@ -209,6 +209,7 @@ struct surface_state {
     /* Number of the last size request, and the serial of its first configure. An acknowledged
      * number stays with the commit, and each present names the number of its picture. */
     uint32_t request, request_serial, acked, queued_answer, answered;
+    uint32_t ping; /* The program of this window has not answered this question. 0: no question. */
     int32_t shown_w, shown_h; /* Size of the last picture. */
     int32_t place_x, place_y; /* Place of the window in the work area of the desktop. */
     int32_t min_w, min_h, max_w, max_h;
@@ -306,6 +307,7 @@ struct server_state {
     int hypercall;
     int wm_v2;
     bool ending;
+    bool pinged; /* The desktop waits for the answers of all programs. */
     int disable_wm_v2;
     uint32_t next_local_win_id;
     int ctl_fd;
@@ -2109,7 +2111,7 @@ static void send_host_surface_meta(struct server_state *srv, uint64_t request) {
     if (!request && active_wins == srv->last_meta_wins)
         return;
     srv->last_meta_wins = active_wins;
-    request |= srv->wm_v2 ? SURFACE_META_RESTORES : 0ULL;
+    request |= srv->wm_v2 ? SURFACE_META_RESTORES | SURFACE_META_PINGS : 0ULL;
     (void)cranos_vmmcall(HC_SURFACE_META, request, (uint64_t)active_wins, 0);
 }
 
@@ -2119,9 +2121,22 @@ static void sync_host_surface_meta(struct server_state *srv, int start_move) {
 }
 
 // Say that this guest takes the keyboard layouts of the desktop. An older desktop ignores the flag.
-static void offer_layouts(struct server_state *srv) {
+static void offer_layouts(struct server_state *srv, uint64_t more) {
     if (srv->hypercall && srv->xkb_state)
-        send_host_surface_meta(srv, SURFACE_META_LAYOUTS);
+        send_host_surface_meta(srv, SURFACE_META_LAYOUTS | more);
+}
+
+// Tell the desktop when each program has answered. A program without a window counts as answering.
+static void tell_answers(struct server_state *srv) {
+    if (!srv->pinged)
+        return;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->ping && s->xdg_toplevel)
+            return;
+    }
+    srv->pinged = false;
+    send_host_surface_meta(srv, SURFACE_META_ANSWERED);
 }
 
 static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
@@ -2610,6 +2625,8 @@ static void poll_open_inbox(struct server_state *srv) {
         srv->last_activity_ns = monotonic_ns();
 }
 
+static void ping_programs(struct server_state *srv);
+
 static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
                                  uint64_t local_win_id, uint64_t serial_r8,
                                  uint64_t scale_r9, uint64_t state_r10) {
@@ -2622,6 +2639,10 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
     if (kind == CRANOS_EV_KEYBOARD) {
         // The layouts belong to all windows of the guest.
         set_keyboard(srv, a, b);
+        return;
+    }
+    if (kind == CRANOS_EV_PING) {
+        ping_programs(srv);
         return;
     }
     struct surface_state *target = find_surface_by_local_win_id(srv, (uint32_t)local_win_id);
@@ -2840,6 +2861,7 @@ static int on_input_timer(void *data) {
     if (srv->first_present_written)
         tell_windows(has_window(srv));
     (void)drain_hypercall_input(srv);
+    tell_answers(srv);
     poll_open_inbox(srv);
     poll_host_clipboard(srv);
 
@@ -5324,7 +5346,13 @@ static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource
 }
 
 static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t ser) {
-    (void)c; (void)r; (void)ser;
+    struct server_state *srv = wl_resource_get_user_data(r);
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->ping == ser && wl_resource_get_client(s->resource) == c)
+            s->ping = 0;
+    }
+    tell_answers(srv);
 }
 
 static const struct xdg_wm_base_interface wm_base_impl = {
@@ -5339,6 +5367,41 @@ static void bind_wm_base(struct wl_client *client, void *data, uint32_t version,
     struct wl_resource *res = wl_resource_create(client, &xdg_wm_base_interface, (int)v, id);
     if (res)
         wl_resource_set_implementation(res, &wm_base_impl, data, NULL);
+}
+
+static enum wl_iterator_result find_wm_base(struct wl_resource *res, void *found) {
+    if (!wl_resource_instance_of(res, &xdg_wm_base_interface, &wm_base_impl))
+        return WL_ITERATOR_CONTINUE;
+    *(struct wl_resource **)found = res;
+    return WL_ITERATOR_STOP;
+}
+
+// Ask each program with a window if it still answers.
+static void ping_programs(struct server_state *srv) {
+    uint32_t serial = ++srv->serial;
+    struct surface_state *s, *other;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        s->ping = 0;
+        // After a restore a window waits for its place on the desktop, but its program must answer too.
+        if (!s->xdg_toplevel || !(s->v2_mapped || s->mapped))
+            continue;
+        struct wl_client *client = wl_resource_get_client(s->resource);
+        struct wl_resource *base = NULL;
+        wl_client_for_each_resource(client, find_wm_base, &base);
+        if (!base)
+            continue;
+        s->ping = serial;
+        int asked = 0;
+        wl_list_for_each(other, &srv->surfaces, all_link) {
+            if (other == s)
+                break;
+            asked |= other->ping == serial && wl_resource_get_client(other->resource) == client;
+        }
+        if (!asked)
+            xdg_wm_base_send_ping(base, serial);
+    }
+    srv->pinged = true;
+    tell_answers(srv);
 }
 
 /* ---- zwp_linux_dmabuf_v1 ---- */
@@ -5748,7 +5811,7 @@ static void present_cached_canvas(struct server_state *srv) {
 static int on_instant_present(int sig, void *data) {
     (void)sig;
     // The desktop may have other layouts than at the time of the snapshot.
-    offer_layouts(data);
+    offer_layouts(data, SURFACE_META_WOKE);
     present_cached_canvas((struct server_state *)data);
     return 0;
 }
@@ -6158,7 +6221,7 @@ int main(int argc, char **argv) {
     }
     srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
-        offer_layouts(&srv);
+        offer_layouts(&srv, 0);
     else
         fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
 

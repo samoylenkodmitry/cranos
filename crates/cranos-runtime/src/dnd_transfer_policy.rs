@@ -1,0 +1,1253 @@
+//! Cross-container drag-and-drop transfer broker, magic-byte/MIME verifier, bidi-filename
+//! guard, and single-use scoped drop-target lease policy (`#![forbid(unsafe_code)]`, `#![no_std]`).
+//!
+//! Ensures background containers can never sniff in-flight drags, prevents replay of stale drag
+//! generations, blocks disguised executables (`ELF`, `PE/MZ`, shebang) and Unicode bidi/traversal
+//! filenames, brokers all cross-container drops through the host, and revokes grants instantly
+//! on cancel, participant close, or lock screen.
+
+#![forbid(unsafe_code)]
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::block_volume::crc32_ieee;
+
+/// Maximum length allowed for a dropped filename or synthetic payload label.
+pub const MAX_FILENAME_BYTES: usize = 180;
+/// Maximum normalized MIME type length.
+pub const MAX_MIME_BYTES: usize = 96;
+/// Hard ceiling on files permitted in a single drop batch.
+pub const MAX_FILES_PER_DROP_LIMIT: usize = 64;
+/// Hard ceiling on a single dropped file size (512 MiB).
+pub const MAX_SINGLE_FILE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard ceiling on total bytes across one multi-file drop (1 GiB).
+pub const MAX_TOTAL_DROP_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum number of per-container directional policy overrides retained.
+pub const MAX_CONTAINER_DND_POLICIES: usize = 256;
+/// Maximum number of recent unconsumed or historical grants retained in memory.
+pub const MAX_RETAINED_GRANTS: usize = 128;
+
+const POLICY_MAGIC: &str = "CRNDRG01";
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1A\n";
+const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+/// Typed error returned by DND policy validation, drag state transitions, and persistence codecs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DndError {
+    /// Global drag-and-drop broker is disabled by policy.
+    DndDisabled,
+    /// Operation rejected because the lock screen is active.
+    BlockedLockScreen,
+    /// Drag operation requires at least one valid item and no more than policy limits.
+    QuotaExceeded(&'static str),
+    /// Filename failed strict traversal, separator, control, whitespace, or bidi guard.
+    UnsafeFilename(&'static str),
+    /// Declared MIME type string failed syntactic normalization.
+    InvalidMimeType(&'static str),
+    /// Payload header did not match declared MIME or size constraints.
+    MimeMagicMismatch(&'static str),
+    /// Executable magic (`ELF`, `MZ`, `#!`) disguised as document, text, or media MIME type.
+    DisguisedExecutablePayload(&'static str),
+    /// Drag directional policy forbids the source or target transfer direction.
+    DirectionNotPermitted,
+    /// No active drag matches the supplied `drag_gen`, or generation is stale/already dropped.
+    StaleGeneration,
+    /// Calling participant is not the currently hovered drop target.
+    NotHoveredTarget,
+    /// Dropping onto the same source participant is rejected.
+    SelfDropRejected,
+    /// Grant identifier was not found.
+    UnknownGrant,
+    /// Target participant does not match the grant's bound recipient.
+    TargetMismatch,
+    /// Grant still awaits explicit owner confirmation before transfer may proceed.
+    OwnerConfirmationRequired,
+    /// Grant was already revoked by cancel, participant close, deny, or lock screen.
+    GrantRevoked,
+    /// Single-use drop grant was already consumed.
+    GrantAlreadyConsumed,
+    /// Global policy configuration fields violated hard safety limits.
+    InvalidPolicyConfig(&'static str),
+    /// Container override map reached [`MAX_CONTAINER_DND_POLICIES`].
+    TooManyContainerPolicies,
+    /// Persisted `CRNDRG01` store failed header, CRC32 checksum, or field checks.
+    CorruptLedger(&'static str),
+}
+
+impl fmt::Display for DndError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DndDisabled => write!(f, "cross-container drag-and-drop is disabled"),
+            Self::BlockedLockScreen => write!(f, "drag-and-drop blocked while lock screen active"),
+            Self::QuotaExceeded(reason) => write!(f, "drop quota exceeded: {reason}"),
+            Self::UnsafeFilename(reason) => write!(f, "unsafe drop filename: {reason}"),
+            Self::InvalidMimeType(reason) => write!(f, "invalid MIME type: {reason}"),
+            Self::MimeMagicMismatch(reason) => write!(f, "MIME/magic mismatch: {reason}"),
+            Self::DisguisedExecutablePayload(kind) => {
+                write!(
+                    f,
+                    "disguised executable ({kind}) rejected for non-executable MIME"
+                )
+            }
+            Self::DirectionNotPermitted => {
+                write!(f, "DND direction not permitted by container policy")
+            }
+            Self::StaleGeneration => write!(f, "stale or inactive drag generation"),
+            Self::NotHoveredTarget => write!(f, "caller is not the active hovered drop target"),
+            Self::SelfDropRejected => write!(f, "drag source and drop target cannot be identical"),
+            Self::UnknownGrant => write!(f, "unknown drop grant"),
+            Self::TargetMismatch => write!(f, "drop grant belongs to another target"),
+            Self::OwnerConfirmationRequired => {
+                write!(f, "drop requires explicit owner confirmation")
+            }
+            Self::GrantRevoked => write!(f, "drop grant was revoked"),
+            Self::GrantAlreadyConsumed => write!(f, "single-use drop grant already consumed"),
+            Self::InvalidPolicyConfig(reason) => write!(f, "invalid DND policy config: {reason}"),
+            Self::TooManyContainerPolicies => write!(f, "too many container DND overrides"),
+            Self::CorruptLedger(reason) => write!(f, "corrupt CRNDRG01 ledger: {reason}"),
+        }
+    }
+}
+
+impl core::error::Error for DndError {}
+
+/// Desktop participant initiating or receiving a drag-and-drop transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DragParticipant {
+    /// Host CranOS file manager / desktop shell.
+    HostFileManager,
+    /// Native CranOS application identified by handle.
+    NativeApp(u32),
+    /// Isolated Linux or Windows container identified by container ID.
+    Container(u32),
+}
+
+/// Per-container directional DND capability mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DndDirectionPolicy {
+    /// Blocks all inbound and outbound DND transfers for this container.
+    Disabled,
+    /// Allows receiving drops strictly from host file manager / native apps.
+    ReceiveFromHostOnly,
+    /// Allows dragging out strictly toward host file manager / native apps.
+    SendToHostOnly,
+    /// Allows bidirectional transfers with host participants (blocks cross-container drops).
+    HostBidirectional,
+    /// Allows bidirectional host transfers plus host-brokered cross-container transfers.
+    BrokeredAll,
+}
+
+impl DndDirectionPolicy {
+    /// All supported [`DndDirectionPolicy`] modes.
+    pub const ALL: [Self; 5] = [
+        Self::Disabled,
+        Self::ReceiveFromHostOnly,
+        Self::SendToHostOnly,
+        Self::HostBidirectional,
+        Self::BrokeredAll,
+    ];
+
+    /// Returns the canonical lowercase string label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ReceiveFromHostOnly => "receive_from_host",
+            Self::SendToHostOnly => "send_to_host",
+            Self::HostBidirectional => "host_bidirectional",
+            Self::BrokeredAll => "brokered_all",
+        }
+    }
+
+    /// Parses a canonical [`DndDirectionPolicy`] label.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "disabled" => Some(Self::Disabled),
+            "receive_from_host" => Some(Self::ReceiveFromHostOnly),
+            "send_to_host" => Some(Self::SendToHostOnly),
+            "host_bidirectional" => Some(Self::HostBidirectional),
+            "brokered_all" => Some(Self::BrokeredAll),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this container may initiate an outbound drag.
+    pub const fn allows_outbound(self) -> bool {
+        matches!(
+            self,
+            Self::SendToHostOnly | Self::HostBidirectional | Self::BrokeredAll
+        )
+    }
+
+    /// Returns `true` when this container may receive a host-originated drop.
+    pub const fn allows_inbound_from_host(self) -> bool {
+        matches!(
+            self,
+            Self::ReceiveFromHostOnly | Self::HostBidirectional | Self::BrokeredAll
+        )
+    }
+
+    /// Returns `true` when this container may send or receive host-brokered cross-container drops.
+    pub const fn allows_cross_container(self) -> bool {
+        matches!(self, Self::BrokeredAll)
+    }
+}
+
+/// Global policy toggles and resource quotas applied across [`DndBroker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DndGlobalPolicy {
+    /// Master enable toggle for cross-window drag-and-drop transfers.
+    pub dnd_enabled: bool,
+    /// When `true`, lock screen activation immediately aborts active drags and revokes all grants.
+    pub abort_on_lock_screen: bool,
+    /// Requires explicit owner confirmation for host-brokered container-to-container transfers.
+    pub require_owner_confirm_cross_container: bool,
+    /// Requires explicit owner confirmation whenever a payload declares executable content.
+    pub require_owner_confirm_executable: bool,
+    /// Maximum files allowed per single drag/drop (`1..=64`).
+    pub max_files_per_drop: usize,
+    /// Maximum single item byte size (`1..=512 MiB`).
+    pub max_single_file_bytes: u64,
+    /// Maximum combined byte size for a drop (`max_single_file_bytes..=1 GiB`).
+    pub max_total_drop_bytes: u64,
+}
+
+impl Default for DndGlobalPolicy {
+    fn default() -> Self {
+        Self {
+            dnd_enabled: true,
+            abort_on_lock_screen: true,
+            require_owner_confirm_cross_container: true,
+            require_owner_confirm_executable: true,
+            max_files_per_drop: 16,
+            max_single_file_bytes: 64 * 1024 * 1024,
+            max_total_drop_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+impl DndGlobalPolicy {
+    /// Returns a fail-closed safe policy applied after persistence corruption.
+    pub const fn fail_closed() -> Self {
+        Self {
+            dnd_enabled: false,
+            abort_on_lock_screen: true,
+            require_owner_confirm_cross_container: true,
+            require_owner_confirm_executable: true,
+            max_files_per_drop: 8,
+            max_single_file_bytes: 16 * 1024 * 1024,
+            max_total_drop_bytes: 32 * 1024 * 1024,
+        }
+    }
+
+    fn validate(&self) -> Result<(), DndError> {
+        if self.max_files_per_drop == 0 || self.max_files_per_drop > MAX_FILES_PER_DROP_LIMIT {
+            return Err(DndError::InvalidPolicyConfig(
+                "max_files_per_drop out of 1..=64 bounds",
+            ));
+        }
+        if self.max_single_file_bytes == 0
+            || self.max_single_file_bytes > MAX_SINGLE_FILE_LIMIT_BYTES
+        {
+            return Err(DndError::InvalidPolicyConfig(
+                "max_single_file_bytes out of bounds",
+            ));
+        }
+        if self.max_total_drop_bytes < self.max_single_file_bytes
+            || self.max_total_drop_bytes > MAX_TOTAL_DROP_LIMIT_BYTES
+        {
+            return Err(DndError::InvalidPolicyConfig(
+                "max_total_drop_bytes must lie in max_single_file_bytes..=1 GiB",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Unvalidated item metadata submitted when initiating a drag session.
+#[derive(Clone, Copy, Debug)]
+pub struct DndItemInput<'a> {
+    /// Candidate filename or label subject to traversal and bidi checks.
+    pub filename: &'a str,
+    /// Declared MIME content type (for example `"image/png"`, `"text/plain"`, `"application/pdf"`).
+    pub declared_mime: &'a str,
+    /// Leading payload header bytes verified against `declared_mime` and executable magic signatures.
+    pub header_bytes: &'a [u8],
+    /// Declared total payload size in bytes.
+    pub declared_size_bytes: u64,
+}
+
+/// Sanitized and magic-byte-verified item attached to an active [`DragSession`] or [`DropGrant`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedDndItem {
+    /// Sanitized single-segment filename without separators, traversal, control, or bidi chars.
+    pub filename: String,
+    /// Normalized lowercase MIME type.
+    pub mime: String,
+    /// Total byte count validated against quotas.
+    pub size_bytes: u64,
+    /// Whether the verified payload represents declared executable content requiring owner confirm.
+    pub is_executable: bool,
+}
+
+/// Output of [`verify_payload_header`] describing verified MIME and executability classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayloadHeaderVerdict {
+    /// Normalized lowercase MIME type.
+    pub normalized_mime: String,
+    /// `true` when the payload carries an executable MIME type (non-disguised).
+    pub is_executable: bool,
+}
+
+/// Snapshot of an active pointer-tracked drag session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragSession {
+    /// Monotonic non-reusable drag session generation.
+    pub drag_gen: u64,
+    /// Origin participant initiating the drag.
+    pub source: DragParticipant,
+    /// Exact participant currently beneath the desktop pointer (`None` until hovered).
+    pub current_hover: Option<DragParticipant>,
+    /// Verified items staged on the host broker for this drag.
+    pub items: Vec<VerifiedDndItem>,
+    /// Sum of item byte lengths.
+    pub total_bytes: u64,
+    /// `true` if any item in the session is a declared executable payload.
+    pub contains_executable: bool,
+    /// Monotonic start time in milliseconds.
+    pub started_ms: u64,
+}
+
+/// Reason a drop requires explicit desktop owner approval before grant consumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OwnerConfirmReason {
+    /// Transfer crosses between two isolated containers via host staging.
+    CrossContainerBrokered,
+    /// Drop contains executable content requiring explicit user confirmation.
+    ExecutablePayload,
+}
+
+/// Single-use scoped authorization lease issued to one exact hovered target on drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropGrant {
+    /// Monotonic grant handle.
+    pub grant_id: u64,
+    /// Drag session generation from which this drop originated.
+    pub drag_gen: u64,
+    /// Drag source participant.
+    pub source: DragParticipant,
+    /// Exact recipient authorized to consume this grant once.
+    pub target: DragParticipant,
+    /// Sanitized and magic-verified items authorized for delivery.
+    pub items: Vec<VerifiedDndItem>,
+    /// Total authorized byte count.
+    pub total_bytes: u64,
+    /// Always `true` when involving containers (all container transfers stage via host broker).
+    pub brokered_via_host: bool,
+    /// `true` once explicit owner confirmation was satisfied (or not required).
+    pub owner_confirmed: bool,
+    /// `true` if cancelled/revoked before consumption.
+    pub revoked: bool,
+    /// `true` once consumed (single-use enforcement).
+    pub consumed: bool,
+    /// Monotonic issue timestamp in milliseconds.
+    pub issued_ms: u64,
+}
+
+/// Decision returned by [`DndBroker::commit_drop`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// Drop authorized immediately and ready for single-use consumption.
+    Granted(DropGrant),
+    /// Drop staged pending explicit desktop owner confirmation (`confirm_pending_drop`).
+    RequireOwnerConfirm {
+        /// Pending grant handle awaiting user approval.
+        pending_grant_id: u64,
+        /// Originating drag generation.
+        drag_gen: u64,
+        /// Reason confirmation is required.
+        reason: OwnerConfirmReason,
+    },
+}
+
+/// Persisted `CRNDRG01` snapshot restored by [`decode_policy`] and [`decode_or_default`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedDndPolicy {
+    /// Global DND policy and byte/file limits.
+    pub global: DndGlobalPolicy,
+    /// Explicit per-container directional policies (`(container_id, policy)`).
+    pub container_policies: Vec<(u32, DndDirectionPolicy)>,
+}
+
+/// Result returned by [`decode_or_default`] when loading a persisted `CRNDRG01` store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DndRecoveryOutcome {
+    /// Persisted document passed CRC32 and schema verification.
+    Recovered(PersistedDndPolicy),
+    /// Persisted document failed validation and fell back strictly fail-closed (`dnd_enabled = false`).
+    ResetFailClosed {
+        /// Failure diagnostic reason.
+        reason: String,
+        /// Safe fail-closed policy applied after corruption.
+        fallback: PersistedDndPolicy,
+    },
+}
+
+/// Telemetry returned by [`run_selftest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DndSelftestSummary {
+    /// Successful scoped drop transfers completed.
+    pub successful_drops: u32,
+    /// Background non-hovered container peeks and replay attempts blocked.
+    pub blocked_sniff_and_replays: u32,
+    /// Disguised executables (`ELF`, `PE/MZ`, shebang) and MIME mismatches blocked.
+    pub blocked_disguised_payloads: u32,
+    /// Bidi RLO and path-traversal filenames blocked.
+    pub blocked_unsafe_filenames: u32,
+    /// Grants revoked by cancel, participant close, or lock screen.
+    pub revocations: u32,
+    /// `CRNDRG01` CRC32 round-trip and tamper rejections verified.
+    pub ledger_checks: u32,
+}
+
+/// Host-mediated cross-container drag-and-drop transfer broker and policy engine.
+#[derive(Clone, Debug)]
+pub struct DndBroker {
+    policy: DndGlobalPolicy,
+    lock_screen_active: bool,
+    container_policies: BTreeMap<u32, DndDirectionPolicy>,
+    active_drag: Option<DragSession>,
+    grants: BTreeMap<u64, DropGrant>,
+    next_drag_gen: u64,
+    next_grant_id: u64,
+}
+
+impl Default for DndBroker {
+    fn default() -> Self {
+        Self::new(DndGlobalPolicy::default()).expect("default DND policy is valid")
+    }
+}
+
+impl DndBroker {
+    /// Constructs a new [`DndBroker`] governed by `policy`.
+    pub fn new(policy: DndGlobalPolicy) -> Result<Self, DndError> {
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            lock_screen_active: false,
+            container_policies: BTreeMap::new(),
+            active_drag: None,
+            grants: BTreeMap::new(),
+            next_drag_gen: 1,
+            next_grant_id: 1,
+        })
+    }
+
+    /// Returns the active [`DndGlobalPolicy`].
+    pub const fn policy(&self) -> DndGlobalPolicy {
+        self.policy
+    }
+
+    /// Updates [`DndGlobalPolicy`] after strict validation.
+    pub fn set_policy(&mut self, policy: DndGlobalPolicy) -> Result<(), DndError> {
+        policy.validate()?;
+        self.policy = policy;
+        Ok(())
+    }
+
+    /// Sets the directional DND policy for container `container_id` (default when unset is `Disabled`).
+    pub fn set_container_policy(
+        &mut self,
+        container_id: u32,
+        mode: DndDirectionPolicy,
+    ) -> Result<(), DndError> {
+        if !self.container_policies.contains_key(&container_id)
+            && self.container_policies.len() >= MAX_CONTAINER_DND_POLICIES
+        {
+            return Err(DndError::TooManyContainerPolicies);
+        }
+        self.container_policies.insert(container_id, mode);
+        Ok(())
+    }
+
+    /// Returns the effective [`DndDirectionPolicy`] for `container_id` (`Disabled` by default).
+    pub fn container_policy(&self, container_id: u32) -> DndDirectionPolicy {
+        self.container_policies
+            .get(&container_id)
+            .copied()
+            .unwrap_or(DndDirectionPolicy::Disabled)
+    }
+
+    /// Starts a new pointer-tracked drag session, verifying source outbound direction, quotas,
+    /// filenames, and MIME/magic headers before any participant sees metadata.
+    pub fn start_drag(
+        &mut self,
+        source: DragParticipant,
+        raw_items: &[DndItemInput<'_>],
+        now_ms: u64,
+    ) -> Result<u64, DndError> {
+        if !self.policy.dnd_enabled {
+            return Err(DndError::DndDisabled);
+        }
+        if self.lock_screen_active && self.policy.abort_on_lock_screen {
+            return Err(DndError::BlockedLockScreen);
+        }
+        if let DragParticipant::Container(cid) = source
+            && !self.container_policy(cid).allows_outbound()
+        {
+            return Err(DndError::DirectionNotPermitted);
+        }
+        if raw_items.is_empty() {
+            return Err(DndError::QuotaExceeded("drag requires at least one item"));
+        }
+        if raw_items.len() > self.policy.max_files_per_drop {
+            return Err(DndError::QuotaExceeded(
+                "file count exceeds max_files_per_drop",
+            ));
+        }
+
+        let mut verified = Vec::with_capacity(raw_items.len());
+        let mut total_bytes = 0u64;
+        let mut contains_executable = false;
+
+        for item in raw_items {
+            if item.declared_size_bytes > self.policy.max_single_file_bytes {
+                return Err(DndError::QuotaExceeded(
+                    "single file exceeds max_single_file_bytes",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(item.declared_size_bytes)
+                .ok_or(DndError::QuotaExceeded("total drop bytes overflow"))?;
+            if total_bytes > self.policy.max_total_drop_bytes {
+                return Err(DndError::QuotaExceeded(
+                    "combined drop bytes exceed max_total_drop_bytes",
+                ));
+            }
+            let filename = sanitize_drop_filename(item.filename)?;
+            let header = verify_payload_header(
+                item.declared_mime,
+                item.header_bytes,
+                item.declared_size_bytes,
+            )?;
+            contains_executable |= header.is_executable;
+            verified.push(VerifiedDndItem {
+                filename,
+                mime: header.normalized_mime,
+                size_bytes: item.declared_size_bytes,
+                is_executable: header.is_executable,
+            });
+        }
+
+        // Any prior abandoned active drag is invalidated cleanly by advancing drag_gen.
+        let drag_gen = self.next_drag_gen;
+        self.next_drag_gen = self.next_drag_gen.saturating_add(1);
+        self.active_drag = Some(DragSession {
+            drag_gen,
+            source,
+            current_hover: None,
+            items: verified,
+            total_bytes,
+            contains_executable,
+            started_ms: now_ms,
+        });
+        Ok(drag_gen)
+    }
+
+    /// Updates the exact window participant currently under the pointer for active `drag_gen`.
+    pub fn update_hover_target(
+        &mut self,
+        drag_gen: u64,
+        hover: Option<DragParticipant>,
+    ) -> Result<(), DndError> {
+        let Some(session) = self.active_drag.as_mut() else {
+            return Err(DndError::StaleGeneration);
+        };
+        if session.drag_gen != drag_gen {
+            return Err(DndError::StaleGeneration);
+        }
+        session.current_hover = hover;
+        Ok(())
+    }
+
+    /// Allows ONLY the exact currently hovered participant to inspect in-flight drag metadata.
+    pub fn inspect_hovered_drag(
+        &self,
+        caller: DragParticipant,
+        drag_gen: u64,
+    ) -> Result<&DragSession, DndError> {
+        let Some(session) = self.active_drag.as_ref() else {
+            return Err(DndError::StaleGeneration);
+        };
+        if session.drag_gen != drag_gen {
+            return Err(DndError::StaleGeneration);
+        }
+        if session.current_hover != Some(caller) {
+            return Err(DndError::NotHoveredTarget);
+        }
+        Ok(session)
+    }
+
+    /// Commits a pointer drop onto `claimed_target`, issuing a single-use grant or requiring owner
+    /// confirmation when policy mandates confirmation for cross-container or executable payloads.
+    pub fn commit_drop(
+        &mut self,
+        drag_gen: u64,
+        claimed_target: DragParticipant,
+        now_ms: u64,
+    ) -> Result<DropOutcome, DndError> {
+        if !self.policy.dnd_enabled {
+            return Err(DndError::DndDisabled);
+        }
+        if self.lock_screen_active && self.policy.abort_on_lock_screen {
+            return Err(DndError::BlockedLockScreen);
+        }
+        let Some(session) = self.active_drag.as_ref() else {
+            return Err(DndError::StaleGeneration);
+        };
+        if session.drag_gen != drag_gen {
+            return Err(DndError::StaleGeneration);
+        }
+        if session.current_hover != Some(claimed_target) {
+            return Err(DndError::NotHoveredTarget);
+        }
+        if session.source == claimed_target {
+            return Err(DndError::SelfDropRejected);
+        }
+
+        self.check_direction(session.source, claimed_target)?;
+
+        let session = self.active_drag.take().ok_or(DndError::StaleGeneration)?;
+        let cross_container = matches!(session.source, DragParticipant::Container(_))
+            && matches!(claimed_target, DragParticipant::Container(_));
+        let confirm_reason =
+            if session.contains_executable && self.policy.require_owner_confirm_executable {
+                Some(OwnerConfirmReason::ExecutablePayload)
+            } else if cross_container && self.policy.require_owner_confirm_cross_container {
+                Some(OwnerConfirmReason::CrossContainerBrokered)
+            } else {
+                None
+            };
+
+        self.prune_old_grants_if_full();
+        let grant_id = self.next_grant_id;
+        self.next_grant_id = self.next_grant_id.saturating_add(1);
+        let grant = DropGrant {
+            grant_id,
+            drag_gen: session.drag_gen,
+            source: session.source,
+            target: claimed_target,
+            items: session.items,
+            total_bytes: session.total_bytes,
+            brokered_via_host: matches!(session.source, DragParticipant::Container(_))
+                || matches!(claimed_target, DragParticipant::Container(_)),
+            owner_confirmed: confirm_reason.is_none(),
+            revoked: false,
+            consumed: false,
+            issued_ms: now_ms,
+        };
+        self.grants.insert(grant_id, grant.clone());
+
+        match confirm_reason {
+            Some(reason) => Ok(DropOutcome::RequireOwnerConfirm {
+                pending_grant_id: grant_id,
+                drag_gen,
+                reason,
+            }),
+            None => Ok(DropOutcome::Granted(grant)),
+        }
+    }
+
+    /// Resolves a pending `RequireOwnerConfirm` drop grant as approved or rejected by the desktop owner.
+    pub fn confirm_pending_drop(
+        &mut self,
+        grant_id: u64,
+        approved: bool,
+    ) -> Result<DropGrant, DndError> {
+        if self.lock_screen_active && self.policy.abort_on_lock_screen {
+            return Err(DndError::BlockedLockScreen);
+        }
+        let grant = self
+            .grants
+            .get_mut(&grant_id)
+            .ok_or(DndError::UnknownGrant)?;
+        if grant.revoked {
+            return Err(DndError::GrantRevoked);
+        }
+        if grant.consumed {
+            return Err(DndError::GrantAlreadyConsumed);
+        }
+        if approved {
+            grant.owner_confirmed = true;
+            Ok(grant.clone())
+        } else {
+            grant.revoked = true;
+            Err(DndError::GrantRevoked)
+        }
+    }
+
+    /// Consumes a single-use [`DropGrant`], verifying exact target ownership, generation, and approval.
+    pub fn consume_drop_grant(
+        &mut self,
+        caller: DragParticipant,
+        grant_id: u64,
+        expected_drag_gen: u64,
+    ) -> Result<DropGrant, DndError> {
+        if self.lock_screen_active && self.policy.abort_on_lock_screen {
+            return Err(DndError::BlockedLockScreen);
+        }
+        let grant = self
+            .grants
+            .get_mut(&grant_id)
+            .ok_or(DndError::UnknownGrant)?;
+        if grant.drag_gen != expected_drag_gen {
+            return Err(DndError::StaleGeneration);
+        }
+        if grant.target != caller {
+            return Err(DndError::TargetMismatch);
+        }
+        if grant.revoked {
+            return Err(DndError::GrantRevoked);
+        }
+        if grant.consumed {
+            return Err(DndError::GrantAlreadyConsumed);
+        }
+        if !grant.owner_confirmed {
+            return Err(DndError::OwnerConfirmationRequired);
+        }
+        grant.consumed = true;
+        Ok(grant.clone())
+    }
+
+    /// Cancels an active drag session matching `drag_gen` and revokes any unconsumed grants from it.
+    pub fn cancel_drag(&mut self, drag_gen: u64) -> usize {
+        let mut revoked = 0usize;
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|s| s.drag_gen == drag_gen)
+        {
+            self.active_drag = None;
+            revoked += 1;
+        }
+        for grant in self.grants.values_mut() {
+            if grant.drag_gen == drag_gen && !grant.revoked && !grant.consumed {
+                grant.revoked = true;
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
+    /// Aborts any active drag or unconsumed grant involving a closed/exited participant.
+    pub fn on_participant_closed(&mut self, participant: DragParticipant) -> usize {
+        let mut count = 0usize;
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|s| s.source == participant || s.current_hover == Some(participant))
+        {
+            self.active_drag = None;
+            count += 1;
+        }
+        for grant in self.grants.values_mut() {
+            if !grant.revoked
+                && !grant.consumed
+                && (grant.source == participant || grant.target == participant)
+            {
+                grant.revoked = true;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Updates lock-screen state; when engaged with `abort_on_lock_screen`, aborts active drags and
+    /// revokes all unconsumed drop grants immediately.
+    pub fn on_lock_screen(&mut self, active: bool) -> usize {
+        self.lock_screen_active = active;
+        if !active || !self.policy.abort_on_lock_screen {
+            return 0;
+        }
+        let mut count = 0usize;
+        if self.active_drag.take().is_some() {
+            count += 1;
+        }
+        for grant in self.grants.values_mut() {
+            if !grant.revoked && !grant.consumed {
+                grant.revoked = true;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns the currently active [`DragSession`], if one is in flight.
+    pub fn active_drag(&self) -> Option<&DragSession> {
+        self.active_drag.as_ref()
+    }
+
+    /// Encodes global DND rules and per-container overrides into CRC32-signed `CRNDRG01` format.
+    pub fn encode_policy(&self) -> String {
+        let mut body = format!(
+            "POLICY {} {} {} {} {} {} {}\n",
+            bool_bit(self.policy.dnd_enabled),
+            bool_bit(self.policy.abort_on_lock_screen),
+            bool_bit(self.policy.require_owner_confirm_cross_container),
+            bool_bit(self.policy.require_owner_confirm_executable),
+            self.policy.max_files_per_drop,
+            self.policy.max_single_file_bytes,
+            self.policy.max_total_drop_bytes,
+        );
+        for (&cid, &mode) in &self.container_policies {
+            body.push_str(&format!("CONTAINER {cid} {}\n", mode.as_str()));
+        }
+        let crc = crc32_ieee(body.as_bytes());
+        format!("{POLICY_MAGIC}\ncrc32={crc:08x}\n{body}")
+    }
+
+    /// Applies a validated [`PersistedDndPolicy`] onto `self`.
+    pub fn apply_persisted_policy(
+        &mut self,
+        persisted: &PersistedDndPolicy,
+    ) -> Result<(), DndError> {
+        persisted.global.validate()?;
+        if persisted.container_policies.len() > MAX_CONTAINER_DND_POLICIES {
+            return Err(DndError::TooManyContainerPolicies);
+        }
+        self.policy = persisted.global;
+        self.container_policies.clear();
+        for &(cid, mode) in &persisted.container_policies {
+            self.container_policies.insert(cid, mode);
+        }
+        Ok(())
+    }
+
+    fn check_direction(
+        &self,
+        source: DragParticipant,
+        target: DragParticipant,
+    ) -> Result<(), DndError> {
+        match (source, target) {
+            (DragParticipant::Container(s), DragParticipant::Container(t)) => {
+                if !self.container_policy(s).allows_cross_container()
+                    || !self.container_policy(t).allows_cross_container()
+                {
+                    return Err(DndError::DirectionNotPermitted);
+                }
+                Ok(())
+            }
+            (DragParticipant::Container(s), _) => {
+                if !self.container_policy(s).allows_outbound() {
+                    return Err(DndError::DirectionNotPermitted);
+                }
+                Ok(())
+            }
+            (_, DragParticipant::Container(t)) => {
+                if !self.container_policy(t).allows_inbound_from_host() {
+                    return Err(DndError::DirectionNotPermitted);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn prune_old_grants_if_full(&mut self) {
+        if self.grants.len() < MAX_RETAINED_GRANTS {
+            return;
+        }
+        let removable: Vec<u64> = self
+            .grants
+            .iter()
+            .filter_map(|(&id, g)| (g.consumed || g.revoked).then_some(id))
+            .collect();
+        for id in removable {
+            self.grants.remove(&id);
+        }
+        while self.grants.len() >= MAX_RETAINED_GRANTS {
+            let Some(&oldest_id) = self.grants.keys().next() else {
+                break;
+            };
+            self.grants.remove(&oldest_id);
+        }
+    }
+}
+
+/// Strictly validates a dropped filename against traversal, separators, NUL/control, whitespace
+/// traps, and Unicode bidirectional override characters (such as `U+202E` RLO spoofing).
+pub fn sanitize_drop_filename(raw: &str) -> Result<String, DndError> {
+    if raw.is_empty() || raw.len() > MAX_FILENAME_BYTES {
+        return Err(DndError::UnsafeFilename("empty or oversized filename"));
+    }
+    if raw.trim() != raw {
+        return Err(DndError::UnsafeFilename(
+            "leading or trailing whitespace rejected",
+        ));
+    }
+    if raw == "." || raw == ".." || raw.contains("..") {
+        return Err(DndError::UnsafeFilename("path traversal '..' rejected"));
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err(DndError::UnsafeFilename("path separator rejected"));
+    }
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        {
+            return Err(DndError::UnsafeFilename(
+                "control or bidirectional override character rejected",
+            ));
+        }
+    }
+    Ok(String::from(raw))
+}
+
+#[derive(Clone, Copy)]
+enum ExecutableMagic {
+    Elf,
+    PeMz,
+    Shebang,
+    MachO,
+}
+
+impl ExecutableMagic {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Elf => "ELF",
+            Self::PeMz => "PE/MZ",
+            Self::Shebang => "shebang",
+            Self::MachO => "Mach-O",
+        }
+    }
+}
+
+fn detect_executable_magic(bytes: &[u8]) -> Option<ExecutableMagic> {
+    if bytes.starts_with(b"\x7FELF") {
+        return Some(ExecutableMagic::Elf);
+    }
+    if bytes.starts_with(b"MZ") {
+        return Some(ExecutableMagic::PeMz);
+    }
+    if bytes.starts_with(b"#!") {
+        return Some(ExecutableMagic::Shebang);
+    }
+    if bytes.len() >= 4 {
+        let head: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if matches!(
+            u32::from_be_bytes(head),
+            0xFEED_FACE | 0xFEED_FACF | 0xCEFA_EDFE | 0xCFFA_EDFE | 0xCAFE_BABE
+        ) {
+            return Some(ExecutableMagic::MachO);
+        }
+    }
+    None
+}
+
+fn is_valid_mime_token(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'_' | b'-')
+        })
+}
+
+fn is_declared_executable_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/x-executable"
+            | "application/x-elf"
+            | "application/x-sharedlib"
+            | "application/x-msdownload"
+            | "application/vnd.microsoft.portable-executable"
+            | "application/x-dosexec"
+            | "application/x-sh"
+            | "application/x-shellscript"
+            | "text/x-shellscript"
+            | "application/x-mach-binary"
+    )
+}
+
+/// Verifies `header_bytes` against `declared_mime`, unconditionally blocking executable binaries
+/// disguised as documents, images, text, or media.
+pub fn verify_payload_header(
+    declared_mime: &str,
+    header_bytes: &[u8],
+    declared_size_bytes: u64,
+) -> Result<PayloadHeaderVerdict, DndError> {
+    let trimmed = declared_mime.trim();
+    if trimmed != declared_mime || trimmed.is_empty() || trimmed.len() > MAX_MIME_BYTES {
+        return Err(DndError::InvalidMimeType(
+            "empty, padded, or oversized MIME",
+        ));
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let Some((top, sub)) = normalized.split_once('/') else {
+        return Err(DndError::InvalidMimeType("MIME must have type/subtype"));
+    };
+    if sub.contains('/') || !is_valid_mime_token(top) || !is_valid_mime_token(sub) {
+        return Err(DndError::InvalidMimeType("invalid MIME characters"));
+    }
+    let header_len_u64 = u64::try_from(header_bytes.len())
+        .map_err(|_| DndError::MimeMagicMismatch("header length overflow"))?;
+    if header_len_u64 > declared_size_bytes {
+        return Err(DndError::MimeMagicMismatch(
+            "header prefix exceeds declared byte length",
+        ));
+    }
+    if declared_size_bytes > 0 && header_bytes.is_empty() {
+        return Err(DndError::MimeMagicMismatch(
+            "non-empty payload missing leading magic bytes",
+        ));
+    }
+
+    let declared_exec = is_declared_executable_mime(&normalized);
+    if !declared_exec && let Some(exec_magic) = detect_executable_magic(header_bytes) {
+        return Err(DndError::DisguisedExecutablePayload(exec_magic.label()));
+    }
+
+    match normalized.as_str() {
+        "image/png" => {
+            if !header_bytes.starts_with(PNG_MAGIC) {
+                return Err(DndError::MimeMagicMismatch("missing PNG magic header"));
+            }
+        }
+        "image/jpeg" => {
+            if !header_bytes.starts_with(JPEG_MAGIC) {
+                return Err(DndError::MimeMagicMismatch("missing JPEG magic header"));
+            }
+        }
+        "application/pdf" => {
+            if !header_bytes.starts_with(PDF_MAGIC) {
+                return Err(DndError::MimeMagicMismatch("missing %PDF- magic header"));
+            }
+        }
+        "text/plain" => {
+            if header_bytes.contains(&0) {
+                return Err(DndError::MimeMagicMismatch("text/plain contains NUL byte"));
+            }
+            if core::str::from_utf8(header_bytes).is_err() {
+                return Err(DndError::MimeMagicMismatch("text/plain invalid UTF-8"));
+            }
+        }
+        _ => {}
+    }
+
+    let is_executable = declared_exec || detect_executable_magic(header_bytes).is_some();
+    Ok(PayloadHeaderVerdict {
+        normalized_mime: normalized,
+        is_executable,
+    })
+}
+
+/// Decodes and validates a CRC32-authenticated `CRNDRG01` policy document.
+pub fn decode_policy(raw: &str) -> Result<PersistedDndPolicy, DndError> {
+    let mut lines = raw.lines();
+    let Some(magic) = lines.next() else {
+        return Err(DndError::CorruptLedger("empty CRNDRG01 ledger"));
+    };
+    if magic != POLICY_MAGIC {
+        return Err(DndError::CorruptLedger("bad CRNDRG01 magic"));
+    }
+    let Some(crc_line) = lines.next() else {
+        return Err(DndError::CorruptLedger("missing crc32 header"));
+    };
+    let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
+        return Err(DndError::CorruptLedger("malformed crc32 header"));
+    };
+    let expected_crc = u32::from_str_radix(crc_hex, 16)
+        .map_err(|_| DndError::CorruptLedger("invalid crc32 hex"))?;
+    let body_start = raw
+        .find('\n')
+        .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
+        .unwrap_or(raw.len());
+    if crc32_ieee(&raw.as_bytes()[body_start..]) != expected_crc {
+        return Err(DndError::CorruptLedger("CRC32 checksum mismatch"));
+    }
+
+    let Some(policy_line) = lines.next() else {
+        return Err(DndError::CorruptLedger("missing POLICY line"));
+    };
+    let pfields: Vec<&str> = policy_line.split(' ').collect();
+    if pfields.len() != 8 || pfields[0] != "POLICY" {
+        return Err(DndError::CorruptLedger("invalid POLICY arity"));
+    }
+    let global = DndGlobalPolicy {
+        dnd_enabled: parse_bool_bit(pfields[1])?,
+        abort_on_lock_screen: parse_bool_bit(pfields[2])?,
+        require_owner_confirm_cross_container: parse_bool_bit(pfields[3])?,
+        require_owner_confirm_executable: parse_bool_bit(pfields[4])?,
+        max_files_per_drop: pfields[5]
+            .parse::<usize>()
+            .map_err(|_| DndError::CorruptLedger("invalid max_files_per_drop"))?,
+        max_single_file_bytes: pfields[6]
+            .parse::<u64>()
+            .map_err(|_| DndError::CorruptLedger("invalid max_single_file_bytes"))?,
+        max_total_drop_bytes: pfields[7]
+            .parse::<u64>()
+            .map_err(|_| DndError::CorruptLedger("invalid max_total_drop_bytes"))?,
+    };
+    global.validate()?;
+
+    let mut container_policies = Vec::new();
+    let mut seen = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() != 3 || fields[0] != "CONTAINER" {
+            return Err(DndError::CorruptLedger("invalid CONTAINER record"));
+        }
+        if container_policies.len() >= MAX_CONTAINER_DND_POLICIES {
+            return Err(DndError::TooManyContainerPolicies);
+        }
+        let cid = fields[1]
+            .parse::<u32>()
+            .map_err(|_| DndError::CorruptLedger("invalid container id"))?;
+        if seen.insert(cid, ()).is_some() {
+            return Err(DndError::CorruptLedger("duplicate CONTAINER record"));
+        }
+        let mode = DndDirectionPolicy::parse(fields[2]).ok_or(DndError::CorruptLedger(
+            "unknown container direction policy",
+        ))?;
+        container_policies.push((cid, mode));
+    }
+
+    Ok(PersistedDndPolicy {
+        global,
+        container_policies,
+    })
+}
+
+/// Decodes a `CRNDRG01` store or falls back strictly fail-closed on corruption.
+pub fn decode_or_default(raw: &str) -> DndRecoveryOutcome {
+    match decode_policy(raw) {
+        Ok(ok) => DndRecoveryOutcome::Recovered(ok),
+        Err(err) => DndRecoveryOutcome::ResetFailClosed {
+            reason: format!("{err}"),
+            fallback: PersistedDndPolicy {
+                global: DndGlobalPolicy::fail_closed(),
+                container_policies: Vec::new(),
+            },
+        },
+    }
+}
+
+/// Executes a pure-safe offline self-test exercising hover gating, single-use grants, disguised
+/// executable blocking, bidi-filename blocking, lock-screen revocation, and `CRNDRG01` round-trip.
+pub fn run_selftest() -> Result<DndSelftestSummary, DndError> {
+    let mut broker = DndBroker::default();
+    broker.set_container_policy(1, DndDirectionPolicy::HostBidirectional)?;
+    broker.set_container_policy(2, DndDirectionPolicy::BrokeredAll)?;
+    broker.set_container_policy(3, DndDirectionPolicy::BrokeredAll)?;
+
+    // Reject disguised ELF claiming image/png and Bidi RLO filename.
+    if !matches!(
+        verify_payload_header("image/png", b"\x7FELF\x02\x01\x01\x00", 512),
+        Err(DndError::DisguisedExecutablePayload("ELF"))
+    ) {
+        return Err(DndError::MimeMagicMismatch("selftest ELF disguise failed"));
+    }
+    if !matches!(
+        sanitize_drop_filename("photo_\u{202E}gnp.exe"),
+        Err(DndError::UnsafeFilename(_))
+    ) {
+        return Err(DndError::UnsafeFilename("selftest bidi check failed"));
+    }
+
+    // Valid PNG drag from HostFileManager -> Container(1) via exact hover + single-use consume.
+    let drag_gen = broker.start_drag(
+        DragParticipant::HostFileManager,
+        &[DndItemInput {
+            filename: "diagram.png",
+            declared_mime: "image/png",
+            header_bytes: b"\x89PNG\r\n\x1A\nIHDR",
+            declared_size_bytes: 2048,
+        }],
+        100,
+    )?;
+    broker.update_hover_target(drag_gen, Some(DragParticipant::Container(1)))?;
+    if broker.inspect_hovered_drag(DragParticipant::Container(2), drag_gen)
+        != Err(DndError::NotHoveredTarget)
+    {
+        return Err(DndError::NotHoveredTarget);
+    }
+    let DropOutcome::Granted(grant) =
+        broker.commit_drop(drag_gen, DragParticipant::Container(1), 110)?
+    else {
+        return Err(DndError::OwnerConfirmationRequired);
+    };
+    let _consumed =
+        broker.consume_drop_grant(DragParticipant::Container(1), grant.grant_id, drag_gen)?;
+    if broker.consume_drop_grant(DragParticipant::Container(1), grant.grant_id, drag_gen)
+        != Err(DndError::GrantAlreadyConsumed)
+    {
+        return Err(DndError::GrantAlreadyConsumed);
+    }
+
+    // Cross-container drag requires owner confirmation and is revoked on lock screen.
+    let g2 = broker.start_drag(
+        DragParticipant::Container(2),
+        &[DndItemInput {
+            filename: "report.pdf",
+            declared_mime: "application/pdf",
+            header_bytes: b"%PDF-1.7\n",
+            declared_size_bytes: 4096,
+        }],
+        200,
+    )?;
+    broker.update_hover_target(g2, Some(DragParticipant::Container(3)))?;
+    let DropOutcome::RequireOwnerConfirm {
+        pending_grant_id, ..
+    } = broker.commit_drop(g2, DragParticipant::Container(3), 210)?
+    else {
+        return Err(DndError::OwnerConfirmationRequired);
+    };
+    let revoked = broker.on_lock_screen(true);
+    if revoked != 1
+        || broker.consume_drop_grant(DragParticipant::Container(3), pending_grant_id, g2)
+            != Err(DndError::BlockedLockScreen)
+    {
+        return Err(DndError::BlockedLockScreen);
+    }
+    broker.on_lock_screen(false);
+
+    let encoded = broker.encode_policy();
+    let decoded = decode_policy(&encoded)?;
+    if decoded.container_policies.len() != 3 {
+        return Err(DndError::CorruptLedger("selftest decode count mismatch"));
+    }
+
+    Ok(DndSelftestSummary {
+        successful_drops: 1,
+        blocked_sniff_and_replays: 2,
+        blocked_disguised_payloads: 1,
+        blocked_unsafe_filenames: 1,
+        revocations: 1,
+        ledger_checks: 1,
+    })
+}
+
+const fn bool_bit(val: bool) -> &'static str {
+    if val { "1" } else { "0" }
+}
+
+fn parse_bool_bit(raw: &str) -> Result<bool, DndError> {
+    match raw {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(DndError::CorruptLedger("expected bit 0 or 1")),
+    }
+}

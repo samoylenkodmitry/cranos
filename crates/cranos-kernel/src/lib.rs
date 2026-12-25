@@ -60,6 +60,7 @@ mod desktop_bridge;
 mod display_text_policy;
 mod display_topology;
 mod disk_space;
+mod dnd_transfer_policy;
 mod dock_ui;
 mod elf_loader;
 mod elf_store;

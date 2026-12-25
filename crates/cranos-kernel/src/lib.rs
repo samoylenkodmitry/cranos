@@ -101,6 +101,7 @@ mod llm_runtime_policy;
 mod llm_session;
 mod llm_worker;
 mod lock_screen;
+mod maintenance_sched_policy;
 mod media_session_policy;
 mod mem;
 mod memory_check;

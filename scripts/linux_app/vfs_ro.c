@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdalign.h>
@@ -289,6 +290,8 @@ struct fuse_fallocate_in {
 };
 
 #define FATTR_MODE  (1U << 0)
+#define FATTR_UID   (1U << 1)
+#define FATTR_GID   (1U << 2)
 #define FATTR_SIZE  (1U << 3)
 #define FATTR_MTIME (1U << 5)
 
@@ -339,6 +342,8 @@ struct fuse_dirent {
 #define VFS_OP_FSYNC     15U
 #define VFS_OP_UTIMENS   16U
 #define VFS_OP_FALLOCATE 17U
+/* A fallocate with this mode leaves the size of the file. */
+#define VFS_KEEP_SIZE 1U
 
 /* This bridge can save a document. The desktop asks each running bridge and not the image. */
 #ifndef VFS_STAT_CAN_SAVE
@@ -348,6 +353,8 @@ struct fuse_dirent {
 #define VFS_FLAG_IS_DIR     (1U << 0)
 #define VFS_FLAG_IS_SYMLINK (1U << 1)
 #define VFS_FLAG_WRITABLE   (1U << 2)
+/* The home: no other guest and no other folder of this guest can change it. */
+#define VFS_FLAG_ONE_WRITER (1U << 3)
 
 #define VFS_MAX_READ_REPLY (1024U * 1024U)
 #define VFS_MAX_WRITE_REQ  (512U * 1024U)
@@ -384,6 +391,9 @@ struct fuse_dirent {
 #define FUSE_MAX_PAGES (1U << 22)
 #endif
 
+#ifndef FUSE_WRITEBACK_CACHE
+#define FUSE_WRITEBACK_CACHE (1U << 16)
+#endif
 #ifndef FUSE_BIG_WRITES
 #define FUSE_BIG_WRITES (1U << 5)
 #endif
@@ -465,6 +475,8 @@ static uint64_t get_le64(const unsigned char *p) {
 static uint32_t g_rpc_unsaved;
 /* The time of the last change of a content or a name, from the answer of the desktop. */
 static uint32_t g_rpc_changed;
+/* The time that the file has after the last write, in seconds. 0 comes from an older service. */
+static uint32_t g_rpc_mtime;
 
 static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
                       uint32_t aux0, const char *path,
@@ -568,6 +580,7 @@ static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
     }
     if (op == VFS_OP_WRITE || op == VFS_OP_TRUNCATE || op == VFS_OP_FALLOCATE || op == VFS_OP_RENAME) {
         g_rpc_changed = get_le32(g_rpc_page + 28);
+        g_rpc_mtime = op == VFS_OP_WRITE ? get_le32(g_rpc_page + 24) : 0;
     } else if (op == VFS_OP_CREATE && payload_len == 4u) {
         /* The header has the time of the file here. */
         g_rpc_changed = get_le32(g_rpc_page + VFS_HEADER_BYTES);
@@ -619,6 +632,18 @@ typedef struct {
     uint32_t ino_next, path_next;
     /* A mark for a deleted name of the image. */
     int removed;
+    /* The size and the time that Linux has for this file, see `cached`. */
+    uint64_t seen_size;
+    uint64_t seen_mtime;
+    uint32_t seen_mtime_ns;
+    /* A write came after the last time from Linux. The disk gave the file this time then, or 0. */
+    int wrote;
+    uint32_t wrote_at;
+    /* The bridge told Linux the size and the time at this moment. The first open after it sets 0. */
+    int64_t looked_us;
+    /* Somebody else changed the file. The next search for its name gets a new number. Linux only gives this
+     * one back. */
+    int old;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
 
@@ -634,6 +659,10 @@ typedef struct {
     int destroyed;
     /* An overlay of this guest has its changes here. */
     int layers;
+    /* This mount is the home of the only guest that changes it. Linux keeps the writes of the programs for a
+     * moment and sends them together. It trusts its own size and time of each file then, and it does not
+     * look at the answers of this bridge. */
+    int cached;
     /* Makes the names of the kept files unique among all guests. */
     uint64_t kept_tag;
     uint32_t kept_count;
@@ -673,7 +702,9 @@ static void inode_index(VfsState *st, VfsInode *node) {
     node->used = 1;
     node->ino_next = *bucket;
     *bucket = (uint32_t)(node - st->nodes);
-    put_in_path_table(st, node);
+    if (!node->old) {
+        put_in_path_table(st, node);
+    }
 }
 
 /* The node is not in use any more. */
@@ -684,7 +715,9 @@ static void inode_free(VfsState *st, VfsInode *node) {
         at = &st->nodes[*at].ino_next;
     }
     *at = node->ino_next;
-    take_from_path_table(st, node);
+    if (!node->old) {
+        take_from_path_table(st, node);
+    }
     node->used = 0;
     node->nlookup = 0;
     node->ino_next = st->free_slot;
@@ -732,6 +765,11 @@ static int vfs_state_grow(VfsState *st, size_t cap) {
 /* Linux has each change on the disk after 90 s. `unsaved_files.rs` has the same number. */
 #define VFS_WRITTEN_AFTER 900u
 
+/* An open mostly follows the search for its name at once. A later open must look at the disk again. */
+#ifndef VFS_FRESH_US
+#define VFS_FRESH_US 2000
+#endif
+
 /* Notes the last change for this file. */
 static void node_changed(VfsInode *node) {
     uint32_t at = g_rpc_changed;
@@ -774,7 +812,8 @@ static int node_rpc(VfsInode *node, uint32_t magic, uint16_t op, uint64_t arg0, 
     return err;
 }
 
-static int vfs_state_init(VfsState *st) {
+/* The first folder of a mount with the cache is the home. */
+static int vfs_state_init(VfsState *st, int cached) {
     memset(st, 0, sizeof(*st));
     if (vfs_state_grow(st, 256) != 0) {
         return -ENOMEM;
@@ -785,7 +824,8 @@ static int vfs_state_init(VfsState *st) {
     root->parent = FUSE_ROOT_ID;
     root->nlookup = 1;
     root->is_dir = 1;
-    root->path[0] = '/';
+    snprintf(root->path, sizeof(root->path), "%s", cached ? "/home" : "/");
+    st->cached = cached;
     inode_index(st, root);
     st->next_ino = FUSE_ROOT_ID + 1;
     st->kept_tag = ((uint64_t)time(NULL) << 24) ^ (uint64_t)getpid();
@@ -850,6 +890,48 @@ static VfsInode *inode_intern(VfsState *st, uint64_t parent, const char *path,
     snprintf(node->path, sizeof(node->path), "%s", path);
     inode_index(st, node);
     return node;
+}
+
+static int64_t clock_us(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+/* Linux has these facts of a file from now on. */
+static void node_seen(VfsInode *node) {
+    node->looked_us = clock_us();
+    node->seen_size = node->size;
+    node->seen_mtime = node->mtime;
+    node->seen_mtime_ns = 0;
+    node->wrote = 0;
+}
+
+/* Gives the file the time that Linux has for it. The mount with the cache counts whole seconds. The disk mostly
+ * gave the file the same second at the last write, so most new files need no request. */
+static int node_send_time(const VfsState *st, VfsInode *node, uint64_t mtime, uint32_t mtime_ns) {
+    int has_it = st->cached && node->wrote && node->wrote_at != 0 && node->wrote_at == mtime;
+    int err = has_it ? 0 : vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, mtime, mtime_ns, 0, node->path, NULL, 0, NULL,
+                                      NULL, NULL, NULL, NULL, 0, NULL);
+    if (err == 0) {
+        node->seen_mtime = mtime;
+        node->seen_mtime_ns = mtime_ns;
+        node->wrote = 0;
+    }
+    return err;
+}
+
+/* Looks at the facts that the disk has for a name. Linux sends all changes of a file before its last close.
+ * When the disk has another size or time after that, somebody else changed the file. Linux would keep its
+ * own size, so the name gets a new number. */
+static void inode_renew(VfsState *st, const char *path, int is_file, uint64_t size, uint32_t mtime) {
+    VfsInode *node = st->cached ? inode_find_by_path(st, path) : NULL;
+    if (!node || node->is_dir || node->is_symlink || node->opens > 0 ||
+        (is_file && node->seen_size == size && (uint32_t)node->seen_mtime == mtime)) {
+        return;
+    }
+    take_from_path_table(st, node);
+    node->old = 1;
 }
 
 static void inode_forget(VfsState *st, uint64_t ino, uint64_t nlookup) {
@@ -922,7 +1004,7 @@ static void inode_move_path(VfsState *st, const char *old_path, const char *new_
     size_t old_len = strlen(old_path);
     for (size_t i = 1; i < st->cap; ++i) {
         VfsInode *node = &st->nodes[i];
-        if (!node->used || strncmp(node->path, old_path, old_len) != 0 ||
+        if (!node->used || node->old || strncmp(node->path, old_path, old_len) != 0 ||
             (node->path[old_len] != '\0' && node->path[old_len] != '/')) {
             continue;
         }
@@ -1085,6 +1167,11 @@ static void inode_release(VfsState *st, uint64_t ino) {
     VfsInode *node = inode_find_by_id(st, ino);
     if (!node || node->opens == 0 || --node->opens > 0) {
         return;
+    }
+    if (st->cached && node->wrote && !node->kept) {
+        /* The last write overtook the time of the file on its way here. */
+        (void)node_send_time(st, node, node->seen_mtime, node->seen_mtime_ns);
+        node->wrote = 0;
     }
     if (node->told) {
         node_saved(node);
@@ -1358,6 +1445,15 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
     const uint8_t *body = req_buf + sizeof(in);
     size_t body_len = req_len - sizeof(in);
 
+    if (st->cached && in.opcode != FUSE_FORGET && in.opcode != FUSE_BATCH_FORGET && in.opcode != FUSE_RELEASE) {
+        const VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (node && node->old) {
+            /* Linux then searches the name again. */
+            write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);
+            return;
+        }
+    }
+
     switch (in.opcode) {
     case FUSE_INIT: {
         if (body_len < sizeof(struct fuse_init_in)) {
@@ -1376,10 +1472,15 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                                 : VFS_MAX_READ_REPLY;
         /* Without big writes the guest cuts each write into requests of 4 KiB. */
         out.flags = (init_in.flags & (FUSE_MAX_PAGES | FUSE_BIG_WRITES));
-        out.max_background = 4;
-        out.congestion_threshold = 2;
+        st->cached &= (init_in.flags & FUSE_WRITEBACK_CACHE) != 0;
+        out.flags |= st->cached ? FUSE_WRITEBACK_CACHE : 0;
+        /* Linux stops the writes of its cache at the second number of requests on their way. */
+        out.max_background = st->cached ? 64 : 4;
+        out.congestion_threshold = st->cached ? 48 : 2;
         out.max_write = st->rw_enabled ? VFS_MAX_WRITE_REQ : 4096u;
-        out.time_gran = 1u;
+        /* The answers of this bridge have whole seconds. The time of a file must not change when Linux
+         * forgets its own. */
+        out.time_gran = st->cached ? 1000000000u : 1u;
         out.max_pages = 256u;
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
@@ -1463,8 +1564,10 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             return;
         }
         int is_dir = (flags & VFS_FLAG_IS_DIR) != 0;
+        uint64_t parent_ino = parent->ino;
+        inode_renew(st, child_path, (flags & (VFS_FLAG_IS_DIR | VFS_FLAG_IS_SYMLINK)) == 0, size, mtime);
         VfsInode *child =
-            inode_intern(st, parent->ino, child_path, is_dir, size);
+            inode_intern(st, parent_ino, child_path, is_dir, size);
         if (!child) {
             write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0,
                         resp_len_out);
@@ -1475,6 +1578,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         child->writable = st->rw_enabled && ((flags & VFS_FLAG_WRITABLE) != 0);
         child->mode = st->rw_enabled ? mode : 0;
         child->mtime = mtime;
+        if (child->opens == 0) {
+            node_seen(child);
+        }
         struct fuse_entry_out out;
         memset(&out, 0, sizeof(out));
         out.nodeid = child->ino;
@@ -1675,6 +1781,23 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                         resp_len_out);
             return;
         }
+        /* Linux keeps a name for a second. When somebody else changed the file meanwhile, an open would read the
+         * new text with the old size and fill the rest with zeros. This error makes Linux look for the name again. */
+        int64_t looked_us = node->looked_us;
+        node->looked_us = 0;
+        if (st->cached && node->opens == 0 && clock_us() - looked_us > VFS_FRESH_US) {
+            uint64_t size = 0;
+            uint32_t flags = 0, mode = 0, mtime = 0;
+            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0, &size, &flags, &mode, &mtime,
+                                 NULL, 0, NULL);
+            if (err == 0) {
+                inode_renew(st, node->path, (flags & (VFS_FLAG_IS_DIR | VFS_FLAG_IS_SYMLINK)) == 0, size, mtime);
+            }
+            if (err == -ENOENT || node->old) {
+                write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);
+                return;
+            }
+        }
         struct fuse_open_in op;
         memcpy(&op, body, sizeof(op));
         int acc = (int)(op.flags & O_ACCMODE);
@@ -1763,6 +1886,13 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 break;
             }
         }
+        /* Somebody else changed the file after the open. Linux keeps the old size. It would put zeros in the
+         * place of a missing text, or cut a longer text there. */
+        uint64_t end = rd.offset + got;
+        if (st->cached && ((got < want && end < node->seen_size) || (got > 0 && end > node->seen_size))) {
+            write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);
+            return;
+        }
         struct fuse_out_header hdr = {(uint32_t)(sizeof(hdr) + got), 0,
                                       in.unique};
         memcpy(resp_buf, &hdr, sizeof(hdr));
@@ -1772,6 +1902,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
 
     case FUSE_RELEASE:
     case FUSE_FLUSH: {
+        if (st->cached && in.opcode == FUSE_FLUSH) {
+            /* Linux sends the writes of a file before this question, so nothing is left. It asks only once. */
+            write_reply(resp_buf, resp_cap, in.unique, -ENOSYS, NULL, 0, resp_len_out);
+            return;
+        }
         VfsInode *node = inode_find_by_id(st, in.nodeid);
         int err = flush_document(node, in.opcode == FUSE_RELEASE && node && node->opens <= 1);
         if (in.opcode == FUSE_RELEASE) {
@@ -1855,8 +1990,16 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         const unsigned char *src = body + sizeof(wr);
         size_t path_len = strlen(node->path);
         uint64_t written = 0;
-        int err = node_rpc(node, VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags, (uint32_t)path_len, src,
-                           wr.size, &written, NULL, 0, NULL);
+        int err = 0;
+        do {
+            uint64_t part = 0;
+            err = node_rpc(node, VFS2_MAGIC, VFS_OP_WRITE, wr.offset + written, wr.flags, (uint32_t)path_len,
+                           src + written, wr.size - written, &part, NULL, 0, NULL);
+            written += err < 0 ? 0 : part;
+            /* A disk can be full after a part. A program looks at the count and asks again. The cache of Linux
+             * looks only at the error, so the program would lose the rest and never hear of it. */
+            err = st->cached && err == 0 && part == 0 && wr.size > 0 ? -ENOSPC : err;
+        } while (st->cached && err == 0 && written < wr.size);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
@@ -1865,6 +2008,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         if (wr.offset + written > node->size) {
             node->size = wr.offset + written;
         }
+        node->seen_size = node->size > node->seen_size ? node->size : node->seen_size;
+        node->wrote = 1;
+        node->wrote_at = g_rpc_mtime;
         struct fuse_write_out out;
         memset(&out, 0, sizeof(out));
         out.size = (uint32_t)written;
@@ -1907,7 +2053,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
             return;
         }
-        VfsInode *child = inode_intern(st, parent->ino, child_path, 0, size);
+        uint64_t parent_ino = parent->ino;
+        inode_renew(st, child_path, 1, size, mtime);
+        VfsInode *child = inode_intern(st, parent_ino, child_path, 0, size);
         if (!child) {
             write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
             return;
@@ -1916,6 +2064,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         child->created = 1;
         child->mode = mode;
         child->mtime = mtime;
+        if (child->opens == 0) {
+            node_seen(child);
+        }
         node_open(child);
         node_changed(child);
         struct {
@@ -2098,8 +2249,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
                 return;
             }
-            node->size = sa.size;
-            node->dirty = 1;
+            node->size = node->seen_size = sa.size;
+            node->dirty = node->wrote = 1;
+            node->wrote_at = 0;
         }
         if ((sa.valid & FATTR_MODE) != 0) {
             int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CHMOD, 0, sa.mode & 07777u, 0, node->path,
@@ -2110,8 +2262,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             }
         }
         if ((sa.valid & FATTR_MTIME) != 0) {
-            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, sa.mtime, sa.mtimensec, 0, node->path,
-                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            int err = node_send_time(st, node, sa.mtime, sa.mtimensec);
             if (err < 0) {
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
                 return;
@@ -2119,7 +2270,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         uint64_t size = node->size;
         uint32_t flags = 0, mode = node->mode, mtime = node->mtime;
-        if (vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0,
+        /* With its own cache Linux sends the time after each group of writes. It knows the rest. */
+        int only_time = st->cached && (sa.valid & (FATTR_SIZE | FATTR_MODE | FATTR_UID | FATTR_GID)) == 0;
+        if (only_time) {
+            node->mtime = (uint32_t)node->seen_mtime;
+        } else if (vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0,
                        &size, &flags, &mode, &mtime, NULL, 0, NULL) == 0) {
             node->size = size;
             node->mode = mode;
@@ -2246,6 +2401,12 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         int err = node_rpc(node, VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
                            (uint32_t)strlen(node->path), len_le, 8u, NULL, NULL, 0, NULL);
         node->dirty |= err == 0;
+        if (err == 0) {
+            uint64_t end = fa.offset + fa.length;
+            node->seen_size = (fa.mode & VFS_KEEP_SIZE) == 0 && end > node->seen_size ? end : node->seen_size;
+            node->wrote = 1;
+            node->wrote_at = 0;
+        }
         write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
         return;
     }
@@ -2331,6 +2492,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         if (is_file) {
             child->created = 1;
             node_changed(child);
+            node_seen(child);
         }
         struct fuse_entry_out out;
         memset(&out, 0, sizeof(out));
@@ -2441,6 +2603,145 @@ static int write_ready_file(const char *ready_path) {
     return 0;
 }
 
+/* The part of the memory that can hold writes of a home with the cache, in percent of the limit of Linux. */
+#ifndef VFS_CACHE_PERCENT
+#define VFS_CACHE_PERCENT "10"
+#endif
+/* The tree with documents and folders, then the home with the write cache. */
+#define VFS_CHANNELS 2
+
+/* A mount of this bridge. */
+struct channel {
+    int fd;
+    VfsState st;
+};
+
+static int open_fuse(void) {
+    int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT && mknod("/dev/fuse", S_IFCHR | 0600, makedev(10, 229)) == 0) {
+        fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        perror("vfs_ro: open /dev/fuse");
+    }
+    return fd;
+}
+
+static int mount_fuse(int fd, const char *mountpoint, int rw_mode) {
+    char opts[160];
+    snprintf(opts, sizeof(opts), "fd=%d,rootmode=40000,user_id=1000,group_id=1000,allow_other", fd);
+    /* The desktop refuses each change that it did not allow. A mount flag for the whole tree would
+     * also refuse the document of the person. */
+    unsigned long mflags = MS_NOSUID | MS_NODEV | (rw_mode ? 0UL : MS_NOEXEC);
+    const char *fstype = rw_mode ? "fuse.cranos-vfs" : "fuse.cranos-vfs-ro";
+    if (mount("cranos-vfs", mountpoint, fstype, mflags, opts) != 0) {
+        perror("vfs_ro: mount fuse");
+        return -1;
+    }
+    return 0;
+}
+
+static void write_setting(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t written = write(fd, text, strlen(text));
+        (void)written;
+        close(fd);
+    }
+}
+
+/* Mounts the home once more, with the write cache of Linux. Linux sends a write after 1.5 s at the latest, as
+ * for a home in an image. It sends it before the end of a close or an fsync. Returns the open device or -1. */
+static int mount_cached_home(const char *place) {
+    uint32_t flags = 0;
+    /* Overlayfs keeps the number of a file that it knows. A new number would end in an error for the program. */
+    if (getenv(VFS_LAYERS_ENV) != NULL ||
+        vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, "/home", NULL, 0, NULL, &flags, NULL, NULL, NULL, 0,
+                   NULL) != 0 ||
+        (flags & VFS_FLAG_ONE_WRITER) == 0 || (mkdir(place, 0700) != 0 && errno != EEXIST)) {
+        return -1;
+    }
+    int fd = open_fuse();
+    if (fd >= 0 && mount_fuse(fd, place, 1) != 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* The bridge serves both mounts now. The home with the cache takes the place of the other one. */
+static void show_cached_home(const char *place, const char *mountpoint) {
+    char home[VFS_MAX_PATH + 1], setting[96];
+    struct stat st;
+    snprintf(home, sizeof(home), "%s/home", mountpoint);
+    if (stat(place, &st) == 0 && mount(place, home, NULL, MS_BIND, NULL) == 0) {
+        write_setting("/proc/sys/vm/dirty_writeback_centisecs", "50");
+        write_setting("/proc/sys/vm/dirty_expire_centisecs", "100");
+        /* Linux gives a FUSE mount 1 % of the memory for writes. A program with a large file then waits often. */
+        snprintf(setting, sizeof(setting), "/sys/class/bdi/%u:%u/max_ratio", major(st.st_dev), minor(st.st_dev));
+        write_setting(setting, VFS_CACHE_PERCENT);
+    }
+    (void)umount2(place, MNT_DETACH);
+    (void)rmdir(place);
+}
+
+/* Answers the requests of all mounts until the last one ends. */
+static int serve(struct channel *channels, size_t count, int changes_fd) {
+    const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
+    uint8_t *req_buf = malloc(io_cap);
+    uint8_t *resp_buf = malloc(io_cap);
+    uint64_t changes = 0;
+    if (!req_buf || !resp_buf) {
+        free(req_buf);
+        free(resp_buf);
+        return -1;
+    }
+    /* A program that ends can take its request back between the poll and the read. A read that waits would then
+     * stop the other mount. */
+    for (size_t i = 0; count > 1 && i < count; ++i) {
+        (void)fcntl(channels[i].fd, F_SETFL, O_NONBLOCK);
+    }
+    size_t left = count, turn = 0;
+    while (!g_stop && left > 0) {
+        struct pollfd requests[VFS_CHANNELS];
+        for (size_t i = 0; i < count; ++i) {
+            requests[i] = (struct pollfd){.fd = channels[i].fd, .events = POLLIN};
+        }
+        if (count > 1 && poll(requests, count, -1) < 0) {
+            continue;
+        }
+        /* With one mount the read itself waits. Two busy mounts take turns. */
+        do {
+            turn = (turn + 1) % count;
+        } while (channels[turn].fd < 0 || (count > 1 && requests[turn].revents == 0));
+        struct channel *at = &channels[turn];
+        ssize_t n = read(at->fd, req_buf, io_cap);
+        if (n < 0 && errno != ENODEV && errno != ECONNABORTED) {
+            continue;
+        }
+        size_t resp_len = 0;
+        if (n >= 0) {
+            struct fuse_in_header head = {0};
+            if ((size_t)n >= sizeof(head)) {
+                memcpy(&head, req_buf, sizeof(head));
+            }
+            int counts = changes_fd >= 0 && changes_files(head.opcode);
+            if (counts) count_change(changes_fd, &changes);
+            vfs_handle_fuse_msg(&at->st, req_buf, (size_t)n, resp_buf, io_cap, &resp_len);
+            if (counts) count_change(changes_fd, &changes);
+        }
+        if (n < 0 || at->st.destroyed ||
+            (resp_len > 0 && write_all(at->fd, resp_buf, resp_len) != 0 && errno == ENODEV)) {
+            close(at->fd);
+            at->fd = -1;
+            left -= 1;
+        }
+    }
+    free(req_buf);
+    free(resp_buf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int rw_mode = 0;
     int daemon_mode = 0;
@@ -2465,44 +2766,23 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
-    if (fuse_fd < 0 && errno == ENOENT) {
-        if (mknod("/dev/fuse", S_IFCHR | 0600, makedev(10, 229)) == 0) {
-            fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
-        }
-    }
-    if (fuse_fd < 0) {
-        perror("vfs_ro: open /dev/fuse");
+    static struct channel channels[VFS_CHANNELS];
+    size_t count = 1;
+    channels[0].fd = open_fuse();
+    if (channels[0].fd < 0 || mount_fuse(channels[0].fd, mountpoint, rw_mode) != 0) {
         return 1;
     }
-
-    char opts[160];
-    snprintf(opts, sizeof(opts),
-             "fd=%d,rootmode=40000,user_id=1000,group_id=1000,allow_other",
-             fuse_fd);
-    /* The desktop refuses each change that it did not allow. A mount flag for the whole tree would
-     * also refuse the document of the person. */
-    unsigned long mflags = MS_NOSUID | MS_NODEV | (rw_mode ? 0UL : MS_NOEXEC);
-    const char *fstype = rw_mode ? "fuse.cranos-vfs" : "fuse.cranos-vfs-ro";
-    if (mount("cranos-vfs", mountpoint, fstype, mflags, opts) != 0) {
-        perror("vfs_ro: mount fuse");
-        close(fuse_fd);
-        return 1;
+    char cached_home[VFS_MAX_PATH + 1];
+    snprintf(cached_home, sizeof(cached_home), "%s-home", mountpoint);
+    /* Only the first process of a daemon can still change the mounts while the second one answers. */
+    if (rw_mode && daemon_mode && getuid() == 0) {
+        channels[1].fd = mount_cached_home(cached_home);
+        count += channels[1].fd >= 0;
     }
 
     int changes_fd = -1;
-    uint64_t changes = 0;
     if (rw_mode) {
         changes_fd = open(CRANOS_VFS_CHANGES_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    }
-
-    /* Drop root privileges immediately after mount before serving any request. */
-    if (getuid() == 0) {
-        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
-            perror("vfs_ro: drop privileges");
-            close(fuse_fd);
-            return 1;
-        }
     }
 
     struct sigaction sa;
@@ -2516,20 +2796,18 @@ int main(int argc, char **argv) {
     if (daemon_mode) {
         if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
             perror("vfs_ro: pipe2");
-            close(fuse_fd);
             return 1;
         }
         pid_t dpid = fork();
         if (dpid < 0) {
             perror("vfs_ro: fork");
-            close(ready_pipe[0]);
-            close(ready_pipe[1]);
-            close(fuse_fd);
             return 1;
         }
         if (dpid > 0) {
             close(ready_pipe[1]);
-            close(fuse_fd);
+            for (size_t i = 0; i < count; ++i) {
+                close(channels[i].fd);
+            }
             unsigned char ok = 0;
             ssize_t rn = -1;
             do {
@@ -2537,6 +2815,9 @@ int main(int argc, char **argv) {
             } while (rn < 0 && errno == EINTR);
             close(ready_pipe[0]);
             if (rn == 1 && ok == 1) {
+                if (count > 1) {
+                    show_cached_home(cached_home, mountpoint);
+                }
                 _exit(0);
             }
             if (ready_path) {
@@ -2548,95 +2829,61 @@ int main(int argc, char **argv) {
         }
         close(ready_pipe[0]);
         (void)setsid();
+        /* The memory for the requests belongs to both processes until this one writes to it. */
+        g_rpc_faulted_len = 0;
     }
 
-    VfsState st;
-    if (vfs_state_init(&st) != 0) {
-        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
-        close(fuse_fd);
-        return 1;
+    /* Only the mounts need root. */
+    if (getuid() == 0) {
+        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+            perror("vfs_ro: drop privileges");
+            return 1;
+        }
     }
-    /* The desktop tells for each file if this guest can write it. */
-    st.rw_enabled = 1;
-    st.layers = rw_mode && getenv(VFS_LAYERS_ENV) != NULL;
+
+    for (size_t i = 0; i < count; ++i) {
+        VfsState *st = &channels[i].st;
+        if (vfs_state_init(st, i > 0) != 0) {
+            return 1;
+        }
+        /* The desktop tells for each file if this guest can write it. */
+        st->rw_enabled = 1;
+        st->layers = rw_mode && getenv(VFS_LAYERS_ENV) != NULL;
+    }
     if (rw_mode) {
-        clean_all_kept(&st);
-    }
-
-    const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
-    uint8_t *req_buf = malloc(io_cap);
-    uint8_t *resp_buf = malloc(io_cap);
-    if (!req_buf || !resp_buf) {
-        free(req_buf);
-        free(resp_buf);
-        vfs_state_free(&st);
-        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
-        close(fuse_fd);
-        return 1;
+        clean_all_kept(&channels[0].st);
     }
 
     if (write_ready_file(ready_path) != 0) {
-        free(req_buf);
-        free(resp_buf);
-        vfs_state_free(&st);
-        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
-        close(fuse_fd);
         return 1;
     }
     if (ready_pipe[1] >= 0) {
         unsigned char ok = 1;
         ssize_t wn = write(ready_pipe[1], &ok, 1);
         close(ready_pipe[1]);
-        ready_pipe[1] = -1;
         if (wn != 1) {
             if (ready_path) (void)unlink(ready_path);
-            free(req_buf);
-            free(resp_buf);
-            vfs_state_free(&st);
-            close(fuse_fd);
             return 1;
         }
     }
 
-    while (!g_stop && !st.destroyed) {
-        ssize_t n = read(fuse_fd, req_buf, io_cap);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == ENODEV) {
-                break;
-            }
-            continue;
+    int result = serve(channels, count, changes_fd);
+    for (size_t i = 0; i < count; ++i) {
+        VfsState *st = &channels[i].st;
+        if (channels[i].fd >= 0) {
+            close(channels[i].fd);
         }
-        size_t resp_len = 0;
-        struct fuse_in_header head = {0};
-        if ((size_t)n >= sizeof(head)) {
-            memcpy(&head, req_buf, sizeof(head));
-        }
-        int counts = changes_fd >= 0 && changes_files(head.opcode);
-        if (counts) count_change(changes_fd, &changes);
-        vfs_handle_fuse_msg(&st, req_buf, (size_t)n, resp_buf, io_cap,
-                            &resp_len);
-        if (counts) count_change(changes_fd, &changes);
-        if (resp_len > 0) {
-            if (write_all(fuse_fd, resp_buf, resp_len) != 0 &&
-                errno == ENODEV) {
-                break;
+        /* No program can use a file of this mount now. */
+        for (size_t slot = 1; slot < st->cap; ++slot) {
+            if (st->nodes[slot].used && st->nodes[slot].kept) {
+                inode_drop_kept(st, &st->nodes[slot]);
             }
         }
+        vfs_state_free(st);
     }
-
-    close(fuse_fd);
-    /* No program can use a file of this mount now. */
-    for (size_t i = 1; i < st.cap; ++i) {
-        if (st.nodes[i].used && st.nodes[i].kept) {
-            inode_drop_kept(&st, &st.nodes[i]);
-        }
+    if (result != 0 && ready_path) {
+        (void)unlink(ready_path);
     }
-    free(req_buf);
-    free(resp_buf);
-    vfs_state_free(&st);
-    return 0;
+    return result != 0;
 }
 #endif

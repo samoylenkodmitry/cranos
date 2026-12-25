@@ -1,9 +1,12 @@
 // Tells whether this guest writes files. A program that ends gets time as long as it does.
+// Also brings the writes of all programs out of the memory of the guest.
 #ifndef CRANOS_FILES_WRITTEN_H
 #define CRANOS_FILES_WRITTEN_H
 
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 
 // A test sets its own paths.
 #ifndef CRANOS_DISKSTATS_PATH
@@ -17,6 +20,20 @@
 // while a change is on its way.
 #ifndef CRANOS_VFS_CHANGES_PATH
 #define CRANOS_VFS_CHANGES_PATH "/run/cranos-vfs-changes"
+#endif
+
+// Linux counts here the memory with writes that it did not send yet.
+#ifndef CRANOS_MEMINFO_PATH
+#define CRANOS_MEMINFO_PATH "/proc/meminfo"
+#endif
+// Each processor has a part of these numbers. A write to this file adds them.
+#ifndef CRANOS_STAT_REFRESH_PATH
+#define CRANOS_STAT_REFRESH_PATH "/proc/sys/vm/stat_refresh"
+#endif
+
+// A slow disk gets this time before a copy of the memory or the end of the guest.
+#ifndef FILES_WAIT_MS
+#define FILES_WAIT_MS 5000
 #endif
 
 struct write_watch {
@@ -55,6 +72,40 @@ static inline int count_writes(uint64_t *count) {
         fclose(file);
     }
     return busy;
+}
+
+// The writes in the memory of the guest, in KiB.
+static inline uint64_t unsent_kib(void) {
+    char line[128];
+    unsigned long long part, all = 0;
+    FILE *file = fopen(CRANOS_STAT_REFRESH_PATH, "w");
+    if (file) {
+        fputs("1\n", file);
+        fclose(file);
+    }
+    file = fopen(CRANOS_MEMINFO_PATH, "r");
+    while (file && fgets(line, sizeof(line), file)) {
+        if (sscanf(line, "Dirty: %llu", &part) == 1 || sscanf(line, "Writeback: %llu", &part) == 1 ||
+            sscanf(line, "WritebackTmp: %llu", &part) == 1) {
+            all += part;
+        }
+    }
+    if (file) fclose(file);
+    return all;
+}
+
+// Sends all writes of this guest. sync() waits for a disk. It only starts the writes to a folder of the host.
+// Returns 0 when Linux still has some of them after FILES_WAIT_MS.
+static inline int send_all_writes(void) {
+    struct timespec start, now, pause = {0, 1000000};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        sync();
+        if (unsent_kib() == 0) return 1;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= FILES_WAIT_MS) return 0;
+        nanosleep(&pause, NULL);
+    }
 }
 
 // The time since the last write. The first call for an empty watch starts the time.

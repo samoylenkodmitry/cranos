@@ -1068,7 +1068,9 @@ int main(void) {
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);
-    assert(guest_with(OP_WRITE, HOME "/a/f", "hello") == 0 && guest(OP_READ, HOME "/a/f") == 0);
+    struct stat written;
+    assert(guest_with(OP_WRITE, HOME "/a/f", "hello") == 0 && stat("parts/" HOME "/a/f", &written) == 0);
+    assert(rd_u32(buf + 24) == (uint32_t)written.st_mtime && guest(OP_READ, HOME "/a/f") == 0);
     assert(reply_is("hello") && guest(OP_FSYNC, HOME "/a/f") == 0 && guest(OP_FSYNC, HOME) == 0);
     assert(guest(OP_STATFS, HOME) == 0 && guest(OP_STATFS, HOME "/a/f") == 0);
     assert(guest(OP_READDIR, HOME) == 0 && rd_u32(buf + 20) == 13 && buf[VFS_HEADER_BYTES] == 1);

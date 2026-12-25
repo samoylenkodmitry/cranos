@@ -3,6 +3,8 @@
 
 static char g_disk[] = "/tmp/cranos-folder-XXXXXX";
 static int g_no_exchange, g_disk_full, g_folder_lost, g_calls;
+/* The answer for the home says that no other guest changes it. */
+static int g_one_writer;
 /* The clock of the desktop and the last crash of the storage service, in tenths of a second. */
 static uint32_t g_now = 1, g_crash;
 /* This name must lead to one of the two texts after every call. */
@@ -128,7 +130,13 @@ static uint64_t host_call(unsigned char *page, size_t len) {
         int fd = open(on_disk(path), O_RDWR | (op == VFS_OP_CREATE ? O_CREAT | (int)(aux0 & O_TRUNC) : 0), 0644);
         rc = fd < 0 ? -1 : 0;
         if (fd >= 0 && op == VFS_OP_WRITE) {
-            rc = pwrite(fd, data + path_len, rest, (off_t)arg0);
+            /* This file is the free space of the disk. Another process of the test can change it. */
+            struct stat space;
+            int limited = stat(on_disk("/space"), &space) == 0;
+            size_t room = limited && (size_t)space.st_size < rest ? (size_t)space.st_size : rest;
+            errno = ENOSPC;
+            rc = rest > 0 && room == 0 ? -1 : pwrite(fd, data + path_len, room, (off_t)arg0);
+            if (limited && rc > 0) assert(truncate(on_disk("/space"), space.st_size - (off_t)rc) == 0);
             arg0 = (uint64_t)rc;
         } else if (fd >= 0 && op == VFS_OP_READ) {
             rc = pread(fd, data, arg1, (off_t)arg0);
@@ -142,10 +150,12 @@ static uint64_t host_call(unsigned char *page, size_t len) {
     put_le16(page + 6, (uint16_t)(rc < 0 ? -errno : 0));
     put_le64(page + 8, op == VFS_OP_STAT ? (uint64_t)st.st_size : arg0);
     put_le32(page + 16, op == VFS_OP_READDIR ? 0 : VFS_FLAG_WRITABLE | (S_ISDIR(st.st_mode) ? VFS_FLAG_IS_DIR : 0) |
-                                      (S_ISLNK(st.st_mode) ? VFS_FLAG_IS_SYMLINK : 0));
+                                      (S_ISLNK(st.st_mode) ? VFS_FLAG_IS_SYMLINK : 0) |
+                                      (g_one_writer && strcmp(path, "/home") == 0 ? VFS_FLAG_ONE_WRITER : 0));
     put_le32(page + 20, (uint32_t)out);
-    put_le32(page + 24, (uint32_t)st.st_mode);
-    put_le32(page + 28, op == VFS_OP_STAT ? 0 : g_now);
+    int wrote = op == VFS_OP_WRITE && rc >= 0 && lstat(on_disk(path), &st) == 0;
+    put_le32(page + 24, wrote ? (uint32_t)st.st_mtime : (uint32_t)st.st_mode);
+    put_le32(page + 28, op == VFS_OP_STAT ? (uint32_t)st.st_mtime : g_now);
     if (op == VFS_OP_CREATE && rc >= 0) {
         put_le32(page + 20, 4);
         put_le32(data, g_now);

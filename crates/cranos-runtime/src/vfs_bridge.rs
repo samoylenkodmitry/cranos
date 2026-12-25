@@ -98,6 +98,30 @@ pub const STATUS_EDQUOT: i16 = -122;
 pub const FLAG_IS_DIR: u32 = 1 << 0;
 pub const FLAG_IS_SYMLINK: u32 = 1 << 1;
 pub const FLAG_WRITABLE: u32 = 1 << 2;
+/// Only in the answer for the home of a guest. No other running guest and no other folder of this guest can
+/// change this home. The guest can then keep its writes for a moment, as it does for a disk.
+pub const FLAG_ONE_WRITER: u32 = 1 << 3;
+
+/// A place on a volume that a running guest can use.
+#[derive(Clone, Copy, Debug)]
+pub struct UsedPlace<'a> {
+    pub vol: &'a str,
+    pub path: &'a str,
+    pub writable: bool,
+    /// The guest of the home has this place too, in another folder.
+    pub own: bool,
+}
+
+/// Tells if a guest is the only one that can change its home. `others` has the places of all running guests
+/// without the home itself. A second folder of the same guest does not see writes that wait in the first one.
+pub fn has_one_writer<'a>(vol: &str, home: &str, others: impl IntoIterator<Item = UsedPlace<'a>>) -> bool {
+    let holds = |outer: &str, inner: &str| {
+        inner.strip_prefix(outer.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    !others.into_iter().any(|place| {
+        place.vol == vol && (place.writable || place.own) && (holds(place.path, home) || holds(home, place.path))
+    })
+}
 
 /// Access mode for a configured container host mount (`+mount=<alias>=<host_path>:<mode>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

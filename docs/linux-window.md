@@ -248,7 +248,7 @@ The service [`cranos_look`](../scripts/linux_app/cranos_look.c) starts with the 
 - A choice of the person stays. A `color-scheme` in the GSettings of the home comes before the look of the desktop. A theme chosen in a program is a matter of this program.
 - An image can have the real `xdg-desktop-portal`. It keeps its name on the bus. `cranos_look --backend` then gives it the settings through `org.freedesktop.impl.portal.Settings`. The portal finds it through `XDG_DATA_DIRS` and `XDG_CONFIG_DIRS`. Versions before 1.20 look only into their own folder and do not find it.
 - GTK 3 asks no portal. It follows the key `gtk-theme` of dconf. The first process of the guest puts the theme `Adwaita-dark` or `Adwaita` into the database `cranos_look`, and `cranos_look --changed` tells the programs. The [profile of dconf](../scripts/linux_app/guest_tools.py) reads the home first, so a theme of the person stays. This way needs dconf in the image and the Wayland display.
-- A GTK 3 program on the X11 display stays light. A program that reads neither the portal nor dconf stays light too. This holds for Wine and Windows.
+- A GTK 3 program on the X11 display stays light. A program that reads neither the portal nor dconf stays light too. This holds for Wine. [Windows programs](windows.md#the-stored-windows) follow the look in another way.
 
 [test_cranos_look.py](../scripts/linux_app/test_cranos_look.py) tests the service with a real bus. [test_program_look_boot.py](../scripts/test_program_look_boot.py) changes the look while programs with GTK 3, GTK 4 and Qt, Firefox and Chromium run, and compares the color of their windows.
 

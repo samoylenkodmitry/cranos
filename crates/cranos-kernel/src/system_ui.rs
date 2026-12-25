@@ -439,8 +439,8 @@ fn lock_page(shared: &Shared) {
          places that CranOS cannot reach. If you remove the password, a person with the disk can open the saved \
          memory.",
         "If you forget the password, start another system and remove the file EFI/cranos/LOCK.KEY from the EFI \
-         partition. CranOS then cannot open the memory that it saved with the password. These programs start new, \
-         and their files stay.",
+         partition. CranOS then asks for the old password before it opens the memory that it saved with it. You can \
+         also delete this memory. The programs then start new, and their files stay.",
     ] {
         Note(line.into(), ink);
     }

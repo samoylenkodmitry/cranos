@@ -1,16 +1,23 @@
-//! Bare-metal off-BSP CPU LLM worker team (`#415` point 92).
+//! Bare-metal off-BSP CPU LLM worker team (`#415` point 92, Fault 3).
 //!
-//! Runs CPU `forward_batch` / `forward_token` on dedicated AP cores allocated via
-//! [`crate::smp::alloc_dedicated_ap`] with a private [`TeamBarrier`], never touching
-//! `smp::DISPATCH`/`smp::DONE` and never reclaiming cores from `vcpu_pool`.
+//! Runs CPU `forward_batch` / `forward_token` on a turn-scoped team of dedicated AP cores
+//! allocated via [`crate::smp::alloc_dedicated_ap`] with a private [`TeamMailbox`] /
+//! [`TeamBarrier`], never touching `smp::DISPATCH`/`smp::DONE`.
+//!
+//! When pooled containers hold all physical APs, [`CpuApReclaim`] reclaims a fair-share subset
+//! non-blockingly via [`crate::svm_smp::reclaim_pool_aps_for_dedicated`] (always leaving active
+//! workers in `vcpu_pool`), drops `DedicatedApClaim` immediately after allocating handles, and
+//! calls [`crate::svm_smp::ensure_pool_workers_for_demand`] as soon as the team releases its APs.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::cell::UnsafeCell;
 
 use cranos_llm::{InferenceState, LogitsMode, Model, ParallelRunner};
-use cranos_runtime::llm_worker::{CpuWorkerPlan, TeamBarrier, choose_cpu_worker_budget};
-
+use cranos_runtime::llm_worker::{
+    CpuPoolBudget, TeamBarrier, TeamMailbox, choose_cpu_worker_budget_with_pool,
+};
+use crate::read_later::Look;
 use crate::smp::{self, ApHandle};
 
 /// CPU forward-pass operation dispatched to an off-BSP worker team.
@@ -52,21 +59,25 @@ impl ParallelRunner for TeamRunner<'_> {
     }
 }
 
-struct JobPayload {
-    model: *const Model<'static>,
+struct JobSlot {
     state: Option<Box<InferenceState>>,
-    op: CpuJobOp,
-    barrier: TeamBarrier,
-    workers: usize,
+    op: Option<CpuJobOp>,
     result: Option<Result<(), &'static str>>,
-    finished: AtomicBool,
+}
+
+struct TeamPayload {
+    model: *const Model<'static>,
+    workers: usize,
+    mailbox: TeamMailbox,
+    slot: UnsafeCell<JobSlot>,
 }
 
 // SAFETY: `model` points to `LlmSession`'s heap-pinned `Model<'static>` which outlives
-// `LlmCpuJob` (enforced by `LlmSession::drop` joining any in-flight/cancelling job first);
-// `state` is uniquely owned by `JobPayload` while the job runs.
-unsafe impl Send for JobPayload {}
-unsafe impl Sync for JobPayload {}
+// `LlmCpuTeam` (enforced by `LlmSession::drop` joining any live/shutting-down team first);
+// `slot` is exclusively accessed by Core 0 when `mailbox` is idle and by the leader AP between
+// `submit_job` and `complete_job`.
+unsafe impl Send for TeamPayload {}
+unsafe impl Sync for TeamPayload {}
 
 struct HelperArg {
     barrier: *const TeamBarrier,
@@ -77,31 +88,38 @@ unsafe impl Send for HelperArg {}
 unsafe impl Sync for HelperArg {}
 
 extern "C" fn llm_leader_entry(ctx: *mut ()) {
-    let payload = unsafe { &mut *(ctx as *mut JobPayload) };
+    let payload = unsafe { &*(ctx as *const TeamPayload) };
     let model = unsafe { &*payload.model };
     let runner = TeamRunner {
-        barrier: &payload.barrier,
+        barrier: &payload.mailbox.barrier,
         workers: payload.workers,
     };
-    let res = if let Some(state) = payload.state.as_mut() {
-        match &payload.op {
-            CpuJobOp::PrefillBatch { tokens, mode } => {
-                model.forward_batch(tokens, state, &runner, *mode, false)
+    let mut last_seq = 0u64;
+    while let Some(seq) = payload.mailbox.leader_wait(&mut last_seq) {
+        // SAFETY: `leader_wait` established Acquire synchronization with Core 0's `submit_job`;
+        // Core 0 does not touch `slot` until `complete_job` or full AP exit after shutdown.
+        let slot = unsafe { &mut *payload.slot.get() };
+        let res = match (slot.state.as_mut(), slot.op.take()) {
+            (Some(state), Some(CpuJobOp::PrefillBatch { tokens, mode })) => {
+                model.forward_batch(&tokens, state, &runner, mode, false)
             }
-            CpuJobOp::ForwardToken {
-                token,
-                compute_logits,
-            } => model.forward_token(*token, state, &runner, *compute_logits),
-            CpuJobOp::VerifyBatch { tokens } => {
-                model.forward_batch(tokens, state, &runner, LogitsMode::All, true)
+            (
+                Some(state),
+                Some(CpuJobOp::ForwardToken {
+                    token,
+                    compute_logits,
+                }),
+            ) => model.forward_token(token, state, &runner, compute_logits),
+            (Some(state), Some(CpuJobOp::VerifyBatch { tokens })) => {
+                model.forward_batch(&tokens, state, &runner, LogitsMode::All, true)
             }
-        }
-    } else {
-        Err("missing llm inference state")
-    };
-    payload.result = Some(res);
-    payload.barrier.finish();
-    payload.finished.store(true, Ordering::Release);
+            _ => Err("missing llm inference state or op"),
+        };
+        slot.result = Some(res);
+        payload.mailbox.complete_job(seq);
+        smp::wake_bsp();
+    }
+    payload.mailbox.barrier.finish();
     smp::wake_bsp();
 }
 
@@ -111,60 +129,87 @@ extern "C" fn llm_helper_entry(ctx: *mut ()) {
     barrier.helper_loop(arg.worker_id);
 }
 
-/// Handle to one in-flight off-BSP CPU LLM step running on dedicated AP cores.
-pub struct LlmCpuJob {
-    payload: Box<JobPayload>,
-    _helper_args: Box<[HelperArg]>,
-    handles: Vec<ApHandle>,
+/// Computes the current fair-share off-BSP AP budget for a CPU LLM turn.
+pub fn plan_cpu_pool_budget(desired_workers: usize, reserve_audio_ap: bool) -> CpuPoolBudget {
+    choose_cpu_worker_budget_with_pool(
+        desired_workers,
+        smp::available_dedicated_aps(),
+        crate::svm_smp::shared_pool_capacity_aps(),
+        reserve_audio_ap,
+    )
 }
 
-impl LlmCpuJob {
-    /// Plans and attempts to spawn a CPU LLM step on free dedicated APs without ever taking
-    /// cores from the Linux vCPU pool.
-    ///
-    /// Returns `Err((state, op))` if zero free APs are available so the caller falls back cleanly
-    /// to 1-token cooperative steps on Core 0.
+/// Allocates up to `workers` dedicated APs synchronously from currently free APs.
+pub fn alloc_free_aps(workers: usize) -> Vec<ApHandle> {
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        if let Some(h) = smp::alloc_dedicated_ap() {
+            handles.push(h);
+        } else {
+            break;
+        }
+    }
+    handles
+}
+
+/// Non-blocking reclamation of fair-share APs from `vcpu_pool` for an upcoming CPU LLM turn.
+///
+/// Drops `DedicatedApClaim` immediately after allocating handles so `dedicated_demand` is never
+/// double-counted while the handles are owned by [`LlmCpuTeam`].
+pub struct CpuApReclaim {
+    task: Look<Vec<ApHandle>>,
+}
+
+impl CpuApReclaim {
+    pub fn start(workers: usize, reclaim_needed: usize) -> Self {
+        let mut task = Look::new();
+        task.start(async move {
+            let _claim = crate::svm_smp::reclaim_pool_aps_for_dedicated(reclaim_needed).await;
+            alloc_free_aps(workers)
+        });
+        Self { task }
+    }
+
+    pub fn poll(&mut self) -> Option<Vec<ApHandle>> {
+        self.task.poll()
+    }
+}
+
+/// Persistent turn-scoped team of off-BSP AP cores executing sequential CPU LLM steps.
+pub struct LlmCpuTeam {
+    payload: Box<TeamPayload>,
+    _helper_args: Box<[HelperArg]>,
+    handles: Vec<ApHandle>,
+    inflight_seq: Option<u64>,
+    shutting_down: bool,
+}
+
+impl LlmCpuTeam {
+    /// Spawns a persistent leader + helper team across `handles` (returning `None` if empty).
     ///
     /// # Safety
-    /// `model` must remain valid and immutable until this `LlmCpuJob` is collected or dropped.
-    pub unsafe fn try_spawn(
+    /// `model` must remain valid and immutable until this `LlmCpuTeam` finishes shutdown and
+    /// releases all AP handles.
+    pub unsafe fn spawn_with_handles(
         model: *const Model<'static>,
-        state: Box<InferenceState>,
-        op: CpuJobOp,
-        desired_workers: usize,
-        reserve_audio_ap: bool,
-    ) -> Result<Self, (Box<InferenceState>, CpuJobOp)> {
-        let free_aps = smp::available_dedicated_aps();
-        let CpuWorkerPlan::DedicatedAps { workers } =
-            choose_cpu_worker_budget(desired_workers, free_aps, reserve_audio_ap)
-        else {
-            return Err((state, op));
-        };
-
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            if let Some(h) = smp::alloc_dedicated_ap() {
-                handles.push(h);
-            } else {
-                break;
-            }
-        }
+        handles: Vec<ApHandle>,
+    ) -> Option<Self> {
         if handles.is_empty() {
-            return Err((state, op));
+            return None;
         }
-
         let team_size = handles.len();
-        let mut payload = Box::new(JobPayload {
+        let payload = Box::new(TeamPayload {
             model,
-            state: Some(state),
-            op,
-            barrier: TeamBarrier::new(),
             workers: team_size,
-            result: None,
-            finished: AtomicBool::new(false),
+            mailbox: TeamMailbox::new(),
+            slot: UnsafeCell::new(JobSlot {
+                state: None,
+                op: None,
+                result: None,
+            }),
         });
-        let payload_ptr = (&mut *payload) as *mut JobPayload as *mut ();
-        let barrier_ptr = (&payload.barrier) as *const TeamBarrier;
+        let payload_ptr = (&*payload) as *const TeamPayload as *mut ();
+        let barrier_ptr = (&payload.mailbox.barrier) as *const TeamBarrier;
 
         let mut helper_args = Vec::with_capacity(team_size.saturating_sub(1));
         for wid in 1..team_size {
@@ -187,67 +232,108 @@ impl LlmCpuJob {
         // `handles` has exited and been released by `release_dedicated_ap_handle`.
         unsafe { smp::start_dedicated_aps(&tasks) };
 
-        Ok(Self {
+        Some(Self {
             payload,
             _helper_args: helper_args,
             handles,
+            inflight_seq: None,
+            shutting_down: false,
         })
     }
 
-    /// Requests cancellation between transformer layers (non-blocking).
-    pub fn request_cancel(&self) {
-        self.payload.barrier.request_cancel();
+    /// Number of dedicated AP cores owned by this team.
+    pub fn workers(&self) -> usize {
+        self.handles.len()
     }
 
-    /// Returns `true` when both the leader and every helper AP have exited cleanly.
-    pub fn is_done(&self) -> bool {
-        self.payload.finished.load(Ordering::Acquire)
-            && self.handles.iter().all(|&h| smp::is_ap_done(h))
+    /// Dispatches one CPU forward-pass op onto the idle team.
+    pub fn dispatch(&mut self, state: Box<InferenceState>, op: CpuJobOp) {
+        debug_assert!(self.inflight_seq.is_none() && !self.shutting_down);
+        // SAFETY: Team is idle (`inflight_seq.is_none()`), so Core 0 exclusively owns `slot`.
+        let slot = unsafe { &mut *self.payload.slot.get() };
+        slot.state = Some(state);
+        slot.op = Some(op);
+        slot.result = None;
+        let seq = self.payload.mailbox.submit_job();
+        self.inflight_seq = Some(seq);
     }
 
-    /// Non-blocking completion check: reclaims AP handles and returns `(state, result)` if done.
-    pub fn try_collect(mut self) -> Result<(Box<InferenceState>, Result<(), &'static str>), Self> {
-        if !self.is_done() {
+    /// Non-blocking completion check for an in-flight step.
+    pub fn try_collect(&mut self) -> Option<(Box<InferenceState>, Result<(), &'static str>)> {
+        let seq = self.inflight_seq?;
+        if !self.payload.mailbox.is_job_done(seq) {
+            return None;
+        }
+        self.inflight_seq = None;
+        // SAFETY: `is_job_done(seq)` Acquire-synchronized with leader's `complete_job(seq)`.
+        let slot = unsafe { &mut *self.payload.slot.get() };
+        let state = slot
+            .state
+            .take()
+            .expect("llm worker team state missing on collect");
+        let res = slot.result.take().unwrap_or(Err("llm worker aborted"));
+        Some((state, res))
+    }
+
+    /// Requests cancellation (if busy) and graceful shutdown of all team APs without blocking.
+    pub fn request_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.payload.mailbox.request_shutdown();
+    }
+
+    /// Returns `true` once shutdown was requested and every AP handle has exited cleanly.
+    pub fn is_exited(&self) -> bool {
+        self.shutting_down && self.handles.iter().all(|&h| smp::is_ap_done(h))
+    }
+
+    /// Non-blockingly finalizes shutdown once every AP has exited, returning `InferenceState` if
+    /// an op was in flight when shutdown was requested.
+    pub fn try_finish_shutdown(mut self) -> Result<Option<Box<InferenceState>>, Self> {
+        if !self.is_exited() {
             return Err(self);
         }
-        self.release_handles();
-        let state = self
-            .payload
-            .state
-            .take()
-            .expect("llm worker job state missing on collect");
-        let res = self.payload.result.take().unwrap_or(Err("llm worker aborted"));
-        Ok((state, res))
+        self.release_handles_and_regrow();
+        self.inflight_seq = None;
+        // SAFETY: Every AP handle has exited and been released; Core 0 exclusively owns `slot`.
+        let slot = unsafe { &mut *self.payload.slot.get() };
+        let _ = slot.op.take();
+        let _ = slot.result.take();
+        Ok(slot.state.take())
     }
 
-    /// Cancels and synchronously joins the AP team (used on session drop / context clear).
-    pub fn cancel_and_join(mut self) -> Box<InferenceState> {
-        self.request_cancel();
-        while !self.is_done() {
+    /// Synchronously shuts down and joins the AP team, returning any in-flight `InferenceState`.
+    pub fn shutdown_and_join(mut self) -> Option<Box<InferenceState>> {
+        self.request_shutdown();
+        while !self.is_exited() {
             core::hint::spin_loop();
         }
-        self.release_handles();
-        self.payload
-            .state
-            .take()
-            .expect("llm worker job state missing on join")
+        self.release_handles_and_regrow();
+        self.inflight_seq = None;
+        // SAFETY: Every AP handle has exited and been released; Core 0 exclusively owns `slot`.
+        let slot = unsafe { &mut *self.payload.slot.get() };
+        let _ = slot.op.take();
+        let _ = slot.result.take();
+        slot.state.take()
     }
 
-    fn release_handles(&mut self) {
-        for h in self.handles.drain(..) {
-            smp::release_dedicated_ap_handle(h);
+    fn release_handles_and_regrow(&mut self) {
+        if !self.handles.is_empty() {
+            for h in self.handles.drain(..) {
+                smp::release_dedicated_ap_handle(h);
+            }
+            let _ = crate::svm_smp::ensure_pool_workers_for_demand();
         }
     }
 }
 
-impl Drop for LlmCpuJob {
+impl Drop for LlmCpuTeam {
     fn drop(&mut self) {
         if !self.handles.is_empty() {
-            self.payload.barrier.request_cancel();
-            while !self.is_done() {
+            self.request_shutdown();
+            while !self.is_exited() {
                 core::hint::spin_loop();
             }
-            self.release_handles();
+            self.release_handles_and_regrow();
         }
     }
 }

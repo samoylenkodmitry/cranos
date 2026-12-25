@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a moving Venus window during one streamed reply on a physical CranOS test machine.
+"""Measure moving Venus windows during one streamed reply on a physical CranOS test machine.
 
 Start the app and load the model in either order. Use a disposable chat session.
 The probe starts a fresh conversation. It prints only counters, never the reply.
@@ -14,6 +14,11 @@ from cranos_ctl import CranosClient
 
 
 def sample(client):
+    return sample_windows(client, ())[0]
+
+
+def sample_windows(client, surfaces):
+    """Use the same time interval for all windows so their progress overlaps the same text."""
     def get(path):
         return json.loads(client.get(path, timeout=5)[0])
 
@@ -29,33 +34,59 @@ def sample(client):
             or service["card_lost"] or service["stopping"]):
         raise ValueError("the graphics service needs a live compute channel")
     window = get("/vm/window")
-    if not window["active"] or window["saved"]:
-        raise ValueError("focus a running Venus window")
-    identity = window["instance"], window["surface_id"]
+    if not window["active"]:
+        raise ValueError("start a Venus window")
+
+    if surfaces:
+        if len(set(surfaces)) != len(surfaces):
+            raise ValueError("choose distinct session surfaces")
+        managed = get("/desktop")["managed_windows"]
+        points = []
+        for surface in surfaces:
+            session, = [s for s in window["sessions"] if s["surface_id"] == surface]
+            owners = [(w["host_id"], w["launch_id"]) for w in managed
+                      if w["session_surface"] == surface and not w["hidden_by_recovery"]]
+            points.append(window_counters(service, window, session, owners))
+        generations = {p["identity"][2] for p in points}
+        hosts = {p["identity"][3] for p in points}
+        if len(generations) != len(points) or len(hosts) != len(points):
+            raise ValueError("each surface needs a separate window and graphics client")
+    else:
+        points = [window_counters(service, window, window, None)]
+
+    end = time.monotonic()
+    return [dict(start=start, end=end, backend=backend, model=health["model"], **p) for p in points]
+
+
+def window_counters(service, window, session, owners):
+    if session["saved"]:
+        raise ValueError("use a temporary session for the probe")
+    identity = session["instance"], session["surface_id"]
     matches = [row for row in service["display_clients"]
                if (row["instance"], row["surface_id"]) == identity]
     if len(matches) != 1:
-        raise ValueError("the focused window needs its own Venus client")
+        raise ValueError("the window needs its own Venus client")
     display = matches[0]
     identity += (display["generation"],)
     if window.get("v2_windows"):
-        # A V2 window has its own commit counter. Its host ID alone does
-        # not identify a container. Avoid attributing a sibling's commits.
         # has_frame clears when the desktop takes the pending frame.
-        visible = [w for w in window["v2_windows"] if w["focused"] and not w["minimized"]
+        visible = [w for w in window["v2_windows"] if not w["minimized"]
                    and w["picture_w"] > 0 and w["picture_h"] > 0 and w["commit_seq"] > 0]
-        if len(visible) != 1 or len(window["sessions"]) != 1:
-            raise ValueError("focus one V2 window in a single test session")
+        if owners is None:
+            if len(window["sessions"]) != 1:
+                raise ValueError("select --surface when multiple sessions are open")
+            visible = [w for w in visible if w["focused"]]
+        else:
+            visible = [w for w in visible if (w["host_id"], w["launch_id"]) in owners]
+        if len(visible) != 1:
+            raise ValueError("each selected session needs one visible V2 window")
         identity += (visible[0]["host_id"], visible[0]["launch_id"])
         fence, = [f for f in service["fence_clients"] if f["generation"] == display["generation"]]
-        counters = dict(commits=visible[0]["commit_seq"], retired=fence["retired"])
-    else:
-        if not window["focused"]:
-            raise ValueError("focus a running Venus window")
-        counters = dict(frames=window["frames"], presented=window["presented"],
-                        copies=display["copies"], imports=window["venus_imports"])
-    return dict(start=start, end=time.monotonic(), backend=backend,
-                identity=identity, model=health["model"], **counters)
+        return dict(identity=identity, commits=visible[0]["commit_seq"], retired=fence["retired"])
+    if owners is not None or not window["focused"]:
+        raise ValueError("select V2 surfaces or focus a single Venus window")
+    return dict(identity=identity, frames=window["frames"], presented=window["presented"],
+                copies=display["copies"], imports=window["venus_imports"])
 
 
 def stream(client, limit):
@@ -117,14 +148,18 @@ def measure(samples, started, events, tokens):
                 interval_s=round(last["end"] - first["start"], 3), **delta)
 
 
-def run(client, limit):
-    samples = [sample(client)]
+def run(client, limit, surfaces=()):
+    samples = [sample_windows(client, surfaces)]
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(stream, client, limit)
         while not future.done():
             time.sleep(0.15)
-            samples.append(sample(client))
-        return measure(samples, *future.result())
+            samples.append(sample_windows(client, surfaces))
+        reply = future.result()
+    reports = [measure(series, *reply) for series in zip(*samples, strict=True)]
+    if not surfaces:
+        return reports[0]
+    return dict(zip(surfaces, reports, strict=True))
 
 
 if __name__ == "__main__":
@@ -132,9 +167,11 @@ if __name__ == "__main__":
     parser.add_argument("host")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--tokens", type=int, default=256)
+    parser.add_argument("--surface", action="append", type=int, default=[],
+                        help="V2 session surface ID from /vm/window. Repeat for concurrent windows.")
     args = parser.parse_args()
     connection = CranosClient(args.host, args.port)
     try:
-        print(json.dumps(run(connection, args.tokens)))
+        print(json.dumps(run(connection, args.tokens, args.surface)))
     finally:
         connection.close()

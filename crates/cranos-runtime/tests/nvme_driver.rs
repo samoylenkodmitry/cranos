@@ -2258,8 +2258,11 @@ fn a_write_without_an_answer_blocks_the_next_one_until_the_reset() {
     device().stops = false;
     for _ in 0..26 {
         pass(1_000);
-        assert!(try_write(&mut stream, 0, 2).unwrap().is_none());
+        let answer = try_write(&mut stream, 0, 2).map(|ticket| ticket.is_some());
+        let failed = controller().recovery.health() == Health::Failed;
+        assert_eq!(answer, if failed { Err("the NVMe controller failed") } else { Ok(false) });
     }
+    assert_eq!(controller().recovery.health(), Health::Failed);
     assert!(controller().bulk.is_busy(), "a buffer went back before the reset was done");
     (device().stops, device().collect) = (true, false);
     wait_until(Health::Ready, 80_000);
@@ -2272,6 +2275,24 @@ fn a_write_without_an_answer_blocks_the_next_one_until_the_reset() {
     assert!(ticket.poll().unwrap().is_ok());
     assert_eq!(flush(&mut next), Ok(()));
     assert!(is_on_the_disk(0, 2));
+}
+
+#[test]
+fn nobody_waits_for_a_lost_write_of_a_removed_disk() {
+    let _machine = boot();
+    device().collect = true;
+    pass(10);
+    let mut stream = stream();
+    drop(try_write(&mut stream, 0, 1).unwrap().expect("no place is free"));
+    let piece = stream.blank().unwrap().unwrap().fill(&[2; BOUNCE]);
+    let disk = OpenDisk::new(0).unwrap();
+    assert_eq!(bulk::has_lost_write(disk), Ok(true));
+    device().unplug();
+    pass(30);
+    assert_eq!(controller().recovery.health(), Health::Removed);
+    assert!(controller().bulk.is_busy());
+    assert_eq!(bulk::has_lost_write(disk), Err("the NVMe disk was removed"));
+    assert_eq!(stream.write(place(0) as u64, &piece, false).map(|_| ()), Err("the NVMe disk was removed"));
 }
 
 /// The drive answered the write, and the reset emptied its cache.

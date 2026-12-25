@@ -226,6 +226,16 @@ impl NvmeController {
         answered
     }
 
+    /// Returns true while the drive can still do a write that nobody waits for. A drive that left or failed
+    /// gives an error, because nobody learns the end of its write.
+    fn has_lost_write(&self) -> Result<bool> {
+        let lost = self.bulk.commands.iter().any(Command::is_lost_write);
+        if lost && !self.is_recovering() {
+            self.accepts()?;
+        }
+        Ok(lost)
+    }
+
     /// So many commands may be on their way.
     fn share(&self, urgent: bool) -> usize {
         match urgent {
@@ -238,7 +248,7 @@ impl NvmeController {
 
 /// Returns true while the drive can still do a write of the second queue that nobody waits for.
 pub fn has_lost_write(disk: OpenDisk) -> Result<bool> {
-    Ok(locate(disk.index, 0, 0)?.0.bulk.commands.iter().any(Command::is_lost_write))
+    locate(disk.index, 0, 0)?.0.has_lost_write()
 }
 
 /// One user of the second queue. A controller with one queue does its requests one after the other.
@@ -324,7 +334,7 @@ impl Stream {
         if len == 0 || len > controller.piece() || at % sector as u64 != 0 || len % sector != 0 {
             return Err("invalid NVMe transfer");
         }
-        if data.is_some() && controller.bulk.commands.iter().any(Command::is_lost_write) {
+        if data.is_some() && controller.has_lost_write()? {
             return Ok(None);
         }
         // The second queue can end between the copy of the data and its write.

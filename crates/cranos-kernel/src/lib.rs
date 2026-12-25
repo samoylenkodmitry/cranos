@@ -6968,6 +6968,7 @@ fn kernel_main(
         } else if !guest_busy
             && !checks_password
             && !active_model_load.wants_immediate_poll()
+            && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()

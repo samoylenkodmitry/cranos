@@ -35,6 +35,7 @@ use crate::mem;
 use crate::model_stream::DiskModelStreamer;
 use crate::net::{self, HttpClient};
 use crate::nvgpu::{self, GspInitJob};
+use crate::nvgpu_card::SharedCardOpenJob;
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::power;
 use crate::read_later::Look;
@@ -72,6 +73,12 @@ extern "C" fn parse_ap_entry(ctx: *mut ()) {
 }
 
 enum ParseApPhase {
+    Reclaiming {
+        phys_addr: u64,
+        size: u64,
+        max_seq_len: usize,
+        ap_look: Look<Option<ApHandle>>,
+    },
     Running {
         handle: ApHandle,
         payload: Box<ParsePayload>,
@@ -83,30 +90,61 @@ struct ParseApJob {
     phase: ParseApPhase,
 }
 
+unsafe fn launch_parse_with_ap(
+    phys_addr: u64,
+    size: u64,
+    max_seq_len: usize,
+    handle: Option<ApHandle>,
+) -> ParseApPhase {
+    if let Some(handle) = handle {
+        let mut payload = Box::new(ParsePayload {
+            phys_addr,
+            size,
+            max_seq_len,
+            result: None,
+            finished: AtomicBool::new(false),
+        });
+        let ptr = (&mut *payload) as *mut ParsePayload as *mut ();
+        unsafe { smp::start_dedicated_aps(&[(handle, parse_ap_entry, ptr)]) };
+        ParseApPhase::Running { handle, payload }
+    } else {
+        let res = unsafe { LlmSession::parse_from_phys(phys_addr, size, max_seq_len) };
+        ParseApPhase::Done(Some(res))
+    }
+}
+
 impl ParseApJob {
-    /// Parses a resident GGUF buffer on a dedicated AP core when available, falling back to BSP.
+    /// Parses a resident GGUF buffer on a dedicated AP core when available (holding
+    /// `reclaim_pool_aps_for_dedicated` across `alloc_dedicated_ap` so the shared VM pool cannot
+    /// reclaim the core first), falling back to BSP on single-core hosts.
     ///
     /// # Safety
     /// `phys_addr..phys_addr+size` must remain mapped and immutable while this job is alive and
     /// for `'static` if the returned `ParsedModel` is kept.
     unsafe fn start(phys_addr: u64, size: u64, max_seq_len: usize) -> Self {
-        if let Some(handle) = smp::alloc_dedicated_ap() {
-            let mut payload = Box::new(ParsePayload {
-                phys_addr,
-                size,
-                max_seq_len,
-                result: None,
-                finished: AtomicBool::new(false),
+        if smp::physical_cores() >= 2 && smp::lapic_timer_ready() {
+            let mut ap_look = Look::new();
+            ap_look.start(async {
+                let _claim = crate::svm_smp::reclaim_pool_aps_for_dedicated(1).await;
+                smp::alloc_dedicated_ap()
             });
-            let ptr = (&mut *payload) as *mut ParsePayload as *mut ();
-            unsafe { smp::start_dedicated_aps(&[(handle, parse_ap_entry, ptr)]) };
-            Self {
-                phase: ParseApPhase::Running { handle, payload },
+            if let Some(handle) = ap_look.poll() {
+                Self {
+                    phase: unsafe { launch_parse_with_ap(phys_addr, size, max_seq_len, handle) },
+                }
+            } else {
+                Self {
+                    phase: ParseApPhase::Reclaiming {
+                        phys_addr,
+                        size,
+                        max_seq_len,
+                        ap_look,
+                    },
+                }
             }
         } else {
-            let res = unsafe { LlmSession::parse_from_phys(phys_addr, size, max_seq_len) };
             Self {
-                phase: ParseApPhase::Done(Some(res)),
+                phase: unsafe { launch_parse_with_ap(phys_addr, size, max_seq_len, None) },
             }
         }
     }
@@ -114,6 +152,21 @@ impl ParseApJob {
     fn poll(&mut self) -> Option<Result<ParsedModel, &'static str>> {
         match &mut self.phase {
             ParseApPhase::Done(res) => res.take(),
+            ParseApPhase::Reclaiming {
+                phys_addr,
+                size,
+                max_seq_len,
+                ap_look,
+            } => {
+                let handle = ap_look.poll()?;
+                let (pa, sz, msl) = (*phys_addr, *size, *max_seq_len);
+                self.phase = unsafe { launch_parse_with_ap(pa, sz, msl, handle) };
+                if let ParseApPhase::Done(res) = &mut self.phase {
+                    res.take()
+                } else {
+                    None
+                }
+            }
             ParseApPhase::Running { handle, payload } => {
                 if !payload.finished.load(Ordering::Acquire) || !smp::is_ap_done(*handle) {
                     return None;
@@ -157,6 +210,11 @@ enum LoadStage {
         model: DiscoveredModel,
         job: GspInitJob,
     },
+    OpeningSharedCard {
+        idx: usize,
+        model: DiscoveredModel,
+        job: SharedCardOpenJob,
+    },
     StreamingDisk {
         idx: usize,
         model: DiscoveredModel,
@@ -189,6 +247,14 @@ enum LoadStage {
         parse_ms: u64,
         load_ms: u64,
         last_ui_ns: u64,
+    },
+    MappingWeightsWindow {
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
     },
     Empty,
 }
@@ -228,6 +294,9 @@ impl ActiveModelLoad {
                     | LoadStage::ZeroingKv { .. }
                     | LoadStage::UploadingGpu { .. }
             )
+        ) || matches!(
+            self.task.as_ref().map(|t| &t.stage),
+            Some(LoadStage::OpeningSharedCard { job, .. }) if job.wants_immediate_poll()
         )
     }
 
@@ -367,7 +436,14 @@ impl ActiveModelLoad {
         };
         // Drop the active stage BEFORE releasing the model arena so DiskModelStreamer,
         // ParseApJob, GpuUploadJob, Model, and InferenceState never access freed RAM.
+        let closing_window = matches!(task.stage, LoadStage::MappingWeightsWindow { .. });
         task.stage = LoadStage::Empty;
+        if closing_window || task.arena_acquired {
+            let _ = crate::nvgpu_exec::with_compute(|st| {
+                st.close_weights_window();
+                Ok(())
+            });
+        }
         if task.arena_acquired {
             mem::release_model_arena();
         }
@@ -536,6 +612,40 @@ impl ActiveModelLoad {
                     redraw = true;
                 } else {
                     task.stage = LoadStage::InitializingGsp { idx, model, job };
+                    self.task = Some(task);
+                }
+            }
+            LoadStage::OpeningSharedCard {
+                idx,
+                model,
+                mut job,
+            } => {
+                if let Some(res) = job.poll(FOREGROUND_STEP_BUDGET_NS) {
+                    let ready = match res {
+                        Ok(shared) => crate::nvgpu_exec::install_shared_compute(shared),
+                        Err(err) => {
+                            kprintln!("[nvgpu-card] shared compute attach skipped: {}", err);
+                            false
+                        }
+                    };
+                    kprintln!("[llm] shared graphics card attach complete: ready={ready}");
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.gpu_ready = ready;
+                        s.gpu_status =
+                            crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
+                        if !ready {
+                            s.desktop.show_toast(
+                                cranos_runtime::user_message::gpu_busy_notice(),
+                                cpu::now_nanos(),
+                            );
+                        }
+                        s.notify();
+                    }
+                    self.enter_disk_stream(idx, model, task, shared, session);
+                    redraw = true;
+                } else {
+                    task.stage = LoadStage::OpeningSharedCard { idx, model, job };
                     self.task = Some(task);
                 }
             }
@@ -714,6 +824,55 @@ impl ActiveModelLoad {
                     redraw = true;
                 }
             }
+            LoadStage::MappingWeightsWindow {
+                idx,
+                model_meta,
+                model,
+                state,
+                parse_ms,
+                load_ms,
+            } => {
+                if !crate::nvgpu_exec::is_shared_compute_ready() {
+                    self.start_gpu_upload_job(
+                        idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
+                    );
+                    redraw = true;
+                } else {
+                    match crate::nvgpu_exec::with_compute(|st| Ok(st.poll_model_arena_ro())) {
+                        Ok(None) => {
+                            task.stage = LoadStage::MappingWeightsWindow {
+                                idx,
+                                model_meta,
+                                model,
+                                state,
+                                parse_ms,
+                                load_ms,
+                            };
+                            self.task = Some(task);
+                        }
+                        Ok(Some(res)) => {
+                            if let Err(err) = res {
+                                kprintln!(
+                                    "[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload",
+                                    err
+                                );
+                            }
+                            self.start_gpu_upload_job(
+                                idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                                session,
+                            );
+                            redraw = true;
+                        }
+                        Err(_) => {
+                            self.start_gpu_upload_job(
+                                idx, model_meta, model, state, parse_ms, load_ms, task, shared,
+                                session,
+                            );
+                            redraw = true;
+                        }
+                    }
+                }
+            }
             LoadStage::UploadingGpu {
                 idx,
                 model_meta,
@@ -839,10 +998,30 @@ impl ActiveModelLoad {
                         return;
                     }
                     Err(reason) => {
-                        let ready = crate::nvgpu_exec::try_attach_shared_compute();
                         kprintln!(
-                            "[llm] keeping the graphics service: {reason}. The model shares the card: {ready}"
+                            "[llm] keeping the graphics service: {reason}. Attaching shared card..."
                         );
+                        if !crate::nvgpu_exec::is_compute_ready()
+                            && crate::gpu_bridge::is_card_service_ready()
+                            && !crate::nvgpu_card::is_shared_card_unsupported()
+                        {
+                            {
+                                let mut s = shared.borrow_mut();
+                                if let Some(lp) = s.loading_progress.as_mut() {
+                                    lp.stage = String::from("Attaching shared graphics card...");
+                                }
+                                s.notify();
+                            }
+                            let mut task = task;
+                            task.stage = LoadStage::OpeningSharedCard {
+                                idx,
+                                model,
+                                job: SharedCardOpenJob::start(),
+                            };
+                            self.task = Some(task);
+                            return;
+                        }
+                        let ready = crate::nvgpu_exec::is_shared_compute_ready();
                         let mut s = shared.borrow_mut();
                         s.gpu_ready = ready;
                         s.gpu_status =
@@ -959,6 +1138,59 @@ impl ActiveModelLoad {
 
     #[allow(clippy::too_many_arguments)]
     fn enter_gpu_upload(
+        &mut self,
+        idx: usize,
+        model_meta: DiscoveredModel,
+        model: Box<Model<'static>>,
+        state: Box<InferenceState>,
+        parse_ms: u64,
+        load_ms: u64,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        if task.profile.backend != PreferredBackend::Cpu
+            && crate::nvgpu_exec::is_shared_compute_ready()
+            && let Some(win) = mem::model_weights_window()
+        {
+            match crate::nvgpu_exec::with_compute(|st| {
+                st.start_model_arena_ro(win.hpa(), win.bytes())
+            }) {
+                Ok(None) => {
+                    {
+                        let mut s = shared.borrow_mut();
+                        if let Some(lp) = s.loading_progress.as_mut() {
+                            lp.stage = String::from("Mapping weights window to graphics card...");
+                        }
+                        s.notify();
+                    }
+                    task.stage = LoadStage::MappingWeightsWindow {
+                        idx,
+                        model_meta,
+                        model,
+                        state,
+                        parse_ms,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    kprintln!(
+                        "[nvgpu-card] async weights ReadWindow start skipped ({}); continuing staged upload",
+                        err
+                    );
+                }
+            }
+        }
+        self.start_gpu_upload_job(
+            idx, model_meta, model, state, parse_ms, load_ms, task, shared, session,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_gpu_upload_job(
         &mut self,
         idx: usize,
         model_meta: DiscoveredModel,

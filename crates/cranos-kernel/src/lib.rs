@@ -14,6 +14,7 @@ mod battery;
 mod battery_power_policy;
 mod blk_channel;
 mod block;
+mod bluetooth_device_policy;
 mod boot_budget;
 mod boot_driver_guard;
 mod boot_slots;

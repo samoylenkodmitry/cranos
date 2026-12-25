@@ -15,6 +15,7 @@ pub mod battery;
 pub mod battery_power_policy;
 pub mod brightness;
 pub mod block_volume;
+pub mod bluetooth_device_policy;
 pub mod boot_budget;
 pub mod boot_driver_guard;
 pub mod boot_profile;

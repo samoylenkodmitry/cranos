@@ -2921,6 +2921,14 @@ impl NetStack {
         } else if method == "POST" && path_base == "/net/firewall/selftest" {
             let body = crate::container_net_firewall::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/bluetooth/policy/status" {
+            let body = crate::bluetooth_device_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/bluetooth/policy/selftest" {
+            match crate::bluetooth_device_policy::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body),
+            }
         } else if method == "GET" && path_base == "/wifi/status" {
             let mut body = crate::wifi::status_json();
             body.push('\n');

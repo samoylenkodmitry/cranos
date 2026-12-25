@@ -27,7 +27,7 @@ use cranos_runtime::nvme_recovery::{
 };
 use cranos_runtime::sleeping_linux::Place;
 pub use background::WAIT as RECOVERY_WAIT;
-pub use bulk::{Answer, Stream, Ticket};
+pub use bulk::{Piece, Stream, Ticket, has_lost_write};
 pub use disk::{OpenDisk, is_recovering, is_silent, read_bytes, read_bytes_phys};
 pub use job::{Job, Work, poll_for};
 use queue::{NvmeCmd, NvmeQueue};

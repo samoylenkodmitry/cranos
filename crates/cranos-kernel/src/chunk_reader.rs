@@ -15,7 +15,7 @@ use cranos_runtime::sealed::SaveKey;
 use cranos_runtime::vm_snapshot::ChunkCheck;
 
 use crate::mem;
-use crate::nvme::{Answer, OpenDisk, Stream, Ticket};
+use crate::nvme::{OpenDisk, Piece, Stream, Ticket};
 use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 
@@ -83,7 +83,7 @@ impl Memory {
     }
 
     /// Copies an answer into its chunk. The last one of a chunk starts the check.
-    fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Answer) -> Option<Work> {
+    fn copy(self: Arc<Self>, chunk: usize, at: usize, answer: Piece) -> Option<Work> {
         if self.is_useless() {
             return None;
         }

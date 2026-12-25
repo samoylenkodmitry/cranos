@@ -15,7 +15,7 @@ use cranos_runtime::model_load::{DEFAULT_ZERO_STEP_BYTES, ExtentCursor, StreamSt
 use crate::block;
 use crate::cpu;
 use crate::ext4::{self, DiscoveredModel, ModelExtentMap};
-use crate::nvme::{self, Answer, OpenDisk, Stream, Ticket};
+use crate::nvme::{self, OpenDisk, Piece, Stream, Ticket};
 use crate::read_later::{Look, read_later};
 use crate::spare_work::{self, Work};
 
@@ -397,7 +397,7 @@ impl Drop for DiskModelStreamer {
 
 fn make_copy_work(
     shared: Arc<CopyShared>,
-    answer: Answer,
+    answer: Piece,
     skip: usize,
     file_off: u64,
     copy_len: usize,

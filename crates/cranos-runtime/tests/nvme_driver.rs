@@ -35,7 +35,7 @@ mod queue;
 #[allow(dead_code)] // The kernel uses the rest.
 mod sync;
 use blk_channel::{ApBlkChannel, Request};
-use bulk::{Answer, PLACES, Stream, Ticket};
+use bulk::{PLACES, Piece, Stream, Ticket};
 use controller::NvmeController;
 use disk::{OpenDisk, read_bytes, read_bytes_phys};
 use guest_volume::Volume;
@@ -1829,7 +1829,7 @@ fn a_stopped_controller_ends_admin_log_early() {
 }
 
 /// The bytes of a piece of the disk after the start. [`works_again`] changes the piece 0.
-fn is_piece(answer: &Answer, piece: usize) -> bool {
+fn is_piece(answer: &Piece, piece: usize) -> bool {
     let first = piece * BOUNCE / 4096;
     answer.bytes().len() == BOUNCE
         && answer.bytes().iter().enumerate().all(|(i, byte)| *byte == ((first + i / 4096) % 200) as u8 + 1)
@@ -1945,7 +1945,7 @@ fn a_core_that_reads_an_answer_keeps_its_buffer() {
     let mut stream = stream();
     let mut tickets = send(&mut stream, true);
     background::poll();
-    let mut answers: Vec<Answer> = tickets.iter_mut().map(|ticket| ticket.poll().unwrap().unwrap()).collect();
+    let mut answers: Vec<Piece> = tickets.iter_mut().map(|ticket| ticket.poll().unwrap().unwrap()).collect();
     drop(tickets);
     assert!(send(&mut stream, true).is_empty(), "the driver uses a buffer of another core");
     // The load ends, and its last core still reads one answer. A reset comes, then the next load.
@@ -2193,6 +2193,197 @@ fn no_two_commands_have_the_same_number() {
     device().answer(0, 0);
     background::poll();
     assert!(is_piece(&oldest.poll().unwrap().unwrap(), 1));
+}
+
+/// The disk place of write `i`.
+fn place(i: usize) -> usize {
+    (1 + i) * BOUNCE
+}
+
+fn try_write(stream: &mut Stream, i: usize, fill: u8) -> Result<Option<Ticket>, &'static str> {
+    let piece = stream.blank()?.expect("no memory is free").fill(&[fill; BOUNCE]);
+    let ticket = stream.write(place(i) as u64, &piece, false);
+    if device().present {
+        device().tick();
+    }
+    ticket
+}
+
+/// Sends as many writes as the driver takes now.
+fn send_writes(stream: &mut Stream, fill: u8) -> Vec<Ticket> {
+    (0..PLACES).map_while(|i| try_write(stream, i, fill).unwrap()).collect()
+}
+
+fn answer_all() {
+    while !device().waiting.is_empty() {
+        let last = device().waiting.len() - 1;
+        device().answer(last, 0);
+    }
+    background::poll();
+}
+
+fn is_on_the_disk(i: usize, fill: u8) -> bool {
+    device().disk[place(i)..place(i + 1)].iter().all(|byte| *byte == fill)
+}
+
+fn flush(stream: &mut Stream) -> Result<(), &'static str> {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut flush = pin!(stream.flush());
+    loop {
+        if let Poll::Ready(result) = flush.as_mut().poll(&mut cx) {
+            return result;
+        }
+        pass(1);
+    }
+}
+
+#[test]
+fn some_writes_run_at_one_time_and_a_flush_brings_them_to_the_disk() {
+    let _machine = boot();
+    device().collect = true;
+    pass(10);
+    let mut stream = stream();
+    let mut tickets = send_writes(&mut stream, 0xA5);
+    assert_eq!((tickets.len(), device().waiting.len(), stream.most()), (4, 4, 4));
+    assert!(tickets.iter_mut().all(|ticket| ticket.poll().is_none()));
+    answer_all();
+    assert!(tickets.iter_mut().all(|ticket| ticket.poll().unwrap().is_ok()));
+    assert!(!is_on_the_disk(0, 0xA5), "the test has no write cache");
+    assert_eq!(flush(&mut stream), Ok(()));
+    assert!((0..4).all(|i| is_on_the_disk(i, 0xA5)) && !is_on_the_disk(4, 0xA5));
+    drop(tickets);
+    device().collect = false;
+    let mut short = stream.blank().unwrap().unwrap().fill(&[7; 1024]);
+    let mut ticket = stream.write(4096, &short, true).unwrap().unwrap();
+    pass(1);
+    assert!(ticket.poll().unwrap().is_ok());
+    assert_eq!(flush(&mut stream), Ok(()));
+    assert!(device().disk[4096..5120] == [7; 1024] && device().disk[5120] == 2);
+    short = stream.blank().unwrap().unwrap().fill(&[7; 100]);
+    assert!(stream.write(4096, &short, true).is_err(), "a write of a part of a sector");
+}
+
+/// A save ends, and the next one takes the same place on the disk. An old write must not come later.
+#[test]
+fn no_write_starts_before_the_end_of_a_lost_one() {
+    let _machine = boot();
+    device().collect = true;
+    pass(10);
+    let mut old = stream();
+    let ticket = try_write(&mut old, 0, 1).unwrap().expect("no place is free");
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
+    drop((ticket, old));
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(true));
+    let mut next = stream();
+    pass(50);
+    assert!(try_write(&mut next, 0, 2).unwrap().is_none(), "the drive can still do the old write later");
+    // A load does not wait for it.
+    let mut load = next.read(place(5) as u64, BOUNCE, true).unwrap().expect("no place is free");
+    device().tick();
+    device().answer(1, 0);
+    background::poll();
+    assert!(load.poll().unwrap().is_ok());
+    answer_all();
+    assert_eq!(bulk::has_lost_write(OpenDisk::new(0).unwrap()), Ok(false));
+    let mut ticket = try_write(&mut next, 0, 2).unwrap().expect("no place is free");
+    answer_all();
+    assert!(ticket.poll().unwrap().is_ok());
+    assert_eq!(flush(&mut next), Ok(()));
+    assert!(is_on_the_disk(0, 2));
+}
+
+#[test]
+fn a_write_without_an_answer_blocks_the_next_one_until_the_reset() {
+    let _machine = boot();
+    device().collect = true;
+    pass(10);
+    let mut stream = stream();
+    let mut tickets = send_writes(&mut stream, 1);
+    pass(5_100);
+    all_failed(&mut tickets, "NVMe command timeout");
+    device().stops = false;
+    for _ in 0..26 {
+        pass(1_000);
+        let answer = try_write(&mut stream, 0, 2).map(|ticket| ticket.is_some());
+        let failed = controller().recovery.health() == Health::Failed;
+        assert_eq!(answer, if failed { Err("the NVMe controller failed") } else { Ok(false) });
+    }
+    assert_eq!(controller().recovery.health(), Health::Failed);
+    assert!(controller().bulk.is_busy(), "a buffer went back before the reset was done");
+    (device().stops, device().collect) = (true, false);
+    wait_until(Health::Ready, 80_000);
+    assert_eq!(device().resets, 1);
+    // The store has to begin again.
+    assert!(try_write(&mut stream, 0, 2).is_err());
+    let mut next = self::stream();
+    let mut ticket = try_write(&mut next, 0, 2).unwrap().expect("no place is free");
+    pass(1);
+    assert!(ticket.poll().unwrap().is_ok());
+    assert_eq!(flush(&mut next), Ok(()));
+    assert!(is_on_the_disk(0, 2));
+}
+
+#[test]
+fn nobody_waits_for_a_lost_write_of_a_removed_disk() {
+    let _machine = boot();
+    device().collect = true;
+    pass(10);
+    let mut stream = stream();
+    drop(try_write(&mut stream, 0, 1).unwrap().expect("no place is free"));
+    let piece = stream.blank().unwrap().unwrap().fill(&[2; BOUNCE]);
+    let disk = OpenDisk::new(0).unwrap();
+    assert_eq!(bulk::has_lost_write(disk), Ok(true));
+    device().unplug();
+    pass(30);
+    assert_eq!(controller().recovery.health(), Health::Removed);
+    assert!(controller().bulk.is_busy());
+    assert_eq!(bulk::has_lost_write(disk), Err("the NVMe disk was removed"));
+    assert_eq!(stream.write(place(0) as u64, &piece, false).map(|_| ()), Err("the NVMe disk was removed"));
+}
+
+/// The drive answered the write, and the reset emptied its cache.
+#[test]
+fn a_flush_after_a_reset_does_not_confirm_the_earlier_writes() {
+    let _machine = boot();
+    let mut stream = stream();
+    let mut ticket = try_write(&mut stream, 0, 1).unwrap().expect("no place is free");
+    pass(1);
+    assert!(ticket.poll().unwrap().is_ok());
+    controller().io_q.retire();
+    background::wake();
+    wait_until(Health::Ready, 1_000);
+    assert!(!is_on_the_disk(0, 1));
+    assert_eq!(flush(&mut stream), Err("a reset came between a write and its flush"));
+}
+
+#[test]
+fn a_save_leaves_half_of_the_buffers_to_the_loads() {
+    let _machine = boot();
+    device().collect = true;
+    let mut save = stream();
+    let blanks: Vec<_> = (0..=PLACES).map_while(|_| save.blank().unwrap()).collect();
+    assert_eq!(blanks.len(), PLACES / 2);
+    assert_eq!(send(&mut stream(), true).len(), PLACES / 2);
+    drop(blanks);
+    assert!(save.blank().unwrap().is_none(), "the load has the other half");
+}
+
+#[test]
+fn a_controller_with_one_queue_does_one_write_after_the_other() {
+    let _machine = boot_with(true);
+    let mut stream = stream();
+    let mut tickets = send_writes(&mut stream, 9);
+    assert_eq!((tickets.len(), stream.most()), (1, 1));
+    pass(5);
+    assert!((0..20).any(|_| {
+        pass(1);
+        tickets[0].poll().is_some_and(|answer| answer.is_ok())
+    }));
+    drop(tickets);
+    assert_eq!(send_writes(&mut stream, 9).len(), 1);
+    pass(5);
+    assert_eq!(flush(&mut stream), Ok(()));
+    assert!(is_on_the_disk(0, 9));
 }
 
 #[test]

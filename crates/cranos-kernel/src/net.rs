@@ -5230,6 +5230,17 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/vm/cow-pool/status" {
+            let body = crate::cow_snapshot_pool::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/cow-pool/selftest" {
+            match crate::cow_snapshot_pool::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/vm/uefi/status" {
             let body = format!("{}\n", crate::svm_uefi::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

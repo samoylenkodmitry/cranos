@@ -695,6 +695,7 @@ pub fn poll_pending_model_arena_release() -> bool {
         return false;
     }
     let t_unmap_done = crate::cpu::now_nanos();
+    let leave_outcome = pending.leave_job.leave_outcome();
     let mut quarantined = pending.leave_job.quarantined();
     if !quarantined
         && let Some(w) = crate::iommu::active_gpu_read_window()
@@ -703,7 +704,9 @@ pub fn poll_pending_model_arena_release() -> bool {
         quarantine_model_weights(w);
         quarantined = true;
     }
-    let _ = pending.coord.finish_gpu_teardown(!quarantined);
+    let _ = pending
+        .coord
+        .finish_gpu_teardown(leave_outcome, !quarantined);
     let t_arena0 = crate::cpu::now_nanos();
     finalize_model_arena_release_now();
     let t_done = crate::cpu::now_nanos();
@@ -711,13 +714,23 @@ pub fn poll_pending_model_arena_release() -> bool {
         gpu_unmap_us: t_unmap_done.saturating_sub(pending.started_ns) / 1_000,
         arena_release_us: t_done.saturating_sub(t_arena0) / 1_000,
         total_us: t_done.saturating_sub(pending.started_ns) / 1_000,
+        service_confirmed: pending.coord.service_confirmed(),
+        timed_out: pending.coord.timed_out(),
         quarantined,
     };
+    let status = if timing.timed_out {
+        "deadline expired"
+    } else {
+        "complete"
+    };
     crate::kprintln!(
-        "[llm] async model arena reclaim complete: gpu_unmap_us={} arena_release_us={} total_us={} quarantined={}",
+        "[llm] async model arena reclaim {}: gpu_unmap_us={} arena_release_us={} total_us={} service_confirmed={} timed_out={} quarantined={}",
+        status,
         timing.gpu_unmap_us,
         timing.arena_release_us,
         timing.total_us,
+        timing.service_confirmed,
+        timing.timed_out,
         timing.quarantined,
     );
     true

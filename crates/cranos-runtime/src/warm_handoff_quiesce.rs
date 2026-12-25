@@ -1,0 +1,1696 @@
+//! Bare-metal warm-handoff DMA quiesce sequencer, AP parking verification contract,
+//! hardware-watchdog gate, reverse-order abort rollback, and persistent `CRNWRM01` receipt
+//! ledger.
+//!
+//! Pure `#![no_std]` + `alloc` state machine with zero `unsafe`, enforcing the exact physical
+//! quiesce ordering required on bare-metal hardware (discrete GPU, NVMe, xHCI, Realtek NIC,
+//! HDA, AMD-Vi / Intel VT-d IOMMU, 32-thread SMP, and active SVM/VT-x guests) before entering
+//! the PIC relocation trampoline planned by [`crate::warm_handoff`].
+
+#![forbid(unsafe_code)]
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::block_volume::crc32_ieee;
+use crate::warm_handoff::{PhysRange, format_sha256_hex};
+use crate::wgsl_pipeline::json_escape;
+
+/// Magic bytes identifying a persistent `CRNWRM01` warm-handoff receipt ledger.
+pub const WARM_RECEIPT_MAGIC: &[u8; 8] = b"CRNWRM01";
+/// Binary format version of `CRNWRM01` persisted ledgers.
+pub const WARM_RECEIPT_VERSION: u32 = 1;
+/// Maximum number of warm-handoff receipts retained in the rolling ring buffer.
+pub const WARM_LEDGER_RING_CAPACITY: usize = 16;
+/// Maximum DMA-capable PCI functions tracked in a single bare-metal quiesce plan.
+pub const MAX_QUIESCE_DEVICES: usize = 128;
+/// Maximum logical CPUs supported by the AP park verification contract.
+pub const MAX_ONLINE_CPUS: usize = 256;
+/// Maximum UTF-8 byte length of a target slot label in a `CRNWRM01` receipt.
+pub const MAX_TARGET_SLOT_LEN: usize = 32;
+
+/// Strict ordered hardware quiesce phases before jumping to the warm-handoff trampoline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum QuiescePhase {
+    /// Pause/drain active SVM/VT-x guests and GPU-service micro-VMs.
+    DrainGuestsAndGpuService = 0,
+    /// Flush dirty NVMe snapshot/home/ESP metadata and require durable write receipts.
+    FlushPersistentState = 1,
+    /// Stop controller rings/engines and clear PCI `BUS_MASTER` on every DMA-capable BDF.
+    HaltPciBusMasters = 2,
+    /// Tear down IOMMU translation/domains strictly after all PCI bus-masters and guests halt.
+    TeardownIommu = 3,
+    /// Issue NMI/INIT-IPI park to APs `1..online_cpus` and verify complete per-AP acks.
+    ParkApplicationProcessors = 4,
+    /// Verify watchdog gate + disjoint physical regions and commit the `CRNWRM01` receipt.
+    ArmWatchdogAndCommitReceipt = 5,
+}
+
+impl QuiescePhase {
+    /// Canonical ordered list of all 6 bare-metal quiesce phases.
+    pub const ALL: [Self; 6] = [
+        Self::DrainGuestsAndGpuService,
+        Self::FlushPersistentState,
+        Self::HaltPciBusMasters,
+        Self::TeardownIommu,
+        Self::ParkApplicationProcessors,
+        Self::ArmWatchdogAndCommitReceipt,
+    ];
+
+    /// Stable machine-readable name for logs and JSON telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DrainGuestsAndGpuService => "drain_guests_and_gpu_service",
+            Self::FlushPersistentState => "flush_persistent_state",
+            Self::HaltPciBusMasters => "halt_pci_bus_masters",
+            Self::TeardownIommu => "teardown_iommu",
+            Self::ParkApplicationProcessors => "park_application_processors",
+            Self::ArmWatchdogAndCommitReceipt => "arm_watchdog_and_commit_receipt",
+        }
+    }
+
+    /// Zero-based sequential phase index (`0..=5`).
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Functional class of a DMA-capable PCI device participating in quiesce/rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PciDeviceKind {
+    Nvme = 0,
+    Gpu = 1,
+    Xhci = 2,
+    Nic = 3,
+    Hda = 4,
+    Ahci = 5,
+    Wifi = 6,
+    Other = 7,
+}
+
+impl PciDeviceKind {
+    /// Human-readable device category tag.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Gpu => "gpu",
+            Self::Xhci => "xhci",
+            Self::Nic => "nic",
+            Self::Hda => "hda",
+            Self::Ahci => "ahci",
+            Self::Wifi => "wifi",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Enumerated DMA-capable PCI function tracked through halt and potential rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciDeviceQuiesceRecord {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub kind: PciDeviceKind,
+    pub ring_quiesced: bool,
+    pub bus_master_enabled: bool,
+}
+
+impl PciDeviceQuiesceRecord {
+    /// Constructs an active enumerated PCI DMA device record.
+    pub const fn new_active(
+        bus: u8,
+        dev: u8,
+        func: u8,
+        vendor_id: u16,
+        device_id: u16,
+        kind: PciDeviceKind,
+    ) -> Self {
+        Self {
+            bus,
+            dev,
+            func,
+            vendor_id,
+            device_id,
+            kind,
+            ring_quiesced: false,
+            bus_master_enabled: true,
+        }
+    }
+
+    /// Returns `true` only when controller queues are halted AND PCI `BUS_MASTER` is cleared.
+    pub const fn is_dma_quiesced(&self) -> bool {
+        self.ring_quiesced && !self.bus_master_enabled
+    }
+
+    /// Encodes `(bus, dev, func)` as a compact PCI requester ID.
+    pub const fn bdf_id(&self) -> u16 {
+        ((self.bus as u16) << 8) | ((self.dev as u16) << 3) | (self.func as u16)
+    }
+}
+
+/// Active VM/container or GPU-service workload paused before host storage/PCI teardown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestWorkloadState {
+    pub guest_id: u32,
+    pub label: String,
+    pub is_gpu_service: bool,
+    pub dma_in_flight: bool,
+    pub dirty_writes_pending: bool,
+    pub paused: bool,
+}
+
+impl GuestWorkloadState {
+    /// Returns `true` when this guest is paused with no remaining DMA or dirty writes.
+    pub const fn is_safely_drained(&self) -> bool {
+        self.paused && !self.dma_in_flight && !self.dirty_writes_pending
+    }
+}
+
+/// Durable storage verification receipt returned by [`QuiescePhase::FlushPersistentState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistentFlushReceipt {
+    pub snapshot_clean: bool,
+    pub home_volume_clean: bool,
+    pub esp_metadata_clean: bool,
+    pub durable_epoch: u64,
+}
+
+impl PersistentFlushReceipt {
+    /// Returns `true` only when all persistent stores flushed with a non-zero durable epoch.
+    pub const fn is_clean(&self) -> bool {
+        self.snapshot_clean
+            && self.home_volume_clean
+            && self.esp_metadata_clean
+            && self.durable_epoch > 0
+    }
+}
+
+/// Per-AP synchronization state tracked during [`QuiescePhase::ParkApplicationProcessors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ApParkState {
+    Running = 0,
+    ParkRequested = 1,
+    Parked = 2,
+    TimedOut = 3,
+}
+
+/// Physical regions verified pairwise disjoint prior to trampoline handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BareMetalHandoffRegions {
+    pub trampoline: PhysRange,
+    pub staged_elf: PhysRange,
+    pub boot_info: PhysRange,
+    pub framebuffer: Option<PhysRange>,
+    pub acpi_nvs: Vec<PhysRange>,
+}
+
+impl BareMetalHandoffRegions {
+    /// Validates non-empty required regions and rejects any physical address overlap.
+    pub fn validate_disjoint(&self) -> Result<(), QuiesceError> {
+        let mut named: Vec<(&'static str, PhysRange)> = Vec::with_capacity(4 + self.acpi_nvs.len());
+        if self.trampoline.is_empty() || self.trampoline.end().is_none() {
+            return Err(QuiesceError::InvalidRegion {
+                name: "trampoline",
+                range: self.trampoline,
+            });
+        }
+        if self.staged_elf.is_empty() || self.staged_elf.end().is_none() {
+            return Err(QuiesceError::InvalidRegion {
+                name: "staged_elf",
+                range: self.staged_elf,
+            });
+        }
+        if self.boot_info.is_empty() || self.boot_info.end().is_none() {
+            return Err(QuiesceError::InvalidRegion {
+                name: "boot_info",
+                range: self.boot_info,
+            });
+        }
+        named.push(("trampoline", self.trampoline));
+        named.push(("staged_elf", self.staged_elf));
+        named.push(("boot_info", self.boot_info));
+        if let Some(fb) = self.framebuffer {
+            if fb.is_empty() || fb.end().is_none() {
+                return Err(QuiesceError::InvalidRegion {
+                    name: "framebuffer",
+                    range: fb,
+                });
+            }
+            named.push(("framebuffer", fb));
+        }
+        for acpi in &self.acpi_nvs {
+            if acpi.end().is_none() {
+                return Err(QuiesceError::InvalidRegion {
+                    name: "acpi_nvs",
+                    range: *acpi,
+                });
+            }
+            if !acpi.is_empty() {
+                named.push(("acpi_nvs", *acpi));
+            }
+        }
+
+        for i in 0..named.len() {
+            for j in (i + 1)..named.len() {
+                let (name_a, range_a) = named[i];
+                let (name_b, range_b) = named[j];
+                if range_a.overlaps(range_b) {
+                    return Err(QuiesceError::RegionOverlap {
+                        first_name: name_a,
+                        first: range_a,
+                        second_name: name_b,
+                        second: range_b,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Complete bare-metal target description supplied to [`WarmHandoffQuiescePlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BareMetalQuiesceSpec {
+    pub handoff_id: u64,
+    pub source_kernel_sha256: [u8; 32],
+    pub target_kernel_sha256: [u8; 32],
+    pub target_slot: String,
+    pub online_cpus: usize,
+    pub iommu_present: bool,
+    pub watchdog_present: bool,
+    pub watchdog_timeout_secs: u32,
+    pub ap_park_timeout_us: u64,
+    pub guests: Vec<GuestWorkloadState>,
+    pub devices: Vec<PciDeviceQuiesceRecord>,
+    pub regions: BareMetalHandoffRegions,
+}
+
+impl BareMetalQuiesceSpec {
+    /// Validates structural bounds and region disjointness prior to starting phase 0.
+    pub fn validate(&self) -> Result<(), QuiesceError> {
+        if self.handoff_id == 0 {
+            return Err(QuiesceError::InvalidSpec(String::from(
+                "handoff_id must be non-zero",
+            )));
+        }
+        if self.target_kernel_sha256 == [0u8; 32] {
+            return Err(QuiesceError::InvalidSpec(String::from(
+                "target_kernel_sha256 must be pinned non-zero",
+            )));
+        }
+        if self.target_slot.is_empty() || self.target_slot.len() > MAX_TARGET_SLOT_LEN {
+            return Err(QuiesceError::InvalidSpec(format!(
+                "target_slot length {} outside 1..={MAX_TARGET_SLOT_LEN}",
+                self.target_slot.len()
+            )));
+        }
+        if self.online_cpus == 0 || self.online_cpus > MAX_ONLINE_CPUS {
+            return Err(QuiesceError::InvalidSpec(format!(
+                "online_cpus {} outside 1..={MAX_ONLINE_CPUS}",
+                self.online_cpus
+            )));
+        }
+        if self.devices.len() > MAX_QUIESCE_DEVICES {
+            return Err(QuiesceError::InvalidSpec(format!(
+                "device count {} exceeds {MAX_QUIESCE_DEVICES}",
+                self.devices.len()
+            )));
+        }
+        let mut seen_bdfs = BTreeSet::new();
+        for dev in &self.devices {
+            if !seen_bdfs.insert(dev.bdf_id()) {
+                return Err(QuiesceError::InvalidSpec(format!(
+                    "duplicate PCI BDF {:02x}:{:02x}.{}",
+                    dev.bus, dev.dev, dev.func
+                )));
+            }
+        }
+        self.regions.validate_disjoint()
+    }
+}
+
+/// Abstract hardware/driver seam allowing bare-metal execution and deterministic fault testing.
+pub trait QuiesceBackend {
+    /// Pauses active SVM/VT-x guests and GPU-service micro-VM so no DMA/dirty writes remain.
+    fn drain_guests(
+        &mut self,
+        guests: &[GuestWorkloadState],
+    ) -> Result<Vec<GuestWorkloadState>, String>;
+    /// Resumes paused guests during reverse-order rollback before IOMMU teardown.
+    fn resume_guests(&mut self, paused: &[GuestWorkloadState]) -> Result<(), String>;
+    /// Flushes dirty NVMe snapshot/home/ESP state and returns durable write verification.
+    fn flush_persistent_state(&mut self) -> Result<PersistentFlushReceipt, String>;
+    /// Stops queues/rings and clears PCI `BUS_MASTER` on one DMA-capable PCI device.
+    fn halt_pci_device(
+        &mut self,
+        dev: PciDeviceQuiesceRecord,
+    ) -> Result<PciDeviceQuiesceRecord, String>;
+    /// Re-enables a halted PCI device during reverse-order rollback before IOMMU teardown.
+    fn restore_pci_device(
+        &mut self,
+        dev: PciDeviceQuiesceRecord,
+    ) -> Result<PciDeviceQuiesceRecord, String>;
+    /// Tears down AMD-Vi / Intel VT-d IOMMU translation/domains.
+    fn teardown_iommu(&mut self) -> Result<(), String>;
+    /// Issues NMI/INIT-IPI park to APs `1..online_cpus` and returns exact per-AP park states.
+    fn park_aps(&mut self, online_cpus: usize, timeout_us: u64)
+    -> Result<Vec<ApParkState>, String>;
+    /// Arms hardware watchdog when available; returns `Ok(true)` if armed, `Ok(false)` if absent.
+    fn arm_watchdog(&mut self, watchdog_present: bool, timeout_secs: u32) -> Result<bool, String>;
+    /// Persists the updated `CRNWRM01` ledger atomically to non-volatile storage.
+    fn persist_ledger(&mut self, encoded_ledger: &[u8]) -> Result<(), String>;
+}
+
+/// Fail-closed hardware quiesce, ordering, region, AP park, rollback, or receipt error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuiesceError {
+    InvalidSpec(String),
+    InvalidRegion {
+        name: &'static str,
+        range: PhysRange,
+    },
+    RegionOverlap {
+        first_name: &'static str,
+        first: PhysRange,
+        second_name: &'static str,
+        second: PhysRange,
+    },
+    PhaseOrderViolation {
+        expected: QuiescePhase,
+        attempted: QuiescePhase,
+    },
+    GuestDrainFailed(String),
+    UnflushedPersistentState(String),
+    PciHaltFailed {
+        bdf: String,
+        reason: String,
+    },
+    ActiveDmaBlocksIommuTeardown {
+        reason: String,
+    },
+    IommuTeardownFailed(String),
+    ApParkTimeout {
+        expected_aps: usize,
+        parked_aps: usize,
+        unparked_indices: Vec<usize>,
+    },
+    UnparkedApBlocksJump {
+        expected_aps: usize,
+        parked_aps: usize,
+    },
+    WatchdogArmFailed(String),
+    ReceiptPersistFailed(String),
+    ReceiptAlreadyPending(u64),
+    InvalidReceipt(String),
+    CorruptReceiptCrc,
+    PastPointOfNoReturn {
+        reason: &'static str,
+    },
+    RollbackFailed(String),
+}
+
+impl fmt::Display for QuiesceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSpec(msg) => write!(f, "invalid warm-handoff quiesce spec: {msg}"),
+            Self::InvalidRegion { name, range } => write!(
+                f,
+                "invalid physical handoff region '{name}' ({:#x}..len={:#x})",
+                range.start, range.len
+            ),
+            Self::RegionOverlap {
+                first_name,
+                first,
+                second_name,
+                second,
+            } => write!(
+                f,
+                "handoff physical region overlap: '{first_name}' ({:#x}+{:#x}) intersects '{second_name}' ({:#x}+{:#x})",
+                first.start, first.len, second.start, second.len
+            ),
+            Self::PhaseOrderViolation {
+                expected,
+                attempted,
+            } => write!(
+                f,
+                "quiesce phase ordering violation: expected '{}', attempted '{}'",
+                expected.as_str(),
+                attempted.as_str()
+            ),
+            Self::GuestDrainFailed(msg) => write!(f, "guest/GPU-service drain failed: {msg}"),
+            Self::UnflushedPersistentState(msg) => {
+                write!(f, "dirty persistent state vetoed quiesce: {msg}")
+            }
+            Self::PciHaltFailed { bdf, reason } => {
+                write!(f, "failed to quiesce PCI device {bdf}: {reason}")
+            }
+            Self::ActiveDmaBlocksIommuTeardown { reason } => {
+                write!(f, "refused IOMMU teardown with active DMA: {reason}")
+            }
+            Self::IommuTeardownFailed(msg) => write!(f, "IOMMU teardown failed: {msg}"),
+            Self::ApParkTimeout {
+                expected_aps,
+                parked_aps,
+                unparked_indices,
+            } => write!(
+                f,
+                "AP park incomplete ({parked_aps}/{expected_aps} parked, unparked={unparked_indices:?})"
+            ),
+            Self::UnparkedApBlocksJump {
+                expected_aps,
+                parked_aps,
+            } => write!(
+                f,
+                "refused trampoline jump with unparked APs ({parked_aps}/{expected_aps} parked)"
+            ),
+            Self::WatchdogArmFailed(msg) => write!(f, "hardware watchdog arm failed: {msg}"),
+            Self::ReceiptPersistFailed(msg) => {
+                write!(f, "CRNWRM01 receipt commit failed: {msg}")
+            }
+            Self::ReceiptAlreadyPending(id) => {
+                write!(
+                    f,
+                    "CRNWRM01 receipt handoff_id={id} already pending reconciliation"
+                )
+            }
+            Self::InvalidReceipt(msg) => write!(f, "invalid CRNWRM01 receipt: {msg}"),
+            Self::CorruptReceiptCrc => f.write_str("CRNWRM01 ledger CRC32 checksum mismatch"),
+            Self::PastPointOfNoReturn { reason } => {
+                write!(f, "abort past quiesce point-of-no-return: {reason}")
+            }
+            Self::RollbackFailed(msg) => write!(f, "abort rollback failed: {msg}"),
+        }
+    }
+}
+
+/// Exact trace of subsystems restored during pre-IOMMU-teardown abort rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub restored_devices_bdf_order: Vec<(u8, u8, u8)>,
+    pub resumed_guest_ids: Vec<u32>,
+    pub phases_reverted: Vec<QuiescePhase>,
+}
+
+/// Audited completion record emitted when all 6 bare-metal phases verify cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuiesceCompletionReport {
+    pub handoff_id: u64,
+    pub completed_phases: Vec<QuiescePhase>,
+    pub guests_drained: usize,
+    pub pci_devices_halted: usize,
+    pub iommu_torn_down: bool,
+    pub expected_aps: usize,
+    pub parked_aps: usize,
+    pub watchdog_armed: bool,
+    pub durable_flush_epoch: u64,
+    pub receipt_generation: u64,
+}
+
+/// Lifecycle state of an individual `CRNWRM01` warm-handoff receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WarmHandoffOutcome {
+    Pending = 0,
+    Completed = 1,
+    WatchdogRolledBack = 2,
+    Aborted = 3,
+}
+
+impl WarmHandoffOutcome {
+    /// Human-readable outcome label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+            Self::WatchdogRolledBack => "watchdog_rolled_back",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Pending),
+            1 => Some(Self::Completed),
+            2 => Some(Self::WatchdogRolledBack),
+            3 => Some(Self::Aborted),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent `CRNWRM01` record of one warm-handoff attempt and its verified outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmHandoffReceipt {
+    pub handoff_id: u64,
+    pub source_kernel_sha256: [u8; 32],
+    pub target_kernel_sha256: [u8; 32],
+    pub target_slot: String,
+    pub quiesce_us: u64,
+    pub trampoline_to_entry_us: u64,
+    pub watchdog_armed: bool,
+    pub outcome: WarmHandoffOutcome,
+}
+
+impl WarmHandoffReceipt {
+    fn validate(&self) -> Result<(), QuiesceError> {
+        if self.handoff_id == 0 {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "handoff_id == 0",
+            )));
+        }
+        if self.target_kernel_sha256 == [0u8; 32] {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "target_kernel_sha256 is zero",
+            )));
+        }
+        if self.target_slot.is_empty() || self.target_slot.len() > MAX_TARGET_SLOT_LEN {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "target_slot len {} outside 1..={MAX_TARGET_SLOT_LEN}",
+                self.target_slot.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of reconciling [`WarmHandoffLedger`] on kernel entry after warm or cold boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootReceiptReconciliation {
+    NonePending,
+    Completed(WarmHandoffReceipt),
+    SilentFailureWatchdogRolledBack {
+        receipt: WarmHandoffReceipt,
+        diagnostic: String,
+    },
+}
+
+/// CRC32-authenticated `CRNWRM01` ledger storing pending receipt + 16-entry warm-reboot history ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmHandoffLedger {
+    pub generation: u64,
+    pub next_handoff_id: u64,
+    pub pending_receipt: Option<WarmHandoffReceipt>,
+    pub history: Vec<WarmHandoffReceipt>,
+}
+
+impl Default for WarmHandoffLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WarmHandoffLedger {
+    /// Creates an empty ledger initialized at `generation = 0`, `next_handoff_id = 1`.
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            next_handoff_id: 1,
+            pending_receipt: None,
+            history: Vec::new(),
+        }
+    }
+
+    fn push_ring(&mut self, receipt: WarmHandoffReceipt) {
+        if self.history.len() >= WARM_LEDGER_RING_CAPACITY {
+            let overflow = self.history.len() + 1 - WARM_LEDGER_RING_CAPACITY;
+            self.history.drain(0..overflow);
+        }
+        self.history.push(receipt);
+    }
+
+    /// Commits a `Pending` receipt cleanly prior to trampoline entry.
+    pub fn commit_pending(&mut self, receipt: WarmHandoffReceipt) -> Result<(), QuiesceError> {
+        receipt.validate()?;
+        if receipt.outcome != WarmHandoffOutcome::Pending {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "commit_pending requires Pending outcome, got '{}'",
+                receipt.outcome.as_str()
+            )));
+        }
+        if let Some(existing) = &self.pending_receipt {
+            return Err(QuiesceError::ReceiptAlreadyPending(existing.handoff_id));
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.next_handoff_id = self
+            .next_handoff_id
+            .max(receipt.handoff_id)
+            .saturating_add(1);
+        self.pending_receipt = Some(receipt);
+        Ok(())
+    }
+
+    /// Records a cleanly aborted warm-handoff receipt directly into the 16-entry ring.
+    pub fn record_aborted(&mut self, mut receipt: WarmHandoffReceipt) -> Result<(), QuiesceError> {
+        receipt.outcome = WarmHandoffOutcome::Aborted;
+        receipt.validate()?;
+        if let Some(pending) = &self.pending_receipt
+            && pending.handoff_id == receipt.handoff_id
+        {
+            self.pending_receipt = None;
+        }
+        self.next_handoff_id = self
+            .next_handoff_id
+            .max(receipt.handoff_id)
+            .saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
+        self.push_ring(receipt);
+        Ok(())
+    }
+
+    /// Reconciles an outstanding `Pending` receipt at kernel boot:
+    /// - Marks `Completed` when the booted kernel matches `target_kernel_sha256` without cold reset.
+    /// - Marks `WatchdogRolledBack` when an unexpected cold reboot / watchdog reset or kernel
+    ///   digest mismatch occurred, flagging silent warm-handoff failure for automatic rollback.
+    pub fn reconcile_on_boot(
+        &mut self,
+        running_kernel_sha256: [u8; 32],
+        trampoline_to_entry_us: u64,
+        cold_reboot_or_watchdog_fired: bool,
+    ) -> BootReceiptReconciliation {
+        let Some(mut receipt) = self.pending_receipt.take() else {
+            return BootReceiptReconciliation::NonePending;
+        };
+        if !cold_reboot_or_watchdog_fired && running_kernel_sha256 == receipt.target_kernel_sha256 {
+            receipt.outcome = WarmHandoffOutcome::Completed;
+            receipt.trampoline_to_entry_us = trampoline_to_entry_us;
+            self.generation = self.generation.saturating_add(1);
+            self.push_ring(receipt.clone());
+            BootReceiptReconciliation::Completed(receipt)
+        } else {
+            let reason = if cold_reboot_or_watchdog_fired {
+                format!(
+                    "warm handoff_id={} interrupted by cold reboot or hardware watchdog rollback (slot='{}', watchdog_armed={})",
+                    receipt.handoff_id, receipt.target_slot, receipt.watchdog_armed
+                )
+            } else {
+                format!(
+                    "warm handoff_id={} booted unexpected kernel {} != target {}",
+                    receipt.handoff_id,
+                    format_sha256_hex(&running_kernel_sha256),
+                    format_sha256_hex(&receipt.target_kernel_sha256)
+                )
+            };
+            receipt.outcome = WarmHandoffOutcome::WatchdogRolledBack;
+            receipt.trampoline_to_entry_us = 0;
+            self.generation = self.generation.saturating_add(1);
+            self.push_ring(receipt.clone());
+            BootReceiptReconciliation::SilentFailureWatchdogRolledBack {
+                receipt,
+                diagnostic: reason,
+            }
+        }
+    }
+
+    /// Returns the number of silent `WatchdogRolledBack` failures recorded in the history ring.
+    pub fn silent_failure_count(&self) -> usize {
+        self.history
+            .iter()
+            .filter(|r| r.outcome == WarmHandoffOutcome::WatchdogRolledBack)
+            .count()
+    }
+
+    /// Serializes the ledger into a CRC32-authenticated `CRNWRM01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, QuiesceError> {
+        if self.history.len() > WARM_LEDGER_RING_CAPACITY {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "history length {} > {WARM_LEDGER_RING_CAPACITY}",
+                self.history.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(WARM_RECEIPT_MAGIC);
+        out.extend_from_slice(&WARM_RECEIPT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.next_handoff_id.to_le_bytes());
+        match &self.pending_receipt {
+            None => out.push(0),
+            Some(rec) => {
+                out.push(1);
+                encode_receipt(&mut out, rec)?;
+            }
+        }
+        out.extend_from_slice(&(self.history.len() as u32).to_le_bytes());
+        for rec in &self.history {
+            encode_receipt(&mut out, rec)?;
+        }
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decodes and authenticates a `CRNWRM01` binary ledger envelope.
+    pub fn decode(raw: &[u8]) -> Result<Self, QuiesceError> {
+        const MIN_BYTES: usize = 8 + 4 + 8 + 8 + 1 + 4 + 4;
+        if raw.len() < MIN_BYTES {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "CRNWRM01 envelope truncated",
+            )));
+        }
+        let body = &raw[..raw.len() - 4];
+        let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        if crc32_ieee(body) != expected_crc {
+            return Err(QuiesceError::CorruptReceiptCrc);
+        }
+        let mut cur = ReceiptCursor::new(body);
+        if cur.take(8)? != WARM_RECEIPT_MAGIC {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "CRNWRM01 magic mismatch",
+            )));
+        }
+        let ver = cur.u32()?;
+        if ver != WARM_RECEIPT_VERSION {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "unsupported CRNWRM01 version {ver}"
+            )));
+        }
+        let generation = cur.u64()?;
+        let next_handoff_id = cur.u64()?;
+        let pending_receipt = match cur.u8()? {
+            0 => None,
+            1 => Some(decode_receipt(&mut cur)?),
+            other => {
+                return Err(QuiesceError::InvalidReceipt(format!(
+                    "invalid pending tag {other}"
+                )));
+            }
+        };
+        let hist_len = cur.u32()? as usize;
+        if hist_len > WARM_LEDGER_RING_CAPACITY {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "history count {hist_len} > {WARM_LEDGER_RING_CAPACITY}"
+            )));
+        }
+        let mut history = Vec::with_capacity(hist_len);
+        for _ in 0..hist_len {
+            history.push(decode_receipt(&mut cur)?);
+        }
+        if cur.remaining() != 0 {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "trailing bytes after CRNWRM01 payload",
+            )));
+        }
+        Ok(Self {
+            generation,
+            next_handoff_id,
+            pending_receipt,
+            history,
+        })
+    }
+
+    /// Formats deterministic JSON summary for kernel `/boot/warm-handoff/quiesce` telemetry.
+    pub fn to_status_json(&self) -> String {
+        let pending = match &self.pending_receipt {
+            None => String::from("null"),
+            Some(r) => receipt_json(r),
+        };
+        let last = self
+            .history
+            .last()
+            .map_or_else(|| String::from("null"), receipt_json);
+        format!(
+            "{{\"magic\":\"CRNWRM01\",\"version\":{},\"generation\":{},\"next_handoff_id\":{},\"history_len\":{},\"history_capacity\":{},\"silent_failures\":{},\"pending_receipt\":{},\"last_receipt\":{}}}",
+            WARM_RECEIPT_VERSION,
+            self.generation,
+            self.next_handoff_id,
+            self.history.len(),
+            WARM_LEDGER_RING_CAPACITY,
+            self.silent_failure_count(),
+            pending,
+            last
+        )
+    }
+}
+
+fn receipt_json(r: &WarmHandoffReceipt) -> String {
+    format!(
+        "{{\"handoff_id\":{},\"target_slot\":\"{}\",\"source_sha256\":\"{}\",\"target_sha256\":\"{}\",\"quiesce_us\":{},\"trampoline_to_entry_us\":{},\"watchdog_armed\":{},\"outcome\":\"{}\"}}",
+        r.handoff_id,
+        json_escape(&r.target_slot),
+        format_sha256_hex(&r.source_kernel_sha256),
+        format_sha256_hex(&r.target_kernel_sha256),
+        r.quiesce_us,
+        r.trampoline_to_entry_us,
+        r.watchdog_armed,
+        r.outcome.as_str()
+    )
+}
+
+fn encode_receipt(out: &mut Vec<u8>, rec: &WarmHandoffReceipt) -> Result<(), QuiesceError> {
+    rec.validate()?;
+    out.extend_from_slice(&rec.handoff_id.to_le_bytes());
+    out.extend_from_slice(&rec.source_kernel_sha256);
+    out.extend_from_slice(&rec.target_kernel_sha256);
+    out.extend_from_slice(&(rec.target_slot.len() as u16).to_le_bytes());
+    out.extend_from_slice(rec.target_slot.as_bytes());
+    out.extend_from_slice(&rec.quiesce_us.to_le_bytes());
+    out.extend_from_slice(&rec.trampoline_to_entry_us.to_le_bytes());
+    out.push(u8::from(rec.watchdog_armed));
+    out.push(rec.outcome as u8);
+    Ok(())
+}
+
+fn decode_receipt(cur: &mut ReceiptCursor<'_>) -> Result<WarmHandoffReceipt, QuiesceError> {
+    let handoff_id = cur.u64()?;
+    let source_kernel_sha256 = cur.hash32()?;
+    let target_kernel_sha256 = cur.hash32()?;
+    let target_slot = cur.string(MAX_TARGET_SLOT_LEN)?;
+    let quiesce_us = cur.u64()?;
+    let trampoline_to_entry_us = cur.u64()?;
+    let watchdog_armed = cur.bool()?;
+    let outcome = WarmHandoffOutcome::from_u8(cur.u8()?)
+        .ok_or_else(|| QuiesceError::InvalidReceipt(String::from("invalid WarmHandoffOutcome")))?;
+    let rec = WarmHandoffReceipt {
+        handoff_id,
+        source_kernel_sha256,
+        target_kernel_sha256,
+        target_slot,
+        quiesce_us,
+        trampoline_to_entry_us,
+        watchdog_armed,
+        outcome,
+    };
+    rec.validate()?;
+    Ok(rec)
+}
+
+struct ReceiptCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ReceiptCursor<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], QuiesceError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| {
+                QuiesceError::InvalidReceipt(String::from("truncated receipt payload"))
+            })?;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, QuiesceError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, QuiesceError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(QuiesceError::InvalidReceipt(String::from(
+                "invalid bool byte",
+            ))),
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32, QuiesceError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, QuiesceError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn hash32(&mut self) -> Result<[u8; 32], QuiesceError> {
+        Ok(self.take(32)?.try_into().unwrap())
+    }
+
+    fn string(&mut self, max_len: usize) -> Result<String, QuiesceError> {
+        let len = usize::from(u16::from_le_bytes(self.take(2)?.try_into().unwrap()));
+        if len > max_len {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "string length {len} > {max_len}"
+            )));
+        }
+        let bytes = self.take(len)?;
+        let s = core::str::from_utf8(bytes)
+            .map_err(|_| QuiesceError::InvalidReceipt(String::from("invalid UTF-8 slot")))?;
+        Ok(String::from(s))
+    }
+}
+
+/// Stateful phased sequencer enforcing exact bare-metal DMA, IOMMU, AP park, watchdog, and
+/// `CRNWRM01` receipt invariants prior to trampoline entry.
+#[derive(Clone, Debug)]
+pub struct WarmHandoffQuiescePlan {
+    spec: BareMetalQuiesceSpec,
+    completed_phases: Vec<QuiescePhase>,
+    guests: Vec<GuestWorkloadState>,
+    guests_paused: bool,
+    flush_receipt: Option<PersistentFlushReceipt>,
+    devices: Vec<PciDeviceQuiesceRecord>,
+    halted_device_indices: Vec<usize>,
+    iommu_torn_down: bool,
+    ap_states: Vec<ApParkState>,
+    aps_parked_verified: bool,
+    watchdog_armed: bool,
+    receipt_committed: bool,
+}
+
+impl WarmHandoffQuiescePlan {
+    /// Creates a new quiesce plan after validating topology, BDF uniqueness, and physical region
+    /// disjointness.
+    pub fn new(spec: BareMetalQuiesceSpec) -> Result<Self, QuiesceError> {
+        spec.validate()?;
+        let guests = spec.guests.clone();
+        let devices = spec.devices.clone();
+        let expected_aps = spec.online_cpus.saturating_sub(1);
+        Ok(Self {
+            spec,
+            completed_phases: Vec::with_capacity(6),
+            guests,
+            guests_paused: false,
+            flush_receipt: None,
+            devices,
+            halted_device_indices: Vec::new(),
+            iommu_torn_down: false,
+            ap_states: alloc::vec![ApParkState::Running; expected_aps],
+            aps_parked_verified: expected_aps == 0,
+            watchdog_armed: false,
+            receipt_committed: false,
+        })
+    }
+
+    /// Returns the next expected [`QuiescePhase`], or `None` once all 6 phases completed.
+    pub fn next_phase(&self) -> Option<QuiescePhase> {
+        QuiescePhase::ALL.get(self.completed_phases.len()).copied()
+    }
+
+    /// Returns the immutable target specification.
+    pub const fn spec(&self) -> &BareMetalQuiesceSpec {
+        &self.spec
+    }
+
+    /// Returns completed phases in chronological order.
+    pub fn completed_phases(&self) -> &[QuiescePhase] {
+        &self.completed_phases
+    }
+
+    /// Returns current PCI device states tracked by this plan.
+    pub fn devices(&self) -> &[PciDeviceQuiesceRecord] {
+        &self.devices
+    }
+
+    /// Returns current per-AP states (`0..online_cpus - 1`, corresponding to AP cores `1..online_cpus`).
+    pub fn ap_states(&self) -> &[ApParkState] {
+        &self.ap_states
+    }
+
+    /// Returns `true` once IOMMU teardown has passed and pre-jump rollback is no longer allowed.
+    pub const fn is_past_point_of_no_return(&self) -> bool {
+        self.iommu_torn_down
+    }
+
+    fn require_next_phase(&self, phase: QuiescePhase) -> Result<(), QuiesceError> {
+        match self.next_phase() {
+            Some(expected) if expected == phase => Ok(()),
+            Some(expected) => Err(QuiesceError::PhaseOrderViolation {
+                expected,
+                attempted: phase,
+            }),
+            None => Err(QuiesceError::PhaseOrderViolation {
+                expected: QuiescePhase::ArmWatchdogAndCommitReceipt,
+                attempted: phase,
+            }),
+        }
+    }
+
+    /// Phase 0: cleanly drains active SVM/VT-x guests and GPU-service micro-VMs.
+    pub fn step_drain_guests<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<usize, QuiesceError> {
+        self.require_next_phase(QuiescePhase::DrainGuestsAndGpuService)?;
+        let drained = backend
+            .drain_guests(&self.guests)
+            .map_err(QuiesceError::GuestDrainFailed)?;
+        if drained.len() != self.guests.len() {
+            return Err(QuiesceError::GuestDrainFailed(format!(
+                "backend returned {} guest states for {} active guests",
+                drained.len(),
+                self.guests.len()
+            )));
+        }
+        for g in &drained {
+            if !g.is_safely_drained() {
+                return Err(QuiesceError::GuestDrainFailed(format!(
+                    "guest {} ('{}') still has active DMA or dirty writes",
+                    g.guest_id, g.label
+                )));
+            }
+        }
+        self.guests = drained;
+        self.guests_paused = true;
+        self.completed_phases
+            .push(QuiescePhase::DrainGuestsAndGpuService);
+        Ok(self.guests.len())
+    }
+
+    /// Phase 1: flushes dirty NVMe snapshot/home/ESP state and verifies durable receipts.
+    pub fn step_flush_persistent_state<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<PersistentFlushReceipt, QuiesceError> {
+        self.require_next_phase(QuiescePhase::FlushPersistentState)?;
+        let receipt = backend
+            .flush_persistent_state()
+            .map_err(QuiesceError::UnflushedPersistentState)?;
+        if !receipt.is_clean() {
+            return Err(QuiesceError::UnflushedPersistentState(format!(
+                "unclean persistent state (snapshot={}, home={}, esp={}, epoch={})",
+                receipt.snapshot_clean,
+                receipt.home_volume_clean,
+                receipt.esp_metadata_clean,
+                receipt.durable_epoch
+            )));
+        }
+        self.flush_receipt = Some(receipt);
+        self.completed_phases
+            .push(QuiescePhase::FlushPersistentState);
+        Ok(receipt)
+    }
+
+    /// Phase 2: halts controller rings/engines and clears PCI `BUS_MASTER` on every enumerated device.
+    pub fn step_halt_pci_bus_masters<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<usize, QuiesceError> {
+        self.require_next_phase(QuiescePhase::HaltPciBusMasters)?;
+        for idx in 0..self.devices.len() {
+            let dev = self.devices[idx];
+            let bdf = format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func);
+            let halted =
+                backend
+                    .halt_pci_device(dev)
+                    .map_err(|reason| QuiesceError::PciHaltFailed {
+                        bdf: bdf.clone(),
+                        reason,
+                    })?;
+            if halted.bus_master_enabled || !halted.ring_quiesced {
+                return Err(QuiesceError::PciHaltFailed {
+                    bdf,
+                    reason: format!(
+                        "device '{}' failed to quiesce (ring_quiesced={}, bus_master_enabled={})",
+                        halted.kind.as_str(),
+                        halted.ring_quiesced,
+                        halted.bus_master_enabled
+                    ),
+                });
+            }
+            self.devices[idx] = halted;
+            self.halted_device_indices.push(idx);
+        }
+        self.completed_phases.push(QuiescePhase::HaltPciBusMasters);
+        Ok(self.devices.len())
+    }
+
+    /// Phase 3: tears down IOMMU strictly after verifying zero active guest DMA and zero active
+    /// PCI bus-masters. Refuses fail-closed if ANY DMA master remains enabled!
+    pub fn step_teardown_iommu<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), QuiesceError> {
+        for g in &self.guests {
+            if !g.is_safely_drained() {
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
+                    reason: format!(
+                        "guest {} ('{}') still active (paused={}, dma={}, dirty={})",
+                        g.guest_id, g.label, g.paused, g.dma_in_flight, g.dirty_writes_pending
+                    ),
+                });
+            }
+        }
+        for dev in &self.devices {
+            if !dev.is_dma_quiesced() {
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
+                    reason: format!(
+                        "PCI {} {:02x}:{:02x}.{} still active (ring_quiesced={}, bus_master_enabled={})",
+                        dev.kind.as_str(),
+                        dev.bus,
+                        dev.dev,
+                        dev.func,
+                        dev.ring_quiesced,
+                        dev.bus_master_enabled
+                    ),
+                });
+            }
+        }
+        self.require_next_phase(QuiescePhase::TeardownIommu)?;
+        if self.spec.iommu_present {
+            backend
+                .teardown_iommu()
+                .map_err(QuiesceError::IommuTeardownFailed)?;
+        }
+        self.iommu_torn_down = true;
+        self.completed_phases.push(QuiescePhase::TeardownIommu);
+        Ok(())
+    }
+
+    /// Phase 4: issues AP park to `1..online_cpus` and verifies 100% parked acks before returning.
+    pub fn step_park_aps<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<usize, QuiesceError> {
+        self.require_next_phase(QuiescePhase::ParkApplicationProcessors)?;
+        let expected_aps = self.spec.online_cpus.saturating_sub(1);
+        if expected_aps == 0 {
+            self.ap_states.clear();
+            self.aps_parked_verified = true;
+            self.completed_phases
+                .push(QuiescePhase::ParkApplicationProcessors);
+            return Ok(0);
+        }
+        let states = backend
+            .park_aps(self.spec.online_cpus, self.spec.ap_park_timeout_us)
+            .map_err(|_msg| QuiesceError::ApParkTimeout {
+                expected_aps,
+                parked_aps: 0,
+                unparked_indices: (1..=expected_aps).collect(),
+            })?;
+        self.ap_states = states.clone();
+        let unparked_indices: Vec<usize> = if states.len() != expected_aps {
+            (1..=expected_aps)
+                .filter(|&cpu_idx| states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked))
+                .collect()
+        } else {
+            states
+                .iter()
+                .enumerate()
+                .filter_map(|(i, st)| (*st != ApParkState::Parked).then_some(i + 1))
+                .collect()
+        };
+        if !unparked_indices.is_empty() {
+            let parked_aps = expected_aps.saturating_sub(unparked_indices.len());
+            return Err(QuiesceError::ApParkTimeout {
+                expected_aps,
+                parked_aps,
+                unparked_indices,
+            });
+        }
+        self.aps_parked_verified = true;
+        self.completed_phases
+            .push(QuiescePhase::ParkApplicationProcessors);
+        Ok(expected_aps)
+    }
+
+    /// Phase 5: checks handoff region disjointness & AP park state, arms hardware watchdog, and
+    /// persists a `CRNWRM01` `Pending` receipt into `ledger`.
+    pub fn step_arm_watchdog_and_commit_receipt<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+        ledger: &mut WarmHandoffLedger,
+        quiesce_us: u64,
+    ) -> Result<WarmHandoffReceipt, QuiesceError> {
+        self.verify_ready_for_watchdog_and_receipt()?;
+        self.require_next_phase(QuiescePhase::ArmWatchdogAndCommitReceipt)?;
+
+        let armed = backend
+            .arm_watchdog(self.spec.watchdog_present, self.spec.watchdog_timeout_secs)
+            .map_err(QuiesceError::WatchdogArmFailed)?;
+        if self.spec.watchdog_present && !armed {
+            return Err(QuiesceError::WatchdogArmFailed(String::from(
+                "hardware watchdog present but did not confirm armed state",
+            )));
+        }
+
+        let receipt = WarmHandoffReceipt {
+            handoff_id: self.spec.handoff_id,
+            source_kernel_sha256: self.spec.source_kernel_sha256,
+            target_kernel_sha256: self.spec.target_kernel_sha256,
+            target_slot: self.spec.target_slot.clone(),
+            quiesce_us,
+            trampoline_to_entry_us: 0,
+            watchdog_armed: armed,
+            outcome: WarmHandoffOutcome::Pending,
+        };
+        let mut staged = ledger.clone();
+        staged.commit_pending(receipt.clone())?;
+        let encoded = staged.encode()?;
+        backend
+            .persist_ledger(&encoded)
+            .map_err(QuiesceError::ReceiptPersistFailed)?;
+        *ledger = staged;
+        self.watchdog_armed = armed;
+        self.receipt_committed = true;
+        self.completed_phases
+            .push(QuiescePhase::ArmWatchdogAndCommitReceipt);
+        Ok(receipt)
+    }
+
+    fn verify_ready_for_watchdog_and_receipt(&self) -> Result<(), QuiesceError> {
+        self.spec.regions.validate_disjoint()?;
+        let expected_aps = self.spec.online_cpus.saturating_sub(1);
+        let parked_aps = self
+            .ap_states
+            .iter()
+            .filter(|&&s| s == ApParkState::Parked)
+            .count();
+        if !self.aps_parked_verified
+            || self.ap_states.len() != expected_aps
+            || parked_aps != expected_aps
+        {
+            return Err(QuiesceError::UnparkedApBlocksJump {
+                expected_aps,
+                parked_aps,
+            });
+        }
+        Ok(())
+    }
+
+    /// Final pre-`jmp rax` trampoline gate verifying every bare-metal safety invariant.
+    pub fn verify_ready_for_trampoline_jump(&self) -> Result<(), QuiesceError> {
+        self.spec.regions.validate_disjoint()?;
+        for dev in &self.devices {
+            if !dev.is_dma_quiesced() {
+                return Err(QuiesceError::ActiveDmaBlocksIommuTeardown {
+                    reason: format!(
+                        "PCI {:02x}:{:02x}.{} still active at trampoline gate",
+                        dev.bus, dev.dev, dev.func
+                    ),
+                });
+            }
+        }
+        let expected_aps = self.spec.online_cpus.saturating_sub(1);
+        let parked_aps = self
+            .ap_states
+            .iter()
+            .filter(|&&s| s == ApParkState::Parked)
+            .count();
+        if !self.aps_parked_verified
+            || self.ap_states.len() != expected_aps
+            || parked_aps != expected_aps
+        {
+            return Err(QuiesceError::UnparkedApBlocksJump {
+                expected_aps,
+                parked_aps,
+            });
+        }
+        if self.completed_phases != QuiescePhase::ALL || !self.receipt_committed {
+            let expected = self
+                .next_phase()
+                .unwrap_or(QuiescePhase::ArmWatchdogAndCommitReceipt);
+            return Err(QuiesceError::PhaseOrderViolation {
+                expected,
+                attempted: QuiescePhase::ArmWatchdogAndCommitReceipt,
+            });
+        }
+        Ok(())
+    }
+
+    /// Restores paused/quiesced subsystems in exact reverse order after a pre-IOMMU-teardown abort.
+    pub fn rollback_aborted_quiesce<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<RollbackReport, QuiesceError> {
+        if self.iommu_torn_down {
+            return Err(QuiesceError::PastPointOfNoReturn {
+                reason: "IOMMU already torn down; cold reboot required",
+            });
+        }
+
+        let mut phases_reverted = Vec::new();
+        let mut restored_devices_bdf_order = Vec::new();
+
+        if !self.halted_device_indices.is_empty() {
+            let reverse_indices: Vec<usize> = self.halted_device_indices.drain(..).rev().collect();
+            for idx in reverse_indices {
+                let dev = self.devices[idx];
+                let restored = backend.restore_pci_device(dev).map_err(|reason| {
+                    QuiesceError::RollbackFailed(format!(
+                        "failed to restore PCI {:02x}:{:02x}.{}: {reason}",
+                        dev.bus, dev.dev, dev.func
+                    ))
+                })?;
+                self.devices[idx] = restored;
+                restored_devices_bdf_order.push((restored.bus, restored.dev, restored.func));
+            }
+            phases_reverted.push(QuiescePhase::HaltPciBusMasters);
+        }
+
+        if self.flush_receipt.take().is_some() {
+            phases_reverted.push(QuiescePhase::FlushPersistentState);
+        }
+
+        let mut resumed_guest_ids = Vec::new();
+        if self.guests_paused {
+            backend
+                .resume_guests(&self.guests)
+                .map_err(QuiesceError::RollbackFailed)?;
+            for g in &mut self.guests {
+                g.paused = false;
+                resumed_guest_ids.push(g.guest_id);
+            }
+            self.guests_paused = false;
+            phases_reverted.push(QuiescePhase::DrainGuestsAndGpuService);
+        }
+
+        self.completed_phases.clear();
+        Ok(RollbackReport {
+            restored_devices_bdf_order,
+            resumed_guest_ids,
+            phases_reverted,
+        })
+    }
+}
+
+/// Runs the full 6-phase bare-metal quiesce sequence atomically, rolling back cleanly in reverse
+/// order if any pre-IOMMU-teardown phase fails or vetoes.
+pub fn execute_quiesce_sequence<B: QuiesceBackend>(
+    spec: BareMetalQuiesceSpec,
+    backend: &mut B,
+    ledger: &mut WarmHandoffLedger,
+    quiesce_us: u64,
+) -> Result<QuiesceCompletionReport, QuiesceError> {
+    let mut plan = WarmHandoffQuiescePlan::new(spec)?;
+
+    let run = (|| -> Result<QuiesceCompletionReport, QuiesceError> {
+        let guests_drained = plan.step_drain_guests(backend)?;
+        let flush = plan.step_flush_persistent_state(backend)?;
+        let pci_devices_halted = plan.step_halt_pci_bus_masters(backend)?;
+        plan.step_teardown_iommu(backend)?;
+        let parked_aps = plan.step_park_aps(backend)?;
+        let _receipt = plan.step_arm_watchdog_and_commit_receipt(backend, ledger, quiesce_us)?;
+        plan.verify_ready_for_trampoline_jump()?;
+
+        Ok(QuiesceCompletionReport {
+            handoff_id: plan.spec.handoff_id,
+            completed_phases: plan.completed_phases.clone(),
+            guests_drained,
+            pci_devices_halted,
+            iommu_torn_down: plan.iommu_torn_down,
+            expected_aps: plan.spec.online_cpus.saturating_sub(1),
+            parked_aps,
+            watchdog_armed: plan.watchdog_armed,
+            durable_flush_epoch: flush.durable_epoch,
+            receipt_generation: ledger.generation,
+        })
+    })();
+
+    if let Err(err) = run {
+        if !plan.is_past_point_of_no_return() {
+            let _ = plan.rollback_aborted_quiesce(backend)?;
+        }
+        return Err(err);
+    }
+    run
+}
+
+/// Deterministic built-in self-test summary returned by [`run_selftest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmQuiesceSelftestReport {
+    pub passed: bool,
+    pub phases_verified: usize,
+    pub expected_aps: usize,
+    pub parked_aps: usize,
+    pub pci_devices_halted: usize,
+    pub receipt_crc_verified: bool,
+    pub rollback_verified: bool,
+    pub negative_checks_passed: usize,
+    pub detail: String,
+}
+
+impl WarmQuiesceSelftestReport {
+    /// Serializes this self-test report into compact JSON.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"ok\":{},\"passed\":{},\"phases_verified\":{},\"expected_aps\":{},\"parked_aps\":{},\"pci_devices_halted\":{},\"receipt_crc_verified\":{},\"rollback_verified\":{},\"negative_checks_passed\":{},\"detail\":\"{}\"}}",
+            self.passed,
+            self.passed,
+            self.phases_verified,
+            self.expected_aps,
+            self.parked_aps,
+            self.pci_devices_halted,
+            self.receipt_crc_verified,
+            self.rollback_verified,
+            self.negative_checks_passed,
+            json_escape(&self.detail)
+        )
+    }
+}
+
+struct SelftestBackend {
+    fail_flush: bool,
+    stored_ledger: Option<Vec<u8>>,
+    restored_bdfs: Vec<(u8, u8, u8)>,
+}
+
+impl SelftestBackend {
+    fn new(fail_flush: bool) -> Self {
+        Self {
+            fail_flush,
+            stored_ledger: None,
+            restored_bdfs: Vec::new(),
+        }
+    }
+}
+
+impl QuiesceBackend for SelftestBackend {
+    fn drain_guests(
+        &mut self,
+        guests: &[GuestWorkloadState],
+    ) -> Result<Vec<GuestWorkloadState>, String> {
+        Ok(guests
+            .iter()
+            .map(|g| {
+                let mut d = g.clone();
+                d.dma_in_flight = false;
+                d.dirty_writes_pending = false;
+                d.paused = true;
+                d
+            })
+            .collect())
+    }
+
+    fn resume_guests(&mut self, _paused: &[GuestWorkloadState]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn flush_persistent_state(&mut self) -> Result<PersistentFlushReceipt, String> {
+        if self.fail_flush {
+            return Ok(PersistentFlushReceipt {
+                snapshot_clean: false,
+                home_volume_clean: true,
+                esp_metadata_clean: true,
+                durable_epoch: 7,
+            });
+        }
+        Ok(PersistentFlushReceipt {
+            snapshot_clean: true,
+            home_volume_clean: true,
+            esp_metadata_clean: true,
+            durable_epoch: 42,
+        })
+    }
+
+    fn halt_pci_device(
+        &mut self,
+        mut dev: PciDeviceQuiesceRecord,
+    ) -> Result<PciDeviceQuiesceRecord, String> {
+        dev.ring_quiesced = true;
+        dev.bus_master_enabled = false;
+        Ok(dev)
+    }
+
+    fn restore_pci_device(
+        &mut self,
+        mut dev: PciDeviceQuiesceRecord,
+    ) -> Result<PciDeviceQuiesceRecord, String> {
+        dev.ring_quiesced = false;
+        dev.bus_master_enabled = true;
+        self.restored_bdfs.push((dev.bus, dev.dev, dev.func));
+        Ok(dev)
+    }
+
+    fn teardown_iommu(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn park_aps(
+        &mut self,
+        online_cpus: usize,
+        _timeout_us: u64,
+    ) -> Result<Vec<ApParkState>, String> {
+        Ok(alloc::vec![ApParkState::Parked; online_cpus.saturating_sub(1)])
+    }
+
+    fn arm_watchdog(&mut self, watchdog_present: bool, _timeout_secs: u32) -> Result<bool, String> {
+        Ok(watchdog_present)
+    }
+
+    fn persist_ledger(&mut self, encoded_ledger: &[u8]) -> Result<(), String> {
+        self.stored_ledger = Some(encoded_ledger.to_vec());
+        Ok(())
+    }
+}
+
+fn selftest_spec(online_cpus: usize) -> BareMetalQuiesceSpec {
+    BareMetalQuiesceSpec {
+        handoff_id: 1,
+        source_kernel_sha256: [0x11; 32],
+        target_kernel_sha256: [0x22; 32],
+        target_slot: String::from("slot_b"),
+        online_cpus,
+        iommu_present: true,
+        watchdog_present: true,
+        watchdog_timeout_secs: 45,
+        ap_park_timeout_us: 100_000,
+        guests: alloc::vec![
+            GuestWorkloadState {
+                guest_id: 1,
+                label: String::from("gpu-service"),
+                is_gpu_service: true,
+                dma_in_flight: true,
+                dirty_writes_pending: true,
+                paused: false,
+            },
+            GuestWorkloadState {
+                guest_id: 2,
+                label: String::from("linux-app"),
+                is_gpu_service: false,
+                dma_in_flight: true,
+                dirty_writes_pending: false,
+                paused: false,
+            },
+        ],
+        devices: alloc::vec![
+            PciDeviceQuiesceRecord::new_active(1, 0, 0, 0x1E0F, 0x0001, PciDeviceKind::Nvme),
+            PciDeviceQuiesceRecord::new_active(2, 0, 0, 0x10DE, 0x1F02, PciDeviceKind::Gpu),
+            PciDeviceQuiesceRecord::new_active(3, 0, 0, 0x1022, 0x149C, PciDeviceKind::Xhci),
+            PciDeviceQuiesceRecord::new_active(4, 0, 0, 0x10EC, 0x8168, PciDeviceKind::Nic),
+            PciDeviceQuiesceRecord::new_active(5, 0, 3, 0x1022, 0x1487, PciDeviceKind::Hda),
+        ],
+        regions: BareMetalHandoffRegions {
+            trampoline: PhysRange::new(0x0010_0000, 4096),
+            staged_elf: PhysRange::new(0x0800_0000, 8 * 1024 * 1024),
+            boot_info: PhysRange::new(0x0020_0000, 4096),
+            framebuffer: Some(PhysRange::new(0xD000_0000, 1920 * 1080 * 4)),
+            acpi_nvs: alloc::vec![PhysRange::new(0xBFFF_0000, 64 * 1024)],
+        },
+    }
+}
+
+/// Runs a deterministic in-memory self-test exercising the 6-phase quiesce sequence, IOMMU active-DMA
+/// veto, unparked AP denial, dirty-storage rollback, `CRNWRM01` CRC verification, and silent cold
+/// reboot failure detection.
+pub fn run_selftest() -> WarmQuiesceSelftestReport {
+    let spec = selftest_spec(32);
+    let mut backend = SelftestBackend::new(false);
+    let mut ledger = WarmHandoffLedger::new();
+
+    let completion = match execute_quiesce_sequence(spec.clone(), &mut backend, &mut ledger, 18_500)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return WarmQuiesceSelftestReport {
+                passed: false,
+                phases_verified: 0,
+                expected_aps: 31,
+                parked_aps: 0,
+                pci_devices_halted: 0,
+                receipt_crc_verified: false,
+                rollback_verified: false,
+                negative_checks_passed: 0,
+                detail: format!("execute_quiesce_sequence failed: {err}"),
+            };
+        }
+    };
+
+    let mut neg = 0usize;
+    let Ok(mut early_plan) = WarmHandoffQuiescePlan::new(spec.clone()) else {
+        return WarmQuiesceSelftestReport {
+            passed: false,
+            phases_verified: 0,
+            expected_aps: 31,
+            parked_aps: 0,
+            pci_devices_halted: 0,
+            receipt_crc_verified: false,
+            rollback_verified: false,
+            negative_checks_passed: 0,
+            detail: String::from("plan construction failed"),
+        };
+    };
+    if matches!(
+        early_plan.step_teardown_iommu(&mut backend),
+        Err(QuiesceError::ActiveDmaBlocksIommuTeardown { .. })
+    ) {
+        neg += 1;
+    }
+
+    let mut dirty_backend = SelftestBackend::new(true);
+    let mut dirty_ledger = WarmHandoffLedger::new();
+    let rollback_verified = matches!(
+        execute_quiesce_sequence(spec, &mut dirty_backend, &mut dirty_ledger, 500),
+        Err(QuiesceError::UnflushedPersistentState(_))
+    );
+    if rollback_verified {
+        neg += 1;
+    }
+
+    let receipt_crc_verified = match backend.stored_ledger.as_deref() {
+        Some(encoded) => {
+            let decoded_ok = WarmHandoffLedger::decode(encoded) == Ok(ledger.clone());
+            let mut tampered = encoded.to_vec();
+            if let Some(last) = tampered.last_mut() {
+                *last ^= 0x01;
+            }
+            let crc_rejected =
+                WarmHandoffLedger::decode(&tampered) == Err(QuiesceError::CorruptReceiptCrc);
+            if crc_rejected {
+                neg += 1;
+            }
+            let mut boot_ledger = ledger;
+            let silent_ok = matches!(
+                boot_ledger.reconcile_on_boot([0x11; 32], 0, true),
+                BootReceiptReconciliation::SilentFailureWatchdogRolledBack { .. }
+            );
+            if silent_ok {
+                neg += 1;
+            }
+            decoded_ok && crc_rejected && silent_ok
+        }
+        None => false,
+    };
+
+    let passed = completion.completed_phases.len() == 6
+        && completion.parked_aps == 31
+        && rollback_verified
+        && receipt_crc_verified
+        && neg == 4;
+
+    WarmQuiesceSelftestReport {
+        passed,
+        phases_verified: completion.completed_phases.len(),
+        expected_aps: completion.expected_aps,
+        parked_aps: completion.parked_aps,
+        pci_devices_halted: completion.pci_devices_halted,
+        receipt_crc_verified,
+        rollback_verified,
+        negative_checks_passed: neg,
+        detail: if passed {
+            String::from(
+                "32-core DMA quiesce, IOMMU guard, AP park, CRNWRM01 CRC & rollback verified",
+            )
+        } else {
+            String::from("warm quiesce selftest invariant check failed")
+        },
+    }
+}

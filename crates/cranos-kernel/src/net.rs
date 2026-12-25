@@ -1303,7 +1303,9 @@ mod transmit;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
 
-pub use client::{AsyncTcpStream, block_on_net, dns_resolve_async, sntp_query_async};
+pub use client::{
+    AsyncTcpStream, TcpNonblockErr, block_on_net, dns_resolve_async, sntp_query_async,
+};
 
 const DEFERRED_HOST_RX_CAP: usize = 64;
 
@@ -2563,6 +2565,17 @@ impl NetStack {
                 Err(error) => ("422 Unprocessable Entity", serde_json::json!({"error":error}).to_string()),
             };
             self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "GET" && path_base == "/build/graph/status" {
+            let body = crate::build_graph::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/build/graph/selftest" {
+            match crate::build_graph::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/build/bootstrap/status" {
             let body = crate::toolchain_bootstrap::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3450,6 +3463,21 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/warm-handoff/status" {
             let body = crate::warm_handoff::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/warm-handoff/quiesce" {
+            let body = crate::warm_handoff_quiesce::readiness_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/warm-handoff/quiesce/selftest" {
+            match crate::warm_handoff_quiesce::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(body) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/boot/warm-reboot" {
             let target_str = query_param(path, "target")
                 .or_else(|| crate::tools::extract_json_str(body_part, "target"));
@@ -4765,6 +4793,35 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/power/sleep/policy" {
+            let target = query_param(path, "target");
+            let (code, body) = match crate::s3_device_policy::policy_json(target.as_deref()) {
+                Ok(body) => ("200 OK", body),
+                Err(err) => (
+                    "400 Bad Request",
+                    serde_json::json!({"ok": false, "error": err}).to_string(),
+                ),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/power/sleep/policy" {
+            let target = query_param(path, "target");
+            let (code, body) =
+                match crate::s3_device_policy::update_policy_json(body_part, target.as_deref()) {
+                    Ok(body) => ("200 OK", body),
+                    Err(err) => (
+                        "400 Bad Request",
+                        serde_json::json!({"ok": false, "error": err}).to_string(),
+                    ),
+                };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/power/sleep/selftest" {
+            let (ok, body) = crate::s3_device_policy::selftest_json();
+            let code = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "GET" && path_base == "/reboot" {
             let body = crate::session_end::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -5216,6 +5273,17 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/vm/cow-pool/status" {
+            let body = crate::cow_snapshot_pool::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/cow-pool/selftest" {
+            match crate::cow_snapshot_pool::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/vm/uefi/status" {
             let body = format!("{}\n", crate::svm_uefi::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -6604,6 +6672,18 @@ pub fn shutdown_for_reboot() {
             ki.hw.shutdown_dma();
         }
     }
+}
+
+/// Allocates an ephemeral UDP/TCP port from the network stack's dynamic port counter.
+pub fn alloc_ephemeral_port() -> Result<u16, &'static str> {
+    if is_airgap() {
+        return Err("airgap mode active");
+    }
+    let mut guard = NET_STATE.lock();
+    let st = guard.as_mut().ok_or("network stack unavailable")?;
+    let port = st.ephemeral_port;
+    st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+    Ok(port)
 }
 
 /// Registers an independent UDP consumer on `port` across all active network interfaces.

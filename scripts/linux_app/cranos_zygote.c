@@ -915,7 +915,7 @@ static void shutdown_all(uint8_t *buf) {
         struct timespec ts = {0, 5000000}; /* 5 ms */
         nanosleep(&ts, NULL);
     }
-    sync();
+    (void)send_all_writes();
     if (g_wm_pid > 0) kill(g_wm_pid, SIGTERM);
     if (g_xwayland_pid > 0) kill(g_xwayland_pid, SIGTERM);
     if (g_wl_pid > 0) kill(g_wl_pid, SIGTERM);

@@ -413,6 +413,52 @@ static void sleep_ms(long ms) {
     sc2(SYS_nanosleep, (long)&ts, 0);
 }
 
+/* The writes in the memory of the guest, in KiB. */
+static uint64_t unsent_kib(void) {
+    static const char *const NAMES[] = {"\nDirty:", "\nWriteback:", "\nWritebackTmp:"};
+    static char text[4096];
+    size_t len = 0;
+    uint64_t all = 0;
+    /* Each processor has a part of these numbers. A write to this file adds them. */
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)"/proc/sys/vm/stat_refresh", O_WRONLY, 0);
+    if (fd >= 0) {
+        sc3(SYS_write, fd, (long)"1\n", 2);
+        sc1(SYS_close, fd);
+    }
+    fd = sc4(SYS_openat, AT_FDCWD, (long)"/proc/meminfo", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    for (long n; len < sizeof(text) - 1 && (n = sc3(SYS_read, fd, (long)(text + len), (long)(sizeof(text) - 1 - len))) > 0;) {
+        len += (size_t)n;
+    }
+    sc1(SYS_close, fd);
+    text[len] = '\0';
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        size_t size = slen(NAMES[i]);
+        for (size_t at = 0; at + size < len; at++) {
+            size_t same = 0;
+            while (same < size && text[at + same] == NAMES[i][same]) same++;
+            if (same < size) continue;
+            uint64_t part = 0;
+            for (at += size; text[at] == ' '; at++) {}
+            for (; text[at] >= '0' && text[at] <= '9'; at++) part = part * 10 + (uint64_t)(text[at] - '0');
+            all += part;
+            break;
+        }
+    }
+    return all;
+}
+
+/* A service can outlive its program with an open file. sync() waits for a disk. It only starts the writes to
+ * a folder of the host. files_written.h does the same for a copy of the memory. */
+static void send_all_writes(void) {
+    for (int i = 0; i < 1000; i++) {
+        sc0(SYS_sync);
+        if (unsent_kib() == 0) return;
+        sleep_ms(5);
+    }
+    puts_raw("FILES_LEFT\n");
+}
+
 static void shutdown_vm(long code) {
     register long rax __asm__("rax") = (long)HC_SHUTDOWN;
     register long rbx __asm__("rbx") = code;
@@ -615,6 +661,7 @@ void _start(void) {
     }
 
     int code = run_bash("/mnt/run_builder.sh", "HOME=/tmp", NULL);
+    send_all_writes();
     puts_raw("BUILDER_STATUS="); put_num(code); puts_raw("\n");
     dump_file("/tmp/slot_b/SLOTB.MET");
     puts_raw("CRANOS_BUILDER_DONE\n");

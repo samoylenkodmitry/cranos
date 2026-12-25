@@ -297,7 +297,7 @@ static void test_close_flushes_a_document(void) {
     static uint8_t resp[4096];
     uint8_t release[24] = {0};
     VfsState st;
-    assert(vfs_state_init(&st) == 0);
+    assert(vfs_state_init(&st, 0) == 0);
     st.rw_enabled = 1;
 
     const char *grant[] = {"grants", "1", NULL}, *home[] = {"home", NULL};
@@ -344,7 +344,7 @@ static void check_node_table(void) {
     enum { FILES = 20000 };
     VfsState st;
     char path[64], other[64];
-    assert(vfs_state_init(&st) == 0);
+    assert(vfs_state_init(&st, 0) == 0);
     uint64_t folder = inode_intern(&st, FUSE_ROOT_ID, "/home/a", 1, 0)->ino, first = 0;
     for (int i = 0; i < FILES; i++) {
         snprintf(path, sizeof(path), "/home/a/%d", i);
@@ -390,7 +390,7 @@ int main(void) {
     }
 
     VfsState st;
-    assert(vfs_state_init(&st) == 0);
+    assert(vfs_state_init(&st, 0) == 0);
     static uint8_t resp[VFS_MAX_READ_REPLY + 4096];
 
     /* 1. FUSE_INIT negotiates 7.23. The guest gives the flags of its kernel. */
@@ -559,7 +559,7 @@ int main(void) {
 
     /* 8. VFS2 RW mode: create, write, truncate, mkdir, rename, statfs, unlink. */
     VfsState rw;
-    assert(vfs_state_init(&rw) == 0);
+    assert(vfs_state_init(&rw, 0) == 0);
     rw.rw_enabled = 1;
     clean_all_kept(&rw);
 

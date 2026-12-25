@@ -46,6 +46,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "files_written.h"
+
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
@@ -61,6 +63,7 @@
 #define SNAP_CARD_BUSY               2ULL
 /* A program can wait for a picture that never comes. */
 #define CARD_WAIT_MS                 3000
+#define FILES_LEFT                   "[snap-abort] files_left=1 a disk does not take the files of the programs\n"
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 #define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
@@ -632,11 +635,11 @@ static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint
     int has_display = pid_alive(wl_pid);
     signal_all(gpu, gpu_cnt, SIGSTOP);
     signal_all(&wl_pid, (size_t)has_display, SIGSTOP);
-    sync();
+    int sent = send_all_writes();
     int64_t end = mono_ms() + CARD_WAIT_MS;
-    uint64_t ret;
-    while ((ret = ask_for_copy(cookie, SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE |
-                                           SNAP_FLAG_CARD)) == SNAP_CARD_BUSY &&
+    uint64_t ret = SNAP_CARD_BUSY;
+    while (sent && (ret = ask_for_copy(cookie, SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE |
+                                                   SNAP_FLAG_CARD)) == SNAP_CARD_BUSY &&
            mono_ms() < end) {
         usleep(2000);
     }
@@ -644,7 +647,7 @@ static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint
     signal_all(&wl_pid, (size_t)has_display, SIGCONT);
     signal_all(gpu, gpu_cnt, SIGCONT);
     if (ret == SNAP_CARD_BUSY) {
-        log_serial_line("[snap-abort] card_busy=1 the card has work that does not end\n");
+        log_serial_line(sent ? "[snap-abort] card_busy=1 the card has work that does not end\n" : FILES_LEFT);
         if (cannot_save(1, holder, stopped, stopped_cnt)) return;
     } else {
         /* The display server shows its last picture at once. */
@@ -745,6 +748,13 @@ static void run_live_snapshot_cycle(
         }
     }
 
+    /* 5. All files must be on their disk before the copy. The person can delete a copy, and a home in an image
+     *    must fit the memory. A disk that does not take the files gives no copy. */
+    if (drm_unbound_clean && !send_all_writes()) {
+        drm_unbound_clean = 0;
+        log_serial_line(FILES_LEFT);
+    }
+
     if (!drm_unbound_clean) {
         if (cannot_save(exit_after, holder, stopped, stopped_cnt)) return;
         if (vgpu_dev[0] != '\0') {
@@ -760,9 +770,6 @@ static void run_live_snapshot_cycle(
         }
         return;
     }
-
-    /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. */
-    sync();
 
     /* 6. Refresh cookie header and trigger atomic multi-vCPU capture in the AMD SVM host. */
     uint64_t flags = SNAP_FLAG_LIVE_SESSION | (exit_after ? SNAP_FLAG_EXIT_AFTER_CAPTURE : 0ULL);

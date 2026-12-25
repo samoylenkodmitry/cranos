@@ -810,3 +810,71 @@ fn clone_allocator_macs_stay_unique_across_seeds_and_duplicate_or_overlapping_ta
         WinSnapshotError::Codec("duplicate (nsid, page_idx) in Windows CoW layer")
     );
 }
+
+#[test]
+fn the_changed_pages_of_a_disk_come_back_from_their_ranges() {
+    use cranos_runtime::virtual_nvme::{CowBudget, CowRun, LayerBuilder};
+    let page = |fill: u8| [fill; 4096];
+    let mut overlay = CowOverlay::new_shared();
+    let mut budget = CowBudget::new(1000, 0);
+    for (at, fill) in [(3u64, 3), (4, 4), (5, 5), (6, 6), (900, 9), (1 << 33, 1)] {
+        assert!(overlay.write_range(at * 4096, &page(fill), |_, _| true));
+    }
+    overlay.drop_range(4 * 4096, 2 * 4096, &mut budget);
+    let layer = overlay.into_frozen();
+    let runs = layer.runs();
+    let run = |first, pages, dropped| CowRun { first, pages, dropped };
+    assert_eq!(runs, [run(3, 1, false), run(4, 2, true), run(6, 1, false), run(900, 1, false), run(1 << 33, 1, false)]);
+    let places = layer.places();
+    assert_eq!(places.iter().map(|place| layer.page_at(*place)[0]).collect::<Vec<_>>(), [3, 6, 9, 1]);
+
+    let mut again = LayerBuilder::new(runs.clone());
+    assert_eq!(again.pages(), 4);
+    for place in &places {
+        assert!(again.add(layer.page_at(*place)));
+    }
+    assert!(!again.add(&page(0)), "a page too many");
+    let again = again.finish().unwrap();
+    assert!(again == layer && again.runs() == runs);
+    // The dropped page hides the disk below it.
+    let mut read = page(0xFF);
+    assert!(again.read_range(5 * 4096, &mut read, |_, _| panic!("the disk below has old bytes")));
+    assert_eq!(read, page(0));
+
+    let mut short = LayerBuilder::new(runs);
+    assert!((0..3).all(|number| short.add(layer.page_at(places[number]))));
+    assert!(short.finish().is_none(), "a page is missing");
+}
+
+#[test]
+fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
+    use cranos_runtime::guest_tcp::LocalTcpServer;
+    use cranos_runtime::virtual_nvme::CowRun;
+    use cranos_runtime::win_snapshot::StoredWindows;
+    let record = StoredWindows {
+        processor: [4; 32],
+        manifest: sample_manifest(clean_source()),
+        network_card: true,
+        agent: Some(LocalTcpServer::new(47701)),
+        disks: vec![vec![CowRun { first: 5, pages: 2, dropped: true }, CowRun { first: 7, pages: 1, dropped: false }], vec![]],
+    };
+    let bytes = record.encode().unwrap();
+    let again = StoredWindows::decode(&bytes).unwrap();
+    assert_eq!((again.processor, &again.manifest, again.network_card), (record.processor, &record.manifest, true));
+    assert_eq!((again.agent.is_some(), &again.disks), (true, &record.disks));
+    for len in (0..bytes.len()).step_by(7) {
+        assert!(StoredWindows::decode(&bytes[..len]).is_err(), "{len}");
+    }
+    // Two ranges with the same page would lose one of the pages.
+    let wrong = vec![CowRun { first: 5, pages: 3, dropped: false }, CowRun { first: 7, pages: 1, dropped: false }];
+    assert!(StoredWindows { disks: vec![wrong], ..record }.encode().is_err());
+}
+
+/// An older CranOS can have written the copy on the disk. After a change of a device or of its record raise
+/// [`WIN_GUEST_LAYOUT_VERSION`] and put the new sum here. CranOS then prepares Windows again.
+#[test]
+fn a_changed_device_has_a_new_version() {
+    let record = encode_manifest(&sample_manifest(clean_source())).unwrap();
+    let sum: String = sha256_bytes(&record)[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!((WIN_GUEST_LAYOUT_VERSION, sum.as_str()), (1, "0620bc4e55d001f5"));
+}

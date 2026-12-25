@@ -154,7 +154,7 @@ impl WinStoreKeyHeader {
         }
     }
 
-    fn write_to(&self, w: &mut BinWriter) {
+    pub(crate) fn write_to(&self, w: &mut BinWriter) {
         w.put_u8(self.cipher as u8);
         w.put_raw(&self.key_id);
         w.put_raw(&self.reserved);
@@ -162,7 +162,7 @@ impl WinStoreKeyHeader {
         w.put_raw(&self.wrapped_key);
     }
 
-    fn read_from(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
+    pub(crate) fn read_from(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
         let hdr = Self {
             cipher: WinStoreCipher::from_u8(r.take_u8()?)?,
             key_id: r.take_array::<16>()?,

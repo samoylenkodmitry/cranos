@@ -294,6 +294,39 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
     assert not guest.call("/vm/uefi/status")["running"], "CranOS prepares Windows again after a quiet copy"
 
 
+def before_power_off(guest: Guest, disk: int, seconds: int) -> None:
+    """Prepares Windows and waits until the quiet copy is on the disk."""
+    click(guest, disk, seconds)
+    close_program(guest)
+    if not stored(guest)["quiet"]:
+        wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
+    begin = time.monotonic()
+    while (copy := stored(guest))["disk"] != "saved":
+        assert time.monotonic() - begin < 300, f"the copy does not reach the disk: {copy['disk']}"
+        time.sleep(0.5)
+    say(f"the copy is on the disk {time.monotonic() - begin:.0f} s later, it has {copy['ram_bytes'] >> 20} MiB of memory "
+        f"and {copy['disk_bytes'] >> 20} MiB of disk blocks")
+    click(guest, disk, 90)
+    close_program(guest)
+    guest.call("/poweroff", {})
+    end = time.monotonic() + 90
+    with contextlib.suppress(OSError):
+        while time.monotonic() < end:
+            guest.call("/health")
+            time.sleep(0.5)
+    assert time.monotonic() < end, "CranOS does not turn the computer off"
+
+
+def after_power_off(guest: Guest, disk: int) -> None:
+    """The first click comes at once. It must not wait for a start of Windows."""
+    assert not stored(guest)["present"], "the RAM has a copy after a power-off"
+    first = click(guest, disk, 90)["picture_s"]
+    close_program(guest)
+    second = click(guest, disk, 90)["picture_s"]
+    close_program(guest)
+    say(f"first picture {first:.2f} s after the first click of this power-on, {second:.2f} s after the second click")
+
+
 def with_programs(guest: Guest, disk: int, seconds: int) -> None:
     """A person opens a program three times. Windows starts only once and nobody sees its screen."""
     for _ in range(3):
@@ -326,13 +359,15 @@ def with_desktop(guest: Guest, disk: int, network: str, seconds: int) -> None:
     watch(guest, seconds + 120, lambda state: time.monotonic() > end)
 
 
-def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
+def exercise(port: int, args: argparse.Namespace, heads: Path, again: bool) -> None:
     guest = Guest(port)
     guest.call("/config", {"time_zone": "UTC"})
     disk = max(guest.call("/config")["disks"], key=lambda one: one["size_mib"])["disk"]
     others = len(packets_of_guest(heads))
     try:
-        if args.programs:
+        if args.power_off:
+            (after_power_off(guest, disk) if again else before_power_off(guest, disk, args.seconds))
+        elif args.programs:
             (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
         elif args.container:
             in_container(guest, disk, args.seconds, args.quiet)
@@ -351,7 +386,7 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
 
 def panic(log: Path) -> list[str]:
     """The place in the source of CranOS and the reason, when CranOS ended by a fault."""
-    lines = log.read_text(errors="replace").splitlines()
+    lines = log.read_text(errors="replace").splitlines() if log.exists() else []
     at = next((i for i, line in enumerate(lines) if "CRANOS RUST PANIC" in line), len(lines))
     return lines[at:at + 4]
 
@@ -363,14 +398,26 @@ def run(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="cranos-windows-", dir=RAM) as folder:
         tmp = Path(folder)
         esp, data = tmp / "esp.img", tmp / "data.img"
-        build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
-        build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf})
         try:
-            probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4,
-                  exercise=lambda port: exercise(port, args, tmp / "heads.pcap"),
-                  extra_devices=[*dump_device(tmp / "heads.pcap"),
-                                 "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
-                                 "-device", "nvme,drive=windows,serial=WINDOWS"])
+            build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
+            files = {"cranos_root/cranos/OVMF.fd": args.ovmf}
+            if args.power_off:
+                files["cranos_root/cranos/snapshots.img"] = store = tmp / "store.img"
+                with open(store, "wb") as file:
+                    for _ in range(args.store):
+                        file.write(b"\1" * (1 << 20))
+            build_ext4_with_files(data, files)
+            (tmp / "store.img").unlink(missing_ok=True)
+            for again in (False, True)[:1 + args.power_off]:
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4, keep_variables=True,
+                      exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),
+                      extra_devices=[*dump_device(tmp / "heads.pcap"),
+                                     "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
+                                     "-device", "nvme,drive=windows,serial=WINDOWS"])
+                for line in (tmp / "serial.log").read_text(errors="replace").splitlines():
+                    # These lines have numbers and no text of the guest.
+                    if line.startswith(("[vm-snapshot-store]", "[store-key]")):
+                        say(line)
         except AssertionError as err:
             say(f"FAIL {err}")
             raise
@@ -393,6 +440,8 @@ def main() -> None:
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
+    args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
+    args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")

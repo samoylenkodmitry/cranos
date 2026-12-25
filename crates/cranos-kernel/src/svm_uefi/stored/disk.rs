@@ -1,0 +1,215 @@
+//! The stored guest on the disk, so that a Windows program does not wait for a start of Windows after a cold
+//! power-on. The copy is encrypted, see [`crate::store_key`]. The chunks have the RAM of the guest first, then
+//! its picture and then the changed pages of its disks.
+//!
+//! Only a quiet copy goes to the disk. An early one would repeat the work after a start of Windows in each
+//! container, on every day.
+
+use cranos_runtime::kept_memory::WINDOWS;
+use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::virtual_nvme::{COW_PAGE_BYTES, LayerBuilder};
+use cranos_runtime::win_snapshot::StoredWindows;
+
+use super::super::Machine;
+use super::*;
+use crate::vm_snapshot_store::pack::Memory;
+use crate::vm_snapshot_store::save::{self, System};
+use crate::vm_snapshot_store::system::{self, Loaded, Missing};
+
+const PAGES: usize = CHUNK / COW_PAGE_BYTES;
+const FULL: Missing = Missing::NotNow("the memory is full");
+const WRONG: Missing = Missing::Useless("its record does not fit its memory");
+
+/// What Windows found out about the processor at its start.
+fn processor() -> [u8; 32] {
+    let mut all = Vec::new();
+    for leaf in [0, 1, 7, 0xD, 0x8000_0001, 0x8000_0002, 0x8000_0003, 0x8000_0004, 0x8000_0008, 0x8000_000A, 0x8000_0021] {
+        let (a, mut b, mut c, d) = crate::ring0::cpuid_read(leaf, 0);
+        match leaf {
+            // The number of the processor that asks, and what CranOS has switched on.
+            1 => (b, c) = (0, c & !(1 << 27)),
+            0xD => b = 0,
+            _ => {}
+        }
+        [a, b, c, d].iter().for_each(|word| all.extend_from_slice(&word.to_le_bytes()));
+    }
+    sha256_bytes(&all)
+}
+
+/// The parts of the stored guest in the order of the chunks.
+struct Parts {
+    copy: Arc<StoredGuest>,
+    /// The disk and the place of each changed page.
+    pages: Vec<(usize, u32)>,
+}
+
+impl Parts {
+    fn new(copy: Arc<StoredGuest>) -> Self {
+        let pages = copy.disks.iter().enumerate();
+        let pages = pages.flat_map(|(disk, layer)| layer.places().into_iter().map(move |place| (disk, place))).collect();
+        Self { copy, pages }
+    }
+
+    fn frames(&self) -> impl Iterator<Item = u64> {
+        self.copy.ram.iter().chain(&self.copy.picture).map(|&(_, frame)| frame)
+    }
+}
+
+impl Memory for Parts {
+    fn chunks(&self) -> usize {
+        self.frames().count() + self.pages.len().div_ceil(PAGES)
+    }
+
+    fn chunk(&self, number: usize) -> Option<&[u8]> {
+        // SAFETY: the copy keeps the frame, and nobody writes into it.
+        self.frames().nth(number).map(|frame| unsafe { core::slice::from_raw_parts(frame as *const u8, CHUNK) })
+    }
+
+    fn collect(&self, number: usize) -> Vec<u8> {
+        let mut all = Vec::with_capacity(CHUNK);
+        for &(disk, place) in self.pages.iter().skip((number - self.frames().count()) * PAGES).take(PAGES) {
+            all.extend_from_slice(self.copy.disks[disk].page_at(place));
+        }
+        all.resize(CHUNK, 0);
+        all
+    }
+}
+
+/// Queues the copy for the disk when it is not there yet.
+pub(in crate::svm_uefi) fn save() {
+    let Some(copy) = current().filter(|copy| copy.quiet) else { return };
+    if !crate::store_key::is_there() || copy.saved.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let record = StoredWindows {
+        processor: processor(),
+        manifest: copy.manifest.clone(),
+        network_card: copy.network_card,
+        agent: copy.agent.clone(),
+        disks: copy.disks.iter().map(|disk| disk.runs()).collect(),
+    };
+    let mem_mib = copy.manifest.source.mem_mib;
+    match record.encode() {
+        Ok(about) => save::start_system(System {
+            memory: Arc::new(Parts::new(copy)),
+            key: WINDOWS,
+            label: "Windows",
+            about,
+            mem_mib,
+        }),
+        Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
+    }
+}
+
+/// The save reads the copy now.
+pub(super) fn is_saving() -> bool {
+    save::time_left_ns(WINDOWS).is_some()
+}
+
+/// The next start of CranOS finds the copy on the disk.
+pub(super) fn is_saved() -> bool {
+    let tried = STORED.lock().as_ref().is_some_and(|copy| copy.saved.load(Ordering::Relaxed));
+    tried && save::is_saved(WINDOWS)
+}
+
+pub(super) fn cancel() {
+    save::cancel(WINDOWS);
+}
+
+pub(super) fn delete() -> bool {
+    crate::vm_snapshot_store::delete_slot(WINDOWS)
+}
+
+pub(super) fn state() -> &'static str {
+    match () {
+        _ if is_saving() => "saving",
+        _ if is_saved() => "saved",
+        _ => "no copy",
+    }
+}
+
+/// The frames that a load left behind.
+struct Frames(SparseVmId);
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        mem::release_all_sparse_guest_frames(self.0);
+    }
+}
+
+/// Loads the copy from the disk when it fits `container`. The caller deletes a copy that nobody can use.
+pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
+    // A click can come before the store is open. Without this wait the disk seems to have no copy.
+    crate::vm_snapshot_store::opened().await;
+    if !crate::store_key::is_there() || system::disk_mib(WINDOWS).is_none() {
+        return Err(Missing::NoCopy);
+    }
+    let machine = Machine::open(&container).map_err(|_| Missing::NotNow("the disk with Windows does not open"))?;
+    let wanted = source_of(&machine.fw_bytes, &machine.disk, machine.ram_bytes);
+    let wanted = wanted.map_err(|_| Missing::NotNow("the disk with Windows gives no answer"))?;
+    let room = machine.one_container();
+    drop(machine);
+    let urgent = crate::win_agent_host::is_waited_for;
+    let check = async |about: &[u8], bytes: usize| {
+        let record = StoredWindows::decode(about).map_err(|_| Missing::Unfit)?;
+        let fits = record.processor == processor()
+            && record.agent.is_some() == container.agent_mode
+            && record.network_card == (container.network != GuestNetwork::NoCard)
+            && record.manifest.source.validate_for_restore(&wanted, false).is_ok();
+        if !fits {
+            return Err(Missing::Unfit);
+        }
+        if urgent() {
+            crate::vm_snapshot_host::make_room("", bytes + room).await;
+        }
+        crate::vm_snapshot_host::has_room(bytes + room).map_err(|_| FULL)
+    };
+    let copy = Arc::new(put_together(system::load(WINDOWS, check, urgent).await?).await?);
+    kprintln!("[uefi] the stored guest came from the disk: {}", copy.describe());
+    let old = STORED.lock().replace(copy);
+    drop(old);
+    Ok(())
+}
+
+async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
+    let owner = Frames(loaded.owner);
+    let record = StoredWindows::decode(&loaded.about).map_err(|_| WRONG)?;
+    let manifest = record.manifest;
+    let numbers = manifest.ram_chunks.iter().map(|chunk| chunk.chunk_idx as usize).chain(0..manifest.fb_chunks.len());
+    let count = manifest.ram_chunks.len() + manifest.fb_chunks.len();
+    let (memory, changes) = loaded.frames.split_at_checked(count).ok_or(WRONG)?;
+    let mut layers: Vec<_> = record.disks.into_iter().map(LayerBuilder::new).collect();
+    let order: Vec<_> = layers.iter().enumerate().flat_map(|(disk, layer)| core::iter::repeat_n(disk, layer.pages())).collect();
+    if order.len().div_ceil(PAGES) != changes.len() {
+        return Err(WRONG);
+    }
+    for (disks, &frame) in order.chunks(PAGES).zip(changes) {
+        for (at, &disk) in disks.iter().enumerate() {
+            // SAFETY: the frame belongs to `owner`, and nobody else knows it.
+            let page = unsafe { &*((frame as usize + at * COW_PAGE_BYTES) as *const [u8; COW_PAGE_BYTES]) };
+            if !layers[disk].add(page) {
+                return Err(FULL);
+            }
+        }
+        mem::free_sparse_guest_frame(owner.0, frame);
+        cranos_runtime::checkpoint().await;
+    }
+    let disks = layers.into_iter().map(|layer| layer.finish().map(Arc::new)).collect::<Option<Vec<_>>>().ok_or(WRONG)?;
+    let mut ram: Vec<_> = numbers.zip(memory.iter().copied()).collect();
+    if !mem::keep_guest_frames(owner.0, &ram) {
+        return Err(FULL);
+    }
+    let picture = ram.split_off(manifest.ram_chunks.len());
+    Ok(StoredGuest {
+        manifest,
+        ram,
+        picture,
+        disks,
+        network_card: record.network_card,
+        agent: record.agent,
+        // No other copy goes to the disk.
+        quiet: true,
+        saved: AtomicBool::new(true),
+        starts: AtomicU64::new(0),
+    })
+}

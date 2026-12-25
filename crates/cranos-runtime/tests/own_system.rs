@@ -32,7 +32,17 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
 /// The texts of a line of source that name a place in an installed Linux system.
 fn places(line: &str) -> Vec<String> {
     // Addresses of the HTTP server, and the first line of a script that runs in a container.
-    let others = ["/boot/entries", "/boot/slots", "/boot/last_crash", "/boot/arm_b", "/boot/promote", "/boot/clear_b", "#!/usr/bin/bash"];
+    let others = [
+        "/boot/entries",
+        "/boot/slots",
+        "/boot/last_crash",
+        "/boot/arm_b",
+        "/boot/promote",
+        "/boot/clear_b",
+        "/boot/warm-handoff/status",
+        "/boot/warm-reboot",
+        "#!/usr/bin/bash",
+    ];
     let texts = line.split('"').skip(1).step_by(2);
     texts
         .map(|text| others.iter().fold(text.to_owned(), |text, other| text.replace(other, "")))

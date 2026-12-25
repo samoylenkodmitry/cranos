@@ -354,7 +354,11 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     match slot {
         SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
             SMP_APP_INSTANCES[i].store(0, Ordering::Release);
-            SMP_APP_SURFACES[i].store(0, Ordering::Release);
+            let sid = SMP_APP_SURFACES[i].swap(0, Ordering::AcqRel);
+            if sid != 0 {
+                #[cfg(feature = "wgpu-custom")]
+                crate::wgpu_custom::revoke_surface_shaders(sid);
+            }
             SMP_APP_SAVE_ORDER[i].clear();
             SMP_PROXY_PENDING[i].store(false, Ordering::Release);
             SMP_VFS_PENDING[i].store(false, Ordering::Release);

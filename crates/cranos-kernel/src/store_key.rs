@@ -30,6 +30,8 @@ use crate::{fat32, kprintln, pal};
 const FOLDER: &str = "/esp/EFI/cranos";
 /// One piece of a PBKDF2 for a free processor.
 const PIECE_NS: u64 = 500_000;
+/// The pause between two tries for the lock of the keys.
+const TRY_NS: u64 = 50_000;
 /// The desktop core gives this time of each pass to a PBKDF2 when no other processor is free.
 const HELP_NS: u64 = 2_000_000;
 
@@ -52,6 +54,21 @@ pub fn take(place: &mut BoardKey) {
         None => kprintln!("[store-key] the firmware keeps no key for the saved systems"),
     }
     KEYS.lock().set_board(key);
+}
+
+/// The key of the firmware is there, and a computer without a password uses it.
+pub fn has_board_key() -> bool {
+    KEYS.lock().has_board()
+}
+
+/// The next kernel starts without the firmware. All keys leave the memory of this one, see [`Keys::leave`]. No other
+/// processor runs any more. One of them can have stopped with this lock while it worked on a typed password. The next
+/// kernel then gets no key, and a computer with a password needs none here.
+pub(crate) fn move_to_handoff(place: &mut BoardKey) {
+    *place = BoardKey::NONE;
+    let Some(mut main) = KEYS.try_lock().and_then(|mut keys| keys.leave()) else { return };
+    let mut secret = main.key.take_raw();
+    place.place(main.id, &mut secret);
 }
 
 fn path(name: Name) -> String {
@@ -176,15 +193,29 @@ fn derive(number: u64, mut work: Derive, since: u64) -> Work {
         let end = now_nanos() + PIECE_NS;
         loop {
             if let Some(mut hash) = work.step(200) {
-                KEYS.lock().derived(number, Key::take(&mut hash));
-                kprintln!("[store-key] the password gave a key after {} ms", (now_nanos() - since) / 1_000_000);
-                return None;
+                return bring_key(number, Key::take(&mut hash), since);
             }
             if now_nanos() >= end {
                 return Some(derive(number, work, since));
             }
         }
     })
+}
+
+/// A change of the password holds the lock during its writes to the boot disk. A silent disk ends them after some
+/// seconds. This processor can have other duties, so it tries the lock again in the next piece.
+fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
+    let Some(mut keys) = KEYS.try_lock() else {
+        let end = now_nanos() + TRY_NS;
+        while now_nanos() < end {
+            core::hint::spin_loop();
+        }
+        return Some(Work::new(move || bring_key(number, key, since)));
+    };
+    keys.derived(number, key);
+    drop(keys);
+    kprintln!("[store-key] the password gave a key after {} ms", (now_nanos() - since) / 1_000_000);
+    None
 }
 
 /// Works on the keys of a typed password. Returns `true` while more is to do.

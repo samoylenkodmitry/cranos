@@ -350,33 +350,65 @@ impl Mixer {
         master_vol_pct: u8,
         master_muted: bool,
     ) -> u16 {
-        let master = if master_muted {
-            0i32
-        } else {
-            master_vol_pct.min(100) as i32
-        };
-        let mut peak = 0u16;
-        let late = |q: &Queue| q.started && q.frames() < frames.len();
+        let vol = if master_muted { 0 } else { master_vol_pct.min(100) };
+        self.render_routes(Some((frames, vol)), None)
+    }
+
+    /// Mixes active streams once and fans scaled stereo output out to any active sink buffer
+    /// (`speakers` and/or `headset`), returning the peak sample amplitude across rendered sinks.
+    pub fn render_routes(
+        &mut self,
+        mut speakers: Option<(&mut [[i16; 2]], u8)>,
+        mut headset: Option<(&mut [[i16; 2]], u8)>,
+    ) -> u16 {
+        let spk_len = speakers.as_ref().map_or(0, |(b, _)| b.len());
+        let vr_len = headset.as_ref().map_or(0, |(b, _)| b.len());
+        let n_frames = spk_len.max(vr_len);
+        if n_frames == 0 {
+            return 0;
+        }
+        let late = |q: &Queue| q.started && q.frames() < n_frames;
         if self.streams.iter().flatten().any(late) {
             self.interrupt(|q| late(q).then_some(Cause::LateInMix));
         }
-        for frames in frames.chunks_mut(BLOCK) {
+
+        let mut peak = 0u16;
+        let mut offset = 0usize;
+        while offset < n_frames {
+            let chunk = (n_frames - offset).min(BLOCK);
             let mut sums = [[0i32; 2]; BLOCK];
-            let sums = &mut sums[..frames.len()];
+            let sums = &mut sums[..chunk];
             for q in self.streams.iter_mut().flatten().filter(|q| q.started) {
                 q.add_to(sums);
             }
-            for (frame, sum) in frames.iter_mut().zip(sums) {
-                *frame = sum.map(|x| {
-                    // The sum of all sources can need more than 16 bits before this volume.
-                    let x = if master == 100 { x } else { x * master / 100 };
-                    let clamped = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    peak = peak.max(clamped.unsigned_abs());
-                    clamped
-                });
+            if let Some((buf, vol)) = speakers.as_mut()
+                && offset < buf.len()
+            {
+                let end = (offset + chunk).min(buf.len());
+                scale_mix_into(&mut buf[offset..end], &sums[..end - offset], *vol, &mut peak);
             }
+            if let Some((buf, vol)) = headset.as_mut()
+                && offset < buf.len()
+            {
+                let end = (offset + chunk).min(buf.len());
+                scale_mix_into(&mut buf[offset..end], &sums[..end - offset], *vol, &mut peak);
+            }
+            offset += chunk;
         }
         peak
+    }
+}
+
+fn scale_mix_into(dst: &mut [[i16; 2]], sums: &[[i32; 2]], vol_pct: u8, peak: &mut u16) {
+    let master = i32::from(vol_pct.min(100));
+    for (frame, sum) in dst.iter_mut().zip(sums) {
+        *frame = sum.map(|x| {
+            // The sum of all sources can need more than 16 bits before this volume.
+            let x = if master == 100 { x } else { x * master / 100 };
+            let clamped = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            *peak = (*peak).max(clamped.unsigned_abs());
+            clamped
+        });
     }
 }
 

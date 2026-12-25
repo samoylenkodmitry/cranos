@@ -16,14 +16,15 @@ use core::arch::asm;
 use cranos_runtime::driver_sdk::GrantTable;
 use cranos_runtime::driver_service::ServiceChannel;
 use cranos_runtime::process::BASE;
+use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
     ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
     O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV,
-    SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP,
-    SYS_ENVIRON, SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR,
-    SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME,
-    SYS_RMDIR, SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
+    SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP, SYS_ENVIRON, SYS_EXIT, SYS_FSTAT,
+    SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
+    SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR, SYS_SEEK,
+    SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
     WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
     encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
@@ -153,6 +154,7 @@ pub struct HeadlessProcess {
     driver_grants: Option<GrantTable>,
     pci_binding: Option<crate::driver_host::PciDriverBinding>,
     service_ipc: Option<ServiceChannel>,
+    service_proc_id: u64,
     yield_slice: bool,
     readonly: bool,
 }
@@ -162,6 +164,7 @@ impl Drop for HeadlessProcess {
         if let Some(grants) = self.driver_grants.as_mut() {
             grants.revoke_all();
         }
+        let _ = crate::services::revoke_process_ipc(self.service_proc_id);
         if let Some(mut pci) = self.pci_binding.take() {
             // Drop without `finish_driver` occurs on async cancellation or early unwind.
             let _ = pci.teardown(true);
@@ -257,6 +260,7 @@ impl HeadlessProcess {
             driver_grants: None,
             pci_binding: None,
             service_ipc: None,
+            service_proc_id: crate::services::allocate_ipc_proc_id(),
             yield_slice: false,
             readonly: false,
         })
@@ -371,9 +375,15 @@ impl HeadlessProcess {
     }
 
     pub fn revoke_all_grants(&mut self) -> usize {
+        let _ = crate::services::revoke_process_ipc(self.service_proc_id);
         self.driver_grants
             .as_mut()
             .map_or(0, GrantTable::revoke_all)
+    }
+
+    #[allow(dead_code)]
+    pub fn service_proc_id(&self) -> u64 {
+        self.service_proc_id
     }
 
     pub fn bytes(&self) -> usize {
@@ -737,6 +747,7 @@ impl HeadlessProcess {
                 ),
                 None => EACCES,
             },
+            SYS_SERVICE_IPC => self.handle_service_ipc(a0, a1, a2, a3),
             SYS_FSTAT => match self.fds.fstat(workspace, a0) {
                 Ok(info) => {
                     if self.space.write_user(a1, &info.encode()) {
@@ -856,6 +867,41 @@ impl HeadlessProcess {
         };
         self.context.set_syscall_return(reply);
         None
+    }
+
+    fn handle_service_ipc(&mut self, req_ptr: u64, req_len: u64, out_ptr: u64, out_cap: u64) -> i64 {
+        let Ok(req_len) = usize::try_from(req_len) else {
+            return EINVAL;
+        };
+        if !(SERVICE_IPC_HEADER_LEN..=SERVICE_IPC_MAX_FRAME).contains(&req_len) {
+            return EINVAL;
+        }
+        let Ok(out_cap) = usize::try_from(out_cap) else {
+            return EINVAL;
+        };
+        if out_ptr == 0 || out_cap < SERVICE_IPC_HEADER_LEN {
+            return ENOSPC;
+        }
+        if !self
+            .space
+            .user_writable(out_ptr, out_cap.min(SERVICE_IPC_MAX_FRAME))
+        {
+            return EFAULT;
+        }
+        let Some(req_bytes) = self.space.read_user(req_ptr, req_len) else {
+            return EFAULT;
+        };
+        let reply = match crate::services::dispatch_ring3_ipc(self.service_proc_id, &req_bytes) {
+            Ok(reply) => reply,
+            Err(err) => return err.as_errno(),
+        };
+        if reply.len() > out_cap {
+            return ENOSPC;
+        }
+        if !self.space.write_user(out_ptr, &reply) {
+            return EFAULT;
+        }
+        reply.len() as i64
     }
 
     fn handle_mmap(&mut self, pages: u64) -> i64 {

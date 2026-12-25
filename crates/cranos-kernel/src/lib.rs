@@ -180,6 +180,7 @@ mod vr_menu;
 mod vr_runtime;
 mod vram_arbiter;
 mod vulkan_host;
+pub mod warm_handoff;
 mod web;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_custom;
@@ -2085,6 +2086,8 @@ fn kernel_main(
         }
     }
 
+    warm_handoff::snapshot_boot_info(boot_info_ptr, has_update);
+
     if has_update {
         // SAFETY: the loader gives this page to the kernel, and nobody reads it yet.
         store_key::take(unsafe { &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key });
@@ -2814,6 +2817,11 @@ fn kernel_main(
                         boot_slots::start_http(client, op);
                     }
                 }
+                net::PendingHttpAction::WarmReboot { conn_idx, req } => {
+                    if let Some(client) = net::HttpClient::new(conn_idx) {
+                        warm_handoff::start_http(client, req);
+                    }
+                }
                 net::PendingHttpAction::DevKernelOp { conn_idx, caller, body } => {
                     if let Some(client) = net::HttpClient::new(conn_idx) {
                         dev_loop::start_kernel_op_http(client, caller, body);
@@ -3227,6 +3235,8 @@ fn kernel_main(
                                     let close = if act == "quit" { live_window::quit } else { live_window::close };
                                     let mut s = shared.borrow_mut();
                                     if id == desktop::AppId::Guest && surface != 0 {
+                                        #[cfg(feature = "wgpu-custom")]
+                                        crate::wgpu_custom::revoke_surface_shaders(surface);
                                         live_window::close_and_show_next(surface, close);
                                     } else {
                                         s.desktop.close(id);
@@ -5818,6 +5828,8 @@ fn kernel_main(
                 }
                 action @ (UiAction::CloseGuest(surface) | UiAction::QuitGuest(surface)) => {
                     let quits = matches!(action, UiAction::QuitGuest(_));
+                    #[cfg(feature = "wgpu-custom")]
+                    crate::wgpu_custom::revoke_surface_shaders(surface);
                     live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
                     shared.borrow_mut().notify();
                 }
@@ -7053,12 +7065,21 @@ fn kernel_main(
 
         // Only a completed input pass after startup may certify this boot.
         for surface in live_window::poll_pending_closes(cpu::now_nanos()) {
+            #[cfg(feature = "wgpu-custom")]
+            crate::wgpu_custom::revoke_surface_shaders(surface);
             // The program can show a question now. The next pass opens the common window for it.
             if live_window::focus_surface(surface) {
                 shared.borrow_mut().notify();
             }
         }
         kept_cards::poll();
+        if warm_handoff::is_ready_to_execute() {
+            active_model_load.cancel(&shared, "Warm kernel handoff");
+            if session.take().is_some() {
+                mem::release_model_arena();
+            }
+            warm_handoff::execute_pending_if_ready();
+        }
         session_end::poll_quits();
         if let Some(goal) = session_end::poll() {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
@@ -7110,6 +7131,7 @@ fn kernel_main(
             && !active_model_load.wants_immediate_poll()
             && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
+            && !warm_handoff::has_pending()
             && !vr_host::is_busy()
             && !svm_uefi::is_on_desktop_core()
             && !saving

@@ -122,7 +122,7 @@ A computer without a password saves the memory of closed programs without encryp
 
 - A copy gets a [random key of its own](../crates/cranos-runtime/src/sealed.rs) at each save, also after a cancelled save. AES-256 encrypts each block of 2 MiB. The head of the copy has the SHA-256 of each encrypted block. AES-GCM protects the head.
 - A main key encrypts the key of the copy. [Two random main keys](../crates/cranos-runtime/src/store_keys.rs) exist, one for the programs and one for Windows. The head names its main key by a random number that says nothing about the key.
-- The file `EFI/cranos/STORE.KEY` has the main keys. The password opens them: PBKDF2 with a salt of its own makes a key, and this key encrypts the main keys. So a change of the password writes small files and no copy of a program.
+- The file `EFI/cranos/STORE.KEY` has the main keys. The password opens them: PBKDF2 with a salt of its own makes a key, and this key encrypts the main keys. So a change of the password writes small files and no copy of a program. The file also says which main keys lay open one time. AES-GCM protects this mark, so nobody without the password can bring such a key back for new copies.
 - The common Linux has no data of a person. Its copy stays without encryption, so it loads before the password.
 
 **Two files.** `STORE.BAK` is a second `STORE.KEY`. Each one ends with a SHA-256 of its whole contents. A file with a wrong sum counts as missing, and the other one opens. CranOS writes `STORE.BAK`, then a flush, then `STORE.KEY` and a flush. When only one of them was good at the start, CranOS writes the other one first. So a power cut always leaves a good file.

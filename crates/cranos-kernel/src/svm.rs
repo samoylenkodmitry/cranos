@@ -1144,6 +1144,25 @@ pub fn probe() -> SvmCaps {
     caps
 }
 
+/// Clears `EFER.SVME` and zeroes `MSR_VM_HSAVE_PA` on the current CPU core before warm kernel
+/// handoff whenever AMD SVM is supported. Safe to call on Intel and non-SVM hypervisors.
+pub fn quiesce_for_warm_handoff() {
+    let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0001 {
+        return;
+    }
+    let ext1 = core::arch::x86_64::__cpuid(0x8000_0001);
+    if (ext1.ecx & (1 << 2)) == 0 {
+        return;
+    }
+    if let Some(efer) = crate::idt::safe_rdmsr_local(MSR_EFER)
+        && (efer & EFER_SVME) != 0
+    {
+        let _ = ring0::safe_wrmsr(MSR_EFER, efer & !EFER_SVME);
+    }
+    let _ = ring0::safe_wrmsr(MSR_VM_HSAVE_PA, 0);
+}
+
 #[inline]
 pub(crate) unsafe fn wr_u8(base: u64, off: usize, v: u8) {
     unsafe { write_volatile((base as *mut u8).add(off), v) };
@@ -5612,6 +5631,10 @@ pub async fn run_installed_with_handoff_mode(
     let room = crate::guest_room::claim(id.instance, need, &[copy], !hidden).await?;
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
+    } else if target.vrbus {
+        // Auto-started `/mnt/vr_audio --speakers` streams container PCM into the Audio Hub even
+        // when the desktop `+audio` toggle wasn't explicitly added to a VR entry.
+        crate::hda::stream::Guest::open(id)
     } else {
         None
     };
@@ -5804,6 +5827,8 @@ pub async fn run_installed_with_handoff_mode(
     // An ephemeral Temporary session of a persistent-home app must never delete or overwrite
     // the Saved session's kept memory on Quit or close.
     let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
+    #[cfg(feature = "wgpu-custom")]
+    let _shader_surface_guard = crate::wgpu_custom::SurfaceShaderGuard(id.surface);
     let (opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
         read_later(|| {
             let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();

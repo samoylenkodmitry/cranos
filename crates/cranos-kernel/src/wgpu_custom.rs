@@ -46,6 +46,9 @@ use wgpu::custom::{
     SurfaceOutputDetailInterface, TextureInterface, TextureViewInterface, TlasInterface,
 };
 
+#[path = "wgpu_naga_hash.rs"]
+mod naga_hash;
+
 use crate::gpu_hal;
 use crate::nvgpu_3d::{
     self, BEGIN_OP_TRIANGLES, BIND_GROUP_PIXEL, BIND_GROUP_VERTEX, BlendState,
@@ -55,6 +58,12 @@ use crate::nvgpu_3d::{
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec;
 use crate::vram_arbiter::{self, UiVramSlice};
+use cranos_runtime::shader_handles::{
+    CrnpHeader, OpaqueShaderHandle, ResolveStageError, ShaderHandleAttribution,
+    ShaderHandleRegistry, ShaderRegistryError, ShaderSourceKind, StageLookupResult, SurfaceId,
+    SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, wgsl_source_hash,
+};
+pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
 
 #[derive(Debug, Default)]
 struct Stats {
@@ -104,64 +113,140 @@ static GLOBAL_STATS: Stats = Stats {
 const MAX_SHADER_PACK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_MISS_LOG: usize = 24;
 
-/// Precedence layer for a registered `CRNP` shader archive (higher overrides lower).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-#[allow(dead_code)]
-pub enum ShaderPackScope {
-    Base = 0,
-    App = 1,
-    Session = 2,
+const fn parse_u64_const(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut acc = 0u64;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc * 10 + (b - b'0') as u64;
+        }
+        i += 1;
+    }
+    acc
 }
 
-/// Revocable handle for a registered `CRNP` shader archive.
+const PINNED_COMPILER_ID: u64 = parse_u64_const(env!("CRANOS_PINNED_COMPILER_ID"));
+
+static EXPECTED_COMPILER_ID: AtomicU64 = AtomicU64::new(PINNED_COMPILER_ID);
+static TRUSTED_PASSTHROUGH_NONCE: AtomicU64 = AtomicU64::new(0);
+static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROBE_SURFACE: AtomicU64 = AtomicU64::new(1);
+static SHADER_REGISTRY: Mutex<Option<ShaderHandleRegistry<Option<UploadedStage>>>> = Mutex::new(None);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShaderPackId(u64);
-
-struct RegisteredShaderPack {
-    id: ShaderPackId,
-    scope: ShaderPackScope,
-    version: u32,
-    sm: u32,
-    compiler_id: u64,
-    entry_count: usize,
-    bytes: Vec<u8>,
+enum PassthroughCapability {
+    Denied,
+    InternalProbe(u64),
 }
 
-fn validate_crnp_for_host(bytes: &[u8]) -> Result<nvgpu_3d::CrnpHeader, &'static str> {
-    let header = nvgpu_3d::crnp_header(bytes).ok_or("invalid CRNP header or unsupported SM")?;
-    if let Some(active_sm) = crate::gpu_hal::active_nvidia_sm()
-        && header.sm != active_sm
-    {
-        return Err("CRNP SM target does not match active NVIDIA GPU");
-    }
-    let expected_compiler = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
-    if expected_compiler != 0 && header.compiler_id != expected_compiler {
-        return Err("CRNP compiler_id does not match active shader compiler");
-    }
-    Ok(header)
+struct TrustedPassthroughGuard {
+    nonce: u64,
 }
-
-static EXPECTED_COMPILER_ID: AtomicU64 = AtomicU64::new(0);
-static TRUSTED_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
-static NEXT_SHADER_PACK_ID: AtomicU64 = AtomicU64::new(1);
-static SHADER_PACKS: Mutex<Vec<RegisteredShaderPack>> = Mutex::new(Vec::new());
-static PACK_CACHE: Mutex<Vec<((u64, u64, u64), UploadedStage)>> = Mutex::new(Vec::new());
-
-struct TrustedPassthroughGuard;
 
 impl TrustedPassthroughGuard {
-    fn enter() -> Self {
-        TRUSTED_PASSTHROUGH.store(true, Ordering::Release);
-        Self
+    fn enter() -> Option<Self> {
+        let nonce = NEXT_PROBE_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+        TRUSTED_PASSTHROUGH_NONCE
+            .compare_exchange(0, nonce, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self { nonce })
     }
 }
 
 impl Drop for TrustedPassthroughGuard {
     fn drop(&mut self) {
-        TRUSTED_PASSTHROUGH.store(false, Ordering::Release);
+        let _ = TRUSTED_PASSTHROUGH_NONCE.compare_exchange(
+            self.nonce,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
+
+/// RAII teardown guard revoking all session shader packs and handles owned by a closing surface.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub struct SurfaceShaderGuard(pub u64);
+
+impl Drop for SurfaceShaderGuard {
+    fn drop(&mut self) {
+        let _ = revoke_surface_shaders(self.0);
+    }
+}
+
+fn allocate_probe_surface_id() -> SurfaceId {
+    let raw = 0x4000_0000_0000_0000u64 | NEXT_PROBE_SURFACE.fetch_add(1, Ordering::Relaxed);
+    SurfaceId::new(raw).expect("non-zero probe surface id")
+}
+
+fn with_shader_registry<R>(
+    f: impl FnOnce(&mut ShaderHandleRegistry<Option<UploadedStage>>) -> R,
+) -> Result<R, &'static str> {
+    let active_sm = crate::gpu_hal::active_nvidia_sm();
+    let mut guard = SHADER_REGISTRY
+        .lock()
+        .map_err(|_| "shader pack registry lock poisoned")?;
+    let reg = guard
+        .get_or_insert_with(|| ShaderHandleRegistry::new(active_sm, PINNED_COMPILER_ID));
+    let stale_sm = reg.set_active_sm(active_sm);
+    let out = f(reg);
+    EXPECTED_COMPILER_ID.store(reg.expected_compiler_id(), Ordering::Release);
+    drop(guard);
+    if !stale_sm.is_empty() {
+        reclaim_uploaded_stages(stale_sm);
+    }
+    Ok(out)
+}
+
+fn reclaim_uploaded_stages(reclaimed: Vec<(ShaderHandleAttribution, Option<UploadedStage>)>) {
+    for (_, stage_opt) in reclaimed {
+        if let Some(stage) = stage_opt {
+            if let Some(slice) = stage.hdr_slice
+                && slice.pool_alloc_id != 0
+            {
+                vram_arbiter::free_persistent_ui_slice(slice);
+            }
+            if let Some(slice) = stage.const_slice
+                && slice.pool_alloc_id != 0
+            {
+                vram_arbiter::free_persistent_ui_slice(slice);
+            }
+        }
+    }
+}
+
+fn registry_err_msg(err: ShaderRegistryError) -> &'static str {
+    match err {
+        ShaderRegistryError::InvalidCrnpHeader | ShaderRegistryError::UnsupportedSm(_) => {
+            "invalid CRNP header or unsupported SM"
+        }
+        ShaderRegistryError::SmMismatch { .. } => "CRNP SM target does not match active NVIDIA GPU",
+        ShaderRegistryError::CompilerIdMismatch { .. } => {
+            "CRNP compiler_id does not match active shader compiler"
+        }
+        ShaderRegistryError::V1PackRejectedWhenCompilerPinned { .. } => {
+            "CRNP v1 wildcard pack rejected when compiler_id is pinned"
+        }
+        ShaderRegistryError::SessionRequiresSurfaceOwner => {
+            "session shader pack/handle requires a non-zero owner surface_id"
+        }
+        ShaderRegistryError::InvalidCrnvBlob | ShaderRegistryError::CrnvSmMismatch { .. } => {
+            "corrupt CRNV binary or SM target mismatch"
+        }
+        ShaderRegistryError::StageNotFound => "shader stage not found in verified CRNP packs",
+        ShaderRegistryError::InvalidOrRevokedHandle => "invalid or revoked shader handle",
+        ShaderRegistryError::CrossSurfaceAccessDenied { .. } => "cross-surface shader access denied",
+    }
+}
+
+/// Returns the active pinned Mesa NAK compiler ID (`0` if unpinned).
+#[allow(dead_code)]
+pub fn expected_compiler_id() -> u64 {
+    EXPECTED_COMPILER_ID.load(Ordering::Acquire)
+}
+
 static PACK_MISS_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PASS_SCRATCH: Mutex<Option<UiVramSlice>> = Mutex::new(None);
 static SLM_AREA: Mutex<Option<(UiVramSlice, u32, u64)>> = Mutex::new(None);
@@ -171,9 +256,7 @@ static GR_FAULTED: AtomicBool = AtomicBool::new(false);
 /// Resets the latched `0xC597` channel-fault guard after GPU re-initialization.
 pub fn reset_gr_fault() {
     GR_FAULTED.store(false, Ordering::Release);
-    if let Ok(mut cache) = PACK_CACHE.lock() {
-        cache.clear();
-    }
+    clear_pack_cache();
     if let Ok(mut scratch) = PASS_SCRATCH.lock() {
         *scratch = None;
     }
@@ -183,66 +266,94 @@ pub fn reset_gr_fault() {
 }
 
 fn clear_pack_cache() {
-    if let Ok(mut cache) = PACK_CACHE.lock() {
-        cache.clear();
+    if let Ok(reclaimed) = with_shader_registry(|reg| reg.clear_stage_cache()) {
+        reclaim_uploaded_stages(reclaimed);
     }
 }
 
-/// Registers a `CRNP` v1 shader archive in `scope`, preserving packs in other scopes.
+/// Validates a `CRNP` v1/v2 pack header against the active GPU SM and pinned compiler ID.
+#[allow(dead_code)]
+pub fn validate_crnp_for_host(bytes: &[u8]) -> Result<CrnpHeader, &'static str> {
+    let header = nvgpu_3d::crnp_header(bytes).ok_or("invalid CRNP header or unsupported SM")?;
+    if let Some(active_sm) = crate::gpu_hal::active_nvidia_sm()
+        && header.sm != active_sm
+    {
+        return Err("CRNP SM target does not match active NVIDIA GPU");
+    }
+    let expected = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
+    if expected != 0 && (header.version == 1 || header.compiler_id != expected) {
+        return Err("CRNP compiler_id does not match active shader compiler");
+    }
+    Ok(header)
+}
+
+/// Registers a `CRNP` shader archive scoped to a specific requester surface.
+pub fn register_shader_pack_for_surface(
+    scope: ShaderPackScope,
+    surface_id: u64,
+    bytes: &[u8],
+) -> Result<(ShaderPackId, usize), &'static str> {
+    let owner = match scope {
+        ShaderPackScope::Base => SurfaceScope::Global,
+        ShaderPackScope::App | ShaderPackScope::Session => {
+            let sid = SurfaceId::new(surface_id)
+                .ok_or("session shader pack/handle requires a non-zero owner surface_id")?;
+            SurfaceScope::Surface(sid)
+        }
+    };
+    let (id, entries, reclaimed) = with_shader_registry(|reg| reg.register_pack(scope, owner, bytes))?
+        .map_err(registry_err_msg)?;
+    reclaim_uploaded_stages(reclaimed);
+    Ok((id, entries))
+}
+
+/// Registers a global `CRNP` shader archive in `scope` (`Base` or global `App`; `Session`
+/// must use [`register_shader_pack_for_surface`]).
+#[allow(dead_code)]
 pub fn register_shader_pack(
     scope: ShaderPackScope,
     bytes: &[u8],
 ) -> Result<(ShaderPackId, usize), &'static str> {
-    let header = validate_crnp_for_host(bytes)?;
-    let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
-    let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
-    packs.push(RegisteredShaderPack {
-        id,
-        scope,
-        version: header.version,
-        sm: header.sm,
-        compiler_id: header.compiler_id,
-        entry_count: header.entry_count,
-        bytes: bytes.to_vec(),
-    });
-    drop(packs);
-    clear_pack_cache();
-    Ok((id, header.entry_count))
+    if scope == ShaderPackScope::Session {
+        return Err("session shader pack/handle requires a non-zero owner surface_id");
+    }
+    let (id, entries, reclaimed) =
+        with_shader_registry(|reg| reg.register_pack(scope, SurfaceScope::Global, bytes))?
+            .map_err(registry_err_msg)?;
+    reclaim_uploaded_stages(reclaimed);
+    Ok((id, entries))
 }
 
-/// Removes a previously registered `CRNP` v1 shader archive by handle.
+/// Removes a previously registered `CRNP` shader archive and revokes handles minted from it.
 pub fn unregister_shader_pack(id: ShaderPackId) -> bool {
-    let removed = if let Ok(mut packs) = SHADER_PACKS.lock() {
-        let before = packs.len();
-        packs.retain(|pack| pack.id != id);
-        packs.len() != before
-    } else {
-        false
+    let Ok((removed, reclaimed)) = with_shader_registry(|reg| reg.unregister_pack(id)) else {
+        return false;
     };
-    if removed {
-        clear_pack_cache();
-    }
+    reclaim_uploaded_stages(reclaimed);
     removed
 }
 
-/// Replaces the `Base` scope `CRNP` v1 shader archive while preserving app and session packs.
+/// Revokes all session shader packs, cache mappings, and opaque handles owned by `surface_id`,
+/// reclaiming any persistent GPU VRAM slices on surface close.
+pub fn revoke_surface_shaders(surface_id: u64) -> usize {
+    let Some(sid) = SurfaceId::new(surface_id) else {
+        return 0;
+    };
+    let Ok(report) = with_shader_registry(|reg| reg.revoke_surface(sid)) else {
+        return 0;
+    };
+    let revoked = report.handles_revoked;
+    reclaim_uploaded_stages(report.reclaimed);
+    revoked
+}
+
+/// Replaces the `Base` scope `CRNP` shader archive, populating `EXPECTED_COMPILER_ID` from
+/// pinned v2 metadata and rejecting mismatched packs fail-closed once pinned.
 pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
-    let header = validate_crnp_for_host(bytes)?;
-    let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
-    let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
-    packs.retain(|pack| pack.scope != ShaderPackScope::Base);
-    packs.push(RegisteredShaderPack {
-        id,
-        scope: ShaderPackScope::Base,
-        version: header.version,
-        sm: header.sm,
-        compiler_id: header.compiler_id,
-        entry_count: header.entry_count,
-        bytes: bytes.to_vec(),
-    });
-    drop(packs);
-    clear_pack_cache();
-    Ok(header.entry_count)
+    let (entries, reclaimed) = with_shader_registry(|reg| reg.load_base_pack(bytes))?
+        .map_err(registry_err_msg)?;
+    reclaim_uploaded_stages(reclaimed);
+    Ok(entries)
 }
 
 fn read_volume_or_esp(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -290,8 +401,10 @@ fn validate_compile_request(
 
 /// Compiles one SPIR-V shader binary inside an ephemeral Linux SVM guest via
 /// `cranos-nak-compile`, verifies the returned `CRNV` header and SM target,
-/// wraps it into a `CRNP` archive, and registers it in `ShaderPackScope::Session`.
+/// wraps it into a `CRNP` v2 archive bound to `expected_compiler_id()`, and registers it
+/// strictly in `ShaderPackScope::Session` owned by `surface_id`.
 pub fn compile_spirv_in_builder_guest(
+    surface_id: u64,
     wgsl_hash: u64,
     stage: &str,
     entry: &str,
@@ -299,6 +412,8 @@ pub fn compile_spirv_in_builder_guest(
     spirv: &[u8],
 ) -> Result<(u64, u32, usize), String> {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
+    let owner = SurfaceId::new(surface_id)
+        .ok_or_else(|| String::from("session shader compilation requires a non-zero surface_id"))?;
     let target_sm = validate_compile_request(stage, entry, requested_sm)?;
     if spirv.len() < 20 || spirv.len() % 4 != 0 {
         return Err(String::from("invalid SPIR-V byte length"));
@@ -332,37 +447,38 @@ pub fn compile_spirv_in_builder_guest(
         overrides_hash: 0,
         entry_hash: nvgpu_3d::fnv1a64(entry.as_bytes()),
     };
-    let compiler_id = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
+    let compiler_id = expected_compiler_id();
     let pack = nvgpu_3d::encode_crnp_v2_pack(target_sm, compiler_id, &[(stage_key, crnv)]);
-    let (pack_id, _) = register_shader_pack(ShaderPackScope::Session, &pack)?;
-    Ok((pack_id.0, target_sm, crnv.len()))
+    let (pack_id, _) =
+        register_shader_pack_for_surface(ShaderPackScope::Session, owner.get(), &pack)?;
+    Ok((pack_id.raw(), target_sm, crnv.len()))
 }
 
-/// Reads a SPIR-V shader file from ext4 or ESP and compiles it in the ephemeral builder guest.
+/// Reads a SPIR-V shader file from ext4 or ESP and compiles it for `surface_id` in the
+/// ephemeral builder guest.
 pub fn compile_spirv_from_path(
+    surface_id: u64,
     path: &str,
     wgsl_hash: u64,
     stage: &str,
     entry: &str,
     requested_sm: Option<u32>,
 ) -> Result<(u64, u32, usize), String> {
+    if SurfaceId::new(surface_id).is_none() {
+        return Err(String::from("session shader compilation requires a non-zero surface_id"));
+    }
     let target_sm = validate_compile_request(stage, entry, requested_sm)?;
     let spirv = read_volume_or_esp(path, MAX_SHADER_PACK_BYTES)?;
-    compile_spirv_in_builder_guest(wgsl_hash, stage, entry, Some(target_sm), &spirv)
+    compile_spirv_in_builder_guest(surface_id, wgsl_hash, stage, entry, Some(target_sm), &spirv)
 }
 
-/// Ensures a `CRNP` v1 shader pack is loaded, probing ESP then ext4 defaults when empty.
+/// Ensures a `CRNP` v1/v2 shader pack is loaded, probing ESP then ext4 defaults when empty.
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
 pub fn load_shader_pack_auto() -> Result<(usize, &'static str), String> {
-    if let Ok(packs) = SHADER_PACKS.lock() {
-        let base_entries: usize = packs
-            .iter()
-            .filter(|pack| pack.scope == ShaderPackScope::Base)
-            .map(|pack| pack.entry_count)
-            .sum();
-        if base_entries > 2 {
-            return Ok((base_entries, "cached"));
-        }
+    if let Ok((_, entries)) = with_shader_registry(|reg| reg.pack_stats())
+        && entries > 2
+    {
+        return Ok((entries, "cached"));
     }
     for (src, path) in [
         ("esp", "/EFI/cranos/SHADERS.CRNP"),
@@ -417,9 +533,31 @@ pub fn clear_last_render_err() {
     }
 }
 
-/// Creates a `wgpu` instance, adapter, device, and queue wired to CranOS's custom backend.
+/// Creates a `wgpu` instance, adapter, device, and queue wired to CranOS's custom backend
+/// with `Global` shared base/app shader visibility (raw caller passthrough SASS is disabled).
 pub fn create_gpu_context() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
-    let instance = wgpu::Instance::from_custom(CranosInstance);
+    create_gpu_context_scoped(SurfaceScope::Global, PassthroughCapability::Denied)
+}
+
+/// Creates a surface-scoped `wgpu` context so session-compiled shaders and opaque handles
+/// remain strictly isolated to `surface_id` until surface teardown.
+#[allow(dead_code)]
+pub fn create_gpu_context_for_surface(
+    surface_id: u64,
+) -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+    let sid = SurfaceId::new(surface_id)
+        .ok_or_else(|| String::from("surface GPU context requires non-zero surface_id"))?;
+    create_gpu_context_scoped(SurfaceScope::Surface(sid), PassthroughCapability::Denied)
+}
+
+fn create_gpu_context_scoped(
+    owner_surface: SurfaceScope,
+    passthrough_cap: PassthroughCapability,
+) -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+    let instance = wgpu::Instance::from_custom(CranosScopedInstance {
+        owner_surface,
+        passthrough_cap,
+    });
     let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("request_adapter: {e:?}"))?;
     let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -770,11 +908,10 @@ pub fn composite_texture_over(
     Ok(())
 }
 
-fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
+fn upload_crnv_blob_parsed(blob: &nvgpu_3d::CrnvBlob<'_>) -> Option<UploadedStage> {
     if !nvgpu_exec::is_compute_ready() || !vram_arbiter::can_submit_ui_gpu() {
         return None;
     }
-    let blob = nvgpu_3d::parse_crnv(raw)?;
     if !nvgpu_3d::is_supported_sm(blob.sm) {
         return None;
     }
@@ -786,28 +923,59 @@ fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
     // Trailing 256 B guard keeps Turing SM instruction prefetch within mapped VRAM.
     let need = (128 + ((blob.code.len() + 127) & !127) + 256) as u64;
     let slice = vram_arbiter::alloc_ui_vram(need, 128).ok()?;
-    let (const_va, const_size) = if !blob.const_data.is_empty() {
+    let const_slice = if !blob.const_data.is_empty() {
         let cneed = ((blob.const_data.len() + 255) & !255) as u64;
-        let cslice = vram_arbiter::alloc_ui_vram(cneed, 256).ok()?;
+        let Ok(cslice) = vram_arbiter::alloc_ui_vram(cneed, 256) else {
+            if slice.pool_alloc_id != 0 {
+                vram_arbiter::free_persistent_ui_slice(slice);
+            }
+            return None;
+        };
         let mut padded = vec![0u8; cneed as usize];
         padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
-        nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded)).ok()?;
-        (cslice.gpu_va, cneed as u32)
+        if nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded)).is_err() {
+            if cslice.pool_alloc_id != 0 {
+                vram_arbiter::free_persistent_ui_slice(cslice);
+            }
+            if slice.pool_alloc_id != 0 {
+                vram_arbiter::free_persistent_ui_slice(slice);
+            }
+            return None;
+        }
+        Some(cslice)
     } else {
-        (0, 0)
+        None
     };
-    nvgpu_exec::with_compute(|st| {
+    if nvgpu_exec::with_compute(|st| {
         nvgpu_3d::upload_shader_stage(st, slice.gpu_va, &blob.hdr, blob.code)
     })
-    .ok()?;
+    .is_err()
+    {
+        if let Some(cs) = const_slice
+            && cs.pool_alloc_id != 0
+        {
+            vram_arbiter::free_persistent_ui_slice(cs);
+        }
+        if slice.pool_alloc_id != 0 {
+            vram_arbiter::free_persistent_ui_slice(slice);
+        }
+        return None;
+    }
     Some(UploadedStage {
         hdr_va: slice.gpu_va,
         code_bytes: blob.code.len() as u32,
         num_gprs: blob.num_gprs,
         slm_size: blob.slm_size,
-        const_va,
-        const_size,
+        const_va: const_slice.map_or(0, |s| s.gpu_va),
+        const_size: const_slice.map_or(0, |s| s.size as u32),
+        hdr_slice: Some(slice),
+        const_slice,
     })
+}
+
+fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
+    let blob = nvgpu_3d::parse_crnv(raw)?;
+    upload_crnv_blob_parsed(&blob)
 }
 
 fn semantic_override_default(name: &str) -> Option<i64> {
@@ -868,72 +1036,127 @@ fn record_pack_miss(label: &str, wgsl_hash: u64, entry: &str) {
     }
 }
 
-fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(&str, f64)]) -> Option<UploadedStage> {
-    let overrides_hash = nvgpu_3d::canonical_overrides_hash(constants);
-    let raw_entry_hash = nvgpu_3d::fnv1a64(entry.as_bytes());
-    let v2_key = nvgpu_3d::CrnpStageKey {
-        source_hash: wgsl_hash,
-        overrides_hash,
-        entry_hash: raw_entry_hash,
-    };
-    let entry_key = semantic_entry_key(entry, constants);
-    let v1_key = nvgpu_3d::CrnpStageKey {
-        source_hash: wgsl_hash,
-        overrides_hash: 0,
-        entry_hash: nvgpu_3d::fnv1a64(entry_key.as_bytes()),
-    };
-    let cache_key = (wgsl_hash, overrides_hash, raw_entry_hash);
-    if let Ok(cache) = PACK_CACHE.lock()
-        && let Some(&(_, stage)) = cache.iter().find(|(k, _)| *k == cache_key)
-    {
-        GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
-        return Some(stage);
+fn authorize_stage_handle(
+    handle: OpaqueShaderHandle,
+    requester: SurfaceScope,
+) -> Option<Option<UploadedStage>> {
+    match with_shader_registry(|reg| reg.authorize(handle, requester).map(|(_, &stage)| stage)) {
+        Ok(Ok(stage)) => Some(stage),
+        Ok(Err(err)) => {
+            if let Ok(mut slot) = LAST_RENDER_ERR.lock()
+                && slot.is_none()
+            {
+                *slot = Some(String::from(registry_err_msg(err)));
+            }
+            None
+        }
+        Err(_) => None,
     }
-    let raw = {
-        let packs = SHADER_PACKS.lock().ok()?;
-        if packs.is_empty() {
+}
+
+fn resolve_packed_stage_for_surface(
+    requester: SurfaceScope,
+    label: &str,
+    source_kind: ShaderSourceKind,
+    source_hash: u64,
+    entry: &str,
+    constants: &[(&str, f64)],
+) -> Option<(OpaqueShaderHandle, Option<UploadedStage>)> {
+    let target_sm = crate::gpu_hal::active_nvidia_sm().unwrap_or(75);
+    let entry_key = semantic_entry_key(entry, constants);
+
+    let probe = with_shader_registry(|reg| {
+        let res = reg.resolve_cached_stage(
+            requester,
+            source_kind,
+            source_hash,
+            constants,
+            entry,
+            &entry_key,
+            target_sm,
+        );
+        match res {
+            Ok(StageLookupResult::Cached { handle }) => {
+                let stage = reg.authorize(handle, requester).map(|(_, &st)| st).ok();
+                Ok(Some((Some(handle), stage, Vec::new())))
+            }
+            Ok(StageLookupResult::Uncached { crnv_bytes }) => Ok(Some((None, None, crnv_bytes))),
+            Err(ShaderRegistryError::StageNotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    })
+    .ok()?;
+
+    let raw = match probe {
+        Ok(Some((Some(handle), Some(stage), _))) => {
+            GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
+            return Some((handle, stage));
+        }
+        Ok(Some((Some(_), None, _))) => return None,
+        Ok(Some((None, _, raw))) => raw,
+        Ok(None) => {
+            let empty_packs = with_shader_registry(|reg| reg.pack_stats().0 == 0).unwrap_or(true);
+            if !empty_packs {
+                record_pack_miss(label, source_hash, &entry_key);
+            }
             return None;
         }
-        let active_sm = crate::gpu_hal::active_nvidia_sm();
-        let expected_compiler = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
-        let found = [
-            ShaderPackScope::Session,
-            ShaderPackScope::App,
-            ShaderPackScope::Base,
-        ]
-        .into_iter()
-        .find_map(|scope| {
-            packs
-                .iter()
-                .rev()
-                .filter(|pack| {
-                    pack.scope == scope
-                        && active_sm.is_none_or(|sm| pack.sm == sm)
-                        && (expected_compiler == 0 || pack.compiler_id == expected_compiler)
-                })
-                .find_map(|pack| {
-                    let lookup = if pack.version == 2 { v2_key } else { v1_key };
-                    nvgpu_3d::lookup_crnp_key(&pack.bytes, lookup)
-                })
-        });
-        match found {
-            Some(blob) => blob.to_vec(),
-            None => {
-                record_pack_miss(label, wgsl_hash, &entry_key);
-                return None;
-            }
+        Err(err) => {
+            record_pack_miss(label, source_hash, registry_err_msg(err));
+            return None;
         }
     };
-    if !nvgpu_exec::is_compute_ready() {
-        GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
-        return None;
+
+    let uploaded = if nvgpu_exec::is_compute_ready() {
+        Some(upload_crnv_blob(&raw)?)
+    } else {
+        None
+    };
+
+    let mut stage_slot = Some(uploaded);
+    let minted = with_shader_registry(|reg| {
+        reg.resolve_and_mint(
+            requester,
+            source_kind,
+            source_hash,
+            constants,
+            entry,
+            &entry_key,
+            target_sm,
+            |_| Ok::<Option<UploadedStage>, ()>(stage_slot.take().unwrap_or(None)),
+        )
+    });
+    // If another thread cached this stage while we uploaded speculatively without the lock,
+    // free our duplicate VRAM slice cleanly.
+    if let Some(Some(unused_stage)) = stage_slot {
+        reclaim_uploaded_stages(vec![(
+            ShaderHandleAttribution {
+                scope: ShaderPackScope::Base,
+                owner_surface: requester,
+                compiler_id: expected_compiler_id(),
+                source_kind,
+                source_hash,
+                overrides_hash: 0,
+                entry_hash: 0,
+                target_sm,
+                pack_id: None,
+                origin: TrustedShaderOrigin::VerifiedCrnpPack,
+            },
+            Some(unused_stage),
+        )]);
     }
-    let stage = upload_crnv_blob(&raw)?;
-    if let Ok(mut cache) = PACK_CACHE.lock() {
-        cache.push((cache_key, stage));
+    match minted {
+        Ok(Ok((handle, _cached))) => {
+            GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
+            let live = authorize_stage_handle(handle, requester)?;
+            Some((handle, live))
+        }
+        Ok(Err(ResolveStageError::Registry(err))) => {
+            record_pack_miss(label, source_hash, registry_err_msg(err));
+            None
+        }
+        _ => None,
     }
-    GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
-    Some(stage)
 }
 
 fn acquire_pass_scratch() -> Option<UiVramSlice> {
@@ -1035,6 +1258,8 @@ struct UploadedStage {
     slm_size: u32,
     const_va: u64,
     const_size: u32,
+    hdr_slice: Option<UiVramSlice>,
+    const_slice: Option<UiVramSlice>,
 }
 
 #[derive(Debug)]
@@ -1042,8 +1267,8 @@ struct CranosShader {
     label: String,
     _word_count: usize,
     _is_passthrough: bool,
-    wgsl_hash: Option<u64>,
-    uploaded: Option<UploadedStage>,
+    source: Option<(ShaderSourceKind, u64)>,
+    handle: Option<OpaqueShaderHandle>,
 }
 impl ShaderModuleInterface for CranosShader {
     fn get_compilation_info(&self) -> Pin<Box<dyn ShaderCompilationInfoFuture>> {
@@ -1178,6 +1403,9 @@ impl BindGroupInterface for CranosBindGroup {}
 
 #[derive(Debug)]
 struct RenderPipelineData {
+    owner_surface: SurfaceScope,
+    vs_handle: Option<OpaqueShaderHandle>,
+    fs_handle: Option<OpaqueShaderHandle>,
     vs: Option<UploadedStage>,
     fs: Option<UploadedStage>,
     vs_tag: String,
@@ -1913,8 +2141,10 @@ impl CommandEncoderInterface for CranosCommandEncoder {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct CranosQueue;
+#[derive(Debug, Clone)]
+struct CranosQueue {
+    owner_surface: SurfaceScope,
+}
 
 impl QueueInterface for CranosQueue {
     fn write_buffer(&self, buffer: &DispatchBuffer, offset: u64, data: &[u8]) {
@@ -2161,7 +2391,15 @@ impl QueueInterface for CranosQueue {
                         GLOBAL_STATS.render_passes.fetch_add(1, Ordering::Relaxed);
                         GLOBAL_STATS.draws.fetch_add(draws, Ordering::Relaxed);
                         if target.is_some() || depth_target.is_some() {
-                            execute_render_pass_0xc597(target.as_deref(), clear_rgba, depth_target.as_deref(), clear_depth, clear_stencil, &cmds);
+                            execute_render_pass_0xc597(
+                                self.owner_surface,
+                                target.as_deref(),
+                                clear_rgba,
+                                depth_target.as_deref(),
+                                clear_depth,
+                                clear_stencil,
+                                &cmds,
+                            );
                         }
                         recycle_cmd_vec(cmds);
                     }
@@ -2186,6 +2424,8 @@ impl QueueInterface for CranosQueue {
 struct CranosDevice {
     info: wgpu::AdapterInfo,
     features: wgpu::Features,
+    owner_surface: SurfaceScope,
+    passthrough_cap: PassthroughCapability,
 }
 
 impl DeviceInterface for CranosDevice {
@@ -2202,16 +2442,20 @@ impl DeviceInterface for CranosDevice {
         false
     }
     fn queue(&self) -> DispatchQueue {
-        DispatchQueue::custom(CranosQueue)
+        DispatchQueue::custom(CranosQueue {
+            owner_surface: self.owner_surface,
+        })
     }
     fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, _: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
         GLOBAL_STATS.shaders.fetch_add(1, Ordering::Relaxed);
         let label = String::from(desc.label.unwrap_or("unnamed"));
-        let wgsl_hash = match &desc.source {
-            wgpu::ShaderSource::Wgsl(src) => Some(nvgpu_3d::fnv1a64(src.as_bytes())),
-            wgpu::ShaderSource::Naga(_) => {
+        let source = match &desc.source {
+            wgpu::ShaderSource::Wgsl(src) => {
+                Some((ShaderSourceKind::Wgsl, wgsl_source_hash(src)))
+            }
+            wgpu::ShaderSource::Naga(module) => {
                 GLOBAL_STATS.naga_shaders.fetch_add(1, Ordering::Relaxed);
-                None
+                Some((ShaderSourceKind::Naga, naga_hash::hash_naga_module(module)))
             }
             _ => None,
         };
@@ -2219,34 +2463,90 @@ impl DeviceInterface for CranosDevice {
             label,
             _word_count: 0,
             _is_passthrough: false,
-            wgsl_hash,
-            uploaded: None,
+            source,
+            handle: None,
         })
     }
     unsafe fn create_shader_module_passthrough(&self, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> DispatchShaderModule {
         let spirv = desc.spirv.as_deref().unwrap_or(&[]);
         GLOBAL_STATS.passthrough_shaders.fetch_add(1, Ordering::Relaxed);
         GLOBAL_STATS.passthrough_words.fetch_add(spirv.len() as u64, Ordering::Relaxed);
-        let uploaded = if !spirv.is_empty() && TRUSTED_PASSTHROUGH.load(Ordering::Acquire) {
+        let label = String::from(desc.label.unwrap_or("passthrough"));
+        let handle = if !spirv.is_empty()
+            && let PassthroughCapability::InternalProbe(probe_nonce) = self.passthrough_cap
+            && TRUSTED_PASSTHROUGH_NONCE.load(Ordering::Acquire) == probe_nonce
+            && matches!(self.owner_surface, SurfaceScope::Surface(_))
+        {
             let mut raw = Vec::with_capacity(spirv.len() * 4);
             for w in spirv {
                 raw.extend_from_slice(&w.to_le_bytes());
             }
-            upload_crnv_blob(&raw)
+            if let Some(blob) = nvgpu_3d::parse_crnv(&raw) {
+                let target_sm = blob.sm;
+                let uploaded = if nvgpu_exec::is_compute_ready() {
+                    upload_crnv_blob_parsed(&blob)
+                } else {
+                    None
+                };
+                let key = UnifiedShaderKey {
+                    source_kind: ShaderSourceKind::Wgsl,
+                    source_hash: wgsl_source_hash(&label),
+                    overrides_hash: 0,
+                    entry_hash: nvgpu_3d::fnv1a64(b"main"),
+                    compiler_id: expected_compiler_id(),
+                    target_sm,
+                };
+                match with_shader_registry(|reg| {
+                    reg.mint_from_trusted_blob(
+                        ShaderPackScope::Session,
+                        self.owner_surface,
+                        TrustedShaderOrigin::InternalKernelProbe,
+                        &raw,
+                        key,
+                        uploaded,
+                    )
+                }) {
+                    Ok(Ok(h)) => Some(h),
+                    _ => {
+                        if let Some(st) = uploaded {
+                            reclaim_uploaded_stages(vec![(
+                                ShaderHandleAttribution {
+                                    scope: ShaderPackScope::Session,
+                                    owner_surface: self.owner_surface,
+                                    compiler_id: key.compiler_id,
+                                    source_kind: key.source_kind,
+                                    source_hash: key.source_hash,
+                                    overrides_hash: 0,
+                                    entry_hash: key.entry_hash,
+                                    target_sm,
+                                    pack_id: None,
+                                    origin: TrustedShaderOrigin::InternalKernelProbe,
+                                },
+                                Some(st),
+                            )]);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        let wgsl_hash = if uploaded.is_none() {
-            desc.wgsl.as_deref().map(|s| nvgpu_3d::fnv1a64(s.as_bytes()))
+        let source = if handle.is_none() {
+            desc.wgsl
+                .as_deref()
+                .map(|s| (ShaderSourceKind::Wgsl, wgsl_source_hash(s)))
         } else {
             None
         };
         DispatchShaderModule::custom(CranosShader {
-            label: String::from(desc.label.unwrap_or("passthrough")),
+            label,
             _word_count: spirv.len(),
             _is_passthrough: true,
-            wgsl_hash,
-            uploaded,
+            source,
+            handle,
         })
     }
     fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
@@ -2319,9 +2619,21 @@ impl DeviceInterface for CranosDevice {
     }
     fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
         GLOBAL_STATS.render_pipelines.fetch_add(1, Ordering::Relaxed);
-        let resolve = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| {
+        let resolve = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| -> Option<(OpaqueShaderHandle, Option<UploadedStage>)> {
             let s = m.as_custom::<CranosShader>()?;
-            s.uploaded.or_else(|| resolve_packed_stage(&s.label, s.wgsl_hash?, ep?, constants))
+            if let Some(handle) = s.handle {
+                return authorize_stage_handle(handle, self.owner_surface)
+                    .map(|stage| (handle, stage));
+            }
+            let (kind, source_hash) = s.source?;
+            resolve_packed_stage_for_surface(
+                self.owner_surface,
+                &s.label,
+                kind,
+                source_hash,
+                ep?,
+                constants,
+            )
         };
         let stage_tag = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| {
             let lbl = m.as_custom::<CranosShader>().map_or("?", |s| s.label.as_str());
@@ -2333,8 +2645,18 @@ impl DeviceInterface for CranosDevice {
             .fragment
             .as_ref()
             .map_or_else(String::new, |f| stage_tag(f.module, f.entry_point, f.compilation_options.constants));
-        let vs = resolve(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants);
-        let fs = desc.fragment.as_ref().and_then(|f| resolve(f.module, f.entry_point, f.compilation_options.constants));
+        let (vs_handle, vs) = match resolve(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants) {
+            Some((h, st)) => (Some(h), st),
+            None => (None, None),
+        };
+        let (fs_handle, fs) = match desc
+            .fragment
+            .as_ref()
+            .and_then(|f| resolve(f.module, f.entry_point, f.compilation_options.constants))
+        {
+            Some((h, st)) => (Some(h), st),
+            None => (None, None),
+        };
         let mut vertex_streams = Vec::with_capacity(desc.vertex.buffers.len());
         let mut vertex_attrs = Vec::new();
         for (slot, layout) in desc.vertex.buffers.iter().enumerate() {
@@ -2379,6 +2701,9 @@ impl DeviceInterface for CranosDevice {
             _ => BEGIN_OP_TRIANGLES,
         };
         DispatchRenderPipeline::custom(CranosRenderPipeline(Arc::new(RenderPipelineData {
+            owner_surface: self.owner_surface,
+            vs_handle,
+            fs_handle,
             vs,
             fs,
             vs_tag,
@@ -2558,17 +2883,26 @@ impl DeviceInterface for CranosDevice {
 }
 
 #[derive(Debug, Clone)]
-struct CranosAdapter(wgpu::AdapterInfo);
+struct CranosAdapter {
+    info: wgpu::AdapterInfo,
+    owner_surface: SurfaceScope,
+    passthrough_cap: PassthroughCapability,
+}
 
 impl AdapterInterface for CranosAdapter {
     fn request_device(&self, desc: &wgpu::DeviceDescriptor<'_>) -> Pin<Box<dyn RequestDeviceFuture>> {
         let dev = CranosDevice {
-            info: self.0.clone(),
+            info: self.info.clone(),
             features: desc.required_features | wgpu::Features::PASSTHROUGH_SHADERS,
+            owner_surface: self.owner_surface,
+            passthrough_cap: self.passthrough_cap,
+        };
+        let queue = CranosQueue {
+            owner_surface: self.owner_surface,
         };
         Box::pin(ready(Ok((
             DispatchDevice::custom(dev),
-            DispatchQueue::custom(CranosQueue),
+            DispatchQueue::custom(queue),
         ))))
     }
     fn is_surface_supported(&self, _: &DispatchSurface) -> bool {
@@ -2587,7 +2921,7 @@ impl AdapterInterface for CranosAdapter {
         caps
     }
     fn get_info(&self) -> wgpu::AdapterInfo {
-        self.0.clone()
+        self.info.clone()
     }
     fn get_texture_format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
         wgpu::TextureFormatFeatures {
@@ -2668,17 +3002,28 @@ impl CranosInstance {
     }
 }
 
-impl InstanceInterface for CranosInstance {
+#[derive(Debug)]
+struct CranosScopedInstance {
+    owner_surface: SurfaceScope,
+    passthrough_cap: PassthroughCapability,
+}
+
+impl InstanceInterface for CranosScopedInstance {
     fn new(_: wgpu::InstanceDescriptor) -> Self {
-        Self
+        Self {
+            owner_surface: SurfaceScope::Global,
+            passthrough_cap: PassthroughCapability::Denied,
+        }
     }
     unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
         unreachable!("CranOS uses headless offscreen/GOP targets")
     }
     fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> Pin<Box<dyn RequestAdapterFuture>> {
-        Box::pin(ready(Ok(DispatchAdapter::custom(CranosAdapter(
-            Self::detect_info(),
-        )))))
+        Box::pin(ready(Ok(DispatchAdapter::custom(CranosAdapter {
+            info: CranosInstance::detect_info(),
+            owner_surface: self.owner_surface,
+            passthrough_cap: self.passthrough_cap,
+        }))))
     }
     fn poll_all_devices(&self, _: bool) -> bool {
         true
@@ -2687,9 +3032,40 @@ impl InstanceInterface for CranosInstance {
         wgpu::WgslLanguageFeatures::empty()
     }
     fn enumerate_adapters(&self, _: wgpu::Backends) -> Pin<Box<dyn EnumerateAdapterFuture>> {
-        Box::pin(ready(vec![DispatchAdapter::custom(CranosAdapter(
-            Self::detect_info(),
-        ))]))
+        Box::pin(ready(vec![DispatchAdapter::custom(CranosAdapter {
+            info: CranosInstance::detect_info(),
+            owner_surface: self.owner_surface,
+            passthrough_cap: self.passthrough_cap,
+        })]))
+    }
+}
+
+impl InstanceInterface for CranosInstance {
+    fn new(_: wgpu::InstanceDescriptor) -> Self {
+        Self
+    }
+    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+        unreachable!("CranOS uses headless offscreen/GOP targets")
+    }
+    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> Pin<Box<dyn RequestAdapterFuture>> {
+        Box::pin(ready(Ok(DispatchAdapter::custom(CranosAdapter {
+            info: Self::detect_info(),
+            owner_surface: SurfaceScope::Global,
+            passthrough_cap: PassthroughCapability::Denied,
+        }))))
+    }
+    fn poll_all_devices(&self, _: bool) -> bool {
+        true
+    }
+    fn wgsl_language_features(&self) -> wgpu::WgslLanguageFeatures {
+        wgpu::WgslLanguageFeatures::empty()
+    }
+    fn enumerate_adapters(&self, _: wgpu::Backends) -> Pin<Box<dyn EnumerateAdapterFuture>> {
+        Box::pin(ready(vec![DispatchAdapter::custom(CranosAdapter {
+            info: Self::detect_info(),
+            owner_surface: SurfaceScope::Global,
+            passthrough_cap: PassthroughCapability::Denied,
+        })]))
     }
 }
 
@@ -2986,6 +3362,7 @@ fn describe_pass_cmds(cmds: &[PassCmd]) -> String {
 }
 
 fn execute_render_pass_0xc597(
+    device_surface: SurfaceScope,
     rt_opt: Option<&TextureInner>,
     clear_rgba: Option<[f32; 4]>,
     depth_target: Option<&TextureInner>,
@@ -3276,7 +3653,21 @@ fn execute_render_pass_0xc597(
                             continue;
                         }
                         cur_pipe = Some(p);
-                        pipeline_ready = p.vs.is_some() && (rt_opt.is_none() || p.fs.is_some());
+                        let owner_matches = p.owner_surface == device_surface;
+                        let auth_vs = if owner_matches {
+                            p.vs_handle.and_then(|h| authorize_stage_handle(h, device_surface))
+                        } else {
+                            None
+                        };
+                        let auth_fs = if owner_matches {
+                            p.fs_handle.and_then(|h| authorize_stage_handle(h, device_surface))
+                        } else {
+                            None
+                        };
+                        let live_vs = auth_vs.and_then(|opt| opt);
+                        let live_fs = auth_fs.and_then(|opt| opt);
+                        pipeline_ready = live_vs.is_some()
+                            && (rt_opt.is_none() || live_fs.is_some());
                         topology = p.topology;
                         streams = p.vertex_streams.as_slice();
                         GraphicsPipelineState {
@@ -3309,7 +3700,7 @@ fn execute_render_pass_0xc597(
                             }
                         }
                         let zero_cb = scratch.map(|s| s.gpu_va + 16 * 1024);
-                        if let Some(vs) = p.vs {
+                        if let Some(vs) = live_vs {
                             if vs.const_size > 0 {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
                             } else if let Some(zva) = zero_cb {
@@ -3317,7 +3708,7 @@ fn execute_render_pass_0xc597(
                             }
                             nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
                         }
-                        if let Some(fs) = p.fs {
+                        if let Some(fs) = live_fs {
                             if fs.const_size > 0 {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
                             } else if let Some(zva) = zero_cb {
@@ -3455,18 +3846,17 @@ pub fn run_3d_probe() -> Result<String, String> {
     const BYTES: usize = (BPR * H) as usize;
     let hw = nvgpu_exec::is_compute_ready() && vram_arbiter::can_submit_ui_gpu();
 
-    let instance = wgpu::Instance::from_custom(CranosInstance);
-    let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|e| format!("request_adapter: {e:?}"))?;
-    let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::PASSTHROUGH_SHADERS,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("request_device: {e:?}"))?;
+    let probe_surface = allocate_probe_surface_id();
+    let _surface_guard = SurfaceShaderGuard(probe_surface.get());
+    let trusted = TrustedPassthroughGuard::enter()
+        .ok_or_else(|| String::from("trusted passthrough probe already active"))?;
+    let (_instance, _adapter, device, queue) = create_gpu_context_scoped(
+        SurfaceScope::Surface(probe_surface),
+        PassthroughCapability::InternalProbe(trusted.nonce),
+    )?;
 
     let vs_words = nvgpu_3d::encode_crnv_words(0, nvgpu_3d_shaders::TRI_VS_NUM_GPRS, &nvgpu_3d_shaders::TRI_VS_HDR, nvgpu_3d_shaders::TRI_VS_CODE);
     let fs_words = nvgpu_3d::encode_crnv_words(4, nvgpu_3d_shaders::TRI_FS_NUM_GPRS, &nvgpu_3d_shaders::TRI_FS_HDR, nvgpu_3d_shaders::TRI_FS_CODE);
-    let _trusted = TrustedPassthroughGuard::enter();
     let vs_mod = unsafe {
         device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some("crnv-tri-vs"),
@@ -3481,7 +3871,7 @@ pub fn run_3d_probe() -> Result<String, String> {
             ..Default::default()
         })
     };
-    drop(_trusted);
+    drop(trusted);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("crnv-tri-pipe"),
         layout: None,
@@ -3614,7 +4004,7 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     let wh = nvgpu_3d::fnv1a64(WGSL_KEY.as_bytes());
     let pack = nvgpu_3d::encode_crnp_v2_pack(
         crate::gpu_hal::active_nvidia_sm().unwrap_or(75),
-        EXPECTED_COMPILER_ID.load(Ordering::Acquire),
+        expected_compiler_id(),
         &[
             (
                 nvgpu_3d::CrnpStageKey {
@@ -3634,15 +4024,14 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
             ),
         ],
     );
+    let probe_surface = allocate_probe_surface_id();
+    let _surface_guard = SurfaceShaderGuard(probe_surface.get());
     let (pack_id, pack_entries) =
-        register_shader_pack(ShaderPackScope::Session, &pack).map_err(String::from)?;
+        register_shader_pack_for_surface(ShaderPackScope::Session, probe_surface.get(), &pack)
+            .map_err(String::from)?;
     let hits_before = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);
 
-    let instance = wgpu::Instance::from_custom(CranosInstance);
-    let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|e| format!("request_adapter: {e:?}"))?;
-    let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        .map_err(|e| format!("request_device: {e:?}"))?;
+    let (_instance, _adapter, device, queue) = create_gpu_context_for_surface(probe_surface.get())?;
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("crnp-ssbo-inst-depth"),
@@ -3909,13 +4298,12 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
 }
 
 pub fn status_json() -> String {
-    let (pack_count, pack_entries) = SHADER_PACKS
-        .lock()
-        .ok()
-        .map(|packs| (packs.len(), packs.iter().map(|pack| pack.entry_count).sum()))
-        .unwrap_or((0, 0));
+    let ((pack_count, pack_entries), handle_count, expected_compiler) = with_shader_registry(|reg| {
+        (reg.pack_stats(), reg.handle_count(), reg.expected_compiler_id())
+    })
+    .unwrap_or(((0, 0), 0, expected_compiler_id()));
     format!(
-        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"naga_shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_count\":{},\"pack_entries\":{},\"pack_hits\":{},\"pack_misses\":{},\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
+        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"naga_shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_count\":{},\"pack_entries\":{},\"pack_hits\":{},\"pack_misses\":{},\"shader_handles\":{},\"expected_compiler_id\":\"{:#018x}\",\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
         GLOBAL_STATS.buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.vram_buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.textures.load(Ordering::Relaxed),
@@ -3928,6 +4316,8 @@ pub fn status_json() -> String {
         pack_entries,
         GLOBAL_STATS.pack_hits.load(Ordering::Relaxed),
         GLOBAL_STATS.pack_misses.load(Ordering::Relaxed),
+        handle_count,
+        expected_compiler,
         GLOBAL_STATS.dma_copies.load(Ordering::Relaxed),
         GLOBAL_STATS.cpu_copies.load(Ordering::Relaxed),
         GLOBAL_STATS.compute_dispatches.load(Ordering::Relaxed),
@@ -3972,6 +4362,8 @@ fn emit_pass_dry_run_0xc597(
         slm_size: 0,
         const_va: 0,
         const_size: 0,
+        hdr_slice: None,
+        const_slice: None,
     };
     for cmd in cmds {
         match cmd {

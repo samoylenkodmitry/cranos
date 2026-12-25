@@ -231,6 +231,7 @@ pub mod touchpad;
 pub mod trash_retention_policy;
 pub mod unix_clock;
 pub mod unsaved_files;
+pub mod url_scheme_router;
 pub mod usb_adb;
 pub mod usb_device_policy;
 pub mod usb_generic;

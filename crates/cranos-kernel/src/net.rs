@@ -2525,6 +2525,29 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/trace" {
             let body = crate::boot_trace::trace_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/budget" {
+            let profile = query_param(path, "profile");
+            let persist = query_param(path, "persist")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let (code, body) = match crate::boot_budget::budget_json(profile.as_deref(), persist) {
+                Ok(body) => ("200 OK", body),
+                Err(error) => ("400 Bad Request", serde_json::json!({"error": error}).to_string()),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/budget/compare" {
+            let profile = query_param(path, "profile");
+            let pct = query_param(path, "max_regression_pct");
+            let us = query_param(path, "max_regression_us");
+            let (code, body) = match crate::boot_budget::compare_json(
+                body_part,
+                profile.as_deref(),
+                pct.as_deref(),
+                us.as_deref(),
+            ) {
+                Ok(body) => ("200 OK", body),
+                Err(error) => ("400 Bad Request", serde_json::json!({"error": error}).to_string()),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if matches!((method, path_base),
             ("POST", "/build/toolchain/verify" | "/build/toolchain/cancel") |
             ("GET", "/build/toolchain/status"))
@@ -5460,7 +5483,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/hal\",\"/gpu/hal/status\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/vm/status\",\"/vm/virt/status\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/trace\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/hal\",\"/gpu/hal/status\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/vm/status\",\"/vm/virt/status\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/trace\",\"/boot/budget\",\"POST /boot/budget/compare\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

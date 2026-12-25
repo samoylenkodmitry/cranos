@@ -11,6 +11,7 @@ mod audio;
 mod battery;
 mod blk_channel;
 mod block;
+mod boot_budget;
 mod boot_slots;
 mod boot_trace;
 mod brightness;

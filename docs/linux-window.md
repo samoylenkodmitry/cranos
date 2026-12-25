@@ -119,7 +119,7 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
 
 ## Guest tools
 
-CranOS runs a few programs of its own in each Linux guest: the start scripts, the X11 bridge, the Wayland server, the folder service and the snapshot helper. An image holds a copy of them from its builder. The kernel holds the current ones in [one archive](../scripts/linux_app/guest_tools.py) and adds the archive to the start disk of each program guest. So an update of CranOS reaches the programs in every installed image, and each boot slot has its own tools. The image on the disk does not change.
+CranOS runs a few programs of its own in each Linux guest: the start scripts, the X11 bridge, the Wayland server, the network program, the folder service and the snapshot helper. An image holds a copy of them from its builder. The kernel holds the current ones in [one archive](../scripts/linux_app/guest_tools.py) and adds the archive to the start disk of each program guest. So an update of CranOS reaches the programs in every installed image, and each boot slot has its own tools. The image on the disk does not change.
 
 The first program of the guest [puts the tools over the copies](../scripts/linux_app/guest_tools.c) below `/mnt` before the start script runs.
 
@@ -129,6 +129,7 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 - An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - The package builder keeps its tools too. It copies them into the images that it makes.
+- The X11 bridge, the Wayland server and the network program ask the desktop for input and packets, because the desktop cannot wake them. They ask each millisecond while something happens. After two seconds without an input or a packet they ask each 16 ms, or each 4 ms while the program draws. So the first key or the first packet from outside can wait for one frame. A packet of the guest itself never waits.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The [common system](architecture.md#how-cranos-shares-linux) contains the guest tools. An update to those tools replaces one checkpoint before the first new app starts. The first click can wait for that work. The checkpoint has no dependency on the set of installed apps.
 - The common system fixes the virtual RAM map and processor count at preparation time. The checkpoint includes up to eight virtual CPUs. The first process sets its CPU affinity from the launch profile. A six-CPU game and a two-CPU calculator can inherit different CPU masks from the same checkpoint. The guest still sees the full online CPU count. The `+ram` setting cannot shrink the address map of a managed clone. Each VM allocates private pages on demand. A saved session can still resume with its previous settings.

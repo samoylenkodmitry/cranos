@@ -672,7 +672,7 @@ def day(p, record):
             if saves % 8:
                 p.vfs("write", DOCS + "/save.txt", text="x" * 50000)
             else:
-                p.page.click("save")
+                p.page.click("save", check=False)
             saves += 1
             silent += not loud()
             time.sleep(0.5)

@@ -239,3 +239,79 @@ fn a_program_without_saved_memory_loses_its_prepared_copy() {
     assert!(!index.needs_wipe(&rules(true)));
     assert!(index.needs_wipe(&rules(false)));
 }
+
+const SYSTEM: &str = "base:@other";
+const LINUX: &str = "base:@linux";
+
+/// The entries stand from the first unit on, one unit for each.
+fn index_of(names: &[(&str, bool)]) -> SnapshotStoreIndex {
+    let mut index = SnapshotStoreIndex::default();
+    for (at, (name, prepared)) in names.iter().enumerate() {
+        index.add_copy(slot(name, at as u64 + 1, 1), if *prepared { 7 } else { 0 }, *prepared);
+    }
+    index
+}
+
+#[test]
+fn a_started_system_takes_no_place_of_a_person() {
+    let kept = [("closed", false), (LINUX, false), ("fresh", true), ("later", true)];
+    let mut index = index_of(&kept);
+    // The prepared programs make place, and nothing else does.
+    let (at, removed) = index.clone().make_room_for_system(5 * UNIT, 2 * UNIT, SYSTEM).unwrap();
+    assert_eq!((at, removed), (3 * UNIT, vec!["fresh".to_string(), "later".to_string()]));
+    let before = index.clone();
+    assert_eq!(index.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM), None);
+    assert_eq!(index, before);
+
+    let (at, removed) = index.make_room_for_system(8 * UNIT, 2 * UNIT, SYSTEM).unwrap();
+    assert_eq!((at, removed), (5 * UNIT, vec![]));
+    index.add(SnapshotStoreSlot { byte_len: 2 * UNIT, offset: at, ..slot(SYSTEM, 0, 2) });
+    // A prepared program never takes the place of the system.
+    use_now(&mut index.notes, "last");
+    assert_eq!(index.clone().make_room_for_prepared(7 * UNIT, 3 * UNIT, "last", 1), None);
+    // A person needs the place. The system leaves before the memory of another program.
+    let (_, removed) = index.clone().make_room(7 * UNIT, 4 * UNIT, "mine").unwrap();
+    assert_eq!(removed, ["fresh", "later", SYSTEM]);
+    // Each Linux program needs the common Linux.
+    let (_, removed) = index.clone().make_room(7 * UNIT, 3 * UNIT, LINUX).unwrap();
+    assert_eq!(removed, ["fresh", "later"]);
+    let (_, removed) = index.clone().make_room(7 * UNIT, 5 * UNIT, LINUX).unwrap();
+    assert_eq!(removed, ["fresh", "later", SYSTEM]);
+    assert_eq!(index.clone().make_room(7 * UNIT, 6 * UNIT, LINUX), None);
+}
+
+#[test]
+fn a_refused_system_leaves_the_disk() {
+    let refused = cranos_runtime::kept_memory::Rules::unknown().without_system(SYSTEM);
+    let mut index = index_of(&[("closed", false), (LINUX, false)]);
+    // This disk never had the system, so the wipe has no reason.
+    assert!(!index.needs_wipe(&refused));
+
+    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM).unwrap();
+    // A save that ends early leaves blocks without an entry.
+    assert!(index.needs_wipe(&refused) && !index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown()));
+    index.add(slot(SYSTEM, at / UNIT, 1));
+    index = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert!(index.needs_wipe(&refused));
+    assert_eq!(index.begin_wipe(&refused).unwrap(), [SYSTEM]);
+    assert_eq!(keys(&index), ["closed", LINUX]);
+    assert_eq!(index.begin_wipe(&refused), None);
+    index = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
+    assert!(index.needs_wipe(&refused), "a power cut ended the wipe");
+    index.wiping = false;
+    assert!(!index.needs_wipe(&refused));
+}
+
+#[test]
+fn the_wipe_for_a_program_remembers_the_system() {
+    let off = cranos_runtime::kept_memory::Rules::new(vec![("closed".into(), false)]);
+    let mut index = index_of(&[("closed", false)]);
+    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM).unwrap();
+    index.add(slot(SYSTEM, at / UNIT, 1));
+    assert_eq!(index.begin_wipe(&off).unwrap(), ["closed"]);
+    index.wiping = false;
+    assert!(!index.needs_wipe(&off));
+    // A newer copy can replace this entry. Its old blocks still wait for the wipe.
+    assert!(index.remove(SYSTEM));
+    assert!(index.needs_wipe(&off.without_system(SYSTEM)));
+}

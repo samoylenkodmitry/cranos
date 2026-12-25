@@ -349,6 +349,22 @@ fn a_program_that_cannot_be_kept_after_all_runs_on() {
 }
 
 #[test]
+fn a_program_with_windows_asks_only_when_its_memory_cannot_stay() {
+    let mut desk = Desk::new(&[(1, "Editor", Way::Snapshot { kept: true })]);
+    assert_eq!(desk.begin(RESTART, Origin::Remote), [Step::Save(1)]);
+    // The guest finds the graphics card in the program, so there is no copy.
+    desk.program(1).way = ASKS;
+    assert_eq!(desk.wait(1, 0), [Step::Ask(1)]);
+    // The windows go away while the guest ends with a copy.
+    let mut desk = Desk::new(&[(1, "Editor", Way::Snapshot { kept: true })]);
+    assert_eq!(desk.begin(RESTART, Origin::Remote), [Step::Save(1)]);
+    (desk.program(1).way, desk.program(1).open) = (ASKS, false);
+    assert_eq!(desk.wait(5, 0), []);
+    desk.ends(1);
+    assert_eq!(desk.wait(1, 0), [Step::Eject]);
+}
+
+#[test]
 fn a_program_that_shows_its_first_window_after_the_request_is_saved() {
     let mut desk = Desk::new(&[(1, "Old", ASKS)]);
     desk.program(1).open = false;

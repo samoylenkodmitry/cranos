@@ -38,6 +38,7 @@
 #include "xdg-shell-server-protocol.h"
 #include "cranos_wm_v2.h"
 #include "frame_probe.h"
+#include "idle_wait.h"
 #include "desktop_mirror.h"
 #include "keyboard_event.h"
 #include "clipboard_wire.h"
@@ -336,6 +337,8 @@ struct server_state {
     struct wl_list data_devices;
     uint64_t frame_count;
     uint64_t last_activity_ns;
+    uint64_t last_commit_ns;
+    uint64_t inbox_ms;
     struct frame_probe probe;
     struct desktop_mirror mirror;
     int canvas_pending;
@@ -2603,7 +2606,7 @@ static void retry_mirror(struct server_state *srv) {
 }
 
 static void poll_open_inbox(struct server_state *srv) {
-    if (srv->hypercall && cranos_inbox_poll(cranos_vmmcall))
+    if (srv->hypercall && cranos_is_due(&srv->inbox_ms, cranos_clock_ms(), 100) && cranos_inbox_poll(cranos_vmmcall))
         srv->last_activity_ns = monotonic_ns();
 }
 
@@ -2844,10 +2847,13 @@ static int on_input_timer(void *data) {
     wl_display_flush_clients(srv->display);
     probe_flush(&srv->probe);
     uint64_t now = monotonic_ns();
-    int active = (now >= srv->last_activity_ns && (now - srv->last_activity_ns) < 250000000ULL)
-        || (srv->ready.next && !wl_list_empty(&srv->ready))
-        || srv->canvas_pending;
-    wl_event_source_timer_update(srv->input_timer, active ? 1 : 16);
+    int wait = cranos_idle_wait_ms((now - srv->last_activity_ns) / 1000000u);
+    // A program that draws all the time needs no question each millisecond. Each commit asks too.
+    if (wait > 4 && now - srv->last_commit_ns < 250000000u)
+        wait = 4;
+    if ((srv->ready.next && !wl_list_empty(&srv->ready)) || srv->canvas_pending)
+        wait = 1;
+    wl_event_source_timer_update(srv->input_timer, wait);
     return 0;
 }
 
@@ -3632,7 +3638,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     struct surface_state *s = wl_resource_get_user_data(res);
     struct server_state *srv = s->server;
-    srv->last_activity_ns = monotonic_ns();
+    srv->last_commit_ns = monotonic_ns();
     if (srv->hypercall)
         (void)drain_hypercall_input(srv);
 

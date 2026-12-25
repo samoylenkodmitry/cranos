@@ -17,7 +17,6 @@ const VENTOY_GUID_BYTES: [u8; 16] = [
     0x20, 0x20, 0x77, 0x77, 0x77, 0x2e, 0x76, 0x65, 0x6e, 0x74, 0x6f, 0x79, 0x2e, 0x6e, 0x65, 0x74,
 ];
 const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
-const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 enum IsoBacking {
@@ -72,56 +71,6 @@ impl IsoBacking {
                     block::read_bytes(*disk_idx, disk_s + delta, &mut dst[pos..pos + take])?;
                     offset += take as u64;
                     pos += take;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn read_to_phys(&self, mut offset: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
-        if len == 0 {
-            return Ok(());
-        }
-        match self {
-            Self::RawBlock { disk_idx, img_size } => {
-                if offset.saturating_add(len as u64) > *img_size {
-                    return Err("ISO raw phys read past end");
-                }
-                block::read_bytes_phys(*disk_idx, offset, dst_phys, len)
-            }
-            Self::VentoyRegions {
-                disk_idx,
-                img_size,
-                regions,
-            } => {
-                if offset.saturating_add(len as u64) > *img_size {
-                    return Err("Ventoy ISO phys read past end");
-                }
-                let mut pos = 0usize;
-                while pos < len {
-                    let (img_s, disk_s, rlen) = regions
-                        .iter()
-                        .copied()
-                        .find(|&(s, _, l)| offset >= s && offset < s.saturating_add(l))
-                        .ok_or("Ventoy ISO offset unmapped")?;
-                    let delta = offset - img_s;
-                    let take = (rlen - delta).min((len - pos) as u64) as usize;
-                    block::read_bytes_phys(
-                        *disk_idx,
-                        disk_s + delta,
-                        dst_phys + pos as u64,
-                        take,
-                    )?;
-                    offset += take as u64;
-                    pos += take;
-                }
-                Ok(())
-            }
-            Self::Exfat(f) => {
-                let dst = unsafe { core::slice::from_raw_parts_mut(dst_phys as *mut u8, len) };
-                let got = f.read_at(offset, dst)?;
-                if got < len {
-                    return Err("ISO exFAT phys read truncated");
                 }
                 Ok(())
             }
@@ -599,31 +548,6 @@ impl IsoFile {
             cursor = ext_end;
         }
         Ok(pos)
-    }
-
-    pub fn stream_to_phys(
-        &self,
-        dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
-        let vols = unsafe { &*(&raw const ISO_VOLUMES) };
-        let vol = vols.get(self.vol_idx).ok_or("ISO volume not mounted")?;
-        let mut done = 0u64;
-        let mut next_cb = STREAM_CHUNK_BYTES as u64;
-        for &(mut ext_off, mut ext_len) in &self.extents {
-            while ext_len > 0 {
-                let take = ext_len.min(STREAM_CHUNK_BYTES as u64) as usize;
-                vol.backing.read_to_phys(ext_off, dst_phys + done, take)?;
-                ext_off += take as u64;
-                ext_len -= take as u64;
-                done += take as u64;
-                if done >= next_cb || done == self.size {
-                    on_progress(done, self.size)?;
-                    next_cb = done + STREAM_CHUNK_BYTES as u64;
-                }
-            }
-        }
-        Ok(())
     }
 }
 

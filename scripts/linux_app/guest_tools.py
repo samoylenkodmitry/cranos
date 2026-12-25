@@ -26,7 +26,8 @@ HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
-STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "cranos_commands")
+STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "net",
+          "cranos_commands")
 # The commands of the start scripts that an image from an early builder lacks. launch.sh looks for a
 # command in the image first.
 COMMANDS = ("chroot", "insmod", "rm", "umount")

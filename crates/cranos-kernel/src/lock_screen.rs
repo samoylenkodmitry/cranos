@@ -28,6 +28,7 @@ use crate::sync::SpinMutex;
 use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
 
+const FOLDER: &str = "/esp/EFI/cranos";
 const KEY_PATH: &str = "/esp/EFI/cranos/LOCK.KEY";
 const COPY_PATH: &str = "/esp/EFI/cranos/LOCK.BAK";
 const ATTEMPTS_PATH: &str = "/esp/EFI/cranos/LOCKTRY.DAT";
@@ -50,6 +51,12 @@ impl Disk for Files {
 
     fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
         let file = lock::encode(key);
+        // A new stick without a file of settings has no such folder. The writes below report a failure.
+        let _ = fat32::ensure_dir(FOLDER);
+        if key.is_some() {
+            // The key without a password goes away first. After a power cut here the computer has neither.
+            crate::store_key::retire()?;
+        }
         write(KEY_PATH, &file)?;
         // The first write left the old password in the copy.
         let _ = write(COPY_PATH, &file);

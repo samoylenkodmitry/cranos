@@ -291,6 +291,16 @@ class Page:
         except AssertionError as error:
             raise AssertionError(f"{error}; the page shows {last}") from None
 
-    def click(self, name):
+    def click(self, name, check=True):
+        """Click in the page. A browser can open a bar of its own between the look and the click, and the page moves
+        down. Then the click missed, so a person clicks again at the new place."""
         state = self.wait("test page")
-        self.desktop.click(state["at"](*state["place"][name]))
+        point = state["at"](*state["place"][name])
+        self.desktop.click(point)
+        if check:
+            time.sleep(0.3)
+            state = self.look()
+            now = state["at"](*state["place"][name]) if state else point
+            if now != point:
+                print(f"    the page moved from {point} to {now}, one more click", flush=True)
+                self.desktop.click(now)

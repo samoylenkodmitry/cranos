@@ -1,7 +1,7 @@
 //! The loader and kernel must agree on every byte that authorizes an update.
 //! Checksums detect corruption. They do not authenticate the publisher.
 
-use crate::{BootInfo, digest::sha256};
+use crate::{BootInfo, board_key::BoardKey, digest::sha256};
 
 pub const MIN_IMAGE: usize = 256 * 1024;
 pub const MAX_IMAGE: usize = 128 * 1024 * 1024;
@@ -25,6 +25,7 @@ pub struct BootInfoV2 {
     pub esp_guid: [u8; 16],
     pub hibernate_location: HibernateLocation,
     pub firmware_random: FirmwareRandom,
+    pub board_key: BoardKey,
 }
 
 /// Random bytes of the firmware.

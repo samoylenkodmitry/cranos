@@ -56,7 +56,7 @@ use cranos_runtime::win_lifecycle::{
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
-use cranos_runtime::windows_container::{Next, Preparation};
+use cranos_runtime::windows_container::{GiveWay, Next, Preparation};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -84,6 +84,7 @@ use crate::svm::{
     rdmsr, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
 use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::system::Missing;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem};
 
@@ -625,6 +626,8 @@ fn cow_reject_json(r: CowReject) -> serde_json::Value {
 
 /// Returns live JSON telemetry for `GET /vm/uefi/status`.
 pub fn status_json() -> String {
+    // A guest that waits for its copy from the disk has no state of its own yet.
+    let running = is_running();
     let st = UEFI_STATUS.lock();
     let vbe = serde_json::json!({
         "enabled": st.vbe_enabled,
@@ -646,7 +649,7 @@ pub fn status_json() -> String {
         "cr4": format!("{:#x}", st.last_cr4),
     });
     let mut out = serde_json::json!({
-        "running": st.running,
+        "running": running || st.running,
         "firmware": st.firmware,
         "disk": st.disk,
         "mem_mib": st.mem_mib,
@@ -2253,14 +2256,57 @@ impl UefiDebugView<'_> {
     }
 }
 
+/// What the computer of a guest has before its start.
+struct Machine<'a> {
+    fw_path: &'a str,
+    fw_bytes: Vec<u8>,
+    disk: UefiDiskSet,
+    mem_mib: usize,
+    ram_bytes: usize,
+}
+
+impl<'a> Machine<'a> {
+    fn open(cfg: &'a UefiVmLaunchConfig) -> Result<Self, String> {
+        let fw_path = cfg
+            .firmware_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| resolve_default_firmware_path().unwrap_or(DEFAULT_FIRMWARE_PATH));
+        let fw_bytes = read_firmware_bytes(fw_path)?;
+        if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
+            return Err(format!(
+                "invalid OVMF firmware size {} B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
+                fw_bytes.len()
+            ));
+        }
+        let mut disk = UefiDiskSet::open(cfg.disk_spec.as_deref())?;
+        if cfg.role != Role::Desktop {
+            disk.add_agent_disk()?;
+        }
+        let mem_mib = cfg.mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
+        let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
+        Ok(Self { fw_path, fw_bytes, disk, mem_mib, ram_bytes })
+    }
+
+    /// The memory beside the RAM of the guest.
+    fn own_bytes(&self) -> usize {
+        let firmware = self.fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
+        firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES
+    }
+
+    /// A container shares the memory of the copy until it writes there.
+    fn one_container(&self) -> usize {
+        self.ram_bytes / 4 + self.own_bytes()
+    }
+}
+
 /// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
 ///
 /// [`spawn_background`] starts it, and [`poll`] runs it beside the desktop.
 async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let called_ns = cpu::now_nanos();
-    let firmware_path = cfg.firmware_path.as_deref();
     let disk_spec = cfg.disk_spec.as_deref();
-    let mem_mib = cfg.mem_mib;
     let max_ms = cfg.max_ms;
     let open_window = cfg.open_window;
     let title = cfg.title.as_deref();
@@ -2287,21 +2333,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
     UEFI_STORE_REQ.store(false, Ordering::Release);
 
-    let fw_path: &str = firmware_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| resolve_default_firmware_path().unwrap_or(DEFAULT_FIRMWARE_PATH));
-    let fw_bytes = read_firmware_bytes(fw_path)?;
-    if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
-        return Err(format!(
-            "invalid OVMF firmware size {} B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
-            fw_bytes.len()
-        ));
-    }
-    let mut disk = UefiDiskSet::open(disk_spec)?;
-    if cfg.role != Role::Desktop {
-        disk.add_agent_disk()?;
-    }
+    let machine = Machine::open(&cfg)?;
+    let (one_container, own) = (machine.one_container(), machine.own_bytes());
+    let Machine { fw_path, fw_bytes, mut disk, mem_mib, ram_bytes } = machine;
     let active_backing = cfg
         .backing_override
         .clone()
@@ -2321,19 +2355,22 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             .begin_overlay(overlay_container, disk.cow_cap_pages());
     }
     let _overlay_guard = TempDiskOverlayGuard(overlay_id);
-    let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
-    let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
     // The guest can use all its memory later. Then it would stand still in the middle of its work.
-    let firmware = fw_bytes.len().div_ceil(PAGE_2M as usize) * PAGE_2M as usize;
-    let own = firmware + BOCHS_FB_SIZE as usize + ROOM_FOR_DEVICES;
-    // A container shares the memory of the copy until it writes there.
-    let one_container = ram_bytes / 4 + own;
     let need = match cfg.role {
         Role::Desktop | Role::Container => ram_bytes + own,
         Role::Preparation => ram_bytes + own + one_container,
         Role::Programs => one_container,
     };
+    // [`windows_base`] loads the copy for the programs of a person.
+    let by_hand = matches!(cfg.role, Role::Desktop | Role::Container);
+    if by_hand && !stored::is_there() && !windows_base::is_loading() {
+        match stored::disk::load(cfg.clone()).await {
+            Ok(()) | Err(Missing::NoCopy) => {}
+            // The next stored guest takes the place of this copy.
+            Err(why) => kprintln!("[uefi] no stored guest from the disk: {}", why.text()),
+        }
+    }
     // The copy for this guest does not leave the RAM.
     let uses_copy = !matches!(cfg.role, Role::Desktop | Role::Preparation);
     let _copy = uses_copy.then(stored::current).flatten();
@@ -2410,6 +2447,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
     let mut preparation = Preparation::new(start_ns);
+    let mut give_way = GiveWay::default();
     let mut quiet = true;
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
@@ -3079,6 +3117,20 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 last_error = diag;
                 break;
             }
+        // A program of the person starts on the same processor, so the preparation stands still.
+        if cfg.role == Role::Preparation
+            && slice_exits == 0
+            && !crate::win_agent_host::is_waited_for()
+            && give_way.waits(cpu::now_nanos(), live_window::is_starting())
+        {
+            let stood_ns = cpu::now_nanos();
+            hlt_ctrl.on_yield();
+            cranos_runtime::checkpoint().await;
+            slice_start_ns = cpu::now_nanos();
+            slice_exits = 0;
+            preparation.stood_still(slice_start_ns.saturating_sub(stood_ns));
+            continue;
+        }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
             && exec.acpi_pm.press_power_button()
             && let Some(deliv) = exec.ioapic.pulse_irq(9)

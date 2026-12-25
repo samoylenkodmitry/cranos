@@ -796,6 +796,30 @@ impl FrozenCowLayer {
         self.pages.iter().map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
     }
 
+    /// The pages in the order of their numbers, as ranges.
+    pub fn runs(&self) -> Vec<CowRun> {
+        let mut runs: Vec<CowRun> = Vec::new();
+        for (&page, &slot) in &self.pages {
+            let dropped = slot == COW_DROPPED;
+            match runs.last_mut() {
+                Some(run) if run.dropped == dropped && run.first + u64::from(run.pages) == page && run.pages < u32::MAX => {
+                    run.pages += 1;
+                }
+                _ => runs.push(CowRun { first: page, pages: 1, dropped }),
+            }
+        }
+        runs
+    }
+
+    /// The places of the pages with memory, in the order of their numbers. See [`Self::page_at`].
+    pub fn places(&self) -> Vec<u32> {
+        self.pages.values().copied().filter(|slot| *slot != COW_DROPPED).collect()
+    }
+
+    pub fn page_at(&self, place: u32) -> &[u8; COW_PAGE_BYTES] {
+        self.slot_array(place)
+    }
+
     /// Looks up a single frozen 4 KiB page by `page_idx`.
     pub fn get_page(&self, page_idx: u64) -> Option<&[u8; COW_PAGE_BYTES]> {
         self.pages.get(&page_idx).map(|&slot| self.slot_array(slot))
@@ -841,6 +865,61 @@ impl FrozenCowLayer {
             }
         }
         true
+    }
+}
+
+/// Changed pages of a disk with following numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CowRun {
+    pub first: u64,
+    pub pages: u32,
+    /// The guest dropped these pages. They read as zeros and have no memory.
+    pub dropped: bool,
+}
+
+/// Makes a [`FrozenCowLayer`] again from its ranges and its pages.
+pub struct LayerBuilder {
+    layer: CowOverlay,
+    runs: Vec<CowRun>,
+    /// The next range and the next page in it.
+    at: (usize, u32),
+}
+
+impl LayerBuilder {
+    pub fn new(runs: Vec<CowRun>) -> Self {
+        Self { layer: CowOverlay::new_shared(), runs, at: (0, 0) }
+    }
+
+    /// So many pages must come.
+    pub fn pages(&self) -> usize {
+        self.runs.iter().filter(|run| !run.dropped).map(|run| run.pages as usize).sum()
+    }
+
+    /// Goes on to the next page with memory.
+    fn skip(&mut self) -> Option<u64> {
+        loop {
+            let run = self.runs.get(self.at.0)?;
+            if self.at.1 == run.pages {
+                self.at = (self.at.0 + 1, 0);
+                continue;
+            }
+            let page = run.first.checked_add(self.at.1.into())?;
+            self.at.1 += 1;
+            if !run.dropped {
+                return Some(page);
+            }
+            self.layer.dropped += usize::from(self.layer.pages.insert(page, COW_DROPPED).is_none());
+        }
+    }
+
+    /// Takes the next page. Returns false when the RAM is full or no page is missing.
+    pub fn add(&mut self, page: &[u8; COW_PAGE_BYTES]) -> bool {
+        self.skip().is_some_and(|number| self.layer.push_page(number, page))
+    }
+
+    /// `None`: a page is missing.
+    pub fn finish(mut self) -> Option<FrozenCowLayer> {
+        self.skip().is_none().then(|| self.layer.into_frozen())
     }
 }
 

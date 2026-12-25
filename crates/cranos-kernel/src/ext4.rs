@@ -303,6 +303,113 @@ impl Ext4Volume {
         Ok(())
     }
 
+    fn collect_extent_node(
+        &self,
+        node: &[u8],
+        total: u64,
+        out: &mut Vec<cranos_runtime::model_load::DiskExtent>,
+    ) -> Result<(), &'static str> {
+        if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
+            return Err("bad ext4 extent header");
+        }
+        let entries = le16(node, 2) as usize;
+        if entries > (node.len() - 12) / 12 {
+            return Err("truncated ext4 extent node");
+        }
+        let depth = le16(node, 6);
+        let bs = self.sb.block_size;
+        if depth == 0 {
+            for i in 0..entries {
+                let off = 12 + i * 12;
+                if off + 12 > node.len() {
+                    break;
+                }
+                let ee_block = le32(node, off) as u64;
+                let raw_len = le16(node, off + 4);
+                let is_unwritten = raw_len > 32768;
+                let ee_len = if is_unwritten { raw_len - 32768 } else { raw_len } as u64;
+                let start_hi = le16(node, off + 6) as u64;
+                let start_lo = le32(node, off + 8) as u64;
+                let phys_blk = start_lo | (start_hi << 32);
+
+                let file_off = ee_block.saturating_mul(bs);
+                if file_off >= total {
+                    break;
+                }
+                let len = ee_len.saturating_mul(bs).min(total - file_off);
+                if len == 0 {
+                    continue;
+                }
+                out.push(cranos_runtime::model_load::DiskExtent {
+                    file_off,
+                    disk_off: if is_unwritten {
+                        0
+                    } else {
+                        self.part_byte_start.saturating_add(phys_blk.saturating_mul(bs))
+                    },
+                    len,
+                    zero: is_unwritten,
+                });
+            }
+            return Ok(());
+        }
+
+        let mut child_buf = vec![0u8; bs as usize];
+        for i in 0..entries {
+            let off = 12 + i * 12;
+            if off + 12 > node.len() {
+                break;
+            }
+            let ei_block = le32(node, off) as u64;
+            if ei_block.saturating_mul(bs) >= total {
+                break;
+            }
+            let leaf_lo = le32(node, off + 4) as u64;
+            let leaf_hi = le16(node, off + 8) as u64;
+            let child_blk = leaf_lo | (leaf_hi << 32);
+            self.read_bytes(child_blk * bs, &mut child_buf)?;
+            self.collect_extent_node(&child_buf, total, out)?;
+        }
+        Ok(())
+    }
+
+    fn collect_inode_extents(
+        &self,
+        inode: &Inode,
+    ) -> Result<Vec<cranos_runtime::model_load::DiskExtent>, &'static str> {
+        let mut out = Vec::new();
+        if inode.size == 0 {
+            return Ok(out);
+        }
+        let bs = self.sb.block_size;
+        if (inode.flags & EXT4_EXTENTS_FL) == 0 {
+            let mut file_off = 0u64;
+            let mut blk_idx = 0usize;
+            while file_off < inode.size {
+                if blk_idx >= 12 {
+                    return Err("indirect non-extent ext4 blocks unsupported");
+                }
+                let phys_blk = le32(&inode.block_data, blk_idx * 4) as u64;
+                let len = bs.min(inode.size - file_off);
+                out.push(cranos_runtime::model_load::DiskExtent {
+                    file_off,
+                    disk_off: if phys_blk == 0 {
+                        0
+                    } else {
+                        self.part_byte_start.saturating_add(phys_blk.saturating_mul(bs))
+                    },
+                    len,
+                    zero: phys_blk == 0,
+                });
+                file_off += len;
+                blk_idx += 1;
+            }
+            return Ok(out);
+        }
+        self.collect_extent_node(&inode.block_data, inode.size, &mut out)?;
+        Ok(out)
+    }
+
     fn read_inode_range_phys(
         &self,
         inode: &Inode,
@@ -750,9 +857,7 @@ fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredM
     }
 }
 
-/// Discovers `.gguf` models across all mounted ext4 NVMe volumes (scanning `/cranos`,
-/// `/models`, `/`, and `/home/*/{models,Downloads,cranos}`).
-pub fn discover_models() -> Vec<DiscoveredModel> {
+fn discover_models_raw() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     let mut found = Vec::new();
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     for vol in vols {
@@ -785,10 +890,6 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             chat_models.push(m);
         }
     }
-    unsafe {
-        *(&raw mut DFLASH_DRAFTERS) = drafters;
-    }
-    let d_ref = unsafe { &*(&raw const DFLASH_DRAFTERS) };
     // Sort `/cranos/` models first, then larger models first.
     chat_models.sort_by(|a, b| {
         let a_cranos = a.path.starts_with("/cranos/");
@@ -797,6 +898,15 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             .cmp(&a_cranos)
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
     });
+    (chat_models, drafters)
+}
+
+fn commit_discovered_models(chat_models: Vec<DiscoveredModel>, drafters: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    unsafe {
+        *(&raw mut DFLASH_DRAFTERS) = drafters;
+    }
+    let d_ref = unsafe { &*(&raw const DFLASH_DRAFTERS) };
     kprintln!(
         "[ext4] Discovered {} .gguf model(s) + {} drafter(s) across {} volume(s)",
         chat_models.len(),
@@ -825,46 +935,66 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
     chat_models
 }
 
-static mut DFLASH_DRAFTERS: Vec<DiscoveredModel> = Vec::new();
-
-pub fn discovered_drafters() -> Vec<DiscoveredModel> {
-    unsafe { (*(&raw const DFLASH_DRAFTERS)).clone() }
+/// Discovers `.gguf` models across all mounted ext4 NVMe volumes (scanning `/cranos`,
+/// `/models`, `/`, and `/home/*/{models,Downloads,cranos}`).
+pub fn discover_models() -> Vec<DiscoveredModel> {
+    let (chat_models, drafters) = discover_models_raw();
+    commit_discovered_models(chat_models, drafters)
 }
 
-/// Streams a discovered `.gguf` model directly into a 2 MiB-aligned physical address
-/// via zero-copy NVMe DMA, calling `on_progress(bytes_done, total_bytes)` every 8 MiB.
-pub fn load_model_to_phys(
-    model: &DiscoveredModel,
-    dst_phys: u64,
-    on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+/// Discovers `.gguf` models cooperatively without blocking the desktop loop on NVMe reads.
+pub async fn discover_models_later() -> Vec<DiscoveredModel> {
+    let (chat_models, drafters) = crate::read_later::read_later(discover_models_raw).await;
+    commit_discovered_models(chat_models, drafters)
+}
+
+/// Physical block-device extent map for streaming a `.gguf` model asynchronously into RAM.
+pub struct ModelExtentMap {
+    pub disk_idx: usize,
+    pub total_bytes: u64,
+    pub extents: Vec<cranos_runtime::model_load::DiskExtent>,
+}
+
+/// Resolves a discovered `.gguf` model's on-disk extents (`Ext4` or `Exfat`).
+/// Returns `Ok(None)` for file-backed ISOs that stream via chunked `iso9660` reads.
+/// Safe to invoke inside `read_later::read_later`.
+pub fn collect_model_extents(model: &DiscoveredModel) -> Result<Option<ModelExtentMap>, &'static str> {
     match model.source {
+        ModelSource::Ext4 => {
+            let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+            let vol = vols.get(model.vol_idx).ok_or("invalid ext4 volume")?;
+            let inode = vol.read_inode(model.inode)?;
+            if inode.size != model.size_bytes {
+                return Err("model file size changed");
+            }
+            let extents = vol.collect_inode_extents(&inode)?;
+            Ok(Some(ModelExtentMap {
+                disk_idx: vol.disk_idx,
+                total_bytes: model.size_bytes,
+                extents,
+            }))
+        }
         ModelSource::Exfat => {
             let full = model.display_path();
             let f = crate::exfat::open_file(&full)?;
             if f.size != model.size_bytes {
                 return Err("exFAT model file size changed");
             }
-            return f.stream_to_phys(dst_phys, on_progress);
+            let (disk_idx, extents) = f.collect_extents()?;
+            Ok(Some(ModelExtentMap {
+                disk_idx,
+                total_bytes: model.size_bytes,
+                extents,
+            }))
         }
-        ModelSource::Iso => {
-            let full = model.display_path();
-            let f = crate::iso9660::open_file(&full)?;
-            if f.size() != model.size_bytes {
-                return Err("ISO model file size changed");
-            }
-            return f.stream_to_phys(dst_phys, on_progress);
-        }
-        ModelSource::Ext4 => {}
+        ModelSource::Iso => Ok(None),
     }
-    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
-    let vol = vols.get(model.vol_idx).ok_or("invalid ext4 volume")?;
-    let inode = vol.read_inode(model.inode)?;
-    if inode.size != model.size_bytes {
-        return Err("model file size changed");
-    }
-    vol.read_inode_range_phys(&inode, 0, model.size_bytes as usize, dst_phys, on_progress)?;
-    Ok(())
+}
+
+static mut DFLASH_DRAFTERS: Vec<DiscoveredModel> = Vec::new();
+
+pub fn discovered_drafters() -> Vec<DiscoveredModel> {
+    unsafe { (*(&raw const DFLASH_DRAFTERS)).clone() }
 }
 
 /// Parses optional `volN:/path` prefix or searches mounted ext4 volumes for `path`.

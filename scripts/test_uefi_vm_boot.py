@@ -26,7 +26,8 @@ def build_ext4_with_files(out_img: Path, files: dict[str, Path]) -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
             total += src.stat().st_size
-        part_mib = max(32, (total >> 20) + 24)
+        # The tables and the journal of ext4 grow with the volume.
+        part_mib = max(32, (total >> 20) * 33 // 32 + 24)
         part_img = stage / "part.ext4"
         with open(part_img, "wb") as f:
             f.truncate(part_mib << 20)

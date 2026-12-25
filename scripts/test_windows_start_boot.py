@@ -386,7 +386,7 @@ def exercise(port: int, args: argparse.Namespace, heads: Path, again: bool) -> N
 
 def panic(log: Path) -> list[str]:
     """The place in the source of CranOS and the reason, when CranOS ended by a fault."""
-    lines = log.read_text(errors="replace").splitlines()
+    lines = log.read_text(errors="replace").splitlines() if log.exists() else []
     at = next((i for i, line in enumerate(lines) if "CRANOS RUST PANIC" in line), len(lines))
     return lines[at:at + 4]
 
@@ -398,16 +398,16 @@ def run(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="cranos-windows-", dir=RAM) as folder:
         tmp = Path(folder)
         esp, data = tmp / "esp.img", tmp / "data.img"
-        build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
-        files = {"cranos_root/cranos/OVMF.fd": args.ovmf}
-        if args.power_off:
-            files["cranos_root/cranos/snapshots.img"] = store = tmp / "store.img"
-            with open(store, "wb") as file:
-                for _ in range(args.store):
-                    file.write(b"\1" * (1 << 20))
-        build_ext4_with_files(data, files)
-        (tmp / "store.img").unlink(missing_ok=True)
         try:
+            build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG)
+            files = {"cranos_root/cranos/OVMF.fd": args.ovmf}
+            if args.power_off:
+                files["cranos_root/cranos/snapshots.img"] = store = tmp / "store.img"
+                with open(store, "wb") as file:
+                    for _ in range(args.store):
+                        file.write(b"\1" * (1 << 20))
+            build_ext4_with_files(data, files)
+            (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
                 probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=4, keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp / "heads.pcap", again),

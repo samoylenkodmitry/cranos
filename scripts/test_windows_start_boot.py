@@ -263,6 +263,10 @@ def close_program(guest: Guest) -> None:
     wait_ended(guest, 120)
 
 
+def prepares(state: dict) -> bool:
+    return state["running"] and state["started_from"] == "firmware" and state["nvme_reads"] > 2000
+
+
 def wait_second(guest: Guest, seconds: int, done) -> None:
     """Waits for CranOS. It prepares Windows again without a click, and the early copy stays usable."""
     begin, told = time.monotonic(), 0.0
@@ -283,8 +287,7 @@ def with_early_click(guest: Guest, disk: int, seconds: int) -> None:
     early = click(guest, disk, seconds)["picture_s"]
     assert stored(guest)["quiet"] is False, "the first copy is not early"
     close_program(guest)
-    working = lambda state: state["running"] and state["started_from"] == "firmware" and state["nvme_reads"] > 2000
-    wait_second(guest, 120, working)
+    wait_second(guest, 120, prepares)
     again = click(guest, disk, 90)["picture_s"]
     assert stored(guest)["quiet"] is False and stored(guest)["starts"] == 2, stored(guest)
     say(f"a click in the second preparation: the program opened from the early copy after {again:.2f} s")
@@ -317,13 +320,17 @@ def with_programs(guest: Guest, disk: int, seconds: int) -> None:
         assert state["windows"] == "ready", state["windows"]
 
 
-def beside_linux(guest: Guest, port: int, seconds: int) -> None:
-    """A person opens a Linux program again and again. Nobody waits for Windows, so its preparation stands still
-    until the program has a window. The program is a temporary one, so each start is new."""
+def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
+    """After an early click CranOS prepares Windows again, and nobody waits for it. A person opens a Linux program
+    again and again in this time. The preparation stands still until the program has a window. The program is a
+    temporary one, so each start is new."""
     desktop = Desktop(CranosClient("127.0.0.1", port), None)
+    click(guest, disk, seconds)
+    close_program(guest)
+    wait_second(guest, 120, prepares)
     end = time.monotonic() + 120
-    while checkpoint(desktop) is None or guest.call("/vm/uefi/status")["windows"] != "prepares":
-        assert time.monotonic() < end, "CranOS did not prepare Linux and Windows"
+    while checkpoint(desktop) is None:
+        assert time.monotonic() < end, "CranOS did not prepare Linux"
         time.sleep(1)
 
     def open_linux() -> tuple[float, int, int]:
@@ -340,15 +347,15 @@ def beside_linux(guest: Guest, port: int, seconds: int) -> None:
         return picture / 1000, after["exits"] - before["exits"], after["nvme_reads"] - before["nvme_reads"]
 
     times, begin = [], time.monotonic()
-    while guest.call("/vm/uefi/status")["windows"] == "prepares":
+    while not stored(guest)["quiet"]:
         assert time.monotonic() - begin < seconds, "Windows was not ready"
-        if len(times) < 8:
+        if len(times) < 8 and prepares(guest.call("/vm/uefi/status")):
             times.append(open_linux())
             say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
         time.sleep(8)
     state = guest.call("/vm/uefi/status")
     say(f"Windows ready after {time.monotonic() - begin:.0f} s: windows={state['windows']} end={state['shutdown_reason']!r} copy={stored(guest)}")
-    assert state["windows"] == "ready" and stored(guest)["quiet"], state["windows"]
+    assert len(times) >= 4, "Windows was ready too early for this test"
     alone = [open_linux()[0] for _ in range(4)]
     during = sorted(one[0] for one in times)[len(times) // 2]
     say(f"first picture during the preparation {during:.2f} s, longest {max(times)[0]:.2f} s, without it {sorted(alone)[2]:.2f} s, longest {max(alone):.2f} s")
@@ -377,7 +384,7 @@ def exercise(port: int, args: argparse.Namespace, heads: Path) -> None:
     others = len(packets_of_guest(heads))
     try:
         if args.linux:
-            beside_linux(guest, port, args.seconds)
+            beside_linux(guest, port, disk, args.seconds)
         elif args.programs:
             (with_early_click if args.early else with_programs)(guest, disk, args.seconds)
         elif args.container:

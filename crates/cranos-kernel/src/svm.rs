@@ -5586,6 +5586,12 @@ pub async fn run_installed_with_handoff_mode(
     };
     let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);
     let disk_path_check = target.disk();
+    // A silent disk ends the start with its name. Programs of the other disks go on.
+    for path in [Some(disk_path_check.as_str()), target.home_dir.as_deref()].into_iter().flatten() {
+        if let Some((vol, _)) = cranos_runtime::vfs_bridge::parse_host_path(path).ok().and_then(|path| path.service_path()) {
+            crate::storage_bridge::disk_answers(&vol).await?;
+        }
+    }
     let needs_storage_image =
         !disk_path_check.is_empty() && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
     let needs_storage_rw = target.home_dir.is_some()
@@ -8000,7 +8006,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     // Demand paging backs only the used part of the memory. The guest of a stick gets a smaller cache,
     // because it holds the files of one slow disk.
     let (service, (generation, slots), mem_mib) = match guest {
-        StorageGuest::Computer => (main_service(), crate::storage_bridge::begin_service_session(), 1024usize),
+        StorageGuest::Computer => (main_service(), crate::storage_bridge::begin_service_session().await?, 1024usize),
         StorageGuest::Stick { place, number } => {
             (stick_service(place), crate::storage_bridge::begin_stick_session(place, number), STICK_GUEST_MIB)
         }

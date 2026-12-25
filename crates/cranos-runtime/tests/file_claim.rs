@@ -111,9 +111,6 @@ mod storage_bridge {
     pub static RPC: RpcMailbox = RpcMailbox::new();
     pub const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
 
-    pub fn refresh_partitions() {
-        assert!(LEASES.lock().register_partition(partition()));
-    }
     fn enqueue(generation: u64, op: u16, request: VfsMessage) -> Result<RpcTicket, i16> {
         // The kernel reads this table before each request. Its lock never ends when the caller has it.
         assert!(LEASES.try_lock().is_some(), "the caller holds the table");
@@ -210,6 +207,8 @@ fn boot() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *LEASES.lock() = Default::default();
+    // CranOS looks at the partitions after the power-on.
+    assert!(LEASES.lock().register_partition(partition()));
     *RPC_BROKER.lock() = Default::default();
     RPC.start(0);
     RPC.abort(0);
@@ -219,9 +218,6 @@ fn boot() -> MutexGuard<'static, ()> {
 
 /// The service starts and names its volumes. They are not open yet.
 fn start(protects_files: bool, rw: bool) -> (u64, Opening) {
-    if LEASES.lock().file_map(0, START).is_none() {
-        storage_bridge::refresh_partitions();
-    }
     let (generation, _) = LEASES.lock().claim_partitions_for_service(|_| true);
     RPC.start(generation);
     let volumes = vec![("vol0".into(), rw)];
@@ -485,11 +481,11 @@ fn take_from_service_claims_without_ext4_locate_and_checks_guards() {
     unmount(old_gen);
 
     // A read-only volume reports ASLEEP when Linux is asleep, or READ_ONLY otherwise.
-    LEASES.lock().linux_is_asleep = true;
+    LEASES.lock().linux = cranos_runtime::sleeping_linux::Linux::Asleep;
     let ro_gen = mount(true, false);
     assert_eq!(error(&mut from_svc()), cranos_runtime::sleeping_linux::ASLEEP);
     unmount(ro_gen);
-    LEASES.lock().linux_is_asleep = false;
+    LEASES.lock().linux = cranos_runtime::sleeping_linux::Linux::Awake;
 
     // A writable protecting service claims `/vol0/cranos/snapshots.img` without calling ext4::locate.
     let rw_gen = mount(true, true);

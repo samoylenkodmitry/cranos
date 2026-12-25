@@ -9,29 +9,33 @@
 //! multiple concurrent containers and CranOS native apps share `ext4`, `ntfs3`, `btrfs`,
 //! `xfs`, `exfat`, `vfat`, `f2fs`, and `iso9660` partitions safely without dual-mount corruption.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::last_save::Refusal;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
-use cranos_runtime::sleeping_linux::{self, ASLEEP};
+use cranos_runtime::sleeping_linux::{self, ASLEEP, Linux, OnDisk};
 use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, DirectRead, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
+    CLAIMED_WRITE, DirectRead, FsKind, FsProbe, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc, PartitionOwner,
     Restarts, StorageLeaseTable,
 };
 use cranos_runtime::unsaved_files::{self, Unsaved};
+use cranos_runtime::user_message;
 use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
-    OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
+    OP_OPEN_VOLUME, OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
     OP_TRUNCATE, OP_UNLINK, OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
     unpack_readdir_page,
 };
@@ -39,7 +43,8 @@ use cranos_runtime::windows_disk::WindowsDisk;
 
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::file_claim::Opening;
-use crate::nvme::{Job, OpenDisk};
+use crate::nvme::{self, Job, OpenDisk};
+use crate::read_later::{all, look_later};
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::save;
 
@@ -72,6 +77,8 @@ const HOME_MARK_FEATURE: &str = "home-mark-v1";
 const HOME_SUM_FEATURE: &str = "home-sum-v1";
 const REPLACE_FEATURE: &str = "replace-v1";
 const VOLUME_SYNC_FEATURE: &str = "volume-sync-v1";
+/// A service with this feature opens a volume also after its start.
+const OPEN_VOLUME_FEATURE: &str = "open-volume-v1";
 /// A service with this feature protects the files of [`crate::file_claim`].
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
@@ -86,6 +93,7 @@ pub struct Service {
     sums_homes: AtomicBool,
     can_replace: AtomicBool,
     syncs_volumes: AtomicBool,
+    opens_volumes: AtomicBool,
     stopping: AtomicBool,
     /// The service took an eject. It ends by itself when everything is saved.
     eject_received: AtomicBool,
@@ -108,6 +116,10 @@ pub struct Service {
     /// The volumes of a service that still gets the open claims. Lock this before `broker`. Lock
     /// `LEASES` after both.
     opening: SpinMutex<Option<Opening>>,
+    /// Opens the volumes of a disk that gave no answer at the start.
+    late: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// The next look for such a disk.
+    late_ns: AtomicU64,
     user_eject: SpinMutex<Option<PendingEject<crate::net::HttpClient>>>,
     last_eject: SpinMutex<Option<LastEject>>,
 }
@@ -162,10 +174,23 @@ pub(crate) fn serve_disks() {
     }
 }
 
+/// The guest has not mounted the partition yet. It does nothing else until all its mounts end, so a silent
+/// disk makes the partition [`LATE`].
+const OPENS: u8 = 0;
+/// The guest mounted the partition. Its requests wait for the disk as long as the driver does.
+const OPEN: u8 = 1;
+/// The disk gives no answer. Each request of the guest gets an error at once, so the start goes on without
+/// this partition. [`Service::open_late`] opens it when the disk answers.
+const LATE: u8 = 2;
+/// The time between two looks for a disk that answers again.
+const LATE_NS: u64 = 1_000_000_000;
+
 /// One partition of the storage guest. It has its own view of the disk, so a lost write of this
 /// partition gives an error to its next flush, also when another partition sent a flush before.
 struct Part {
     channel: ApBlkChannel,
+    /// [`OPENS`], [`OPEN`] or [`LATE`].
+    state: AtomicU8,
     disk: SpinMutex<Option<OpenDisk>>,
     /// The answer of a USB disk comes here.
     usb: SpinMutex<Option<crate::xhci::Reply>>,
@@ -184,6 +209,7 @@ impl StoragePartBlkChannel {
             parts: [const {
                 Part {
                     channel: ApBlkChannel::new(),
+                    state: AtomicU8::new(OPENS),
                     disk: SpinMutex::new(None),
                     usb: SpinMutex::new(None),
                 }
@@ -212,16 +238,44 @@ impl StoragePartBlkChannel {
     }
 
     /// The new guest reads each disk from the start. It has no view of an earlier time.
-    fn open(&self, generation: u64, slots: &[LeasedPartitionSlot]) {
+    /// `silent` has the disks without an answer.
+    fn open(&self, generation: u64, slots: &[LeasedPartitionSlot], silent: &[usize]) {
         self.generation.store(generation, Ordering::Release);
         for (index, part) in self.parts.iter().enumerate() {
             part.channel.reset();
             *part.usb.lock() = None;
-            *part.disk.lock() = slots
-                .iter()
-                .find(|slot| slot.slot == index)
-                // Another drive than NVMe has no entry.
-                .and_then(|slot| OpenDisk::new(slot.desc.disk_idx).ok());
+            let disk = slots.iter().find(|slot| slot.slot == index).map(|slot| slot.desc.disk_idx);
+            let is_silent = disk.is_some_and(|disk| silent.contains(&disk));
+            part.state.store(if is_silent { LATE } else { OPENS }, Ordering::Relaxed);
+            // Another drive than NVMe has no entry.
+            *part.disk.lock() = disk.and_then(|disk| OpenDisk::new(disk).ok());
+        }
+    }
+
+    /// The places and the disks of the partitions that wait for their disk.
+    fn late(&self) -> impl Iterator<Item = (usize, usize)> {
+        let late = self.parts.iter().enumerate().filter(|(_, part)| part.state.load(Ordering::Relaxed) == LATE);
+        late.filter_map(|(slot, part)| Some((slot, part.disk.lock().as_ref()?.index)))
+    }
+
+    /// The guest tries this partition again. Its view of the disk starts now.
+    fn open_again(&self, slot: usize) {
+        if let Some(part) = self.parts.get(slot) {
+            let mut disk = part.disk.lock();
+            *disk = disk.and_then(|disk| OpenDisk::new(disk.index).ok());
+            part.state.store(OPENS, Ordering::Relaxed);
+        }
+    }
+
+    /// The guest has not mounted a partition of this disk.
+    fn opens(&self, disk: usize) -> bool {
+        let opens = |part: &Part| part.state.load(Ordering::Relaxed) == OPENS;
+        self.parts.iter().any(|part| opens(part) && part.disk.lock().is_some_and(|of| of.index == disk))
+    }
+
+    fn opened(&self, slot: usize) {
+        if let Some(part) = self.parts.get(slot) {
+            part.state.store(OPEN, Ordering::Relaxed);
         }
     }
 
@@ -234,6 +288,15 @@ impl StoragePartBlkChannel {
             ended |= part.channel.step(|request, job| {
                 let mut disk = part.disk.lock();
                 let mut usb = part.usb.lock();
+                if part.state.load(Ordering::Relaxed) == OPENS
+                    && disk.is_some_and(|disk| nvme::is_silent(disk.index))
+                {
+                    crate::kprintln!("[storage] the disk of partition {slot} gives no answer. The service goes on without it.");
+                    part.state.store(LATE, Ordering::Relaxed);
+                }
+                if part.state.load(Ordering::Relaxed) == LATE {
+                    return Some(Err(()));
+                }
                 if let Some(request) = request {
                     *usb = None;
                     match start(generation, slot, request, *disk) {
@@ -316,6 +379,7 @@ impl Service {
             sums_homes: AtomicBool::new(false),
             can_replace: AtomicBool::new(false),
             syncs_volumes: AtomicBool::new(false),
+            opens_volumes: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -330,6 +394,8 @@ impl Service {
             broker: SpinMutex::new(StorageRpcBroker::numbered(index)),
             rpc: RpcMailbox::new(),
             opening: SpinMutex::new(None),
+            late: SpinMutex::new(None),
+            late_ns: AtomicU64::new(0),
             user_eject: SpinMutex::new(None),
             last_eject: SpinMutex::new(None),
         }
@@ -419,10 +485,51 @@ pub fn is_service_ready() -> bool {
     main_service().is_ready()
 }
 
-/// Scans all discovered NVMe and SATA AHCI partitions, probes their filesystems,
-/// and registers any newly found partitions in the single-owner [`StorageLeaseTable`].
+/// What the look at one disk found.
+struct DiskLook {
+    disk: usize,
+    parts: Vec<(crate::block::DiskPartition, FsProbe)>,
+    /// `None`: a partition gave no first page.
+    memory: Option<OnDisk>,
+    /// The first byte of each NTFS volume and what Windows left there.
+    windows: Vec<(u64, WindowsDisk)>,
+}
+
+/// Reads the partitions of a disk, their file systems and the marks of sleeping systems. `with_windows` also
+/// finds the NTFS volumes that Windows left open. The service opens them for reading.
+fn look_at(disk: usize, with_windows: bool) -> DiskLook {
+    let info = crate::block::disk_info(disk);
+    let mut parts = crate::block::disk_partitions_detailed(disk);
+    if let (Some(info), true) = (info, parts.is_empty()) {
+        // Whole-disk filesystem (e.g. raw ISO-9660 or raw ext4/exfat USB flash).
+        let byte_len = info.total_sectors.saturating_mul(info.sector_size as u64);
+        parts.push(crate::block::DiskPartition { part_num: 0, byte_start: 0, byte_len, is_esp: false });
+    }
+    let places: Vec<_> = parts.iter().map(|part| (part.byte_start, part.byte_len)).collect();
+    let memory = sleeping_linux::look(crate::boot_slots::hibernate_location(), &places, |at, bytes| {
+        crate::block::read_bytes(disk, at, bytes).is_ok()
+    });
+    let parts: Vec<_> = parts
+        .into_iter()
+        .map(|part| (part, crate::block::probe_partition(disk, part.byte_start, part.byte_len)))
+        .collect();
+    let windows = parts
+        .iter()
+        .filter(|(_, probe)| with_windows && crate::block::is_writable(disk) && probe.kind() == FsKind::Ntfs)
+        .map(|(part, _)| (part.byte_start, crate::ntfs::windows_disk(disk, part.part_num, part.byte_start)))
+        .collect();
+    DiskLook { disk, parts, memory, windows }
+}
+
+/// Looks at the disks in the computer after the power-on. A disk without an answer gives no partitions.
 /// [`crate::sticks`] does the same for USB sticks, because they come and go.
 pub fn refresh_partitions() {
+    let looks = (0..crate::block::inside_count()).map(|disk| look_at(disk, false));
+    take_looks(looks.filter(|look| !nvme::is_silent(look.disk)).collect());
+}
+
+/// Registers the new partitions in the [`StorageLeaseTable`] and keeps the rest of the looks there.
+fn take_looks(looks: Vec<DiskLook>) {
     let mut next_idx = [0usize; 9];
     let fs_slot = |fs: FsKind| -> usize {
         match fs {
@@ -439,38 +546,13 @@ pub fn refresh_partitions() {
     };
 
     let mut discovered = Vec::new();
-    for disk_idx in 0..crate::block::inside_count() {
+    for look in &looks {
+        let disk_idx = look.disk;
         let Some(info) = crate::block::disk_info(disk_idx) else {
             continue;
         };
         let writable_backing = crate::block::is_writable(disk_idx);
-        let parts = crate::block::disk_partitions_detailed(disk_idx);
-        if parts.is_empty() {
-            // Whole-disk filesystem (e.g. raw ISO-9660 or raw ext4/exfat USB flash).
-            let total_bytes = info.total_sectors.saturating_mul(info.sector_size as u64);
-            let probe = crate::block::probe_partition(disk_idx, 0, total_bytes);
-            let fs = probe.kind();
-            if fs != FsKind::Unknown {
-                let s = fs_slot(fs);
-                let num = next_idx[s];
-                next_idx[s] += 1;
-                discovered.push(PartitionDesc {
-                    vol_name: format!("{}{num}", fs.vol_prefix()),
-                    disk_idx,
-                    part_num: 0,
-                    byte_start: 0,
-                    byte_len: total_bytes,
-                    sector_size: info.sector_size,
-                    fs_kind: fs,
-                    is_esp: false,
-                    writable_backing,
-                    volume_id: probe.volume_id().to_vec(),
-                });
-            }
-            continue;
-        }
-        for p in parts {
-            let probe = crate::block::probe_partition(disk_idx, p.byte_start, p.byte_len);
+        for (p, probe) in &look.parts {
             let fs = probe.kind();
             if fs == FsKind::Unknown {
                 continue;
@@ -502,6 +584,34 @@ pub fn refresh_partitions() {
     for desc in discovered {
         let _ = guard.register_partition(desc);
     }
+    for look in looks {
+        for (vol, state) in guard.looked_at(look.disk, look.memory, &look.windows) {
+            crate::kprintln!("[storage] {vol} is {state:?}, so the service only reads there");
+        }
+    }
+}
+
+/// The name that a person knows, for example the model of a drive.
+fn disk_name(disk: usize) -> String {
+    let model = nvme::disk_info(disk).map(|info| info.model);
+    model.or_else(|| crate::block::disk_info(disk).map(|info| info.name)).unwrap_or_else(|| format!("{disk}"))
+}
+
+/// Decides if the service may write, after the looks at the disks.
+fn look_for_linux() {
+    let (is_new, linux) = {
+        let mut leases = LEASES.lock();
+        (leases.look_for_linux(crate::boot_slots::hibernate_location(), crate::block::inside_count()), leases.linux)
+    };
+    let text = match linux {
+        Linux::Awake => return,
+        Linux::Asleep => String::from(ASLEEP),
+        Linux::Unknown(disk) => sleeping_linux::unknown(&disk_name(disk)),
+    };
+    if is_new {
+        crate::kprintln!("[storage] {text}");
+        crate::zygote_bridge::set_notice(text);
+    }
 }
 
 /// Reserves a legacy `CRANVOL1` byte range against `StorageLeaseTable` so dual-mount cannot occur.
@@ -514,68 +624,51 @@ pub fn release_legacy_range(disk_idx: usize, byte_start: u64, byte_len: u64) {
     LEASES.lock().release_legacy_range(disk_idx, byte_start, byte_len);
 }
 
-fn find_sleeping_linux() -> bool {
-    let mut partitions = Vec::new();
-    for disk in 0..crate::block::inside_count() {
-        let found = crate::block::disk_partitions(disk);
-        if let (Some(info), true) = (crate::block::disk_info(disk), found.is_empty()) {
-            partitions.push((disk, 0, info.total_sectors.saturating_mul(info.sector_size as u64)));
-        }
-        partitions.extend(found.into_iter().map(|(_, start, len)| (disk, start, len)));
-    }
-    sleeping_linux::is_asleep(crate::boot_slots::hibernate_location(), &partitions, |disk, at, bytes| {
-        crate::block::read_bytes(disk, at, bytes).is_ok()
-    })
-}
-
 /// Leases the partitions of the open stick at this place for its service.
 pub(crate) fn begin_stick_session(place: usize, number: usize) -> (u64, Vec<LeasedPartitionSlot>) {
     let disk = crate::block::usb_disk(number);
     let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index == disk);
-    stick_service(place).begin(generation, &slots);
+    stick_service(place).begin(generation, &slots, &[]);
     (generation, slots)
 }
 
-/// Finds the NTFS volumes that Windows left open, before the service mounts them. The service opens
-/// them for reading.
-fn look_at_windows() {
-    let parts = LEASES.lock().snapshot();
-    let found: Vec<_> = parts
-        .into_iter()
-        .filter(|(part, _)| part.fs_kind == FsKind::Ntfs && part.writable_backing)
-        .map(|(part, _)| (part.vol_name, crate::ntfs::windows_disk(part.disk_idx, part.part_num, part.byte_start)))
-        .collect();
-    let mut leases = LEASES.lock();
-    if leases.windows != found {
-        for (vol, state) in found.iter().filter(|(_, state)| *state != WindowsDisk::Closed) {
-            crate::kprintln!("[storage] {vol} is {state:?}, so the service only reads there");
-        }
-        leases.windows = found;
+/// Looks at the disks for a new start of the service and leases their partitions to it. The desktop goes on.
+/// The guest gets no partition of a silent disk to mount.
+pub(crate) async fn begin_service_session() -> Result<(u64, Vec<LeasedPartitionSlot>), String> {
+    let disks = 0..crate::block::inside_count();
+    let looks = all(disks.map(look_or_silence)).await;
+    // The person can restart the computer during the looks.
+    crate::session_end::may_use_disks()?;
+    let silent: Vec<usize> = looks.iter().enumerate().filter(|(_, look)| look.is_none()).map(|(disk, _)| disk).collect();
+    take_looks(looks.into_iter().flatten().collect());
+    for &disk in &silent {
+        LEASES.lock().note_silence(disk);
+        let text = user_message::silent_disk(&disk_name(disk));
+        crate::kprintln!("[storage] {text}");
+        crate::zygote_bridge::set_notice(text);
     }
-}
-
-/// Acquires exclusive single-owner partition leases for a new `storage-service` launch.
-pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
-    refresh_partitions();
-    let asleep = find_sleeping_linux();
-    let known = core::mem::replace(&mut LEASES.lock().linux_is_asleep, asleep);
-    if asleep && !known {
-        crate::kprintln!("[storage] {ASLEEP}");
-        crate::zygote_bridge::set_notice(String::from(ASLEEP));
-    }
-    look_at_windows();
+    look_for_linux();
     let (generation, slots) = LEASES.lock().claim_partitions_for_service(|index| index < crate::block::inside_count());
-    main_service().begin(generation, &slots);
-    (generation, slots)
+    main_service().begin(generation, &slots, &silent);
+    Ok((generation, slots))
+}
+
+/// Returns nothing for a disk that gives no answer.
+async fn look_or_silence(disk: usize) -> Option<DiskLook> {
+    if nvme::is_silent(disk) {
+        return None;
+    }
+    let look = look_later(|| look_at(disk, true)).await;
+    (!nvme::is_silent(disk)).then_some(look)
 }
 
 impl Service {
-    fn begin(&self, generation: u64, slots: &[LeasedPartitionSlot]) {
+    fn begin(&self, generation: u64, slots: &[LeasedPartitionSlot], silent: &[usize]) {
         self.ready.store(false, Ordering::Release);
         self.stopping.store(false, Ordering::Release);
         self.eject_received.store(false, Ordering::Release);
         self.slow.store(false, Ordering::Release);
-        self.disks.open(generation, slots);
+        self.disks.open(generation, slots, silent);
         self.rpc.start(generation);
         self.generation.store(generation, Ordering::Release);
         UI_CHANGED.store(true, Ordering::Release);
@@ -746,9 +839,9 @@ pub fn volume_id(vol_name: &str) -> Vec<u8> {
     parts.into_iter().find(|(part, _)| part.vol_name == vol_name).map(|(part, _)| part.volume_id).unwrap_or_default()
 }
 
-/// Returns `true` when the latest scan detected a hibernated Linux system on disk.
-pub fn linux_is_asleep() -> bool {
-    LEASES.lock().linux_is_asleep
+/// Why nobody may write to a disk: a Linux sleeps there, or nobody can know.
+pub fn closed_by_linux() -> Option<&'static str> {
+    LEASES.lock().linux.closes()
 }
 
 /// Returns the registered partition descriptor and current [`cranos_runtime::storage_service::FileMap`]
@@ -756,18 +849,38 @@ pub fn linux_is_asleep() -> bool {
 pub fn vol_file_map(
     vol_name: &str,
 ) -> Option<(PartitionDesc, cranos_runtime::storage_service::FileMap)> {
-    let find = || LEASES.lock().file_map_by_vol(vol_name);
-    find().or_else(|| {
-        refresh_partitions();
-        find()
-    })
+    LEASES.lock().file_map_by_vol(vol_name)
+}
+
+/// Why a file of this volume cannot open now, when its disk gives no answer.
+pub fn why_silent(vol_name: &str) -> Option<String> {
+    let (part, _) = vol_file_map(vol_name)?;
+    let silent = nvme::is_silent(part.disk_idx) || main_service().opens_late(part.disk_idx);
+    silent.then(|| user_message::silent_disk(&disk_name(part.disk_idx)))
+}
+
+/// Waits for a short time until the disk of this volume answers and the service opened the volume.
+pub async fn disk_answers(vol_name: &str) -> Result<(), String> {
+    let limit = crate::cpu::now_nanos().saturating_add(nvme::RECOVERY_WAIT);
+    while let Some(why) = why_silent(vol_name) {
+        if crate::cpu::now_nanos() >= limit {
+            return Err(why);
+        }
+        cranos_runtime::checkpoint().await;
+    }
+    Ok(())
 }
 
 /// Says why the service cannot write to this volume.
 pub fn why_read_only(vol: &str) -> String {
+    if let Some(why) = why_silent(vol) {
+        return why;
+    }
     let leases = LEASES.lock();
-    if leases.linux_is_asleep {
-        return String::from(ASLEEP);
+    match leases.linux {
+        Linux::Awake => {}
+        Linux::Asleep => return String::from(ASLEEP),
+        Linux::Unknown(disk) => return sleeping_linux::unknown(&disk_name(disk)),
     }
     if sticks::is_stick(vol) {
         return String::from("CranOS only reads USB sticks.");
@@ -880,13 +993,96 @@ impl Service {
         self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
         self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
         self.syncs_volumes.store(text.lines().any(|line| line.trim() == VOLUME_SYNC_FEATURE), Ordering::Release);
+        self.opens_volumes.store(text.lines().any(|line| line.trim() == OPEN_VOLUME_FEATURE), Ordering::Release);
         let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
+        self.mounted(generation, protects, volumes);
+        confirmed
+    }
+
+    /// The guest mounted these volumes. They open after its answers to the open claims.
+    fn mounted(&self, generation: u64, protects: bool, volumes: Vec<(String, bool)>) {
         let mut opening = self.opening.lock();
         let now = crate::cpu::now_nanos();
         *opening = Some(Opening::new(&mut self.broker.lock(), generation, protects, volumes, now));
         drop(opening);
         self.open_volumes();
-        confirmed
+    }
+
+    /// The volume waits for its disk, or the guest opens it now after the disk answered.
+    fn opens_late(&self, disk: usize) -> bool {
+        // The work itself holds the lock while it runs.
+        let works = || self.late.try_lock().is_none_or(|late| late.is_some());
+        self.disks.late().any(|(_, late)| late == disk) || self.disks.opens(disk) && self.is_ready() && works()
+    }
+
+    /// Starts [`Self::open_late`] when a disk answers again. The desktop loop calls this.
+    fn poll_late(&'static self) {
+        let mut late = self.late.lock();
+        if let Some(work) = late.as_mut() {
+            if nvme::poll_for(work, 0).is_ready() {
+                *late = None;
+            }
+            return;
+        }
+        let now = crate::cpu::now_nanos();
+        if !self.is_ready() || self.is_stopping() || self.is_ejecting() || self.eject_received()
+            || now < self.late_ns.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        self.late_ns.store(now + LATE_NS, Ordering::Relaxed);
+        // An older STORAGE.CPO mounts nothing after its start.
+        if !self.opens_volumes.load(Ordering::Acquire) {
+            return;
+        }
+        let answers = self.disks.late().find(|&(_, disk)| !nvme::is_silent(disk));
+        if let Some((_, disk)) = answers {
+            *late = Some(Box::pin(self.open_late(self.generation(), disk)));
+        }
+    }
+
+    /// Opens the volumes of a disk that gave no answer at the start of the service. A disk that is silent
+    /// again changes nothing.
+    async fn open_late(&'static self, generation: u64, disk: usize) {
+        let Some(look) = look_or_silence(disk).await else { return };
+        if self.generation() != generation {
+            return;
+        }
+        take_looks(vec![look]);
+        look_for_linux();
+        let slots: Vec<usize> = self.disks.late().filter(|(_, of)| *of == disk).map(|(slot, _)| slot).collect();
+        for slot in slots {
+            let Some((vol, serial)) = LEASES.lock().open_late(generation, slot) else { continue };
+            self.disks.open_again(slot);
+            let payload = serial.into_bytes();
+            let request = VfsMessage { status: STATUS_OK, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload };
+            let deadline = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+            let reply = match self.enqueue(generation, OP_OPEN_VOLUME, request, deadline) {
+                Ok(ticket) => wait_for_rpc_async(ticket).await,
+                Err(status) => Err(status),
+            };
+            match reply {
+                Ok(reply) if reply.status == STATUS_OK => {
+                    let protects = LEASES.lock().protects_files(generation);
+                    self.mounted(generation, protects, vec![(vol.clone(), reply.aux0 != 0)]);
+                }
+                Ok(VfsMessage { status, .. }) | Err(status) => {
+                    crate::kprintln!("[storage] the service did not open {vol}: status {status}");
+                    continue;
+                }
+            }
+            while self.opening.lock().is_some() {
+                if self.generation() != generation {
+                    return;
+                }
+                self.pump();
+                cranos_runtime::checkpoint().await;
+            }
+            crate::kprintln!("[storage] {vol} is open, its disk answers again");
+        }
+        // The launcher can show the programs of this disk.
+        crate::disk_look::start();
+        crate::program_icons::retry();
     }
 
     /// Opens the volumes of a new service after its answers to the open claims.
@@ -896,6 +1092,9 @@ impl Service {
             && let Some(new) = opening.take()
         {
             new.finish();
+            for slot in LEASES.lock().mounted_slots(self.generation()) {
+                self.disks.opened(slot);
+            }
             self.ready.store(true, Ordering::Release);
             UI_CHANGED.store(true, Ordering::Release);
             crate::smp::wake_bsp();
@@ -1418,6 +1617,7 @@ impl Service {
 /// Starts the service again after a crash. The desktop loop calls this.
 pub fn poll_restart() {
     main_service().poll_restart();
+    main_service().poll_late();
 }
 
 /// Starts the last eject. [`poll_last_eject`] tells how it goes.

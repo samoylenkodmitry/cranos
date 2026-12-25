@@ -1,8 +1,17 @@
 //! Finds a Linux system that sleeps on a disk (hibernation). The memory of such a system holds its
 //! open file systems. A change on the disk would destroy them after the system wakes up.
+use alloc::format;
+use alloc::string::String;
 
 /// The person reads this text.
 pub const ASLEEP: &str = "Linux is asleep on this disk. Start it and shut it down, then CranOS can write here.";
+
+const NO_LOOK: &str = "A disk gave no answer yet, and a Linux can sleep there. CranOS only reads the disks.";
+
+/// The same for a disk that never answered. `disk` is its name.
+pub fn unknown(disk: &str) -> String {
+    format!("The disk {disk} gave no answer yet, and a Linux can sleep there. CranOS only reads the disks. When the disk answers, eject the disks and try again.")
+}
 
 const PAGE: usize = 4096;
 
@@ -51,33 +60,84 @@ fn uuid(first: &[u8; PAGE], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Opt
     first[at..at + 16].try_into().ok()
 }
 
-/// Looks at each partition: its disk, its first byte and its length. `variable` is the text of
-/// `HibernateLocation`. An unknown answer counts as a sleeping system.
-pub fn is_asleep(
+/// What the look at one disk found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnDisk {
+    /// A swap space here holds the memory of a system, or nobody can see whether it does.
+    is_asleep: bool,
+    /// The place of the variable is here, and it holds no memory.
+    is_old: bool,
+}
+
+/// Looks at each partition of one disk: its first byte and its length. `variable` is the text of
+/// `HibernateLocation`. Returns nothing when the disk does not give the first page of a partition.
+pub fn look(
     variable: Option<&str>,
-    partitions: &[(usize, u64, u64)],
-    mut read: impl FnMut(usize, u64, &mut [u8]) -> bool,
-) -> bool {
+    partitions: &[(u64, u64)],
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<OnDisk> {
     let location = variable.and_then(Location::parse);
-    // The variable can stay after a normal start of Linux. Then its place holds no memory.
-    let mut is_old = false;
-    for &(disk, start, len) in partitions.iter().filter(|part| part.2 >= PAGE as u64) {
+    let mut found = OnDisk { is_asleep: false, is_old: false };
+    for &(start, len) in partitions.iter().filter(|part| part.1 >= PAGE as u64) {
         let mut inside = |at: u64, bytes: &mut [u8]| {
-            at.checked_add(bytes.len() as u64).is_some_and(|end| end <= len) && read(disk, start + at, bytes)
+            at.checked_add(bytes.len() as u64).is_some_and(|end| end <= len) && read(start + at, bytes)
         };
         let mut page = [0; PAGE];
-        if !inside(0, &mut page) || holds_memory(&page) {
-            return true;
+        if !inside(0, &mut page) {
+            return None;
         }
+        found.is_asleep |= holds_memory(&page);
         if let Some(location) = &location
             && uuid(&page, &mut inside) == Some(location.uuid)
         {
             let at = location.page.checked_mul(PAGE as u64);
-            if !at.is_some_and(|at| inside(at, &mut page)) || holds_memory(&page) {
-                return true;
-            }
-            is_old = true;
+            let holds = !at.is_some_and(|at| inside(at, &mut page)) || holds_memory(&page);
+            found.is_asleep |= holds;
+            // The variable can stay after a normal start of Linux. Then its place holds no memory.
+            found.is_old |= !holds;
         }
     }
-    variable.is_some() && !is_old
+    Some(found)
+}
+
+/// What CranOS knows about a sleeping Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Linux {
+    #[default]
+    Awake,
+    Asleep,
+    /// The disk with this number never answered since the power-on. The memory of a sleeping system can be
+    /// there and its files on another disk, so nobody may write to any disk.
+    Unknown(usize),
+}
+
+impl Linux {
+    /// `disks` has the last look at each disk. No system falls asleep while CranOS runs, so a look counts
+    /// until the next start of CranOS.
+    pub fn new(variable: Option<&str>, disks: &[Option<OnDisk>]) -> Self {
+        let known = || disks.iter().flatten();
+        if known().any(|disk| disk.is_asleep) {
+            Self::Asleep
+        } else if let Some(disk) = disks.iter().position(Option::is_none) {
+            Self::Unknown(disk)
+        } else if variable.is_some() && !known().any(|disk| disk.is_old) {
+            Self::Asleep
+        } else {
+            Self::Awake
+        }
+    }
+
+    /// Nobody may write to a disk.
+    pub fn may_sleep(self) -> bool {
+        self != Self::Awake
+    }
+
+    /// Why nobody may write to a disk, without the name of a disk.
+    pub fn closes(self) -> Option<&'static str> {
+        match self {
+            Self::Awake => None,
+            Self::Asleep => Some(ASLEEP),
+            Self::Unknown(_) => Some(NO_LOOK),
+        }
+    }
 }

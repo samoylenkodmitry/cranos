@@ -1151,6 +1151,9 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    ConfigStatus {
+        conn_idx: usize,
+    },
     SystemConfig {
         conn_idx: usize,
         payload: String,
@@ -4913,8 +4916,8 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/config" {
-            let body = format!("{}\n", crate::system_config::status_json());
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::ConfigStatus { conn_idx });
         } else if method == "GET" && path_base == "/time" {
             let body = format!("{}\n", crate::local_time::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

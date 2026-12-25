@@ -269,7 +269,9 @@ impl GuestDiskFile {
                 }
                 "storage_mounting" | "unmounting" => {
                     if storage_uncertain.is_none() {
-                        storage_uncertain = Some(alloc::format!("volume '{}' is {}", p.vol, p.owner));
+                        let why = crate::storage_bridge::why_silent(&p.vol);
+                        storage_uncertain =
+                            Some(why.unwrap_or_else(|| alloc::format!("volume '{}' is {}", p.vol, p.owner)));
                     }
                 }
                 _ => {

@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
+use crate::sleeping_linux::{Linux, OnDisk};
 use crate::unsaved_files::{Time, Unsaved};
 use crate::windows_disk::WindowsDisk;
 
@@ -417,8 +418,10 @@ pub struct StorageLeaseTable {
     last_generation: u64,
     /// The starts of the service that refuse requests for claimed files.
     protectors: Vec<u64>,
-    /// No partition may change now. See [`crate::sleeping_linux`].
-    pub linux_is_asleep: bool,
+    /// A sleeping Linux closes all partitions for changes.
+    pub linux: Linux,
+    /// The last look at each disk for a sleeping Linux.
+    memory: Vec<Option<OnDisk>>,
     /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
     pub windows: Vec<(String, WindowsDisk)>,
 }
@@ -432,7 +435,8 @@ impl StorageLeaseTable {
             last_file: 0,
             last_generation: 0,
             protectors: Vec::new(),
-            linux_is_asleep: false,
+            linux: Linux::Awake,
+            memory: Vec::new(),
             windows: Vec::new(),
         }
     }
@@ -441,6 +445,81 @@ impl StorageLeaseTable {
     pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
         let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
         self.windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, name == vol))
+    }
+
+    /// Keeps what a look at a disk found: the memory of a sleeping Linux and the state of each NTFS volume by
+    /// its first byte. Returns the volumes that Windows did not close.
+    pub fn looked_at(
+        &mut self,
+        disk: usize,
+        memory: Option<OnDisk>,
+        windows: &[(u64, WindowsDisk)],
+    ) -> Vec<(String, WindowsDisk)> {
+        if self.memory.len() <= disk {
+            self.memory.resize(disk + 1, None);
+        }
+        // A look without an answer keeps the look before.
+        self.memory[disk] = memory.or(self.memory[disk]);
+        let mut open = Vec::new();
+        for &(start, state) in windows {
+            let Some(entry) = self.entries.iter().find(|e| e.desc.disk_idx == disk && e.desc.byte_start == start)
+            else {
+                continue;
+            };
+            let vol = &entry.desc.vol_name;
+            let known = self.windows.iter().position(|(name, _)| name == vol);
+            if known.map(|at| self.windows[at].1) != Some(state) && state != WindowsDisk::Closed {
+                open.push((vol.clone(), state));
+            }
+            match known {
+                Some(at) => self.windows[at].1 = state,
+                None => self.windows.push((vol.clone(), state)),
+            }
+        }
+        open
+    }
+
+    /// Decides if a Linux can sleep on one of the first `disks` disks. Returns true when this is new.
+    pub fn look_for_linux(&mut self, variable: Option<&str>, disks: usize) -> bool {
+        self.memory.resize(self.memory.len().max(disks), None);
+        let linux = Linux::new(variable, &self.memory[..disks]);
+        core::mem::replace(&mut self.linux, linux) != linux
+    }
+
+    /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
+    /// unknown.
+    pub fn note_silence(&mut self, disk: usize) {
+        for entry in self.entries.iter().filter(|e| e.desc.disk_idx == disk && e.desc.fs_kind == FsKind::Ntfs) {
+            let vol = &entry.desc.vol_name;
+            if !self.windows.iter().any(|(name, _)| name == vol) {
+                self.windows.push((vol.clone(), WindowsDisk::Unknown));
+            }
+        }
+    }
+
+    /// The disk of this place of the service answers again. Returns the name of the volume and the new serial
+    /// text for the service. The volume never gets more rights than at the start.
+    pub fn open_late(&mut self, generation: u64, slot: usize) -> Option<(String, String)> {
+        let at = self.entries.iter().position(|e| e.service_slot == Some(slot))?;
+        let may_write = !self.linux.may_sleep() && self.closed_by_windows(&self.entries[at].desc.vol_name).is_none();
+        let claimed = self.files.iter().any(|file| self.entries[at].desc.holds(file));
+        let entry = &mut self.entries[at];
+        let PartitionOwner::StorageService { generation: owner, rw, mounted: false } = &mut entry.owner else {
+            return None;
+        };
+        if *owner != generation {
+            return None;
+        }
+        *rw &= may_write;
+        Some((entry.desc.vol_name.clone(), entry.desc.virtio_serial(slot, *rw, claimed)))
+    }
+
+    /// The place of each volume that this start of the service mounted.
+    pub fn mounted_slots(&self, generation: u64) -> Vec<usize> {
+        let mounted = |entry: &&PartitionEntry| {
+            matches!(entry.owner, PartitionOwner::StorageService { generation: owner, mounted: true, .. } if owner == generation)
+        };
+        self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -693,7 +772,7 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux_is_asleep && !by_windows;
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.linux.may_sleep() && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);

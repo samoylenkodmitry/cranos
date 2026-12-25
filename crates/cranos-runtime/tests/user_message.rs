@@ -491,3 +491,19 @@ fn a_windows_that_is_not_ready_names_the_program_and_the_reason() {
         assert!(text.ends_with('.'), "the text is too long: {text:?}");
     }
 }
+
+#[test]
+fn a_program_names_the_disk_that_gives_no_answer() {
+    use cranos_runtime::{sleeping_linux, user_message::silent_disk};
+    for disk in ["Samsung SSD 990 PRO 2TB", "nvme1", "A very long name of a disk that nobody can read at once"] {
+        let name = disk.split_at(disk.len().min(20)).0;
+        for raw in [silent_disk(disk), format!("error: {}", silent_disk(disk)), sleeping_linux::unknown(disk)] {
+            let said = app_launch_failure("A program with quite a long name", &raw);
+            assert_clean_toast(&said);
+            assert!(said.contains("gives no answer") && said.contains(name), "{said}");
+        }
+    }
+    let said = app_launch_failure("Notes", sleeping_linux::ASLEEP);
+    assert_clean_toast(&said);
+    assert_eq!(said, "Notes cannot start: Linux is asleep on the disk. Start Linux and shut it down.");
+}

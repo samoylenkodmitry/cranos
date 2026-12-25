@@ -16,6 +16,7 @@ pub const MAX_TOAST_CHARS: usize = 115;
 
 const MAX_LABEL_CHARS: usize = 28;
 const MAX_FILE_CHARS: usize = 36;
+const MAX_DISK_CHARS: usize = 26;
 
 /// Formats a plain-language launch or runtime failure notice for `app_label` from a raw internal
 /// `reason` string (which may begin with `"error: "` and contain multiple lines or internal paths).
@@ -32,6 +33,14 @@ pub fn app_launch_failure(app_label: &str, raw_reason: &str) -> String {
 
     let msg = if stripped.starts_with(MEMORY_NEED) {
         format!("{name} cannot start: {stripped}. Close another program.")
+    } else if let Some(disk) = between(stripped, "The disk ", " gives no answer") {
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "with its files");
+        format!("{name} cannot start: the disk {disk} gives no answer. Try again later.")
+    } else if let Some(disk) = between(stripped, "The disk ", " gave no answer yet") {
+        let disk = sanitize_short(disk, MAX_DISK_CHARS, "");
+        format!("{name} cannot start: CranOS only reads the disks, because {disk} gives no answer.")
+    } else if stripped.starts_with(crate::sleeping_linux::ASLEEP) {
+        format!("{name} cannot start: Linux is asleep on the disk. Start Linux and shut it down.")
     } else if lower.contains("restarts or shuts down") {
         format!("{name} cannot start: the computer restarts or shuts down. Cancel this first.")
     } else if lower.contains("windows was not shut down") {
@@ -372,6 +381,15 @@ fn parse_exit_status(lower: &str) -> Option<u32> {
         rest = after;
     }
     None
+}
+
+/// Why a program of a disk cannot start. `disk` is the name of the disk.
+pub fn silent_disk(disk: &str) -> String {
+    format!("The disk {disk} gives no answer. Its volumes open as soon as it answers.")
+}
+
+fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
+    Some(text.split_once(before)?.1.split_once(after)?.0)
 }
 
 fn sanitize_short(raw: &str, max_chars: usize, fallback: &str) -> String {

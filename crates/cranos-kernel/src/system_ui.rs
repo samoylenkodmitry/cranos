@@ -693,8 +693,8 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
             "The prepared Windows lies on the disk and is encrypted. This computer holds the key, so a person with this \
              computer can open it. Your files and the saved memory of other programs are not encrypted."
         } else {
-            "This computer cannot keep a key, so the prepared Windows does not go to the disk. CranOS prepares it again after each \
-             start of the computer."
+            "CranOS has no key from this computer, so the prepared Windows does not go to the disk. CranOS prepares it again after \
+             the next start of the computer."
         });
     }
     if let Some((container, usage)) = crate::svm_uefi::active_temp_disk_usage()

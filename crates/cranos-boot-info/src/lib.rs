@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod bad_memory;
+pub mod board_key;
 pub mod digest;
 pub mod pci;
 pub mod slots;

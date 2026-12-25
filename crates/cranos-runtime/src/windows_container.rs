@@ -85,6 +85,14 @@ impl Preparation {
         Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), worked_ns: now_ns, quiet_looks: 0 }
     }
 
+    /// Windows stood still for this time, so it could not work.
+    pub fn stood_still(&mut self, passed_ns: u64) {
+        self.begin_ns += passed_ns;
+        self.last.0 += passed_ns;
+        self.worked_ns += passed_ns;
+        self.ready_ns = self.ready_ns.map(|since| since + passed_ns);
+    }
+
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
     /// time, 0 before the first question. `wanted`: a program waits for the copy.
     pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, requests: u64, halts: u64) -> Next {
@@ -119,6 +127,26 @@ impl Preparation {
             return Next::Store { quiet: true };
         }
         Next::Wait
+    }
+}
+
+/// Lets the start of a program go before the preparation of Windows. Both use the processor of the desktop.
+#[derive(Default)]
+pub struct GiveWay {
+    since_ns: Option<u64>,
+}
+
+impl GiveWay {
+    /// A program can show its first window late or never.
+    pub const LONGEST_NS: u64 = 30_000_000_000;
+
+    /// Returns true while Windows stands still. `starts`: a program of the person has no window yet.
+    pub fn waits(&mut self, now_ns: u64, starts: bool) -> bool {
+        if !starts {
+            self.since_ns = None;
+            return false;
+        }
+        now_ns - *self.since_ns.get_or_insert(now_ns) < Self::LONGEST_NS
     }
 }
 
@@ -392,6 +420,38 @@ mod tests {
         assert_eq!(answers(&[(300, true, 0, 0)]).0, Next::Wait);
         assert_eq!(answers(&[(300, false, 0, 64)]).0, Next::Wait);
         assert_eq!(answers(&[(300, false, 2, 0)]).0, Next::Wait);
+    }
+
+    #[test]
+    fn a_program_that_starts_goes_first_for_a_limited_time() {
+        let mut give_way = GiveWay::default();
+        assert!(!give_way.waits(SECOND, false));
+        assert!(give_way.waits(2 * SECOND, true));
+        assert!(give_way.waits(31 * SECOND, true));
+        // This program never shows a window.
+        assert!(!give_way.waits(32 * SECOND, true));
+        assert!(!give_way.waits(90 * SECOND, true));
+        // The next program goes first again.
+        assert!(!give_way.waits(91 * SECOND, false));
+        assert!(give_way.waits(92 * SECOND, true));
+    }
+
+    #[test]
+    fn the_time_without_work_counts_for_no_limit() {
+        // Windows stands still between two looks for longer than each limit.
+        let pause = 2 * Preparation::LONGEST_START_NS;
+        for ready in [false, true] {
+            let mut preparation = Preparation::new(0);
+            assert_eq!(preparation.look(10 * SECOND, ready, 0, false, 900, 0), Next::Wait);
+            preparation.stood_still(pause);
+            assert_eq!(preparation.look(pause + 11 * SECOND, ready, 0, false, 900, 0), Next::Wait);
+        }
+        // The clock service asks again after the pause, so its old question does not count.
+        let mut preparation = Preparation::new(0);
+        assert_eq!(preparation.look(60 * SECOND, true, 60 * SECOND, false, 0, 64), Next::Wait);
+        preparation.stood_still(10 * SECOND);
+        assert!(!preparation.clock_works(70 * SECOND, 60 * SECOND));
+        assert!(preparation.clock_works(71 * SECOND, 71 * SECOND));
     }
 
     #[test]

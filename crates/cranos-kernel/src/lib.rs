@@ -84,6 +84,7 @@ mod memory_check;
 mod model_loader;
 mod model_stream;
 mod net;
+mod net_driver_sdk;
 mod net_tasks;
 mod npt;
 mod ntfs;
@@ -137,6 +138,7 @@ mod zygote_bridge;
 mod sync;
 mod system_config;
 mod system_ui;
+mod crandesk_app;
 mod cranvr_ui;
 mod tls;
 mod tasks;
@@ -157,6 +159,7 @@ mod dev_loop;
 mod disk_look;
 mod tools_look;
 mod unsaved_files;
+mod usb_serial;
 mod triage_look;
 mod driver_host;
 mod driver_service;
@@ -171,6 +174,7 @@ mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
 mod virtio_gpu;
+mod vtx;
 mod vfs_ro;
 mod wifi;
 mod vr_bench;
@@ -543,6 +547,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         let polled_ns = cpu::now_nanos();
         net::poll();
         vr_host::poll();
+        crandesk_app::poll();
         let mut exit = false;
         while let Some(keyed) = input::pop_key(polled_ns) {
             match keyed.event {
@@ -1632,6 +1637,71 @@ struct ActiveApiStream {
     sent_tc_count: usize,
 }
 
+fn unload_active_model_async(
+    source: &str,
+    gsp_autostart: &mut gsp_autostart::GspAutoStart,
+    active_model_load: &mut model_loader::ActiveModelLoad,
+    session: &mut Option<LlmSession>,
+    active_api: &mut Option<ActiveApiStream>,
+    shared: &Rc<core::cell::RefCell<UiShared>>,
+) {
+    gsp_autostart.cancel_pending("user_unloaded");
+    active_model_load.cancel(shared, "Model load cancelled");
+    let t_drop0 = cpu::now_nanos();
+    let had_session = if let Some(mut sess) = session.take() {
+        sess.stop();
+        if let Some(api) = active_api.take() {
+            finish_active_api(api, &mut sess);
+        }
+        drop(sess);
+        true
+    } else {
+        false
+    };
+    let gpu_drop_us = cpu::now_nanos().saturating_sub(t_drop0) / 1_000;
+    let should_release = had_session
+        || mem::is_model_arena_release_pending()
+        || nvgpu_exec::is_shared_compute_ready()
+        || nvgpu_exec::is_shared_compute_lost()
+        || !gpu_bridge::is_card_link_closed();
+    if should_release {
+        let mut timing = mem::begin_release_model_arena();
+        timing.gpu_drop_us = gpu_drop_us;
+        if had_session {
+            vram_arbiter::set_llm_loaded(false);
+            net::set_active_model(None);
+            net::record_model_unloaded();
+        }
+        kprintln!(
+            "[llm] unload timing ({source}): gpu_drop_us={} win_close_us={} arena_us={} deferred={}",
+            timing.gpu_drop_us,
+            timing.win_close_us,
+            timing.arena_us,
+            timing.deferred
+        );
+        if had_session {
+            kprintln!(
+                "[llm] {source} unloaded active model (arena_deferred={})",
+                timing.deferred
+            );
+        }
+    }
+    if nvgpu::is_ready() {
+        let _ = nvgpu::unload_gsp();
+    }
+    let mut s = shared.borrow_mut();
+    apply_session_summary(&mut s.sys, None);
+    s.active_model_idx = None;
+    s.gpu_ready = model_has_gpu();
+    s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
+    s.messages.clear();
+    s.draft.clear();
+    s.perf = PerfMetrics::default();
+    s.phase = SessionPhase::Idle;
+    s.desktop.open_or_focus(desktop::AppId::Models);
+    s.notify();
+}
+
 fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
     for tc in sess.drain_emitted_tool_calls() {
         api.tool_calls.push(tc);
@@ -2084,6 +2154,7 @@ fn kernel_main(
     let extended = has_update.then(|| unsafe {
         &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2)
     });
+    trace.set_loader_timing(extended.and_then(|b| b.loader_timing.get()));
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
     pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));
@@ -2534,6 +2605,7 @@ fn kernel_main(
         trace.mark("gpu");
         start_gpu = false;
     }
+    let mut post_frame_ui_dirty = false;
     use cranos_runtime::boot_profile::BootModelPlan;
     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
     let boot_error = match selection {
@@ -2558,6 +2630,7 @@ fn kernel_main(
                         show_chat(&mut s);
                     }
                     session = Some(sess);
+                    post_frame_ui_dirty = true;
                     None
                 }
                 Err(err) => Some(format!("Preloaded GGUF failed: {}", err)),
@@ -2586,9 +2659,14 @@ fn kernel_main(
         s.load_error = Some(err);
         s.desktop.open_or_focus(desktop::AppId::Models);
         s.notify();
+        post_frame_ui_dirty = true;
     }
-    if defer_zims {
-        repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    if post_frame_ui_dirty {
+        repaint_full_cranpose(
+            cover.as_mut().map_or(&mut ui, lock_screen::Cover::host),
+            &mut hw_fb,
+            cursor_moved,
+        );
     }
     let mut certify_trial = update.is_some_and(|u| u.trial_boot == 1)
         && model_ok
@@ -2660,6 +2738,30 @@ fn kernel_main(
         // until full deferred discovery finishes so remote clients never see a partial catalog.
         if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
+            if s3_sleep::take_resume_repaint() {
+                idle.used(cpu::now_nanos());
+                if dark {
+                    dark = false;
+                    fb::set_dark(false);
+                }
+                if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                    key_tracker.forget_host_keys();
+                    delete_held = false;
+                }
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                } else {
+                    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+                }
+            } else if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+                if let Some(cover) = &mut cover {
+                    cover.poll(dark);
+                    repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+                }
+            }
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
             if boot_autostart.is_done() {
                 prepare::poll(idle.rests_ns(polled_ns));
@@ -2667,6 +2769,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+        crandesk_app::poll();
             svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             let disp_epoch = gpu_bridge::display_inventory_epoch();
@@ -2765,6 +2868,9 @@ fn kernel_main(
             // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
             // or on-demand Venus launch).
             let _ = vm_snapshot_store::step_prefetch();
+            if !boot_trace::snapshot_store_recorded() && vm_snapshot_store::is_open() {
+                boot_trace::record_snapshot_store_ready();
+            }
             if program_icons::step() {
                 shared.borrow_mut().notify();
             }
@@ -3092,36 +3198,14 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {
-                    gsp_autostart.cancel_pending("user_unloaded");
-                    active_model_load.cancel(&shared, "Model load cancelled");
-                    if let Some(mut sess) = session.take() {
-                        sess.stop();
-                        if let Some(api) = active_api.take() {
-                            finish_active_api(api, &mut sess);
-                        }
-                        drop(sess);
-                        mem::release_model_arena();
-                        vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model(None);
-                        net::record_model_unloaded();
-                        kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
-                    }
-                    if nvgpu::is_ready() {
-                        let _ = nvgpu::unload_gsp();
-                    }
-                    {
-                        let mut s = shared.borrow_mut();
-                        apply_session_summary(&mut s.sys, None);
-                        s.active_model_idx = None;
-                        s.gpu_ready = model_has_gpu();
-                        s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
-                        s.messages.clear();
-                        s.draft.clear();
-                        s.perf = PerfMetrics::default();
-                        s.phase = SessionPhase::Idle;
-                        s.desktop.open_or_focus(desktop::AppId::Models);
-                        s.notify();
-                    }
+                    unload_active_model_async(
+                        "Remote HTTP",
+                        &mut gsp_autostart,
+                        &mut active_model_load,
+                        &mut session,
+                        &mut active_api,
+                        &shared,
+                    );
                     net::finish_http_response(conn_idx, "200 OK", "application/json", b"{\"ok\":true,\"unloaded\":true}\n");
                 }
                 net::PendingHttpAction::WebSearch {
@@ -3457,7 +3541,8 @@ fn kernel_main(
                                 continue;
                             }
                             "repaint" => {
-                                repaint_full_cranpose(&mut ui, &mut hw_fb, false);
+                                let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                                repaint_full_cranpose(target, &mut hw_fb, false);
                                 let body = desktop::format_desktop_state_json(&shared.borrow());
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
@@ -5234,35 +5319,14 @@ fn kernel_main(
                     );
                 }
                 UiAction::UnloadModel => {
-                    gsp_autostart.cancel_pending("user_unloaded");
-                    active_model_load.cancel(&shared, "Model load cancelled");
-                    if let Some(mut sess) = session.take() {
-                        sess.stop();
-                        if let Some(api) = active_api.take() {
-                            finish_active_api(api, &mut sess);
-                        }
-                        drop(sess);
-                        mem::release_model_arena();
-                        vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model(None);
-                        net::record_model_unloaded();
-                        kprintln!("[llm] Unloaded active model and released Model Arena");
-                    }
-                    if nvgpu::is_ready() {
-                        let _ = nvgpu::unload_gsp();
-                    }
-                    let mut s = shared.borrow_mut();
-                    apply_session_summary(&mut s.sys, None);
-                    s.active_model_idx = None;
-                    s.gpu_ready = model_has_gpu();
-                    s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
-                    s.messages.clear();
-                    s.draft.clear();
-                    s.perf = PerfMetrics::default();
-                    s.phase = SessionPhase::Idle;
-                    s.desktop.open_or_focus(desktop::AppId::Models);
-                    s.notify();
-                    drop(s);
+                    unload_active_model_async(
+                        "UI",
+                        &mut gsp_autostart,
+                        &mut active_model_load,
+                        &mut session,
+                        &mut active_api,
+                        &shared,
+                    );
                     let _ = raise_builtin_window(&mut ui, desktop::AppId::Models);
                 }
                 UiAction::ToggleTriage => {
@@ -6768,15 +6832,23 @@ fn kernel_main(
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
                 shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
             }
-            Some(Event::SleepButton) if !lock_screen::is_shown() => {
+            Some(Event::SleepButton) => {
                 if let Err(err) = s3_sleep::enter_s3() {
                     kprintln!("[buttons] S3 sleep refused: {}", err);
                 }
             }
-            Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
+            Some(Event::PowerButton | Event::Lid) | None => {}
         }
         if s3_sleep::take_resume_repaint() {
             idle.used(cpu::now_nanos());
+            if dark {
+                dark = false;
+                fb::set_dark(false);
+            }
+            if sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, dark) {
+                key_tracker.forget_host_keys();
+                delete_held = false;
+            }
             need_full_repaint = true;
             force_render = true;
         }
@@ -7062,20 +7134,26 @@ fn kernel_main(
             }
         }
         kept_cards::poll();
+        if mem::poll_pending_model_arena_release() {
+            let mut s = shared.borrow_mut();
+            s.gpu_ready = model_has_gpu();
+            s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
+            s.notify();
+        }
         if warm_handoff::is_ready_to_execute() {
             active_model_load.cancel(&shared, "Warm kernel handoff");
-            if session.take().is_some() {
+            if session.take().is_some() || mem::is_model_arena_release_pending() {
                 mem::release_model_arena();
             }
             warm_handoff::execute_pending_if_ready();
         }
         session_end::poll_quits();
-        if let Some(goal) = session_end::poll() {
+        if let Some(goal) = session_end::poll(idle.rests_ns(cpu::now_nanos())) {
             let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
             kprintln!("[cranos] Clean teardown and {how}...");
             interactive::checkpoint();
             active_model_load.cancel(&shared, "System shutting down");
-            if session.take().is_some() {
+            if session.take().is_some() || mem::is_model_arena_release_pending() {
                 mem::release_model_arena();
             }
             card_test::run_before(goal);

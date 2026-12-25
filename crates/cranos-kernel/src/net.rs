@@ -2522,6 +2522,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/entries" {
             let body = crate::forensics::uefi_boot_entries_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/trace" {
+            let body = crate::boot_trace::trace_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if matches!((method, path_base),
             ("POST", "/build/toolchain/verify" | "/build/toolchain/cancel") |
             ("GET", "/build/toolchain/status"))
@@ -3013,6 +3016,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/hal" {
             let body = crate::gpu_hal::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/vas/status" {
+            let body = crate::nvgpu_exec::vas_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/wgpu" {
             #[cfg(feature = "wgpu-custom")]
             let body = crate::wgpu_custom::status_json();
@@ -3157,6 +3163,29 @@ impl NetStack {
                         self.send_api_http_response(
                             conn_idx,
                             "422 Unprocessable Entity",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
+        } else if method == "POST" && path_base == "/gpu/compile_wgsl" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                match crate::wgpu_custom::compile_wgsl_http_request(path, body_part) {
+                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Err(err) => {
+                        let body = err.to_http_422_json();
+                        self.send_api_http_response(
+                            conn_idx,
+                            err.http_status(),
                             "application/json",
                             &body,
                         );
@@ -3547,6 +3576,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vm/status" {
             let body = crate::svm::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vm/virt/status" {
+            let body = crate::vtx::virt_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/smp/tls_check" {
             let body = crate::smp_selftest::tls_check_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3582,6 +3614,23 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers/camera/status" {
             let body = crate::driver_host::camera_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers/net/status" {
+            let body = crate::net_driver_sdk::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/net/selftest" {
+            match crate::net_driver_sdk::selftest_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/drivers/serial/status" {
+            let body = crate::usb_serial::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/serial/selftest" {
+            let body = crate::usb_serial::selftest_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/drivers/status" {
             let id = query_param(path, "id")
@@ -5323,7 +5372,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/power/sleep/status\",\"POST /power/sleep\",\"/vm/status\",\"/vm/virt/status\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/boot/trace\",\"/boot/warm-handoff/status\",\"POST /boot/warm-reboot\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"/reboot\",\"POST /reboot\",\"POST /poweroff\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -5527,6 +5576,13 @@ impl NetStack {
             }),
         );
         self.sync_primary_ipv4_cache();
+        crate::boot_trace::record_ipv4_ready();
+        if from_dhcp {
+            crate::boot_trace::record_dhcp_ready();
+        }
+        if dns != [0; 4] {
+            crate::boot_trace::record_dns_configured();
+        }
         NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let name = self
             .router
@@ -5673,6 +5729,7 @@ impl NetStack {
             }
         } else if !was_up && up {
             self.ifaces[idx].next_probe = now;
+            crate::boot_trace::record_nic_link();
             NET_IFACE_REV.fetch_add(1, Ordering::Release);
         }
         up

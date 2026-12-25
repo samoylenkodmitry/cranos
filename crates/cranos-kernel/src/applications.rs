@@ -34,6 +34,7 @@ impl Entry {
 pub fn entries() -> Vec<Entry> {
     let mut entries = crate::interactive::entries();
     entries.extend(crate::tasks::entries());
+    entries.extend(crate::compose_rt::entries());
     entries.extend(crate::native::entries());
     entries
 }
@@ -43,6 +44,9 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Result<Entry, String> {
         return result;
     }
     if let Some(result) = crate::native::dispatch(handle, cmd) {
+        return result;
+    }
+    if let Some(result) = crate::compose_rt::dispatch(handle, cmd) {
         return result;
     }
     crate::tasks::dispatch(handle, cmd).ok_or_else(|| String::from("unknown application handle"))?
@@ -55,6 +59,7 @@ pub fn open(handle: u64) -> Result<(), String> {
 pub fn window_state(handle: u64) -> Option<cranpose::WindowState> {
     crate::interactive::window_state(handle)
         .or_else(|| crate::native::window_state(handle))
+        .or_else(|| crate::compose_rt::window_state(handle))
         .or_else(|| crate::tasks::window_state(handle))
 }
 
@@ -66,6 +71,7 @@ pub fn owns_window_state(state: cranpose::WindowState) -> bool {
 pub fn surface_of(state: cranpose::WindowState) -> Option<u64> {
     crate::interactive::surface_of(state)
         .or_else(|| crate::native::surface_of(state))
+        .or_else(|| crate::compose_rt::surface_of(state))
         .or_else(|| crate::tasks::surface_of(state))
 }
 

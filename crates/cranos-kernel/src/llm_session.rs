@@ -331,6 +331,7 @@ pub struct LlmSession {
     cpu_reclaim: Option<CpuApReclaim>,
     cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
+    shared_gpu_faulted: bool,
     pending_gpu_kv_rebuild: bool,
     waiting_busy_cores: bool,
     active_api_conn: Option<usize>,
@@ -489,6 +490,7 @@ impl LlmSession {
             cpu_reclaim: None,
             cancelling: None,
             bg_gpu_reupload: None,
+            shared_gpu_faulted: false,
             pending_gpu_kv_rebuild: false,
             waiting_busy_cores: false,
             active_api_conn: None,
@@ -690,10 +692,11 @@ impl LlmSession {
         if native_ok {
             return true;
         }
-        if crate::nvgpu_exec::is_shared_compute_ready() {
+        if !self.shared_gpu_faulted && crate::nvgpu_exec::is_shared_compute_ready() {
             return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
         }
-        !crate::nvgpu_exec::is_compute_ready()
+        !self.shared_gpu_faulted
+            && !crate::nvgpu_exec::is_compute_ready()
             && crate::gpu_bridge::is_card_service_ready()
             && !crate::nvgpu_card::is_shared_card_unsupported()
     }
@@ -796,12 +799,10 @@ impl LlmSession {
 
     fn advance_bg_gpu_reupload(&mut self, priority: UploadPriority) {
         if crate::nvgpu_exec::is_shared_compute_lost() {
-            self.bg_gpu_reupload = None;
-            crate::nvgpu_llm::unload_active();
-            if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
-                self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
-            }
-            crate::nvgpu_card::mark_shared_card_unsupported();
+            crate::nvgpu_llm::detach_active_for_async_unload();
+            let leave_job = crate::nvgpu_exec::begin_teardown_shared();
+            self.bg_gpu_reupload = leave_job.map(BgGpuReupload::LeavingLostCard);
+            self.shared_gpu_faulted = true;
             if self.inference.compute == Compute::Gpu {
                 self.inference.compute = Compute::Released;
                 if !self.kv_tokens.is_empty() {
@@ -832,7 +833,8 @@ impl LlmSession {
             }
             if crate::nvgpu_exec::is_llm_compute_ready() {
                 self.begin_bg_window_or_upload();
-            } else if !crate::nvgpu_exec::is_compute_ready()
+            } else if !self.shared_gpu_faulted
+                && !crate::nvgpu_exec::is_compute_ready()
                 && crate::gpu_bridge::is_card_service_ready()
                 && !crate::nvgpu_card::is_shared_card_unsupported()
             {
@@ -1823,10 +1825,13 @@ impl LlmSession {
     /// the other device's attention or recurrent state at that position.
     fn reconcile_compute(&mut self) -> Result<(), &'static str> {
         if crate::nvgpu_exec::is_shared_compute_lost() {
-            crate::nvgpu_llm::unload_active();
-            crate::nvgpu_exec::teardown_shared();
-            crate::nvgpu_card::mark_shared_card_unsupported();
+            crate::nvgpu_llm::detach_active_for_async_unload();
+            if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
+                self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+            }
+            self.shared_gpu_faulted = true;
         }
+        let shared_faulted = self.shared_gpu_faulted;
         let previous = self.inference.compute;
         let rebuild = self.inference.compute.reconcile(
             crate::nvgpu_llm::is_active(),
@@ -1839,6 +1844,9 @@ impl LlmSession {
                     && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
                 if native_ok {
                     return true;
+                }
+                if shared_faulted {
+                    return false;
                 }
                 // Shared GPU-service compute worker: attach when a healthy service runs and
                 // its compute arena is empty (works for CPU rejoin and Venus-first order).
@@ -1897,9 +1905,11 @@ impl LlmSession {
         preserve_next: Option<u32>,
         from_prefill: bool,
     ) -> StepResult {
-        crate::nvgpu_llm::unload_active();
-        crate::nvgpu_exec::teardown_shared();
-        crate::nvgpu_card::mark_shared_card_unsupported();
+        crate::nvgpu_llm::detach_active_for_async_unload();
+        if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
+            self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
+        }
+        self.shared_gpu_faulted = true;
         if let Some(tok) = preserve_next {
             self.next_token = tok;
             self.phase = SessionPhase::Generating;
@@ -2860,19 +2870,32 @@ impl LlmSession {
 
 impl Drop for LlmSession {
     fn drop(&mut self) {
-        let closing_window = matches!(self.bg_gpu_reupload, Some(BgGpuReupload::MappingWindow));
-        self.bg_gpu_reupload = None;
-        if closing_window {
-            let _ = crate::nvgpu_exec::with_compute(|st| {
-                st.close_weights_window();
-                Ok(())
-            });
+        let shared_active = crate::nvgpu_exec::is_shared_compute_ready()
+            || crate::nvgpu_exec::is_shared_compute_lost();
+        if let Some(bg) = self.bg_gpu_reupload.take() {
+            match bg {
+                BgGpuReupload::LeavingLostCard(leave_job) => {
+                    crate::mem::adopt_pending_leave_job(leave_job);
+                }
+                BgGpuReupload::OpeningCard(open_job) => {
+                    if let Some(leave_job) = open_job.into_leave_job() {
+                        crate::mem::adopt_pending_leave_job(leave_job);
+                    }
+                }
+                BgGpuReupload::Uploading(mut job) => {
+                    if shared_active {
+                        job.detach_for_async_reclaim();
+                    }
+                    drop(job);
+                }
+                BgGpuReupload::MappingWindow => {}
+            }
         }
         crate::nvgpu_exec::set_compute_boost(false);
         self.cancel_pending_build();
         self.reclaim_any_job();
         if self.inference.gpu_attached() {
-            crate::nvgpu_llm::unload_active();
+            crate::nvgpu_llm::detach_active_for_async_unload();
         }
     }
 }

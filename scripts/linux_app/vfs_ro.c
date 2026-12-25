@@ -10,7 +10,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdalign.h>
@@ -2594,24 +2593,12 @@ static int write_ready_file(const char *ready_path) {
     return 0;
 }
 
-/* A program often sends its next request some microseconds after an answer. Sleep and wake of both cost more
- * than the request itself, because each of them stops a processor of the guest. So the bridge stays awake
- * for this time after a request. At rest it sleeps until the next request and needs no timer. */
-#ifndef VFS_STAY_AWAKE_US
-#define VFS_STAY_AWAKE_US 50
-#endif
 /* The part of the memory that can hold writes of a home with the cache, in percent of the limit of Linux. */
 #ifndef VFS_CACHE_PERCENT
 #define VFS_CACHE_PERCENT "10"
 #endif
 /* The tree with documents and folders, then the home with the write cache. */
 #define VFS_CHANNELS 2
-
-/* The program needs the only processor itself. */
-static int64_t stay_awake_us(void) {
-    cpu_set_t cpus;
-    return sched_getaffinity(0, sizeof(cpus), &cpus) == 0 && CPU_COUNT(&cpus) > 1 ? VFS_STAY_AWAKE_US : 0;
-}
 
 /* A mount of this bridge. */
 struct channel {
@@ -2697,28 +2684,24 @@ static int serve(struct channel *channels, size_t count, int changes_fd) {
         free(resp_buf);
         return -1;
     }
-    const int64_t awake_us = stay_awake_us();
-    int64_t awake_until = 0;
+    /* A program that ends can take its request back between the poll and the read. A read that waits would then
+     * stop the other mount. */
+    for (size_t i = 0; count > 1 && i < count; ++i) {
+        (void)fcntl(channels[i].fd, F_SETFL, O_NONBLOCK);
+    }
     size_t left = count, turn = 0;
     while (!g_stop && left > 0) {
         struct pollfd requests[VFS_CHANNELS];
         for (size_t i = 0; i < count; ++i) {
             requests[i] = (struct pollfd){.fd = channels[i].fd, .events = POLLIN};
         }
-        int ready = 0;
-        while (clock_us() < awake_until && (ready = poll(requests, count, 0)) == 0) {
-            sched_yield();
-        }
-        if (left > 1 && ready == 0) {
-            ready = poll(requests, count, -1);
-        }
-        if (ready < 0) {
+        if (count > 1 && poll(requests, count, -1) < 0) {
             continue;
         }
         /* With one mount the read itself waits. Two busy mounts take turns. */
         do {
             turn = (turn + 1) % count;
-        } while (channels[turn].fd < 0 || (left > 1 && requests[turn].revents == 0));
+        } while (channels[turn].fd < 0 || (count > 1 && requests[turn].revents == 0));
         struct channel *at = &channels[turn];
         ssize_t n = read(at->fd, req_buf, io_cap);
         if (n < 0 && errno != ENODEV && errno != ECONNABORTED) {
@@ -2741,7 +2724,6 @@ static int serve(struct channel *channels, size_t count, int changes_fd) {
             at->fd = -1;
             left -= 1;
         }
-        awake_until = clock_us() + awake_us;
     }
     free(req_buf);
     free(resp_buf);

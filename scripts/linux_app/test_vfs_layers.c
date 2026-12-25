@@ -108,6 +108,17 @@ static void write_file(const char *path, const char *text) {
     assert(geteuid() != 0 || lchown(path, 1000, 1000) == 0);
 }
 
+/* Opens the file and reads it once. Returns the length of its text or the error. */
+static ssize_t read_once(const char *path, char text[64]) {
+    memset(text, 0, 64);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    ssize_t len = read(fd, text, 63);
+    if (len < 0) len = -errno;
+    assert(close(fd) == 0);
+    return len;
+}
+
 static void make_folder(const char *path) {
     assert(mkdir(path, 0755) == 0 && chown(path, 1000, 1000) == 0);
 }
@@ -385,25 +396,32 @@ static void test_write_cache(int own_times) {
         SAME(in(g_files, "home/movie"), TEXTS[i]);
         assert(strcmp(text, TEXTS[i]) == 0);
     }
-    /* The same at any moment of a read. The program sees a part of one text or an error, but no zeros. */
+    /* The same at any moment of a read. The program sees no text, one whole text or an error, but no zeros.
+     * After an error it opens the file again and gets the old or the new text. */
     pid_t person = fork();
     if (person == 0) {
         for (int i = 0; i < 4000; ++i) write_file(on_disk("/home/movie"), TEXTS[i % 2]);
         _exit(0);
     }
-    int reads = 0, stale = 0;
+    int reads = 0, stale = 0, most = 0;
     for (; waitpid(person, &status, WNOHANG) == 0; ++reads) {
-        fd = open(in(g_files, "home/movie"), O_RDONLY);
-        char text[64] = "";
-        ssize_t len = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
-        assert(len >= 0 || errno == ESTALE || errno == EIO);
-        stale += len < 0;
-        assert(strncmp(text, TEXTS[0], strlen(text)) == 0 || strncmp(text, TEXTS[1], strlen(text)) == 0);
-        assert(len < 0 || (size_t)len == strlen(text));
-        assert(fd < 0 || close(fd) == 0);
+        char text[64];
+        int again = 0;
+        ssize_t len = read_once(in(g_files, "home/movie"), text);
+        if (len < 0) {
+            /* The person can be between the cut and the write once more. */
+            for (++stale; len <= 0; ++again) {
+                assert(again < 200 && (len >= 0 || len == -ESTALE || len == -EIO));
+                len = read_once(in(g_files, "home/movie"), text);
+            }
+        }
+        if (again > most) most = again;
+        assert((size_t)len == strlen(text));
+        assert(len == 0 || strcmp(text, TEXTS[0]) == 0 || strcmp(text, TEXTS[1]) == 0);
     }
-    printf("test_vfs_layers: %d reads of a file that changes, %d got an error\n", reads, stale);
-    assert(status == 0 && reads > 100);
+    printf("test_vfs_layers: %d reads of a file that changes, %d got an error, %d more reads at most gave a text\n",
+           reads, stale, most);
+    assert(status == 0 && reads > 100 && stale > 0);
     SAME(in(g_files, "home/movie"), "short");
     fd = open(in(g_files, "home/movie"), O_WRONLY | O_APPEND);
     put_text(fd, " end");

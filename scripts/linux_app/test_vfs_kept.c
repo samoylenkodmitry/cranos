@@ -430,10 +430,11 @@ static void linux_hears_of_changes_by_others(void) {
     assert(look(g_home, "note") == node && set_file(node, FATTR_MTIME, 0, 1000000002) == 0);
     assert(look(g_home, "note") == node);
 
-    /* The desktop changes it while the program has it open. The program keeps its file until the last close. */
+    /* The desktop changes it while the program has it open. The program keeps its file until the last close.
+     * Linux would show 2 bytes of the new text, so the program gets an error. */
     open_node(node);
     put("/home/note", "a longer text");
-    assert(look(g_home, "note") == node && strcmp(read_node(node), "a longer text") == 0);
+    assert(look(g_home, "note") == node && strcmp(read_node(node), "no file") == 0);
     release(node);
     uint64_t next = look(g_home, "note");
     assert(next != 0 && next != node && attr_of(next).size == 13 && look(g_home, "note") == next);
@@ -464,10 +465,12 @@ static void linux_hears_of_changes_by_others(void) {
     put("/home/note", "a longer text");
     next = look(g_home, "note");
 
-    /* The file gets shorter after the open. Linux must not fill it with zeros. */
+    /* The file gets another size after the open. Linux must not fill it with zeros or cut it. */
     open_node(next);
-    put("/home/note", "cut");
     struct fuse_read_in all = {.fh = next, .size = 4096};
+    put("/home/note", "cut");
+    assert(ask(FUSE_READ, next, &all, sizeof(all), NULL, 0) == -ESTALE);
+    put("/home/note", "a text that is much longer");
     assert(ask(FUSE_READ, next, &all, sizeof(all), NULL, 0) == -ESTALE);
     put("/home/note", "a longer text");
     assert(ask(FUSE_READ, next, &all, sizeof(all), NULL, 0) == 0);

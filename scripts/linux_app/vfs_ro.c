@@ -1886,8 +1886,10 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                 break;
             }
         }
-        /* Somebody else cut the file after the open. Linux would put zeros in the place of the missing text. */
-        if (st->cached && got < want && rd.offset + got < node->seen_size) {
+        /* Somebody else changed the file after the open. Linux keeps the old size. It would put zeros in the
+         * place of a missing text, or cut a longer text there. */
+        uint64_t end = rd.offset + got;
+        if (st->cached && ((got < want && end < node->seen_size) || (got > 0 && end > node->seen_size))) {
             write_reply(resp_buf, resp_cap, in.unique, -ESTALE, NULL, 0, resp_len_out);
             return;
         }

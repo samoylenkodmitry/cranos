@@ -37,6 +37,7 @@ exec /usr/bin/xcalc -geometry 540x580+10+60
 FOLDER, INSIDE = "guest notes+home=dir:/vol0/homes/notes Notes\n", "guest notes Notes\n"
 FIRST_FRAME = re.compile(r"\[DESKTOP_FRAME\] boot_ms=(\d+)")
 READY = re.compile(r"\[storage-service\] ready (\d+) ms after its start, (\d+) ms after the power-on")
+LINUX = "[linux-base] ready in RAM"
 LAUNCH, FAILED = "[storage-service] launching gen=", "[storage-service] failed: "
 
 
@@ -81,19 +82,27 @@ def break_disk(disk, case, log):
 
 
 def click(boot, check):
+    boot.until("the prepared Linux", lambda: LINUX in boot.text())
     if check:
         boot.until("a service without a click", lambda: boot.state() == "ready")
+    # An older EFI gets the same time, so only the service makes a difference.
+    time.sleep(2)
+    numbers(boot, check)
+
+
+def numbers(boot, check):
+    pauses = boot.pause()
     took = boot.program()
     text = boot.text()
     ready = READY.search(text)
     print(f"NUMBERS desktop {FIRST_FRAME.search(text)[1]} ms, service {ready and ready[2]} ms after the power-on and "
-          f"{ready and ready[1]} ms after its start, click to picture {took} ms, pauses {boot.pause()}", flush=True)
+          f"{ready and ready[1]} ms after its start, click to picture {took} ms, pauses before the click {pauses}, after it {boot.pause()}", flush=True)
     assert text.count(LAUNCH) == 1 or not check, "the service started more than one time"
 
 
 def at_once(boot, check):
     """The click comes before the service is ready."""
-    click(boot, False)
+    numbers(boot, False)
 
 
 def without(boot, _):

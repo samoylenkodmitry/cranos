@@ -176,6 +176,7 @@ pub mod program_types;
 pub mod read_blocks;
 pub mod read_later;
 pub mod registry;
+pub mod remote_access_policy;
 pub mod render;
 pub mod resource_quota;
 pub mod s3_device_policy;

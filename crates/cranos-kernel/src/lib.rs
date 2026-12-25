@@ -146,6 +146,7 @@ mod persist;
 mod power;
 mod prepare;
 mod ps2;
+mod remote_access_policy;
 mod resource_quota;
 mod ring0;
 mod s3_device_policy;

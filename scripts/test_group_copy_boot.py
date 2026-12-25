@@ -11,6 +11,8 @@
    starts there too, and the prepared one ends.
 6. A person switches the saved memory off for the second program. This counts for the whole container: its copy
    goes away, a close keeps nothing, and CranOS prepares none of its programs.
+7. Both programs have Wayland windows of their own. A start of one of them brings both back, and its window is
+   in front of the other one.
 """
 import argparse
 from pathlib import Path
@@ -25,6 +27,7 @@ from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces
 from make_usb_image import build_image
 from test_close_copy_boot import wait_for
+from test_guest_windows_boot import NO_GPU_GROUP, NO_GPU_SERVER, SHARED, build_client, build_compositor, wait_windows, windows
 from test_guest_notices_boot import press_setting
 from test_linux_base_boot import KEY
 from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd, start_qemu, vfs, wait_present, wait_storage_ready
@@ -64,6 +67,11 @@ class Session:
     def open(self):
         return surfaces(self.d.get("/vm/window"))
 
+    def front(self):
+        """The programs of the windows that take the keys."""
+        names = {app_id: name for name, (app_id, _) in self.programs().items()}
+        return [names.get(window["launch_id"]) for window in windows(self.d).values() if window["focused"]]
+
     def copies(self):
         state = self.d.get("/vm/snapshots")
         return [slot["app_key"] for slot in state["store"].get("slots", []) if not slot["app_key"].startswith("base:")]
@@ -99,12 +107,18 @@ def comes_back(s, name, before, limit):
     return surface, ms
 
 
-def first_boot(s, limit):
+def wait_linux(s):
     wait_for("common Linux", lambda: any(slot["app_key"] == KEY for slot in s.d.get("/vm/snapshots")["store"]["slots"]), 120)
+
+
+def first_boot(s, limit):
+    wait_linux(s)
     surface, ms, _ = s.start("alpha")
     s.runs("alpha")
     print(f"first start of the container: {ms:.0f} ms", flush=True)
     s.join("beta", surface)
+    # A new process is known before it writes its line.
+    wait_for("both starts", lambda: len(s.starts()) > 1, 20)
     both, starts = s.programs(), s.starts()
     assert sorted(starts) == ["alpha", "beta"], starts
     seconds = s.close(surface)
@@ -174,11 +188,48 @@ def second_boot(s, limit, before):
     print("PASS the switch of one program counts for the whole container", flush=True)
 
 
+def wayland_programs(img, temp):
+    """Put two programs with Wayland windows into the image. No graphics card is there."""
+    (img.root / "cranos_zygote").rename(img.root / "cranos_zygote.bin")
+    img.binary(build_compositor(temp), "wl_headless.bin")
+    img.binary(build_client(temp), "twins")
+    # The guest takes no programs from the EFI.
+    img.write("etc/cran-own-tools", "1\n")
+    scripts = {"cranos_zygote": NO_GPU_GROUP, "wl_headless": NO_GPU_SERVER}
+    for name in ("alpha", "beta"):
+        (img.root / f"apps/{name}.x11").unlink()
+        scripts[f"apps/{name}.sh"] = SHARED.replace("{arguments}", "own")
+    for name, text in scripts.items():
+        img.write(name, text)
+        img.target(name).chmod(0o755)
+
+
+def wayland_boot(s):
+    def start(name, count):
+        order = ["alpha", "beta"].index(name)
+        return start_entry(s.d, order, saved=True, wait=lambda: wait_windows(s.d, name, lambda ws: len(ws) == count))
+
+    wait_linux(s)
+    start("alpha", 1)
+    start("beta", 2)
+    before = s.programs()
+    # The last opened program is in front at each close.
+    for name in ("alpha", "beta", "beta", "alpha"):
+        [surface] = s.open()
+        s.close(surface)
+        start(name, 2)
+        time.sleep(2)
+        assert s.programs() == before, (before, s.programs())
+        assert s.front() == [name], (name, s.front(), windows(s.d))
+    print("PASS the opened program is in front of the other one", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=float, default=2000, help="the longest time from the click to the picture in ms")
     for flag in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--parts", nargs="+", choices=("x11", "wayland"), default=("x11", "wayland"))
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-group-") as directory:
@@ -186,26 +237,38 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         (tmp / "LINUX.CFG").write_text(ROWS)
-        build_app_image(tmp / "pkg_alpha.img", include_beta=True)
-        build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
-            (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
-        store = tmp / "snapshots.img"
-        with store.open("wb") as out:
-            for _ in range(1024):
-                out.write(b"\1" * (1 << 20))
-        build_data_disk(tmp / "pkg_alpha.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
-                        store=store)
-        before = None
-        for number, boot in enumerate([lambda s: first_boot(s, args.limit), lambda s: second_boot(s, args.limit, before)]):
+
+        def disks(**change):
+            for name in ("esp.img", "pkg_alpha.img", "snapshots.img", "data.img"):
+                (tmp / name).unlink(missing_ok=True)
+            build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
+                (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
+            build_app_image(tmp / "pkg_alpha.img", include_beta=True, **change)
+            store = tmp / "snapshots.img"
+            with store.open("wb") as out:
+                for _ in range(1024):
+                    out.write(b"\1" * (1 << 20))
+            build_data_disk(tmp / "pkg_alpha.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
+                            store=store)
+
+        def boot(name, exercise):
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, memory_mib=10240)
             try:
                 session = Session(proc, port, log, args.capture)
                 wait_storage_ready(session.d)
-                before = boot(session)
+                return exercise(session)
             finally:
                 proc.terminate()
                 proc.wait(timeout=20)
-                shutil.copyfile(log, args.capture / f"boot{number}.log")
+                shutil.copyfile(log, args.capture / f"{name}.log")
+
+        if "x11" in args.parts:
+            disks()
+            before = boot("boot0", lambda s: first_boot(s, args.limit))
+            boot("boot1", lambda s: second_boot(s, args.limit, before))
+        if "wayland" in args.parts:
+            disks(change=wayland_programs)
+            boot("wayland", wayland_boot)
 
 
 if __name__ == "__main__":

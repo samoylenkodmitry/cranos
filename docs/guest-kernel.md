@@ -20,8 +20,8 @@ any more. An older CranOS still needs these files.
   memory. A checksum from the build is a part of its identity, so an update with another kernel
   prepares it again one time.
 - A program from its kept memory comes back as it was after an update. It runs on with its old kernel
-  and its old memory size until the person quits it. A size that the person sets in the settings
-  still counts.
+  and its old memory size until the person quits it. A size from the settings counts only for a guest
+  of its own. A clone of the stored Linux always has the automatic size.
 - An idle processor of a guest sleeps until its next timer. It does not wake 250 times in a second.
 - A request can name another kernel as a file. The name `cranos` means this one.
 

@@ -11,6 +11,7 @@ mod app_registry;
 mod audio;
 mod audio_router_status;
 mod battery;
+mod battery_power_policy;
 mod blk_channel;
 mod block;
 mod boot_budget;

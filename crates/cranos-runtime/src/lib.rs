@@ -12,6 +12,7 @@ pub mod audio_router;
 pub mod backdrop_effect;
 pub mod bar1_console;
 pub mod battery;
+pub mod battery_power_policy;
 pub mod brightness;
 pub mod block_volume;
 pub mod boot_budget;

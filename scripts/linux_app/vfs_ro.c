@@ -10,7 +10,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdalign.h>
@@ -2442,25 +2441,6 @@ static int write_ready_file(const char *ready_path) {
     return 0;
 }
 
-/* A program often sends its next request some microseconds after an answer. Sleep and wake of both cost more
- * than the request itself, because each of them stops a processor of the guest. So the bridge stays awake
- * for this time after a request. At rest it sleeps until the next request and needs no timer. */
-#ifndef VFS_STAY_AWAKE_US
-#define VFS_STAY_AWAKE_US 50
-#endif
-
-static int64_t clock_us(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
-}
-
-/* The program needs the only processor itself. */
-static int64_t stay_awake_us(void) {
-    cpu_set_t cpus;
-    return sched_getaffinity(0, sizeof(cpus), &cpus) == 0 && CPU_COUNT(&cpus) > 1 ? VFS_STAY_AWAKE_US : 0;
-}
-
 int main(int argc, char **argv) {
     int rw_mode = 0;
     int daemon_mode = 0;
@@ -2618,13 +2598,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    const int64_t awake_us = stay_awake_us();
-    int64_t awake_until = 0;
     while (!g_stop && !st.destroyed) {
-        struct pollfd request = {.fd = fuse_fd, .events = POLLIN};
-        while (clock_us() < awake_until && poll(&request, 1, 0) == 0) {
-            sched_yield();
-        }
         ssize_t n = read(fuse_fd, req_buf, io_cap);
         if (n < 0) {
             if (errno == EINTR) {
@@ -2651,7 +2625,6 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        awake_until = clock_us() + awake_us;
     }
 
     close(fuse_fd);

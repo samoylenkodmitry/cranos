@@ -717,7 +717,10 @@ struct V2HostWindow {
     /// In the dock only. The window keeps its place and takes no new picture.
     minimized: bool,
     bitmap: Option<ImageBitmap>,
+    /// The number of the picture on the screen.
     bitmap_seq: u64,
+    /// The number of the picture in the scene of the desktop. A copy to the screen leaves an older one there.
+    scene_seq: u64,
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
@@ -2622,6 +2625,7 @@ fn sync_v2_windows(
                     minimized,
                     bitmap: None,
                     bitmap_seq: 0,
+                    scene_seq: 0,
                     frame_geom_w: fw,
                     frame_geom_h: fh,
                     last_sent_resize: (0, 0),
@@ -2768,7 +2772,7 @@ fn sync_v2_windows(
             if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
                 let first = hw.bitmap.is_none();
                 hw.bitmap = Some(img);
-                hw.bitmap_seq = seq;
+                (hw.bitmap_seq, hw.scene_seq) = (seq, seq);
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
                 if (first || chosen) && !hw.maximized && !hw.fullscreen {
@@ -4946,6 +4950,7 @@ pub fn status_json() -> String {
                     "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
                     "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
                     "commit_seq": w.bitmap_seq,
+                    "scene_seq": w.scene_seq,
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,
                     "maximized": w.maximized,

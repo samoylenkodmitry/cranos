@@ -8,7 +8,7 @@ import struct
 import time
 
 from linux_guest import start_entry, wait_released
-from test_guest_windows_boot import run, wait_windows
+from test_guest_windows_boot import run, wait_windows, windows
 from test_program_look_boot import look
 from test_rust_app import Desktop
 
@@ -52,21 +52,26 @@ def exercise(client, log_path, capture):
     becomes(0, "first picture")
     now = 0
 
-    def next_colors(name):
-        """The last of these pictures goes straight to the screen."""
+    def next_copy(name):
+        """The next picture goes straight to the screen. The desktop does no copy while it shows a message."""
         nonlocal now
-        for step in range(2):
+        d.click(d.center(d.control(window_id=host, tag="guest:view")))
+        end = time.monotonic() + 30
+        while True:
+            time.sleep(1)
             key("a")
             now = (now + 1) % 3
-            becomes(now, f"{name} {step}")
-            time.sleep(0.3)
+            becomes(now, name)
+            window = windows(d)[host]
+            if window["scene_seq"] < window["commit_seq"]:
+                return
+            assert time.monotonic() < end, f"no copy: {window}"
 
-    next_colors("copy")
+    next_copy("copy")
     look(d, "light")
     stays(now, "other look")
 
-    d.click(d.center(d.control(window_id=host, tag="guest:view")))
-    next_colors("copy before another size")
+    next_copy("copy before another size")
     d.press(window_id=host, tag="window:zoom")
     wait_windows(d, "large window", lambda ws: ws[host]["maximized"])
     stays(now, "large window")
@@ -87,10 +92,7 @@ def exercise(client, log_path, capture):
         d.press(tag="bar:control")
 
     color_before("scene")
-    d.click(d.center(d.control(window_id=host, tag="guest:view")))
-    key("a")
-    now = (now + 1) % 3
-    becomes(now, "copy after the scene")
+    next_copy("copy after the scene")
     color_before("same picture as the scene")
 
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})

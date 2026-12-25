@@ -178,7 +178,7 @@ fn picture((time, date): (String, String), dark: bool) -> Picture {
         ends: session_end::session_view().map(|view| End {
             title: view.title,
             programs: session_end::open_programs(),
-            cancel: view.cancel,
+            cancel: view.cancel.is_some(),
         }),
     }
 }

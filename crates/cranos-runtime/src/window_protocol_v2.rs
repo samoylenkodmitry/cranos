@@ -35,6 +35,9 @@ pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u3
     let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
     (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
 }
+/// The display program asks each program if it still answers. See [`crate::silence`]. One window stands
+/// for the whole guest.
+pub const PING: u16 = 14;
 
 /// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
 pub const SCALE_1X_MILLI: u64 = 1000;
@@ -1272,6 +1275,7 @@ impl WindowSurfaceTableV2 {
             kind,
             MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
                 | PLACE
+                | PING
         )
     }
 

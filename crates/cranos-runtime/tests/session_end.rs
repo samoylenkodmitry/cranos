@@ -99,7 +99,7 @@ fn a_program_that_refuses_waits_for_the_person() {
     desk.begin(RESTART, Origin::Person);
     assert_eq!(desk.wait(3600, 0), [], "no time limit may end the program");
     let view = desk.view();
-    assert!(view.lines[0].contains("Editor") && view.cancel, "{view:?}");
+    assert!(view.lines[0].contains("Editor") && view.cancel.is_some(), "{view:?}");
     assert_eq!(view.anyway, Some("Restart Anyway"));
 
     desk.end.anyway(desk.now);
@@ -343,7 +343,7 @@ fn a_program_that_cannot_be_kept_after_all_runs_on() {
     desk.program(1).way = Way::Snapshot { kept: false };
     assert_eq!(desk.wait(100, 0), []);
     let view = desk.view();
-    assert!(view.lines[0].contains("cannot ask it to save its work") && view.cancel, "{view:?}");
+    assert!(view.lines[0].contains("cannot ask it to save its work") && view.cancel.is_some(), "{view:?}");
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
 }
@@ -430,11 +430,11 @@ fn a_slow_disk_is_shown_and_needs_a_click() {
     let mut desk = Desk::new(&[]);
     assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Eject]);
     let view = desk.view();
-    assert_eq!((view.cancel, view.anyway), (false, None), "{view:?}");
+    assert_eq!((view.cancel.is_some(), view.anyway), (false, None), "{view:?}");
     assert_eq!(desk.wait(600, 0), []);
     let view = desk.view();
     assert!(view.lines[0].contains("slow"), "{view:?}");
-    assert_eq!((view.cancel, view.anyway), (false, Some("Restart Anyway")));
+    assert_eq!((view.cancel.is_some(), view.anyway), (false, Some("Restart Anyway")));
     assert_eq!(desk.end.cancel(), [], "the volumes are on their way out");
     assert!(desk.end.is_active());
     desk.end.anyway(desk.now);
@@ -449,7 +449,7 @@ fn the_memory_of_a_closed_program_goes_to_the_disk_before_the_volumes_save() {
     assert_eq!(desk.wait(600, 0), [], "no time limit may cut the copy off");
     let view = desk.view();
     assert_eq!(view.lines, ["Browser is being saved and comes back at the next start."]);
-    assert_eq!((view.cancel, view.anyway), (true, Some("Restart Anyway")));
+    assert_eq!((view.cancel.is_some(), view.anyway), (true, Some("Restart Anyway")));
 
     // The click drops the copy only.
     desk.end.anyway(desk.now);
@@ -475,7 +475,7 @@ fn consent_for_a_program_is_no_consent_for_a_disk() {
     assert_eq!(desk.wait(100, 0), []);
     let view = desk.view();
     assert_eq!(view.lines, ["The volume Data did not save every change."]);
-    assert_eq!((view.cancel, view.anyway), (true, Some("Restart Anyway")));
+    assert_eq!((view.cancel.is_some(), view.anyway), (true, Some("Restart Anyway")));
     assert_eq!(desk.end.cancel(), []);
     assert!(!desk.end.is_active());
 }
@@ -517,7 +517,7 @@ fn a_program_with_a_question_gets_time_for_the_answer() {
     desk.begin(Goal::Quit, Origin::Person);
     assert_eq!(desk.wait(8, 0), []);
     let view = desk.view();
-    assert_eq!((view.title.as_str(), view.cancel, view.anyway), ("Notes", true, Some("Force Quit")));
+    assert_eq!((view.title.as_str(), view.cancel.is_some(), view.anyway), ("Notes", true, Some("Force Quit")));
     assert!(view.lines[0].contains("your answer in its window"));
     // The person answered "Cancel" in the window. No force and no new request follows.
     assert_eq!(desk.wait(100, 0), [Step::GoOn(1)]);
@@ -532,7 +532,7 @@ fn force_quit_needs_a_click() {
     desk.wait(8, 0);
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::End(1)]);
-    assert_eq!((desk.view().cancel, desk.view().anyway), (false, None));
+    assert_eq!((desk.view().cancel.is_some(), desk.view().anyway), (false, None));
     // The guest gets its time to save, also when it needs longer than the wish to quit lives.
     assert_eq!(desk.wait(100, 0), []);
     assert_eq!(desk.view().anyway, Some("Force Quit"));
@@ -665,7 +665,7 @@ fn windows_without_acpi_offers_force_quit_immediately_and_upgrades_when_acpi_ena
     let view = desk.view();
     assert_eq!(view.anyway, Some("Force Quit"));
     assert_eq!(view.show.as_deref(), Some("Notes"));
-    assert!(view.cancel);
+    assert_eq!(view.cancel, Some("Cancel"));
 
     // If ACPI becomes ready while the panel is open, send the graceful request automatically.
     desk.program(1).way = ASKS;

@@ -35,6 +35,9 @@ pub struct PageCopies {
 impl PageCopies {
     /// A program often writes to the next pages too, and each copy stops the processor.
     pub const GROUP: usize = 4;
+    /// The most pages of one copy. A program that fills its memory writes to one page after another, so each
+    /// copy behind private pages has as many pages as they are.
+    pub const LONGEST: usize = 64;
     /// A piece with this many private pages becomes one private piece.
     pub const MANY: usize = 128;
 
@@ -52,8 +55,10 @@ impl PageCopies {
             return Step::Nothing;
         }
         let first = page - page % Self::GROUP;
-        let group = first..first + Self::GROUP;
-        if self.count(piece) + group.len() > Self::MANY { Step::Join } else { Step::Copy(group) }
+        let before = (0..first).rev().take(Self::LONGEST).take_while(|&page| self.is_private(piece, page)).count();
+        let end = (first + before.max(Self::GROUP)).min(PAGES);
+        let end = (first..end).find(|&page| self.is_private(piece, page)).unwrap_or(end);
+        if self.count(piece) + (end - first) > Self::MANY { Step::Join } else { Step::Copy(first..end) }
     }
 
     /// Makes sure that `count` places are free. It takes at most one piece of memory. `false`: there is none,

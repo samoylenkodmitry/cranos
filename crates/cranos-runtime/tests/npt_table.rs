@@ -750,3 +750,38 @@ fn a_container_with_small_copies_never_writes_to_the_stored_guest() {
     assert_eq!(pool.release_all_sparse(container), 3);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+/// A program that fills its memory stops six times for a quarter of a piece. Pages that lie alone take little memory.
+#[test]
+fn a_copy_grows_only_behind_private_pages() {
+    use cranos_runtime::page_copies::{PAGES, PageCopies, Step};
+
+    let mut copies = PageCopies::default();
+    assert!(copies.reserve(PAGES, || Some(PAGE_2M)));
+    let mut write = |piece: usize, page: usize| {
+        let step = copies.step(piece, page);
+        if let Step::Copy(pages) = &step {
+            for page in pages.clone() {
+                assert!(copies.take(piece, page).is_some());
+            }
+        }
+        step
+    };
+    // One page after another.
+    let mut steps = Vec::new();
+    for page in 0..PAGES {
+        match write(0, page) {
+            Step::Nothing => {}
+            Step::Join => break,
+            step => steps.push(step),
+        }
+    }
+    assert_eq!(steps, [0..4, 4..8, 8..16, 16..32, 32..64, 64..128].map(Step::Copy));
+    // Pages with a place between them, the last page of a piece, and a private page in the way.
+    assert_eq!([40, 81, 511].map(|page| write(1, page)), [40..44, 80..84, 508..512].map(Step::Copy));
+    assert_eq!(write(1, 72), Step::Copy(72..76));
+    assert_eq!(write(1, 76), Step::Copy(76..80));
+    assert_eq!(write(1, 64), Step::Copy(64..68));
+    assert_eq!(write(1, 68), Step::Copy(68..72));
+    assert_eq!(write(1, 84), Step::Copy(84..104));
+}

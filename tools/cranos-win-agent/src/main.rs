@@ -23,6 +23,7 @@ fn main() {
     use std::time::{Duration, Instant};
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
+    use cranos_win_agent::pace::{Pace, TYPING};
     use cranos_win_agent::reconnect::pause_before_connect;
     use cranos_win_agent::{clock, look};
     use cranos_win_agent::proto::{
@@ -37,7 +38,7 @@ fn main() {
 
     use win32::{
         DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard, attach_parent_console,
-        capture_and_encode_window, dispatch_win_event, enumerate_visible_windows,
+        capture_and_encode_window, come_before_programs, dispatch_win_event, enumerate_visible_windows,
         query_session_identity, release_modifier_keys,
     };
 
@@ -100,6 +101,7 @@ fn main() {
         }
     };
 
+    come_before_programs();
     let addr = opts.addr;
     let include_unmanaged = opts.include_unmanaged;
     let mod_release_dwell = Duration::from_millis(opts.mod_release_dwell_ms);
@@ -137,6 +139,7 @@ fn main() {
         last_sent_w: u32,
         last_sent_h: u32,
         last_capture_submit: Instant,
+        pace: Pace,
         resize: ResizeAckTracker,
     }
 
@@ -184,6 +187,7 @@ fn main() {
                     last_sent_w: 0,
                     last_sent_h: 0,
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
+                    pace: Pace::awake(Instant::now()),
                     resize: ResizeAckTracker::new(),
                 },
             );
@@ -253,8 +257,17 @@ fn main() {
                 }
             }
 
-            while let Ok(Some(frame)) = decoder.pop() {
+            loop {
+                let frame = match decoder.pop() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(why) => {
+                        logger.log(&format!("broken message of the gateway: {why}"));
+                        break 'conn;
+                    }
+                };
                 match frame {
+                    HostFrame::Unknown => {}
                     HostFrame::HelloAck { agent_gen, caps } => {
                         hello_acked = true;
                         host_caps = caps;
@@ -299,10 +312,11 @@ fn main() {
                         // Validate window ownership & token BEFORE queueing/coalescing so a stale
                         // token can never coalesce against or perturb a live window's input queue.
                         if let Some(&hwnd) = hwnd_by_local.get(&local_win_id)
-                            && let Some(tw) = windows_by_hwnd.get(&hwnd)
+                            && let Some(tw) = windows_by_hwnd.get_mut(&hwnd)
                             && tw.host_token != 0
                             && tw.host_token == host_token
                         {
+                            tw.pace = Pace::awake(Instant::now());
                             event_queue.push(QueuedWinEvent {
                                 kind,
                                 a,
@@ -433,6 +447,7 @@ fn main() {
                     }
 
                     let pid_map = runs.pid_to_run_map();
+                    runs.raise(&pid_map);
                     let mut discovered: Vec<DiscoveredWin> =
                         enumerate_visible_windows(&pid_map, include_unmanaged);
                     // Ensure owners are mapped before owned modal dialogs so parent_local_id resolves.
@@ -559,6 +574,7 @@ fn main() {
                                     last_sent_w: 0,
                                     last_sent_h: 0,
                                     last_capture_submit: Instant::now() - Duration::from_secs(1),
+                                    pace: Pace::awake(Instant::now()),
                                     resize: ResizeAckTracker::new(),
                                 },
                             );
@@ -568,15 +584,12 @@ fn main() {
 
                 // 4. Submit off-thread capture + hash + RLE/Raw encoding jobs into the bounded
                 //    worker pool in round-robin window order so sibling windows never starve.
-                //    Throttle to 10 Hz while a keystroke burst is draining (30 Hz once idle) so
-                //    1-vCPU guests prioritize interactive input while still refreshing siblings.
+                //    Throttle to 10 Hz while a keystroke burst is draining so 1-vCPU guests
+                //    prioritize interactive input while still refreshing siblings. `pace` gives the
+                //    rate of all other times.
                 if last_state == Some(GuestSessionState::DesktopReadyUnlocked) {
                     let now = Instant::now();
-                    let capture_interval = if event_queue.is_empty() {
-                        Duration::from_millis(33)
-                    } else {
-                        Duration::from_millis(100)
-                    };
+                    let typing = !event_queue.is_empty();
                     let tx_busy = tx_queue.queued_frame_bytes() >= 512 * 1024;
                     let mut candidates: Vec<(u32, u64)> = windows_by_hwnd
                         .iter()
@@ -585,7 +598,7 @@ fn main() {
                             if tw.host_token == 0
                                 || (!needs_ack
                                     && now.duration_since(tw.last_capture_submit)
-                                        < capture_interval)
+                                        < if typing { TYPING } else { tw.pace.pause() })
                             {
                                 return None;
                             }
@@ -625,6 +638,7 @@ fn main() {
                                 })
                             }) {
                                 tw.last_capture_submit = now;
+                                tw.pace.looked(now);
                                 capture_rr_cursor = capture_rr_cursor.wrapping_add(1);
                             }
                         }
@@ -651,6 +665,7 @@ fn main() {
                     {
                         continue;
                     }
+                    tw.pace.changed();
                     let next_seq = tw.commit_seq.saturating_add(1);
                     let hdr = encode_win_frame_header_for_caps(
                         tw.local_win_id,

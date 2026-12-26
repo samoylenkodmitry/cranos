@@ -251,6 +251,7 @@ pub mod source_store;
 pub mod stick;
 pub mod sticks;
 pub mod storage_driver_sdk;
+pub mod storage_fs_hotpath;
 pub mod storage_rpc;
 pub mod storage_service;
 pub mod storage_vfs_hotpath;

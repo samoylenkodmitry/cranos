@@ -5,11 +5,13 @@
 //! so a desktop without work sends none. The disks with FAT32 are not in this list, because CranOS
 //! must read their whole table for the free space. A capture checks these disks before it writes.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::disk_space::DiskSpace;
-use cranos_runtime::snapshot_store_init::format_size_human;
+use cranos_runtime::storage_fs_hotpath::{
+    write_disk_full_message_into, write_disk_low_space_message_into,
+};
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{OP_STATFS, STATUS_OK, VfsStatFs};
@@ -26,6 +28,8 @@ const MAX_FAILED: usize = 8;
 
 /// `true` at the start, so CranOS looks once when the disks are ready.
 static WRITTEN: AtomicBool = AtomicBool::new(true);
+static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+static LOOK_BUSY: AtomicBool = AtomicBool::new(false);
 static FAILED: SpinMutex<Vec<(Binding, String)>> = SpinMutex::new(Vec::new());
 static LOOK: SpinMutex<Look> = SpinMutex::new(Look { space: DiskSpace::new(), next_ns: 0, open: None, left: Vec::new() });
 
@@ -38,7 +42,7 @@ struct Look {
 
 /// A request that can change the free space of a disk is on its way.
 pub fn written() {
-    WRITTEN.store(true, Ordering::Relaxed);
+    WRITTEN.store(true, Ordering::Release);
 }
 
 /// The disk had no space for a request of this guest. Every core can call it.
@@ -46,26 +50,43 @@ pub fn failed(guest: Binding, vol: &str) {
     let mut failed = FAILED.lock();
     if failed.len() < MAX_FAILED && failed.iter().all(|(known, _)| *known != guest) {
         failed.push((guest, vol.into()));
+        HAS_FAILED.store(true, Ordering::Release);
     }
 }
 
 /// Returns `true` when the desktop has a new message.
 pub fn poll(shared: &Shared) -> bool {
-    let now = now_nanos();
-    let failed = core::mem::take(&mut *FAILED.lock());
     let mut changed = false;
-    for (guest, vol) in failed {
-        if LOOK.lock().space.is_failure_news(guest, now) {
-            let title = format!("{} could not save", name_of(guest));
-            tell(shared, &vol, title, |disk| format!("{disk} is full. Delete files or empty the trash."));
-            changed = true;
+    let now = if HAS_FAILED.swap(false, Ordering::AcqRel) {
+        let now = now_nanos();
+        let failed = core::mem::take(&mut *FAILED.lock());
+        for (guest, vol) in failed {
+            if LOOK.lock().space.is_failure_news(guest, now) {
+                let mut title = name_of(guest);
+                title.push_str(" could not save");
+                tell(shared, &vol, title, |disk| {
+                    let mut out = String::with_capacity(disk.len() + 48);
+                    write_disk_full_message_into(disk, &mut out);
+                    out
+                });
+                changed = true;
+            }
         }
-    }
+        now
+    } else if !LOOK_BUSY.load(Ordering::Acquire) && !WRITTEN.load(Ordering::Acquire) {
+        return false;
+    } else {
+        now_nanos()
+    };
     let Some((vol, free, total)) = look(now) else { return changed };
     if !LOOK.lock().space.is_news(&vol, free, total) {
         return changed;
     }
-    let text = |disk: &str| format!("{disk} has {} left. Programs cannot save on a full disk.", format_size_human(free));
+    let text = |disk: &str| {
+        let mut out = String::with_capacity(disk.len() + 64);
+        write_disk_low_space_message_into(disk, free, &mut out);
+        out
+    };
     tell(shared, &vol, "A disk is almost full".into(), text);
     true
 }
@@ -91,24 +112,39 @@ pub(crate) fn name_of(guest: Binding) -> String {
 /// Asks the storage service for the free space of one disk after the other. Returns one answer.
 fn look(now: u64) -> Option<(String, u64, u64)> {
     let mut look = LOOK.lock();
-    if let Some((vol, ticket)) = look.open.take() {
+    let result = if let Some((vol, ticket)) = look.open.take() {
         match storage_bridge::poll_vfs2_rpc(ticket) {
-            None => look.open = Some((vol, ticket)),
-            Some(reply) => {
-                let (free, total) = space(&reply.ok()?)?;
-                return Some((vol, free, total));
+            None => {
+                look.open = Some((vol, ticket));
+                None
             }
+            Some(reply) => reply
+                .ok()
+                .and_then(|msg| space(&msg))
+                .map(|(free, total)| (vol, free, total)),
         }
-        return None;
-    }
-    if let Some(vol) = look.left.pop() {
-        let ticket = storage_bridge::submit_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, format!("/{vol}").into_bytes()).ok()?;
-        look.open = Some((vol, ticket));
-    } else if now >= look.next_ns && storage_bridge::is_service_ready() && WRITTEN.swap(false, Ordering::Relaxed) {
-        look.next_ns = now + LOOK_NS;
-        look.left = storage_bridge::writable_volumes();
-    }
-    None
+    } else if let Some(vol) = look.left.pop() {
+        let mut path = Vec::with_capacity(1 + vol.len());
+        path.push(b'/');
+        path.extend_from_slice(vol.as_bytes());
+        if let Ok(ticket) =
+            storage_bridge::submit_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, path)
+        {
+            look.open = Some((vol, ticket));
+        }
+        None
+    } else {
+        if now >= look.next_ns
+            && storage_bridge::is_service_ready()
+            && WRITTEN.swap(false, Ordering::AcqRel)
+        {
+            look.next_ns = now + LOOK_NS;
+            look.left = storage_bridge::writable_volumes();
+        }
+        None
+    };
+    LOOK_BUSY.store(look.open.is_some() || !look.left.is_empty(), Ordering::Release);
+    result
 }
 
 fn space(reply: &VfsMessage) -> Option<(u64, u64)> {

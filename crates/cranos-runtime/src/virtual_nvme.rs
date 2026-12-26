@@ -4,7 +4,10 @@
 //! DMA lets both EDK2 OVMF and Windows 11 boot straight from a CranOS disk image using inbox drivers
 //! with zero slipstreamed storage drivers.
 
+#![forbid(unsafe_code)]
+
 use alloc::boxed::Box;
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::sync::Arc;
@@ -61,11 +64,7 @@ impl NvmeNamespaceSpec {
     /// an optional LBA 1 GPT header (`"EFI PART"`). Including `backing_id` distinguishes two
     /// clones that share an identical GPT Disk GUID while staying invariant across namespace
     /// reordering and physical disk index changes.
-    pub fn from_backing_and_gpt(
-        sectors: u64,
-        backing_id: &[u8],
-        gpt_lba1: Option<&[u8]>,
-    ) -> Self {
+    pub fn from_backing_and_gpt(sectors: u64, backing_id: &[u8], gpt_lba1: Option<&[u8]>) -> Self {
         let mut key = Vec::with_capacity(backing_id.len() + 32);
         key.extend_from_slice(b"inst:");
         key.extend_from_slice(backing_id);
@@ -163,7 +162,10 @@ impl CowRejectReason {
 
     /// Returns `true` when the CoW overlay itself is out of capacity or host RAM.
     pub const fn is_capacity_exhaustion(self) -> bool {
-        matches!(self, Self::BudgetExceeded | Self::HostMemoryLow | Self::AllocFailed)
+        matches!(
+            self,
+            Self::BudgetExceeded | Self::HostMemoryLow | Self::AllocFailed
+        )
     }
 }
 
@@ -307,108 +309,107 @@ fn try_alloc_zeroed(len: usize) -> Option<Box<[u8]>> {
     Some(buf.into_boxed_slice())
 }
 
-/// Sparse 4 KiB copy-on-write page overlay backed by contiguous variable-size slabs (up to 1 MiB)
-/// so multi-hundred-MiB guest writes avoid per-page heap fragmentation and coalesce cleanly on
-/// drop.
-///
-/// Dirty 4 KiB pages are served from RAM while maximal contiguous clean runs are coalesced
-/// into single backing reads so multi-sector guest requests avoid per-page I/O overhead.
+fn slab_slot_slice(chunks: &[Box<[u8]>], slot: u32) -> &[u8] {
+    if slot == COW_DROPPED {
+        return &COW_ZEROS;
+    }
+    let chunk = (slot >> 8) as usize;
+    let page = (slot & 0xFF) as usize;
+    let start = page * COW_PAGE_BYTES;
+    &chunks[chunk][start..start + COW_PAGE_BYTES]
+}
+
+fn copy_overlay_page_step<F>(
+    page_start: u64,
+    page: &[u8],
+    off: &mut u64,
+    pos: &mut usize,
+    dst: &mut [u8],
+    read_backing: &mut F,
+) -> bool
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
+    if *off < page_start {
+        let gap = (page_start - *off) as usize;
+        if !read_backing(*off, &mut dst[*pos..*pos + gap]) {
+            return false;
+        }
+        *off += gap as u64;
+        *pos += gap;
+    }
+    let page_off = (*off & 4095) as usize;
+    let take = (dst.len() - *pos).min(COW_PAGE_BYTES - page_off);
+    dst[*pos..*pos + take].copy_from_slice(&page[page_off..page_off + take]);
+    *off += take as u64;
+    *pos += take;
+    true
+}
+
+fn read_slab_map_range<F>(
+    pages: &BTreeMap<u64, u32>,
+    chunks: &[Box<[u8]>],
+    byte_off: u64,
+    dst: &mut [u8],
+    mut read_backing: F,
+) -> bool
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
+    if dst.is_empty() {
+        return true;
+    }
+    if pages.is_empty() {
+        return read_backing(byte_off, dst);
+    }
+    let first_page = byte_off >> 12;
+    let Some(end_byte_inclusive) = byte_off.checked_add((dst.len() - 1) as u64) else {
+        return false;
+    };
+    let last_page = end_byte_inclusive >> 12;
+    let mut off = byte_off;
+    let mut pos = 0usize;
+
+    for (&page_idx, &slot) in pages.range(first_page..=last_page) {
+        let page = slab_slot_slice(chunks, slot);
+        if !copy_overlay_page_step(
+            page_idx << 12,
+            page,
+            &mut off,
+            &mut pos,
+            dst,
+            &mut read_backing,
+        ) {
+            return false;
+        }
+    }
+
+    if pos < dst.len() {
+        return read_backing(off, &mut dst[pos..]);
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
-pub struct CowOverlay {
-    pages: BTreeMap<u64, u32>,
-    /// How many of `pages` are [`COW_DROPPED`].
+struct CowSlabPool {
     dropped: usize,
-    /// Places in `chunks` that a dropped page gave back. Their bytes are old.
     free: Vec<u32>,
     chunks: Vec<Box<[u8]>>,
     cursor: (usize, usize),
     slab_bytes: usize,
     slab_max_pages: usize,
-    max_pages: usize,
 }
 
-impl CowOverlay {
-    /// Creates an empty overlay capped at `max_pages` dirty 4 KiB pages (when used standalone)
-    /// using contiguous slabs up to 1 MiB (`COW_SLAB_MAX_PAGES`).
-    pub const fn new(max_pages: usize) -> Self {
+impl CowSlabPool {
+    const fn new(slab_max_pages: usize) -> Self {
         Self {
-            pages: BTreeMap::new(),
             dropped: 0,
             free: Vec::new(),
             chunks: Vec::new(),
             cursor: (0, 0),
             slab_bytes: 0,
-            slab_max_pages: COW_SLAB_MAX_PAGES,
-            max_pages,
+            slab_max_pages,
         }
-    }
-
-    /// Creates an empty overlay governed by an external shared [`CowBudget`].
-    pub const fn new_shared() -> Self {
-        Self::new(usize::MAX)
-    }
-
-    /// Creates an empty overlay with an explicit per-slab page ceiling (`1..=256`).
-    pub fn with_slab_pages(max_pages: usize, slab_max_pages: usize) -> Self {
-        Self {
-            pages: BTreeMap::new(),
-            dropped: 0,
-            free: Vec::new(),
-            chunks: Vec::new(),
-            cursor: (0, 0),
-            slab_bytes: 0,
-            slab_max_pages: slab_max_pages.clamp(1, COW_SLAB_MAX_PAGES),
-            max_pages,
-        }
-    }
-
-    /// Number of dirty 4 KiB pages currently held in RAM.
-    pub fn page_count(&self) -> usize {
-        self.pages.len() - self.dropped
-    }
-
-    /// The page needs no new memory for a write.
-    fn has_memory(&self, page: u64) -> bool {
-        self.pages.get(&page).is_some_and(|&slot| slot != COW_DROPPED)
-    }
-
-    /// Drops the whole pages of a range. Their memory takes the next new pages. A dropped page reads as
-    /// zeros, because its old bytes on the disk below are older than the last write of the guest. A page
-    /// without a change stays as it is.
-    pub fn drop_range(&mut self, byte_off: u64, len: u64, budget: &mut CowBudget) {
-        let first = byte_off.div_ceil(COW_PAGE_BYTES as u64);
-        let end = byte_off.saturating_add(len) / COW_PAGE_BYTES as u64;
-        if first >= end {
-            return;
-        }
-        for slot in self.pages.range_mut(first..end).map(|(_, slot)| slot).filter(|slot| **slot != COW_DROPPED) {
-            if self.free.try_reserve(1).is_err() {
-                return;
-            }
-            self.free.push(core::mem::replace(slot, COW_DROPPED));
-            self.dropped += 1;
-            budget.used_pages = budget.used_pages.saturating_sub(1);
-        }
-    }
-
-    /// Number of contiguous slab allocations currently owned by this overlay.
-    pub fn slab_count(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Total slab payload bytes currently allocated by this overlay.
-    pub const fn slab_bytes(&self) -> usize {
-        self.slab_bytes
-    }
-
-    fn slot_slice(&self, slot: u32) -> &[u8] {
-        if slot == COW_DROPPED {
-            return &COW_ZEROS;
-        }
-        let chunk = (slot >> 8) as usize;
-        let page = (slot & 0xFF) as usize;
-        let start = page * COW_PAGE_BYTES;
-        &self.chunks[chunk][start..start + COW_PAGE_BYTES]
     }
 
     fn slot_slice_mut(&mut self, slot: u32) -> &mut [u8] {
@@ -420,7 +421,9 @@ impl CowOverlay {
 
     fn free_slots(&self) -> usize {
         let (chunk_idx, next_page) = self.cursor;
-        let tail = self.chunks.get(chunk_idx).map_or(0, |chunk| (chunk.len() / COW_PAGE_BYTES).saturating_sub(next_page));
+        let tail = self.chunks.get(chunk_idx).map_or(0, |chunk| {
+            (chunk.len() / COW_PAGE_BYTES).saturating_sub(next_page)
+        });
         self.free.len() + tail
     }
 
@@ -440,44 +443,113 @@ impl CowOverlay {
         slot
     }
 
+    fn init_new_page_slot(
+        &mut self,
+        page_idx: u64,
+        first_page: u64,
+        last_page: u64,
+        staged_first: &mut Option<Box<[u8]>>,
+        staged_last: &mut Option<Box<[u8]>>,
+    ) -> u32 {
+        let slot = self.take_preallocated_slot();
+        let dst_page = self.slot_slice_mut(slot);
+        if page_idx == first_page
+            && let Some(p) = staged_first.take()
+        {
+            dst_page.copy_from_slice(&p);
+        } else if page_idx == last_page
+            && let Some(p) = staged_last.take()
+        {
+            dst_page.copy_from_slice(&p);
+        }
+        slot
+    }
+}
+
+/// Sparse 4 KiB copy-on-write page overlay backed by contiguous variable-size slabs (up to 1 MiB)
+/// so multi-hundred-MiB guest writes avoid per-page heap fragmentation and coalesce cleanly on
+/// drop.
+///
+/// Dirty 4 KiB pages are served from RAM while maximal contiguous clean runs are coalesced
+/// into single backing reads so multi-sector guest requests avoid per-page I/O overhead.
+#[derive(Clone, Debug)]
+pub struct CowOverlay {
+    pages: BTreeMap<u64, u32>,
+    slabs: CowSlabPool,
+    max_pages: usize,
+}
+
+impl CowOverlay {
+    /// Creates an empty overlay capped at `max_pages` dirty 4 KiB pages (when used standalone)
+    /// using contiguous slabs up to 1 MiB (`COW_SLAB_MAX_PAGES`).
+    pub const fn new(max_pages: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            slabs: CowSlabPool::new(COW_SLAB_MAX_PAGES),
+            max_pages,
+        }
+    }
+
+    /// Creates an empty overlay governed by an external shared [`CowBudget`].
+    pub const fn new_shared() -> Self {
+        Self::new(usize::MAX)
+    }
+
+    /// Creates an empty overlay with an explicit per-slab page ceiling (`1..=256`).
+    pub fn with_slab_pages(max_pages: usize, slab_max_pages: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            slabs: CowSlabPool::new(slab_max_pages.clamp(1, COW_SLAB_MAX_PAGES)),
+            max_pages,
+        }
+    }
+
+    /// Number of dirty 4 KiB pages currently held in RAM.
+    pub fn page_count(&self) -> usize {
+        self.pages.len() - self.slabs.dropped
+    }
+
+    /// Drops the whole pages of a range. Their memory takes the next new pages. A dropped page reads as
+    /// zeros, because its old bytes on the disk below are older than the last write of the guest. A page
+    /// without a change stays as it is.
+    pub fn drop_range(&mut self, byte_off: u64, len: u64, budget: &mut CowBudget) {
+        let first = byte_off.div_ceil(COW_PAGE_BYTES as u64);
+        let end = byte_off.saturating_add(len) / COW_PAGE_BYTES as u64;
+        if first >= end {
+            return;
+        }
+        for slot in self
+            .pages
+            .range_mut(first..end)
+            .map(|(_, slot)| slot)
+            .filter(|slot| **slot != COW_DROPPED)
+        {
+            if self.slabs.free.try_reserve(1).is_err() {
+                return;
+            }
+            self.slabs.free.push(core::mem::replace(slot, COW_DROPPED));
+            self.slabs.dropped += 1;
+            budget.used_pages = budget.used_pages.saturating_sub(1);
+        }
+    }
+
+    /// Number of contiguous slab allocations currently owned by this overlay.
+    pub fn slab_count(&self) -> usize {
+        self.slabs.chunks.len()
+    }
+
+    /// Total slab payload bytes currently allocated by this overlay.
+    pub const fn slab_bytes(&self) -> usize {
+        self.slabs.slab_bytes
+    }
+
     /// Reads `dst.len()` bytes starting at `byte_off`, serving dirty 4 KiB pages from
     /// memory and coalescing contiguous clean spans into single `read_backing` calls.
-    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], mut read_backing: F) -> bool
+    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], read_backing: F) -> bool
     where
         F: FnMut(u64, &mut [u8]) -> bool,
     {
-        let mut off = byte_off;
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let page_idx = off >> 12;
-            let page_off = (off & 4095) as usize;
-            let take = (dst.len() - pos).min(COW_PAGE_BYTES - page_off);
-            if let Some(&slot) = self.pages.get(&page_idx) {
-                let page = self.slot_slice(slot);
-                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
-                off = off.saturating_add(take as u64);
-                pos += take;
-                continue;
-            }
-            let run_start_off = off;
-            let run_start_pos = pos;
-            off = off.saturating_add(take as u64);
-            pos += take;
-            while pos < dst.len() {
-                let next_page = off >> 12;
-                if self.pages.contains_key(&next_page) {
-                    break;
-                }
-                let next_off = (off & 4095) as usize;
-                let step = (dst.len() - pos).min(COW_PAGE_BYTES - next_off);
-                off = off.saturating_add(step as u64);
-                pos += step;
-            }
-            if !read_backing(run_start_off, &mut dst[run_start_pos..pos]) {
-                return false;
-            }
-        }
-        true
+        read_slab_map_range(&self.pages, &self.slabs.chunks, byte_off, dst, read_backing)
     }
 
     /// Atomically writes `src` into this standalone overlay starting at `byte_off`.
@@ -491,7 +563,7 @@ impl CowOverlay {
     {
         let mut local = CowBudget::new(self.max_pages, 0);
         local.used_pages = self.page_count();
-        local.slab_bytes = self.slab_bytes;
+        local.slab_bytes = self.slabs.slab_bytes;
         self.write_range_budgeted(byte_off, src, &mut local, || usize::MAX, read_backing)
             .is_ok()
     }
@@ -528,50 +600,49 @@ impl CowOverlay {
         let first_page = byte_off >> 12;
         let last_page = (end_off - 1) >> 12;
 
-        // 1. Count genuinely new pages and validate against both local and shared caps up front.
-        let mut new_pages = 0usize;
-        let mut p = first_page;
-        while p <= last_page {
-            if !self.has_memory(p) {
-                new_pages = new_pages.saturating_add(1);
-                if self.page_count().saturating_add(new_pages) > self.max_pages
-                    || budget.used_pages.saturating_add(new_pages) > budget.max_pages
-                {
-                    return Err(CowRejectReason::BudgetExceeded);
-                }
-            }
-            if p == u64::MAX {
-                break;
-            }
-            p += 1;
+        // 1. Count genuinely new pages via a single BTreeMap range scan and validate caps up front.
+        let total_pages = usize::try_from(last_page - first_page)
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .ok_or(CowRejectReason::InvalidRange)?;
+        let existing_with_mem = self
+            .pages
+            .range(first_page..=last_page)
+            .filter(|&(_, &slot)| slot != COW_DROPPED)
+            .count();
+        let new_pages = total_pages.saturating_sub(existing_with_mem);
+        if self.page_count().saturating_add(new_pages) > self.max_pages
+            || budget.used_pages.saturating_add(new_pages) > budget.max_pages
+        {
+            return Err(CowRejectReason::BudgetExceeded);
         }
 
         // 2. Stage clean partial edge pages before allocating slabs or mutating existing pages.
-        let first_off = (byte_off & 4095) as usize;
-        let first_take = src.len().min(COW_PAGE_BYTES - first_off);
-        let is_dropped = |page: u64| self.pages.get(&page) == Some(&COW_DROPPED);
-        let mut staged_first = if !self.has_memory(first_page)
-            && (first_off != 0 || first_take != COW_PAGE_BYTES)
-        {
+        let mut stage_edge = |page_idx: u64| -> Result<Option<Box<[u8]>>, CowRejectReason> {
+            let need_backing = match self.pages.get(&page_idx) {
+                Some(&slot) if slot != COW_DROPPED => return Ok(None),
+                Some(_) => false,
+                None => true,
+            };
             let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
-            if !is_dropped(first_page) && !read_backing(first_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+            if need_backing
+                && !read_backing(page_idx.saturating_mul(COW_PAGE_BYTES as u64), &mut page)
+            {
                 return Err(CowRejectReason::BackingReadFailed);
             }
-            Some(page)
+            Ok(Some(page))
+        };
+        let first_off = (byte_off & 4095) as usize;
+        let first_take = src.len().min(COW_PAGE_BYTES - first_off);
+        let mut staged_first = if first_off != 0 || first_take != COW_PAGE_BYTES {
+            stage_edge(first_page)?
         } else {
             None
         };
 
         let last_len = ((end_off - 1) & 4095) as usize + 1;
-        let mut staged_last = if last_page != first_page
-            && !self.has_memory(last_page)
-            && last_len < COW_PAGE_BYTES
-        {
-            let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
-            if !is_dropped(last_page) && !read_backing(last_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
-                return Err(CowRejectReason::BackingReadFailed);
-            }
-            Some(page)
+        let mut staged_last = if last_page != first_page && last_len < COW_PAGE_BYTES {
+            stage_edge(last_page)?
         } else {
             None
         };
@@ -581,7 +652,7 @@ impl CowOverlay {
         let mut new_slabs: Vec<Box<[u8]>> = Vec::new();
         let mut added_slab_bytes = 0usize;
         if new_pages > 0 {
-            let tail_free = self.free_slots();
+            let tail_free = self.slabs.free_slots();
             let mut deficit = new_pages.saturating_sub(tail_free);
             let shared_rem = budget.max_pages.saturating_sub(budget.used_pages);
             let local_rem = self.max_pages.saturating_sub(self.page_count());
@@ -595,11 +666,11 @@ impl CowOverlay {
                 }
             } else {
                 while deficit > 0 {
-                    let next_chunk_idx = self.chunks.len().saturating_add(new_slabs.len());
+                    let next_chunk_idx = self.slabs.chunks.len().saturating_add(new_slabs.len());
                     if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
                         return Err(CowRejectReason::BudgetExceeded);
                     }
-                    let ramp = (16usize << next_chunk_idx.min(4)).min(self.slab_max_pages);
+                    let ramp = (16usize << next_chunk_idx.min(4)).min(self.slabs.slab_max_pages);
                     let slab_pages = ramp.min(rem_budget).max(1);
                     let slab_bytes = slab_pages
                         .checked_mul(COW_PAGE_BYTES)
@@ -620,17 +691,18 @@ impl CowOverlay {
                     deficit = deficit.saturating_sub(slab_pages);
                     rem_budget = rem_budget.saturating_sub(slab_pages);
                 }
-                self.chunks
+                self.slabs
+                    .chunks
                     .try_reserve(new_slabs.len())
                     .map_err(|_| CowRejectReason::AllocFailed)?;
             }
         }
 
         // 4. Commit slabs and page bytes infallibly now that capacity, backing reads, and slabs
-        //    are all secured.
+        //    are all secured, using a single BTreeMap Entry lookup per page.
         if !new_slabs.is_empty() {
-            self.chunks.extend(new_slabs);
-            self.slab_bytes = self.slab_bytes.saturating_add(added_slab_bytes);
+            self.slabs.chunks.extend(new_slabs);
+            self.slabs.slab_bytes = self.slabs.slab_bytes.saturating_add(added_slab_bytes);
             budget.slab_bytes = budget.slab_bytes.saturating_add(added_slab_bytes);
         }
 
@@ -640,61 +712,89 @@ impl CowOverlay {
             let page_idx = off >> 12;
             let page_off = (off & 4095) as usize;
             let take = (src.len() - pos).min(COW_PAGE_BYTES - page_off);
-            let slot = if let Some(&existing) = self.pages.get(&page_idx).filter(|slot| **slot != COW_DROPPED) {
-                existing
-            } else {
-                let slot = self.take_preallocated_slot();
-                let dst_page = self.slot_slice_mut(slot);
-                if page_idx == first_page
-                    && let Some(p) = staged_first.take()
-                {
-                    dst_page.copy_from_slice(&p);
-                } else if page_idx == last_page
-                    && let Some(p) = staged_last.take()
-                {
-                    dst_page.copy_from_slice(&p);
+            let slot = match self.pages.entry(page_idx) {
+                Entry::Occupied(occ) if *occ.get() != COW_DROPPED => *occ.get(),
+                Entry::Occupied(mut occ) => {
+                    let slot = self.slabs.init_new_page_slot(
+                        page_idx,
+                        first_page,
+                        last_page,
+                        &mut staged_first,
+                        &mut staged_last,
+                    );
+                    *occ.get_mut() = slot;
+                    self.slabs.dropped -= 1;
+                    budget.used_pages = budget.used_pages.saturating_add(1);
+                    slot
                 }
-                if self.pages.insert(page_idx, slot).is_some() {
-                    self.dropped -= 1;
+                Entry::Vacant(vac) => {
+                    let slot = self.slabs.init_new_page_slot(
+                        page_idx,
+                        first_page,
+                        last_page,
+                        &mut staged_first,
+                        &mut staged_last,
+                    );
+                    vac.insert(slot);
+                    budget.used_pages = budget.used_pages.saturating_add(1);
+                    slot
                 }
-                budget.used_pages = budget.used_pages.saturating_add(1);
-                slot
             };
-            let dst_page = self.slot_slice_mut(slot);
+            let dst_page = self.slabs.slot_slice_mut(slot);
             dst_page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
             off = off.saturating_add(take as u64);
             pos += take;
         }
         Ok(())
     }
+
     /// Inserts or overwrites one full 4 KiB page directly into slab storage without reading backing.
     pub(crate) fn push_page(&mut self, page_idx: u64, page: &[u8; COW_PAGE_BYTES]) -> bool {
-        if let Some(&existing) = self.pages.get(&page_idx).filter(|slot| **slot != COW_DROPPED) {
-            self.slot_slice_mut(existing).copy_from_slice(page);
-            return true;
-        }
-        if self.page_count() >= self.max_pages {
-            return false;
-        }
-        if self.free_slots() == 0 {
-            let next_chunk_idx = self.chunks.len();
-            if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
-                return false;
+        let alloc_new_slab = |slabs: &mut CowSlabPool| -> Option<u32> {
+            if slabs.free_slots() == 0 {
+                let next_chunk_idx = slabs.chunks.len();
+                if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
+                    return None;
+                }
+                let ramp = (16usize << next_chunk_idx.min(4)).min(slabs.slab_max_pages);
+                let slab_bytes = ramp * COW_PAGE_BYTES;
+                let slab = try_alloc_zeroed(slab_bytes)?;
+                slabs.chunks.push(slab);
+                slabs.slab_bytes = slabs.slab_bytes.saturating_add(slab_bytes);
             }
-            let ramp = (16usize << next_chunk_idx.min(4)).min(self.slab_max_pages);
-            let slab_bytes = ramp * COW_PAGE_BYTES;
-            let Some(slab) = try_alloc_zeroed(slab_bytes) else {
-                return false;
-            };
-            self.chunks.push(slab);
-            self.slab_bytes = self.slab_bytes.saturating_add(slab_bytes);
+            let slot = slabs.take_preallocated_slot();
+            slabs.slot_slice_mut(slot).copy_from_slice(page);
+            Some(slot)
+        };
+
+        let at_cap = self.page_count() >= self.max_pages;
+        match self.pages.entry(page_idx) {
+            Entry::Occupied(occ) if *occ.get() != COW_DROPPED => {
+                self.slabs.slot_slice_mut(*occ.get()).copy_from_slice(page);
+                true
+            }
+            Entry::Occupied(mut occ) => {
+                if at_cap {
+                    return false;
+                }
+                let Some(slot) = alloc_new_slab(&mut self.slabs) else {
+                    return false;
+                };
+                *occ.get_mut() = slot;
+                self.slabs.dropped -= 1;
+                true
+            }
+            Entry::Vacant(vac) => {
+                if at_cap {
+                    return false;
+                }
+                let Some(slot) = alloc_new_slab(&mut self.slabs) else {
+                    return false;
+                };
+                vac.insert(slot);
+                true
+            }
         }
-        let slot = self.take_preallocated_slot();
-        self.slot_slice_mut(slot).copy_from_slice(page);
-        if self.pages.insert(page_idx, slot).is_some() {
-            self.dropped -= 1;
-        }
-        true
     }
 
     /// Consumes this overlay and moves its `BTreeMap` and 1 MiB slabs directly into an immutable
@@ -702,8 +802,8 @@ impl CowOverlay {
     pub fn into_frozen(self) -> FrozenCowLayer {
         FrozenCowLayer {
             pages: self.pages,
-            chunks: self.chunks,
-            slab_bytes: self.slab_bytes,
+            chunks: self.slabs.chunks,
+            slab_bytes: self.slabs.slab_bytes,
         }
     }
 
@@ -712,8 +812,8 @@ impl CowOverlay {
     pub fn freeze_layer(&self) -> FrozenCowLayer {
         FrozenCowLayer {
             pages: self.pages.clone(),
-            chunks: self.chunks.clone(),
-            slab_bytes: self.slab_bytes,
+            chunks: self.slabs.chunks.clone(),
+            slab_bytes: self.slabs.slab_bytes,
         }
     }
 }
@@ -793,7 +893,9 @@ impl FrozenCowLayer {
 
     /// Sorted iterator over `(page_idx, page_bytes)` entries for deterministic snapshot encoding.
     pub fn pages(&self) -> impl Iterator<Item = (u64, &[u8; COW_PAGE_BYTES])> + '_ {
-        self.pages.iter().map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
+        self.pages
+            .iter()
+            .map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
     }
 
     /// The pages in the order of their numbers, as ranges.
@@ -802,10 +904,18 @@ impl FrozenCowLayer {
         for (&page, &slot) in &self.pages {
             let dropped = slot == COW_DROPPED;
             match runs.last_mut() {
-                Some(run) if run.dropped == dropped && run.first + u64::from(run.pages) == page && run.pages < u32::MAX => {
+                Some(run)
+                    if run.dropped == dropped
+                        && run.first + u64::from(run.pages) == page
+                        && run.pages < u32::MAX =>
+                {
                     run.pages += 1;
                 }
-                _ => runs.push(CowRun { first: page, pages: 1, dropped }),
+                _ => runs.push(CowRun {
+                    first: page,
+                    pages: 1,
+                    dropped,
+                }),
             }
         }
         runs
@@ -813,7 +923,11 @@ impl FrozenCowLayer {
 
     /// The places of the pages with memory, in the order of their numbers. See [`Self::page_at`].
     pub fn places(&self) -> Vec<u32> {
-        self.pages.values().copied().filter(|slot| *slot != COW_DROPPED).collect()
+        self.pages
+            .values()
+            .copied()
+            .filter(|slot| *slot != COW_DROPPED)
+            .collect()
     }
 
     pub fn page_at(&self, place: u32) -> &[u8; COW_PAGE_BYTES] {
@@ -827,44 +941,11 @@ impl FrozenCowLayer {
 
     /// Reads `dst.len()` bytes starting at `byte_off`, serving frozen base pages from this layer
     /// and coalescing clean spans into `read_backing`.
-    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], mut read_backing: F) -> bool
+    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], read_backing: F) -> bool
     where
         F: FnMut(u64, &mut [u8]) -> bool,
     {
-        if self.pages.is_empty() {
-            return read_backing(byte_off, dst);
-        }
-        let mut off = byte_off;
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let page_idx = off >> 12;
-            let page_off = (off & 4095) as usize;
-            let take = (dst.len() - pos).min(COW_PAGE_BYTES - page_off);
-            if let Some(page) = self.get_page(page_idx) {
-                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
-                off = off.saturating_add(take as u64);
-                pos += take;
-                continue;
-            }
-            let run_start_off = off;
-            let run_start_pos = pos;
-            off = off.saturating_add(take as u64);
-            pos += take;
-            while pos < dst.len() {
-                let next_page = off >> 12;
-                if self.get_page(next_page).is_some() {
-                    break;
-                }
-                let next_off = (off & 4095) as usize;
-                let step = (dst.len() - pos).min(COW_PAGE_BYTES - next_off);
-                off = off.saturating_add(step as u64);
-                pos += step;
-            }
-            if !read_backing(run_start_off, &mut dst[run_start_pos..pos]) {
-                return false;
-            }
-        }
-        true
+        read_slab_map_range(&self.pages, &self.chunks, byte_off, dst, read_backing)
     }
 }
 
@@ -887,12 +968,20 @@ pub struct LayerBuilder {
 
 impl LayerBuilder {
     pub fn new(runs: Vec<CowRun>) -> Self {
-        Self { layer: CowOverlay::new_shared(), runs, at: (0, 0) }
+        Self {
+            layer: CowOverlay::new_shared(),
+            runs,
+            at: (0, 0),
+        }
     }
 
     /// So many pages must come.
     pub fn pages(&self) -> usize {
-        self.runs.iter().filter(|run| !run.dropped).map(|run| run.pages as usize).sum()
+        self.runs
+            .iter()
+            .filter(|run| !run.dropped)
+            .map(|run| run.pages as usize)
+            .sum()
     }
 
     /// Goes on to the next page with memory.
@@ -908,13 +997,15 @@ impl LayerBuilder {
             if !run.dropped {
                 return Some(page);
             }
-            self.layer.dropped += usize::from(self.layer.pages.insert(page, COW_DROPPED).is_none());
+            self.layer.slabs.dropped +=
+                usize::from(self.layer.pages.insert(page, COW_DROPPED).is_none());
         }
     }
 
     /// Takes the next page. Returns false when the RAM is full or no page is missing.
     pub fn add(&mut self, page: &[u8; COW_PAGE_BYTES]) -> bool {
-        self.skip().is_some_and(|number| self.layer.push_page(number, page))
+        self.skip()
+            .is_some_and(|number| self.layer.push_page(number, page))
     }
 
     /// `None`: a page is missing.
@@ -934,12 +1025,18 @@ pub struct LayeredCowOverlay {
 impl LayeredCowOverlay {
     /// Creates a fresh clone overlay with a standalone `max_pages` private budget.
     pub fn new(base: Arc<FrozenCowLayer>, max_pages: usize) -> Self {
-        Self { base, private: CowOverlay::new(max_pages) }
+        Self {
+            base,
+            private: CowOverlay::new(max_pages),
+        }
     }
 
     /// Creates a fresh clone overlay governed by an external shared [`CowBudget`].
     pub fn new_shared(base: Arc<FrozenCowLayer>) -> Self {
-        Self { base, private: CowOverlay::new_shared() }
+        Self {
+            base,
+            private: CowOverlay::new_shared(),
+        }
     }
 
     /// Number of dirty 4 KiB pages written privately by this clone.
@@ -968,9 +1065,73 @@ impl LayeredCowOverlay {
     where
         F: FnMut(u64, &mut [u8]) -> bool,
     {
-        self.private.read_range(byte_off, dst, |off, buf| {
-            self.base.read_range(off, buf, &mut read_backing)
-        })
+        if dst.is_empty() {
+            return true;
+        }
+        if self.private.pages.is_empty() {
+            return self.base.read_range(byte_off, dst, read_backing);
+        }
+        if self.base.pages.is_empty() {
+            return self.private.read_range(byte_off, dst, read_backing);
+        }
+        let first_page = byte_off >> 12;
+        let Some(end_byte_inclusive) = byte_off.checked_add((dst.len() - 1) as u64) else {
+            return false;
+        };
+        let last_page = end_byte_inclusive >> 12;
+        let mut priv_it = self.private.pages.range(first_page..=last_page).peekable();
+        let mut base_it = self.base.pages.range(first_page..=last_page).peekable();
+
+        let mut off = byte_off;
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let page_start;
+            let from_priv;
+            let slot = match (priv_it.peek(), base_it.peek()) {
+                (None, None) => break,
+                (Some(&(&pp, &pslot)), None) => {
+                    priv_it.next();
+                    page_start = pp << 12;
+                    from_priv = true;
+                    pslot
+                }
+                (None, Some(&(&bp, &bslot))) => {
+                    base_it.next();
+                    page_start = bp << 12;
+                    from_priv = false;
+                    bslot
+                }
+                (Some(&(&pp, &pslot)), Some(&(&bp, &bslot))) => {
+                    if pp <= bp {
+                        priv_it.next();
+                        if pp == bp {
+                            base_it.next();
+                        }
+                        page_start = pp << 12;
+                        from_priv = true;
+                        pslot
+                    } else {
+                        base_it.next();
+                        page_start = bp << 12;
+                        from_priv = false;
+                        bslot
+                    }
+                }
+            };
+            let page = if from_priv {
+                slab_slot_slice(&self.private.slabs.chunks, slot)
+            } else {
+                slab_slot_slice(&self.base.chunks, slot)
+            };
+            if !copy_overlay_page_step(page_start, page, &mut off, &mut pos, dst, &mut read_backing)
+            {
+                return false;
+            }
+        }
+        if pos < dst.len() {
+            return read_backing(off, &mut dst[pos..]);
+        }
+        true
     }
 
     /// Atomically writes `src` strictly into this clone's private overlay, staging clean partial
@@ -1002,10 +1163,20 @@ impl LayeredCowOverlay {
         H: FnMut() -> usize,
         F: FnMut(u64, &mut [u8]) -> bool,
     {
-        self.private.write_range_budgeted(byte_off, src, budget, host_free_bytes, |off, buf| {
-            self.base.read_range(off, buf, &mut read_backing)
-        })
+        self.private
+            .write_range_budgeted(byte_off, src, budget, host_free_bytes, |off, buf| {
+                self.base.read_range(off, buf, &mut read_backing)
+            })
     }
+}
+
+#[derive(Clone, Copy)]
+struct CqeEntry {
+    sq_id: u16,
+    sq_head: u16,
+    cid: u16,
+    dw0: u32,
+    status: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1102,6 +1273,46 @@ pub struct Doorbells {
     pub most: u16,
 }
 
+#[derive(Default)]
+struct ScratchBuf(Vec<u8>);
+
+impl ScratchBuf {
+    fn unzeroed(&mut self, len: usize) -> &mut [u8] {
+        let want = len.max(NVME_MAX_TRANSFER_BYTES);
+        if self.0.capacity() < want {
+            self.0.reserve_exact(want.saturating_sub(self.0.len()));
+        }
+        if self.0.len() < len {
+            self.0.resize(len, 0);
+        }
+        &mut self.0[..len]
+    }
+
+    fn zeroed(&mut self, len: usize) -> &mut [u8] {
+        let slice = self.unzeroed(len);
+        slice.fill(0);
+        slice
+    }
+
+    fn scrub(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+impl Clone for ScratchBuf {
+    fn clone(&self) -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl core::fmt::Debug for ScratchBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ScratchBuf")
+            .field(&self.0.capacity())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
     namespaces: Vec<NvmeNamespaceSpec>,
@@ -1123,6 +1334,7 @@ pub struct VirtualNvme {
     features: FeatureRegs,
     interrupting_cqe_posts: u64,
     doorbells: Doorbells,
+    io_scratch: ScratchBuf,
     pub irq_pending: bool,
 }
 
@@ -1178,6 +1390,7 @@ impl VirtualNvme {
             features: FeatureRegs::default(),
             interrupting_cqe_posts: 0,
             doorbells: Doorbells::default(),
+            io_scratch: ScratchBuf::default(),
             irq_pending: false,
         }
     }
@@ -1210,8 +1423,7 @@ impl VirtualNvme {
 
     fn has_unread_interrupting_cq(&self) -> bool {
         (self.csts & 1) != 0
-            && (self.admin_cq.has_unread()
-                || self.io_cq.iter().any(|q| q.ien && q.has_unread()))
+            && (self.admin_cq.has_unread() || self.io_cq.iter().any(|q| q.ien && q.has_unread()))
     }
 
     /// Monotonic count of completions successfully written to an interrupting CQ (`Admin CQ` or
@@ -1279,6 +1491,7 @@ impl VirtualNvme {
                     self.pending_aers.clear();
                     self.pending_admin_cqes.clear();
                     self.features = FeatureRegs::default();
+                    self.io_scratch.scrub();
                     self.irq_pending = false;
                     self.csts = 1; // RDY=1
                 } else if !now_en {
@@ -1303,6 +1516,7 @@ impl VirtualNvme {
                     self.pending_aers.clear();
                     self.pending_admin_cqes.clear();
                     self.features = FeatureRegs::default();
+                    self.io_scratch.scrub();
                 }
                 if ((val >> 14) & 3) != 0 {
                     // SHN requested -> immediately report shutdown complete (SHST=2).
@@ -1362,21 +1576,17 @@ impl VirtualNvme {
     /// guest write leaves the CQ and the interrupt untouched and returns false.
     fn post_cqe<M: NvmeGuestMem>(
         cq: &mut QueueState,
-        sq_id: u16,
-        sq_head: u16,
-        cid: u16,
-        dw0: u32,
-        status: u16,
+        entry: CqeEntry,
         mem: &mut M,
         irq_pending: &mut bool,
         interrupting_cqe_posts: &mut u64,
     ) -> bool {
         let mut cqe = [0u8; 16];
-        cqe[0..4].copy_from_slice(&dw0.to_le_bytes());
-        cqe[8..10].copy_from_slice(&sq_head.to_le_bytes());
-        cqe[10..12].copy_from_slice(&sq_id.to_le_bytes());
-        cqe[12..14].copy_from_slice(&cid.to_le_bytes());
-        let sf = (status << 1) | u16::from(cq.phase);
+        cqe[0..4].copy_from_slice(&entry.dw0.to_le_bytes());
+        cqe[8..10].copy_from_slice(&entry.sq_head.to_le_bytes());
+        cqe[10..12].copy_from_slice(&entry.sq_id.to_le_bytes());
+        cqe[12..14].copy_from_slice(&entry.cid.to_le_bytes());
+        let sf = (entry.status << 1) | u16::from(cq.phase);
         cqe[14..16].copy_from_slice(&sf.to_le_bytes());
         let gpa = cq.base_gpa + u64::from(cq.tail) * 16;
         if !mem.write_gpa(gpa, &cqe) {
@@ -1398,11 +1608,13 @@ impl VirtualNvme {
             if let Some((sq_head, cid, dw0, status)) = self.pending_admin_cqes.pop_front() {
                 if !Self::post_cqe(
                     &mut self.admin_cq,
-                    0,
-                    sq_head,
-                    cid,
-                    dw0,
-                    status,
+                    CqeEntry {
+                        sq_id: 0,
+                        sq_head,
+                        cid,
+                        dw0,
+                        status,
+                    },
                     mem,
                     &mut self.irq_pending,
                     &mut self.interrupting_cqe_posts,
@@ -1442,11 +1654,13 @@ impl VirtualNvme {
                 let sq_head = self.admin_sq.head;
                 if !Self::post_cqe(
                     &mut self.admin_cq,
-                    0,
-                    sq_head,
-                    cid,
-                    0,
-                    AER_LIMIT_EXCEEDED,
+                    CqeEntry {
+                        sq_id: 0,
+                        sq_head,
+                        cid,
+                        dw0: 0,
+                        status: AER_LIMIT_EXCEEDED,
+                    },
                     mem,
                     &mut self.irq_pending,
                     &mut self.interrupting_cqe_posts,
@@ -1469,11 +1683,13 @@ impl VirtualNvme {
                     self.pending_aers.remove(pos);
                     if !Self::post_cqe(
                         &mut self.admin_cq,
-                        0,
-                        sq_head,
-                        target_cid,
-                        0,
-                        COMMAND_ABORT_REQUESTED,
+                        CqeEntry {
+                            sq_id: 0,
+                            sq_head,
+                            cid: target_cid,
+                            dw0: 0,
+                            status: COMMAND_ABORT_REQUESTED,
+                        },
                         mem,
                         &mut self.irq_pending,
                         &mut self.interrupting_cqe_posts,
@@ -1484,11 +1700,13 @@ impl VirtualNvme {
                     }
                 } else if !Self::post_cqe(
                     &mut self.admin_cq,
-                    0,
-                    sq_head,
-                    cid,
-                    1, // DW0 bit 0 = 1: command was not aborted
-                    0,
+                    CqeEntry {
+                        sq_id: 0,
+                        sq_head,
+                        cid,
+                        dw0: 1, // DW0 bit 0 = 1: command was not aborted
+                        status: 0,
+                    },
                     mem,
                     &mut self.irq_pending,
                     &mut self.interrupting_cqe_posts,
@@ -1509,7 +1727,7 @@ impl VirtualNvme {
                 0x06 => {
                     // IDENTIFY (transferred through PRP1/PRP2 with DMA error propagation)
                     let cns = cdw10 & 0xFF;
-                    let mut buf = vec![0u8; 4096];
+                    let buf = self.io_scratch.zeroed(4096);
                     let prep_status = match cns {
                         0x00 => {
                             if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
@@ -1530,7 +1748,8 @@ impl VirtualNvme {
                             buf[0..2].copy_from_slice(&0x1B36u16.to_le_bytes()); // VID
                             buf[2..4].copy_from_slice(&0x1AF4u16.to_le_bytes()); // SSVID (matches PCI 0x2C)
                             buf[4..24].copy_from_slice(b"CRANOS-NVME-00000001"); // SN
-                            buf[24..64].copy_from_slice(b"CranOS Virtual NVMe Disk                ");
+                            buf[24..64]
+                                .copy_from_slice(b"CranOS Virtual NVMe Disk                ");
                             buf[64..72].copy_from_slice(b"1.0.0   "); // FR
                             buf[77] = 5; // MDTS = 2^5 * 4 KiB = 128 KiB
                             buf[78..80].copy_from_slice(&1u16.to_le_bytes()); // CNTLID = 1
@@ -1589,7 +1808,7 @@ impl VirtualNvme {
                     };
                     if prep_status != 0 {
                         (0, prep_status)
-                    } else if Self::prp_transfer(prp1, prp2, &mut buf, true, mem) {
+                    } else if Self::prp_transfer(prp1, prp2, buf, true, mem) {
                         (0, 0)
                     } else {
                         (0, DATA_TRANSFER_ERROR)
@@ -1677,7 +1896,11 @@ impl VirtualNvme {
                         && self.io_cq[usize::from(qid - 1)].enabled
                     {
                         let cq_idx = qid - 1;
-                        if self.io_sq.iter().any(|sq| sq.enabled && sq.cq_idx == cq_idx) {
+                        if self
+                            .io_sq
+                            .iter()
+                            .any(|sq| sq.enabled && sq.cq_idx == cq_idx)
+                        {
                             (0, INVALID_QUEUE_DELETION)
                         } else {
                             self.io_cq[usize::from(cq_idx)].enabled = false;
@@ -1774,25 +1997,17 @@ impl VirtualNvme {
                     let numd = (u64::from(numdu) << 16) | u64::from(numdl);
                     let byte_len = numd.saturating_add(1).saturating_mul(4);
                     let log_off = (u64::from(cdw13) << 32) | u64::from(cdw12);
-                    if nsid != 0
-                        && nsid != 0xFFFF_FFFF
-                        && (nsid as usize) > self.namespaces.len()
-                    {
+                    if nsid != 0 && nsid != 0xFFFF_FFFF && (nsid as usize) > self.namespaces.len() {
                         (0, INVALID_NAMESPACE)
                     } else if (log_off & 3) != 0
                         || byte_len == 0
                         || byte_len > NVME_MAX_TRANSFER_BYTES as u64
                     {
                         (0, INVALID_FIELD)
-                    } else if let Some(page) = Self::build_log_page(lid) {
-                        let mut out = vec![0u8; byte_len as usize];
-                        if let Ok(off) = usize::try_from(log_off)
-                            && off < page.len()
-                        {
-                            let copy_len = (page.len() - off).min(out.len());
-                            out[..copy_len].copy_from_slice(&page[off..off + copy_len]);
-                        }
-                        if Self::prp_transfer(prp1, prp2, &mut out, true, mem) {
+                    } else if Self::is_supported_log_page(lid) {
+                        let out = self.io_scratch.zeroed(byte_len as usize);
+                        Self::fill_log_page(lid, log_off, out);
+                        if Self::prp_transfer(prp1, prp2, out, true, mem) {
                             (0, 0)
                         } else {
                             (0, DATA_TRANSFER_ERROR)
@@ -1807,11 +2022,13 @@ impl VirtualNvme {
             let sq_head = self.admin_sq.head;
             if !Self::post_cqe(
                 &mut self.admin_cq,
-                0,
-                sq_head,
-                cid,
-                dw0,
-                status,
+                CqeEntry {
+                    sq_id: 0,
+                    sq_head,
+                    cid,
+                    dw0,
+                    status,
+                },
                 mem,
                 &mut self.irq_pending,
                 &mut self.interrupting_cqe_posts,
@@ -1821,37 +2038,47 @@ impl VirtualNvme {
         }
     }
 
-    fn build_log_page(lid: u8) -> Option<Vec<u8>> {
+    const fn is_supported_log_page(lid: u8) -> bool {
+        matches!(lid, 0x01..=0x05)
+    }
+
+    fn fill_log_page(lid: u8, log_off: u64, dst: &mut [u8]) {
+        let write_span = |page_off: u64, src: &[u8], dst: &mut [u8]| {
+            let src_end = page_off.saturating_add(src.len() as u64);
+            let dst_end = log_off.saturating_add(dst.len() as u64);
+            let overlap_start = page_off.max(log_off);
+            let overlap_end = src_end.min(dst_end);
+            if overlap_start < overlap_end {
+                let s_off = (overlap_start - page_off) as usize;
+                let d_off = (overlap_start - log_off) as usize;
+                let len = (overlap_end - overlap_start) as usize;
+                dst[d_off..d_off + len].copy_from_slice(&src[s_off..s_off + len]);
+            }
+        };
         match lid {
-            0x01 => Some(vec![0u8; 4096]), // Error Information (64 empty 64-byte slots)
+            0x01 | 0x04 => {}
             0x02 => {
-                // SMART / Health Information (512 bytes)
-                let mut buf = vec![0u8; 512];
-                buf[1..3].copy_from_slice(&308u16.to_le_bytes()); // Composite Temperature: 308 K (35 C)
-                buf[3] = 100; // Available Spare: 100%
-                buf[4] = 10; // Available Spare Threshold: 10%
-                Some(buf)
+                // SMART / Health Information: temperature 308 K, spare 100%, threshold 10%
+                let fields = [308u16.to_le_bytes()[0], 308u16.to_le_bytes()[1], 100, 10];
+                write_span(1, &fields, dst);
             }
             0x03 => {
-                // Firmware Slot Information (512 bytes)
-                let mut buf = vec![0u8; 512];
-                buf[0] = 0x01; // Active Firmware Info: slot 1 active
-                buf[8..16].copy_from_slice(b"1.0.0   "); // FRS1 matches Identify FR
-                Some(buf)
+                // Firmware Slot Information: active slot 1, FRS1 matching Identify FR
+                write_span(0, &[0x01], dst);
+                write_span(8, b"1.0.0   ", dst);
             }
-            0x04 => Some(vec![0u8; 4096]), // Changed Namespace List (empty)
             0x05 => {
-                // Commands Supported and Effects (256 Admin + 256 I/O 4-byte descriptors)
-                let mut buf = vec![0u8; 4096];
-                for op in [0x00usize, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0C] {
-                    buf[op * 4] = 0x01; // CSUPP
+                // Commands Supported and Effects
+                for op in [
+                    0x00u64, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0C,
+                ] {
+                    write_span(op * 4, &[0x01], dst);
                 }
-                for op in [0x00usize, 0x01, 0x02, 0x09] {
-                    buf[1024 + op * 4] = 0x01; // CSUPP
+                for op in [0x00u64, 0x01, 0x02, 0x09] {
+                    write_span(1024 + op * 4, &[0x01], dst);
                 }
-                Some(buf)
             }
-            _ => None,
+            _ => {}
         }
     }
 
@@ -1992,9 +2219,9 @@ impl VirtualNvme {
                     } else if slba.saturating_add(u64::from(nlb)) > ns_total {
                         LBA_OUT_OF_RANGE
                     } else {
-                        let mut buf = vec![0u8; byte_len];
-                        if backend.read_ns_sectors(nsid, slba, &mut buf)
-                            && Self::prp_transfer(prp1, prp2, &mut buf, true, mem)
+                        let buf = self.io_scratch.unzeroed(byte_len);
+                        if backend.read_ns_sectors(nsid, slba, buf)
+                            && Self::prp_transfer(prp1, prp2, buf, true, mem)
                         {
                             0
                         } else {
@@ -2011,9 +2238,9 @@ impl VirtualNvme {
                     } else if slba.saturating_add(u64::from(nlb)) > ns_total {
                         LBA_OUT_OF_RANGE
                     } else {
-                        let mut buf = vec![0u8; byte_len];
-                        if Self::prp_transfer(prp1, prp2, &mut buf, false, mem)
-                            && backend.write_ns_sectors(nsid, slba, &buf)
+                        let buf = self.io_scratch.unzeroed(byte_len);
+                        if Self::prp_transfer(prp1, prp2, buf, false, mem)
+                            && backend.write_ns_sectors(nsid, slba, buf)
                         {
                             0
                         } else {
@@ -2028,20 +2255,19 @@ impl VirtualNvme {
                     } else {
                         let nr = (cdw10 & 0xFF) as usize + 1;
                         let ad = (cdw11 & (1 << 2)) != 0;
-                        let mut ranges = vec![0u8; nr * 16];
-                        if !Self::prp_transfer(prp1, prp2, &mut ranges, false, mem) {
+                        let ranges = self.io_scratch.unzeroed(nr * 16);
+                        if !Self::prp_transfer(prp1, prp2, ranges, false, mem) {
                             DATA_TRANSFER_ERROR
                         } else {
-                            let mut parsed = Vec::with_capacity(nr);
+                            let (chunks, _) = ranges.as_chunks::<16>();
                             let mut range_err = 0u16;
-                            for chunk in ranges.chunks_exact(16) {
+                            for chunk in chunks {
                                 let r_nlb = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
                                 let r_slba = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
                                 if r_slba.saturating_add(u64::from(r_nlb)) > ns_total {
                                     range_err = LBA_OUT_OF_RANGE;
                                     break;
                                 }
-                                parsed.push((r_slba, r_nlb));
                             }
                             if range_err != 0 {
                                 range_err
@@ -2049,7 +2275,10 @@ impl VirtualNvme {
                                 0
                             } else {
                                 let mut ok = true;
-                                for (r_slba, r_nlb) in parsed {
+                                for chunk in chunks {
+                                    let r_nlb = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                                    let r_slba =
+                                        u64::from_le_bytes(chunk[8..16].try_into().unwrap());
                                     if r_nlb > 0
                                         && !backend.deallocate_ns_sectors(nsid, r_slba, r_nlb)
                                     {
@@ -2067,11 +2296,13 @@ impl VirtualNvme {
 
             if !Self::post_cqe(
                 &mut self.io_cq[cq_idx],
-                (qidx + 1) as u16,
-                sq_head,
-                cid,
-                0,
-                status,
+                CqeEntry {
+                    sq_id: (qidx + 1) as u16,
+                    sq_head,
+                    cid,
+                    dw0: 0,
+                    status,
+                },
                 mem,
                 &mut self.irq_pending,
                 &mut self.interrupting_cqe_posts,
@@ -2221,7 +2452,12 @@ impl VirtualNvme {
         }
         let mut pending_admin_cqes = VecDeque::with_capacity(cqe_len);
         for _ in 0..cqe_len {
-            pending_admin_cqes.push_back((r.take_u16()?, r.take_u16()?, r.take_u32()?, r.take_u16()?));
+            pending_admin_cqes.push_back((
+                r.take_u16()?,
+                r.take_u16()?,
+                r.take_u32()?,
+                r.take_u16()?,
+            ));
         }
         let features = FeatureRegs {
             arbitration: r.take_u32()?,
@@ -2256,502 +2492,12 @@ impl VirtualNvme {
             features,
             interrupting_cqe_posts,
             doorbells: Doorbells::default(),
+            io_scratch: ScratchBuf::default(),
             irq_pending,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec::Vec;
-
-    struct Mem(Vec<u8>);
-    impl NvmeGuestMem for Mem {
-        fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
-            let s = gpa as usize;
-            if s + dst.len() > self.0.len() {
-                return false;
-            }
-            dst.copy_from_slice(&self.0[s..s + dst.len()]);
-            true
-        }
-        fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
-            let s = gpa as usize;
-            if s + src.len() > self.0.len() {
-                return false;
-            }
-            self.0[s..s + src.len()].copy_from_slice(src);
-            true
-        }
-    }
-
-    struct Disk(Vec<u8>);
-    impl NvmeBackend for Disk {
-        fn total_sectors(&self) -> u64 {
-            (self.0.len() / 512) as u64
-        }
-        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-            let off = (lba as usize) * 512;
-            dst.copy_from_slice(&self.0[off..off + dst.len()]);
-            true
-        }
-        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
-            let off = (lba as usize) * 512;
-            self.0[off..off + src.len()].copy_from_slice(src);
-            true
-        }
-    }
-
-    #[test]
-    fn virtual_nvme_executes_identify_queue_create_and_prp_list_rw() {
-        let mut mem = Mem(vec![0u8; 256 << 10]);
-        let mut disk = Disk(vec![0u8; 64 << 10]);
-        disk.0[0..8].copy_from_slice(b"WIN11EFI");
-        let mut nvme = VirtualNvme::new(disk.total_sectors());
-
-        // Configure Admin SQ @ 0x1000, CQ @ 0x2000 (16 entries), enable controller.
-        nvme.write32(0x24, (15 << 16) | 15, &mut mem, &mut disk);
-        nvme.write32(0x28, 0x1000, &mut mem, &mut disk);
-        nvme.write32(0x30, 0x2000, &mut mem, &mut disk);
-        nvme.write32(0x14, 1, &mut mem, &mut disk);
-        assert_eq!(nvme.read32(0x1C), 1);
-
-        // Admin SQE 0: IDENTIFY Controller -> 0x4000
-        let mut sqe = [0u8; 64];
-        sqe[0] = 0x06;
-        sqe[2..4].copy_from_slice(&1u16.to_le_bytes());
-        sqe[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
-        sqe[40..44].copy_from_slice(&1u32.to_le_bytes());
-        mem.write_gpa(0x1000, &sqe);
-        // Admin SQE 1: CREATE I/O CQ 1 @ 0x6000 (16 entries, PC=1, IEN=1)
-        let mut cq_cmd = [0u8; 64];
-        cq_cmd[0] = 0x05;
-        cq_cmd[2..4].copy_from_slice(&2u16.to_le_bytes());
-        cq_cmd[24..32].copy_from_slice(&0x6000u64.to_le_bytes());
-        cq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        cq_cmd[44..48].copy_from_slice(&3u32.to_le_bytes());
-        mem.write_gpa(0x1040, &cq_cmd);
-        // Admin SQE 2: CREATE I/O SQ 1 @ 0x7000 (16 entries, CQ 1, PC=1)
-        let mut sq_cmd = [0u8; 64];
-        sq_cmd[0] = 0x01;
-        sq_cmd[2..4].copy_from_slice(&3u16.to_le_bytes());
-        sq_cmd[24..32].copy_from_slice(&0x7000u64.to_le_bytes());
-        sq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        sq_cmd[44..48].copy_from_slice(&((1u32 << 16) | 1).to_le_bytes());
-        mem.write_gpa(0x1080, &sq_cmd);
-
-        nvme.write32(0x1000, 3, &mut mem, &mut disk);
-        assert_eq!(&mem.0[0x4004..0x4018], b"CRANOS-NVME-00000001");
-
-        // I/O SQE 0: READ 24 sectors (12 KiB = 3 pages -> exercises PRP1 + PRP list!)
-        let mut prp_list = [0u8; 16];
-        prp_list[0..8].copy_from_slice(&0x11000u64.to_le_bytes());
-        prp_list[8..16].copy_from_slice(&0x12000u64.to_le_bytes());
-        mem.write_gpa(0x9000, &prp_list);
-        disk.0[8192..8200].copy_from_slice(b"PAGE3OK!");
-
-        let mut rd = [0u8; 64];
-        rd[0] = 0x02; // READ
-        rd[2..4].copy_from_slice(&99u16.to_le_bytes());
-        rd[4..8].copy_from_slice(&1u32.to_le_bytes()); // NSID 1
-        rd[24..32].copy_from_slice(&0x10000u64.to_le_bytes()); // PRP1
-        rd[32..40].copy_from_slice(&0x9000u64.to_le_bytes()); // PRP2 = list
-        rd[48..50].copy_from_slice(&23u16.to_le_bytes()); // NLB = 24 sectors
-        mem.write_gpa(0x7000, &rd);
-        nvme.write32(0x1008, 1, &mut mem, &mut disk);
-
-        assert_eq!(&mem.0[0x10000..0x10008], b"WIN11EFI");
-        assert_eq!(&mem.0[0x12000..0x12008], b"PAGE3OK!");
-    }
-
-    struct MultiDisk(Vec<Vec<u8>>);
-    impl NvmeBackend for MultiDisk {
-        fn namespace_count(&self) -> u32 {
-            self.0.len() as u32
-        }
-        fn namespace_sectors(&self, nsid: u32) -> u64 {
-            self.0
-                .get(nsid.saturating_sub(1) as usize)
-                .map_or(0, |d| (d.len() / 512) as u64)
-        }
-        fn total_sectors(&self) -> u64 {
-            self.namespace_sectors(1)
-        }
-        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-            self.read_ns_sectors(1, lba, dst)
-        }
-        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
-            self.write_ns_sectors(1, lba, src)
-        }
-        fn read_ns_sectors(&mut self, nsid: u32, lba: u64, dst: &mut [u8]) -> bool {
-            let Some(d) = self.0.get(nsid.saturating_sub(1) as usize) else {
-                return false;
-            };
-            let off = (lba as usize) * 512;
-            dst.copy_from_slice(&d[off..off + dst.len()]);
-            true
-        }
-        fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
-            let Some(d) = self.0.get_mut(nsid.saturating_sub(1) as usize) else {
-                return false;
-            };
-            let off = (lba as usize) * 512;
-            d[off..off + src.len()].copy_from_slice(src);
-            true
-        }
-    }
-
-    #[test]
-    fn virtual_nvme_routes_multi_namespace_identify_and_io() {
-        let mut mem = Mem(vec![0u8; 256 << 10]);
-        let mut d1 = vec![0u8; 16 << 10];
-        let mut d2 = vec![0u8; 32 << 10];
-        d1[0..8].copy_from_slice(b"ESP_NS01");
-        d2[0..8].copy_from_slice(b"WIN_NS02");
-        let mut disks = MultiDisk(vec![d1, d2]);
-        let mut nvme = VirtualNvme::new_namespaces(alloc::vec![32, 64]);
-
-        nvme.write32(0x24, (15 << 16) | 15, &mut mem, &mut disks);
-        nvme.write32(0x28, 0x1000, &mut mem, &mut disks);
-        nvme.write32(0x30, 0x2000, &mut mem, &mut disks);
-        nvme.write32(0x14, 1, &mut mem, &mut disks);
-
-        // SQE 0: IDENTIFY Controller (CNS=1) -> 0x4000
-        let mut sqe0 = [0u8; 64];
-        sqe0[0] = 0x06;
-        sqe0[2..4].copy_from_slice(&1u16.to_le_bytes());
-        sqe0[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
-        sqe0[40..44].copy_from_slice(&1u32.to_le_bytes());
-        mem.write_gpa(0x1000, &sqe0);
-
-        // SQE 1: IDENTIFY Active NSID list (CNS=2, NSID=0) -> 0x5000
-        let mut sqe1 = [0u8; 64];
-        sqe1[0] = 0x06;
-        sqe1[2..4].copy_from_slice(&2u16.to_le_bytes());
-        sqe1[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
-        sqe1[40..44].copy_from_slice(&2u32.to_le_bytes());
-        mem.write_gpa(0x1040, &sqe1);
-
-        // SQE 2: IDENTIFY Namespace 2 (CNS=0, NSID=2) -> 0x6000
-        let mut sqe2 = [0u8; 64];
-        sqe2[0] = 0x06;
-        sqe2[2..4].copy_from_slice(&3u16.to_le_bytes());
-        sqe2[4..8].copy_from_slice(&2u32.to_le_bytes());
-        sqe2[24..32].copy_from_slice(&0x6000u64.to_le_bytes());
-        mem.write_gpa(0x1080, &sqe2);
-
-        // SQE 3 & 4: Create I/O CQ 1 @ 0x7000 (PC=1, IEN=1) and SQ 1 @ 0x8000 (PC=1)
-        let mut cq_cmd = [0u8; 64];
-        cq_cmd[0] = 0x05;
-        cq_cmd[2..4].copy_from_slice(&4u16.to_le_bytes());
-        cq_cmd[24..32].copy_from_slice(&0x7000u64.to_le_bytes());
-        cq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        cq_cmd[44..48].copy_from_slice(&3u32.to_le_bytes());
-        mem.write_gpa(0x10C0, &cq_cmd);
-        let mut sq_cmd = [0u8; 64];
-        sq_cmd[0] = 0x01;
-        sq_cmd[2..4].copy_from_slice(&5u16.to_le_bytes());
-        sq_cmd[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
-        sq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        sq_cmd[44..48].copy_from_slice(&((1u32 << 16) | 1).to_le_bytes());
-        mem.write_gpa(0x1100, &sq_cmd);
-
-        nvme.write32(0x1000, 5, &mut mem, &mut disks);
-
-        assert_eq!(u32::from_le_bytes(mem.0[0x4204..0x4208].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(mem.0[0x5000..0x5004].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(mem.0[0x5004..0x5008].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(mem.0[0x5008..0x500C].try_into().unwrap()), 0);
-        assert_eq!(u64::from_le_bytes(mem.0[0x6000..0x6008].try_into().unwrap()), 64);
-
-        // Read LBA 0 from NSID 1 -> 0x10000 and NSID 2 -> 0x11000
-        let mut rd1 = [0u8; 64];
-        rd1[0] = 0x02;
-        rd1[2..4].copy_from_slice(&10u16.to_le_bytes());
-        rd1[4..8].copy_from_slice(&1u32.to_le_bytes());
-        rd1[24..32].copy_from_slice(&0x10000u64.to_le_bytes());
-        mem.write_gpa(0x8000, &rd1);
-
-        let mut rd2 = [0u8; 64];
-        rd2[0] = 0x02;
-        rd2[2..4].copy_from_slice(&11u16.to_le_bytes());
-        rd2[4..8].copy_from_slice(&2u32.to_le_bytes());
-        rd2[24..32].copy_from_slice(&0x11000u64.to_le_bytes());
-        mem.write_gpa(0x8040, &rd2);
-
-        nvme.write32(0x1008, 2, &mut mem, &mut disks);
-        assert_eq!(&mem.0[0x10000..0x10008], b"ESP_NS01");
-        assert_eq!(&mem.0[0x11000..0x11008], b"WIN_NS02");
-    }
-
-    /// Guest RAM that refuses writes inside `deny`, and a disk that counts backend writes.
-    struct Rig {
-        ram: Mem,
-        deny: core::ops::Range<u64>,
-    }
-    impl NvmeGuestMem for Rig {
-        fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
-            self.ram.read_gpa(gpa, dst)
-        }
-        fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
-            !self.deny.contains(&gpa) && self.ram.write_gpa(gpa, src)
-        }
-    }
-    struct CountingDisk {
-        disk: Disk,
-        writes: Vec<u64>,
-    }
-    impl NvmeBackend for CountingDisk {
-        fn total_sectors(&self) -> u64 {
-            self.disk.total_sectors()
-        }
-        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-            self.disk.read_sectors(lba, dst)
-        }
-        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
-            self.writes.push(lba);
-            self.disk.write_sectors(lba, src)
-        }
-    }
-
-    const ASQ: u64 = 0x1000;
-    const ACQ: u64 = 0x2000;
-    const IO_CQ: u64 = 0x6000;
-    const IO_SQ: [u64; 2] = [0x7000, 0x8000];
-
-    fn rig() -> (Rig, CountingDisk, VirtualNvme) {
-        let disk = CountingDisk {
-            disk: Disk(vec![0u8; 64 << 10]),
-            writes: Vec::new(),
-        };
-        let nvme = VirtualNvme::new(disk.total_sectors());
-        (
-            Rig {
-                ram: Mem(vec![0u8; 256 << 10]),
-                deny: 0..0,
-            },
-            disk,
-            nvme,
-        )
-    }
-
-    /// Enables the controller with 0-based admin queue sizes.
-    fn enable(nvme: &mut VirtualNvme, m: &mut Rig, d: &mut CountingDisk, asqs: u32, acqs: u32) {
-        nvme.write32(0x24, (acqs << 16) | asqs, m, d);
-        nvme.write32(0x28, ASQ as u32, m, d);
-        nvme.write32(0x30, ACQ as u32, m, d);
-        nvme.write32(0x14, 1, m, d);
-    }
-
-    fn sqe(opcode: u8, cid: u16, nsid: u32, prp1: u64, cdw10: u32, cdw11: u32) -> [u8; 64] {
-        let mut e = [0u8; 64];
-        e[0] = opcode;
-        e[2..4].copy_from_slice(&cid.to_le_bytes());
-        e[4..8].copy_from_slice(&nsid.to_le_bytes());
-        e[24..32].copy_from_slice(&prp1.to_le_bytes());
-        e[40..44].copy_from_slice(&cdw10.to_le_bytes());
-        e[44..48].copy_from_slice(&cdw11.to_le_bytes());
-        e
-    }
-
-    /// Reads one CQE as `(cid, sq_id, sq_head, status, phase)`.
-    fn cqe(m: &Rig, cq: u64, slot: u64) -> (u16, u16, u16, u16, u16) {
-        let mut e = [0u8; 16];
-        assert!(m.read_gpa(cq + slot * 16, &mut e));
-        let h = |i: usize| u16::from_le_bytes([e[i], e[i + 1]]);
-        (h(12), h(10), h(8), h(14) >> 1, h(14) & 1)
-    }
-
-    /// Creates I/O CQ 1 with two entries (`PC=1, IEN=1`) and binds I/O SQ 1 and SQ 2 (16 entries) to it.
-    fn shared_two_entry_cq(nvme: &mut VirtualNvme, m: &mut Rig, d: &mut CountingDisk) {
-        enable(nvme, m, d, 15, 15);
-        m.write_gpa(ASQ, &sqe(0x05, 1, 0, IO_CQ, (1 << 16) | 1, 3));
-        m.write_gpa(
-            ASQ + 64,
-            &sqe(0x01, 2, 0, IO_SQ[0], (15 << 16) | 1, (1 << 16) | 1),
-        );
-        m.write_gpa(
-            ASQ + 128,
-            &sqe(0x01, 3, 0, IO_SQ[1], (15 << 16) | 2, (1 << 16) | 1),
-        );
-        nvme.write32(0x1000, 3, m, d);
-        for slot in 0..3 {
-            assert_eq!(cqe(m, ACQ, slot).3, 0);
-        }
-        nvme.write32(0x1004, 3, m, d);
-        nvme.irq_pending = false;
-    }
-
-    #[test]
-    fn full_admin_cq_holds_commands_until_the_host_frees_a_slot() {
-        let (mut m, mut d, mut nvme) = rig();
-        enable(&mut nvme, &mut m, &mut d, 15, 1);
-        for i in 0..3u16 {
-            m.write_gpa(
-                ASQ + u64::from(i) * 64,
-                &sqe(0x06, 101 + i, 0, 0x4000, 1, 0),
-            );
-        }
-        nvme.write32(0x1000, 3, &mut m, &mut d);
-        // One slot always stays empty. CID 101 is unread, so CID 102 and 103 must wait.
-        assert_eq!(cqe(&m, ACQ, 0), (101, 0, 1, 0, 1));
-        assert_eq!(cqe(&m, ACQ, 1), (0, 0, 0, 0, 0));
-        assert!(core::mem::take(&mut nvme.irq_pending));
-
-        nvme.write32(0x1004, 1, &mut m, &mut d);
-        assert_eq!(cqe(&m, ACQ, 0), (101, 0, 1, 0, 1));
-        assert_eq!(cqe(&m, ACQ, 1), (102, 0, 2, 0, 1));
-        assert!(core::mem::take(&mut nvme.irq_pending));
-
-        // The ring wraps. The phase flips only for the new entry.
-        nvme.write32(0x1004, 0, &mut m, &mut d);
-        assert_eq!(cqe(&m, ACQ, 0), (103, 0, 3, 0, 0));
-        assert!(core::mem::take(&mut nvme.irq_pending));
-
-        nvme.write32(0x1004, 1, &mut m, &mut d);
-        assert!(!nvme.irq_pending);
-    }
-
-    #[test]
-    fn submission_queues_share_a_full_cq_in_turn() {
-        let (mut m, mut d, mut nvme) = rig();
-        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
-        // SQ 1 writes LBA 10..13 with CID 10..13. SQ 2 writes LBA 20..23 with CID 20..23.
-        for (q, base) in IO_SQ.iter().zip([10u16, 20]) {
-            for i in 0..3u16 {
-                m.write_gpa(
-                    q + u64::from(i) * 64,
-                    &sqe(0x01, base + i, 1, 0x10000, u32::from(base + i), 0),
-                );
-            }
-        }
-        nvme.write32(0x1008, 3, &mut m, &mut d);
-        nvme.write32(0x1010, 3, &mut m, &mut d);
-        // A command without a free CQ slot must not reach the disk.
-        assert_eq!(d.writes, [10]);
-
-        let mut seen = Vec::new();
-        for n in 0..6u32 {
-            assert!(core::mem::take(&mut nvme.irq_pending));
-            let (cid, sq_id, sq_head, status, phase) = cqe(&m, IO_CQ, u64::from(n % 2));
-            assert_eq!((status, u32::from(phase)), (0, 1 - (n / 2) % 2));
-            seen.push((cid, sq_id, sq_head));
-            nvme.write32(0x100C, (n + 1) % 2, &mut m, &mut d);
-        }
-        assert_eq!(
-            seen,
-            [
-                (10, 1, 1),
-                (20, 2, 1),
-                (11, 1, 2),
-                (21, 2, 2),
-                (12, 1, 3),
-                (22, 2, 3)
-            ]
-        );
-        assert_eq!(d.writes, [10, 20, 11, 21, 12, 22]);
-        assert!(!nvme.irq_pending);
-    }
-
-    #[test]
-    fn a_doorbell_counts_the_open_requests_of_its_queue() {
-        let (mut m, mut d, mut nvme) = rig();
-        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
-        for i in 0..4u16 {
-            m.write_gpa(IO_SQ[0] + u64::from(i) * 64, &sqe(0x01, i, 1, 0x10000, u32::from(i), 0));
-        }
-        assert_eq!(nvme.doorbells(), Doorbells::default(), "the admin queue does not count");
-        nvme.write32(0x1008, 3, &mut m, &mut d);
-        // The completion queue is full, so the drive took one request of three.
-        nvme.write32(0x1008, 4, &mut m, &mut d);
-        assert_eq!(nvme.doorbells(), Doorbells { count: 2, requests: 6, most: 3 });
-        nvme.write32(0x100C, 1, &mut m, &mut d);
-        assert_eq!(nvme.doorbells().count, 2, "the guest gave no new request");
-    }
-
-    #[test]
-    fn failed_cqe_write_is_fatal_until_reset_and_never_repeats_the_disk_write() {
-        let (mut m, mut d, mut nvme) = rig();
-        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
-        m.write_gpa(IO_SQ[0], &sqe(0x01, 10, 1, 0x10000, 10, 0));
-        m.write_gpa(IO_SQ[0] + 64, &sqe(0x01, 11, 1, 0x10000, 11, 0));
-        m.deny = IO_CQ..IO_CQ + 0x1000;
-        nvme.write32(0x1008, 2, &mut m, &mut d);
-        assert_eq!(
-            nvme.read32(0x1C),
-            0b11,
-            "RDY stays set and CFS reports the fault"
-        );
-        assert!(!nvme.irq_pending);
-        assert_eq!((nvme.io_cq[0].tail, nvme.io_cq[0].phase), (0, true));
-        assert_eq!(d.writes, [10]);
-
-        // Working RAM alone does not revive the controller. Only a reset does.
-        m.deny = 0..0;
-        nvme.write32(0x1008, 2, &mut m, &mut d);
-        nvme.write32(0x100C, 0, &mut m, &mut d);
-        nvme.write32(0x1010, 1, &mut m, &mut d);
-        nvme.write32(0x1000, 4, &mut m, &mut d);
-        assert_eq!(d.writes, [10]);
-        assert_eq!(cqe(&m, ACQ, 3), (0, 0, 0, 0, 0));
-        assert!(!nvme.irq_pending);
-
-        nvme.write32(0x14, 0, &mut m, &mut d);
-        assert_eq!(nvme.read32(0x1C), 0);
-        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
-        nvme.write32(0x1008, 1, &mut m, &mut d);
-        assert_eq!(cqe(&m, IO_CQ, 0), (10, 1, 1, 0, 1));
-        assert_eq!(
-            d.writes,
-            [10, 10],
-            "the host repeats the write after the reset"
-        );
-    }
-
-    #[test]
-    fn queue_sizes_outside_the_advertised_range_are_rejected() {
-        let (mut m, mut d, mut nvme) = rig();
-        assert_eq!(nvme.read32(0x00) & 0xFFFF, 63, "MQES");
-        assert_eq!(
-            (nvme.read32(0x04) >> 20) & 0xF,
-            0,
-            "MPSMAX: the PRP walker needs 4 KiB pages"
-        );
-        enable(&mut nvme, &mut m, &mut d, 15, 15);
-        // `(opcode, QSIZE, status)`. QSIZE is 0-based, so zero means one entry.
-        let cases = [
-            (0x05, 0, 0x0102),
-            (0x05, 64, 0x0102),
-            (0x05, 0xFFFF, 0x0102),
-            (0x05, 63, 0),
-            (0x01, 0, 0x0102),
-            (0x01, 64, 0x0102),
-            (0x01, 0xFFFF, 0x0102),
-            (0x01, 1, 0),
-        ];
-        for (i, (opcode, qsize, status)) in cases.into_iter().enumerate() {
-            let slot = i as u64;
-            m.write_gpa(
-                ASQ + slot * 64,
-                &sqe(opcode, 1, 0, 0x6000, (qsize << 16) | 1, (1 << 16) | 1),
-            );
-            nvme.write32(0x1000, i as u32 + 1, &mut m, &mut d);
-            assert_eq!(
-                cqe(&m, ACQ, slot).3,
-                status,
-                "opcode {opcode:#x} QSIZE {qsize:#x}"
-            );
-        }
-
-        // A one-entry admin queue can never carry a completion. The controller refuses to start.
-        for (asqs, acqs) in [(0, 15), (15, 0)] {
-            nvme.write32(0x14, 0, &mut m, &mut d);
-            enable(&mut nvme, &mut m, &mut d, asqs, acqs);
-            assert_eq!(nvme.read32(0x1C), 0b10);
-        }
-        nvme.write32(0x14, 0, &mut m, &mut d);
-        enable(&mut nvme, &mut m, &mut d, 1, 1);
-        assert_eq!(nvme.read32(0x1C), 1);
-    }
-}
+#[path = "tests/virtual_nvme.rs"]
+mod tests;

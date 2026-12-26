@@ -21,20 +21,53 @@ pub struct PageSet(BTreeMap<usize, [u64; PAGES / 64]>);
 
 impl PageSet {
     pub fn insert(&mut self, piece: usize, page: usize) {
-        self.0.entry(piece).or_default()[page / 64] |= 1 << (page % 64);
+        if page < PAGES {
+            self.0.entry(piece).or_default()[page / 64] |= 1 << (page % 64);
+        }
     }
 
     pub fn insert_piece(&mut self, piece: usize) {
         self.0.insert(piece, [u64::MAX; PAGES / 64]);
     }
 
+    #[inline]
     pub fn contains(&self, piece: usize, page: usize) -> bool {
-        self.0.get(&piece).is_some_and(|bits| bits[page / 64] >> (page % 64) & 1 != 0)
+        page < PAGES
+            && self
+                .0
+                .get(&piece)
+                .is_some_and(|bits| (bits[page / 64] >> (page % 64)) & 1 != 0)
+    }
+
+    /// Appends each set page index of `piece` into `out` after clearing it, reusing `out`.
+    pub fn pages_into(&self, piece: usize, out: &mut Vec<usize>) {
+        out.clear();
+        if let Some(bits) = self.0.get(&piece) {
+            visit_bits(bits, |page| out.push(page));
+        }
+    }
+
+    /// Visits each set page index of `piece` in ascending order without allocating.
+    pub fn visit_pages(&self, piece: usize, f: impl FnMut(usize)) {
+        if let Some(bits) = self.0.get(&piece) {
+            visit_bits(bits, f);
+        }
+    }
+
+    /// Visits each piece and its raw 512-page bitset words in ascending piece order.
+    pub fn visit_pieces(&self, mut f: impl FnMut(usize, &[u64; PAGES / 64])) {
+        for (&piece, bits) in &self.0 {
+            f(piece, bits);
+        }
     }
 
     /// Each piece with its pages in order.
     pub fn pieces(&self) -> impl Iterator<Item = (usize, Vec<usize>)> {
-        self.0.iter().map(|(&piece, bits)| (piece, pages_of(bits).collect()))
+        self.0.iter().map(|(&piece, bits)| {
+            let mut out = Vec::with_capacity(count(bits));
+            visit_bits(bits, |page| out.push(page));
+            (piece, out)
+        })
     }
 
     /// The number of the pages.
@@ -42,7 +75,7 @@ impl PageSet {
         self.0.values().map(count).sum()
     }
 
-    /// The pages that are in both sets.
+    // The pages that are in both sets.
     fn both(&self, other: &Self) -> Self {
         let both = self.0.iter().filter_map(|(piece, bits)| {
             let others = other.0.get(piece)?;
@@ -52,7 +85,7 @@ impl PageSet {
         Self(both.collect())
     }
 
-    /// The first pieces, with at most `most` pages.
+    // The first pieces, with at most `most` pages.
     fn up_to(self, most: usize) -> Self {
         let mut pages = 0;
         let fits = |(_, bits): &(usize, [u64; PAGES / 64])| {
@@ -63,12 +96,36 @@ impl PageSet {
     }
 }
 
+#[inline]
 fn count(bits: &[u64; PAGES / 64]) -> usize {
     bits.iter().map(|word| word.count_ones() as usize).sum()
 }
 
-fn pages_of(bits: &[u64; PAGES / 64]) -> impl Iterator<Item = usize> {
-    (0..PAGES).filter(|page| bits[page / 64] >> (page % 64) & 1 != 0)
+#[inline]
+fn visit_bits(bits: &[u64; PAGES / 64], mut f: impl FnMut(usize)) {
+    for (wi, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = wi * 64;
+        while w != 0 {
+            f(base + w.trailing_zeros() as usize);
+            w &= w - 1;
+        }
+    }
+}
+
+fn pages_of(bits: &[u64; PAGES / 64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(wi, &word)| {
+        let mut w = word;
+        let base = wi * 64;
+        core::iter::from_fn(move || {
+            if w == 0 {
+                return None;
+            }
+            let page = base + w.trailing_zeros() as usize;
+            w &= w - 1;
+            Some(page)
+        })
+    })
 }
 
 /// The pages that each container of one stored guest changes after its start.
@@ -91,7 +148,10 @@ impl StartPages {
     /// One more container changed these pages. A page counts when the last two containers changed it, so the
     /// memory of one large program does not go to all later containers.
     pub fn learn(&mut self, changed: PageSet) {
-        let known = self.last.as_ref().map_or_else(|| changed.clone(), |last| last.both(&changed));
+        let known = self
+            .last
+            .as_ref()
+            .map_or_else(|| changed.clone(), |last| last.both(&changed));
         self.known = Arc::new(known.up_to(Self::MOST));
         self.last = Some(changed);
     }
@@ -113,11 +173,11 @@ pub enum Step {
 
 #[derive(Default)]
 pub struct PageCopies {
-    /// The private pages of the pieces that the container shares in part.
+    // The private pages of the pieces that the container shares in part.
     private: PageSet,
-    /// The pieces that are private as a whole.
+    // The pieces that are private as a whole.
     whole: Vec<usize>,
-    /// Places of 4 KiB that no page uses.
+    // Places of 4 KiB that no page uses.
     free: Vec<u64>,
 }
 
@@ -143,17 +203,84 @@ impl PageCopies {
     /// What a write to `page` of `piece` needs first. A copy always has `page` in it and no private page. The known
     /// pages of a container can be single ones, so a part of a group can be private.
     pub fn step(&self, piece: usize, page: usize) -> Step {
-        let private = |&page: &usize| self.is_private(piece, page);
-        if private(&page) {
+        if page >= PAGES {
             return Step::Nothing;
         }
-        let group = page - page % Self::GROUP;
-        let first = (group..page).rev().find(private).map_or(group, |page| page + 1);
-        let before = (0..first).rev().take(Self::LONGEST).take_while(private).count();
-        let end = (first + before).max(group + Self::GROUP).min(PAGES);
-        let end = (page..end).find(private).unwrap_or(end);
-        let count = self.private.0.get(&piece).map_or(0, count);
-        if count + (end - first) > Self::MANY { Step::Join } else { Step::Copy(first..end) }
+        let group = page & !(Self::GROUP - 1);
+        let Some(bits) = self.private.0.get(&piece) else {
+            return Step::Copy(group..(group + Self::GROUP).min(PAGES));
+        };
+        if (bits[page >> 6] >> (page & 63)) & 1 != 0 {
+            return Step::Nothing;
+        }
+        // `group` and `page` are in the same 4-page group and therefore always in the same `u64` word.
+        let first = if page == group {
+            group
+        } else {
+            let group_bit = group & 63;
+            let mask = ((1u64 << (page - group)) - 1) << group_bit;
+            let prev = bits[page >> 6] & mask;
+            if prev == 0 {
+                group
+            } else {
+                (page & !63) + (63 - prev.leading_zeros() as usize) + 1
+            }
+        };
+        let before = if first == 0 {
+            0
+        } else {
+            let last = first - 1;
+            let wi = last >> 6;
+            let bi = last & 63;
+            let in_hi = (bits[wi] << (63 - bi)).leading_ones() as usize;
+            if in_hi <= bi || wi == 0 || in_hi >= Self::LONGEST {
+                in_hi.min(Self::LONGEST)
+            } else {
+                (in_hi + bits[wi - 1].leading_ones() as usize).min(Self::LONGEST)
+            }
+        };
+        let end_limit = (first + before).max(group + Self::GROUP).min(PAGES);
+        let search_from = page + 1;
+        let end = if search_from >= end_limit {
+            end_limit
+        } else {
+            let w0 = search_from >> 6;
+            let w1 = (end_limit - 1) >> 6;
+            let tail0 = bits[w0] >> (search_from & 63);
+            if w0 == w1 {
+                let span = end_limit - search_from;
+                let masked = if span == 64 {
+                    tail0
+                } else {
+                    tail0 & ((1u64 << span) - 1)
+                };
+                if masked != 0 {
+                    search_from + masked.trailing_zeros() as usize
+                } else {
+                    end_limit
+                }
+            } else if tail0 != 0 {
+                search_from + tail0.trailing_zeros() as usize
+            } else {
+                let rem1 = end_limit - (w1 << 6);
+                let masked1 = if rem1 == 64 {
+                    bits[w1]
+                } else {
+                    bits[w1] & ((1u64 << rem1) - 1)
+                };
+                if masked1 != 0 {
+                    (w1 << 6) + masked1.trailing_zeros() as usize
+                } else {
+                    end_limit
+                }
+            }
+        };
+        let total = count(bits);
+        if total + (end - first) > Self::MANY {
+            Step::Join
+        } else {
+            Step::Copy(first..end)
+        }
     }
 
     /// Makes sure that `count` places are free. It takes at most one piece of memory. `false`: there is none,
@@ -161,8 +288,11 @@ impl PageCopies {
     pub fn reserve(&mut self, count: usize, alloc_piece: impl FnOnce() -> Option<u64>) -> bool {
         debug_assert!(count <= PAGES);
         if self.free.len() < count {
-            let Some(piece) = alloc_piece() else { return false };
-            self.free.extend((0..PAGES as u64).rev().map(|page| piece + page * PAGE_4K));
+            let Some(piece) = alloc_piece() else {
+                return false;
+            };
+            self.free
+                .extend((0..PAGES as u64).rev().map(|page| piece + page * PAGE_4K));
         }
         true
     }
@@ -177,7 +307,9 @@ impl PageCopies {
     /// The whole piece is private now. `place_of` names the old place of each page of this piece.
     pub fn joined(&mut self, piece: usize, place_of: impl Fn(usize) -> Option<u64>) {
         self.whole.push(piece);
-        let Some(bits) = self.private.0.remove(&piece) else { return };
+        let Some(bits) = self.private.0.remove(&piece) else {
+            return;
+        };
         self.free.extend(pages_of(&bits).filter_map(place_of));
     }
 }

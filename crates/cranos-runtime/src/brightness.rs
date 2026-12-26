@@ -4,7 +4,7 @@
 //! firmware use it. This module does the same steps with the names from the ACPI tables, so it writes
 //! only what these methods write. A wrong device does not pass [`Mailbox::is_at`].
 
-use crate::acpi_fields::{Name, Space, find_block};
+use crate::acpi_fields::{Name, Register, Space, visit_block_fields};
 
 /// The PCI registers of one device. The firmware reads and writes single bytes, the lowest one first.
 pub trait Registers {
@@ -12,14 +12,23 @@ pub trait Registers {
     fn write(&mut self, offset: u8, value: u8);
 }
 
+#[inline]
 fn read32(registers: &mut impl Registers, offset: u8) -> u32 {
-    u32::from_le_bytes([0, 1, 2, 3].map(|i| registers.read(offset + i)))
+    u32::from_le_bytes([
+        registers.read(offset),
+        registers.read(offset + 1),
+        registers.read(offset + 2),
+        registers.read(offset + 3),
+    ])
 }
 
+#[inline]
 fn write32(registers: &mut impl Registers, offset: u8, value: u32) {
-    for (i, byte) in (0..).zip(value.to_le_bytes()) {
-        registers.write(offset + i, byte);
-    }
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    registers.write(offset, b0);
+    registers.write(offset + 1, b1);
+    registers.write(offset + 2, b2);
+    registers.write(offset + 3, b3);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,23 +44,30 @@ pub struct Mailbox {
 impl Mailbox {
     pub fn find<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Option<Self> {
         const NAMES: [&Name; 6] = [b"PBCI", b"PBCC", b"PBCN", b"PBDI", b"PBDO", b"PBMX"];
-        let block = find_block(tables, &NAMES)?;
-        if block.region.space != Space::PciConfig {
+        let mut regs: [Option<Register>; 6] = [None; 6];
+        let region = visit_block_fields(tables, &NAMES, |name, register| {
+            for (idx, wanted) in NAMES.iter().enumerate() {
+                if name == **wanted && regs[idx].is_none() {
+                    regs[idx] = Some(register);
+                }
+            }
+        })?;
+        if region.space != Space::PciConfig {
             return None;
         }
-        let at = |name: &Name, bits: usize| {
-            let register = block.register(name).filter(|r| r.bits == bits && r.bit % 8 == 0)?;
-            let start = block.region.start.checked_add(register.bit as u64 / 8)?;
+        let at = |reg: Option<Register>, bits: usize| {
+            let register = reg.filter(|r| r.bits == bits && r.bit % 8 == 0)?;
+            let start = region.start.checked_add(register.bit as u64 / 8)?;
             // The bridge forwards only the first 256 bytes in the same way everywhere.
             (start + bits as u64 / 8 <= 0x100).then_some(start as u8)
         };
         Some(Self {
-            capability: at(NAMES[0], 8)?,
-            kind: at(NAMES[1], 8)?,
-            command: at(NAMES[2], 32)?,
-            input: at(NAMES[3], 32)?,
-            output: at(NAMES[4], 32)?,
-            owner: at(NAMES[5], 32)?,
+            capability: at(regs[0], 8)?,
+            kind: at(regs[1], 8)?,
+            command: at(regs[2], 32)?,
+            input: at(regs[3], 32)?,
+            output: at(regs[4], 32)?,
+            owner: at(regs[5], 32)?,
         })
     }
 
@@ -111,13 +127,21 @@ impl Work {
     }
 
     pub fn set(mailbox: Mailbox, registers: &mut impl Registers, percent: u8) -> Self {
-        write32(registers, mailbox.input, u32::from(percent.min(100)) * 10 << 8);
+        write32(
+            registers,
+            mailbox.input,
+            (u32::from(percent.min(100)) * 10) << 8,
+        );
         Self::start(mailbox, registers, Order::Set)
     }
 
     fn start(mailbox: Mailbox, registers: &mut impl Registers, order: Order) -> Self {
         write32(registers, mailbox.owner, 1);
-        let work = Self { mailbox, order, tries: 0 };
+        let work = Self {
+            mailbox,
+            order,
+            tries: 0,
+        };
         work.ask(registers);
         work
     }
@@ -148,11 +172,14 @@ impl Work {
     }
 }
 
-/// `_BCM` writes tenths of a percent above the lowest byte. `_BQC` hands the number out as it is.
+// `_BCM` writes tenths of a percent above the lowest byte. `_BQC` hands the number out as it is.
+#[inline]
 fn percent(value: u32) -> Option<u8> {
     match value {
         0..=100 => Some(value as u8),
-        _ => Some(value >> 8).filter(|tenths| *tenths <= 1000).map(|tenths| (tenths / 10) as u8),
+        _ => Some(value >> 8)
+            .filter(|tenths| *tenths <= 1000)
+            .map(|tenths| (tenths / 10) as u8),
     }
 }
 
@@ -160,8 +187,17 @@ fn percent(value: u32) -> Option<u8> {
 pub const LOWEST: u8 = 5;
 
 /// The next value for a brightness key. The steps are small in the dark.
+#[inline]
 pub fn step(percent: u8, up: bool) -> u8 {
-    let size = if percent < 20 || percent == 20 && !up { 5 } else { 10 };
-    if up { (percent / size * size + size).min(100) } else { percent.div_ceil(size).saturating_sub(1).max(1) * size }
-        .max(LOWEST)
+    let size = if percent < 20 || percent == 20 && !up {
+        5
+    } else {
+        10
+    };
+    if up {
+        (percent / size * size + size).min(100)
+    } else {
+        percent.div_ceil(size).saturating_sub(1).max(1) * size
+    }
+    .max(LOWEST)
 }

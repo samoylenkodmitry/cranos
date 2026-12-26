@@ -45,7 +45,10 @@ pub struct Block {
 
 impl Block {
     pub fn register(&self, name: &Name) -> Option<Register> {
-        self.fields.iter().find(|(field, _)| field == name).map(|(_, register)| *register)
+        self.fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, register)| *register)
     }
 }
 
@@ -53,29 +56,211 @@ impl Register {
     /// Reads the value from a copy of the region.
     pub fn read(self, region: &[u8]) -> Option<u64> {
         let end = self.bit.checked_add(self.bits)?;
-        if self.bits == 0 || self.bits > 64 || end > region.len() * 8 {
+        if self.bits == 0 || self.bits > 64 || end.div_ceil(8) > region.len() {
             return None;
         }
-        let bit = |at: usize| u64::from(region[at / 8] >> (at % 8) & 1);
-        Some((0..self.bits).fold(0, |value, i| value | bit(self.bit + i) << i))
+        let byte_off = self.bit >> 3;
+        let bit_off = self.bit & 7;
+        let mask = if self.bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.bits) - 1
+        };
+        let value = if let Some(bytes) = region.get(byte_off..byte_off + 8) {
+            let lo = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) >> bit_off;
+            if bit_off + self.bits > 64 {
+                lo | (u64::from(region[byte_off + 8]) << (64 - bit_off))
+            } else {
+                lo
+            }
+        } else {
+            let mut buf = [0u8; 8];
+            let tail = region.len() - byte_off;
+            let take = tail.min(8);
+            buf[..take].copy_from_slice(&region[byte_off..byte_off + take]);
+            let lo = u64::from_le_bytes(buf) >> bit_off;
+            if bit_off + self.bits > 64 {
+                lo | (u64::from(region[byte_off + 8]) << (64 - bit_off))
+            } else {
+                lo
+            }
+        };
+        Some(value & mask)
     }
 }
 
-/// Finds the block of registers that has all these names.
-pub fn find_block<'a>(tables: impl IntoIterator<Item = &'a [u8]>, names: &[&Name]) -> Option<Block> {
+#[inline]
+const fn zero_mask(diff: u64) -> u64 {
+    let non_zero = (((diff & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F)) | diff)
+        & 0x8080_8080_8080_8080;
+    non_zero ^ 0x8080_8080_8080_8080
+}
+
+#[inline]
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let broadcast = u64::from(needle).wrapping_mul(0x0101_0101_0101_0101);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let hit = zero_mask(word ^ broadcast);
+        if hit != 0 {
+            return Some(idx * 8 + (hit.trailing_zeros() as usize >> 3));
+        }
+    }
+    rem.iter()
+        .position(|&b| b == needle)
+        .map(|i| chunks.len() * 8 + i)
+}
+
+#[inline]
+pub(crate) fn find_either_byte(bytes: &[u8], a: u8, b: u8) -> Option<usize> {
+    let ba = u64::from(a).wrapping_mul(0x0101_0101_0101_0101);
+    let bb = u64::from(b).wrapping_mul(0x0101_0101_0101_0101);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let hit = zero_mask(word ^ ba) | zero_mask(word ^ bb);
+        if hit != 0 {
+            return Some(idx * 8 + (hit.trailing_zeros() as usize >> 3));
+        }
+    }
+    rem.iter()
+        .position(|&x| x == a || x == b)
+        .map(|i| chunks.len() * 8 + i)
+}
+
+#[inline]
+pub(crate) fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let broadcast = u64::from(needle).wrapping_mul(0x0101_0101_0101_0101);
+    let mut end = bytes.len();
+    let tail_len = end & 7;
+    if tail_len > 0 {
+        let base = end - tail_len;
+        if let Some(pos) = bytes[base..end].iter().rposition(|&b| b == needle) {
+            return Some(base + pos);
+        }
+        end = base;
+    }
+    while end >= 8 {
+        end -= 8;
+        let word = u64::from_le_bytes([
+            bytes[end],
+            bytes[end + 1],
+            bytes[end + 2],
+            bytes[end + 3],
+            bytes[end + 4],
+            bytes[end + 5],
+            bytes[end + 6],
+            bytes[end + 7],
+        ]);
+        let hit = zero_mask(word ^ broadcast);
+        if hit != 0 {
+            return Some(end + ((63 - hit.leading_zeros() as usize) >> 3));
+        }
+    }
+    None
+}
+
+fn find_matching_block<'a>(
+    tables: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&Name],
+) -> Option<(&'a [u8], usize, Region)> {
+    let all_within_64 = names.len() <= 64;
+    let target_mask = if names.len() >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << names.len()) - 1
+    };
     tables.into_iter().find_map(|table| {
         let code = table.get(HEADER..)?;
-        (0..code.len()).find_map(|at| {
-            let (name, fields) = fields_at(&code[at..])?;
-            let has = |name: &Name| fields.iter().any(|(field, _)| field == name);
-            if !names.iter().all(|name| has(name)) {
-                return None;
+        let mut scan = 0usize;
+        while let Some(rel) = find_byte(&code[scan..], EXTENDED) {
+            let at = scan + rel;
+            scan = at + 1;
+            if code.get(at + 1) != Some(&FIELD) {
+                continue;
             }
-            // Two devices can use the same name. The region stands before its fields.
-            let region = (0..at).rev().find_map(|at| region_at(&code[at..], &name))?;
-            Some(Block { region, fields })
-        })
+            if all_within_64 {
+                let mut mask = 0u64;
+                let Some(region_name) = visit_raw_fields(&code[at..], |field_name, _| {
+                    for (idx, wanted) in names.iter().enumerate() {
+                        if field_name == **wanted {
+                            mask |= 1u64 << idx;
+                        }
+                    }
+                }) else {
+                    continue;
+                };
+                if mask != target_mask {
+                    continue;
+                }
+                if let Some(region) = find_prev_region(code, at, &region_name) {
+                    return Some((code, at, region));
+                }
+            } else {
+                let mut collected = Vec::new();
+                let Some(region_name) = visit_raw_fields(&code[at..], |field_name, reg| {
+                    collected.push((field_name, reg))
+                }) else {
+                    continue;
+                };
+                if names
+                    .iter()
+                    .all(|wanted| collected.iter().any(|(f, _)| f == *wanted))
+                    && let Some(region) = find_prev_region(code, at, &region_name)
+                {
+                    return Some((code, at, region));
+                }
+            }
+        }
+        None
     })
+}
+
+fn find_prev_region(code: &[u8], before: usize, wanted: &Name) -> Option<Region> {
+    let mut end = before;
+    while let Some(at) = rfind_byte(&code[..end], EXTENDED) {
+        if code.get(at + 1) == Some(&REGION)
+            && let Some(region) = region_at(&code[at..], wanted)
+        {
+            return Some(region);
+        }
+        end = at;
+    }
+    None
+}
+
+/// Visits the fields of the first matching block without allocating a field table `Vec`.
+pub fn visit_block_fields<'a>(
+    tables: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&Name],
+    f: impl FnMut(Name, Register),
+) -> Option<Region> {
+    let (code, at, region) = find_matching_block(tables, names)?;
+    visit_raw_fields(&code[at..], f)?;
+    Some(region)
+}
+
+/// Populates `out` (after clearing it) with all fields of the matching block, reusing `out`.
+pub fn find_block_into<'a>(
+    tables: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&Name],
+    out: &mut Vec<(Name, Register)>,
+) -> Option<Region> {
+    out.clear();
+    visit_block_fields(tables, names, |name, reg| out.push((name, reg)))
+}
+
+/// Finds the block of registers that has all these names.
+pub fn find_block<'a>(
+    tables: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&Name],
+) -> Option<Block> {
+    let mut fields = Vec::new();
+    let region = find_block_into(tables, names, &mut fields)?;
+    Some(Block { region, fields })
 }
 
 fn region_at(code: &[u8], wanted: &Name) -> Option<Region> {
@@ -97,15 +282,15 @@ fn region_at(code: &[u8], wanted: &Name) -> Option<Region> {
     Some(Region { space, start, len })
 }
 
-/// Returns the name of the region and the registers.
-fn fields_at(code: &[u8]) -> Option<(Name, Vec<(Name, Register)>)> {
+// Streams the fields of a `Field` AML node through `visit`, returning its region name if valid.
+fn visit_raw_fields(code: &[u8], mut visit: impl FnMut(Name, Register)) -> Option<Name> {
     let code = code.strip_prefix(&[EXTENDED, FIELD])?;
     let (len, len_bytes) = package_length(code)?;
     let code = code.get(len_bytes..len)?;
     let (region, len) = name(code)?;
     // One byte holds the kind of access.
     let mut rest = code.get(len + 1..)?;
-    let (mut fields, mut bit) = (Vec::new(), 0usize);
+    let mut bit = 0usize;
     while let Some(&first) = rest.first() {
         let used = match first {
             // A gap.
@@ -121,19 +306,22 @@ fn fields_at(code: &[u8]) -> Option<(Name, Vec<(Name, Register)>)> {
             _ => {
                 let name = segment(rest)?;
                 let (bits, len) = package_length(rest.get(4..)?)?;
-                fields.push((name, Register { bit, bits }));
+                visit(name, Register { bit, bits });
                 bit = bit.checked_add(bits)?;
                 4 + len
             }
         };
         rest = rest.get(used..)?;
     }
-    Some((region, fields))
+    Some(region)
 }
 
-/// Returns the last part of a name with its path, and the number of its bytes.
+// Returns the last part of a name with its path, and the number of its bytes.
 pub(crate) fn name(code: &[u8]) -> Option<(Name, usize)> {
-    let path = code.iter().take_while(|byte| matches!(byte, b'\\' | b'^')).count();
+    let path = code
+        .iter()
+        .take_while(|byte| matches!(byte, b'\\' | b'^'))
+        .count();
     let (skip, parts) = match *code.get(path)? {
         0x2E => (1, 2),
         0x2F => (2, usize::from(*code.get(path + 1)?)),
@@ -146,5 +334,9 @@ pub(crate) fn name(code: &[u8]) -> Option<(Name, usize)> {
 fn segment(code: &[u8]) -> Option<Name> {
     let name: Name = code.get(..4)?.try_into().ok()?;
     let letter = |byte: u8| byte.is_ascii_uppercase() || byte == b'_';
-    (letter(name[0]) && name.iter().all(|byte| letter(*byte) || byte.is_ascii_digit())).then_some(name)
+    (letter(name[0])
+        && name
+            .iter()
+            .all(|byte| letter(*byte) || byte.is_ascii_digit()))
+    .then_some(name)
 }

@@ -54,16 +54,37 @@ impl Change {
 
 #[derive(Debug, Default)]
 pub struct WriteQueue {
-    /// Each change with the number of its last [`Self::push`]. The first one is on its way to the disk
-    /// when `writes` is true.
+    // Each change with the number of its last `Self::push`. The first one is on its way to the disk
+    // when `writes` is true.
     changes: VecDeque<(u64, Change)>,
     writes: bool,
     pushed: u64,
-    /// The number of the newest change that is no new large file.
+    // The number of the newest change that is no new large file.
     small: u64,
     ended: u64,
-    /// The first and the last number of a change that did not reach the disk.
+    // The first and the last number of a change that did not reach the disk.
     failures: VecDeque<(u64, u64, Error)>,
+    // Cached queued byte total per `ChangeKind` bucket for O(1) budget checks.
+    bucket_bytes: [usize; 5],
+}
+
+#[inline]
+const fn bucket_index(kind: ChangeKind) -> usize {
+    match kind {
+        ChangeKind::SmallReplace => 0,
+        ChangeKind::New { .. } => 1,
+        ChangeKind::VerifiedReplace => 2,
+        ChangeKind::OnlyReplace => 3,
+        ChangeKind::Remove => 4,
+    }
+}
+
+#[inline]
+const fn bucket_limit(kind: ChangeKind) -> usize {
+    match kind {
+        ChangeKind::SmallReplace | ChangeKind::OnlyReplace | ChangeKind::Remove => MAX_BYTES,
+        ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
+    }
 }
 
 impl WriteQueue {
@@ -75,6 +96,7 @@ impl WriteQueue {
             small: 0,
             ended: 0,
             failures: VecDeque::new(),
+            bucket_bytes: [0; 5],
         }
     }
 
@@ -89,38 +111,42 @@ impl WriteQueue {
             });
         let others = self.changes.len() - usize::from(same);
         // Each write class keeps its own byte budget so captures and kernel updates leave settings their place.
-        let bucket = core::mem::discriminant(&change.kind);
-        let bytes: usize = self
-            .changes
-            .iter()
-            .take(others)
-            .filter(|(_, other)| core::mem::discriminant(&other.kind) == bucket)
-            .map(|(_, other)| other.data.len())
-            .sum();
-        let limit = match change.kind {
-            ChangeKind::SmallReplace | ChangeKind::OnlyReplace | ChangeKind::Remove => MAX_BYTES,
-            ChangeKind::New { .. } | ChangeKind::VerifiedReplace => MAX_NEW_BYTES,
+        let bucket = bucket_index(change.kind);
+        let replaced_bytes = if same {
+            self.changes.back().map_or(0, |(_, last)| last.data.len())
+        } else {
+            0
         };
+        let bytes = self.bucket_bytes[bucket] - replaced_bytes;
+        let limit = bucket_limit(change.kind);
         if others == MAX_CHANGES || bytes.saturating_add(change.data.len()) > limit {
             return Err(FULL);
         }
-        self.changes.truncate(others);
+        if same && let Some((_, evicted)) = self.changes.pop_back() {
+            self.bucket_bytes[bucket] -= evicted.data.len();
+        }
         self.pushed += 1;
         if is_small {
             self.small = self.pushed;
         }
+        self.bucket_bytes[bucket] += change.data.len();
         self.changes.push_back((self.pushed, change));
         Ok(())
     }
 
-    /// The next change for the disk. It stays readable here until [`Self::end`].
-    pub fn begin(&mut self) -> Option<Change> {
+    /// Borrows the next queued change and marks it active without cloning its path or handle.
+    pub fn begin_ref(&mut self) -> Option<&Change> {
         if self.writes {
             return None;
         }
         let (_, change) = self.changes.front()?;
         self.writes = true;
-        Some(change.clone())
+        Some(change)
+    }
+
+    /// The next change for the disk. It stays readable here until [`Self::end`].
+    pub fn begin(&mut self) -> Option<Change> {
+        self.begin_ref().cloned()
     }
 
     /// The change of the last [`Self::begin`] is on the disk, or the disk did not take it.
@@ -129,6 +155,7 @@ impl WriteQueue {
             return None;
         }
         let (number, change) = self.changes.pop_front()?;
+        self.bucket_bytes[bucket_index(change.kind)] -= change.data.len();
         if let Err(error) = result {
             if self.failures.len() == MAX_FAILURES {
                 self.failures.pop_front();
@@ -142,6 +169,7 @@ impl WriteQueue {
     /// Forgets all changes. The disk keeps the older files.
     pub fn clear(&mut self) {
         self.changes.clear();
+        self.bucket_bytes = [0; 5];
         (self.writes, self.ended) = (false, self.pushed);
     }
 
@@ -151,13 +179,17 @@ impl WriteQueue {
 
     /// Latest queued state of `path`. `None`: the disk has the newest state.
     pub fn newest_state(&self, path: &str) -> Option<QueuedFile<'_>> {
-        self.changes.iter().rev().find(|(_, change)| change.is_for(path)).map(|(_, change)| {
-            if change.kind == ChangeKind::Remove {
-                QueuedFile::Removed
-            } else {
-                QueuedFile::Data(&change.data)
-            }
-        })
+        self.changes
+            .iter()
+            .rev()
+            .find(|(_, change)| change.is_for(path))
+            .map(|(_, change)| {
+                if change.kind == ChangeKind::Remove {
+                    QueuedFile::Removed
+                } else {
+                    QueuedFile::Data(&change.data)
+                }
+            })
     }
 
     /// The contents that the file gets. `None`: the disk has the newest ones (or a removal is queued).
@@ -189,7 +221,11 @@ impl WriteQueue {
         if number > self.ended {
             return None;
         }
-        let failure = self.failures.iter().find(|(first, last, _)| (*first..=*last).contains(&number));
+        let failure = self
+            .failures
+            .iter()
+            .rev()
+            .find(|(first, last, _)| (*first..=*last).contains(&number));
         Some(failure.map_or(Ok(()), |(.., error)| Err(error)))
     }
 }

@@ -47,7 +47,7 @@ pub enum Next {
 struct Question<I> {
     id: I,
     why: Why,
-    /// The time without an answer. `None`: the question is not on its way yet.
+    // The time without an answer. `None`: the question is not on its way yet.
     waits_ns: Option<u64>,
 }
 
@@ -72,7 +72,10 @@ impl<I> Default for Questions<I> {
 
 impl<I> Questions<I> {
     pub const fn new() -> Self {
-        Self { open: Vec::new(), seen_ns: 0 }
+        Self {
+            open: Vec::new(),
+            seen_ns: 0,
+        }
     }
 }
 
@@ -82,21 +85,35 @@ impl<I: Copy + PartialEq> Questions<I> {
         match self.open.iter_mut().find(|question| question.id == id) {
             Some(question) if why == Why::Close => question.why = why,
             Some(_) => {}
-            None => self.open.push(Question { id, why, waits_ns: None }),
+            None => self.open.push(Question {
+                id,
+                why,
+                waits_ns: None,
+            }),
         }
     }
 
     /// The guest closes as soon as its program answers.
     pub fn closes(&self, id: I) -> bool {
-        self.open.iter().any(|question| question.id == id && question.why == Why::Close)
+        self.open
+            .iter()
+            .any(|question| question.id == id && question.why == Why::Close)
     }
 
-    /// Works on the questions. The caller carries out the steps.
-    pub fn update(&mut self, now: u64, look: impl Fn(I) -> Seen) -> Vec<(I, Next)> {
+    /// Works on the questions and writes steps into `out` (after clearing it), reusing `out`.
+    pub fn update_into(
+        &mut self,
+        now: u64,
+        mut look: impl FnMut(I) -> Seen,
+        out: &mut Vec<(I, Next)>,
+    ) {
+        out.clear();
         // A desktop that stands still gives no guest time, so a longer pass says nothing.
         let passed = now.saturating_sub(self.seen_ns).min(PASS_NS);
         self.seen_ns = now;
-        let mut steps = Vec::new();
+        if self.open.is_empty() {
+            return;
+        }
         self.open.retain_mut(|question| {
             let (id, closes) = (question.id, question.why == Why::Close);
             match (look(id), &mut question.waits_ns) {
@@ -105,28 +122,52 @@ impl<I: Copy + PartialEq> Questions<I> {
                 // question starts again with the next window.
                 (Seen::NoWindow, waits) if !closes => *waits = None,
                 (Seen::Answered, Some(_)) | (Seen::NoWindow, _) => {
-                    steps.extend(closes.then_some((id, Next::Close)));
+                    if closes {
+                        out.push((id, Next::Close));
+                    }
                     return false;
                 }
                 (_, waits @ None) => {
                     *waits = Some(0);
-                    steps.push((id, Next::Ask));
+                    out.push((id, Next::Ask));
                 }
                 (_, Some(waits)) => *waits += passed,
             }
             true
         });
+    }
+
+    /// Works on the questions. The caller carries out the steps.
+    pub fn update(&mut self, now: u64, look: impl Fn(I) -> Seen) -> Vec<(I, Next)> {
+        let mut steps = Vec::new();
+        self.update_into(now, look, &mut steps);
         steps
+    }
+
+    /// Appends programs that do not answer into `out` (after clearing it) without extra allocations.
+    pub fn silent_into(&self, out: &mut Vec<(I, Why)>) {
+        out.clear();
+        for question in &self.open {
+            if question.is_silent() {
+                out.push((question.id, question.why));
+            }
+        }
     }
 
     /// The programs that do not answer. The person decides about them.
     pub fn silent(&self) -> impl Iterator<Item = (I, Why)> + '_ {
-        self.open.iter().filter(|question| question.is_silent()).map(|question| (question.id, question.why))
+        self.open
+            .iter()
+            .filter(|question| question.is_silent())
+            .map(|question| (question.id, question.why))
     }
 
     /// The person has decided. A program without a decision of the person has no panel.
     pub fn decide(&mut self, id: I) -> Option<Why> {
-        let at = self.open.iter().position(|question| question.id == id && question.is_silent())?;
+        let at = self
+            .open
+            .iter()
+            .position(|question| question.id == id && question.is_silent())?;
         Some(self.open.remove(at).why)
     }
 }
@@ -158,10 +199,14 @@ impl Sight {
 /// The panel about a program that does not answer.
 pub fn view(name: String, why: Why) -> View {
     let (line, anyway) = match why {
-        Why::Close => ("It does not answer. End it or wait? The end loses its unsaved work.", "End"),
-        Why::Start => {
-            ("It came back from its kept memory and does not answer. Start it new or wait?", "Start New")
-        }
+        Why::Close => (
+            "It does not answer. End it or wait? The end loses its unsaved work.",
+            "End",
+        ),
+        Why::Start => (
+            "It came back from its kept memory and does not answer. Start it new or wait?",
+            "Start New",
+        ),
     };
     View {
         goal: Goal::Quit,

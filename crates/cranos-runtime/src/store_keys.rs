@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The main keys of the saved memory, and the file that keeps them on a computer with a password.
 //!
 //! Without a password the memory of the programs lies open. The firmware of the computer keeps the key of the
@@ -33,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::lock::{self, Derive, File, Protection, Typed};
 use crate::sealed::{self, Key, MainKey, Random, Sealed};
-use crate::win_snapshot::{BinReader, BinWriter};
+use crate::win_snapshot::BinReader;
 
 pub type Id = [u8; 16];
 
@@ -41,8 +42,9 @@ const MAGIC: &[u8; 8] = b"CRANKEY1";
 const SUM: usize = 32;
 /// A longer file is not from CranOS.
 pub const MAX_FILE: usize = 64 * 1024;
-/// The start of the text that belongs to a closed main key.
+// The start of the text that belongs to a closed main key.
 const LABEL: &[u8] = b"CranOS main key behind a password";
+const LABEL_TEXT_LEN: usize = LABEL.len() + 1 + 16;
 const UNREADABLE: &str = "CranOS cannot read the file EFI/cranos/STORE.KEY";
 const UNFIT: &str = "the file EFI/cranos/STORE.KEY does not fit the password";
 const NOT_WRITTEN: &str = "the boot disk took no key for the saved memory";
@@ -72,8 +74,8 @@ pub enum Kind {
 impl Kind {
     const ALL: [Self; 2] = [Self::Programs, Self::Systems];
 
-    /// The number in the file. `retired`: this key closes no new copy. It was on the disk without a password one
-    /// time, or behind a password from before.
+    // The number in the file. `retired`: this key closes no new copy. It was on the disk without a password one
+    // time, or behind a password from before.
     fn code(self, retired: bool) -> u8 {
         self as u8 | u8::from(retired) << 1
     }
@@ -115,7 +117,7 @@ pub trait Outside {
     fn retire(&mut self, board: &Id) -> Result<(), String>;
 }
 
-/// A main key that a password closes.
+// A main key that a password closes.
 #[derive(Clone, PartialEq, Eq)]
 struct ClosedKey {
     kind: Kind,
@@ -124,48 +126,48 @@ struct ClosedKey {
     closed: [u8; 48],
 }
 
-/// One password that opens main keys.
+// One password that opens main keys.
 #[derive(Clone, PartialEq, Eq)]
 struct Door {
-    /// The number of the `LOCK.KEY` with this password, see [`lock::Key::id`].
+    // The number of the `LOCK.KEY` with this password, see [`lock::Key::id`].
     lock: Id,
     salt: [u8; 16],
     rounds: u32,
     keys: Vec<ClosedKey>,
 }
 
-/// The contents of the file.
+// The contents of the file.
 #[derive(Clone, Default)]
 struct Table {
-    /// The keys of the programs that need no password.
+    // The keys of the programs that need no password.
     open: Vec<Arc<MainKey>>,
     doors: Vec<Door>,
 }
 
-/// An opened main key.
+// An opened main key.
 struct Main {
     kind: Kind,
     retired: bool,
     key: Arc<MainKey>,
 }
 
-/// The second PBKDF2 for a password that a person typed.
+// The second PBKDF2 for a password that a person typed.
 struct Attempt {
     number: u64,
     door: Door,
-    /// The lock took the password.
+    // The lock took the password.
     right: bool,
     key: Option<Key>,
 }
 
-/// New contents on their way to the disk.
+// New contents on their way to the disk.
 struct Coming {
     table: Table,
     fresh: Vec<Main>,
-    /// The answer to [`Keys::typed_old`] after the writes.
+    // The answer to [`Keys::typed_old`] after the writes.
     is_old: bool,
     writes: usize,
-    /// The number of writes until the first file has the new contents.
+    // The number of writes until the first file has the new contents.
     first: usize,
 }
 
@@ -215,20 +217,26 @@ impl Closed {
     }
 }
 
-/// What lies readable beside a closed key. Without the password nobody can change it. A person can know a retired
-/// key, so this person must not make CranOS use it for new copies.
+// What lies readable beside a closed key. Without the password nobody can change it. A person can know a retired
+// key, so this person must not make CranOS use it for new copies.
 struct Label {
-    text: Vec<u8>,
-    /// The same text always closes the same key, because one number belongs to one key. Another text has another
-    /// nonce. Each door has a salt of its own.
+    text: [u8; LABEL_TEXT_LEN],
+    // The same text always closes the same key, because one number belongs to one key. Another text has another
+    // nonce. Each door has a salt of its own.
     nonce: [u8; 12],
 }
 
 impl Label {
     fn new(kind: Kind, retired: bool, id: &Id) -> Self {
-        let text = [LABEL, &[kind.code(retired)], id].concat();
-        let hash = Sha256::digest(&text);
-        Self { nonce: core::array::from_fn(|at| hash[at]), text }
+        let mut text = [0u8; LABEL_TEXT_LEN];
+        text[..LABEL.len()].copy_from_slice(LABEL);
+        text[LABEL.len()] = kind.code(retired);
+        text[LABEL.len() + 1..].copy_from_slice(id);
+        let hash = Sha256::digest(text);
+        Self {
+            nonce: core::array::from_fn(|at| hash[at]),
+            text,
+        }
     }
 }
 
@@ -237,7 +245,12 @@ impl ClosedKey {
         let Main { kind, retired, key } = main;
         let label = Label::new(*kind, *retired, &key.id);
         let closed = door.wrap(&key.key, &label.nonce, &[&label.text]);
-        Self { kind: *kind, retired: *retired, id: key.id, closed }
+        Self {
+            kind: *kind,
+            retired: *retired,
+            id: key.id,
+            closed,
+        }
     }
 
     fn open(&self, door: &Key) -> Option<MainKey> {
@@ -249,68 +262,115 @@ impl ClosedKey {
 
 impl Door {
     fn new(lock: Id, salt: [u8; 16], rounds: u32) -> Self {
-        Self { lock, salt, rounds, keys: Vec::new() }
+        Self {
+            lock,
+            salt,
+            rounds,
+            keys: Vec::new(),
+        }
     }
 
     fn programs(&self) -> impl Iterator<Item = &ClosedKey> {
-        self.keys.iter().filter(|closed| closed.kind == Kind::Programs)
+        self.keys
+            .iter()
+            .filter(|closed| closed.kind == Kind::Programs)
     }
 
-    fn fill(&mut self, key: &Key, all: &[&Main]) {
-        self.keys = all.iter().map(|main| ClosedKey::new(main, key)).collect();
+    fn fill_iter<'a>(&mut self, key: &Key, all: impl IntoIterator<Item = &'a Main>) {
+        self.keys.clear();
+        self.keys
+            .extend(all.into_iter().map(|main| ClosedKey::new(main, key)));
     }
 }
 
 impl Table {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = BinWriter::with_capacity(1024);
-        out.put_raw(MAGIC);
-        out.put_u16(self.open.len() as u16);
+    fn encoded_len(&self) -> usize {
+        let keys_len: usize = self
+            .doors
+            .iter()
+            .map(|door| 16 + 16 + 4 + 2 + door.keys.len() * 65)
+            .sum();
+        MAGIC.len() + 2 + self.open.len() * 48 + 2 + keys_len + SUM
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        let exact_len = self.encoded_len();
+        out.clear();
+        out.reserve(exact_len);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(self.open.len() as u16).to_le_bytes());
         for main in &self.open {
-            out.put_raw(&main.id);
-            out.put_raw(main.key.bytes());
+            out.extend_from_slice(&main.id);
+            out.extend_from_slice(main.key.bytes());
         }
-        out.put_u16(self.doors.len() as u16);
+        out.extend_from_slice(&(self.doors.len() as u16).to_le_bytes());
         for door in &self.doors {
-            out.put_raw(&door.lock);
-            out.put_raw(&door.salt);
-            out.put_u32(door.rounds);
-            out.put_u16(door.keys.len() as u16);
+            out.extend_from_slice(&door.lock);
+            out.extend_from_slice(&door.salt);
+            out.extend_from_slice(&door.rounds.to_le_bytes());
+            out.extend_from_slice(&(door.keys.len() as u16).to_le_bytes());
             for closed in &door.keys {
-                out.put_u8(closed.kind.code(closed.retired));
-                out.put_raw(&closed.id);
-                out.put_raw(&closed.closed);
+                out.push(closed.kind.code(closed.retired));
+                out.extend_from_slice(&closed.id);
+                out.extend_from_slice(&closed.closed);
             }
         }
-        let mut out = out.into_vec();
-        let sum = Sha256::digest(&out);
+        let sum = Sha256::digest(&out[..]);
         out.extend_from_slice(&sum);
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
         out
     }
 
     fn decode(file: &[u8]) -> Option<Self> {
         let (body, sum) = file.split_at_checked(file.len().checked_sub(SUM)?)?;
-        if file.len() > MAX_FILE || Sha256::digest(body)[..] != *sum {
+        if file.len() > MAX_FILE || !body.starts_with(MAGIC) || Sha256::digest(body)[..] != *sum {
             return None;
         }
-        Self::read(body.strip_prefix(MAGIC)?).ok()
+        Self::read(&body[MAGIC.len()..]).ok()
     }
 
     fn read(body: &[u8]) -> Result<Self, &'static str> {
         let mut reader = BinReader::new(body);
+        let open_count = usize::from(reader.take_u16()?);
         let mut table = Self::default();
-        for _ in 0..reader.take_u16()? {
+        table
+            .open
+            .reserve_exact(open_count.min(reader.remaining() / 48));
+        for _ in 0..open_count {
             let id = reader.take_array()?;
-            table.open.push(Arc::new(MainKey { id, key: Key::take(&mut reader.take_array()?) }));
+            table.open.push(Arc::new(MainKey {
+                id,
+                key: Key::take(&mut reader.take_array()?),
+            }));
         }
-        for _ in 0..reader.take_u16()? {
-            let mut door = Door::new(reader.take_array()?, reader.take_array()?, reader.take_u32()?);
+        let door_count = usize::from(reader.take_u16()?);
+        table
+            .doors
+            .reserve_exact(door_count.min(reader.remaining() / 38));
+        for _ in 0..door_count {
+            let mut door = Door::new(
+                reader.take_array()?,
+                reader.take_array()?,
+                reader.take_u32()?,
+            );
             if !lock::ROUNDS.contains(&door.rounds) {
                 return Err("a cost of hours");
             }
-            for _ in 0..reader.take_u16()? {
+            let key_count = usize::from(reader.take_u16()?);
+            door.keys
+                .reserve_exact(key_count.min(reader.remaining() / 65));
+            for _ in 0..key_count {
                 let (kind, retired) = Kind::from_code(reader.take_u8()?).ok_or("an unknown key")?;
-                door.keys.push(ClosedKey { kind, retired, id: reader.take_array()?, closed: reader.take_array()? });
+                door.keys.push(ClosedKey {
+                    kind,
+                    retired,
+                    id: reader.take_array()?,
+                    closed: reader.take_array()?,
+                });
             }
             table.doors.push(door);
         }
@@ -318,7 +378,7 @@ impl Table {
         Ok(table)
     }
 
-    /// Adds a door or takes the place of the door with the same lock.
+    // Adds a door or takes the place of the door with the same lock.
     fn put(&mut self, door: Door) {
         match self.doors.iter_mut().find(|other| other.lock == door.lock) {
             Some(other) => *other = door,
@@ -330,46 +390,65 @@ impl Table {
         self.open.iter().any(|main| main.id == *id)
     }
 
-    /// Leaves out what the present state does not need: other doors to keys that are `known`, and keys without a
-    /// password on a computer with one. `lock`: the present password. The keys behind another password stay.
+    fn needs_tidy(&self, lock: Option<Id>, known: impl Fn(&Id) -> bool) -> bool {
+        if lock.is_some() && !self.open.is_empty() {
+            return true;
+        }
+        self.doors.iter().any(|door| {
+            Some(door.lock) != lock && !door.programs().any(|closed| !known(&closed.id))
+        })
+    }
+
+    // Leaves out what the present state does not need: other doors to keys that are `known`, and keys without a
+    // password on a computer with one. `lock`: the present password. The keys behind another password stay.
     fn tidy(&self, lock: Option<Id>, known: impl Fn(&Id) -> bool) -> Self {
         let needed = |door: &&Door| {
             Some(door.lock) == lock || door.programs().any(|closed| !known(&closed.id))
         };
         Self {
-            open: if lock.is_some() { Vec::new() } else { self.open.clone() },
+            open: if lock.is_some() {
+                Vec::new()
+            } else {
+                self.open.clone()
+            },
             doors: self.doors.iter().filter(needed).cloned().collect(),
         }
     }
 
     fn is_same(&self, other: &Self) -> bool {
-        self.doors == other.doors && self.open.iter().map(|main| main.id).eq(other.open.iter().map(|main| main.id))
+        self.doors == other.doors
+            && self
+                .open
+                .iter()
+                .map(|main| main.id)
+                .eq(other.open.iter().map(|main| main.id))
     }
 }
 
 /// All keys of the saved memory. The kernel holds one, and it has no `Debug`.
 pub struct Keys {
-    /// The key from the firmware of a computer without a password.
+    // The key from the firmware of a computer without a password.
     board: Option<MainKey>,
-    /// The disk can have a system under a key that [`Outside::retire`] took away.
+    // The disk can have a system under a key that [`Outside::retire`] took away.
     old_system: bool,
-    /// What the disk has. `None`: the disk gave no answer, so CranOS writes nothing over it.
+    // What the disk has. `None`: the disk gave no answer, so CranOS writes nothing over it.
     table: Option<Table>,
-    /// This file is good. The other one gets new contents before it.
+    // This file is good. The other one gets new contents before it.
     good: Name,
     protection: Protection,
+    lock_id: Option<Id>,
     ring: Vec<Main>,
     is_open: bool,
     present: Option<Attempt>,
     next: Option<Attempt>,
-    /// The password from before, for each door that has no other password.
+    // The password from before, for each door that has no other password.
     old: Vec<Attempt>,
     old_end: Option<Older>,
-    /// Opens the door of the present password. So a key from behind another door can move there.
+    // Opens the door of the present password. So a key from behind another door can move there.
     password: Option<Key>,
     coming: Option<Coming>,
     problem: Option<&'static str>,
-    /// A first password failed after its door reached the disk. No copy has these keys.
+    // A first password failed after its door reached the disk. No copy has these keys.
     unused: Vec<Id>,
     attempts: u64,
 }
@@ -380,9 +459,13 @@ impl Keys {
         Self {
             board: None,
             old_system: false,
-            table: Some(Table { open: Vec::new(), doors: Vec::new() }),
+            table: Some(Table {
+                open: Vec::new(),
+                doors: Vec::new(),
+            }),
             good: Name::StoreKey,
             protection: Protection::Open,
+            lock_id: None,
             ring: Vec::new(),
             is_open: true,
             present: None,
@@ -399,22 +482,39 @@ impl Keys {
 
     /// The state after the start of the computer. `store` and `copy` are `STORE.KEY` and `STORE.BAK`, `board` is
     /// the key from the firmware.
-    pub fn at_start(store: File, copy: File, protection: &Protection, board: Option<MainKey>) -> Self {
+    pub fn at_start(
+        store: File,
+        copy: File,
+        protection: &Protection,
+        board: Option<MainKey>,
+    ) -> Self {
         let table = |file: &File| match file {
             File::Content(bytes) => Table::decode(bytes),
             _ => None,
         };
-        let unreadable = [&store, &copy].iter().any(|file| matches!(file, File::Unreadable));
+        let unreadable = [&store, &copy]
+            .iter()
+            .any(|file| matches!(file, File::Unreadable));
         let (table, good) = match (table(&store), table(&copy)) {
             (Some(table), _) => (Some(table), Name::StoreKey),
             (None, Some(table)) => (Some(table), Name::StoreCopy),
             _ => ((!unreadable).then(Table::default), Name::StoreKey),
         };
         let is_open = *protection == Protection::Open;
+        let lock_id = protection_lock_id(protection);
         let problem = table.is_none().then_some(UNREADABLE);
         // A computer with a password needs no key without one.
         let board = board.filter(|_| is_open);
-        let mut keys = Self { board, table, good, protection: protection.clone(), is_open, problem, ..Self::new() };
+        let mut keys = Self {
+            board,
+            table,
+            good,
+            protection: protection.clone(),
+            lock_id,
+            is_open,
+            problem,
+            ..Self::new()
+        };
         if is_open {
             keys.ring = keys.open_keys();
         }
@@ -439,7 +539,12 @@ impl Keys {
     /// `STORE.KEY` itself, so a person with a password types it again.
     pub fn leave(&mut self) -> Option<MainKey> {
         // A computer with a password still writes no open copy.
-        let nothing = Self { is_open: false, protection: self.protection.clone(), ..Self::new() };
+        let nothing = Self {
+            is_open: false,
+            protection: self.protection.clone(),
+            lock_id: self.lock_id,
+            ..Self::new()
+        };
         core::mem::replace(self, nothing).board.take()
     }
 
@@ -448,7 +553,12 @@ impl Keys {
         let new = Self::at_start(store, copy, &self.protection, None);
         if self.table.is_none() && new.table.is_some() {
             let (board, old_system, attempts) = (self.board.take(), self.old_system, self.attempts);
-            *self = Self { board, old_system, attempts, ..new };
+            *self = Self {
+                board,
+                old_system,
+                attempts,
+                ..new
+            };
         }
     }
 
@@ -463,17 +573,27 @@ impl Keys {
         self.old_system = false;
     }
 
-    /// The keys that need no password.
+    // The keys that need no password.
+    fn fill_open_keys(table: Option<&Table>, out: &mut Vec<Main>) {
+        out.clear();
+        if let Some(table) = table {
+            out.reserve(table.open.len());
+            out.extend(table.open.iter().map(|key| Main {
+                kind: Kind::Programs,
+                retired: true,
+                key: key.clone(),
+            }));
+        }
+    }
+
     fn open_keys(&self) -> Vec<Main> {
-        let open = self.table.iter().flat_map(|table| &table.open);
-        open.map(|key| Main { kind: Kind::Programs, retired: true, key: key.clone() }).collect()
+        let mut out = Vec::new();
+        Self::fill_open_keys(self.table.as_ref(), &mut out);
+        out
     }
 
     fn lock(&self) -> Option<Id> {
-        match &self.protection {
-            Protection::Password(key) => Some(key.id()),
-            _ => None,
-        }
+        self.lock_id
     }
 
     pub fn state(&self) -> State {
@@ -522,8 +642,14 @@ impl Keys {
             (Protection::Open, Kind::Programs) => Ok(None),
             (Protection::Open, Kind::Systems) => self.board.as_ref().map(Some).ok_or(NO_BOARD_KEY),
             _ => {
-                let newest = self.ring.iter().rev().find(|main| main.kind == kind && !main.retired);
-                newest.map(|main| Some(&*main.key)).ok_or(self.problem.unwrap_or(LOCKED))
+                let newest = self
+                    .ring
+                    .iter()
+                    .rev()
+                    .find(|main| main.kind == kind && !main.retired);
+                newest
+                    .map(|main| Some(&*main.key))
+                    .ok_or(self.problem.unwrap_or(LOCKED))
             }
         }
     }
@@ -531,17 +657,31 @@ impl Keys {
     fn begin(&mut self, door: Door, typed: &Typed) -> (Attempt, Derive) {
         self.attempts += 1;
         let work = typed.derive(&door.salt, door.rounds);
-        (Attempt { number: self.attempts, door, right: false, key: None }, work)
+        (
+            Attempt {
+                number: self.attempts,
+                door,
+                right: false,
+                key: None,
+            },
+            work,
+        )
     }
 
     /// A person typed the present password `key`. Returns the PBKDF2 that opens the keys, and its number.
     /// `salt` is for a computer without keys for this password.
-    pub fn typed(&mut self, typed: &Typed, key: &lock::Key, salt: [u8; 16]) -> Option<(u64, Derive)> {
+    pub fn typed(
+        &mut self,
+        typed: &Typed,
+        key: &lock::Key,
+        salt: [u8; 16],
+    ) -> Option<(u64, Derive)> {
         self.present = None;
         let table = self.table.as_ref().filter(|_| !self.is_open)?;
         let lock = key.id();
         let door = table.doors.iter().find(|door| door.lock == lock).cloned();
-        let (attempt, work) = self.begin(door.unwrap_or(Door::new(lock, salt, key.rounds())), typed);
+        let (attempt, work) =
+            self.begin(door.unwrap_or(Door::new(lock, salt, key.rounds())), typed);
         let number = attempt.number;
         self.present = Some(attempt);
         Some((number, work))
@@ -570,39 +710,48 @@ impl Keys {
         self.next = None;
     }
 
-    /// The doors to programs with another password than the present one.
+    // The doors to programs with another password than the present one.
     fn old_doors(&self) -> impl Iterator<Item = &Door> {
         let lock = self.lock();
-        let doors = self.table.iter().flat_map(|table| &table.doors).filter(move |door| Some(door.lock) != lock);
+        let doors = self
+            .table
+            .iter()
+            .flat_map(|table| &table.doors)
+            .filter(move |door| Some(door.lock) != lock);
         doors.filter(|door| door.programs().any(|closed| !self.knows(&closed.id)))
     }
 
     /// A password from before opens the key with this number.
     pub fn is_behind_old(&self, id: &Id) -> bool {
-        !self.knows(id) && self.old_doors().any(|door| door.programs().any(|closed| closed.id == *id))
+        !self.knows(id)
+            && self
+                .old_doors()
+                .any(|door| door.programs().any(|closed| closed.id == *id))
     }
 
     /// A person typed a password from before. Returns one PBKDF2 for each door that it can open.
     pub fn typed_old(&mut self, typed: &Typed) -> Vec<(u64, Derive)> {
         self.drop_old();
-        let doors: Vec<Door> = self.old_doors().cloned().collect();
+        let has_doors = self.old_doors().next().is_some();
         let is_ready = self.state() == State::Ready && self.is_ready();
         self.old_end = match self.protection {
-            _ if doors.is_empty() => Some(Older::Wrong),
+            _ if !has_doors => Some(Older::Wrong),
             Protection::Open if is_ready => None,
             _ if is_ready && self.password.is_some() => None,
             _ => Some(Older::Locked),
         };
-        let doors = if self.old_end.is_none() { doors } else { Vec::new() };
-        let (old, works) = doors
-            .into_iter()
-            .map(|door| {
-                let (attempt, work) = self.begin(door, typed);
-                let number = attempt.number;
-                (attempt, (number, work))
-            })
-            .unzip();
-        self.old = old;
+        if self.old_end.is_some() {
+            return Vec::new();
+        }
+        let doors: Vec<Door> = self.old_doors().cloned().collect();
+        let mut works = Vec::with_capacity(doors.len());
+        self.old.reserve(doors.len());
+        for door in doors {
+            let (attempt, work) = self.begin(door, typed);
+            let number = attempt.number;
+            self.old.push(attempt);
+            works.push((number, work));
+        }
         works
     }
 
@@ -628,7 +777,11 @@ impl Keys {
 
     /// The result of a PBKDF2.
     pub fn derived(&mut self, number: u64, key: Key) {
-        let mut all = self.present.iter_mut().chain(&mut self.next).chain(&mut self.old);
+        let mut all = self
+            .present
+            .iter_mut()
+            .chain(&mut self.next)
+            .chain(&mut self.old);
         if let Some(attempt) = all.find(|attempt| attempt.number == number) {
             attempt.key = Some(key);
         }
@@ -641,16 +794,27 @@ impl Keys {
 
     /// [`Self::write`] can write the keys now.
     pub fn is_ready(&self) -> bool {
-        self.present.is_none() && self.old.is_empty() && self.coming.is_none() && !self.is_deriving()
+        self.present.is_none()
+            && self.old.is_empty()
+            && self.coming.is_none()
+            && !self.is_deriving()
     }
 
-    /// The keys that are missing for new copies.
+    // The keys that are missing for new copies.
     fn fresh(&mut self, random: Random) -> Vec<Main> {
         let mut fresh = Vec::new();
         for kind in Kind::ALL {
-            if self.ring.iter().all(|main| main.kind != kind || main.retired) {
+            if self
+                .ring
+                .iter()
+                .all(|main| main.kind != kind || main.retired)
+            {
                 match MainKey::random(random) {
-                    Ok(key) => fresh.push(Main { kind, retired: false, key: Arc::new(key) }),
+                    Ok(key) => fresh.push(Main {
+                        kind,
+                        retired: false,
+                        key: Arc::new(key),
+                    }),
                     // The next unlock tries it again.
                     Err(why) => self.problem = Some(why),
                 }
@@ -660,7 +824,11 @@ impl Keys {
     }
 
     fn other(&self) -> Name {
-        if self.good == Name::StoreKey { Name::StoreCopy } else { Name::StoreKey }
+        if self.good == Name::StoreKey {
+            Name::StoreCopy
+        } else {
+            Name::StoreKey
+        }
     }
 
     /// Opens the keys after the right password. Returns the files that CranOS now writes in this order. After
@@ -672,20 +840,28 @@ impl Keys {
         self.open_present(random).or_else(|| self.open_old())
     }
 
-    /// Begins to write `table`. `is_wide`: the disk has a door that goes away now.
+    // Begins to write `table`. `is_wide`: the disk has a door that goes away now.
     fn bring(&mut self, table: Table, fresh: Vec<Main>, is_wide: bool, is_old: bool) -> Vec<Write> {
-        let mut writes = Vec::new();
+        let mut writes = Vec::with_capacity(if is_wide { 3 } else { 2 });
         if is_wide {
             // An older password in the copy of the lock would need this door.
             writes.push((Name::LockCopy, lock_file(&self.protection)));
         }
         let first = writes.len() + 1;
-        writes.extend([self.other(), self.good].map(|name| (name, table.encode())));
-        self.coming = Some(Coming { table, fresh, is_old, writes: writes.len(), first });
+        let encoded = table.encode();
+        writes.push((self.other(), encoded.clone()));
+        writes.push((self.good, encoded));
+        self.coming = Some(Coming {
+            table,
+            fresh,
+            is_old,
+            writes: writes.len(),
+            first,
+        });
         writes
     }
 
-    /// Opens the keys behind a password from before.
+    // Opens the keys behind a password from before.
     fn open_old(&mut self) -> Option<Vec<Write>> {
         if self.old.is_empty() || self.is_deriving() {
             return None;
@@ -693,12 +869,24 @@ impl Keys {
         let mut found: Vec<Main> = Vec::new();
         for Attempt { door, key, .. } in core::mem::take(&mut self.old) {
             let password = key?;
-            let keys: Option<Vec<MainKey>> = door.keys.iter().map(|closed| closed.open(&password)).collect();
+            let keys: Option<Vec<MainKey>> = door
+                .keys
+                .iter()
+                .map(|closed| closed.open(&password))
+                .collect();
             // CranOS prepares the systems again.
-            let programs = keys.into_iter().flatten().zip(&door.keys).filter(|(_, closed)| closed.kind == Kind::Programs);
+            let programs = keys
+                .into_iter()
+                .flatten()
+                .zip(&door.keys)
+                .filter(|(_, closed)| closed.kind == Kind::Programs);
             for (key, _) in programs {
                 if !self.knows(&key.id) && found.iter().all(|main| main.key.id != key.id) {
-                    found.push(Main { kind: Kind::Programs, retired: true, key: Arc::new(key) });
+                    found.push(Main {
+                        kind: Kind::Programs,
+                        retired: true,
+                        key: Arc::new(key),
+                    });
                 }
             }
         }
@@ -714,7 +902,7 @@ impl Keys {
                     self.old_end = Some(Older::Locked);
                     return None;
                 };
-                door.fill(password, &self.ring.iter().chain(&found).collect::<Vec<_>>());
+                door.fill_iter(password, self.ring.iter().chain(&found));
                 table.put(door);
             }
             // The memory of the programs lies open on a computer without a password.
@@ -732,7 +920,11 @@ impl Keys {
             return None;
         }
         let old = self.table.as_ref()?;
-        let table = old.tidy(self.lock(), |id| self.knows(id) || !is_needed(id));
+        let lock = self.lock();
+        if !old.needs_tidy(lock, |id| self.knows(id) || !is_needed(id)) {
+            return None;
+        }
+        let table = old.tidy(lock, |id| self.knows(id) || !is_needed(id));
         if table.is_same(old) {
             return None;
         }
@@ -740,35 +932,56 @@ impl Keys {
     }
 
     fn open_present(&mut self, random: Random) -> Option<Vec<Write>> {
-        let Attempt { mut door, key, .. } = self.present.take_if(|attempt| attempt.right && attempt.key.is_some())?;
+        let Attempt { mut door, key, .. } = self
+            .present
+            .take_if(|attempt| attempt.right && attempt.key.is_some())?;
         let password = key?;
-        let table = self.table.clone()?;
+        self.table.as_ref()?;
         self.is_open = true;
         self.problem = None;
         self.password = None;
-        self.ring = self.open_keys();
-        for closed in &door.keys {
-            let Some(key) = closed.open(&password) else {
-                // A file with one wrong key gives none of its keys.
-                self.ring = self.open_keys();
-                self.problem = Some(UNFIT);
-                return None;
-            };
-            if !table.lies_open(&closed.id) {
-                self.ring.push(Main { kind: closed.kind, retired: closed.retired, key: Arc::new(key) });
+        {
+            let table = self.table.as_ref()?;
+            Self::fill_open_keys(Some(table), &mut self.ring);
+            self.ring.reserve(door.keys.len());
+            for closed in &door.keys {
+                let Some(key) = closed.open(&password) else {
+                    // A file with one wrong key gives none of its keys.
+                    Self::fill_open_keys(Some(table), &mut self.ring);
+                    self.problem = Some(UNFIT);
+                    return None;
+                };
+                if !table.lies_open(&closed.id) {
+                    self.ring.push(Main {
+                        kind: closed.kind,
+                        retired: closed.retired,
+                        key: Arc::new(key),
+                    });
+                }
             }
         }
         let fresh = self.fresh(random);
-        let all: Vec<_> = self.ring.iter().chain(&fresh).collect();
-        if !all.iter().map(|main| (main.key.id, main.retired)).eq(door.keys.iter().map(|one| (one.id, one.retired))) {
-            door.fill(&password, &all);
+        let door_unchanged = self
+            .ring
+            .iter()
+            .chain(&fresh)
+            .map(|main| (main.key.id, main.retired))
+            .eq(door.keys.iter().map(|one| (one.id, one.retired)));
+        if !door_unchanged {
+            door.fill_iter(&password, self.ring.iter().chain(&fresh));
         }
         self.password = Some(password);
         let lock = door.lock;
+        let table = self.table.as_ref()?;
+        let existing_same =
+            door_unchanged && table.doors.iter().find(|other| other.lock == lock) == Some(&door);
+        if existing_same && !table.needs_tidy(Some(lock), |id| self.knows(id)) {
+            return None;
+        }
         let mut wide = table.clone();
         wide.put(door);
         let new = wide.tidy(Some(lock), |id| self.knows(id));
-        if new.is_same(&table) {
+        if new.is_same(table) {
             return None;
         }
         let is_wide = !wide.is_same(&new);
@@ -778,7 +991,16 @@ impl Keys {
     /// `count`: so many files from [`Self::step`] are on the disk. The other ones failed. Returns true when a copy
     /// without a key can have one now.
     pub fn written(&mut self, count: usize) -> bool {
-        let Some(Coming { table, fresh, is_old, writes, first }) = self.coming.take() else { return false };
+        let Some(Coming {
+            table,
+            fresh,
+            is_old,
+            writes,
+            first,
+        }) = self.coming.take()
+        else {
+            return false;
+        };
         let is_done = count == writes;
         if is_done {
             self.table = Some(table);
@@ -792,7 +1014,11 @@ impl Keys {
             self.problem = Some(NOT_WRITTEN);
         }
         if is_old {
-            self.old_end = Some(if is_done { Older::Opened } else { Older::NotWritten });
+            self.old_end = Some(if is_done {
+                Older::Opened
+            } else {
+                Older::NotWritten
+            });
         }
         is_old && is_done
     }
@@ -810,7 +1036,12 @@ impl Keys {
 
     /// Sets, changes or removes the password. `key`: the new `LOCK.KEY`, or `None` for a computer without a
     /// password. After an error the old password is still good.
-    pub fn write(&mut self, key: Option<&lock::Key>, random: Random, out: &mut impl Outside) -> Result<(), String> {
+    pub fn write(
+        &mut self,
+        key: Option<&lock::Key>,
+        random: Random,
+        out: &mut impl Outside,
+    ) -> Result<(), String> {
         let mut wide = self.table.clone().ok_or(UNREADABLE)?;
         if !self.is_ready() {
             return Err(BUSY.into());
@@ -821,15 +1052,20 @@ impl Keys {
                 let next = self.next.take().ok_or(BUSY)?;
                 let password = next.key.ok_or(BUSY)?;
                 fresh = self.fresh(random);
-                let mut door = Door { lock: key.id(), ..next.door };
-                door.fill(&password, &self.ring.iter().chain(&fresh).collect::<Vec<_>>());
+                let mut door = Door {
+                    lock: key.id(),
+                    ..next.door
+                };
+                door.fill_iter(&password, self.ring.iter().chain(&fresh));
                 wide.put(door);
                 new_password = Some(password);
             }
             None => {
                 let programs = self.ring.iter().filter(|main| main.kind == Kind::Programs);
-                let missing: Vec<_> =
-                    programs.filter(|main| !wide.lies_open(&main.key.id)).map(|main| main.key.clone()).collect();
+                let missing: Vec<_> = programs
+                    .filter(|main| !wide.lies_open(&main.key.id))
+                    .map(|main| main.key.clone())
+                    .collect();
                 wide.open.extend(missing);
             }
         }
@@ -846,6 +1082,7 @@ impl Keys {
         let new = key.map_or(Protection::Open, |key| Protection::Password(key.clone()));
         out.write(Name::LockKey, &lock_file(&new))?;
         self.protection = new;
+        self.lock_id = protection_lock_id(&self.protection);
         self.password = new_password;
         self.is_open = true;
         match key {
@@ -857,7 +1094,9 @@ impl Keys {
             }
         }
         // The change is on the disk. After an error here the next unlock does the rest.
-        if out.write(Name::LockCopy, &lock_file(&self.protection)).is_ok()
+        if out
+            .write(Name::LockCopy, &lock_file(&self.protection))
+            .is_ok()
             && let Some(table) = &self.table
         {
             let new = table.tidy(self.lock(), |id| self.knows(id) || self.unused.contains(id));
@@ -872,6 +1111,13 @@ impl Keys {
 impl Default for Keys {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn protection_lock_id(protection: &Protection) -> Option<Id> {
+    match protection {
+        Protection::Password(key) => Some(key.id()),
+        _ => None,
     }
 }
 

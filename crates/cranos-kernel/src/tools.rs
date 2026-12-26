@@ -5,15 +5,23 @@
 //! bindings), fault-trapped Ring-0 native x86_64 JIT execution, live OS self-tuning
 //! (`os_tune`), and self-registered dynamic tools (`register_tool`).
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use cranos_llm::LoopCdMode;
+use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
 use cranos_runtime::sticks::{self, End};
 use cranos_runtime::tool_completion::{
     ContinuationAction, HubError, InvocationTicket, ToolCompletionEvent, ToolCompletionHub,
     ToolUiEffect, plan_continuation,
+};
+use cranos_runtime::tool_json_hotpath::{
+    contains_ascii_case_insensitive, extract_json_bool as rt_extract_json_bool,
+    extract_json_str_cow, extract_json_u64 as rt_extract_json_u64,
+    extract_json_usize as rt_extract_json_usize, parse_hex16_trimmed, parse_subsys_hex,
+    write_custom_tool_schema_into,
 };
 
 use crate::acpi;
@@ -86,17 +94,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
 
 pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
+    push_json_escape_loose(&mut out, s);
     out
 }
 
@@ -134,33 +132,33 @@ fn tool_category(name: &str) -> &'static str {
     }
 }
 
-fn all_tool_entries() -> Vec<(String, &'static str, String)> {
-    let mut entries: Vec<(String, &'static str, String)> = Vec::new();
+fn all_tool_entries() -> Vec<(Cow<'static, str>, &'static str, Cow<'static, str>)> {
+    let custom = cranscript::custom_tools();
+    let mut entries: Vec<(Cow<'static, str>, &'static str, Cow<'static, str>)> =
+        Vec::with_capacity(BUILTIN_TOOLS_ENTRIES.len() + custom.len());
     for &raw in BUILTIN_TOOLS_ENTRIES {
-        let name = extract_json_str(raw, "name").unwrap_or_default();
+        let name = extract_json_str_cow(raw, "name").unwrap_or(Cow::Borrowed(""));
         let cat = tool_category(&name);
-        entries.push((name, cat, String::from(raw)));
+        entries.push((name, cat, Cow::Borrowed(raw)));
     }
-    for ct in cranscript::custom_tools() {
-        let desc = json_escape(&ct.description);
-        let name = json_escape(&ct.name);
-        let json = format!(
-            r#"{{"description":"{}","name":"{}","parameters":{{"properties":{{"arg":{{"type":"string"}}}},"type":"object"}},"type":"function"}}"#,
-            desc, name
-        );
-        entries.push((ct.name, "custom", json));
+    for ct in custom {
+        let mut json = String::with_capacity(ct.description.len() + ct.name.len() + 128);
+        write_custom_tool_schema_into(&mut json, &ct.name, &ct.description);
+        entries.push((Cow::Owned(ct.name), "custom", Cow::Owned(json)));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
 }
 
-fn join_tool_json(items: impl IntoIterator<Item = String>) -> String {
-    let mut out = String::from("[");
-    for (i, js) in items.into_iter().enumerate() {
+fn join_tool_json_refs<'a>(items: impl ExactSizeIterator<Item = &'a str> + Clone) -> String {
+    let cap: usize = 2 + items.clone().map(|s| s.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('[');
+    for (i, js) in items.enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&js);
+        out.push_str(js);
     }
     out.push(']');
     out
@@ -168,17 +166,22 @@ fn join_tool_json(items: impl IntoIterator<Item = String>) -> String {
 
 /// Builds the full compact tool JSON array, merging built-ins and custom tools.
 pub fn build_tools_declare_json() -> String {
-    join_tool_json(all_tool_entries().into_iter().map(|(_, _, js)| js))
+    let entries = all_tool_entries();
+    join_tool_json_refs(entries.iter().map(|(_, _, js)| js.as_ref()))
 }
 
 /// Builds the minimal core tool JSON array injected into LLM chat prompts by default.
 pub fn build_core_tools_declare_json() -> String {
-    join_tool_json(
-        all_tool_entries()
-            .into_iter()
-            .filter(|(name, _, _)| CORE_TOOL_NAMES.contains(&name.as_str()))
-            .map(|(_, _, js)| js),
-    )
+    let mut core: Vec<(&'static str, &'static str)> = Vec::with_capacity(CORE_TOOL_NAMES.len());
+    for &raw in BUILTIN_TOOLS_ENTRIES {
+        if let Some(Cow::Borrowed(name)) = extract_json_str_cow(raw, "name")
+            && CORE_TOOL_NAMES.contains(&name)
+        {
+            core.push((name, raw));
+        }
+    }
+    core.sort_by(|a, b| a.0.cmp(b.0));
+    join_tool_json_refs(core.iter().map(|(_, js)| *js))
 }
 
 pub struct ToolContext<'a> {
@@ -644,150 +647,28 @@ fn parse_build_backend(json: &str) -> Result<cranos_runtime::builder::BuildBacke
 }
 
 fn parse_opt_hex16(raw: Option<String>) -> Option<u16> {
-    let s = raw?;
-    let t = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
-    u16::from_str_radix(t, 16).ok()
+    parse_hex16_trimmed(raw.as_deref()?)
 }
 
 fn parse_opt_subsys(raw: Option<String>) -> Option<(u16, u16)> {
-    let s = raw?;
-    let (v, d) = s.trim().split_once(':')?;
-    Some((parse_opt_hex16(Some(String::from(v)))?, parse_opt_hex16(Some(String::from(d)))?))
+    parse_subsys_hex(raw.as_deref()?)
 }
 
 /// Extracts a string or primitive value for `"key"` from a JSON object (handles escapes).
 pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{}\"", key);
-    let mut search_from = 0usize;
-    while let Some(rel) = json[search_from..].find(&pattern) {
-        let mut i = search_from + rel + pattern.len();
-        let bytes = json.as_bytes();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b':' {
-            search_from = i;
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return None;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut out = String::new();
-            let mut escaped = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if escaped {
-                    match b {
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'u' => {
-                            let hex = |start| u16::from_str_radix(json.get(start..start+4)?,16).ok();
-                            let high = hex(i+1)?;
-                            i += 4;
-                            let scalar = if (0xd800..=0xdbff).contains(&high) {
-                                if json.get(i+1..i+3)? != "\\u" {return None}
-                                let low = hex(i+3)?;
-                                if !(0xdc00..=0xdfff).contains(&low) {return None}
-                                i += 6;
-                                0x10000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00)
-                            } else { high as u32 };
-                            out.push(char::from_u32(scalar)?);
-                        }
-                        _ => out.push(b as char),
-                    }
-                    escaped = false;
-                    i += 1;
-                    continue;
-                }
-                if b == b'\\' {
-                    escaped = true;
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' {
-                    return Some(out);
-                }
-                if let Some(ch) = json[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            return Some(out);
-        } else if bytes[i] == b'[' {
-            // Capture complete JSON array literal (e.g. byte arrays `[0x0f, 0x31, 0xc3]` or `[15, 49, 195]`).
-            let start = i;
-            let mut depth = 0usize;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth = depth.saturating_sub(1);
-                        i += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            if i > start {
-                return Some(String::from(&json[start..i]));
-            }
-            return None;
-        } else {
-            let start = i;
-            while i < bytes.len()
-                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
-            {
-                i += 1;
-            }
-            if i > start {
-                return Some(String::from(&json[start..i]));
-            }
-            return None;
-        }
-    }
-    None
+    extract_json_str_cow(json, key).map(Cow::into_owned)
 }
 
 pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let raw = extract_json_str(json, key)?;
-    let t = raw.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16).ok()
-    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        u64::from_str_radix(b, 2).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
+    rt_extract_json_u64(json, key)
 }
 
 pub(crate) fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
-    extract_json_u64(json, key).map(|v| v as usize)
+    rt_extract_json_usize(json, key)
 }
 
 pub(crate) fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let s = extract_json_str(json, key)?;
-    if s.eq_ignore_ascii_case("true") || s == "1" {
-        Some(true)
-    } else if s.eq_ignore_ascii_case("false") || s == "0" {
-        Some(false)
-    } else {
-        None
-    }
+    rt_extract_json_bool(json, key)
 }
 
 fn parse_accent_color(s: &str) -> Option<(u8, u8, u8)> {
@@ -798,13 +679,24 @@ fn parse_accent_color(s: &str) -> Option<(u8, u8, u8)> {
             return Some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8));
         }
     }
-    match t.to_ascii_lowercase().as_str() {
-        "cyan" | "blue" => Some((56, 189, 248)),
-        "green" | "emerald" => Some((34, 197, 94)),
-        "amber" | "gold" | "orange" => Some((251, 191, 36)),
-        "rose" | "red" | "pink" => Some((244, 63, 94)),
-        "violet" | "purple" => Some((167, 139, 250)),
-        _ => None,
+    if t.eq_ignore_ascii_case("cyan") || t.eq_ignore_ascii_case("blue") {
+        Some((56, 189, 248))
+    } else if t.eq_ignore_ascii_case("green") || t.eq_ignore_ascii_case("emerald") {
+        Some((34, 197, 94))
+    } else if t.eq_ignore_ascii_case("amber")
+        || t.eq_ignore_ascii_case("gold")
+        || t.eq_ignore_ascii_case("orange")
+    {
+        Some((251, 191, 36))
+    } else if t.eq_ignore_ascii_case("rose")
+        || t.eq_ignore_ascii_case("red")
+        || t.eq_ignore_ascii_case("pink")
+    {
+        Some((244, 63, 94))
+    } else if t.eq_ignore_ascii_case("violet") || t.eq_ignore_ascii_case("purple") {
+        Some((167, 139, 250))
+    } else {
+        None
     }
 }
 
@@ -1595,68 +1487,97 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         }
         "find_tools" => {
             let entries = all_tool_entries();
-            let names_raw = extract_json_str(json_payload, "names").unwrap_or_default();
-            let query_raw = extract_json_str(json_payload, "query").unwrap_or_default();
-            let cat_raw = extract_json_str(json_payload, "category").unwrap_or_default();
-            let want_names: Vec<String> = names_raw
+            let names_raw = extract_json_str_cow(json_payload, "names").unwrap_or(Cow::Borrowed(""));
+            let query_raw = extract_json_str_cow(json_payload, "query").unwrap_or(Cow::Borrowed(""));
+            let cat_raw = extract_json_str_cow(json_payload, "category").unwrap_or(Cow::Borrowed(""));
+            let want_names: Vec<&str> = names_raw
                 .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            let query = query_raw.trim().to_ascii_lowercase();
-            let cat_filter = cat_raw.trim().to_ascii_lowercase();
+            let query = query_raw.trim();
+            let cat_filter = cat_raw.trim();
 
             if !want_names.is_empty() {
-                let matched: Vec<String> = entries
-                    .into_iter()
-                    .filter(|(n, _, _)| want_names.iter().any(|w| w == &n.to_ascii_lowercase()))
-                    .map(|(_, _, js)| js)
+                let matched: Vec<&str> = entries
+                    .iter()
+                    .filter(|(n, _, _)| want_names.iter().any(|w| w.eq_ignore_ascii_case(n)))
+                    .map(|(_, _, js)| js.as_ref())
                     .collect();
                 let count = matched.len();
                 let body = if count == 0 {
                     String::from("No matching tools found.")
                 } else {
-                    format!(
-                        "Matched {count} tool schema(s) (call directly by name):\n{}",
-                        matched.join("\n")
-                    )
+                    let cap = 64 + matched.iter().map(|s| s.len() + 1).sum::<usize>();
+                    let mut s = String::with_capacity(cap);
+                    s.push_str("Matched ");
+                    push_u64_dec(&mut s, count as u64);
+                    s.push_str(" tool schema(s) (call directly by name):\n");
+                    for (i, js) in matched.iter().enumerate() {
+                        if i > 0 {
+                            s.push('\n');
+                        }
+                        s.push_str(js);
+                    }
+                    s
                 };
                 ToolOutcome::plain(resolved, format!("[tool find_tools -> {count} schema(s)]"), body)
-            } else if !cat_filter.is_empty() && cat_filter != "all" {
-                let matched: Vec<String> = entries
-                    .into_iter()
-                    .filter(|(_, c, _)| *c == cat_filter.as_str())
-                    .map(|(_, _, js)| js)
+            } else if !cat_filter.is_empty() && !cat_filter.eq_ignore_ascii_case("all") {
+                let cat_lower = cat_filter.to_ascii_lowercase();
+                let matched: Vec<&str> = entries
+                    .iter()
+                    .filter(|(_, c, _)| *c == cat_lower.as_str())
+                    .map(|(_, _, js)| js.as_ref())
                     .collect();
                 let count = matched.len();
                 let body = if count == 0 {
-                    format!("No tools in category '{cat_filter}'. Categories: hw, storage, net, web, zim, system, ui, vm, audio, boot, custom.")
+                    format!("No tools in category '{cat_lower}'. Categories: hw, storage, net, web, zim, system, ui, vm, audio, boot, custom.")
                 } else {
-                    format!(
-                        "Category '{cat_filter}' ({count} tool(s), call directly by name):\n{}",
-                        matched.join("\n")
-                    )
+                    let cap = 64 + cat_lower.len() + matched.iter().map(|s| s.len() + 1).sum::<usize>();
+                    let mut s = String::with_capacity(cap);
+                    s.push_str("Category '");
+                    s.push_str(&cat_lower);
+                    s.push_str("' (");
+                    push_u64_dec(&mut s, count as u64);
+                    s.push_str(" tool(s), call directly by name):\n");
+                    for (i, js) in matched.iter().enumerate() {
+                        if i > 0 {
+                            s.push('\n');
+                        }
+                        s.push_str(js);
+                    }
+                    s
                 };
-                ToolOutcome::plain(resolved, format!("[tool find_tools({cat_filter}) -> {count}]"), body)
+                ToolOutcome::plain(resolved, format!("[tool find_tools({cat_lower}) -> {count}]"), body)
             } else if !query.is_empty() {
-                let matched: Vec<String> = entries
-                    .into_iter()
+                let matched: Vec<&str> = entries
+                    .iter()
                     .filter(|(n, c, js)| {
-                        n.to_ascii_lowercase().contains(&query)
-                            || c.contains(query.as_str())
-                            || js.to_ascii_lowercase().contains(&query)
+                        contains_ascii_case_insensitive(n, query)
+                            || contains_ascii_case_insensitive(c, query)
+                            || contains_ascii_case_insensitive(js, query)
                     })
                     .take(8)
-                    .map(|(_, _, js)| js)
+                    .map(|(_, _, js)| js.as_ref())
                     .collect();
                 let count = matched.len();
                 let body = if count == 0 {
                     format!("No tools matching '{query_raw}'. Call find_tools with all=true to list every category.")
                 } else {
-                    format!(
-                        "Top {count} tool schema(s) for '{query_raw}' (call directly by name):\n{}",
-                        matched.join("\n")
-                    )
+                    let cap = 64 + query_raw.len() + matched.iter().map(|s| s.len() + 1).sum::<usize>();
+                    let mut s = String::with_capacity(cap);
+                    s.push_str("Top ");
+                    push_u64_dec(&mut s, count as u64);
+                    s.push_str(" tool schema(s) for '");
+                    s.push_str(&query_raw);
+                    s.push_str("' (call directly by name):\n");
+                    for (i, js) in matched.iter().enumerate() {
+                        if i > 0 {
+                            s.push('\n');
+                        }
+                        s.push_str(js);
+                    }
+                    s
                 };
                 ToolOutcome::plain(resolved, format!("[tool find_tools('{query_raw}') -> {count}]"), body)
             } else {
@@ -1665,18 +1586,30 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     "custom",
                 ];
                 let total = entries.len();
-                let mut out = format!(
-                    "Available tools ({total} total; {} core loaded). Pass query, category, or names='a,b' for full JSON schemas:\n",
-                    CORE_TOOL_NAMES.len()
-                );
+                let mut out = String::with_capacity(1024);
+                out.push_str("Available tools (");
+                push_u64_dec(&mut out, total as u64);
+                out.push_str(" total; ");
+                push_u64_dec(&mut out, CORE_TOOL_NAMES.len() as u64);
+                out.push_str(" core loaded). Pass query, category, or names='a,b' for full JSON schemas:\n");
                 for &cat in CATS {
-                    let names: Vec<&str> = entries
-                        .iter()
-                        .filter(|(_, c, _)| *c == cat)
-                        .map(|(n, _, _)| n.as_str())
-                        .collect();
-                    if !names.is_empty() {
-                        out.push_str(&format!("  {cat}: {}\n", names.join(", ")));
+                    let mut any = false;
+                    for (n, c, _) in &entries {
+                        if *c != cat {
+                            continue;
+                        }
+                        if !any {
+                            out.push_str("  ");
+                            out.push_str(cat);
+                            out.push_str(": ");
+                            any = true;
+                        } else {
+                            out.push_str(", ");
+                        }
+                        out.push_str(n);
+                    }
+                    if any {
+                        out.push('\n');
                     }
                 }
                 ToolOutcome::plain(resolved, format!("[tool find_tools -> {total} listed]"), out)

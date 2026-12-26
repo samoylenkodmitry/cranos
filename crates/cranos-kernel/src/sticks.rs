@@ -5,7 +5,6 @@
 //! network, no window and no other disk. So a broken file system on a foreign stick can stop only
 //! this guest.
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -14,6 +13,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::kernel_apps_bridge_hotpath::{StickStatusEntry, write_sticks_status_json_into};
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    StickNotice, SticksApiOp, parse_sticks_api_request, write_stick_notice_into,
+};
 use cranos_runtime::stick::{Blocks, Volume, volumes};
 use cranos_runtime::sticks::{End, Row, Step, Sticks};
 use cranos_runtime::storage_service::PartitionDesc;
@@ -49,6 +51,7 @@ struct Work {
     // Reused buffers for steady-state zero-alloc polling and departure sweeps.
     scratch_rows: Vec<Row>,
     scratch_gone: Vec<usize>,
+    scratch_done: Vec<(usize, String, Option<Vec<Volume>>)>,
 }
 
 static WORK: SpinMutex<Work> = SpinMutex::new(Work {
@@ -60,6 +63,7 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     shown: Vec::new(),
     scratch_rows: Vec::new(),
     scratch_gone: Vec::new(),
+    scratch_done: Vec::new(),
 });
 /// Counts the changes of the rows.
 static REVISION: AtomicU32 = AtomicU32::new(0);
@@ -145,15 +149,22 @@ fn look() {
             }
         }
     }
-    let mut done = Vec::new();
-    work.looks.retain_mut(|look| {
+    let Work {
+        sticks,
+        looks,
+        quiet,
+        scratch_done,
+        ..
+    } = &mut *work;
+    scratch_done.clear();
+    looks.retain_mut(|look| {
         let Poll::Ready(found) = look.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
-        done.push((look.number, core::mem::take(&mut look.product), found));
+        scratch_done.push((look.number, core::mem::take(&mut look.product), found));
         false
     });
-    for (number, product, found) in done {
-        let speaks = !work.quiet.contains(&number);
-        add(&mut work.sticks, number, product.trim(), found, speaks);
+    for (number, product, found) in scratch_done.drain(..) {
+        let speaks = !quiet.contains(&number);
+        add(sticks, number, product.trim(), found, speaks);
     }
 }
 
@@ -170,11 +181,15 @@ fn drop_gone(work: &mut Work) {
 
 fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) {
     let Some(volumes) = found else {
-        say(format!("CranOS cannot read the USB stick {product}."));
+        let mut msg = String::with_capacity(40 + product.len());
+        write_stick_notice_into(&mut msg, StickNotice::Unreadable { product });
+        say(msg);
         return;
     };
     if volumes.is_empty() && speaks {
-        say(format!("The USB stick {product} has no volume that CranOS can open."));
+        let mut msg = String::with_capacity(64 + product.len());
+        write_stick_notice_into(&mut msg, StickNotice::NoVolume { product });
+        say(msg);
     }
     let disk = crate::block::usb_disk(number);
     let sector_size = xhci::disk_info(number).map_or(512, |info| info.sector_size);
@@ -290,10 +305,18 @@ pub fn start_eject(vol: &str) {
     let Some(title) = WORK.lock().sticks.find(vol).map(|stick| stick.title()) else { return };
     let vol = String::from(vol);
     JOBS.lock().push(Box::pin(async move {
-        say(match eject(&vol).await {
-            Ok(()) => format!("You can pull out {title} now."),
-            Err(why) => format!("{title}: {why}"),
-        });
+        let mut msg = String::with_capacity(32 + title.len());
+        match eject(&vol).await {
+            Ok(()) => write_stick_notice_into(&mut msg, StickNotice::EjectOk { title: &title }),
+            Err(why) => write_stick_notice_into(
+                &mut msg,
+                StickNotice::EjectErr {
+                    title: &title,
+                    why: &why,
+                },
+            ),
+        }
+        say(msg);
     }));
 }
 
@@ -309,24 +332,20 @@ fn start_open(vol: &str) {
 
 /// Runs a request of the desktop API: `op` is `open` or `eject`, `vol` is the name of a volume.
 pub fn api(payload: &str) -> Result<(), String> {
-    let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
-    let vol = json["vol"]
-        .as_str()
-        .filter(|vol| {
-            let mut work = WORK.lock();
-            let Work {
-                sticks,
-                scratch_rows,
-                ..
-            } = &mut *work;
-            sticks.write_rows_into(scratch_rows);
-            scratch_rows.iter().any(|row| row.vol == *vol)
-        })
-        .ok_or("CranOS has no such stick")?;
-    match json["op"].as_str() {
-        Some("open") => start_open(vol),
-        Some("eject") => start_eject(vol),
-        _ => return Err("op is open or eject".into()),
+    let req = parse_sticks_api_request(payload, |vol| {
+        let mut work = WORK.lock();
+        let Work {
+            sticks,
+            scratch_rows,
+            ..
+        } = &mut *work;
+        sticks.write_rows_into(scratch_rows);
+        scratch_rows.iter().any(|row| row.vol == vol)
+    })
+    .map_err(String::from)?;
+    match req.op {
+        SticksApiOp::Open => start_open(req.vol.as_ref()),
+        SticksApiOp::Eject => start_eject(req.vol.as_ref()),
     }
     Ok(())
 }
@@ -335,18 +354,27 @@ pub fn api(payload: &str) -> Result<(), String> {
 pub fn status_json() -> String {
     let parts = bridge::partitions();
     let all_rows = rows();
-    let mut whys: Vec<Option<String>> = Vec::with_capacity(all_rows.len());
-    let mut readys: Vec<(bool, bool)> = Vec::with_capacity(all_rows.len());
+    let mut meta: Vec<(bool, bool, Option<String>)> = Vec::with_capacity(all_rows.len());
+    let mut needs_why = false;
     for row in &all_rows {
         let ready = bridge::active_service_vol(&row.vol);
-        let why = if ready.is_some() { None } else { why_gone(&row.vol) };
-        readys.push((ready.is_some(), ready.is_some_and(|(_, rw)| rw)));
-        whys.push(why);
+        if ready.is_none() {
+            needs_why = true;
+        }
+        meta.push((ready.is_some(), ready.is_some_and(|(_, rw)| rw), None));
+    }
+    if needs_why {
+        let work = WORK.lock();
+        for (idx, row) in all_rows.iter().enumerate() {
+            if !meta[idx].0 {
+                meta[idx].2 = work.sticks.place(&row.vol).err();
+            }
+        }
     }
     let mut entries: Vec<StickStatusEntry<'_>> = Vec::with_capacity(all_rows.len());
     for (idx, row) in all_rows.iter().enumerate() {
         let part = parts.iter().find(|part| part.vol == row.vol);
-        let (ready, rw) = readys[idx];
+        let (ready, rw, ref why) = meta[idx];
         entries.push(StickStatusEntry {
             vol: &row.vol,
             title: &row.title,
@@ -356,7 +384,7 @@ pub fn status_json() -> String {
             ends: row.ends,
             ready,
             rw,
-            why: whys[idx].as_deref(),
+            why: why.as_deref(),
         });
     }
     let mut out = String::with_capacity(16 + entries.len() * 192);

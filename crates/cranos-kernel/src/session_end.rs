@@ -1,7 +1,6 @@
 //! Carries out [`cranos_runtime::session_end`]: finds the programs that run, asks them to end, ejects
 //! the volumes and restarts the computer or turns it off. It also quits one program.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,6 +8,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::gpu_audio_session_hotpath::{
     write_session_error_json_into, write_session_remote_answer_json_into,
+};
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    format_prefixed_str, write_group_container_key_into, write_install_program_name_into,
+    write_service_home_path_into, write_shared_container_name_into,
 };
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
@@ -36,6 +39,7 @@ static SHOW: SpinMutex<Option<u64>> = SpinMutex::new(None);
 /// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 static STEPS_SCRATCH: SpinMutex<Vec<Step>> = SpinMutex::new(Vec::new());
+static QUIT_STEPS_SCRATCH: SpinMutex<Vec<Step>> = SpinMutex::new(Vec::new());
 
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
@@ -94,11 +98,22 @@ pub fn session_view() -> Option<View> {
 /// The panels with their numbers. A guest has the number of its surface.
 pub fn panels() -> Vec<(u64, View)> {
     let now = now_nanos();
-    let session = STATE.lock().view(now).map(|view| (SESSION, view));
-    let quits = QUITS.lock();
-    let quits = quits.iter().filter_map(|quit| Some((quit.id, quit.end.view(now)?)));
-    let silent = live_window::silent_programs().into_iter().map(|(surface, view)| (SILENT | surface, view));
-    session.into_iter().chain(quits).chain(silent).collect()
+    let mut out = Vec::with_capacity(4);
+    if let Some(view) = STATE.lock().view(now) {
+        out.push((SESSION, view));
+    }
+    {
+        let quits = QUITS.lock();
+        for quit in quits.iter() {
+            if let Some(view) = quit.end.view(now) {
+                out.push((quit.id, view));
+            }
+        }
+    }
+    for (surface, view) in live_window::silent_programs() {
+        out.push((SILENT | surface, view));
+    }
+    out
 }
 
 /// Brings the next program of a panel to the front that waits for the person.
@@ -246,9 +261,21 @@ pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> + use<> {
 pub fn own_name(entry: &Entry) -> String {
     use cranos_runtime::{system_config::container_key, vfs_bridge::parse_host_path, vm_snapshot::app_slot};
     let home = entry.home_dir.as_deref().and_then(|path| parse_host_path(path).ok());
-    let home = home.and_then(|path| path.service_path()).map(|(volume, path)| format!("/{volume}{path}"));
+    let home = home.and_then(|path| path.service_path()).map(|(volume, path)| {
+        let mut s = String::with_capacity(1 + volume.len() + path.len());
+        write_service_home_path_into(&mut s, &volume, &path);
+        s
+    });
     let group = entry.share_group.as_deref().filter(|_| entry.program() == "zygote");
-    let key = group.map_or_else(|| container_key(entry), |group| format!("{}+{group}", container_key(entry)));
+    let key = match group {
+        None => container_key(entry),
+        Some(group) => {
+            let base = container_key(entry);
+            let mut s = String::with_capacity(base.len() + 1 + group.len());
+            write_group_container_key_into(&mut s, &base, group);
+            s
+        }
+    };
     app_slot(&key, home.as_deref())
 }
 
@@ -262,7 +289,8 @@ fn forget_memory(name: &str) {
 }
 
 pub fn delete_memory(name: &str) {
-    let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{name}"));
+    let snap = format_prefixed_str("app:", name);
+    let _ = crate::vm_snapshot_host::delete_snapshot(&snap);
     let _ = crate::vm_snapshot_store::delete_slot(name);
 }
 
@@ -271,9 +299,10 @@ pub fn poll_quits() {
         return;
     }
     let running = programs(false);
-    let (mut steps, mut ends_of_one, mut starts) = (Vec::new(), Vec::new(), Vec::new());
-    let mut quit_steps = Vec::new();
-    let mut matched_refs: Vec<ProgramRef<'_>> = Vec::with_capacity(4);
+    let mut steps = core::mem::take(&mut *STEPS_SCRATCH.lock());
+    let mut quit_steps = core::mem::take(&mut *QUIT_STEPS_SCRATCH.lock());
+    let (mut ends_of_one, mut starts) = (Vec::new(), Vec::new());
+    let mut matched_refs: Vec<ProgramRef<'_>> = Vec::new();
     QUITS.lock().retain_mut(|quit| {
         let now = now_nanos();
         match quit.one_of {
@@ -289,13 +318,27 @@ pub fn poll_quits() {
             }
             None => {
                 matched_refs.clear();
+                let mut first_match: Option<ProgramRef<'_>> = None;
                 for p in &running {
                     if p.id == quit.id {
-                        matched_refs.push(ProgramRef::from(p));
+                        if first_match.is_none() && matched_refs.is_empty() {
+                            first_match = Some(ProgramRef::from(p));
+                        } else {
+                            if let Some(prev) = first_match.take() {
+                                matched_refs.push(prev);
+                            }
+                            matched_refs.push(ProgramRef::from(p));
+                        }
                     }
                 }
-                quit.end
-                    .update_refs_into(now, &matched_refs, &Disks::Clean, &mut quit_steps);
+                if let Some(single) = first_match {
+                    let one = [single];
+                    quit.end
+                        .update_refs_into(now, &one, &Disks::Clean, &mut quit_steps);
+                } else {
+                    quit.end
+                        .update_refs_into(now, &matched_refs, &Disks::Clean, &mut quit_steps);
+                }
             }
         }
         if core::mem::take(&mut quit.force) {
@@ -317,6 +360,10 @@ pub fn poll_quits() {
         !ended && quit.end.is_active()
     });
     run(&steps);
+    steps.clear();
+    *STEPS_SCRATCH.lock() = steps;
+    quit_steps.clear();
+    *QUIT_STEPS_SCRATCH.lock() = quit_steps;
     for (guest, launch, step) in ends_of_one {
         end_one_of(guest, launch, step);
     }
@@ -594,7 +641,8 @@ fn programs(keeps: bool) -> Vec<Program> {
         out.push(without_window(KEPT | closed_ns, name, Way::Nothing));
     }
     if let Some(install) = app_installer::snapshot().active_install {
-        let name = format!("The install of {}", install.package);
+        let mut name = String::with_capacity(15 + install.package.len());
+        write_install_program_name_into(&mut name, &install.package);
         out.push(without_window(INSTALL | install.job_id, name, Way::Nothing));
     }
     if svm_uefi::is_running() && !svm_uefi::is_preparing() {
@@ -655,8 +703,12 @@ fn shared_name(guest: Binding) -> Option<String> {
             names.push(name);
         }
     }
-    let last = names.pop()?;
-    Some(if names.is_empty() { last } else { format!("The container of {} and {last}", names.join(", ")) })
+    if names.is_empty() {
+        return None;
+    }
+    let cap: usize = 24 + names.iter().map(|n| n.len() + 2).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    write_shared_container_name_into(&mut out, &names).then_some(out)
 }
 
 /// The answer to `GET /reboot`.
@@ -669,12 +721,13 @@ pub fn status_json() -> String {
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
+    if matches!(wish, RemoteEnd::Cancel) {
+        cancel(SESSION);
+        return status_json();
+    }
     let names = programs(true).into_iter().map(|program| program.name).collect();
     let (goal, begun) = match wish {
-        RemoteEnd::Cancel => {
-            cancel(SESSION);
-            return status_json();
-        }
+        RemoteEnd::Cancel => unreachable!(),
         RemoteEnd::Begin(goal) => (goal, request(goal, Origin::Remote)),
         RemoteEnd::TestCard(test) => (Goal::Restart { entry: None }, crate::card_test::ask(test)),
     };

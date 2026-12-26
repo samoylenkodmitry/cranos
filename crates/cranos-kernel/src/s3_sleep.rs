@@ -12,16 +12,19 @@
 //!   CR4, EFER, GDT, IDT, RSP, callee-saved GPRs, FS/GS/KERNEL_GS bases, PAT, XCR0, MXCSR/FCW,
 //!   and LAPIC/TSC/SMP + device controllers on wake.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_boot_info::MemoryKind;
 use cranos_runtime::acpi_sleep::{
     PowerPorts, S3_WAKE_MAGIC, S3_WAKE_STATE_OFFSET, S3_WAKE_WOKE_FLAG_OFFSET, SleepType,
     build_s3_trampoline, build_s3_writes, select_trampoline_page,
+};
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    InlineLowRegions, S3BlockerList, format_prefixed_str, write_prefixed_str_into,
 };
 use cranos_runtime::xapian_hwid_hotpath::{
     S3StatusJsonView, write_s3_blocker_reason_into, write_s3_blockers_json, write_s3_status_json,
@@ -222,7 +225,7 @@ pub fn take_resume_repaint() -> bool {
 
 fn find_low_trampoline_page(facs_phys: Option<u64>) -> Option<u32> {
     let map = forensics::memory_map_snapshot();
-    let mut regions: Vec<(u64, u64, bool)> = Vec::new();
+    let mut regions = InlineLowRegions::new();
     // Avoid page 0 (IVT/BDA) and SMP startup pages (0x7000 mailbox, 0x8000 AP trampoline).
     let mut forbidden = [0x0000u64, 0x7000, 0x8000, 0, 0];
     let mut forbidden_len = 3usize;
@@ -247,11 +250,11 @@ fn find_low_trampoline_page(facs_phys: Option<u64>) -> Option<u32> {
             regions.push((start, len, false));
         }
     }
-    select_trampoline_page(&regions, &forbidden[..forbidden_len])
+    select_trampoline_page(regions.as_slice(), &forbidden[..forbidden_len])
 }
 
-fn collect_active_blockers() -> Vec<&'static str> {
-    let mut blockers = Vec::new();
+fn collect_active_blockers_inline() -> S3BlockerList {
+    let mut blockers = S3BlockerList::new();
     if SLEEP_IN_PROGRESS.load(Ordering::Acquire) {
         blockers.push("sleep_in_progress");
     }
@@ -279,8 +282,20 @@ fn collect_active_blockers() -> Vec<&'static str> {
     blockers
 }
 
-/// Probes full ACPI S3 hardware capability and live workload blockers without side effects.
-pub fn probe() -> S3Probe {
+struct S3ProbeInline {
+    supported: bool,
+    ready: bool,
+    hw_err: Option<&'static str>,
+    ports: Option<PowerPorts>,
+    sleep: Option<SleepType>,
+    facs_phys: Option<u64>,
+    facs_version: Option<u8>,
+    trampoline_phys: Option<u32>,
+    pml4_phys: u64,
+    active_blockers: S3BlockerList,
+}
+
+fn probe_inline() -> S3ProbeInline {
     let pml4_phys = PML4_PHYS.load(Ordering::Acquire);
     let ports = acpi::power_ports();
     let facs_res = acpi::read_facs_header().ok();
@@ -289,7 +304,7 @@ pub fn probe() -> S3Probe {
     let trampoline_phys = find_low_trampoline_page(facs_phys);
     let plan_res = acpi::s3_sleep_plan();
     let sleep = plan_res.as_ref().ok().map(|p| p.sleep);
-    let active_blockers = collect_active_blockers();
+    let active_blockers = collect_active_blockers_inline();
 
     let hw_err: Option<&'static str> = if pml4_phys == 0 || pml4_phys >= 0x1_0000_0000 {
         Some("kernel PML4 is outside 32-bit physical range for S3 real-mode wake")
@@ -303,20 +318,10 @@ pub fn probe() -> S3Probe {
 
     let supported = hw_err.is_none();
     let ready = supported && active_blockers.is_empty();
-    let reason = if let Some(err) = hw_err {
-        Some(String::from(err))
-    } else if !active_blockers.is_empty() {
-        let mut msg = String::with_capacity(32 + active_blockers.len() * 20);
-        write_s3_blocker_reason_into(&active_blockers, &mut msg);
-        Some(msg)
-    } else {
-        None
-    };
-
-    S3Probe {
+    S3ProbeInline {
         supported,
         ready,
-        reason,
+        hw_err,
         ports,
         sleep,
         facs_phys,
@@ -324,6 +329,34 @@ pub fn probe() -> S3Probe {
         trampoline_phys,
         pml4_phys,
         active_blockers,
+    }
+}
+
+/// Probes full ACPI S3 hardware capability and live workload blockers without side effects.
+pub fn probe() -> S3Probe {
+    let p = probe_inline();
+    let reason = if let Some(err) = p.hw_err {
+        Some(String::from(err))
+    } else if !p.active_blockers.is_empty() {
+        let blockers = p.active_blockers.as_slice();
+        let mut msg = String::with_capacity(32 + blockers.len() * 20);
+        write_s3_blocker_reason_into(blockers, &mut msg);
+        Some(msg)
+    } else {
+        None
+    };
+
+    S3Probe {
+        supported: p.supported,
+        ready: p.ready,
+        reason,
+        ports: p.ports,
+        sleep: p.sleep,
+        facs_phys: p.facs_phys,
+        facs_version: p.facs_version,
+        trampoline_phys: p.trampoline_phys,
+        pml4_phys: p.pml4_phys,
+        active_blockers: p.active_blockers.to_vec(),
     }
 }
 
@@ -356,16 +389,27 @@ pub fn preflight_check() -> Result<S3Preflight, S3Reject> {
 
 /// Formats `GET /power/sleep/status` JSON telemetry.
 pub fn status_json() -> String {
-    let p = probe();
-    let m = METRICS.lock();
+    let p = probe_inline();
+    let blockers = p.active_blockers.as_slice();
+    let mut blocker_reason = String::new();
+    let reason: Option<&str> = if let Some(err) = p.hw_err {
+        Some(err)
+    } else if !blockers.is_empty() {
+        blocker_reason.reserve(32 + blockers.len() * 20);
+        write_s3_blocker_reason_into(blockers, &mut blocker_reason);
+        Some(blocker_reason.as_str())
+    } else {
+        None
+    };
     let locked = crate::lock_screen::is_locked();
+    let m = METRICS.lock();
     let mut out = String::with_capacity(512);
     write_s3_status_json(
         &mut out,
         &S3StatusJsonView {
             supported: p.supported,
             ready: p.ready,
-            reason: p.reason.as_deref(),
+            reason,
             locked,
             pm1a_cnt: p.ports.map(|pp| pp.control_a),
             pm1b_cnt: p.ports.and_then(|pp| pp.control_b),
@@ -377,7 +421,7 @@ pub fn status_json() -> String {
             facs_version: p.facs_version,
             trampoline_phys: p.trampoline_phys,
             pml4_phys: p.pml4_phys,
-            active_blockers: &p.active_blockers,
+            active_blockers: blockers,
             sleep_count: m.sleep_count,
             last_woke_via_trampoline: m.last_woke_via_trampoline,
             last_resume_ms: m.last_resume_ms,
@@ -395,7 +439,7 @@ pub fn enter_s3() -> Result<(), String> {
         Ok(pf) => pf,
         Err(rej) => {
             let mut m = METRICS.lock();
-            m.last_result = format!("refused: {}", rej.reason);
+            write_prefixed_str_into(&mut m.last_result, "refused: ", &rej.reason);
             return Err(rej.reason);
         }
     };
@@ -441,8 +485,8 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
         && let Err(err) = nvgpu::unload_gsp()
     {
         let mut m = METRICS.lock();
-        m.last_result = format!("refused: nvgpu unload failed: {err}");
-        return Err(format!("refused S3: NVIDIA GSP unload failed: {err}"));
+        write_prefixed_str_into(&mut m.last_result, "refused: nvgpu unload failed: ", &err);
+        return Err(format_prefixed_str("refused S3: NVIDIA GSP unload failed: ", &err));
     }
 
     // 4. Verify ACPI mode is enabled BEFORE shutting down devices (fail-closed if firmware refuses).
@@ -460,7 +504,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
             // Re-bring up any AP that already entered park_for_s3 before timeout.
             let _ = smp::resume_after_s3(pml4_phys);
             let mut m = METRICS.lock();
-            m.last_result = format!("refused: {why}");
+            write_prefixed_str_into(&mut m.last_result, "refused: ", why);
             return Err(String::from(why));
         }
     };
@@ -506,8 +550,9 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     if let Err(err) = acpi::write_facs_waking_vector(plan.facs_phys, trampoline_phys) {
         // Restore devices cleanly if FACS write somehow rejected the vector.
         let _ = resume_hardware(pml4_phys, plan.ports, cpu::now_nanos(), false, false);
-        let msg = format!("failed to write FACS waking vector: {err:?}");
-        METRICS.lock().last_result = format!("refused: {msg}");
+        let mut msg = String::with_capacity(64);
+        let _ = write!(msg, "failed to write FACS waking vector: {err:?}");
+        write_prefixed_str_into(&mut METRICS.lock().last_result, "refused: ", &msg);
         return Err(msg);
     }
 

@@ -16,8 +16,7 @@
 //!    zero BSS, switch `CR3` + `RSP`, and enter the new kernel's `_start`.
 
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
-use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::arch::x86_64::__cpuid;
@@ -31,10 +30,14 @@ use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_PAGES, KERNEL_STACK_TOP, MemoryKind,
     MemoryRegion, PixelFormat, UefiBootEntry,
 };
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    StackSha256Hex, plan_handoff_meta_pt_layout, write_warm_oom_error_into,
+    write_warm_trampoline_size_error_into,
+};
 use cranos_runtime::warm_handoff::{
     CopyDirection, DEFAULT_MIN_DEST_PHYS, HandoffConstraints, MAX_LOAD_SEGMENTS, PAGE_SIZE,
-    PhysRange, WarmHandoffPlan, format_sha256_hex, plan_warm_handoff,
-    reserve_regions_in_memory_map, validate_elf_image,
+    PhysRange, WarmHandoffPlan, plan_warm_handoff, reserve_regions_in_memory_map,
+    validate_elf_image,
 };
 use cranos_runtime::xapian_hwid_hotpath::{
     WarmHandoffArmedView, WarmHandoffDryRunView, WarmHandoffStatusView,
@@ -346,7 +349,9 @@ impl PageBlock {
             .map_err(|_| String::from("invalid page block layout"))?;
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
-            return Err(format!("out of memory allocating {} KiB for warm handoff", aligned >> 10));
+            let mut msg = String::with_capacity(64);
+            write_warm_oom_error_into(&mut msg, aligned >> 10);
+            return Err(msg);
         }
         Ok(Self { ptr, layout })
     }
@@ -382,7 +387,7 @@ struct PreparedWarmHandoff {
     target_label: &'static str,
     copy_ops_count: usize,
     zero_ops_count: usize,
-    sha256_hex: String,
+    sha256_hex: StackSha256Hex,
 }
 
 /// Records the raw UEFI PCI root bus registers (`R8`/`R9`) right at `_start` before `gdt::init()`
@@ -707,7 +712,7 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
 
     // Pure preflight ELF + SHA-256 verification before touching any physical page allocation.
     let summary = validate_elf_image(&selection.elf_bytes, selection.expected_sha256)
-        .map_err(|e| ("422 Unprocessable Entity", format!("{e}")))?;
+        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
 
     let (base_map, bi_snap, esp_guid, hibernate_location, boot_entries_vec) = {
         let snap = SNAPSHOT.lock();
@@ -744,7 +749,7 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
 
         let plan = plan_warm_handoff(&selection.elf_bytes, selection.expected_sha256, &constraints)
-            .map_err(|e| ("422 Unprocessable Entity", format!("{e}")))?;
+            .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
 
         let mut resp = String::with_capacity(320);
         write_warm_handoff_dry_run_json(
@@ -782,22 +787,27 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         .max(dest_kernel_buf.phys_addr().saturating_add(dest_kernel_buf.size()))
         .max(stack_buf.phys_addr().saturating_add(stack_buf.size()));
 
-    let regions_pages: usize = (MAX_BOOT_REGIONS * core::mem::size_of::<MemoryRegion>())
-        .div_ceil(PAGE_SIZE as usize);
-    let id_pd_pages: usize = if has_1gib {
-        0
-    } else {
-        (((max_phys.max(64 * 1024 * 1024 * 1024) + (1 << 30) - 1) >> 30).clamp(1, 128)) as usize
-    };
-    let kernel_pt_pages = ((summary.image_size / PAGE_SIZE) as usize).div_ceil(512) + 8;
     // Layout inside contiguous `< 4 GiB` block:
     //   [0]: BootInfoV2 (1 page)
     //   [1..1+regions_pages]: MemoryRegion array (6 pages)
     //   [1+regions_pages]: UefiBootEntry array (1 page)
     //   [rest]: PML4 + PDPT + PD + PT pages
-    let pt_pages = 16 + id_pd_pages + kernel_pt_pages * 2;
-    let meta_pt_total_pages = 1 + regions_pages + 1 + pt_pages;
-    let meta_pt_bytes = meta_pt_total_pages * (PAGE_SIZE as usize);
+    let pt_layout = plan_handoff_meta_pt_layout(
+        max_phys,
+        summary.image_size,
+        MAX_BOOT_REGIONS,
+        core::mem::size_of::<MemoryRegion>(),
+        has_1gib,
+    )
+    .ok_or_else(|| {
+        (
+            "500 Internal Server Error",
+            String::from("warm-handoff page-table layout size overflow"),
+        )
+    })?;
+    let regions_pages = pt_layout.regions_pages;
+    let pt_pages = pt_layout.pt_pages;
+    let meta_pt_bytes = pt_layout.total_bytes;
     let meta_pt_phys = mem::alloc_dma_zeroed(meta_pt_bytes, PAGE_SIZE as usize).ok_or_else(|| {
         (
             "500 Internal Server Error",
@@ -836,7 +846,7 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     constraints.min_dest_phys = DEFAULT_MIN_DEST_PHYS;
 
     let plan = plan_warm_handoff(&selection.elf_bytes, selection.expected_sha256, &constraints)
-        .map_err(|e| ("422 Unprocessable Entity", format!("{e}")))?;
+        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
 
     // Carve the new kernel image, new stack, and new BootInfo/page-table block out of Usable RAM
     // in the outgoing memory map so Boot 2's `mem::init()` never allocates over itself.
@@ -846,7 +856,7 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         PhysRange::new(meta_pt_phys, meta_pt_bytes as u64),
     ];
     let updated_map = reserve_regions_in_memory_map(&base_map, &claimed_kernel_ranges, MAX_BOOT_REGIONS)
-        .map_err(|e| ("422 Unprocessable Entity", format!("{e}")))?;
+        .map_err(|e| ("422 Unprocessable Entity", e.to_string()))?;
 
     let mut pt_pool = LowPagePool::new(pt_pool_phys, pt_pool_bytes);
     let new_cr3 = build_handoff_page_tables(
@@ -943,10 +953,9 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     let code_end = (&raw const __cranos_warm_handoff_trampoline_end) as usize;
     let code_len = code_end.saturating_sub(code_start);
     if code_len == 0 || code_len > TRAMPOLINE_CODE_MAX {
-        return Err((
-            "500 Internal Server Error",
-            format!("invalid warm-handoff trampoline size {code_len}"),
-        ));
+        let mut msg = String::with_capacity(56);
+        write_warm_trampoline_size_error_into(&mut msg, code_len);
+        return Err(("500 Internal Server Error", msg));
     }
 
     let mut copy_ops = [TrampolineCopyOp::ZERO; MAX_LOAD_SEGMENTS];
@@ -990,13 +999,13 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         });
     }
 
-    let sha256_hex = format_sha256_hex(&plan.sha256);
+    let sha256_hex = StackSha256Hex::from_digest(&plan.sha256);
     let mut resp = String::with_capacity(320);
     write_warm_handoff_armed_json(
         &mut resp,
         &WarmHandoffArmedView {
             target_slot: selection.target_label,
-            sha256_hex: &sha256_hex,
+            sha256_hex: sha256_hex.as_str(),
             entry_virt: plan.entry_virt,
             dest_phys_base: plan.dest_phys_base,
             image_size: plan.image_size,
@@ -1067,7 +1076,7 @@ pub fn execute_pending_if_ready() {
     kprintln!(
         "[warm-handoff] starting CranOS -> CranOS warm handoff (slot={} sha256={}...)",
         prepared.target_label,
-        &prepared.sha256_hex[..16]
+        prepared.sha256_hex.prefix16()
     );
 
     // 1. Flush persistence & unmount guest storage cleanly before stopping DMA controllers.

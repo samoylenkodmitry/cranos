@@ -8,13 +8,15 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    build_vfs_rename_payload, build_vfs_vol_root_payload, build_vfs_zero_write_payload,
+};
 use cranos_runtime::kernel_policy_endpoints_hotpath::write_snapshot_unmounted_status_json_into;
 use cranos_runtime::snapshot_store_init::{
     CreateActivity, CreatePacer, CreateStep, GuestSample, LINUX_O_TRUNC, RENAME_NOREPLACE,
@@ -171,9 +173,10 @@ pub(super) fn note_unavailable(message: String, notify_user: bool) {
 
 /// Formats JSON telemetry for `/vm/snapshots` when the store is not mounted yet.
 pub(super) fn unmounted_status_json() -> String {
+    let activity_snap = *ACTIVITY.lock();
     let phase = PHASE.lock();
     let activity = if matches!(&*phase, StoreInitPhase::Creating { .. }) {
-        *ACTIVITY.lock()
+        activity_snap
     } else {
         CreateActivity::IdleOrEnding
     };
@@ -354,9 +357,7 @@ pub(super) fn map_write_status(status: i16) -> StoreInitError {
 
 /// The free space for programs and the size of the volume.
 pub(super) async fn disk_space() -> Result<(u64, u64), StoreInitError> {
-    let mut vol_root = Vec::with_capacity(1 + STORE_VOL.len());
-    vol_root.push(b'/');
-    vol_root.extend_from_slice(STORE_VOL.as_bytes());
+    let vol_root = build_vfs_vol_root_payload(STORE_VOL);
     let statfs_rep = crate::storage_bridge::execute_vfs2_rpc_async(
         STORE_VOL,
         false,
@@ -495,9 +496,7 @@ async fn create_store_file() -> Result<u64, StoreInitError> {
 
     // 8. Atomically publish `.snapshots.img.tmp` -> `snapshots.img` without ever replacing an
     //    existing file, then fsync the parent directory so the entry survives a power cut.
-    let mut rename_payload = Vec::with_capacity(STORE_TMP_PATH.len() + STORE_PATH.len());
-    rename_payload.extend_from_slice(STORE_TMP_PATH.as_bytes());
-    rename_payload.extend_from_slice(STORE_PATH.as_bytes());
+    let rename_payload = build_vfs_rename_payload(STORE_TMP_PATH, STORE_PATH);
     let rename_rep = crate::storage_bridge::execute_vfs2_rpc_async(
         STORE_VOL,
         true,
@@ -612,10 +611,15 @@ pub(super) fn is_ending() -> bool {
     session_is_ending() || crate::storage_bridge::is_last_eject_active()
 }
 
-fn sample_activity(pacer: &mut CreatePacer, now_ns: u64) -> CreateActivity {
-    let guests = guest_samples();
+fn sample_activity_into(
+    pacer: &mut CreatePacer,
+    now_ns: u64,
+    guests: &mut Vec<GuestSample>,
+) -> CreateActivity {
+    guests.clear();
+    guests.extend(guest_samples());
     let activity = pacer.classify(
-        &guests,
+        guests,
         other_guest_running(),
         file_transfer_busy(),
         session_is_ending(),
@@ -630,15 +634,17 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
     let path_len = path_bytes.len() as u32;
     let mut written = 0u64;
     let mut since_sync = 0u64;
-    let initial = guest_samples();
-    let mut pacer = CreatePacer::with_initial_guests(&initial, crate::cpu::now_nanos());
+    let mut was_paused = false;
+    let mut guests = guest_samples();
+    let mut pacer = CreatePacer::with_initial_guests(&guests, crate::cpu::now_nanos());
 
     loop {
         let now_ns = crate::cpu::now_nanos();
-        let activity = sample_activity(&mut pacer, now_ns);
+        let activity = sample_activity_into(&mut pacer, now_ns, &mut guests);
         match pacer.next_step(written, target_bytes, since_sync, activity, now_ns) {
             CreateStep::Pause { wait_ns } => {
                 let deferred = activity == CreateActivity::ProgramStarting;
+                was_paused = deferred;
                 set_phase(StoreInitPhase::Creating {
                     done_bytes: written,
                     total_bytes: target_bytes,
@@ -654,7 +660,7 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                     let now = crate::cpu::now_nanos();
                     if now >= next_sample {
                         next_sample = now.saturating_add(50_000_000);
-                        let next_activity = sample_activity(&mut pacer, now);
+                        let next_activity = sample_activity_into(&mut pacer, now, &mut guests);
                         if next_activity == CreateActivity::IdleOrEnding
                             || (deferred && next_activity == CreateActivity::ProgramRunning)
                         {
@@ -664,13 +670,15 @@ async fn write_zero_blocks(target_bytes: u64) -> Result<(), StoreInitError> {
                 }
             }
             CreateStep::Write { offset, len } => {
-                set_phase(StoreInitPhase::Creating {
-                    done_bytes: written,
-                    total_bytes: target_bytes,
-                    paused: false,
-                });
-                let mut payload = vec![0u8; path_bytes.len() + len];
-                payload[..path_bytes.len()].copy_from_slice(path_bytes);
+                if was_paused {
+                    was_paused = false;
+                    set_phase(StoreInitPhase::Creating {
+                        done_bytes: written,
+                        total_bytes: target_bytes,
+                        paused: false,
+                    });
+                }
+                let payload = build_vfs_zero_write_payload(path_bytes, len);
                 let rep = crate::storage_bridge::execute_vfs2_rpc_async(
                     STORE_VOL,
                     true,

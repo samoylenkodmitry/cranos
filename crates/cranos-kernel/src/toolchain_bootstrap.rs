@@ -2,22 +2,22 @@
 //! native compiler bootstrap verification (A -> B -> C equivalence + differential reference check)
 //! and 3-generation transactional toolchain rollback (`Recovery` / `Stable` / `Candidate`).
 
-use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
-use cranos_runtime::dev_loop::hex_decode_32;
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    BootstrapParseErr, format_bootstrap_store_unavailable, parse_bootstrap_promote_request,
+    parse_bootstrap_rollback_request, parse_bootstrap_verify_request,
+};
 use cranos_runtime::kernel_services_hotpath::{
     write_bootstrap_error_json, write_bootstrap_init_recovery_json, write_bootstrap_promote_json,
     write_bootstrap_rollback_json, write_bootstrap_status_json, write_bootstrap_verify_json,
 };
 use cranos_runtime::toolchain_bootstrap::{
-    BootstrapChain, BootstrapError, BootstrapPersistError, BootstrapStage, BootstrapStoreIo,
-    DifferentialCase, DifferentialCorpus, MAX_BOOTSTRAP_STORE_BYTES, StageProvenance,
+    BootstrapError, BootstrapPersistError, BootstrapStoreIo, MAX_BOOTSTRAP_STORE_BYTES,
     ToolchainBootstrapStore, ToolchainRecord, commit_store_to, restore_store_from,
 };
-use serde_json::{Map, Value};
 
 use crate::cpu;
 use crate::fat32;
@@ -74,7 +74,7 @@ fn snapshot_for_commit() -> Result<(ToolchainBootstrapStore, u64, Option<usize>)
         return Err(err_json(
             503,
             "store_unavailable",
-            format!("bootstrap ledger store unavailable: {reason}"),
+            format_bootstrap_store_unavailable(reason),
         ));
     }
     Ok((
@@ -82,6 +82,10 @@ fn snapshot_for_commit() -> Result<(ToolchainBootstrapStore, u64, Option<usize>)
         st.store.ledger_generation(),
         st.active_bank,
     ))
+}
+
+fn parse_err_http(err: BootstrapParseErr) -> (u16, String) {
+    err_json(400, err.code, err.message)
 }
 
 fn err_json(code: u16, error_code: &str, message: impl AsRef<str>) -> (u16, String) {
@@ -112,7 +116,7 @@ fn bootstrap_err_http(err: &BootstrapError) -> (u16, String) {
         | BootstrapError::DifferentialMismatch { .. } => 422,
         BootstrapError::GenerationOverflow | BootstrapError::CorruptLedger(_) => 500,
     };
-    err_json(code, err.code(), format!("{err}"))
+    err_json(code, err.code(), err.to_string())
 }
 
 fn commit_staged(
@@ -139,177 +143,10 @@ fn commit_staged(
             Err(err_json(
                 503,
                 "store_unavailable",
-                format!("bootstrap ledger store unavailable: {err}"),
+                format_bootstrap_store_unavailable(&err),
             ))
         }
     }
-}
-
-fn parse_object(body: &str, allow_empty: bool) -> Result<Map<String, Value>, (u16, String)> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        if allow_empty {
-            return Ok(Map::new());
-        }
-        return Err(err_json(400, "invalid_json", "request body is empty"));
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(map)) => Ok(map),
-        Ok(_) => Err(err_json(
-            400,
-            "invalid_json",
-            "request body must be a JSON object",
-        )),
-        Err(err) => Err(err_json(
-            400,
-            "invalid_json",
-            format!("invalid JSON body: {err}"),
-        )),
-    }
-}
-
-fn req_hash32(obj: &Map<String, Value>, field: &str) -> Result<[u8; 32], (u16, String)> {
-    match obj.get(field).and_then(Value::as_str) {
-        Some(raw) => hex_decode_32(raw)
-            .map_err(|e| err_json(400, "invalid_field", format!("field '{field}': {e}"))),
-        None => Err(err_json(
-            400,
-            "invalid_field",
-            format!("field '{field}' must be a 64-character hex SHA-256 string"),
-        )),
-    }
-}
-
-fn opt_hash32(obj: &Map<String, Value>, field: &str) -> Result<Option<[u8; 32]>, (u16, String)> {
-    match obj.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => hex_decode_32(raw)
-            .map(Some)
-            .map_err(|e| err_json(400, "invalid_field", format!("field '{field}': {e}"))),
-        Some(_) => Err(err_json(
-            400,
-            "invalid_field",
-            format!("field '{field}' must be a 64-character hex SHA-256 string or null"),
-        )),
-    }
-}
-
-fn req_string(
-    obj: &Map<String, Value>,
-    field: &str,
-    allow_empty: bool,
-) -> Result<String, (u16, String)> {
-    match obj.get(field).and_then(Value::as_str) {
-        Some(s) if allow_empty || !s.trim().is_empty() => Ok(String::from(s)),
-        _ => Err(err_json(
-            400,
-            "invalid_field",
-            format!("field '{field}' must be a valid string"),
-        )),
-    }
-}
-
-fn req_i32(obj: &Map<String, Value>, field: &str) -> Result<i32, (u16, String)> {
-    obj.get(field)
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| {
-            err_json(
-                400,
-                "invalid_field",
-                format!("field '{field}' must be a 32-bit integer"),
-            )
-        })
-}
-
-fn parse_stage(
-    val: &Value,
-    default_stage: BootstrapStage,
-) -> Result<StageProvenance, (u16, String)> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| err_json(400, "invalid_field", "stage record must be a JSON object"))?;
-    let stage = match obj.get("stage") {
-        None => default_stage,
-        Some(Value::String(s)) => match s.as_str() {
-            "stage_a" => BootstrapStage::StageA,
-            "stage_b" => BootstrapStage::StageB,
-            "stage_c" => BootstrapStage::StageC,
-            other => {
-                return Err(err_json(
-                    400,
-                    "invalid_field",
-                    format!("unknown stage '{other}'"),
-                ));
-            }
-        },
-        Some(_) => {
-            return Err(err_json(
-                400,
-                "invalid_field",
-                "field 'stage' must be 'stage_a', 'stage_b', or 'stage_c'",
-            ));
-        }
-    };
-    Ok(StageProvenance {
-        stage,
-        compiler_sha256: req_hash32(obj, "compiler_sha256")?,
-        parent_compiler_sha256: opt_hash32(obj, "parent_compiler_sha256")?,
-        linker_sha256: req_hash32(obj, "linker_sha256")?,
-        sysroot_manifest_sha256: req_hash32(obj, "sysroot_manifest_sha256")?,
-        source_closure_sha256: req_hash32(obj, "source_closure_sha256")?,
-        target_triple: req_string(obj, "target_triple", false)?,
-        deterministic_flags: match obj.get("deterministic_flags") {
-            None => String::new(),
-            Some(_) => req_string(obj, "deterministic_flags", true)?,
-        },
-        built_artifact_sha256: req_hash32(obj, "built_artifact_sha256")?,
-        built_kernel_sha256: opt_hash32(obj, "built_kernel_sha256")?,
-    })
-}
-
-fn parse_differential(val: &Value) -> Result<DifferentialCorpus, (u16, String)> {
-    let obj = val.as_object().ok_or_else(|| {
-        err_json(
-            400,
-            "invalid_field",
-            "field 'differential' must be a JSON object",
-        )
-    })?;
-    let reference_rustc_sha256 = req_hash32(obj, "reference_rustc_sha256")?;
-    let raw_cases = obj.get("cases").and_then(Value::as_array).ok_or_else(|| {
-        err_json(
-            400,
-            "invalid_field",
-            "field 'differential.cases' must be an array",
-        )
-    })?;
-    let mut cases = Vec::with_capacity(raw_cases.len());
-    for item in raw_cases {
-        let cobj = item.as_object().ok_or_else(|| {
-            err_json(
-                400,
-                "invalid_field",
-                "each differential case must be a JSON object",
-            )
-        })?;
-        let case_ref = match cobj.get("reference_rustc_sha256") {
-            None => reference_rustc_sha256,
-            Some(_) => req_hash32(cobj, "reference_rustc_sha256")?,
-        };
-        cases.push(DifferentialCase {
-            name: req_string(cobj, "name", false)?,
-            reference_rustc_sha256: case_ref,
-            reference_output_sha256: req_hash32(cobj, "reference_output_sha256")?,
-            candidate_output_sha256: req_hash32(cobj, "candidate_output_sha256")?,
-            reference_exit_code: req_i32(cobj, "reference_exit_code")?,
-            candidate_exit_code: req_i32(cobj, "candidate_exit_code")?,
-        });
-    }
-    Ok(DifferentialCorpus {
-        reference_rustc_sha256,
-        cases,
-    })
 }
 
 /// Restores the crash-safe two-bank compiler bootstrap ledger from ESP
@@ -362,25 +199,16 @@ pub fn status_json() -> String {
 /// the immutable factory `Recovery` seed), durably staging `Candidate` only on 100% pass
 /// (`POST /build/bootstrap/verify`).
 pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
-    let obj = parse_object(body, false)?;
+    let parsed = parse_bootstrap_verify_request(body).map_err(parse_err_http)?;
     let now = cpu::now_nanos();
-    let recovery_seed = match obj.get("recovery") {
-        Some(v) => Some(parse_stage(v, BootstrapStage::StageA)?),
-        None => None,
-    };
-    let has_chain = obj.contains_key("stage_a")
-        || obj.contains_key("stage_b")
-        || obj.contains_key("stage_c")
-        || obj.contains_key("differential");
-
-    if !has_chain {
-        let Some(seed) = recovery_seed else {
-            return Err(err_json(
+    let Some(chain) = parsed.chain else {
+        let seed = parsed.recovery.ok_or_else(|| {
+            err_json(
                 400,
                 "invalid_request",
                 "provide either 'recovery' seed or full ('stage_a', 'stage_b', 'stage_c', 'differential') chain",
-            ));
-        };
+            )
+        })?;
         let rec = ToolchainRecord::from_recovery_seed(&seed).map_err(|e| bootstrap_err_http(&e))?;
         let _persist = persist_lock();
         let (mut staged, prev_gen, active_bank) = snapshot_for_commit()?;
@@ -392,33 +220,8 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
         let mut out = String::with_capacity(1024);
         write_bootstrap_init_recovery_json(&staged, receipt_id, bank, ledger_gen, &mut out);
         return Ok(out);
-    }
-
-    let stage_a = parse_stage(
-        obj.get("stage_a")
-            .ok_or_else(|| err_json(400, "invalid_field", "missing 'stage_a' object"))?,
-        BootstrapStage::StageA,
-    )?;
-    let stage_b = parse_stage(
-        obj.get("stage_b")
-            .ok_or_else(|| err_json(400, "invalid_field", "missing 'stage_b' object"))?,
-        BootstrapStage::StageB,
-    )?;
-    let stage_c = parse_stage(
-        obj.get("stage_c")
-            .ok_or_else(|| err_json(400, "invalid_field", "missing 'stage_c' object"))?,
-        BootstrapStage::StageC,
-    )?;
-    let differential = parse_differential(
-        obj.get("differential")
-            .ok_or_else(|| err_json(400, "invalid_field", "missing 'differential' object"))?,
-    )?;
-    let chain = BootstrapChain {
-        stage_a,
-        stage_b,
-        stage_c,
-        differential,
     };
+    let recovery_seed = parsed.recovery;
 
     let _persist = persist_lock();
     let (base_store, prev_gen, active_bank) = snapshot_for_commit()?;
@@ -459,8 +262,7 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
 /// `provenance_hash` and backed by a durable readback-verified two-bank ESP commit
 /// (`POST /build/bootstrap/promote`).
 pub fn promote_json(body: &str) -> Result<String, (u16, String)> {
-    let obj = parse_object(body, false)?;
-    let expected_hash = req_hash32(&obj, "provenance_hash")?;
+    let expected_hash = parse_bootstrap_promote_request(body).map_err(parse_err_http)?;
     let now = cpu::now_nanos();
 
     let _persist = persist_lock();
@@ -482,37 +284,15 @@ pub fn promote_json(body: &str) -> Result<String, (u16, String)> {
 /// Performs atomic rollback (`Candidate -> Stable -> Recovery`) or explicit `Stable` invalidation
 /// to immutable `Recovery` (`POST /build/bootstrap/rollback`).
 pub fn rollback_json(body: &str) -> Result<String, (u16, String)> {
-    let obj = parse_object(body, true)?;
-    let target = match obj.get("target") {
-        None => "auto",
-        Some(Value::String(s)) if matches!(s.as_str(), "auto" | "recovery") => s.as_str(),
-        _ => {
-            return Err(err_json(
-                400,
-                "invalid_field",
-                "field 'target' must be 'auto' or 'recovery'",
-            ));
-        }
-    };
-    let reason = match obj.get("reason") {
-        None => "operator requested rollback",
-        Some(Value::String(s)) => s.as_str(),
-        _ => {
-            return Err(err_json(
-                400,
-                "invalid_field",
-                "field 'reason' must be a string",
-            ));
-        }
-    };
+    let (target, reason) = parse_bootstrap_rollback_request(body).map_err(parse_err_http)?;
     let now = cpu::now_nanos();
 
     let _persist = persist_lock();
     let (mut staged, prev_gen, active_bank) = snapshot_for_commit()?;
     let (new_slot, receipt) = if target == "recovery" {
-        staged.invalidate_stable(reason, now)
+        staged.invalidate_stable(&reason, now)
     } else {
-        staged.rollback(reason, now)
+        staged.rollback(&reason, now)
     }
     .map_err(|e| bootstrap_err_http(&e))?;
     let receipt_id = receipt.id;

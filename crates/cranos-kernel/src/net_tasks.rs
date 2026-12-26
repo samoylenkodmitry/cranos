@@ -1,7 +1,6 @@
 //! Desktop-loop coordinator for non-blocking Web Reader, App Installer search,
 //! SNTP network time sync, and HTTP control-API network requests.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -11,15 +10,18 @@ use cranos_runtime::kernel_apps_bridge_hotpath::{
     write_json_error_joined_loose_into, write_json_error_strict_into, write_ntp_endpoint_into,
     write_ntp_host_into, write_web_fetch_json_into,
 };
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    write_installer_error_toast_into, write_installer_found_toast_into,
+    write_sntp_verdict_error_into, write_web_loaded_status_into, write_web_loading_status_into,
+    write_web_search_done_status_into, write_web_searching_status_into,
+};
 use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
-use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Verdict};
-use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
     app_installer, cpu, desktop, fat32, kprintln, local_time, net, system_config, ui::UiShared,
-    ui_kit, web,
+    web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
@@ -94,7 +96,7 @@ impl NetTasks {
         let started_ns = cpu::now_nanos();
         {
             let mut s = shared.borrow_mut();
-            s.web.status = format!("Loading {url}...");
+            write_web_loading_status_into(&mut s.web.status, &url);
             s.web.failure = None;
             s.notify();
         }
@@ -108,7 +110,7 @@ impl NetTasks {
         let started_ns = cpu::now_nanos();
         {
             let mut s = shared.borrow_mut();
-            s.web.status = format!("Searching '{query}'...");
+            write_web_searching_status_into(&mut s.web.status, &query);
             s.web.failure = None;
             s.notify();
         }
@@ -142,9 +144,10 @@ impl NetTasks {
                 s.notify();
             }
             Err(e) => {
+                let mut msg = String::with_capacity(40 + e.len());
+                write_installer_error_toast_into(&mut msg, &e);
                 let mut s = shared.borrow_mut();
-                s.desktop
-                    .show_toast(format!("App Installer cannot search for this: {e}"), cpu::now_nanos());
+                s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
             }
         }
@@ -255,24 +258,7 @@ impl NetTasks {
                     Ok((code, final_url, md)) => {
                         let ms = cpu::now_nanos().saturating_sub(started_ns) / 1_000_000;
                         let mut s = shared.borrow_mut();
-                        s.web.status = match code {
-                            200..300 => {
-                                let mut buf = String::with_capacity(28);
-                                buf.push_str("Loaded in ");
-                                push_u64_dec(&mut buf, ms);
-                                buf.push_str(" ms");
-                                buf
-                            }
-                            _ => {
-                                let mut buf = String::with_capacity(44);
-                                write_prefixed_u64_into(
-                                    &mut buf,
-                                    "The site answered with the error ",
-                                    u64::from(code),
-                                );
-                                buf
-                            }
-                        };
+                        write_web_loaded_status_into(&mut s.web.status, code, ms);
                         s.web.page_url = final_url;
                         s.web.page_text = md;
                         s.scroll_app_to_top(desktop::AppId::Web);
@@ -288,7 +274,7 @@ impl NetTasks {
                     Ok((res, _)) => {
                         let ms = cpu::now_nanos().saturating_sub(started_ns) / 1_000_000;
                         let mut s = shared.borrow_mut();
-                        s.web.status = format!("{} in {ms} ms", ui_kit::counted(res.len(), "result", "results"));
+                        write_web_search_done_status_into(&mut s.web.status, res.len(), ms);
                         s.web.results = res;
                         s.web.page_text.clear();
                         s.scroll_app_to_top(desktop::AppId::Web);
@@ -308,7 +294,11 @@ impl NetTasks {
                 app_installer::finish_search(out.search_gen, &out.query, out.hits, out.errors)
         {
             let note = match res {
-                Ok(hits) => format!("Found {}", ui_kit::counted(hits.len(), "package", "packages")),
+                Ok(hits) => {
+                    let mut buf = String::with_capacity(32);
+                    write_installer_found_toast_into(&mut buf, hits.len());
+                    buf
+                }
                 Err(e) => String::from(NetFailure::new(&e).text),
             };
             let mut s = shared.borrow_mut();
@@ -492,9 +482,15 @@ fn format_ntp_host(host: &str, port: u16) -> String {
 
 /// The server of the local network, then the public ones.
 fn default_time_servers() -> Vec<NtpTarget> {
-    let local = net::dhcp_ntp_server().map(|ip| NtpTarget::Ip(ip, sntp::DEFAULT_PORT));
-    let public = sntp::DEFAULT_SERVERS.map(|host| NtpTarget::Host(String::from(host), sntp::DEFAULT_PORT));
-    local.into_iter().chain(public).collect()
+    let local = net::dhcp_ntp_server();
+    let mut out = Vec::with_capacity(usize::from(local.is_some()) + sntp::DEFAULT_SERVERS.len());
+    if let Some(ip) = local {
+        out.push(NtpTarget::Ip(ip, sntp::DEFAULT_PORT));
+    }
+    for host in sntp::DEFAULT_SERVERS {
+        out.push(NtpTarget::Host(String::from(host), sntp::DEFAULT_PORT));
+    }
+    out
 }
 
 /// Asks the servers in their order until an answer counts. [`Judge`] says when.
@@ -538,14 +534,16 @@ async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpO
                 continue;
             }
         };
-        last_err = match judge.hear((ip, port), &sample) {
+        match judge.hear((ip, port), &sample) {
             Verdict::Good => return SntpOutcome::Synced { sample, server },
-            Verdict::Far => format!("{server} gives unix={}, far from the present time, and no second answer agrees", sample.unix_secs()),
+            Verdict::Far => {
+                write_sntp_verdict_error_into(&mut last_err, &server, sample.unix_secs(), true);
+            }
             Verdict::Old => {
                 local_time::record_sntp_rejection();
-                format!("{server} gives unix={}, before the build of this CranOS", sample.unix_secs())
+                write_sntp_verdict_error_into(&mut last_err, &server, sample.unix_secs(), false);
             }
-        };
+        }
         kprintln!("[time] {last_err}");
     }
     SntpOutcome::Failed { reason: last_err }

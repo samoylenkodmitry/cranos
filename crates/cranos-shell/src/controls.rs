@@ -36,8 +36,13 @@ impl PartialEq for Action {
     }
 }
 
+#[inline]
 fn tagged(modifier: Modifier, tag: &str) -> Modifier {
-    if tag.is_empty() { modifier } else { modifier.test_tag(tag) }
+    if tag.is_empty() {
+        modifier
+    } else {
+        modifier.test_tag(tag)
+    }
 }
 
 /// One line of text that ends with an ellipsis when the place is too narrow.
@@ -60,7 +65,13 @@ pub enum ButtonKind {
 
 /// Push button with a fixed height.
 #[composable]
-pub fn PushButton(tag: String, label: String, kind: ButtonKind, enabled: bool, on_click: impl Fn() + 'static) {
+pub fn PushButton(
+    tag: String,
+    label: String,
+    kind: ButtonKind,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
     let (fill, ink) = match kind {
         ButtonKind::Normal => (p.control, p.label),
@@ -69,7 +80,11 @@ pub fn PushButton(tag: String, label: String, kind: ButtonKind, enabled: bool, o
         ButtonKind::Plain => (Color::TRANSPARENT, p.label),
     };
     let ink = if enabled { ink } else { p.label_tertiary };
-    let fill = if enabled || kind != ButtonKind::Primary { fill } else { p.control };
+    let fill = if enabled || kind != ButtonKind::Primary {
+        fill
+    } else {
+        p.control
+    };
     Button(
         tagged(Modifier::empty(), &tag)
             .semantics(move |c| c.enabled = enabled)
@@ -100,7 +115,14 @@ pub fn PushButton(tag: String, label: String, kind: ButtonKind, enabled: bool, o
 
 /// Square button with one symbol. `active` shows a pressed state that stays.
 #[composable]
-pub fn IconButton(tag: String, name: String, symbol: Symbol, active: bool, enabled: bool, on_click: impl Fn() + 'static) {
+pub fn IconButton(
+    tag: String,
+    name: String,
+    symbol: Symbol,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
     let ink = match (enabled, active) {
         (false, _) => p.label_tertiary,
@@ -111,7 +133,11 @@ pub fn IconButton(tag: String, name: String, symbol: Symbol, active: bool, enabl
         tagged(Modifier::empty(), &tag)
             .content_description(name)
             .size_points(28.0, metric::CONTROL_H)
-            .background(if active { p.control_pressed } else { Color::TRANSPARENT })
+            .background(if active {
+                p.control_pressed
+            } else {
+                Color::TRANSPARENT
+            })
             .rounded_corners(radius::CONTROL),
         ButtonSpec::default(),
         move || {
@@ -181,7 +207,12 @@ pub fn popup_description_into(out: &mut String, name: &str, value: &str) {
 
 /// A row of two or more choices. One of them is selected.
 #[composable]
-pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: impl Fn(usize) + 'static) {
+pub fn Segments(
+    tag: String,
+    labels: Vec<String>,
+    selected: usize,
+    on_select: impl Fn(usize) + 'static,
+) {
     let p = palette();
     let on_select = Rc::new(on_select);
     Row(
@@ -202,7 +233,11 @@ pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: im
                     tagged(Modifier::empty(), &seg_tag)
                         .semantics(move |c| c.selected = Some(on))
                         .fill_max_height()
-                        .background(if on { p.control_pressed } else { Color::TRANSPARENT })
+                        .background(if on {
+                            p.control_pressed
+                        } else {
+                            Color::TRANSPARENT
+                        })
                         .rounded_corners(radius::SMALL)
                         .padding_symmetric(space::M, 1.5),
                     ButtonSpec::default(),
@@ -240,7 +275,11 @@ pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn()
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Label(value.clone(), text(p.label, size::BODY), Modifier::empty().width_in(0.0, metric::POP_UP_MAX_W));
+                    Label(
+                        value.clone(),
+                        text(p.label, size::BODY),
+                        Modifier::empty().width_in(0.0, metric::POP_UP_MAX_W),
+                    );
                     Box(
                         Modifier::empty()
                             .size_points(16.0, 16.0)
@@ -278,7 +317,11 @@ pub fn TextField(
     let click = on_edit.clone();
     Button(
         tagged(modifier, &tag)
-            .content_description(if value.is_empty() { placeholder.clone() } else { value.clone() })
+            .content_description(if value.is_empty() {
+                placeholder.clone()
+            } else {
+                value.clone()
+            })
             .height(metric::ROW_H)
             .background(p.field)
             .rounded_corners(radius::CONTROL)
@@ -288,7 +331,8 @@ pub fn TextField(
         // The keyboard, or a click beside the text.
         move || click.run(None),
         move || {
-            let (value, placeholder, on_edit) = (value.clone(), placeholder.clone(), on_edit.clone());
+            let (value, placeholder, on_edit) =
+                (value.clone(), placeholder.clone(), on_edit.clone());
             Row(
                 Modifier::empty().fill_max_width().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
@@ -298,26 +342,56 @@ pub fn TextField(
                         Spacer(Modifier::empty().width(space::XS + 2.0));
                     }
                     let place = Modifier::empty().weight(1.0);
-                    FieldText(value.clone(), placeholder.clone(), cursor, size::BODY, on_edit.clone(), place);
+                    FieldText(
+                        value.clone(),
+                        placeholder.clone(),
+                        cursor,
+                        size::BODY,
+                        on_edit.clone(),
+                        place,
+                    );
                 },
             );
         },
     );
 }
 
-/// A text with its selected part and its cursor. The cursor is a thin line behind the text, so the letters
-/// keep their places. `one_line` keeps the text in one line.
-#[composable]
-pub fn CursorText(value: String, selected: Range<usize>, cursor: Option<usize>, one_line: bool, modifier: Modifier, style: TextStyle) {
-    let accent = palette().accent;
-    let mark = SpanStyle { background: Some(accent.with_alpha(0.4)), ..SpanStyle::default() };
-    let shown = AnnotatedString::builder()
+/// Builds an [`AnnotatedString`] with zero `SpanStyle` heap allocations when `selected` is empty.
+#[inline]
+pub fn cursor_annotated_string(
+    value: &str,
+    selected: Range<usize>,
+    accent: Color,
+) -> AnnotatedString {
+    if selected.is_empty() || selected.start >= selected.end || selected.end > value.len() {
+        return AnnotatedString::from(value);
+    }
+    let mark = SpanStyle {
+        background: Some(accent.with_alpha(0.4)),
+        ..SpanStyle::default()
+    };
+    AnnotatedString::builder()
         .append(&value[..selected.start])
         .push_style(mark)
         .append(&value[selected.clone()])
         .pop()
         .append(&value[selected.end..])
-        .to_annotated_string();
+        .to_annotated_string()
+}
+
+/// A text with its selected part and its cursor. The cursor is a thin line behind the text, so the letters
+/// keep their places. `one_line` keeps the text in one line.
+#[composable]
+pub fn CursorText(
+    value: String,
+    selected: Range<usize>,
+    cursor: Option<usize>,
+    one_line: bool,
+    modifier: Modifier,
+    style: TextStyle,
+) {
+    let accent = palette().accent;
+    let shown = cursor_annotated_string(&value, selected, accent);
     let (plain, look) = if cursor.is_some() {
         (Some(shown.clone()), Some(style.clone()))
     } else {
@@ -328,10 +402,22 @@ pub fn CursorText(value: String, selected: Range<usize>, cursor: Option<usize>, 
             return;
         };
         let room = (!one_line).then_some(scope.size().width);
-        let place = prepare_text_layout(plain, look, TextLayoutOptions::default(), room).layout.cursor_rect(cursor);
-        scope.draw_rect_at(Rect { width: 1.5, ..place }, Brush::solid(accent));
+        let place = prepare_text_layout(plain, look, TextLayoutOptions::default(), room)
+            .layout
+            .cursor_rect(cursor);
+        scope.draw_rect_at(
+            Rect {
+                width: 1.5,
+                ..place
+            },
+            Brush::solid(accent),
+        );
     });
-    let (overflow, lines) = if one_line { (TextOverflow::Ellipsis, 1) } else { (TextOverflow::Clip, usize::MAX) };
+    let (overflow, lines) = if one_line {
+        (TextOverflow::Ellipsis, 1)
+    } else {
+        (TextOverflow::Clip, usize::MAX)
+    };
     BasicText(shown, modifier, style, overflow, !one_line, lines, 1);
 }
 
@@ -349,41 +435,77 @@ pub(crate) fn FieldText(
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let first = remember(|| Rc::new(Cell::new(0))).with(Rc::clone);
     let place = modifier.fill_max_height().then(mouse.modifier());
-    Row(place, RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically), move || {
-        let p = palette();
-        if value.is_empty() {
-            first.set(0);
-            mouse.show(Shown { text: String::new(), edit, spot: Box::new(|_| Spot::default()), on_edit: on_edit.clone() });
-            if edit.is_some() {
-                Box(Modifier::empty().size_points(1.5, size + 3.0).background(p.accent), BoxSpec::default(), || {});
+    Row(
+        place,
+        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+        move || {
+            let p = palette();
+            if value.is_empty() {
+                first.set(0);
+                mouse.show(Shown {
+                    text: String::new(),
+                    edit,
+                    spot: Box::new(|_| Spot::default()),
+                    on_edit: on_edit.clone(),
+                });
+                if edit.is_some() {
+                    Box(
+                        Modifier::empty()
+                            .size_points(1.5, size + 3.0)
+                            .background(p.accent),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                }
+                Label(
+                    placeholder.clone(),
+                    text(p.label_tertiary, size),
+                    Modifier::empty(),
+                );
+                return;
             }
-            Label(placeholder.clone(), text(p.label_tertiary, size), Modifier::empty());
-            return;
-        }
-        let (value, on_edit, mouse, first) = (value.clone(), on_edit.clone(), Rc::clone(&mouse), Rc::clone(&first));
-        BoxWithConstraints(Modifier::empty(), move |field| {
-            let room = field.max_width().0 - space::S;
-            let edit = edit.map(|edit| edit.within(&value));
-            let from = edit.map_or(0, |edit| first_visible(&value, first.get(), edit.cursor(), |part| text_width(part, size) <= room));
-            first.set(from);
-            let style = text(p.label, size);
-            let (shown, look) = (String::from(&value[from..]), style.clone());
-            mouse.show(Shown {
-                text: value.clone(),
-                edit,
-                spot: Box::new(move |at| {
-                    let line = AnnotatedString::from(shown.as_str());
-                    let layout = prepare_text_layout(&line, &look, TextLayoutOptions::default(), None);
-                    Spot::in_layout(&shown, &layout, Point { y: 0.0, ..at }).after(from)
-                }),
-                on_edit: on_edit.clone(),
+            let (value, on_edit, mouse, first) = (
+                value.clone(),
+                on_edit.clone(),
+                Rc::clone(&mouse),
+                Rc::clone(&first),
+            );
+            BoxWithConstraints(Modifier::empty(), move |field| {
+                let room = field.max_width().0 - space::S;
+                let edit = edit.map(|edit| edit.within(&value));
+                let from = edit.map_or(0, |edit| {
+                    first_visible(&value, first.get(), edit.cursor(), |part| {
+                        text_width(part, size) <= room
+                    })
+                });
+                first.set(from);
+                let style = text(p.label, size);
+                let (shown, look) = (String::from(&value[from..]), style.clone());
+                mouse.show(Shown {
+                    text: value.clone(),
+                    edit,
+                    spot: Box::new(move |at| {
+                        let line = AnnotatedString::from(shown.as_str());
+                        let layout =
+                            prepare_text_layout(&line, &look, TextLayoutOptions::default(), None);
+                        Spot::in_layout(&shown, &layout, Point { y: 0.0, ..at }).after(from)
+                    }),
+                    on_edit: on_edit.clone(),
+                });
+                let selected = edit.map_or(0..0, |edit| edit.selection());
+                let selected = selected.start.max(from) - from..selected.end.max(from) - from;
+                let cursor = edit.map(|edit| edit.cursor() - from);
+                CursorText(
+                    value[from..].into(),
+                    selected,
+                    cursor,
+                    true,
+                    Modifier::empty(),
+                    style,
+                );
             });
-            let selected = edit.map_or(0..0, |edit| edit.selection());
-            let selected = selected.start.max(from) - from..selected.end.max(from) - from;
-            let cursor = edit.map(|edit| edit.cursor() - from);
-            CursorText(value[from..].into(), selected, cursor, true, Modifier::empty(), style);
-        });
-    });
+        },
+    );
 }
 
 /// Name of a page at the top of its content.
@@ -391,12 +513,18 @@ pub(crate) fn FieldText(
 pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
     Row(
-        Modifier::empty().fill_max_width().padding_each(space::S, 0.0, 0.0, space::S),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_each(space::S, 0.0, 0.0, space::S),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::SpaceBetween)
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Text(title.clone(), Modifier::empty(), strong(palette().label, size::TITLE));
+            Text(
+                title.clone(),
+                Modifier::empty(),
+                strong(palette().label, size::TITLE),
+            );
             let trailing = Rc::clone(&trailing);
             Row(
                 Modifier::empty(),
@@ -414,7 +542,9 @@ pub fn PageTitle(title: String, trailing: impl Fn() + 'static) {
 pub fn Note(value: String, color: Color) {
     Text(
         value,
-        Modifier::empty().fill_max_width().padding_symmetric(space::S, space::XS),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(space::S, space::XS),
         text(color, size::CAPTION),
     );
 }
@@ -438,11 +568,20 @@ pub fn Badge(label: String, color: Color) {
 #[composable]
 pub fn Separator(inset: f32) {
     Box(
-        Modifier::empty().fill_max_width().padding_each(inset, 0.0, 0.0, 0.0).height(1.0).draw_behind(move |scope| {
-            let s = scope.size();
-            let line = Rect { x: inset, y: 0.0, width: (s.width - inset).max(0.0), height: 1.0 };
-            scope.draw_rect_at(line, Brush::solid(palette().separator));
-        }),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_each(inset, 0.0, 0.0, 0.0)
+            .height(1.0)
+            .draw_behind(move |scope| {
+                let s = scope.size();
+                let line = Rect {
+                    x: inset,
+                    y: 0.0,
+                    width: (s.width - inset).max(0.0),
+                    height: 1.0,
+                };
+                scope.draw_rect_at(line, Brush::solid(palette().separator));
+            }),
         BoxSpec::default(),
         || {},
     );
@@ -463,34 +602,38 @@ pub fn SectionTitle(label: String) {
 pub fn Details(tag: String, content: impl Fn() + 'static) {
     let open = cranpose::rememberMutableStateOf(|| false);
     let content = Rc::new(content);
-    Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
-        let shown = open.get();
-        Button(
-            tagged(Modifier::empty(), &tag)
-                .content_description(String::from(if shown { "Hide Details" } else { "Details" }))
-                .height(metric::CONTROL_H)
-                .rounded_corners(radius::CONTROL)
-                .padding_symmetric(space::XS, 0.0),
-            ButtonSpec::default(),
-            move || open.set(!open.get_non_reactive()),
-            move || {
-                Row(
-                    Modifier::empty().fill_max_height(),
-                    RowSpec::default()
-                        .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
-                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                    move || {
-                        let ink = palette().label_secondary;
-                        SymbolView(if shown { Symbol::Down } else { Symbol::Right }, 12.0, ink);
-                        Text("Details", Modifier::empty(), text(ink, size::BODY));
-                    },
-                );
-            },
-        );
-        if shown {
-            content();
-        }
-    });
+    Column(
+        Modifier::empty().fill_max_width(),
+        ColumnSpec::default(),
+        move || {
+            let shown = open.get();
+            Button(
+                tagged(Modifier::empty(), &tag)
+                    .content_description(if shown { "Hide Details" } else { "Details" })
+                    .height(metric::CONTROL_H)
+                    .rounded_corners(radius::CONTROL)
+                    .padding_symmetric(space::XS, 0.0),
+                ButtonSpec::default(),
+                move || open.set(!open.get_non_reactive()),
+                move || {
+                    Row(
+                        Modifier::empty().fill_max_height(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(space::XS))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            let ink = palette().label_secondary;
+                            SymbolView(if shown { Symbol::Down } else { Symbol::Right }, 12.0, ink);
+                            Text("Details", Modifier::empty(), text(ink, size::BODY));
+                        },
+                    );
+                },
+            );
+            if shown {
+                content();
+            }
+        },
+    );
 }
 
 /// Box around the rows of one section.
@@ -526,7 +669,9 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
     let p = palette();
     let trailing = Rc::new(trailing);
     Row(
-        Modifier::empty().fill_max_width().padding_symmetric(0.0, space::S),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(0.0, space::S),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
@@ -541,7 +686,11 @@ fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: im
                 move || {
                     Text(title.clone(), Modifier::empty(), text(p.label, size::BODY));
                     if !detail.is_empty() {
-                        Text(detail.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                        Text(
+                            detail.clone(),
+                            Modifier::empty(),
+                            text(p.label_secondary, size::CAPTION),
+                        );
                     }
                 },
             );
@@ -568,7 +717,12 @@ pub fn Sidebar(width: f32, content: impl Fn() + 'static) {
             .background(p.sidebar)
             .draw_behind(move |scope| {
                 let s = scope.size();
-                let edge = Rect { x: s.width - 1.0, y: 0.0, width: 1.0, height: s.height };
+                let edge = Rect {
+                    x: s.width - 1.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: s.height,
+                };
                 scope.draw_rect_at(edge, Brush::solid(p.separator));
             })
             .vertical_scroll(remember(|| ScrollState::new(0.0)).with(|s| *s), false)
@@ -612,7 +766,13 @@ pub fn StatusBar(message: String) {
             .background(palette().window)
             .padding_symmetric(space::M, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
-        move || Label(message.clone(), text(palette().label_secondary, size::CAPTION), Modifier::empty()),
+        move || {
+            Label(
+                message.clone(),
+                text(palette().label_secondary, size::CAPTION),
+                Modifier::empty(),
+            )
+        },
     );
 }
 
@@ -621,12 +781,18 @@ pub fn StatusBar(message: String) {
 pub fn ContentBar(title: String, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
     Row(
-        Modifier::empty().fill_max_width().padding_symmetric(space::M, space::S),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(space::M, space::S),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Label(title.clone(), strong(palette().label, size::BODY), Modifier::empty().weight(1.0));
+            Label(
+                title.clone(),
+                strong(palette().label, size::BODY),
+                Modifier::empty().weight(1.0),
+            );
             trailing();
         },
     );
@@ -651,7 +817,11 @@ pub fn ToggleButton(tag: String, label: String, on: bool, on_toggle: impl Fn() +
                 Modifier::empty().fill_max_height(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Text(label.clone(), Modifier::empty(), text(if on { p.on_accent } else { p.label }, size::BODY));
+                    Text(
+                        label.clone(),
+                        Modifier::empty(),
+                        text(if on { p.on_accent } else { p.label }, size::BODY),
+                    );
                 },
             );
         },
@@ -678,14 +848,25 @@ pub fn TextArea(
         tagged(modifier, &tag)
             .background(p.field)
             .rounded_corners(radius::ROW)
-            .border(if focused { 2.0 } else { 1.0 }, edge, RoundedCornerShape::uniform(radius::ROW))
+            .border(
+                if focused { 2.0 } else { 1.0 },
+                edge,
+                RoundedCornerShape::uniform(radius::ROW),
+            )
             .padding_symmetric(space::M, 6.0),
         ButtonSpec::default(),
         // The keyboard, or a click beside the text.
         move || click.run(None),
         move || {
-            let ink = if value.is_empty() { p.label_tertiary } else { p.label };
-            let wide = Modifier::empty().fill_max_width().report_size(Rc::clone(&measured)).then(mouse.modifier());
+            let ink = if value.is_empty() {
+                p.label_tertiary
+            } else {
+                p.label
+            };
+            let wide = Modifier::empty()
+                .fill_max_width()
+                .report_size(Rc::clone(&measured))
+                .then(mouse.modifier());
             let style = text(ink, size::BODY);
             let (shown, look, measured) = (value.clone(), style.clone(), Rc::clone(&measured));
             mouse.show(Shown {
@@ -693,23 +874,46 @@ pub fn TextArea(
                 edit: cursor,
                 spot: Box::new(move |at| {
                     let line = AnnotatedString::from(shown.as_str());
-                    let layout = prepare_text_layout(&line, &look, TextLayoutOptions::default(), Some(measured.get().width));
+                    let layout = prepare_text_layout(
+                        &line,
+                        &look,
+                        TextLayoutOptions::default(),
+                        Some(measured.get().width),
+                    );
                     Spot::in_layout(&shown, &layout, at)
                 }),
                 on_edit: on_edit.clone(),
             });
             // One element for each state. A new one would lose the press that gives it the keyboard.
             let edit = cursor.map(|edit| edit.within(&value));
-            let shown = if value.is_empty() { placeholder.clone() } else { value.clone() };
+            let shown = if value.is_empty() {
+                placeholder.clone()
+            } else {
+                value.clone()
+            };
             let selected = edit.map_or(0..0, |edit| edit.selection());
-            CursorText(shown, selected, edit.map(|edit| edit.cursor()), false, wide, style);
+            CursorText(
+                shown,
+                selected,
+                edit.map(|edit| edit.cursor()),
+                false,
+                wide,
+                style,
+            );
         },
     );
 }
 
 /// Row of a list that opens something: a name, a place and a short text.
 #[composable]
-pub fn ResultRow(tag: String, title: String, place: String, detail: String, odd: bool, on_click: impl Fn() + 'static) {
+pub fn ResultRow(
+    tag: String,
+    title: String,
+    place: String,
+    detail: String,
+    odd: bool,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
     Button(
         tagged(Modifier::empty(), &tag)
@@ -725,11 +929,23 @@ pub fn ResultRow(tag: String, title: String, place: String, detail: String, odd:
                 Modifier::empty().fill_max_width(),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
-                    Label(title.clone(), strong(p.label, size::BODY), Modifier::empty());
+                    Label(
+                        title.clone(),
+                        strong(p.label, size::BODY),
+                        Modifier::empty(),
+                    );
                     if !detail.is_empty() {
-                        Text(detail.clone(), Modifier::empty(), text(p.label, size::CAPTION));
+                        Text(
+                            detail.clone(),
+                            Modifier::empty(),
+                            text(p.label, size::CAPTION),
+                        );
                     }
-                    Label(place.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                    Label(
+                        place.clone(),
+                        text(p.label_secondary, size::SMALL),
+                        Modifier::empty(),
+                    );
                 },
             );
         },
@@ -748,9 +964,17 @@ pub fn EmptyState(symbol: Symbol, title: String, detail: String, trailing: impl 
             .vertical_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
             SymbolView(symbol, 44.0, p.label_tertiary);
-            Text(title.clone(), Modifier::empty(), strong(p.label, size::HEADING));
+            Text(
+                title.clone(),
+                Modifier::empty(),
+                strong(p.label, size::HEADING),
+            );
             if !detail.is_empty() {
-                Text(detail.clone(), Modifier::empty(), text(p.label_secondary, size::BODY));
+                Text(
+                    detail.clone(),
+                    Modifier::empty(),
+                    text(p.label_secondary, size::BODY),
+                );
             }
             trailing();
         },
@@ -769,8 +993,23 @@ pub fn SidebarHeader(label: String) {
 
 /// Place or section in a sidebar. `tint` fills the square behind the symbol.
 #[composable]
-pub fn SidebarRow(tag: String, symbol: Symbol, tint: Option<Color>, label: String, selected: bool, on_click: impl Fn() + 'static) {
-    SidebarLine(tag, symbol, tint, label, selected, 6.0, Action::new(on_click));
+pub fn SidebarRow(
+    tag: String,
+    symbol: Symbol,
+    tint: Option<Color>,
+    label: String,
+    selected: bool,
+    on_click: impl Fn() + 'static,
+) {
+    SidebarLine(
+        tag,
+        symbol,
+        tint,
+        label,
+        selected,
+        6.0,
+        Action::new(on_click),
+    );
 }
 
 /// Button at the end of a sidebar row.
@@ -787,22 +1026,49 @@ const ROW_BUTTON: f32 = 22.0;
 
 /// Sidebar row with a button inside it.
 #[composable]
-pub fn SidebarRowWithButton(tag: String, symbol: Symbol, label: String, selected: bool, on_click: Action, button: RowButton) {
+pub fn SidebarRowWithButton(
+    tag: String,
+    symbol: Symbol,
+    label: String,
+    selected: bool,
+    on_click: Action,
+    button: RowButton,
+) {
     let whole = Modifier::empty().fill_max_width().height(metric::ROW_H);
-    Box(whole, BoxSpec::default().content_alignment(Alignment::CENTER_END), move || {
-        SidebarLine(tag.clone(), symbol, None, label.clone(), selected, ROW_BUTTON + 6.0, on_click.clone());
-        Box(Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0), BoxSpec::default(), {
-            let button = button.clone();
-            move || SmallButton(button.clone(), selected)
-        });
-    });
+    Box(
+        whole,
+        BoxSpec::default().content_alignment(Alignment::CENTER_END),
+        move || {
+            SidebarLine(
+                tag.clone(),
+                symbol,
+                None,
+                label.clone(),
+                selected,
+                ROW_BUTTON + 6.0,
+                on_click.clone(),
+            );
+            Box(
+                Modifier::empty().padding_each(0.0, 0.0, 4.0, 0.0),
+                BoxSpec::default(),
+                {
+                    let button = button.clone();
+                    move || SmallButton(button.clone(), selected)
+                },
+            );
+        },
+    );
 }
 
 #[composable]
 fn SmallButton(button: RowButton, on_accent: bool) {
     let p = palette();
     let over = cranpose::rememberMutableStateOf(|| false);
-    let ink = if on_accent { p.on_accent } else { p.label_secondary };
+    let ink = if on_accent {
+        p.on_accent
+    } else {
+        p.label_secondary
+    };
     let run = button.run.clone();
     let symbol = button.symbol;
     Button(
@@ -810,7 +1076,11 @@ fn SmallButton(button: RowButton, on_accent: bool) {
             .test_tag(button.tag.clone())
             .content_description(button.name.clone())
             .size_points(ROW_BUTTON, ROW_BUTTON)
-            .background(if over.get() { p.control_hover } else { Color::TRANSPARENT })
+            .background(if over.get() {
+                p.control_hover
+            } else {
+                Color::TRANSPARENT
+            })
             .rounded_corners(radius::CONTROL)
             .pointer_input((), move |scope| hover(scope, move |on| over.set(on))),
         ButtonSpec::default(),
@@ -827,7 +1097,15 @@ fn SmallButton(button: RowButton, on_accent: bool) {
 
 /// `end` is the free space after the label.
 #[composable]
-fn SidebarLine(tag: String, symbol: Symbol, tint: Option<Color>, label: String, selected: bool, end: f32, on_click: Action) {
+fn SidebarLine(
+    tag: String,
+    symbol: Symbol,
+    tint: Option<Color>,
+    label: String,
+    selected: bool,
+    end: f32,
+    on_click: Action,
+) {
     let p = palette();
     let ink = if selected { p.on_accent } else { p.label };
     Button(
@@ -835,7 +1113,11 @@ fn SidebarLine(tag: String, symbol: Symbol, tint: Option<Color>, label: String, 
             .semantics(move |c| c.selected = Some(selected))
             .fill_max_width()
             .height(metric::ROW_H)
-            .background(if selected { p.accent } else { Color::TRANSPARENT })
+            .background(if selected {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            })
             .rounded_corners(radius::CONTROL)
             .padding_each(6.0, 0.0, end, 0.0),
         ButtonSpec::default(),
@@ -850,7 +1132,9 @@ fn SidebarLine(tag: String, symbol: Symbol, tint: Option<Color>, label: String, 
                 move || {
                     match tint {
                         Some(fill) => SymbolTile(symbol, fill, 20.0),
-                        None => SymbolView(symbol, 17.0, if selected { p.on_accent } else { p.accent }),
+                        None => {
+                            SymbolView(symbol, 17.0, if selected { p.on_accent } else { p.accent })
+                        }
                     }
                     Label(label.clone(), text(ink, size::BODY), Modifier::empty());
                 },
@@ -889,7 +1173,13 @@ pub fn panel(modifier: Modifier, corner: f32) -> Modifier {
 /// The knob follows the pointer with a local state. `on_set` gets the value when the pointer
 /// button goes up, so one drag stores one value.
 #[composable]
-pub fn Slider(tag: String, name: String, value: f32, enabled: bool, on_set: impl Fn(f32) + 'static) {
+pub fn Slider(
+    tag: String,
+    name: String,
+    value: f32,
+    enabled: bool,
+    on_set: impl Fn(f32) + 'static,
+) {
     let p = palette();
     let drag = cranpose::rememberMutableStateOf(|| None::<f32>);
     let width = remember(|| Rc::new(core::cell::Cell::new(1.0f32))).with(Rc::clone);
@@ -905,14 +1195,27 @@ pub fn Slider(tag: String, name: String, value: f32, enabled: bool, on_set: impl
                 let s = scope.size();
                 measured.set(s.width);
                 let y = s.height * 0.5;
-                let track = Rect { x: 0.0, y: y - 3.0, width: s.width, height: 6.0 };
-                scope.draw_round_rect_at(track, Brush::solid(p.control_pressed), CornerRadii::uniform(3.0));
+                let track = Rect {
+                    x: 0.0,
+                    y: y - 3.0,
+                    width: s.width,
+                    height: 6.0,
+                };
+                scope.draw_round_rect_at(
+                    track,
+                    Brush::solid(p.control_pressed),
+                    CornerRadii::uniform(3.0),
+                );
                 let x = KNOB * 0.5 + shown * (s.width - KNOB);
                 let fill = Rect { width: x, ..track };
                 let ink = if enabled { p.accent } else { p.gray };
                 scope.draw_round_rect_at(fill, Brush::solid(ink), CornerRadii::uniform(3.0));
                 let shade = Color::from_rgb_u8(0, 0, 0).with_alpha(0.25);
-                scope.draw_circle(Brush::solid(shade), Point::new(x, y + 0.8), KNOB * 0.5 + 0.3);
+                scope.draw_circle(
+                    Brush::solid(shade),
+                    Point::new(x, y + 0.8),
+                    KNOB * 0.5 + 0.3,
+                );
                 scope.draw_circle(Brush::solid(Color::WHITE), Point::new(x, y), KNOB * 0.5);
             })
             .pointer_input(enabled, move |scope| {
@@ -925,10 +1228,14 @@ pub fn Slider(tag: String, name: String, value: f32, enabled: bool, on_set: impl
                                 if !enabled {
                                     continue;
                                 }
-                                let at = ((event.position.x - KNOB * 0.5) / (width.get() - KNOB).max(1.0)).clamp(0.0, 1.0);
+                                let at = ((event.position.x - KNOB * 0.5)
+                                    / (width.get() - KNOB).max(1.0))
+                                .clamp(0.0, 1.0);
                                 match event.kind {
                                     PointerEventKind::Down => drag.set(Some(at)),
-                                    PointerEventKind::Move if drag.get_non_reactive().is_some() => drag.set(Some(at)),
+                                    PointerEventKind::Move if drag.get_non_reactive().is_some() => {
+                                        drag.set(Some(at))
+                                    }
                                     PointerEventKind::Up if drag.get_non_reactive().is_some() => {
                                         drag.set(None);
                                         on_set(at);

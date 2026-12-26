@@ -53,12 +53,26 @@ fn is_table_sep(s: &str) -> bool {
         && s.contains('-')
 }
 
+fn strip_table_cell(raw: &str) -> String {
+    let cell = raw.trim();
+    if !cell
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'[' | b'*' | b'_' | b'`'))
+    {
+        return String::from(cell);
+    }
+    strip_inline_md(cell)
+}
+
 fn split_table_cells(line: &str) -> Vec<String> {
     let trimmed = line.trim().trim_matches('|');
-    trimmed
-        .split('|')
-        .map(|cell| strip_inline_md(cell.trim()))
-        .collect()
+    let count = trimmed.as_bytes().iter().filter(|&&b| b == b'|').count() + 1;
+    let mut out = Vec::with_capacity(count);
+    for cell in trimmed.split('|') {
+        out.push(strip_table_cell(cell));
+    }
+    out
 }
 
 fn parse_numbered_prefix(line: &str) -> Option<(String, &str)> {
@@ -67,7 +81,10 @@ fn parse_numbered_prefix(line: &str) -> Option<(String, &str)> {
     while i < bytes.len() && i < 3 && bytes[i].is_ascii_digit() {
         i += 1;
     }
-    if i > 0 && i + 1 < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' '
+    if i > 0
+        && i + 1 < bytes.len()
+        && (bytes[i] == b'.' || bytes[i] == b')')
+        && bytes[i + 1] == b' '
     {
         let mut marker = String::with_capacity(i + 1);
         marker.push_str(&line[..i]);
@@ -92,7 +109,10 @@ fn push_stripped_link_label(label: &str, out: &mut String) {
 pub fn strip_inline_md_into(raw: &str, out: &mut String) {
     out.clear();
     let bytes = raw.as_bytes();
-    if !bytes.iter().any(|&b| matches!(b, b'[' | b'*' | b'_' | b'`')) {
+    if !bytes
+        .iter()
+        .any(|&b| matches!(b, b'[' | b'*' | b'_' | b'`'))
+    {
         out.push_str(raw);
         return;
     }
@@ -118,7 +138,8 @@ pub fn strip_inline_md_into(raw: &str, out: &mut String) {
                 continue;
             }
         }
-        if i + 1 < n && ((b == b'*' && bytes[i + 1] == b'*') || (b == b'_' && bytes[i + 1] == b'_')) {
+        if i + 1 < n && ((b == b'*' && bytes[i + 1] == b'*') || (b == b'_' && bytes[i + 1] == b'_'))
+        {
             out.push_str(&raw[copy_from..i]);
             i += 2;
             copy_from = i;
@@ -133,10 +154,15 @@ pub fn strip_inline_md_into(raw: &str, out: &mut String) {
         if b == b'*' {
             let prev_space = i == 0
                 || (bytes[i - 1] < 0x80 && (bytes[i - 1] as char).is_whitespace())
-                || (bytes[i - 1] >= 0x80 && raw[..i].chars().next_back().is_some_and(char::is_whitespace));
+                || (bytes[i - 1] >= 0x80
+                    && raw[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace));
             let next_space = i + 1 >= n
                 || (bytes[i + 1] < 0x80 && (bytes[i + 1] as char).is_whitespace())
-                || (bytes[i + 1] >= 0x80 && raw[i + 1..].chars().next().is_some_and(char::is_whitespace));
+                || (bytes[i + 1] >= 0x80
+                    && raw[i + 1..].chars().next().is_some_and(char::is_whitespace));
             if !(prev_space && next_space) {
                 out.push_str(&raw[copy_from..i]);
                 i += 1;
@@ -195,11 +221,14 @@ fn parse_markdown(src: &str) -> Vec<Block> {
 
         // Fenced code block ```lang
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            let lang = fence_rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let raw_lang = fence_rest.split_whitespace().next().unwrap_or("");
+            let lang = if raw_lang.is_empty() {
+                String::new()
+            } else if raw_lang.bytes().any(|b| b.is_ascii_uppercase()) {
+                raw_lang.to_ascii_lowercase()
+            } else {
+                String::from(raw_lang)
+            };
             let mut code = String::new();
             let mut line_count = 0;
             for code_line in lines.by_ref() {
@@ -345,62 +374,148 @@ fn parse_markdown(src: &str) -> Vec<Block> {
     blocks
 }
 
-fn eq_any_ascii_ci(op: &str, opts: &[&str]) -> bool {
-    opts.iter().any(|candidate| op.eq_ignore_ascii_case(candidate))
+const fn op_tag2(b: [u8; 2]) -> u16 {
+    u16::from_le_bytes([b[0] | 0x20, b[1] | 0x20])
+}
+
+const fn op_tag3(b: [u8; 3]) -> u32 {
+    (b[0] as u32 | 0x20) | ((b[1] as u32 | 0x20) << 8) | ((b[2] as u32 | 0x20) << 16)
+}
+
+const fn op_tag4(b: [u8; 4]) -> u32 {
+    u32::from_le_bytes([b[0] | 0x20, b[1] | 0x20, b[2] | 0x20, b[3] | 0x20])
+}
+
+const OP_JE: u16 = op_tag2(*b"je");
+const OP_JG: u16 = op_tag2(*b"jg");
+const OP_JL: u16 = op_tag2(*b"jl");
+const OP_OR: u16 = op_tag2(*b"or");
+
+const OP_MOV: u32 = op_tag3(*b"mov");
+const OP_LEA: u32 = op_tag3(*b"lea");
+const OP_ADD: u32 = op_tag3(*b"add");
+const OP_SUB: u32 = op_tag3(*b"sub");
+const OP_XOR: u32 = op_tag3(*b"xor");
+const OP_AND: u32 = op_tag3(*b"and");
+const OP_SHL: u32 = op_tag3(*b"shl");
+const OP_SHR: u32 = op_tag3(*b"shr");
+const OP_INC: u32 = op_tag3(*b"inc");
+const OP_DEC: u32 = op_tag3(*b"dec");
+const OP_CMP: u32 = op_tag3(*b"cmp");
+const OP_NOP: u32 = op_tag3(*b"nop");
+const OP_POP: u32 = op_tag3(*b"pop");
+const OP_RET: u32 = op_tag3(*b"ret");
+const OP_JMP: u32 = op_tag3(*b"jmp");
+const OP_JNE: u32 = op_tag3(*b"jne");
+const OP_JGE: u32 = op_tag3(*b"jge");
+const OP_JLE: u32 = op_tag3(*b"jle");
+
+const OP_IMUL: u32 = op_tag4(*b"imul");
+const OP_TEST: u32 = op_tag4(*b"test");
+const OP_PUSH: u32 = op_tag4(*b"push");
+const OP_CALL: u32 = op_tag4(*b"call");
+
+fn asm_first_token_bytes(t: &str) -> &[u8] {
+    let tb = t.as_bytes();
+    let check = tb.len().min(6);
+    let mut i = 0;
+    while i < check {
+        let b = tb[i];
+        if b >= 0x80 {
+            return t.split_whitespace().next().unwrap_or("").as_bytes();
+        }
+        if b.is_ascii_whitespace() {
+            return &tb[..i];
+        }
+        i += 1;
+    }
+    &tb[..check]
 }
 
 /// Color of one line of source code.
+#[inline]
 pub fn code_color(line: &str, is_asm: bool) -> Color {
     let p = palette();
     let t = line.trim_start();
-    if t.starts_with("//") || (is_asm && t.starts_with(';')) || t.starts_with('#') {
-        return p.label_secondary;
+    let tb = t.as_bytes();
+    match tb.first().copied() {
+        Some(b'/') if tb.get(1) == Some(&b'/') => return p.label_secondary,
+        Some(b';') if is_asm => return p.label_secondary,
+        Some(b'#') => return p.label_secondary,
+        None => return p.label,
+        _ => {}
     }
     if is_asm {
-        if t.ends_with(':') {
+        if tb.last() == Some(&b':') {
             return p.orange;
         }
-        let op = t.split_whitespace().next().unwrap_or("");
+        let op = asm_first_token_bytes(t);
         return match op.len() {
-            2 => {
-                if eq_any_ascii_ci(op, &["je", "jg", "jl"]) {
-                    p.pink
-                } else if op.eq_ignore_ascii_case("or") {
-                    p.teal
-                } else {
-                    p.label
-                }
-            }
-            3 => {
-                if eq_any_ascii_ci(op, &["mov", "lea", "add", "sub", "xor", "and", "shl", "shr", "inc", "dec", "cmp", "nop", "pop"]) {
-                    p.teal
-                } else if eq_any_ascii_ci(op, &["ret", "jmp", "jne", "jge", "jle"]) {
-                    p.pink
-                } else {
-                    p.label
-                }
-            }
-            4 => {
-                if eq_any_ascii_ci(op, &["imul", "test", "push"]) {
-                    p.teal
-                } else if op.eq_ignore_ascii_case("call") {
-                    p.pink
-                } else {
-                    p.label
-                }
-            }
-            5 if op.eq_ignore_ascii_case("pause") => p.teal,
+            2 => match op_tag2([op[0], op[1]]) {
+                OP_JE | OP_JG | OP_JL => p.pink,
+                OP_OR => p.teal,
+                _ => p.label,
+            },
+            3 => match op_tag3([op[0], op[1], op[2]]) {
+                OP_MOV | OP_LEA | OP_ADD | OP_SUB | OP_XOR | OP_AND | OP_SHL | OP_SHR | OP_INC
+                | OP_DEC | OP_CMP | OP_NOP | OP_POP => p.teal,
+                OP_RET | OP_JMP | OP_JNE | OP_JGE | OP_JLE => p.pink,
+                _ => p.label,
+            },
+            4 => match op_tag4([op[0], op[1], op[2], op[3]]) {
+                OP_IMUL | OP_TEST | OP_PUSH => p.teal,
+                OP_CALL => p.pink,
+                _ => p.label,
+            },
+            5 if op.eq_ignore_ascii_case(b"pause") => p.teal,
             _ => p.label,
         };
     }
-    let first = t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-    match first {
-        "fn" | "pub" | "struct" | "enum" | "impl" | "trait" | "use" | "mod" | "const" | "static" | "type"
-        | "unsafe" | "async" | "def" | "class" | "function" => p.pink,
-        "let" | "mut" | "var" | "return" | "if" | "else" | "for" | "while" | "loop" | "match" | "break"
-        | "continue" => p.teal,
-        _ if t.contains('"') => p.orange,
-        _ => p.label,
+    let first_len = tb
+        .iter()
+        .position(|&b| !b.is_ascii_alphanumeric() && b != b'_')
+        .unwrap_or(tb.len());
+    let first = &tb[..first_len];
+    let matched = match first_len {
+        2 => match first {
+            b"fn" => Some(p.pink),
+            b"if" => Some(p.teal),
+            _ => None,
+        },
+        3 => match first {
+            b"pub" | b"use" | b"mod" | b"def" => Some(p.pink),
+            b"let" | b"mut" | b"var" | b"for" => Some(p.teal),
+            _ => None,
+        },
+        4 => match first {
+            b"enum" | b"impl" | b"type" => Some(p.pink),
+            b"else" | b"loop" => Some(p.teal),
+            _ => None,
+        },
+        5 => match first {
+            b"trait" | b"const" | b"async" | b"class" => Some(p.pink),
+            b"while" | b"match" | b"break" => Some(p.teal),
+            _ => None,
+        },
+        6 => match first {
+            b"struct" | b"static" | b"unsafe" => Some(p.pink),
+            b"return" => Some(p.teal),
+            _ => None,
+        },
+        8 => match first {
+            b"function" => Some(p.pink),
+            b"continue" => Some(p.teal),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(color) = matched {
+        return color;
+    }
+    if tb.contains(&b'"') {
+        p.orange
+    } else {
+        p.label
     }
 }
 
@@ -431,13 +546,13 @@ pub struct CodeActions {
 /// Document in the type size `base`.
 #[composable(no_skip)]
 pub fn Document(source: String, base: f32, actions: CodeActions) {
-    let cache = remember(|| RefCell::new((String::new(), Rc::<[Rc<Block>]>::from([]))));
+    let cache = remember(|| RefCell::new((String::new(), Rc::<[Block]>::from([]))));
     let blocks = cache.with(|cell| {
         let mut entry = cell.borrow_mut();
         if entry.0 != source || entry.1.is_empty() {
             entry.0.clear();
             entry.0.push_str(&source);
-            entry.1 = parse_markdown(&source).into_iter().map(Rc::new).collect();
+            entry.1 = Rc::from(parse_markdown(&source));
         }
         Rc::clone(&entry.1)
     });
@@ -445,16 +560,16 @@ pub fn Document(source: String, base: f32, actions: CodeActions) {
         Modifier::empty().fill_max_width(),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
-            for block in blocks.iter() {
-                draw(block, base, &actions);
+            for index in 0..blocks.len() {
+                draw(&blocks, index, base, &actions);
             }
         },
     );
 }
 
-fn draw(block: &Rc<Block>, base: f32, actions: &CodeActions) {
+fn draw(blocks: &Rc<[Block]>, index: usize, base: f32, actions: &CodeActions) {
     let p = palette();
-    match &**block {
+    match &blocks[index] {
         Block::Heading { level, text: title } => {
             let size = match level {
                 1 => base + 7.0,
@@ -462,23 +577,40 @@ fn draw(block: &Rc<Block>, base: f32, actions: &CodeActions) {
                 _ => base + 1.0,
             };
             let above = if *level == 1 { space::S } else { space::XS };
-            Text(title.clone(), Modifier::empty().padding_each(0.0, above, 0.0, 0.0), strong(p.label, size));
+            Text(
+                title.clone(),
+                Modifier::empty().padding_each(0.0, above, 0.0, 0.0),
+                strong(p.label, size),
+            );
         }
         Block::Code { lang, code } => code_card(lang, code, base, actions),
         Block::Bullet { .. } => {
-            let block = Rc::clone(block);
+            let blocks = Rc::clone(blocks);
             Row(
-                Modifier::empty().fill_max_width().padding_each(space::XS, 0.0, 0.0, 0.0),
+                Modifier::empty()
+                    .fill_max_width()
+                    .padding_each(space::XS, 0.0, 0.0, 0.0),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    let Block::Bullet { marker, lead, body } = &*block else {
+                    let Block::Bullet { marker, lead, body } = &blocks[index] else {
                         return;
                     };
-                    let mark = if marker == "*" { "\u{2022}" } else { marker.as_str() };
-                    Text(mark.to_owned(), Modifier::empty(), text(p.label_secondary, base));
+                    let mark = if marker == "*" {
+                        "\u{2022}"
+                    } else {
+                        marker.as_str()
+                    };
+                    Text(
+                        mark.to_owned(),
+                        Modifier::empty(),
+                        text(p.label_secondary, base),
+                    );
                     let mut line = AnnotatedString::builder();
                     if let Some(lead) = lead {
-                        line = line.push_style(strong(p.label, base).span_style).append(lead).pop();
+                        line = line
+                            .push_style(strong(p.label, base).span_style)
+                            .append(lead)
+                            .pop();
                         if !body.is_empty() {
                             line = line.append(" ");
                         }
@@ -491,14 +623,29 @@ fn draw(block: &Rc<Block>, base: f32, actions: &CodeActions) {
         Block::Quote(quote) => {
             let quote = quote.clone();
             // The line at the left has the height of the quote.
-            let line = Modifier::empty().fill_max_width().draw_behind(move |scope| {
-                let height = scope.size().height;
-                let bar = Rect { x: 0.0, y: 0.0, width: 3.0, height };
-                scope.draw_round_rect_at(bar, Brush::solid(p.label_tertiary), CornerRadii::uniform(1.5));
-            });
-            Text(quote, line.padding_each(space::M, 0.0, 0.0, 0.0), text(p.label_secondary, base));
+            let line = Modifier::empty()
+                .fill_max_width()
+                .draw_behind(move |scope| {
+                    let height = scope.size().height;
+                    let bar = Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 3.0,
+                        height,
+                    };
+                    scope.draw_round_rect_at(
+                        bar,
+                        Brush::solid(p.label_tertiary),
+                        CornerRadii::uniform(1.5),
+                    );
+                });
+            Text(
+                quote,
+                line.padding_each(space::M, 0.0, 0.0, 0.0),
+                text(p.label_secondary, base),
+            );
         }
-        Block::Table { .. } => table(Rc::clone(block), base),
+        Block::Table { .. } => table(Rc::clone(blocks), index, base),
         Block::Rule => Separator(0.0),
         Block::Paragraph(paragraph) => {
             Text(paragraph.clone(), Modifier::empty(), text(p.label, base));
@@ -514,9 +661,17 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
         "rust" | "rs" => "rs",
         _ => "cs",
     };
-    let name = if lang.is_empty() { String::from("code") } else { String::from(lang) };
+    let name = if lang.is_empty() {
+        String::from("code")
+    } else {
+        String::from(lang)
+    };
     let runnable = lang_is_runnable(lang);
-    let snippet = Rc::new(Snippet { code: String::from(code_text), is_asm, ending });
+    let snippet = Rc::new(Snippet {
+        code: String::from(code_text),
+        is_asm,
+        ending,
+    });
     let actions = actions.clone();
     Column(
         Modifier::empty()
@@ -534,27 +689,51 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    Text(name.clone(), Modifier::empty().weight(1.0), text(p.label_secondary, size::SMALL));
+                    Text(
+                        name.clone(),
+                        Modifier::empty().weight(1.0),
+                        text(p.label_secondary, size::SMALL),
+                    );
                     if runnable {
                         let (run, code) = (Rc::clone(&actions.run), Rc::clone(&bar));
-                        PushButton("code:run".into(), "Run".into(), ButtonKind::Normal, true, move || run(&code));
+                        PushButton(
+                            "code:run".into(),
+                            "Run".into(),
+                            ButtonKind::Normal,
+                            true,
+                            move || run(&code),
+                        );
                     }
                     let (open, code) = (Rc::clone(&actions.open), Rc::clone(&bar));
-                    PushButton("code:open".into(), "Open in Editor".into(), ButtonKind::Normal, true, move || open(&code));
+                    PushButton(
+                        "code:open".into(),
+                        "Open in Editor".into(),
+                        ButtonKind::Normal,
+                        true,
+                        move || open(&code),
+                    );
                 },
             );
             let lines = Rc::clone(&snippet);
-            Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
-                for line in lines.code.lines() {
-                    let shown = if line.is_empty() { " " } else { line };
-                    Text(shown.to_owned(), Modifier::empty(), code(code_color(line, is_asm), base - 1.0));
-                }
-            });
+            Column(
+                Modifier::empty().fill_max_width(),
+                ColumnSpec::default(),
+                move || {
+                    for line in lines.code.lines() {
+                        let shown = if line.is_empty() { " " } else { line };
+                        Text(
+                            shown.to_owned(),
+                            Modifier::empty(),
+                            code(code_color(line, is_asm), base - 1.0),
+                        );
+                    }
+                },
+            );
         },
     );
 }
 
-fn table(block: Rc<Block>, base: f32) {
+fn table(blocks: Rc<[Block]>, index: usize, base: f32) {
     let p = palette();
     Column(
         Modifier::empty()
@@ -564,7 +743,7 @@ fn table(block: Rc<Block>, base: f32) {
             .border(1.0, p.separator, RoundedCornerShape::uniform(radius::ROW)),
         ColumnSpec::default(),
         move || {
-            let Block::Table { headers, rows } = &*block else {
+            let Block::Table { headers, rows } = &blocks[index] else {
                 return;
             };
             table_row(headers, strong(p.label, base - 1.0));
@@ -579,7 +758,9 @@ fn table(block: Rc<Block>, base: f32) {
 fn table_row(cells: &[String], style: TextStyle) {
     let cells = cells.to_vec();
     Row(
-        Modifier::empty().fill_max_width().padding_symmetric(space::M, 6.0),
+        Modifier::empty()
+            .fill_max_width()
+            .padding_symmetric(space::M, 6.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
             for cell in &cells {

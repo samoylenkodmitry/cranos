@@ -35,7 +35,6 @@ const TRIES: u64 = 3;
 
 type Work = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-static RULES: SpinMutex<Rules> = SpinMutex::new(Rules::unknown());
 struct Running {
     /// The number of its store.
     number: u64,
@@ -44,6 +43,7 @@ struct Running {
     work: Work,
 }
 
+static RULES: SpinMutex<Rules> = SpinMutex::new(Rules::unknown());
 static WORK: SpinMutex<Option<Running>> = SpinMutex::new(None);
 /// The number of the store and the end of the zeros in it.
 static WIPED: SpinMutex<(u64, u64)> = SpinMutex::new((u64::MAX, 0));

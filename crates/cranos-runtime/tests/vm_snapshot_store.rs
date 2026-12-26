@@ -3760,6 +3760,28 @@ fn index_writes(begin: fn()) -> Vec<usize> {
     found
 }
 
+/// The disk refuses the zeros, or the person does not wait for them. The restart comes in both cases.
+#[test]
+fn a_restart_does_not_need_the_zeros() {
+    for clicks in [false, true] {
+        let _lock = boot();
+        save("mine", 9).unwrap();
+        assert!(delete_slot("mine"));
+        while save::holds(true) != [Hold::OldMemory] {
+            pass();
+        }
+        let writes = disk().writes;
+        if clicks {
+            save::abandon();
+            assert!(save::holds(true).is_empty(), "the click does not end the wait");
+        } else {
+            disk().failing_write = writes;
+        }
+        assert!(passes_until_the_restart().is_some(), "the restart waits for ever");
+        assert!(!clicks || disk().writes == writes);
+    }
+}
+
 /// Such a work has the turn for the index while it waits. A removal comes at that moment.
 #[test]
 fn a_removal_ends_during_each_write_of_the_index() {

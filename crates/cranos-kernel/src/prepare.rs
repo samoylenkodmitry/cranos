@@ -120,8 +120,7 @@ pub fn is_running() -> bool {
 pub fn abandon() {
     let job = JOB.lock().take();
     if let Some(mut job) = job {
-        crate::tools::close_guest(job.instance, true);
-        job.phase = Phase::Writes { until_ns: u64::MAX };
+        stop(&mut job);
         *JOB.lock() = Some(job);
     }
 }
@@ -526,15 +525,24 @@ fn refuse(job: &mut Job) {
 
 /// Ends the guest. A program with a home first writes its files.
 fn end(job: &mut Job) {
-    if core::mem::take(&mut job.still) {
-        crate::svm_smp::set_still(job.surface, false);
-    }
+    wake(job);
     if !job.entry.has_persistent_home() || !live_window::end_hidden(job.surface) {
-        crate::tools::close_guest(job.instance, true);
-        job.phase = Phase::Writes { until_ns: u64::MAX };
+        stop(job);
         return;
     }
     job.phase = Phase::Ends { until_ns: now_nanos() + END_NS };
+}
+
+fn wake(job: &mut Job) {
+    if core::mem::take(&mut job.still) {
+        crate::svm_smp::set_still(job.surface, false);
+    }
+}
+
+fn stop(job: &mut Job) {
+    wake(job);
+    crate::tools::close_guest(job.instance, true);
+    job.phase = Phase::Writes { until_ns: u64::MAX };
 }
 
 fn finish(job: &Job, now: u64) {

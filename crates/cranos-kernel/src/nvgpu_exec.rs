@@ -947,6 +947,8 @@ struct NativeComputeState {
     next_rm_handle: u32,
     turing_3d_obj: Option<u32>,
     compute_ch: GpChannel,
+    // Keep the arena pinned if the session disappears between submit and poll.
+    model_fence: Option<(u32, u64)>,
     copy_ch: GpChannel,
     // Reusable single-kernel QMD + cbuf0 slot in coherent sysmem (1 KiB).
     scratch_qmd_va: u64,
@@ -1574,6 +1576,12 @@ impl ComputeState {
     /// Advances non-blocking reclamation of model VRAM and sysmem allocations.
     /// When `keep_weights_window` is `true`, preserves any already-mapped weights `ReadWindow`.
     pub fn step_reset_model_arena(&mut self, keep_weights_window: bool) -> Result<bool, String> {
+        if let ComputeBackend::Native(n) = &self.backend
+            && let Some((target, deadline)) = n.model_fence
+            && !self.poll_compute_sem(target, deadline, "model_reclaim")?
+        {
+            return Ok(false);
+        }
         match &mut self.backend {
             ComputeBackend::Native(n) => {
                 if n.mmu.model_vram_mark != 0 {
@@ -1587,10 +1595,9 @@ impl ComputeState {
 
     pub fn reset_model_arena(&mut self) {
         match &mut self.backend {
-            ComputeBackend::Native(n) => {
-                if n.mmu.model_vram_mark != 0 {
-                    n.mmu.vram_cur = n.mmu.model_vram_mark;
-                }
+            ComputeBackend::Native(_) => {
+                // A later upload retries this step before allocating any model memory.
+                let _ = self.step_reset_model_arena(false);
             }
             ComputeBackend::Shared(s) => s.reset_model_arena(),
         }
@@ -2204,6 +2211,42 @@ impl ComputeState {
                 let _ = s.submit_qmd_chain_async(first_qmd_va)?;
                 Ok(())
             }
+        }
+    }
+
+    /// The caller has already patched the final QMD with this target.
+    pub fn submit_model_chain(
+        &mut self,
+        first_qmd_va: u64,
+        target: u32,
+        deadline: u64,
+        label: &str,
+    ) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                n.model_fence = Some((target, deadline));
+                self.submit_qmd_chain_async(first_qmd_va)
+            }
+            ComputeBackend::Shared(s) => s.submit_qmd_chain_checked(first_qmd_va, target, label),
+        }
+    }
+
+    pub fn poll_compute_sem(&mut self, target: u32, deadline: u64, label: &str) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                fence(Ordering::Acquire);
+                let cur = unsafe { read_volatile(n.compute_ch.sem_sys_pa as *const u32) };
+                if cur.wrapping_sub(target) >= 0x8000_0000 {
+                    if cpu::now_nanos() < deadline {
+                        return Ok(false);
+                    }
+                    // Recheck and use the native timeout diagnostics with no further wait budget.
+                    n.compute_ch.wait_sem(n.bar0, target, 0, label)?;
+                }
+                n.model_fence = None;
+                Ok(true)
+            }
+            ComputeBackend::Shared(s) => s.poll_compute_sem(target, deadline, label),
         }
     }
 
@@ -2935,6 +2978,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 next_rm_handle: nh,
                 turing_3d_obj: None,
                 compute_ch,
+                model_fence: None,
                 copy_ch,
                 scratch_qmd_va,
                 scratch_qmd_pa,

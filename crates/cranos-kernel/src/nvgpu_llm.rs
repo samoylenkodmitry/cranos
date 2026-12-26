@@ -12,9 +12,13 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_llm::{Model, ParallelRunner};
+use core::task::Poll;
+use cranos_llm::Model;
+
+mod forward;
+pub use forward::Output;
 
 use crate::cpu;
 use crate::kprintln;
@@ -100,13 +104,13 @@ struct NvGpuLlm {
     tail_with_logits: bool,
     down_release_armed: bool,
     patch_copies: Vec<(u64, u64, usize)>,
+    forward: forward::Forward,
     // Output buffers.
     logits_va: u64,
     argmax_sys: GpuSysBuf,
 }
 
 static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
-static LAST_DENSE_YIELD_NS: AtomicU64 = AtomicU64::new(0);
 static mut ACTIVE_LLM: Option<NvGpuLlm> = None;
 
 pub fn is_active() -> bool {
@@ -148,7 +152,7 @@ pub fn unload_active() {
 }
 
 /// Detaches any active GPU model handle without issuing blocking shared-card RPCs.
-/// Native GSP rewinds its VRAM watermark immediately; shared-card teardown is handed to
+/// Native GSP defers reuse until its last fence completes. Shared-card teardown uses
 /// asynchronous `mem::begin_release_model_arena` (`CardClose`).
 pub fn detach_active_for_async_unload() {
     crate::nvgpu_qwen4::detach_active_for_async_unload();
@@ -162,7 +166,7 @@ pub fn detach_active_for_async_unload() {
                 }
                 Ok(())
             });
-            kprintln!("[nvgpu-llm] unloaded native GPU model weights and reclaimed VRAM");
+            kprintln!("[nvgpu-llm] detached native GPU model weights");
         } else {
             kprintln!("[nvgpu-llm] detached shared GPU model weights for async teardown");
         }
@@ -1187,6 +1191,7 @@ impl DenseUploadJob {
             tail_with_logits: true,
             down_release_armed: false,
             patch_copies: Vec::with_capacity(n_layers * 2 + 4),
+            forward: forward::Forward::default(),
             logits_va: self.logits_va,
             argmax_sys,
         })
@@ -1265,40 +1270,15 @@ impl SqrtApprox for f32 {
     }
 }
 
-/// Runs one forward token at `pos` on the bare-metal RTX 2070 via a single chained QMD submit.
-///
-/// - When `compute_logits == false`: stops right after the final transformer layer (`ffn_down`).
-/// - When `compute_logits == true` and `out_logits` is `None`: returns `Some(argmax_token)` with
-///   zero 510 KiB logits DMA readback.
-/// - When `compute_logits == true` and `out_logits` is `Some(buf)`: also DMAs full `f32` logits
-///   into `buf` for temperature / top-p / repeat-penalty sampling.
-pub fn forward_token(
-    model: &Model<'_>,
-    token: u32,
-    pos: usize,
-    compute_logits: bool,
-    out_logits: Option<&mut [f32]>,
-    runner: &dyn ParallelRunner,
-) -> Result<Option<u32>, String> {
-    forward_token_inner(model, token, pos, compute_logits, out_logits, runner, true)
-}
-
-fn forward_token_inner(
-    model: &Model<'_>,
-    token: u32,
-    pos: usize,
-    compute_logits: bool,
-    out_logits: Option<&mut [f32]>,
-    runner: &dyn ParallelRunner,
-    yield_if_due: bool,
-) -> Result<Option<u32>, String> {
-    if crate::nvgpu_qwen4::is_active()
-        && let Some(q4) = model.qwen4exp()
-    {
-        return crate::nvgpu_qwen4::forward_token(q4, token, pos, compute_logits, out_logits, runner);
-    }
+/// Submit a dense token. The session keeps the prompt cursor and KV position
+/// unchanged until the desktop observes the fence in a later pass.
+pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String> {
+    let compute_logits = output != Output::Skip;
     let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() }
         .ok_or_else(|| String::from("GPU LLM not loaded"))?;
+    if llm.forward.pending() {
+        return Err(String::from("dense GPU token already in flight"));
+    }
     if pos >= llm.max_seq_len {
         return Err(String::from("GPU KV cache context limit reached"));
     }
@@ -1317,7 +1297,7 @@ fn forward_token_inner(
     }
 
     let t0 = cpu::now_nanos();
-    let res = nvgpu_exec::with_compute(|st| {
+    nvgpu_exec::with_compute(|st| {
         let (sem_va, target) = st.next_compute_sem();
         let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
         let argmax_off = llm.argmax_slot * SLOT_STRIDE;
@@ -1376,95 +1356,43 @@ fn forward_token_inner(
         st.dma_copy_batch_sync(&llm.patch_copies)?;
         llm.tail_with_logits = patch_plan.next_tail_with_logits;
         llm.down_release_armed = patch_plan.next_down_release_armed;
-        st.submit_qmd_chain_sync(llm.graph_vram_va, target, 4000, "llm_token")?;
-
-        if !compute_logits {
-            return Ok(None);
-        }
-
-        let greedy = llm.argmax_sys.read_u32(0)?;
-        if let Some(dst) = out_logits {
-            let n = dst.len().min(llm.vocab_size);
-            let dst_bytes =
-                unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 4) };
-            st.download_bytes_from_vram(llm.logits_va, dst_bytes)?;
-        }
-        Ok(Some(greedy))
-    });
-    let now = cpu::now_nanos();
-    crate::vram_arbiter::record_inference_chunk(1, now.saturating_sub(t0) / 1_000);
-    if yield_if_due {
-        let deadline_ns = crate::vram_arbiter::chunk_deadline_us().saturating_mul(1_000);
-        let last_yield = LAST_DENSE_YIELD_NS.load(Ordering::Relaxed);
-        if now.saturating_sub(last_yield) >= deadline_ns {
-            LAST_DENSE_YIELD_NS.store(now, Ordering::Relaxed);
-            crate::vram_arbiter::cooperative_chunk_yield(nvgpu_exec::is_shared_compute_ready());
-        }
-    }
-    res
+        llm.forward.submit(target, t0, cpu::now_nanos(), output, |deadline| {
+            st.submit_model_chain(llm.graph_vram_va, target, deadline, "llm_token")
+        })
+    })
 }
 
-/// Prefills `tokens` starting at `pos0` in frame-deadline-bounded chunks on either the active
-/// Qwen4-MoE or dense Q8_0 GPU engine, yielding back to Core 0 at every chunk boundary for input,
-/// thermal sampling, and early cancellation or thermal pause.
-#[allow(dead_code)]
-pub fn forward_prefill_chunked(
-    model: &Model<'_>,
-    tokens: &[u32],
-    pos0: usize,
-    compute_last_logits: bool,
-    mut out_logits: Option<&mut [f32]>,
-    runner: &dyn ParallelRunner,
-) -> Result<(usize, Option<u32>), String> {
-    if crate::nvgpu_qwen4::is_active()
-        && let Some(q4) = model.qwen4exp()
-    {
-        let mut greedy = [0u32; 8];
-        let done = crate::nvgpu_qwen4::forward_prefill_chunked(
-            q4,
-            tokens,
-            pos0,
-            compute_last_logits,
-            tokens.len(),
-            out_logits,
-            &mut greedy,
-            runner,
-        )?;
-        let tok = (done == tokens.len() && compute_last_logits).then_some(greedy[0]);
-        return Ok((done, tok));
-    }
+pub fn token_pending() -> bool {
+    unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_ref() }.is_some_and(|llm| llm.forward.pending())
+}
 
-    let mut off = 0usize;
-    let mut last_greedy = None;
-    while off < tokens.len() {
-        let rem = tokens.len() - off;
-        let plan = crate::vram_arbiter::plan_inference_chunk(rem.min(8));
-        let chunk_len = plan.chunk_tokens.clamp(1, rem.min(8));
-        for step in 0..chunk_len {
-            let idx = off + step;
-            let is_final = idx + 1 == tokens.len();
-            let need_logits = is_final && compute_last_logits;
-            let dst = if need_logits { out_logits.take() } else { None };
-            last_greedy = forward_token_inner(
-                model,
-                tokens[idx],
-                pos0 + idx,
-                need_logits,
-                dst,
-                runner,
-                false,
-            )?;
-        }
-        off += chunk_len;
-        if off < tokens.len() || plan.yield_after_chunk {
-            LAST_DENSE_YIELD_NS.store(cpu::now_nanos(), Ordering::Relaxed);
-            crate::vram_arbiter::cooperative_chunk_yield(nvgpu_exec::is_shared_compute_ready());
-        }
-        if off < tokens.len()
-            && (crate::input::live_cancel_requested() || crate::power::is_gpu_cooling())
-        {
-            break;
-        }
+pub fn cancel_token() {
+    if let Some(llm) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() } {
+        llm.forward.cancel();
     }
-    Ok((off, last_greedy))
+}
+
+/// Poll one fence per pass. Only a completed sampling step reads back full logits.
+pub fn poll_token(logits: &mut [f32]) -> Result<Poll<Option<u32>>, String> {
+    let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() }
+        .filter(|llm| llm.forward.pending())
+        .ok_or_else(|| String::from("no dense GPU token in flight"))?;
+    let done = llm.forward.poll(
+        |target, deadline| nvgpu_exec::with_compute(|st| st.poll_compute_sem(target, deadline, "llm_token")),
+        |output| {
+            let greedy = llm.argmax_sys.read_u32(0)?;
+            if output == Output::Logits {
+                let n = logits.len().min(llm.vocab_size);
+                // SAFETY: the destination covers exactly n initialized f32 values.
+                let dst = unsafe { core::slice::from_raw_parts_mut(logits.as_mut_ptr().cast(), n * 4) };
+                nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(llm.logits_va, dst))?;
+            }
+            Ok::<_, String>(greedy)
+        },
+    )?;
+    let Poll::Ready((start, greedy)) = done else {
+        return Ok(Poll::Pending);
+    };
+    crate::vram_arbiter::record_inference_chunk(1, cpu::now_nanos().saturating_sub(start) / 1_000);
+    Ok(Poll::Ready(greedy))
 }

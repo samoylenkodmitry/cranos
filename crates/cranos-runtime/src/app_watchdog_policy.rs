@@ -358,15 +358,16 @@ impl WatchdogPolicyConfig {
         Ok(())
     }
 
-    /// Compute the IEEE CRC-32 checksum of the encoded `CRNWAT01` payload.
+    /// Compute the IEEE CRC-32 checksum of the encoded `CRNWAT01` payload with zero heap
+    /// allocations using a fixed 42-byte stack buffer.
+    #[inline]
     pub fn crc32(&self) -> Result<u32, WatchdogCodecError> {
-        let encoded = encode_policy(self)?;
-        let tail = encoded.len().saturating_sub(4);
+        let encoded = encode_policy_array(self)?;
         Ok(u32::from_le_bytes([
-            encoded[tail],
-            encoded[tail + 1],
-            encoded[tail + 2],
-            encoded[tail + 3],
+            encoded[ENCODED_POLICY_LEN - 4],
+            encoded[ENCODED_POLICY_LEN - 3],
+            encoded[ENCODED_POLICY_LEN - 2],
+            encoded[ENCODED_POLICY_LEN - 1],
         ]))
     }
 }
@@ -487,6 +488,7 @@ pub struct WatchedAppSummary {
 pub struct AppWatchdogEngine {
     config: WatchdogPolicyConfig,
     on_battery: bool,
+    occupied_mask: u64,
     subjects: [Option<WatchedAppEntry>; MAX_WATCHED_APPS],
     stats: WatchdogStats,
 }
@@ -507,6 +509,7 @@ impl AppWatchdogEngine {
         Ok(Self {
             config,
             on_battery: false,
+            occupied_mask: 0,
             subjects: [None; MAX_WATCHED_APPS],
             stats: WatchdogStats {
                 tracked_apps: 0,
@@ -553,29 +556,37 @@ impl AppWatchdogEngine {
         if reg.app_id.0 == 0 {
             return Err(WatchdogError::InvalidAppId);
         }
-        let mut free_slot = None;
-        for (idx, slot) in self.subjects.iter().enumerate() {
-            match slot {
-                Some(entry) if entry.app_id == reg.app_id => {
-                    return Err(WatchdogError::DuplicateAppId);
-                }
-                None if free_slot.is_none() => free_slot = Some(idx),
-                _ => {}
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.subjects[idx]
+                && entry.app_id == reg.app_id
+            {
+                return Err(WatchdogError::DuplicateAppId);
             }
         }
-        let slot_idx = free_slot.ok_or(WatchdogError::SubjectTableFull)?;
+        if self.occupied_mask == u64::MAX {
+            return Err(WatchdogError::SubjectTableFull);
+        }
+        let slot_idx = (!self.occupied_mask).trailing_zeros() as usize;
         self.subjects[slot_idx] = Some(WatchedAppEntry::new(reg));
+        self.occupied_mask |= 1u64 << slot_idx;
         self.stats.tracked_apps += 1;
         Ok(())
     }
 
     /// Remove a tracked app or container from the table. Returns `true` if removed.
     pub fn unregister_app(&mut self, app_id: AppId) -> bool {
-        for slot in &mut self.subjects {
-            if let Some(entry) = *slot
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.subjects[idx]
                 && entry.app_id == app_id
             {
-                *slot = None;
+                self.subjects[idx] = None;
+                self.occupied_mask &= !(1u64 << idx);
                 self.stats.tracked_apps = self.stats.tracked_apps.saturating_sub(1);
                 return true;
             }
@@ -596,8 +607,13 @@ impl AppWatchdogEngine {
 
     /// Inspect summary state for a tracked subject.
     pub fn app_summary(&self, app_id: AppId) -> Option<WatchedAppSummary> {
-        for entry in self.subjects.iter().flatten() {
-            if entry.app_id == app_id {
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.subjects[idx]
+                && entry.app_id == app_id
+            {
                 return Some(WatchedAppSummary {
                     app_id: entry.app_id,
                     kind: entry.kind,
@@ -620,16 +636,14 @@ impl AppWatchdogEngine {
         if app_id.0 == 0 {
             return Err(WatchdogError::InvalidAppId);
         }
-        let target_idx = self
-            .subjects
-            .iter()
-            .position(|slot| slot.is_some_and(|e| e.app_id == app_id))
-            .ok_or(WatchdogError::UnknownApp)?;
+        let target_idx = self.find_entry_idx(app_id)?;
 
         // Demote any other previously focused foreground app to background.
-        for (idx, slot) in self.subjects.iter_mut().enumerate() {
-            if idx != target_idx
-                && let Some(entry) = slot
+        let mut mask = self.occupied_mask & !(1u64 << target_idx);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.subjects[idx].as_mut()
                 && entry.kind == AppSubjectKind::ForegroundFocusedApp
             {
                 entry.kind = AppSubjectKind::BackgroundUserApp;
@@ -882,13 +896,25 @@ impl AppWatchdogEngine {
         }
     }
 
-    fn find_entry_mut(&mut self, app_id: AppId) -> Result<&mut WatchedAppEntry, WatchdogError> {
-        for entry in self.subjects.iter_mut().flatten() {
-            if entry.app_id == app_id {
-                return Ok(entry);
+    #[inline]
+    fn find_entry_idx(&self, app_id: AppId) -> Result<usize, WatchdogError> {
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.subjects[idx]
+                && entry.app_id == app_id
+            {
+                return Ok(idx);
             }
         }
         Err(WatchdogError::UnknownApp)
+    }
+
+    #[inline]
+    fn find_entry_mut(&mut self, app_id: AppId) -> Result<&mut WatchedAppEntry, WatchdogError> {
+        let idx = self.find_entry_idx(app_id)?;
+        Ok(self.subjects[idx].as_mut().expect("occupied slot present"))
     }
 }
 
@@ -911,16 +937,21 @@ pub enum WatchdogCodecError {
     InvalidPolicyConfig,
 }
 
-const ENCODED_POLICY_LEN: usize = 8 + 2 + 1 + 2 + 1 + 4 + 4 + 2 + 4 + 2 + 8 + 4;
+/// Exact encoded byte length of a serialized `CRNWAT01` policy record (`42` bytes).
+pub const ENCODED_POLICY_LEN: usize = 8 + 2 + 1 + 2 + 1 + 4 + 4 + 2 + 4 + 2 + 8 + 4;
 
-/// Encode `WatchdogPolicyConfig` into deterministic CRC32-authenticated `CRNWAT01` bytes.
-pub fn encode_policy(config: &WatchdogPolicyConfig) -> Result<Vec<u8>, WatchdogCodecError> {
+/// Encode `WatchdogPolicyConfig` into a stack `[u8; ENCODED_POLICY_LEN]` frame with zero heap
+/// allocations.
+#[inline]
+pub fn encode_policy_array(
+    config: &WatchdogPolicyConfig,
+) -> Result<[u8; ENCODED_POLICY_LEN], WatchdogCodecError> {
     if config.validate().is_err() {
         return Err(WatchdogCodecError::InvalidPolicyConfig);
     }
-    let mut out = Vec::with_capacity(ENCODED_POLICY_LEN);
-    out.extend_from_slice(&APP_WATCHDOG_MAGIC);
-    out.extend_from_slice(&APP_WATCHDOG_VERSION.to_le_bytes());
+    let mut out = [0u8; ENCODED_POLICY_LEN];
+    out[0..8].copy_from_slice(&APP_WATCHDOG_MAGIC);
+    out[8..10].copy_from_slice(&APP_WATCHDOG_VERSION.to_le_bytes());
 
     let mut flags = 0u8;
     if config.app_nap_enabled {
@@ -929,20 +960,38 @@ pub fn encode_policy(config: &WatchdogPolicyConfig) -> Result<Vec<u8>, WatchdogC
     if config.battery_strict_mode {
         flags |= 1 << 1;
     }
-    out.push(flags);
+    out[10] = flags;
+    out[11..13].copy_from_slice(&config.bg_cpu_threshold_permille.to_le_bytes());
+    out[13] = config.runaway_dwell_samples;
+    out[14..18].copy_from_slice(&config.hang_threshold_ms.to_le_bytes());
+    out[18..22].copy_from_slice(&config.leak_slope_kib_per_sample.to_le_bytes());
+    out[22..24].copy_from_slice(&config.bg_throttle_cap_permille.to_le_bytes());
+    out[24..28].copy_from_slice(&config.disk_thrash_iops.to_le_bytes());
+    out[28..30].copy_from_slice(&config.energy_drain_threshold.to_le_bytes());
+    out[30..38].copy_from_slice(&config.ephemeral_hard_rss_kib.to_le_bytes());
 
-    out.extend_from_slice(&config.bg_cpu_threshold_permille.to_le_bytes());
-    out.push(config.runaway_dwell_samples);
-    out.extend_from_slice(&config.hang_threshold_ms.to_le_bytes());
-    out.extend_from_slice(&config.leak_slope_kib_per_sample.to_le_bytes());
-    out.extend_from_slice(&config.bg_throttle_cap_permille.to_le_bytes());
-    out.extend_from_slice(&config.disk_thrash_iops.to_le_bytes());
-    out.extend_from_slice(&config.energy_drain_threshold.to_le_bytes());
-    out.extend_from_slice(&config.ephemeral_hard_rss_kib.to_le_bytes());
-
-    let crc = crc32_ieee(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
+    let crc = crc32_ieee(&out[..38]);
+    out[38..42].copy_from_slice(&crc.to_le_bytes());
     Ok(out)
+}
+
+/// Encode `WatchdogPolicyConfig` directly into `out` with zero heap allocations once `out` has
+/// `ENCODED_POLICY_LEN` capacity.
+#[inline]
+pub fn encode_policy_into(
+    config: &WatchdogPolicyConfig,
+    out: &mut Vec<u8>,
+) -> Result<(), WatchdogCodecError> {
+    let bytes = encode_policy_array(config)?;
+    out.clear();
+    out.reserve(ENCODED_POLICY_LEN);
+    out.extend_from_slice(&bytes);
+    Ok(())
+}
+
+/// Encode `WatchdogPolicyConfig` into deterministic CRC32-authenticated `CRNWAT01` bytes.
+pub fn encode_policy(config: &WatchdogPolicyConfig) -> Result<Vec<u8>, WatchdogCodecError> {
+    encode_policy_array(config).map(|arr| arr.to_vec())
 }
 
 /// Strictly decode and verify a `CRNWAT01` binary policy payload.

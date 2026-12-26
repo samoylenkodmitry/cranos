@@ -405,9 +405,11 @@ impl MediaCodecPolicy {
         Ok(())
     }
 
-    /// Encodes the policy into a deterministic CRC32-authenticated `CRNMCD01` record.
-    pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
-        let mut buf = [0u8; ENCODED_POLICY_BYTES];
+    /// Encodes the policy into a deterministic CRC32-authenticated `CRNMCD01` record into `out`
+    /// with zero heap allocations.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut [u8; ENCODED_POLICY_BYTES]) {
+        buf.fill(0);
         buf[0..8].copy_from_slice(&MEDIA_CODEC_MAGIC);
         buf[8..10].copy_from_slice(&MEDIA_CODEC_VERSION.to_le_bytes());
         buf[10..12].copy_from_slice(&self.vr_reserved_mpps.to_le_bytes());
@@ -424,6 +426,13 @@ impl MediaCodecPolicy {
         // bytes 15..20 reserved zero
         let crc = crc32_ieee(&buf[0..20]);
         buf[20..24].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes the policy into a deterministic CRC32-authenticated `CRNMCD01` record.
+    #[inline]
+    pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
+        let mut buf = [0u8; ENCODED_POLICY_BYTES];
+        self.encode_into(&mut buf);
         buf
     }
 
@@ -590,6 +599,7 @@ pub struct MediaArbiterTelemetry {
 pub struct MediaCodecArbiter {
     profile: MediaSiliconProfile,
     policy: MediaCodecPolicy,
+    occupied_mask: u32,
     sessions: [Option<CodecSessionGrant>; MAX_CODEC_SESSIONS],
     hardware_admissions: u64,
     software_fallbacks: u64,
@@ -608,6 +618,7 @@ impl MediaCodecArbiter {
         Ok(Self {
             profile,
             policy,
+            occupied_mask: 0,
             sessions: [None; MAX_CODEC_SESSIONS],
             hardware_admissions: 0,
             software_fallbacks: 0,
@@ -710,17 +721,32 @@ impl MediaCodecArbiter {
         }
 
         // Per-container session quota prevents a runaway browser container from exhausting NVDEC/NVENC.
-        if req.class != MediaWorkloadClass::CranVrLiveStream {
-            let container_count = self
-                .sessions
-                .iter()
-                .flatten()
-                .filter(|s| s.container_id == req.container_id)
-                .count();
-            if container_count >= usize::from(self.policy.max_sessions_per_container) {
-                self.quota_rejections = self.quota_rejections.saturating_add(1);
-                return Err(MediaArbiterError::ContainerSessionQuotaExceeded);
+        let mut container_count = 0usize;
+        let mut cur_sessions = 0u8;
+        let mut cur_mpps = 0u32;
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(grant) = self.sessions[idx] else {
+                continue;
+            };
+            if grant.session_id == req.session_id {
+                return Err(MediaArbiterError::DuplicateSession);
             }
+            if grant.container_id == req.container_id {
+                container_count += 1;
+            }
+            if grant.direction == req.direction {
+                cur_sessions = cur_sessions.saturating_add(1);
+                cur_mpps = cur_mpps.saturating_add(grant.reserved_mpps);
+            }
+        }
+        if req.class != MediaWorkloadClass::CranVrLiveStream
+            && container_count >= usize::from(self.policy.max_sessions_per_container)
+        {
+            self.quota_rejections = self.quota_rejections.saturating_add(1);
+            return Err(MediaArbiterError::ContainerSessionQuotaExceeded);
         }
 
         let (max_sessions, max_mpps) = self.direction_limits(req.direction);
@@ -748,7 +774,6 @@ impl MediaCodecArbiter {
             );
         }
 
-        let (cur_sessions, cur_mpps) = self.direction_usage(req.direction);
         let need_slot = cur_sessions >= max_sessions;
         let need_mpps = cur_mpps
             .saturating_add(req_mpps)
@@ -756,20 +781,29 @@ impl MediaCodecArbiter {
 
         let mut action_count = 0usize;
         if need_slot || need_mpps > 0 {
-            if !self.can_reclaim_for(req.direction, req.class, need_slot, need_mpps) {
+            let Some(rank_mask) =
+                self.reclaimable_rank_mask(req.direction, req.class, need_slot, need_mpps)
+            else {
                 return self.fallback_or_err(
                     FallbackReason::HardwareCapacitySaturated,
                     req.direction,
                     req_mpps,
                 );
-            }
-            action_count =
-                self.reclaim_for(req.direction, req.class, need_slot, need_mpps, out_actions);
+            };
+            action_count = self.reclaim_for(
+                req.direction,
+                req.class,
+                rank_mask,
+                need_slot,
+                need_mpps,
+                out_actions,
+            );
         }
 
-        let Some(slot_idx) = self.sessions.iter().position(Option::is_none) else {
+        if self.occupied_mask == u32::MAX {
             return Err(MediaArbiterError::SessionTableFull);
-        };
+        }
+        let slot_idx = (!self.occupied_mask).trailing_zeros() as usize;
         let min_fps = if req.class == MediaWorkloadClass::CranVrLiveStream {
             req.fps
         } else {
@@ -788,6 +822,7 @@ impl MediaCodecArbiter {
             reserved_mpps: req_mpps,
         };
         self.sessions[slot_idx] = Some(grant);
+        self.occupied_mask |= 1u32 << slot_idx;
         self.hardware_admissions = self.hardware_admissions.saturating_add(1);
 
         Ok(SessionDecision::AdmittedHardware {
@@ -797,11 +832,13 @@ impl MediaCodecArbiter {
     }
 
     /// Releases an active hardware media session cleanly.
+    #[inline]
     pub fn release_session(&mut self, session_id: CodecSessionId) -> Result<(), MediaArbiterError> {
         let Some(idx) = self.find_session_idx(session_id) else {
             return Err(MediaArbiterError::UnknownSession);
         };
         self.sessions[idx] = None;
+        self.occupied_mask &= !(1u32 << idx);
         Ok(())
     }
 
@@ -813,15 +850,21 @@ impl MediaCodecArbiter {
             return 0;
         }
         let mut count = 0usize;
-        for slot in &mut self.sessions {
-            let Some(grant) = *slot else { continue };
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(grant) = self.sessions[idx] else {
+                continue;
+            };
             if grant.direction != EngineDirection::Encode
                 || grant.class == MediaWorkloadClass::CranVrLiveStream
             {
                 continue;
             }
             if grant.class == MediaWorkloadClass::BackgroundTranscode {
-                *slot = None;
+                self.sessions[idx] = None;
+                self.occupied_mask &= !(1u32 << idx);
                 self.preemptions = self.preemptions.saturating_add(1);
                 if count < out_actions.len() {
                     out_actions[count] = RebalanceAction::PreemptSession {
@@ -839,7 +882,7 @@ impl MediaCodecArbiter {
                 let freed = grant.reserved_mpps.saturating_sub(new_mpps);
                 if freed > 0 {
                     let prev_fps = grant.active_fps;
-                    if let Some(g) = slot.as_mut() {
+                    if let Some(g) = self.sessions[idx].as_mut() {
                         g.active_fps = g.min_fps;
                         g.reserved_mpps = new_mpps;
                     }
@@ -903,11 +946,17 @@ impl MediaCodecArbiter {
         }
     }
 
+    #[inline]
     fn direction_usage(&self, dir: EngineDirection) -> (u8, u32) {
         let mut sessions = 0u8;
         let mut mpps = 0u32;
-        for grant in self.sessions.iter().flatten() {
-            if grant.direction == dir {
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(grant) = self.sessions[idx]
+                && grant.direction == dir
+            {
                 sessions = sessions.saturating_add(1);
                 mpps = mpps.saturating_add(grant.reserved_mpps);
             }
@@ -915,41 +964,64 @@ impl MediaCodecArbiter {
         (sessions, mpps)
     }
 
+    #[inline]
     fn find_session_idx(&self, session_id: CodecSessionId) -> Option<usize> {
-        self.sessions
-            .iter()
-            .position(|slot| matches!(slot, Some(g) if g.session_id == session_id))
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(grant) = self.sessions[idx]
+                && grant.session_id == session_id
+            {
+                return Some(idx);
+            }
+        }
+        None
     }
 
-    fn can_reclaim_for(
+    fn reclaimable_rank_mask(
         &self,
         dir: EngineDirection,
         requester: MediaWorkloadClass,
         need_slot: bool,
         need_mpps: u32,
-    ) -> bool {
+    ) -> Option<u8> {
         let req_rank = requester.priority_rank();
         let mut reclaimable_slots = 0u8;
         let mut reclaimable_mpps = 0u32;
+        let mut rank_mask = 0u8;
 
-        for grant in self.sessions.iter().flatten() {
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(grant) = self.sessions[idx] else {
+                continue;
+            };
+            let r = grant.class.priority_rank();
             if grant.direction != dir
                 || grant.class == MediaWorkloadClass::CranVrLiveStream
-                || grant.class.priority_rank() >= req_rank
+                || r >= req_rank
             {
                 continue;
             }
+            rank_mask |= 1u8 << r;
             reclaimable_slots = reclaimable_slots.saturating_add(1);
             reclaimable_mpps = reclaimable_mpps.saturating_add(grant.reserved_mpps);
         }
 
-        (!need_slot || reclaimable_slots >= 1) && reclaimable_mpps >= need_mpps
+        if (!need_slot || reclaimable_slots >= 1) && reclaimable_mpps >= need_mpps {
+            Some(rank_mask)
+        } else {
+            None
+        }
     }
 
     fn reclaim_for(
         &mut self,
         dir: EngineDirection,
         requester: MediaWorkloadClass,
+        mut rank_mask: u8,
         mut need_slot: bool,
         mut need_mpps: u32,
         out_actions: &mut [RebalanceAction],
@@ -957,21 +1029,22 @@ impl MediaCodecArbiter {
         let req_rank = requester.priority_rank();
         let mut action_count = 0usize;
 
-        // Walk strictly lowest-priority-first (rank 0 -> req_rank - 1).
-        // Within each priority rank: try gentle FPS throttling first if no session slot is needed,
-        // otherwise preempt cleanly to free both session slot and full pixel-rate.
-        for rank in 0..req_rank {
-            if !need_slot && need_mpps == 0 {
+        while rank_mask != 0 && (need_slot || need_mpps > 0) {
+            let rank = rank_mask.trailing_zeros() as u8;
+            rank_mask &= rank_mask - 1;
+            if rank >= req_rank {
                 break;
             }
 
             // Pass A: gentle FPS throttling down to min_fps when only MP/s is needed.
             if !need_slot && need_mpps > 0 {
-                for slot in &mut self.sessions {
-                    if need_mpps == 0 {
-                        break;
-                    }
-                    let Some(grant) = *slot else { continue };
+                let mut m = self.occupied_mask;
+                while m != 0 && need_mpps > 0 {
+                    let idx = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let Some(grant) = self.sessions[idx] else {
+                        continue;
+                    };
                     if grant.direction != dir
                         || grant.class == MediaWorkloadClass::CranVrLiveStream
                         || grant.class.priority_rank() != rank
@@ -987,7 +1060,7 @@ impl MediaCodecArbiter {
                         continue;
                     }
                     let prev_fps = grant.active_fps;
-                    if let Some(g) = slot.as_mut() {
+                    if let Some(g) = self.sessions[idx].as_mut() {
                         g.active_fps = g.min_fps;
                         g.reserved_mpps = min_mpps;
                     }
@@ -1006,18 +1079,21 @@ impl MediaCodecArbiter {
             }
 
             // Pass B: preempt sessions at this rank if slot or remaining MP/s still required.
-            for slot in &mut self.sessions {
-                if !need_slot && need_mpps == 0 {
-                    break;
-                }
-                let Some(grant) = *slot else { continue };
+            let mut m = self.occupied_mask;
+            while m != 0 && (need_slot || need_mpps > 0) {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let Some(grant) = self.sessions[idx] else {
+                    continue;
+                };
                 if grant.direction != dir
                     || grant.class == MediaWorkloadClass::CranVrLiveStream
                     || grant.class.priority_rank() != rank
                 {
                     continue;
                 }
-                *slot = None;
+                self.sessions[idx] = None;
+                self.occupied_mask &= !(1u32 << idx);
                 need_slot = false;
                 need_mpps = need_mpps.saturating_sub(grant.reserved_mpps);
                 self.preemptions = self.preemptions.saturating_add(1);

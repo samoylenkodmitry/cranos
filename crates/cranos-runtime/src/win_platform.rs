@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Emulated PC/UEFI chipset & Hyper-V enlightenments for Windows 11 / OVMF AMD SVM guests:
 //! - HPET (`0xFED0_0000`, 10 MHz 64-bit main counter + 3 comparators)
 //! - ACPI PM1a (`0x0600..0x060C`, 3.579545 MHz PM timer + S5 clean shutdown detection)
@@ -10,12 +12,10 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::guest_acpi::{
-    ACPI_PM1A_EVT_PORT, GuestAcpiConfig, build_fw_cfg_e820, build_guest_acpi,
-};
+use crate::guest_acpi::{ACPI_PM1A_EVT_PORT, GuestAcpiConfig, build_fw_cfg_e820, build_guest_acpi};
 use crate::guest_memory::GuestRamLayout;
 use crate::time_zone::{DateTime, Zone};
-use crate::win_snapshot::bin::{BinReader, BinWriter};
+use crate::win_snapshot::bin::BinReader;
 
 // ============================================================================
 // HPET (0xFED0_0000, 10 MHz counter => 100 ns per tick = 100_000_000 fs)
@@ -111,7 +111,8 @@ impl VirtualHpet {
                 for i in 0..3 {
                     if self.timer_armed[i] {
                         let mode32 = (self.timer_cfg[i] & (1 << 8)) != 0;
-                        self.timer_next_match[i] = Self::next_full_match(val, self.timer_cmp[i], mode32);
+                        self.timer_next_match[i] =
+                            Self::next_full_match(val, self.timer_cmp[i], mode32);
                     }
                 }
             }
@@ -186,8 +187,12 @@ impl VirtualHpet {
         if (self.config & 1) == 0 {
             return None;
         }
-        let with_irq = (0..3).filter(|&i| self.timer_armed[i] && (self.timer_cfg[i] & (1 << 2)) != 0);
-        let ticks = with_irq.map(|i| self.timer_next_match[i]).min()?.saturating_sub(self.frozen_counter);
+        let with_irq =
+            (0..3).filter(|&i| self.timer_armed[i] && (self.timer_cfg[i] & (1 << 2)) != 0);
+        let ticks = with_irq
+            .map(|i| self.timer_next_match[i])
+            .min()?
+            .saturating_sub(self.frozen_counter);
         Some(self.base_ns.saturating_add(ticks.saturating_mul(100)))
     }
 
@@ -214,9 +219,14 @@ impl VirtualHpet {
                 };
                 let over = now_cnt.saturating_sub(self.timer_next_match[i]);
                 let steps = (over / period).saturating_add(1);
-                let next_full = self.timer_next_match[i].saturating_add(steps.saturating_mul(period));
+                let next_full =
+                    self.timer_next_match[i].saturating_add(steps.saturating_mul(period));
                 self.timer_next_match[i] = next_full;
-                self.timer_cmp[i] = if mode32 { next_full & 0xFFFF_FFFF } else { next_full };
+                self.timer_cmp[i] = if mode32 {
+                    next_full & 0xFFFF_FFFF
+                } else {
+                    next_full
+                };
             } else {
                 self.timer_armed[i] = false;
             }
@@ -267,7 +277,8 @@ impl AcpiPm {
 
     /// Monotonic guest elapsed nanoseconds since VM boot, preserved across cold-boot restores.
     pub const fn elapsed_ns(&self, now_ns: u64) -> u64 {
-        self.elapsed_bias_ns.saturating_add(now_ns.saturating_sub(self.start_ns))
+        self.elapsed_bias_ns
+            .saturating_add(now_ns.saturating_sub(self.start_ns))
     }
 
     pub fn read_offset(&self, offset: u16, now_ns: u64) -> u32 {
@@ -390,7 +401,13 @@ impl VirtualRtc {
 
     /// Returns `None` for a register that is no part of the clock.
     pub fn read_data(&self, utc: RtcUtc) -> Option<u8> {
-        let number = |v: u8| if self.binary { v } else { ((v / 10) << 4) | (v % 10) };
+        let number = |v: u8| {
+            if self.binary {
+                v
+            } else {
+                ((v / 10) << 4) | (v % 10)
+            }
+        };
         Some(match self.index {
             0x00 => number(utc.second),
             0x02 => number(utc.minute),
@@ -398,9 +415,9 @@ impl VirtualRtc {
             0x07 => number(utc.day),
             0x08 => number(utc.month),
             0x09 => number((utc.year % 100) as u8),
-            0x0A => 0x26, // 32.768 kHz, UIP=0
+            0x0A => 0x26,                              // 32.768 kHz, UIP=0
             0x0B => 0x02 | u8::from(self.binary) << 2, // 24-hour
-            0x0D => 0x80, // VRT=1 (battery good)
+            0x0D => 0x80,                              // VRT=1 (battery good)
             0x32 => number((utc.year / 100) as u8),
             _ => return None,
         })
@@ -409,7 +426,8 @@ impl VirtualRtc {
     /// The answer for a guest without other registers behind these ports. `unix` is the time of CranOS
     /// in seconds. All registers are zero while CranOS does not know the time.
     pub fn answer(&self, unix: Option<i64>) -> u8 {
-        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now))).unwrap_or(0)
+        unix.and_then(|now| self.read_data(RtcUtc::from_unix(now)))
+            .unwrap_or(0)
     }
 }
 
@@ -423,7 +441,10 @@ pub struct VirtualCmos {
 impl VirtualCmos {
     pub const fn new(ram: GuestRamLayout, vcpu_count: u8) -> Self {
         Self {
-            rtc: VirtualRtc { index: 0, binary: false },
+            rtc: VirtualRtc {
+                index: 0,
+                binary: false,
+            },
             ram,
             vcpu_count,
         }
@@ -482,6 +503,42 @@ const FW_CFG_MAX_CPUS: u16 = 0x000F;
 const FW_CFG_FILE_DIR: u16 = 0x0019;
 const FW_CFG_FILE_FIRST: u16 = 0x0020;
 
+#[derive(Clone, Copy)]
+enum SelectedBlob<'a> {
+    Bytes(&'a [u8]),
+    Small([u8; 4], u8),
+    Empty,
+}
+
+impl<'a> SelectedBlob<'a> {
+    #[inline]
+    fn byte_at(&self, offset: usize) -> u8 {
+        match self {
+            Self::Bytes(b) => b.get(offset).copied().unwrap_or(0),
+            Self::Small(arr, n) => {
+                if offset < usize::from(*n) {
+                    arr[offset]
+                } else {
+                    0
+                }
+            }
+            Self::Empty => 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice<'b>(&'b self, tmp: &'b mut [u8; 4]) -> &'b [u8] {
+        match self {
+            Self::Bytes(b) => b,
+            Self::Small(arr, n) => {
+                *tmp = *arr;
+                &tmp[..usize::from(*n)]
+            }
+            Self::Empty => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FwCfgFile {
     select: u16,
@@ -497,6 +554,7 @@ pub struct FwCfg {
     files: Vec<FwCfgFile>,
     file_dir_blob: Vec<u8>,
     dma_addr_hi: u32,
+    dma_scratch: Vec<u8>,
 }
 
 impl FwCfg {
@@ -505,70 +563,100 @@ impl FwCfg {
             selector: 0,
             offset: 0,
             vcpu_count: u16::from(acpi_cfg.vcpu_count.max(1)),
-            files: Vec::new(),
+            files: Vec::with_capacity(4),
             file_dir_blob: Vec::new(),
             dma_addr_hi: 0,
+            dma_scratch: Vec::new(),
         };
         let bundle = build_guest_acpi(acpi_cfg);
-        fc.add_file("etc/e820", build_fw_cfg_e820(acpi_cfg.ram));
-        fc.add_file("etc/acpi/tables", bundle.tables);
-        fc.add_file("etc/acpi/rsdp", bundle.rsdp);
-        fc.add_file("etc/table-loader", bundle.table_loader);
+        fc.push_file_raw("etc/e820", build_fw_cfg_e820(acpi_cfg.ram));
+        fc.push_file_raw("etc/acpi/tables", bundle.tables);
+        fc.push_file_raw("etc/acpi/rsdp", bundle.rsdp);
+        fc.push_file_raw("etc/table-loader", bundle.table_loader);
         fc.rebuild_dir();
         fc
     }
 
-    pub fn add_file(&mut self, name: &str, data: Vec<u8>) {
+    fn push_file_raw(&mut self, name: &str, data: Vec<u8>) {
         let select = FW_CFG_FILE_FIRST + self.files.len() as u16;
         self.files.push(FwCfgFile {
             select,
             name: String::from(name),
             data,
         });
+    }
+
+    pub fn add_file(&mut self, name: &str, data: Vec<u8>) {
+        self.push_file_raw(name, data);
         self.rebuild_dir();
     }
 
     fn rebuild_dir(&mut self) {
-        let mut dir = Vec::with_capacity(4 + self.files.len() * 64);
-        dir.extend_from_slice(&(self.files.len() as u32).to_be_bytes());
+        self.file_dir_blob.clear();
+        self.file_dir_blob.reserve(4 + self.files.len() * 64);
+        self.file_dir_blob
+            .extend_from_slice(&(self.files.len() as u32).to_be_bytes());
         for f in &self.files {
-            dir.extend_from_slice(&(f.data.len() as u32).to_be_bytes());
-            dir.extend_from_slice(&f.select.to_be_bytes());
-            dir.extend_from_slice(&0u16.to_be_bytes());
+            self.file_dir_blob
+                .extend_from_slice(&(f.data.len() as u32).to_be_bytes());
+            self.file_dir_blob
+                .extend_from_slice(&f.select.to_be_bytes());
+            self.file_dir_blob.extend_from_slice(&0u16.to_be_bytes());
             let mut name_buf = [0u8; 56];
             let nb = f.name.as_bytes();
             let n = nb.len().min(55);
             name_buf[..n].copy_from_slice(&nb[..n]);
-            dir.extend_from_slice(&name_buf);
+            self.file_dir_blob.extend_from_slice(&name_buf);
         }
-        self.file_dir_blob = dir;
     }
 
+    #[inline]
     pub fn write_selector(&mut self, sel: u16) {
         self.selector = sel;
         self.offset = 0;
     }
 
-    fn current_blob(&self) -> Vec<u8> {
-        match self.selector {
-            FW_CFG_SIGNATURE => b"QEMU".to_vec(),
+    #[inline]
+    fn selected_blob_parts<'a>(
+        selector: u16,
+        vcpu_count: u16,
+        file_dir_blob: &'a [u8],
+        files: &'a [FwCfgFile],
+    ) -> SelectedBlob<'a> {
+        match selector {
+            FW_CFG_SIGNATURE => SelectedBlob::Small(*b"QEMU", 4),
             // Bit 0 = traditional, Bit 1 = DMA interface supported.
-            FW_CFG_ID => 0x03u32.to_le_bytes().to_vec(),
-            FW_CFG_NB_CPUS | FW_CFG_MAX_CPUS => self.vcpu_count.to_le_bytes().to_vec(),
-            FW_CFG_FILE_DIR => self.file_dir_blob.clone(),
-            s if s >= FW_CFG_FILE_FIRST => self
-                .files
-                .iter()
-                .find(|f| f.select == s)
-                .map(|f| f.data.clone())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+            FW_CFG_ID => SelectedBlob::Small(0x03u32.to_le_bytes(), 4),
+            FW_CFG_NB_CPUS | FW_CFG_MAX_CPUS => {
+                let le = vcpu_count.to_le_bytes();
+                SelectedBlob::Small([le[0], le[1], 0, 0], 2)
+            }
+            FW_CFG_FILE_DIR => SelectedBlob::Bytes(file_dir_blob),
+            s if s >= FW_CFG_FILE_FIRST => {
+                let idx = usize::from(s - FW_CFG_FILE_FIRST);
+                if let Some(f) = files.get(idx) {
+                    SelectedBlob::Bytes(&f.data)
+                } else {
+                    SelectedBlob::Empty
+                }
+            }
+            _ => SelectedBlob::Empty,
         }
     }
 
+    #[inline]
+    fn selected_blob(&self) -> SelectedBlob<'_> {
+        Self::selected_blob_parts(
+            self.selector,
+            self.vcpu_count,
+            &self.file_dir_blob,
+            &self.files,
+        )
+    }
+
+    #[inline]
     pub fn read_data_byte(&mut self) -> u8 {
-        let blob = self.current_blob();
-        let b = blob.get(self.offset).copied().unwrap_or(0);
+        let b = self.selected_blob().byte_at(self.offset);
         self.offset = self.offset.saturating_add(1);
         b
     }
@@ -613,15 +701,30 @@ impl FwCfg {
         if (control & 0x04) != 0 {
             self.offset = self.offset.saturating_add(length);
         } else if (control & 0x02) != 0 {
-            let blob = self.current_blob();
-            let mut buf = alloc::vec![0u8; length];
-            if self.offset < blob.len() {
-                let copy = (blob.len() - self.offset).min(length);
-                buf[..copy].copy_from_slice(&blob[self.offset..self.offset + copy]);
-            }
+            let off = self.offset;
             self.offset = self.offset.saturating_add(length);
-            if !write_mem(addr, &buf) {
-                status = 0x01; // ERROR
+            let mut tmp = [0u8; 4];
+            let sel = Self::selected_blob_parts(
+                self.selector,
+                self.vcpu_count,
+                &self.file_dir_blob,
+                &self.files,
+            );
+            let slice = sel.as_slice(&mut tmp);
+            if off < slice.len() && slice.len() - off >= length {
+                if !write_mem(addr, &slice[off..off + length]) {
+                    status = 0x01;
+                }
+            } else {
+                self.dma_scratch.clear();
+                self.dma_scratch.resize(length, 0);
+                if off < slice.len() {
+                    let copy = (slice.len() - off).min(length);
+                    self.dma_scratch[..copy].copy_from_slice(&slice[off..off + copy]);
+                }
+                if !write_mem(addr, &self.dma_scratch[..length]) {
+                    status = 0x01; // ERROR
+                }
             }
         }
         let _ = write_mem(desc_gpa, &status.to_be_bytes());
@@ -638,7 +741,12 @@ pub const CLOCK_PAGE: u32 = 0x4000_0100;
 
 /// The registers of [`CLOCK_PAGE`]: nanoseconds since 1970 and a name. Zero says that the time is unknown.
 pub const fn clock_page(unix_ns: u64) -> (u32, u32, u32, u32) {
-    (unix_ns as u32, (unix_ns >> 32) as u32, u32::from_le_bytes(*b"Cran"), u32::from_le_bytes(*b"OS t"))
+    (
+        unix_ns as u32,
+        (unix_ns >> 32) as u32,
+        u32::from_le_bytes(*b"Cran"),
+        u32::from_le_bytes(*b"OS t"),
+    )
 }
 
 pub const HV_X64_MSR_GUEST_OS_ID: u32 = 0x4000_0000;
@@ -669,7 +777,7 @@ pub struct HyperVState {
     pub start_ns: u64,
     pub elapsed_bias_ns: u64,
     pub tsc_hz: u64,
-    /// The stop error of the guest. A stored guest never has one.
+    // The stop error of the guest. A stored guest never has one.
     crash: [u64; 5],
 }
 
@@ -694,7 +802,8 @@ impl HyperVState {
 
     /// Monotonic guest elapsed nanoseconds since VM boot, preserved across cold-boot restores.
     pub const fn elapsed_ns(&self, now_ns: u64) -> u64 {
-        self.elapsed_bias_ns.saturating_add(now_ns.saturating_sub(self.start_ns))
+        self.elapsed_bias_ns
+            .saturating_add(now_ns.saturating_sub(self.start_ns))
     }
 
     /// Evaluates Hyper-V CPUID leaves `0x4000_0000..=0x4000_0006`. The kernel answers [`CLOCK_PAGE`].
@@ -736,7 +845,9 @@ impl HyperVState {
             HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
             HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::PC_LAPIC_BUS_HZ),
             HV_X64_MSR_VP_ASSIST_PAGE => Some(self.vp_assist_page_msr),
-            HV_X64_MSR_CRASH_P0..=HV_X64_MSR_CRASH_P4 => Some(self.crash[(msr - HV_X64_MSR_CRASH_P0) as usize]),
+            HV_X64_MSR_CRASH_P0..=HV_X64_MSR_CRASH_P4 => {
+                Some(self.crash[(msr - HV_X64_MSR_CRASH_P0) as usize])
+            }
             HV_X64_MSR_CRASH_CTL => Some(CRASH_NOTIFY),
             _ => None,
         }
@@ -926,7 +1037,10 @@ impl BochsFbBuffer {
         let stride_px = u32::from(vbe.virt_width.max(vbe.xres)) as usize;
         let x_off_px = usize::from(vbe.x_offset);
         let y_off_px = usize::from(vbe.y_offset);
-        if x_off_px.checked_add(w as usize).is_none_or(|end_x| end_x > stride_px) {
+        if x_off_px
+            .checked_add(w as usize)
+            .is_none_or(|end_x| end_x > stride_px)
+        {
             self.invalidate();
             return None;
         }
@@ -1024,7 +1138,7 @@ pub struct FixedGuestFit {
     last_eligible: Option<(u32, u32, u32)>,
     observed_size: Option<(f32, f32)>,
     user_resized: bool,
-    /// The first frame does not move the window to the middle.
+    // The first frame does not move the window to the middle.
     keeps_place: bool,
 }
 
@@ -1042,7 +1156,10 @@ impl FixedGuestFit {
     /// Creates a tracker for a guest that starts in the window of another guest. This window stays at
     /// its place.
     pub const fn in_place() -> Self {
-        Self { keeps_place: true, ..Self::new() }
+        Self {
+            keeps_place: true,
+            ..Self::new()
+        }
     }
 
     /// Notes that the floating window `cur` shows a frame of its own size. A later
@@ -1127,11 +1244,7 @@ impl FixedGuestFit {
 
         let target_w = frame_w as f32;
         let target_h = frame_h as f32 + (top_chrome_px as f32);
-        if target_w < ws.min_w
-            || target_h < ws.min_h
-            || target_w > ws.ws_w
-            || target_h > ws.ws_h
-        {
+        if target_w < ws.min_w || target_h < ws.min_h || target_w > ws.ws_w || target_h > ws.ws_h {
             return None;
         }
         let max_x = ws.ws_w - target_w;
@@ -1204,7 +1317,7 @@ enum PendingAux {
     Buttons(u8),
 }
 
-/// Maps XT Set 1 make codes `0..=88` to PS/2 Scancode Set 2 make codes when i8042 translation is off.
+// Maps XT Set 1 make codes `0..=88` to PS/2 Scancode Set 2 make codes when i8042 translation is off.
 const SET1_TO_SET2: [u8; 89] = [
     0x00, 0x76, 0x16, 0x1E, 0x26, 0x25, 0x2E, 0x36, 0x3D, 0x3E, 0x46, 0x45, 0x4E, 0x55, 0x66, 0x0D,
     0x15, 0x1D, 0x24, 0x2D, 0x2C, 0x35, 0x3C, 0x43, 0x44, 0x4D, 0x54, 0x5B, 0x5A, 0x14, 0x1C, 0x1B,
@@ -1242,9 +1355,9 @@ fn set1_to_set2(extended: bool, make: u8) -> u8 {
     }
 }
 
-/// Wire FIFO budget reserved for coalescible mouse motion/wheel packets (leaves 48 B for keys & buttons).
+// Wire FIFO budget reserved for coalescible mouse motion/wheel packets (leaves 48 B for keys & buttons).
 const PS2_MOTION_FIFO_CAP: usize = 64;
-/// Wire FIFO budget for keyboard & button events (leaves 16 B headroom for command replies).
+// Wire FIFO budget for keyboard & button events (leaves 16 B headroom for command replies).
 const PS2_EVENT_FIFO_CAP: usize = 112;
 const PS2_MAX_FIFO: usize = 128;
 const PS2_MAX_PENDING_KBD_PRESSES: usize = 128;
@@ -1266,7 +1379,7 @@ pub struct Ps2Controller {
     kbd_pending_cmd: Option<u8>,
     kbd_scanning: bool,
     scancode_set: u8,
-    /// Bitsets of currently pressed XT Set 1 make codes (`[0]` = plain, `[1]` = `0xE0`-extended).
+    // Bitsets of currently pressed XT Set 1 make codes (`[0]` = plain, `[1]` = `0xE0`-extended).
     held_keys: [u128; 2],
     mouse_pending_cmd: Option<u8>,
     mouse_reporting: bool,
@@ -1407,8 +1520,8 @@ impl Ps2Controller {
         }
     }
 
-    /// Moves deferred keyboard events and coalesced mouse motion/wheel/button events into the
-    /// hardware FIFO while preserving chronological order and reserving release/reply headroom.
+    // Moves deferred keyboard events and coalesced mouse motion/wheel/button events into the
+    // hardware FIFO while preserving chronological order and reserving release/reply headroom.
     fn pump_pending(&mut self) {
         if self.kbd_scanning && (self.cfg & 0x10) == 0 {
             while let Some(&(extended, make, pressed)) = self.pending_kbd.front() {
@@ -1653,11 +1766,8 @@ impl Ps2Controller {
                 self.pending_kbd.clear();
                 let prev_front = self.fifo.front().map(|(_, k)| *k);
                 self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Keyboard);
-                let _ =
-                    self.enqueue_wire_bytes(&[0xFA, 0xAA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
-                if self.ctrl_reply.is_none()
-                    && prev_front != self.fifo.front().map(|(_, k)| *k)
-                {
+                let _ = self.enqueue_wire_bytes(&[0xFA, 0xAA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
+                if self.ctrl_reply.is_none() && prev_front != self.fifo.front().map(|(_, k)| *k) {
                     self.latch_front_irq();
                 }
             }
@@ -1709,7 +1819,8 @@ impl Ps2Controller {
                 );
             }
             0xF2 => {
-                let _ = self.enqueue_wire_bytes(&[0xFA, self.mouse_id], Ps2ByteKind::Aux, PS2_MAX_FIFO);
+                let _ =
+                    self.enqueue_wire_bytes(&[0xFA, self.mouse_id], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xF4 => {
                 self.mouse_reporting = true;
@@ -1740,10 +1851,9 @@ impl Ps2Controller {
                 self.pending_aux.clear();
                 let prev_front = self.fifo.front().map(|(_, k)| *k);
                 self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Aux);
-                let _ = self.enqueue_wire_bytes(&[0xFA, 0xAA, 0x00], Ps2ByteKind::Aux, PS2_MAX_FIFO);
-                if self.ctrl_reply.is_none()
-                    && prev_front != self.fifo.front().map(|(_, k)| *k)
-                {
+                let _ =
+                    self.enqueue_wire_bytes(&[0xFA, 0xAA, 0x00], Ps2ByteKind::Aux, PS2_MAX_FIFO);
+                if self.ctrl_reply.is_none() && prev_front != self.fifo.front().map(|(_, k)| *k) {
                     self.latch_front_irq();
                 }
             }
@@ -1985,7 +2095,9 @@ pub struct WinPointerRouter {
 impl WinPointerRouter {
     /// Creates a router starting on the legacy PS/2 mouse until the USB HID tablet configures.
     pub const fn new() -> Self {
-        Self { using_tablet: false }
+        Self {
+            using_tablet: false,
+        }
     }
 
     /// Returns `true` when pointer events are currently routed to the USB HID Absolute Tablet.
@@ -2181,7 +2293,7 @@ impl WarmResetBudget {
     }
 }
 
-/// `EFI_SYSTEM_NV_DATA_FV_GUID` (`fff12b8d-7696-4c8b-a985-2747075b4f50`) in UEFI mixed-endian bytes.
+// `EFI_SYSTEM_NV_DATA_FV_GUID` (`fff12b8d-7696-4c8b-a985-2747075b4f50`) in UEFI mixed-endian bytes.
 const EFI_SYSTEM_NV_DATA_FV_GUID: [u8; 16] = [
     0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50,
 ];
@@ -2191,8 +2303,8 @@ const EFI_SYSTEM_NV_DATA_FV_GUID: [u8; 16] = [
 /// bytes when well-formed.
 pub fn ovmf_varstore_header_len(buf: &[u8]) -> Option<usize> {
     if buf.len() < 0x48
-        || &buf[0x10..0x20] != &EFI_SYSTEM_NV_DATA_FV_GUID
-        || &buf[0x28..0x2C] != b"_FVH"
+        || buf[0x10..0x20] != EFI_SYSTEM_NV_DATA_FV_GUID
+        || buf[0x28..0x2C] != *b"_FVH"
     {
         return None;
     }
@@ -2201,8 +2313,8 @@ pub fn ovmf_varstore_header_len(buf: &[u8]) -> Option<usize> {
         return None;
     }
     let mut sum = 0u16;
-    for chunk in buf[..header_len].chunks_exact(2) {
-        sum = sum.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
+    for &chunk in buf[..header_len].as_chunks::<2>().0 {
+        sum = sum.wrapping_add(u16::from_le_bytes(chunk));
     }
     if sum != 0 {
         return None;
@@ -2234,20 +2346,28 @@ pub fn ovmf_varstore_len(fw: &[u8]) -> usize {
 // ============================================================================
 
 impl VirtualHpet {
+    /// Writes HPET state into caller buffer `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, now_ns: u64, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(123);
+        out.extend_from_slice(&self.config.to_le_bytes());
+        out.extend_from_slice(&self.isr.to_le_bytes());
+        out.extend_from_slice(&self.main_counter(now_ns).to_le_bytes());
+        for i in 0..3 {
+            out.extend_from_slice(&self.timer_cfg[i].to_le_bytes());
+            out.extend_from_slice(&self.timer_cmp[i].to_le_bytes());
+            out.extend_from_slice(&self.timer_next_match[i].to_le_bytes());
+            out.extend_from_slice(&self.timer_period[i].to_le_bytes());
+            out.push(u8::from(self.timer_armed[i]));
+        }
+    }
+
     /// Captures HPET state at `now_ns`, freezing the monotonic main counter for smooth restore.
     pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(128);
-        w.put_u64(self.config);
-        w.put_u64(self.isr);
-        w.put_u64(self.main_counter(now_ns));
-        for i in 0..3 {
-            w.put_u64(self.timer_cfg[i]);
-            w.put_u64(self.timer_cmp[i]);
-            w.put_u64(self.timer_next_match[i]);
-            w.put_u64(self.timer_period[i]);
-            w.put_bool(self.timer_armed[i]);
-        }
-        w.into_vec()
+        let mut out = Vec::with_capacity(123);
+        self.encode_snapshot_into(now_ns, &mut out);
+        out
     }
 
     /// Restores HPET state anchored cleanly to `restore_now_ns` with zero backward jump.
@@ -2284,15 +2404,23 @@ impl VirtualHpet {
 }
 
 impl AcpiPm {
+    /// Writes ACPI PM1a registers into `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, now_ns: u64, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(15);
+        out.extend_from_slice(&self.pm1_sts.to_le_bytes());
+        out.extend_from_slice(&self.pm1_en.to_le_bytes());
+        out.extend_from_slice(&self.pm1_cnt.to_le_bytes());
+        out.extend_from_slice(&self.elapsed_ns(now_ns).to_le_bytes());
+        out.push(u8::from(self.shutdown_requested));
+    }
+
     /// Captures ACPI PM1a registers and monotonic elapsed nanoseconds at `now_ns`.
     pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(24);
-        w.put_u16(self.pm1_sts);
-        w.put_u16(self.pm1_en);
-        w.put_u16(self.pm1_cnt);
-        w.put_u64(self.elapsed_ns(now_ns));
-        w.put_bool(self.shutdown_requested);
-        w.into_vec()
+        let mut out = Vec::with_capacity(15);
+        self.encode_snapshot_into(now_ns, &mut out);
+        out
     }
 
     /// Restores ACPI PM1a registers rebased to `restore_now_ns` (works even when
@@ -2317,14 +2445,22 @@ impl AcpiPm {
 }
 
 impl VirtualCmos {
+    /// Writes CMOS state into `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(11);
+        out.push(self.rtc.index);
+        out.push(u8::from(self.rtc.binary));
+        out.extend_from_slice(&self.ram.total_bytes().to_le_bytes());
+        out.push(self.vcpu_count);
+    }
+
     /// Captures CMOS register selector, binary mode, RAM layout, and vCPU count (wall clock stays live).
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(24);
-        w.put_u8(self.rtc.index);
-        w.put_bool(self.rtc.binary);
-        w.put_u64(self.ram.total_bytes());
-        w.put_u8(self.vcpu_count);
-        w.into_vec()
+        let mut out = Vec::with_capacity(11);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores CMOS selector and layout metadata (live wall clock is supplied dynamically on read).
@@ -2347,16 +2483,24 @@ impl VirtualCmos {
 }
 
 impl HyperVState {
+    /// Writes Hyper-V state into `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, now_ns: u64, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(48);
+        out.extend_from_slice(&self.guest_os_id.to_le_bytes());
+        out.extend_from_slice(&self.hypercall_msr.to_le_bytes());
+        out.extend_from_slice(&self.reference_tsc_msr.to_le_bytes());
+        out.extend_from_slice(&self.vp_assist_page_msr.to_le_bytes());
+        out.extend_from_slice(&self.elapsed_ns(now_ns).to_le_bytes());
+        out.extend_from_slice(&self.tsc_hz.to_le_bytes());
+    }
+
     /// Captures Hyper-V MSRs and monotonic elapsed nanoseconds at `now_ns`.
     pub fn encode_snapshot(&self, now_ns: u64) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(48);
-        w.put_u64(self.guest_os_id);
-        w.put_u64(self.hypercall_msr);
-        w.put_u64(self.reference_tsc_msr);
-        w.put_u64(self.vp_assist_page_msr);
-        w.put_u64(self.elapsed_ns(now_ns));
-        w.put_u64(self.tsc_hz);
-        w.into_vec()
+        let mut out = Vec::with_capacity(48);
+        self.encode_snapshot_into(now_ns, &mut out);
+        out
     }
 
     /// Restores Hyper-V MSRs anchored to `restore_now_ns` with monotonic `TIME_REF_COUNT`.
@@ -2387,20 +2531,28 @@ impl HyperVState {
 }
 
 impl BochsVbe {
+    /// Writes Bochs VBE DISPI state into `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(26);
+        out.extend_from_slice(&self.index.to_le_bytes());
+        out.extend_from_slice(&self.xres.to_le_bytes());
+        out.extend_from_slice(&self.yres.to_le_bytes());
+        out.extend_from_slice(&self.bpp.to_le_bytes());
+        out.extend_from_slice(&self.enable.to_le_bytes());
+        out.extend_from_slice(&self.virt_width.to_le_bytes());
+        out.extend_from_slice(&self.virt_height.to_le_bytes());
+        out.extend_from_slice(&self.x_offset.to_le_bytes());
+        out.extend_from_slice(&self.y_offset.to_le_bytes());
+        out.extend_from_slice(&self.enable_gen.to_le_bytes());
+    }
+
     /// Serializes Bochs VBE DISPI mode and viewport registers.
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(32);
-        w.put_u16(self.index);
-        w.put_u16(self.xres);
-        w.put_u16(self.yres);
-        w.put_u16(self.bpp);
-        w.put_u16(self.enable);
-        w.put_u16(self.virt_width);
-        w.put_u16(self.virt_height);
-        w.put_u16(self.x_offset);
-        w.put_u16(self.y_offset);
-        w.put_u64(self.enable_gen);
-        w.into_vec()
+        let mut out = Vec::with_capacity(26);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores a [`BochsVbe`] register state from bytes produced by [`Self::encode_snapshot`].
@@ -2424,22 +2576,30 @@ impl BochsVbe {
 }
 
 impl Ps2Controller {
+    /// Writes i8042 register state into `out` with zero heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(13);
+        out.push(self.last_data);
+        out.push(self.pending_ctrl_cmd);
+        out.push(self.cfg);
+        out.push(u8::from(self.kbd_scanning));
+        out.push(self.scancode_set);
+        out.push(u8::from(self.mouse_reporting));
+        out.push(u8::from(self.mouse_scaling_2_1));
+        out.push(self.mouse_resolution);
+        out.push(self.mouse_sample_rate);
+        out.extend_from_slice(&self.mouse_rate_hist);
+        out.push(self.mouse_id);
+    }
+
     /// Serializes i8042 configuration registers while clearing transient key/mouse queues so a
     /// restored clone never inherits stuck keys or buttons.
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(32);
-        w.put_u8(self.last_data);
-        w.put_u8(self.pending_ctrl_cmd);
-        w.put_u8(self.cfg);
-        w.put_bool(self.kbd_scanning);
-        w.put_u8(self.scancode_set);
-        w.put_bool(self.mouse_reporting);
-        w.put_bool(self.mouse_scaling_2_1);
-        w.put_u8(self.mouse_resolution);
-        w.put_u8(self.mouse_sample_rate);
-        w.put_raw(&self.mouse_rate_hist);
-        w.put_u8(self.mouse_id);
-        w.into_vec()
+        let mut out = Vec::with_capacity(13);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores a [`Ps2Controller`] from bytes produced by [`Self::encode_snapshot`].
@@ -2463,13 +2623,22 @@ impl Ps2Controller {
 }
 
 impl FwCfg {
+    /// Writes `fw_cfg` selector, cursor offset, and DMA high address into `out` with zero
+    /// heap allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(10);
+        out.extend_from_slice(&self.selector.to_le_bytes());
+        out.extend_from_slice(&(self.offset as u32).to_le_bytes());
+        out.extend_from_slice(&self.dma_addr_hi.to_le_bytes());
+    }
+
     /// Serializes `fw_cfg` selector, cursor offset, and DMA high address.
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(16);
-        w.put_u16(self.selector);
-        w.put_u32(self.offset as u32);
-        w.put_u32(self.dma_addr_hi);
-        w.into_vec()
+        let mut out = Vec::with_capacity(10);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores `fw_cfg` selector/offset/DMA state onto an initialized [`FwCfg`].

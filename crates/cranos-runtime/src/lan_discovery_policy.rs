@@ -4,10 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
 
@@ -262,19 +260,14 @@ impl SanitizedLabel {
 
     /// Strictly validates an incoming network announcement label, rejecting control characters,
     /// non-ASCII bytes, and Unicode bidirectional/spoof formatting runs fail-closed.
+    #[inline]
     pub fn parse_strict(raw: &str) -> Result<Self, &'static str> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_PEER_LABEL_LEN {
             return Err("peer label must be 1..=64 bytes");
         }
-        for ch in trimmed.chars() {
-            if !ch.is_ascii()
-                || ch.is_ascii_control()
-                || is_bidi_or_invisible(ch)
-                || !(0x20..=0x7E).contains(&(ch as u32))
-            {
-                return Err("peer label contains control, non-ASCII, or bidi character");
-            }
+        if !trimmed.bytes().all(|b| matches!(b, 0x20..=0x7E)) {
+            return Err("peer label contains control, non-ASCII, or bidi character");
         }
         let mut bytes = [0u8; MAX_PEER_LABEL_LEN];
         let src = trimmed.as_bytes();
@@ -514,7 +507,9 @@ pub const fn is_valid_lan_unicast_ipv4(ip: [u8; 4]) -> bool {
 /// broadcast policy gate.
 pub struct LanDiscoveryEngine {
     policy: DiscoveryPolicy,
+    occupied_peers: u64,
     peers: [Option<LanPeerEntry>; MAX_LAN_PEERS],
+    pinned_mask: u32,
     pinned: [Option<PinnedPeer>; MAX_PINNED_PEERS],
     seq_counter: u64,
     telemetry: DiscoveryTelemetry,
@@ -531,7 +526,9 @@ impl LanDiscoveryEngine {
     pub const fn new(policy: DiscoveryPolicy) -> Self {
         Self {
             policy: policy.sanitized(),
+            occupied_peers: 0,
             peers: [None; MAX_LAN_PEERS],
+            pinned_mask: 0,
             pinned: [None; MAX_PINNED_PEERS],
             seq_counter: 0,
             telemetry: DiscoveryTelemetry {
@@ -555,13 +552,37 @@ impl LanDiscoveryEngine {
         Ok(engine)
     }
 
+    /// Copies pinned peers into caller buffer `out` with zero heap allocations once warmed.
+    #[inline]
+    pub fn export_pinned_into(&self, out: &mut Vec<PinnedPeer>) {
+        out.clear();
+        let count = self.pinned_peer_count();
+        out.reserve(count);
+        let mut mask = self.pinned_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(pin) = self.pinned[idx] {
+                out.push(pin);
+            }
+        }
+    }
+
     /// Exports current policy and paired peer fingerprint pins for `CRNLAN01` encoding.
     pub fn export_config(&self) -> LanDiscoveryConfig {
-        let pinned_peers: Vec<PinnedPeer> = self.pinned.iter().flatten().copied().collect();
+        let mut pinned_peers = Vec::with_capacity(self.pinned_peer_count());
+        self.export_pinned_into(&mut pinned_peers);
         LanDiscoveryConfig {
             policy: self.policy,
             pinned_peers,
         }
+    }
+
+    /// Encodes the live discovery engine policy and pinned peers directly into `out` as `CRNLAN01`
+    /// without intermediate `Vec<PinnedPeer>` allocations (`0` allocs once `out` holds capacity).
+    pub fn encode_config_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let count = self.pinned_peer_count();
+        encode_discovery_parts_into(self.policy, count, out, self.pinned.iter().flatten())
     }
 
     /// Current sanitized [`DiscoveryPolicy`].
@@ -591,23 +612,35 @@ impl LanDiscoveryEngine {
             allowed_services: mask,
         };
         let mut updated = false;
-        for existing in self.pinned.iter_mut().flatten() {
-            if existing.peer_id == peer_id {
+        let mut pmask = self.pinned_mask;
+        while pmask != 0 {
+            let idx = pmask.trailing_zeros() as usize;
+            pmask &= pmask - 1;
+            if let Some(existing) = &mut self.pinned[idx]
+                && existing.peer_id == peer_id
+            {
                 *existing = pin;
                 updated = true;
                 break;
             }
         }
         if !updated {
-            let Some(free) = self.pinned.iter_mut().find(|s| s.is_none()) else {
+            if self.pinned_mask == u32::MAX {
                 return Err("pinned peer table full");
-            };
-            *free = Some(pin);
+            }
+            let free_idx = (!self.pinned_mask).trailing_zeros() as usize;
+            self.pinned[free_idx] = Some(pin);
+            self.pinned_mask |= 1u32 << free_idx;
         }
 
         // Refresh matching live cache entry trust state cleanly without mutating mismatches.
-        for entry in self.peers.iter_mut().flatten() {
-            if entry.peer_id == peer_id {
+        let mut omask = self.occupied_peers;
+        while omask != 0 {
+            let idx = omask.trailing_zeros() as usize;
+            omask &= omask - 1;
+            if let Some(entry) = &mut self.peers[idx]
+                && entry.peer_id == peer_id
+            {
                 entry.trust_state = if entry.fingerprint == fingerprint {
                     PeerTrustState::PinnedTrusted
                 } else {
@@ -621,17 +654,26 @@ impl LanDiscoveryEngine {
     /// Removes a trusted fingerprint pin by `peer_id` (returns `true` if previously pinned).
     pub fn unpair_trusted_peer(&mut self, peer_id: PeerId) -> bool {
         let mut removed = false;
-        for slot in &mut self.pinned {
-            if let Some(pin) = slot
+        let mut pmask = self.pinned_mask;
+        while pmask != 0 {
+            let idx = pmask.trailing_zeros() as usize;
+            pmask &= pmask - 1;
+            if let Some(pin) = self.pinned[idx]
                 && pin.peer_id == peer_id
             {
-                *slot = None;
+                self.pinned[idx] = None;
+                self.pinned_mask &= !(1u32 << idx);
                 removed = true;
             }
         }
         if removed {
-            for entry in self.peers.iter_mut().flatten() {
-                if entry.peer_id == peer_id {
+            let mut omask = self.occupied_peers;
+            while omask != 0 {
+                let idx = omask.trailing_zeros() as usize;
+                omask &= omask - 1;
+                if let Some(entry) = &mut self.peers[idx]
+                    && entry.peer_id == peer_id
+                {
                     entry.trust_state = PeerTrustState::UnverifiedDiscovered;
                 }
             }
@@ -642,11 +684,15 @@ impl LanDiscoveryEngine {
     /// Reaps all expired peer records deterministically (`0` heap allocations).
     pub fn expire_stale(&mut self, now_ms: u64) -> usize {
         let mut reaped = 0usize;
-        for slot in &mut self.peers {
-            if let Some(entry) = slot
+        let mut omask = self.occupied_peers;
+        while omask != 0 {
+            let idx = omask.trailing_zeros() as usize;
+            omask &= omask - 1;
+            if let Some(entry) = self.peers[idx]
                 && entry.is_expired(now_ms)
             {
-                *slot = None;
+                self.peers[idx] = None;
+                self.occupied_peers &= !(1u64 << idx);
                 reaped += 1;
                 self.telemetry.expired_reaped += 1;
             }
@@ -773,43 +819,54 @@ impl LanDiscoveryEngine {
             seq_no: self.seq_counter,
         };
 
-        // 1. Refresh existing `(peer_id, service)` entry in place.
-        for slot in self.peers.iter_mut().flatten() {
-            if slot.peer_id == peer_id && slot.service == ann.service {
-                *slot = new_entry;
-                self.telemetry.accepted_count += 1;
-                return IngestDecision::Accepted {
-                    trust_state,
-                    updated: true,
-                    evicted_unverified_lru: false,
-                };
-            }
-        }
-
-        // 2. Insert into first empty slot.
-        for slot in &mut self.peers {
-            if slot.is_none() {
-                *slot = Some(new_entry);
-                self.telemetry.accepted_count += 1;
-                return IngestDecision::Accepted {
-                    trust_state,
-                    updated: false,
-                    evicted_unverified_lru: false,
-                };
-            }
-        }
-
-        // 3. Cache full: evict oldest UnverifiedDiscovered peer cleanly (NEVER evict PinnedTrusted).
+        // Single pass over active slots: reap stale entries, find matching `(peer_id, service)`,
+        // and track oldest unverified LRU victim simultaneously.
+        let mut matched_idx: Option<usize> = None;
         let mut victim_idx: Option<usize> = None;
         let mut victim_seq = u64::MAX;
-        for (idx, slot) in self.peers.iter().enumerate() {
-            if let Some(entry) = slot
-                && !matches!(entry.trust_state, PeerTrustState::PinnedTrusted)
+        let mut omask = self.occupied_peers;
+        while omask != 0 {
+            let idx = omask.trailing_zeros() as usize;
+            omask &= omask - 1;
+            let Some(entry) = self.peers[idx] else {
+                continue;
+            };
+            if entry.is_expired(now_ms) {
+                self.peers[idx] = None;
+                self.occupied_peers &= !(1u64 << idx);
+                self.telemetry.expired_reaped += 1;
+                continue;
+            }
+            if matched_idx.is_none() && entry.peer_id == peer_id && entry.service == ann.service {
+                matched_idx = Some(idx);
+            } else if !matches!(entry.trust_state, PeerTrustState::PinnedTrusted)
                 && entry.seq_no < victim_seq
             {
                 victim_seq = entry.seq_no;
                 victim_idx = Some(idx);
             }
+        }
+
+        if let Some(idx) = matched_idx {
+            self.peers[idx] = Some(new_entry);
+            self.telemetry.accepted_count += 1;
+            return IngestDecision::Accepted {
+                trust_state,
+                updated: true,
+                evicted_unverified_lru: false,
+            };
+        }
+
+        if self.occupied_peers != u64::MAX {
+            let free_idx = (!self.occupied_peers).trailing_zeros() as usize;
+            self.peers[free_idx] = Some(new_entry);
+            self.occupied_peers |= 1u64 << free_idx;
+            self.telemetry.accepted_count += 1;
+            return IngestDecision::Accepted {
+                trust_state,
+                updated: false,
+                evicted_unverified_lru: false,
+            };
         }
 
         if let Some(idx) = victim_idx {
@@ -828,19 +885,24 @@ impl LanDiscoveryEngine {
 
     /// Hot-path zero-allocation lookup for `(peer_id, service)`, refreshing LRU sequence and
     /// verifying non-expiry at `now_ms`.
+    #[inline]
     pub fn lookup_peer(
         &mut self,
         peer_id: PeerId,
         service: LanServiceKind,
         now_ms: u64,
     ) -> Option<LanPeerEntry> {
-        for slot in &mut self.peers {
-            if let Some(entry) = slot
+        let mut omask = self.occupied_peers;
+        while omask != 0 {
+            let idx = omask.trailing_zeros() as usize;
+            omask &= omask - 1;
+            if let Some(entry) = &mut self.peers[idx]
                 && entry.peer_id == peer_id
                 && entry.service == service
             {
                 if entry.is_expired(now_ms) {
-                    *slot = None;
+                    self.peers[idx] = None;
+                    self.occupied_peers &= !(1u64 << idx);
                     self.telemetry.expired_reaped += 1;
                     return None;
                 }
@@ -853,13 +915,15 @@ impl LanDiscoveryEngine {
     }
 
     /// Number of active live cached peers.
-    pub fn cached_peer_count(&self) -> usize {
-        self.peers.iter().filter(|s| s.is_some()).count()
+    #[inline]
+    pub const fn cached_peer_count(&self) -> usize {
+        self.occupied_peers.count_ones() as usize
     }
 
     /// Number of pinned trusted peers.
-    pub fn pinned_peer_count(&self) -> usize {
-        self.pinned.iter().filter(|s| s.is_some()).count()
+    #[inline]
+    pub const fn pinned_peer_count(&self) -> usize {
+        self.pinned_mask.count_ones() as usize
     }
 
     /// Engine validation & flood telemetry counters.
@@ -867,38 +931,133 @@ impl LanDiscoveryEngine {
         self.telemetry
     }
 
-    /// Serializes live policy, pinned peer count, and telemetry summary JSON (`GET /net/discovery/policy`).
-    pub fn status_json(&self) -> String {
+    /// Writes live discovery policy, peer count, and telemetry JSON into `out` with zero heap
+    /// allocations once `out` has capacity (identical bytes to [`Self::status_json`]).
+    #[inline]
+    pub fn write_status_json_into(&self, out: &mut String) {
         let p = self.policy;
         let t = self.telemetry;
+        out.clear();
+        out.reserve(512);
+        out.push_str("{\"discovery_enabled\":");
+        push_json_bool(out, p.discovery_enabled);
+        out.push_str(",\"airgap_enabled\":");
+        push_json_bool(out, p.airgap_enabled);
+        out.push_str(",\"default_ttl_sec\":");
+        push_u64_dec(out, u64::from(p.default_ttl_sec));
+        out.push_str(",\"suppress_sensitive_on_lock_screen\":");
+        push_json_bool(out, p.suppress_sensitive_on_lock_screen);
+        out.push_str(",\"allow_paired_vr_on_lock_screen\":");
+        push_json_bool(out, p.allow_paired_vr_on_lock_screen);
+        out.push_str(",\"allow_untrusted_wifi_ingest\":");
+        push_json_bool(out, p.allow_untrusted_wifi_ingest);
+        out.push_str(",\"broadcast_services_mask\":");
+        push_u64_dec(out, u64::from(p.broadcast_services.0));
+        out.push_str(",\"usb_opt_in_mask\":");
+        push_u64_dec(out, u64::from(p.usb_isolated_opt_in_services.0));
+        out.push_str(",\"cached_peers\":");
+        push_u64_dec(out, self.cached_peer_count() as u64);
+        out.push_str(",\"pinned_peers\":");
+        push_u64_dec(out, self.pinned_peer_count() as u64);
+        out.push_str(",\"telemetry\":{\"announcements_seen\":");
+        push_u64_dec(out, t.announcements_seen);
+        out.push_str(",\"accepted_count\":");
+        push_u64_dec(out, t.accepted_count);
+        out.push_str(",\"rejected_malformed\":");
+        push_u64_dec(out, t.rejected_malformed);
+        out.push_str(",\"rejected_policy\":");
+        push_u64_dec(out, t.rejected_policy);
+        out.push_str(",\"fingerprint_mismatch_alerts\":");
+        push_u64_dec(out, t.fingerprint_mismatch_alerts);
+        out.push_str(",\"lru_flood_evictions\":");
+        push_u64_dec(out, t.lru_flood_evictions);
+        out.push_str(",\"expired_reaped\":");
+        push_u64_dec(out, t.expired_reaped);
+        out.push_str("}}\n");
+    }
+
+    /// Serializes live policy, pinned peer count, and telemetry summary JSON (`GET /net/discovery/policy`).
+    pub fn status_json(&self) -> String {
         let mut out = String::with_capacity(512);
-        let _ = writeln!(
-            out,
-            "{{\"discovery_enabled\":{},\"airgap_enabled\":{},\"default_ttl_sec\":{},\"suppress_sensitive_on_lock_screen\":{},\"allow_paired_vr_on_lock_screen\":{},\"allow_untrusted_wifi_ingest\":{},\"broadcast_services_mask\":{},\"usb_opt_in_mask\":{},\"cached_peers\":{},\"pinned_peers\":{},\"telemetry\":{{\"announcements_seen\":{},\"accepted_count\":{},\"rejected_malformed\":{},\"rejected_policy\":{},\"fingerprint_mismatch_alerts\":{},\"lru_flood_evictions\":{},\"expired_reaped\":{}}}}}",
-            p.discovery_enabled,
-            p.airgap_enabled,
-            p.default_ttl_sec,
-            p.suppress_sensitive_on_lock_screen,
-            p.allow_paired_vr_on_lock_screen,
-            p.allow_untrusted_wifi_ingest,
-            p.broadcast_services.0,
-            p.usb_isolated_opt_in_services.0,
-            self.cached_peer_count(),
-            self.pinned_peer_count(),
-            t.announcements_seen,
-            t.accepted_count,
-            t.rejected_malformed,
-            t.rejected_policy,
-            t.fingerprint_mismatch_alerts,
-            t.lru_flood_evictions,
-            t.expired_reaped,
-        );
+        self.write_status_json_into(&mut out);
         out
     }
 
+    #[inline]
     fn find_pin(&self, peer_id: PeerId) -> Option<&PinnedPeer> {
-        self.pinned.iter().flatten().find(|p| p.peer_id == peer_id)
+        let mut pmask = self.pinned_mask;
+        while pmask != 0 {
+            let idx = pmask.trailing_zeros() as usize;
+            pmask &= pmask - 1;
+            if let Some(pin) = &self.pinned[idx]
+                && pin.peer_id == peer_id
+            {
+                return Some(pin);
+            }
+        }
+        None
     }
+}
+
+fn encode_discovery_parts_into<'a>(
+    policy: DiscoveryPolicy,
+    pin_count: usize,
+    out: &mut Vec<u8>,
+    pins: impl Iterator<Item = &'a PinnedPeer> + Clone,
+) -> Result<(), &'static str> {
+    if pin_count > MAX_PINNED_PEERS {
+        return Err("too many pinned peers");
+    }
+    let mut seen_ids = [PeerId::default(); MAX_PINNED_PEERS];
+    let mut idx = 0usize;
+    for pin in pins.clone() {
+        if idx >= pin_count {
+            return Err("pinned peer count mismatch");
+        }
+        if pin.peer_id.as_str().is_empty() {
+            return Err("pinned peer id must not be empty");
+        }
+        if pin.fingerprint == [0u8; 32] {
+            return Err("pinned peer fingerprint must not be all zeros");
+        }
+        if seen_ids[..idx].contains(&pin.peer_id) {
+            return Err("duplicate pinned peer id");
+        }
+        seen_ids[idx] = pin.peer_id;
+        idx += 1;
+    }
+    if idx != pin_count {
+        return Err("pinned peer count mismatch");
+    }
+
+    let p = policy.sanitized();
+    out.clear();
+    out.reserve(24 + pin_count * PINNED_RECORD_BYTES + 4);
+    out.extend_from_slice(&LAN_DISCOVERY_MAGIC);
+    out.push(LAN_DISCOVERY_VERSION);
+    out.push(0);
+
+    let flags = u8::from(p.discovery_enabled)
+        | (u8::from(p.airgap_enabled) << 1)
+        | (u8::from(p.suppress_sensitive_on_lock_screen) << 2)
+        | (u8::from(p.allow_paired_vr_on_lock_screen) << 3)
+        | (u8::from(p.allow_untrusted_wifi_ingest) << 4);
+    out.push(flags);
+    out.extend_from_slice(&p.default_ttl_sec.to_le_bytes());
+    out.extend_from_slice(&p.broadcast_services.0.to_le_bytes());
+    out.extend_from_slice(&p.usb_isolated_opt_in_services.0.to_le_bytes());
+
+    out.push(pin_count as u8);
+    for pin in pins {
+        out.push(pin.peer_id.len);
+        out.extend_from_slice(&pin.peer_id.bytes);
+        out.extend_from_slice(&pin.fingerprint);
+        out.extend_from_slice(&(pin.allowed_services.0 & 0x007F).to_le_bytes());
+    }
+
+    let crc = crc32_ieee(out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 /// Serializable CRC32-authenticated `CRNLAN01` discovery configuration and pinned peer list.
@@ -911,57 +1070,29 @@ pub struct LanDiscoveryConfig {
 }
 
 impl LanDiscoveryConfig {
+    /// Encodes policy and pinned peers into caller buffer `out` with zero heap allocations once
+    /// `out` holds capacity.
+    #[inline]
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        encode_discovery_parts_into(
+            self.policy,
+            self.pinned_peers.len(),
+            out,
+            self.pinned_peers.iter(),
+        )
+    }
+
     /// Encodes policy and pinned peers into a CRC32-authenticated `CRNLAN01` binary payload.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        if self.pinned_peers.len() > MAX_PINNED_PEERS {
-            return Err("too many pinned peers");
-        }
-        for (idx, pin) in self.pinned_peers.iter().enumerate() {
-            if pin.peer_id.as_str().is_empty() {
-                return Err("pinned peer id must not be empty");
-            }
-            if pin.fingerprint == [0u8; 32] {
-                return Err("pinned peer fingerprint must not be all zeros");
-            }
-            if self.pinned_peers[..idx]
-                .iter()
-                .any(|prev| prev.peer_id == pin.peer_id)
-            {
-                return Err("duplicate pinned peer id");
-            }
-        }
-
-        let p = self.policy.sanitized();
         let mut out = Vec::with_capacity(24 + self.pinned_peers.len() * PINNED_RECORD_BYTES + 4);
-        out.extend_from_slice(&LAN_DISCOVERY_MAGIC);
-        out.push(LAN_DISCOVERY_VERSION);
-        out.push(0);
-
-        let flags = u8::from(p.discovery_enabled)
-            | (u8::from(p.airgap_enabled) << 1)
-            | (u8::from(p.suppress_sensitive_on_lock_screen) << 2)
-            | (u8::from(p.allow_paired_vr_on_lock_screen) << 3)
-            | (u8::from(p.allow_untrusted_wifi_ingest) << 4);
-        out.push(flags);
-        out.extend_from_slice(&p.default_ttl_sec.to_le_bytes());
-        out.extend_from_slice(&p.broadcast_services.0.to_le_bytes());
-        out.extend_from_slice(&p.usb_isolated_opt_in_services.0.to_le_bytes());
-
-        out.push(self.pinned_peers.len() as u8);
-        for pin in &self.pinned_peers {
-            out.push(pin.peer_id.len);
-            out.extend_from_slice(&pin.peer_id.bytes);
-            out.extend_from_slice(&pin.fingerprint);
-            out.extend_from_slice(&(pin.allowed_services.0 & 0x007F).to_le_bytes());
-        }
-
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// Decodes a `CRNLAN01` payload fail-closed on invalid magic, bounds, padding, or CRC32.
-    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+    /// Decodes a `CRNLAN01` payload into existing `out` reusing `out.pinned_peers` capacity
+    /// with zero heap allocations in steady state.
+    #[inline]
+    pub fn decode_into(bytes: &[u8], out: &mut Self) -> Result<(), &'static str> {
         // Header(10) + policy(9) + count(1) + crc(4) = 24 min.
         if bytes.len() < 24 || bytes.len() > 4096 {
             return Err("invalid LAN discovery config length");
@@ -1009,8 +1140,9 @@ impl LanDiscoveryConfig {
             return Err("LAN discovery trailing byte mismatch");
         }
 
+        out.pinned_peers.clear();
+        out.pinned_peers.reserve(pin_count);
         let mut cursor = 20usize;
-        let mut pinned_peers = Vec::with_capacity(pin_count);
         for _ in 0..pin_count {
             let rec = &body[cursor..cursor + PINNED_RECORD_BYTES];
             cursor += PINNED_RECORD_BYTES;
@@ -1024,10 +1156,7 @@ impl LanDiscoveryConfig {
             }
             let s = core::str::from_utf8(&raw_id[..len]).map_err(|_| "invalid UTF-8 in peer id")?;
             let peer_id = PeerId::parse(s)?;
-            if pinned_peers
-                .iter()
-                .any(|p: &PinnedPeer| p.peer_id == peer_id)
-            {
+            if out.pinned_peers.iter().any(|p| p.peer_id == peer_id) {
                 return Err("duplicate pinned peer id");
             }
             let mut fingerprint = [0u8; 32];
@@ -1039,26 +1168,31 @@ impl LanDiscoveryConfig {
             if (svc_raw & !0x007F) != 0 {
                 return Err("corrupt pinned service mask");
             }
-            pinned_peers.push(PinnedPeer {
+            out.pinned_peers.push(PinnedPeer {
                 peer_id,
                 fingerprint,
                 allowed_services: ServiceMask(svc_raw),
             });
         }
 
-        Ok(Self {
-            policy: DiscoveryPolicy {
-                discovery_enabled: (flags & 0x01) != 0,
-                airgap_enabled: (flags & 0x02) != 0,
-                default_ttl_sec,
-                suppress_sensitive_on_lock_screen: (flags & 0x04) != 0,
-                allow_paired_vr_on_lock_screen: (flags & 0x08) != 0,
-                allow_untrusted_wifi_ingest: (flags & 0x10) != 0,
-                broadcast_services: ServiceMask(bcast_mask),
-                usb_isolated_opt_in_services: ServiceMask(usb_mask),
-            },
-            pinned_peers,
-        })
+        out.policy = DiscoveryPolicy {
+            discovery_enabled: (flags & 0x01) != 0,
+            airgap_enabled: (flags & 0x02) != 0,
+            default_ttl_sec,
+            suppress_sensitive_on_lock_screen: (flags & 0x04) != 0,
+            allow_paired_vr_on_lock_screen: (flags & 0x08) != 0,
+            allow_untrusted_wifi_ingest: (flags & 0x10) != 0,
+            broadcast_services: ServiceMask(bcast_mask),
+            usb_isolated_opt_in_services: ServiceMask(usb_mask),
+        };
+        Ok(())
+    }
+
+    /// Decodes a `CRNLAN01` payload fail-closed on invalid magic, bounds, padding, or CRC32.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut out = Self::default();
+        Self::decode_into(bytes, &mut out)?;
+        Ok(out)
     }
 
     /// Decodes persisted bytes or resets fail-closed to defaults alongside the failure cause.
@@ -1117,45 +1251,71 @@ pub fn run_selftest() -> (bool, String) {
         false,
     ) == BroadcastDecision::AirgapActive;
 
-    let cfg = engine.export_config();
-    let mut encoded = cfg.encode().unwrap_or_default();
+    let mut encoded = Vec::with_capacity(256);
+    let _ = engine.encode_config_into(&mut encoded);
     let crc_ok = LanDiscoveryConfig::decode(&encoded).is_ok();
     if let Some(last) = encoded.last_mut() {
         *last ^= 0x55;
     }
     let tamper_rejected = LanDiscoveryConfig::decode(&encoded).is_err();
 
+    let pinned_ok = matches!(ok_ing, IngestDecision::Accepted { .. });
+    let mitm_rejected = matches!(
+        mitm_ing,
+        IngestDecision::Rejected(IngestRejectReason::FingerprintMismatchAlert)
+    );
     let passed = matches!(
         ok_ing,
         IngestDecision::Accepted {
             trust_state: PeerTrustState::PinnedTrusted,
             ..
         }
-    ) && matches!(
-        mitm_ing,
-        IngestDecision::Rejected(IngestRejectReason::FingerprintMismatchAlert)
-    ) && wifi_blocked
+    ) && mitm_rejected
+        && wifi_blocked
         && airgap_blocked
         && crc_ok
         && tamper_rejected;
 
-    let json = format!(
-        "{{\"ok\":{passed},\"passed\":{passed},\"pinned_ok\":{},\"mitm_rejected\":{},\"wifi_blocked\":{wifi_blocked},\"airgap_blocked\":{airgap_blocked},\"crnlan01_ok\":{crc_ok},\"corrupt_rejected\":{tamper_rejected}}}\n",
-        matches!(ok_ing, IngestDecision::Accepted { .. }),
-        matches!(
-            mitm_ing,
-            IngestDecision::Rejected(IngestRejectReason::FingerprintMismatchAlert)
-        )
-    );
+    let mut json = String::with_capacity(192);
+    json.push_str("{\"ok\":");
+    push_json_bool(&mut json, passed);
+    json.push_str(",\"passed\":");
+    push_json_bool(&mut json, passed);
+    json.push_str(",\"pinned_ok\":");
+    push_json_bool(&mut json, pinned_ok);
+    json.push_str(",\"mitm_rejected\":");
+    push_json_bool(&mut json, mitm_rejected);
+    json.push_str(",\"wifi_blocked\":");
+    push_json_bool(&mut json, wifi_blocked);
+    json.push_str(",\"airgap_blocked\":");
+    push_json_bool(&mut json, airgap_blocked);
+    json.push_str(",\"crnlan01_ok\":");
+    push_json_bool(&mut json, crc_ok);
+    json.push_str(",\"corrupt_rejected\":");
+    push_json_bool(&mut json, tamper_rejected);
+    json.push_str("}\n");
     (passed, json)
 }
 
 #[inline]
-const fn is_bidi_or_invisible(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
-    )
+fn push_json_bool(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
+}
+
+fn push_u64_dec(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
 }
 
 #[inline]

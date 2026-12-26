@@ -3,7 +3,7 @@
 //! degradation escalation, SSD endurance write-amplification guard, and CRC32-authenticated
 //! `CRNNVM01` policy persistence (`#7`, `#274`, `#1`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
@@ -297,10 +297,11 @@ impl NvmeHealthPolicyConfig {
             .saturating_sub(self.thermal_hysteresis_c)
     }
 
-    /// Encodes this validated policy as an authenticated 32-byte `CRNNVM01` binary frame.
-    pub fn encode(&self) -> Result<[u8; NVME_CODEC_LEN], NvmeHealthError> {
+    /// Encodes this validated policy as an authenticated 32-byte `CRNNVM01` frame in place with
+    /// zero heap allocations.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut [u8; NVME_CODEC_LEN]) -> Result<(), NvmeHealthError> {
         self.validate()?;
-        let mut buf = [0u8; NVME_CODEC_LEN];
         buf[0..8].copy_from_slice(NVME_CODEC_MAGIC);
         buf[8..10].copy_from_slice(&NVME_CODEC_VERSION.to_le_bytes());
         buf[10] = u8::from(self.auto_disable_prewarm_on_degraded);
@@ -313,6 +314,14 @@ impl NvmeHealthPolicyConfig {
         buf[24..28].copy_from_slice(&self.max_sustained_write_mib_per_min.to_le_bytes());
         let crc = crc32_ieee(&buf[..28]);
         buf[28..32].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encodes this validated policy as an authenticated 32-byte `CRNNVM01` binary frame.
+    #[inline]
+    pub fn encode(&self) -> Result<[u8; NVME_CODEC_LEN], NvmeHealthError> {
+        let mut buf = [0u8; NVME_CODEC_LEN];
+        self.encode_into(&mut buf)?;
         Ok(buf)
     }
 
@@ -708,6 +717,7 @@ impl DriveSlotState {
 #[derive(Clone, Debug)]
 pub struct NvmeHealthMonitor {
     policy: NvmeHealthPolicyConfig,
+    occupied_mask: u8,
     drives: [Option<DriveSlotState>; MAX_NVME_DRIVES],
 }
 
@@ -730,6 +740,7 @@ impl NvmeHealthMonitor {
                 max_sustained_write_mib_per_min: DEFAULT_MAX_SUSTAINED_WRITE_MIB_PER_MIN,
                 auto_disable_prewarm_on_degraded: true,
             },
+            occupied_mask: 0,
             drives: [None; MAX_NVME_DRIVES],
         }
     }
@@ -756,11 +767,15 @@ impl NvmeHealthMonitor {
 
     /// Removes a detached drive from the fixed-capacity tracking table.
     pub fn remove_drive(&mut self, drive_id: DriveId) -> Result<(), NvmeHealthError> {
-        for slot in &mut self.drives {
-            if let Some(drive) = slot
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(drive) = self.drives[idx]
                 && drive.drive_id == drive_id
             {
-                *slot = None;
+                self.drives[idx] = None;
+                self.occupied_mask &= !(1u8 << idx);
                 return Ok(());
             }
         }
@@ -769,11 +784,38 @@ impl NvmeHealthMonitor {
 
     /// Returns telemetry summary for one tracked drive if registered.
     pub fn drive_summary(&self, drive_id: DriveId) -> Option<DriveHealthSummary> {
-        self.drives
-            .iter()
-            .flatten()
-            .find(|d| d.drive_id == drive_id)
-            .map(DriveSlotState::summary)
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(drive) = self.drives[idx]
+                && drive.drive_id == drive_id
+            {
+                return Some(drive.summary());
+            }
+        }
+        None
+    }
+
+    /// Populates `out` with active drive summaries with zero heap allocations and returns count.
+    pub fn drive_summaries_into(
+        &self,
+        out: &mut [Option<DriveHealthSummary>; MAX_NVME_DRIVES],
+    ) -> usize {
+        let mut count = 0usize;
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(drive) = self.drives[idx] {
+                out[count] = Some(drive.summary());
+                count += 1;
+            }
+        }
+        for slot in &mut out[count..] {
+            *slot = None;
+        }
+        count
     }
 
     /// Evaluates one SMART sample with zero heap allocations and updates hysteresis and rate windows.
@@ -957,7 +999,13 @@ impl NvmeHealthMonitor {
             total_observed_media_errors: 0,
         };
 
-        for slot in self.drives.iter().flatten() {
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(slot) = self.drives[idx] else {
+                continue;
+            };
             snap.tracked_drives += 1;
             match slot.last_tier {
                 DriveHealthTier::Healthy => snap.healthy_drives += 1,
@@ -995,19 +1043,24 @@ impl NvmeHealthMonitor {
         snap
     }
 
+    #[inline]
     fn find_or_allocate_slot(&mut self, drive_id: DriveId) -> Result<usize, NvmeHealthError> {
-        let mut free_idx = None;
-        for (idx, slot) in self.drives.iter().enumerate() {
-            match slot {
-                Some(existing) if existing.drive_id == drive_id => return Ok(idx),
-                None if free_idx.is_none() => free_idx = Some(idx),
-                _ => {}
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(existing) = &self.drives[idx]
+                && existing.drive_id == drive_id
+            {
+                return Ok(idx);
             }
         }
-        let Some(idx) = free_idx else {
+        if self.occupied_mask == u8::MAX {
             return Err(NvmeHealthError::DriveTableFull);
-        };
+        }
+        let idx = (!self.occupied_mask).trailing_zeros() as usize;
         self.drives[idx] = Some(DriveSlotState::new(drive_id));
+        self.occupied_mask |= 1u8 << idx;
         Ok(idx)
     }
 }
@@ -1090,17 +1143,33 @@ pub struct NvmeHealthSelftestReport {
 }
 
 impl NvmeHealthSelftestReport {
+    /// Writes this selftest report as deterministic compact JSON into `out` with zero heap
+    /// allocations once `out` holds capacity.
+    #[inline]
+    pub fn write_json_into(&self, out: &mut String) {
+        let bstr = |v: bool| if v { "true" } else { "false" };
+        out.clear();
+        out.reserve(192);
+        out.push_str("{\"ok\":");
+        out.push_str(bstr(self.ok));
+        out.push_str(",\"thermal_hysteresis_ok\":");
+        out.push_str(bstr(self.thermal_hysteresis_ok));
+        out.push_str(",\"media_spare_escalation_ok\":");
+        out.push_str(bstr(self.media_spare_escalation_ok));
+        out.push_str(",\"endurance_write_guard_ok\":");
+        out.push_str(bstr(self.endurance_write_guard_ok));
+        out.push_str(",\"codec_integrity_ok\":");
+        out.push_str(bstr(self.codec_integrity_ok));
+        out.push_str(",\"multi_drive_isolation_ok\":");
+        out.push_str(bstr(self.multi_drive_isolation_ok));
+        out.push_str("}\n");
+    }
+
     /// Formats this selftest report as deterministic JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"thermal_hysteresis_ok\":{},\"media_spare_escalation_ok\":{},\"endurance_write_guard_ok\":{},\"codec_integrity_ok\":{},\"multi_drive_isolation_ok\":{}}}\n",
-            self.ok,
-            self.thermal_hysteresis_ok,
-            self.media_spare_escalation_ok,
-            self.endurance_write_guard_ok,
-            self.codec_integrity_ok,
-            self.multi_drive_isolation_ok,
-        )
+        let mut out = String::with_capacity(192);
+        self.write_json_into(&mut out);
+        out
     }
 }
 

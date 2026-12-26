@@ -893,9 +893,30 @@ pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFo
     Some((fb.width, fb.height, stride_bytes, fmt, out))
 }
 
-pub(crate) fn write_shadow_pixels(src: &[u32]) {
-    write_shadow_pixels_no_seq(src);
+pub(crate) fn write_shadow_pixels_strided(
+    src: &[u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> bool {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    let fb = unsafe { &mut *ptr };
+    if cranos_runtime::vram_layout::copy_strided_pixels_into(
+        &mut fb.shadow,
+        src,
+        width,
+        height,
+        stride_px,
+    )
+    .is_none()
+    {
+        return false;
+    }
     mark_live_content_completed();
+    true
 }
 
 pub(crate) fn write_shadow_pixels_no_seq(src: &[u32]) {

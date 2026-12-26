@@ -1,7 +1,7 @@
 //! Every color, radius, distance, type size and duration of the desktop.
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::boxed::Box;
 use std::sync::RwLock;
 
@@ -12,9 +12,10 @@ pub use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 
 static APPEARANCE: AtomicU8 = AtomicU8::new(Appearance::Dark as u8);
 static ACCENT: AtomicU8 = AtomicU8::new(Accent::Blue as u8);
+static HAS_CUSTOM: AtomicBool = AtomicBool::new(false);
 
 std::thread_local! {
-    /// Counts the changes of the look for the views that read it.
+    // Counts the changes of the look for the views that read it.
     static CHANGES: Cell<Option<MutableState<u32>>> = const { Cell::new(None) };
 }
 
@@ -77,7 +78,16 @@ pub fn appearance() -> Appearance {
 
 /// Selects the palette. The views follow after [`FollowLook`].
 pub fn set_look(look: DesktopLook) {
-    let custom = CUSTOM.write().ok().and_then(|mut custom| custom.take()).is_some();
+    let custom = if HAS_CUSTOM.load(Ordering::Acquire) {
+        let cleared = CUSTOM.write().ok().and_then(|mut custom| {
+            let had = custom.take().is_some();
+            HAS_CUSTOM.store(false, Ordering::Release);
+            had.then_some(())
+        });
+        cleared.is_some()
+    } else {
+        false
+    };
     let before = (APPEARANCE.swap(look.appearance as u8, Ordering::Relaxed), ACCENT.swap(look.accent as u8, Ordering::Relaxed));
     if custom || before != (look.appearance as u8, look.accent as u8) {
         announce();
@@ -245,14 +255,14 @@ pub const fn accent_color(accent: Accent, look: Appearance) -> Color {
     }
 }
 
-/// White text needs a fill that is darker than the middle of the perceived brightness.
+// White text needs a fill that is darker than the middle of the perceived brightness.
 const fn with_accent(look: Palette, accent: Color) -> Palette {
     let bright = 0.299 * accent.0 + 0.587 * accent.1 + 0.114 * accent.2 > 0.62;
     let on_accent = if bright { rgb(24, 24, 27) } else { WHITE };
     Palette { accent, on_accent, ..look }
 }
 
-/// The palettes of one accent, in the order of [`Appearance`].
+// The palettes of one accent, in the order of [`Appearance`].
 const fn pair(accent: Accent) -> [Palette; 2] {
     [
         with_accent(DARK, accent_color(accent, Appearance::Dark)),
@@ -260,7 +270,7 @@ const fn pair(accent: Accent) -> [Palette; 2] {
     ]
 }
 
-/// The palettes of each accent, in the order of [`Accent`].
+// The palettes of each accent, in the order of [`Accent`].
 static PALETTES: [[Palette; 2]; 8] = [
     pair(Accent::Blue),
     pair(Accent::Purple),
@@ -272,15 +282,19 @@ static PALETTES: [[Palette; 2]; 8] = [
     pair(Accent::Graphite),
 ];
 
-/// Both palettes with an accent color that a tool set.
+// Both palettes with an accent color that a tool set.
 static CUSTOM: RwLock<Option<&'static [Palette; 2]>> = RwLock::new(None);
 
 /// The palette of the current look.
 pub fn palette() -> &'static Palette {
     let look = appearance() as usize;
-    let custom = CUSTOM.read().ok().and_then(|custom| *custom);
+    if HAS_CUSTOM.load(Ordering::Acquire)
+        && let Some(custom) = CUSTOM.read().ok().and_then(|custom| *custom)
+    {
+        return &custom[look];
+    }
     let accent = usize::from(ACCENT.load(Ordering::Relaxed)).min(PALETTES.len() - 1);
-    &custom.unwrap_or(&PALETTES[accent])[look]
+    &PALETTES[accent][look]
 }
 
 /// The palette of a look that the desktop may not use now, for a picture of it.
@@ -305,6 +319,7 @@ pub fn set_accent((r, g, b): (u8, u8, u8)) {
     let pair = [with_accent(DARK, accent), with_accent(LIGHT, accent)];
     if let Ok(mut custom) = CUSTOM.write() {
         *custom = Some(Box::leak(Box::new(pair)));
+        HAS_CUSTOM.store(true, Ordering::Release);
     }
     announce();
 }

@@ -8,12 +8,15 @@
 //! - `HC_ZYGOTE_RECV  = 0xC4A0_0019`: guest polls next host command (`Spawn`, `Kill`, `Focus`, `OpenFile`, `Shutdown`)
 //! - `HC_ZYGOTE_EVENT = 0xC4A0_001A`: guest reports lifecycle events (`Spawned`, `Exited`, `Error`)
 
+#![forbid(unsafe_code)]
+
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::clipboard::ClipboardPolicy;
-use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::guest_net::{Ports, VrPeerGrant};
+use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
 use crate::vfs_bridge::ContainerMount;
 
@@ -99,13 +102,66 @@ pub enum ZygoteEvent {
     },
 }
 
-fn push_len_str(out: &mut Vec<u8>, s: &str) -> Result<(), &'static str> {
+fn validate_zygote_str(s: &str) -> Result<(), &'static str> {
     if s.len() > 512 || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
         return Err("invalid zygote string field");
     }
+    Ok(())
+}
+
+fn push_len_str_unchecked(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u16).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
-    Ok(())
+}
+
+fn encoded_command_payload_len(cmd: &ZygoteCommand) -> Result<usize, &'static str> {
+    let payload_len = match cmd {
+        ZygoteCommand::Spawn {
+            program,
+            home_subpath,
+            mounts_csv,
+            open_file,
+            wine_exe,
+            wine_workdir,
+            wine_args,
+            ..
+        } => {
+            if program.is_empty()
+                || program.len() > 48
+                || !program
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err("invalid zygote program identifier");
+            }
+            for s in [
+                program.as_str(),
+                home_subpath.as_str(),
+                mounts_csv.as_str(),
+                open_file.as_str(),
+            ] {
+                validate_zygote_str(s)?;
+            }
+            let mut len =
+                8 + program.len() + home_subpath.len() + mounts_csv.len() + open_file.len() + 4;
+            if !wine_exe.is_empty() || !wine_workdir.is_empty() || !wine_args.is_empty() {
+                for s in [wine_exe.as_str(), wine_workdir.as_str(), wine_args.as_str()] {
+                    validate_zygote_str(s)?;
+                }
+                len += 6 + wine_exe.len() + wine_workdir.len() + wine_args.len();
+            }
+            len
+        }
+        ZygoteCommand::Kill { .. } | ZygoteCommand::Focus { .. } | ZygoteCommand::Shutdown => 0,
+        ZygoteCommand::OpenFile { grant_path, .. } => {
+            validate_zygote_str(grant_path)?;
+            2 + grant_path.len()
+        }
+    };
+    if ZYGOTE_HEADER_BYTES + payload_len > MAX_ZYGOTE_MSG_BYTES {
+        return Err("zygote command exceeds max message size");
+    }
+    Ok(payload_len)
 }
 
 fn read_len_str<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, &'static str> {
@@ -122,14 +178,32 @@ fn read_len_str<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, &'static 
     Ok(s)
 }
 
-/// Encodes a [`ZygoteCommand`] into a compact wire frame (`<= MAX_ZYGOTE_MSG_BYTES`).
-pub fn encode_command(cmd: &ZygoteCommand) -> Result<Vec<u8>, &'static str> {
-    let mut payload = Vec::new();
+/// Encodes a [`ZygoteCommand`] directly into `out` (`<= MAX_ZYGOTE_MSG_BYTES`) without
+/// intermediate allocations.
+pub fn encode_command_into(cmd: &ZygoteCommand, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let payload_len = encoded_command_payload_len(cmd)?;
+    out.clear();
+    out.reserve(ZYGOTE_HEADER_BYTES + payload_len);
     let (op, app_id, arg0, arg1) = match cmd {
         ZygoteCommand::Spawn {
             app_id,
             surface_id,
             flags,
+            ..
+        } => (CMD_SPAWN, *app_id, *surface_id, *flags),
+        ZygoteCommand::Kill { app_id } => (CMD_KILL, *app_id, 0, 0),
+        ZygoteCommand::Focus { app_id } => (CMD_FOCUS, *app_id, 0, 0),
+        ZygoteCommand::OpenFile { app_id, .. } => (CMD_OPEN_FILE, *app_id, 0, 0),
+        ZygoteCommand::Shutdown => (CMD_SHUTDOWN, 0, 0, 0),
+    };
+    out.extend_from_slice(&ZYGOTE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&op.to_le_bytes());
+    out.extend_from_slice(&(payload_len as u16).to_le_bytes());
+    out.extend_from_slice(&app_id.to_le_bytes());
+    out.extend_from_slice(&arg1.to_le_bytes());
+    out.extend_from_slice(&arg0.to_le_bytes());
+    match cmd {
+        ZygoteCommand::Spawn {
             mem_limit_mib,
             program,
             home_subpath,
@@ -138,51 +212,63 @@ pub fn encode_command(cmd: &ZygoteCommand) -> Result<Vec<u8>, &'static str> {
             wine_exe,
             wine_workdir,
             wine_args,
+            ..
         } => {
-            if program.is_empty()
-                || program.len() > 48
-                || !program
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
-                return Err("invalid zygote program identifier");
-            }
-            push_len_str(&mut payload, program)?;
-            push_len_str(&mut payload, home_subpath)?;
-            push_len_str(&mut payload, mounts_csv)?;
-            push_len_str(&mut payload, open_file)?;
-            payload.extend_from_slice(&mem_limit_mib.to_le_bytes());
+            push_len_str_unchecked(out, program);
+            push_len_str_unchecked(out, home_subpath);
+            push_len_str_unchecked(out, mounts_csv);
+            push_len_str_unchecked(out, open_file);
+            out.extend_from_slice(&mem_limit_mib.to_le_bytes());
             if !wine_exe.is_empty() || !wine_workdir.is_empty() || !wine_args.is_empty() {
-                push_len_str(&mut payload, wine_exe)?;
-                push_len_str(&mut payload, wine_workdir)?;
-                push_len_str(&mut payload, wine_args)?;
+                push_len_str_unchecked(out, wine_exe);
+                push_len_str_unchecked(out, wine_workdir);
+                push_len_str_unchecked(out, wine_args);
             }
-            (CMD_SPAWN, *app_id, *surface_id, *flags)
         }
-        ZygoteCommand::Kill { app_id } => (CMD_KILL, *app_id, 0, 0),
-        ZygoteCommand::Focus { app_id } => (CMD_FOCUS, *app_id, 0, 0),
-        ZygoteCommand::OpenFile { app_id, grant_path } => {
-            push_len_str(&mut payload, grant_path)?;
-            (CMD_OPEN_FILE, *app_id, 0, 0)
+        ZygoteCommand::OpenFile { grant_path, .. } => {
+            push_len_str_unchecked(out, grant_path);
         }
-        ZygoteCommand::Shutdown => (CMD_SHUTDOWN, 0, 0, 0),
-    };
-    if ZYGOTE_HEADER_BYTES + payload.len() > MAX_ZYGOTE_MSG_BYTES {
-        return Err("zygote command exceeds max message size");
+        ZygoteCommand::Kill { .. } | ZygoteCommand::Focus { .. } | ZygoteCommand::Shutdown => {}
     }
-    let mut frame = Vec::with_capacity(ZYGOTE_HEADER_BYTES + payload.len());
-    frame.extend_from_slice(&ZYGOTE_MAGIC.to_le_bytes());
-    frame.extend_from_slice(&op.to_le_bytes());
-    frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-    frame.extend_from_slice(&app_id.to_le_bytes());
-    frame.extend_from_slice(&arg1.to_le_bytes());
-    frame.extend_from_slice(&arg0.to_le_bytes());
-    frame.extend_from_slice(&payload);
+    Ok(())
+}
+
+/// Encodes a [`ZygoteCommand`] into a compact wire frame (`<= MAX_ZYGOTE_MSG_BYTES`).
+pub fn encode_command(cmd: &ZygoteCommand) -> Result<Vec<u8>, &'static str> {
+    let payload_len = encoded_command_payload_len(cmd)?;
+    let mut frame = Vec::with_capacity(ZYGOTE_HEADER_BYTES + payload_len);
+    encode_command_into(cmd, &mut frame)?;
     Ok(frame)
 }
 
-/// Decodes a [`ZygoteCommand`] from wire bytes (used in tests and host verification).
-pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
+enum DecodedCommandRefs<'a> {
+    Spawn {
+        app_id: u32,
+        surface_id: u64,
+        flags: u32,
+        mem_limit_mib: u32,
+        program: &'a str,
+        home_subpath: &'a str,
+        mounts_csv: &'a str,
+        open_file: &'a str,
+        wine_exe: &'a str,
+        wine_workdir: &'a str,
+        wine_args: &'a str,
+    },
+    Kill {
+        app_id: u32,
+    },
+    Focus {
+        app_id: u32,
+    },
+    OpenFile {
+        app_id: u32,
+        grant_path: &'a str,
+    },
+    Shutdown,
+}
+
+fn parse_command_refs<'a>(frame: &'a [u8]) -> Result<DecodedCommandRefs<'a>, &'static str> {
     if frame.len() < ZYGOTE_HEADER_BYTES {
         return Err("zygote command frame too short");
     }
@@ -204,10 +290,10 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
     let mut pos = 0usize;
     match op {
         CMD_SPAWN => {
-            let program = String::from(read_len_str(pay, &mut pos)?);
-            let home_subpath = String::from(read_len_str(pay, &mut pos)?);
-            let mounts_csv = String::from(read_len_str(pay, &mut pos)?);
-            let open_file = String::from(read_len_str(pay, &mut pos)?);
+            let program = read_len_str(pay, &mut pos)?;
+            let home_subpath = read_len_str(pay, &mut pos)?;
+            let mounts_csv = read_len_str(pay, &mut pos)?;
+            let open_file = read_len_str(pay, &mut pos)?;
             if pos + 4 > pay.len() {
                 return Err("missing mem_limit_mib in CMD_SPAWN");
             }
@@ -215,14 +301,14 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
                 u32::from_le_bytes([pay[pos], pay[pos + 1], pay[pos + 2], pay[pos + 3]]);
             pos += 4;
             let (wine_exe, wine_workdir, wine_args) = if pos < pay.len() {
-                let exe = String::from(read_len_str(pay, &mut pos)?);
-                let wd = String::from(read_len_str(pay, &mut pos)?);
-                let args = String::from(read_len_str(pay, &mut pos)?);
+                let exe = read_len_str(pay, &mut pos)?;
+                let wd = read_len_str(pay, &mut pos)?;
+                let args = read_len_str(pay, &mut pos)?;
                 (exe, wd, args)
             } else {
-                (String::new(), String::new(), String::new())
+                ("", "", "")
             };
-            Ok(ZygoteCommand::Spawn {
+            Ok(DecodedCommandRefs::Spawn {
                 app_id,
                 surface_id: arg0,
                 flags: arg1,
@@ -236,15 +322,119 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
                 wine_args,
             })
         }
-        CMD_KILL => Ok(ZygoteCommand::Kill { app_id }),
-        CMD_FOCUS => Ok(ZygoteCommand::Focus { app_id }),
+        CMD_KILL => Ok(DecodedCommandRefs::Kill { app_id }),
+        CMD_FOCUS => Ok(DecodedCommandRefs::Focus { app_id }),
         CMD_OPEN_FILE => {
-            let grant_path = String::from(read_len_str(pay, &mut pos)?);
-            Ok(ZygoteCommand::OpenFile { app_id, grant_path })
+            let grant_path = read_len_str(pay, &mut pos)?;
+            Ok(DecodedCommandRefs::OpenFile { app_id, grant_path })
         }
-        CMD_SHUTDOWN => Ok(ZygoteCommand::Shutdown),
+        CMD_SHUTDOWN => Ok(DecodedCommandRefs::Shutdown),
         _ => Err("unknown zygote command opcode"),
     }
+}
+
+/// Decodes a [`ZygoteCommand`] into `out`, reusing existing `String` capacity when variants match.
+pub fn decode_command_into(frame: &[u8], out: &mut ZygoteCommand) -> Result<(), &'static str> {
+    let assign_str = |dst: &mut String, src: &str| {
+        dst.clear();
+        dst.push_str(src);
+    };
+    match (parse_command_refs(frame)?, out) {
+        (
+            DecodedCommandRefs::Spawn {
+                app_id,
+                surface_id,
+                flags,
+                mem_limit_mib,
+                program,
+                home_subpath,
+                mounts_csv,
+                open_file,
+                wine_exe,
+                wine_workdir,
+                wine_args,
+            },
+            ZygoteCommand::Spawn {
+                app_id: d_app_id,
+                surface_id: d_surface_id,
+                flags: d_flags,
+                mem_limit_mib: d_mem,
+                program: d_prog,
+                home_subpath: d_home,
+                mounts_csv: d_mounts,
+                open_file: d_open,
+                wine_exe: d_exe,
+                wine_workdir: d_wd,
+                wine_args: d_args,
+            },
+        ) => {
+            *d_app_id = app_id;
+            *d_surface_id = surface_id;
+            *d_flags = flags;
+            *d_mem = mem_limit_mib;
+            assign_str(d_prog, program);
+            assign_str(d_home, home_subpath);
+            assign_str(d_mounts, mounts_csv);
+            assign_str(d_open, open_file);
+            assign_str(d_exe, wine_exe);
+            assign_str(d_wd, wine_workdir);
+            assign_str(d_args, wine_args);
+        }
+        (
+            DecodedCommandRefs::OpenFile { app_id, grant_path },
+            ZygoteCommand::OpenFile {
+                app_id: d_app_id,
+                grant_path: d_grant,
+            },
+        ) => {
+            *d_app_id = app_id;
+            assign_str(d_grant, grant_path);
+        }
+        (refs, dst) => {
+            *dst = match refs {
+                DecodedCommandRefs::Spawn {
+                    app_id,
+                    surface_id,
+                    flags,
+                    mem_limit_mib,
+                    program,
+                    home_subpath,
+                    mounts_csv,
+                    open_file,
+                    wine_exe,
+                    wine_workdir,
+                    wine_args,
+                } => ZygoteCommand::Spawn {
+                    app_id,
+                    surface_id,
+                    flags,
+                    mem_limit_mib,
+                    program: String::from(program),
+                    home_subpath: String::from(home_subpath),
+                    mounts_csv: String::from(mounts_csv),
+                    open_file: String::from(open_file),
+                    wine_exe: String::from(wine_exe),
+                    wine_workdir: String::from(wine_workdir),
+                    wine_args: String::from(wine_args),
+                },
+                DecodedCommandRefs::Kill { app_id } => ZygoteCommand::Kill { app_id },
+                DecodedCommandRefs::Focus { app_id } => ZygoteCommand::Focus { app_id },
+                DecodedCommandRefs::OpenFile { app_id, grant_path } => ZygoteCommand::OpenFile {
+                    app_id,
+                    grant_path: String::from(grant_path),
+                },
+                DecodedCommandRefs::Shutdown => ZygoteCommand::Shutdown,
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a [`ZygoteCommand`] from wire bytes (used in tests and host verification).
+pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
+    let mut cmd = ZygoteCommand::Shutdown;
+    decode_command_into(frame, &mut cmd)?;
+    Ok(cmd)
 }
 
 /// Decodes a guest -> host [`ZygoteEvent`] sent via `HC_ZYGOTE_EVENT`.
@@ -313,7 +503,10 @@ pub struct ZygoteAppRecord {
 
 impl ZygoteAppRecord {
     fn is_active(&self) -> bool {
-        matches!(self.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
+        matches!(
+            self.state,
+            ZygoteAppState::Spawning | ZygoteAppState::Running
+        )
     }
 }
 
@@ -378,8 +571,22 @@ impl ZygoteHostCaps {
         }
     }
 
+    /// Returns `true` strictly when `entry` matches all VM-level caps, home dir, and mounts
+    /// without allocating or cloning.
     pub fn matches_entry(&self, entry: &Entry) -> bool {
-        *self == Self::from_entry(entry)
+        self.web == entry.web
+            && self.audio == entry.audio
+            && self.vfs_ro == entry.vfs_ro
+            && self.allow_grants == entry.allow_grants
+            && self.clipboard_policy == entry.clipboard_policy
+            && self.render == entry.render
+            && self.nvenc == entry.nvenc
+            && self.vrbus == entry.vrbus
+            && self.openvr == entry.openvr
+            && self.extra == entry.extra
+            && self.vr_grant == entry.vr_grant
+            && self.home_dir == entry.home_dir
+            && self.mounts == entry.mounts
     }
 }
 
@@ -422,7 +629,7 @@ pub struct ZygoteGroupTable {
     pub on_demand: bool,
     closing: bool,
     next_app_id: u32,
-    queue: Vec<ZygoteCommand>,
+    queue: VecDeque<ZygoteCommand>,
     apps: Vec<ZygoteAppRecord>,
 }
 
@@ -436,9 +643,12 @@ pub fn keep_only(
 ) -> Result<(), String> {
     ordered?;
     let table = table.ok_or_else(|| String::from("its guest has ended"))?;
-    let others: Vec<u32> = table.active_apps().filter(|app| app.program != program).map(|app| app.app_id).collect();
-    for app_id in others {
-        let _ = table.enqueue_kill(app_id);
+    for app in &table.apps {
+        if app.is_active() && app.program != program {
+            table
+                .queue
+                .push_back(ZygoteCommand::Kill { app_id: app.app_id });
+        }
     }
     Ok(())
 }
@@ -466,7 +676,7 @@ impl ZygoteGroupTable {
             on_demand: false,
             closing: false,
             next_app_id: 1,
-            queue: Vec::new(),
+            queue: VecDeque::new(),
             apps: Vec::new(),
         }
     }
@@ -474,21 +684,34 @@ impl ZygoteGroupTable {
     /// The state for the saved memory. `None` while the guest starts or ends a program: the copy would
     /// miss it.
     pub fn saved(&self) -> Option<SavedGroup> {
-        let settled = self.ready && !self.closing && self.queue.is_empty();
-        let mut apps = self.active_apps();
-        if !settled || apps.any(|app| app.state != ZygoteAppState::Running) || self.active_app_count() == 0 {
+        if !self.ready || self.closing || !self.queue.is_empty() {
             return None;
         }
-        let apps = self.active_apps().map(|app| SavedApp {
-            app_id: app.app_id,
-            guest_pid: app.guest_pid,
-            program: app.program.clone(),
-            label: app.label.clone(),
-        });
+        let mut active_count = 0usize;
+        for app in &self.apps {
+            if app.is_active() {
+                if app.state != ZygoteAppState::Running {
+                    return None;
+                }
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return None;
+        }
+        let mut apps = Vec::with_capacity(active_count);
+        for app in self.active_apps() {
+            apps.push(SavedApp {
+                app_id: app.app_id,
+                guest_pid: app.guest_pid,
+                program: app.program.clone(),
+                label: app.label.clone(),
+            });
+        }
         Some(SavedGroup {
             capabilities: self.capabilities,
             next_app_id: self.next_app_id,
-            apps: apps.collect(),
+            apps,
         })
     }
 
@@ -496,7 +719,12 @@ impl ZygoteGroupTable {
     /// A launch without a file ends here when its program runs already. `prepared`: nothing of a person is in
     /// the programs, so the ones that nobody asked for end. Returns the program that the person started last,
     /// when it runs already. It can be behind another one.
-    pub fn continue_from(&mut self, saved: &SavedGroup, surface_id: u64, prepared: bool) -> Option<u32> {
+    pub fn continue_from(
+        &mut self,
+        saved: &SavedGroup,
+        surface_id: u64,
+        prepared: bool,
+    ) -> Option<u32> {
         let mut next = saved.next_app_id;
         let mut apps: Vec<ZygoteAppRecord> = saved
             .apps
@@ -519,8 +747,15 @@ impl ZygoteGroupTable {
         let mut numbers = Vec::new();
         for mut command in core::mem::take(&mut self.queue) {
             match &mut command {
-                ZygoteCommand::Spawn { app_id, program, open_file, .. } => {
-                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else { continue };
+                ZygoteCommand::Spawn {
+                    app_id,
+                    program,
+                    open_file,
+                    ..
+                } => {
+                    let Some(at) = self.apps.iter().position(|app| app.app_id == *app_id) else {
+                        continue;
+                    };
                     let mut record = self.apps.swap_remove(at);
                     let running = apps[..old].iter_mut().find(|app| app.program == *program);
                     shown = running.as_ref().map(|running| running.app_id);
@@ -539,17 +774,23 @@ impl ZygoteGroupTable {
                 ZygoteCommand::Kill { app_id }
                 | ZygoteCommand::Focus { app_id }
                 | ZygoteCommand::OpenFile { app_id, .. } => {
-                    let Some((_, new)) = numbers.iter().find(|(before, _)| before == app_id) else { continue };
+                    let Some((_, new)) = numbers.iter().find(|(before, _)| before == app_id) else {
+                        continue;
+                    };
                     *app_id = *new;
                 }
                 ZygoteCommand::Shutdown => {}
             }
-            self.queue.push(command);
+            self.queue.push_back(command);
         }
         if prepared {
             // The new programs start first, because the guest ends with its last program.
-            let others = apps[..old].iter().map(|app| app.app_id).filter(|id| !asked.contains(id));
-            self.queue.extend(others.map(|app_id| ZygoteCommand::Kill { app_id }));
+            let others = apps[..old]
+                .iter()
+                .map(|app| app.app_id)
+                .filter(|id| !asked.contains(id));
+            self.queue
+                .extend(others.map(|app_id| ZygoteCommand::Kill { app_id }));
         }
         self.apps = apps;
         self.next_app_id = next;
@@ -587,7 +828,9 @@ impl ZygoteGroupTable {
     }
 
     pub fn is_running(&self, program: &str) -> bool {
-        self.apps.iter().any(|a| a.program == program && a.is_active())
+        self.apps
+            .iter()
+            .any(|a| a.program == program && a.is_active())
     }
 
     pub fn active_apps(&self) -> impl Iterator<Item = &ZygoteAppRecord> {
@@ -615,11 +858,7 @@ impl ZygoteGroupTable {
     }
 
     pub fn pop_command(&mut self) -> Option<ZygoteCommand> {
-        if self.queue.is_empty() {
-            None
-        } else {
-            Some(self.queue.remove(0))
-        }
+        self.queue.pop_front()
     }
 
     /// Allocates an `app_id`, records the spawning application, and enqueues `CMD_SPAWN`.
@@ -694,9 +933,9 @@ impl ZygoteGroupTable {
             wine_workdir,
             wine_args,
         };
-        // Validate wire encoding before mutating state.
-        let _ = encode_command(&cmd)?;
-        self.queue.push(cmd);
+        // Validate wire encoding before mutating state without temporary payload allocations.
+        let _ = encoded_command_payload_len(&cmd)?;
+        self.queue.push_back(cmd);
         self.apps.push(ZygoteAppRecord {
             app_id,
             surface_id,
@@ -712,33 +951,39 @@ impl ZygoteGroupTable {
 
     pub fn enqueue_kill(&mut self, app_id: u32) -> Result<(), &'static str> {
         if !self.apps.iter().any(|a| {
-            a.app_id == app_id && matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
+            a.app_id == app_id
+                && matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
         }) {
             return Err("zygote app not active");
         }
-        self.queue.push(ZygoteCommand::Kill { app_id });
+        self.queue.push_back(ZygoteCommand::Kill { app_id });
         Ok(())
     }
 
     pub fn enqueue_focus(&mut self, app_id: u32) -> Result<(), &'static str> {
         if !self.apps.iter().any(|a| {
-            a.app_id == app_id && matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
+            a.app_id == app_id
+                && matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
         }) {
             return Err("zygote app not active");
         }
-        self.queue.push(ZygoteCommand::Focus { app_id });
+        self.queue.push_back(ZygoteCommand::Focus { app_id });
         Ok(())
     }
 
-    pub fn enqueue_open_file(&mut self, app_id: u32, grant_path: String) -> Result<(), &'static str> {
+    pub fn enqueue_open_file(
+        &mut self,
+        app_id: u32,
+        grant_path: String,
+    ) -> Result<(), &'static str> {
         let cmd = ZygoteCommand::OpenFile { app_id, grant_path };
-        let _ = encode_command(&cmd)?;
-        self.queue.push(cmd);
+        let _ = encoded_command_payload_len(&cmd)?;
+        self.queue.push_back(cmd);
         Ok(())
     }
 
     pub fn enqueue_shutdown(&mut self) {
-        self.queue.push(ZygoteCommand::Shutdown);
+        self.queue.push_back(ZygoteCommand::Shutdown);
     }
 
     /// Applies a lifecycle event reported by `cranos_zygote` via `HC_ZYGOTE_EVENT`.

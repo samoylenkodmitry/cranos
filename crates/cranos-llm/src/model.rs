@@ -1,11 +1,10 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
-use crate::qwen4exp::{Qwen4ExpModel, Qwen4ExpState};
 use crate::math::{
     add_in_place, apply_rope_in_place, exp_sub_sum_in_place, f32_exp, f32_sqrt, f64_pow,
     f64_sin_cos, rms_norm_in_place, rms_norm_slice, scale_in_place, silu_mul_in_place,
@@ -14,6 +13,7 @@ use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4,
     f32_to_f16_slice, matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
 };
+use crate::qwen4exp::{Qwen4ExpModel, Qwen4ExpState};
 use crate::tokenizer::Tokenizer;
 
 /// Error string returned when a [`ParallelRunner`] reports cancellation mid-forward pass.
@@ -269,56 +269,121 @@ impl KvCache {
 
 const DENSE_MAX_BATCH: usize = 8;
 
-/// Lazily-allocated 8-token batch workspace for weight-reusing dense prefill GEMM.
+// Lazily-allocated 8-token batch workspace for weight-reusing dense prefill GEMM.
 struct DenseBatchScratch {
-    x: Vec<f32>,
-    xb: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    attn_out: Vec<f32>,
-    proj_out: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
-    quant_ins: Vec<QuantInput>,
+    arena: Vec<f32>,
+    quant_ins: [QuantInput; DENSE_MAX_BATCH],
+    embed: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    ffn: usize,
+}
+
+struct DenseBatchSlices<'a> {
+    x: &'a mut [f32],
+    xb: &'a mut [f32],
+    q: &'a mut [f32],
+    k: &'a mut [f32],
+    v: &'a mut [f32],
+    attn_out: &'a mut [f32],
+    proj_out: &'a mut [f32],
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
 }
 
 impl DenseBatchScratch {
     fn new(cfg: &ModelConfig) -> Self {
+        let embed = cfg.embed_dim;
+        let ffn = cfg.ffn_dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let max_dim = cfg.embed_dim.max(cfg.ffn_dim).max(q_dim);
-        let mut quant_ins = Vec::with_capacity(DENSE_MAX_BATCH);
-        for _ in 0..DENSE_MAX_BATCH {
-            quant_ins.push(QuantInput::with_max_dim(max_dim));
-        }
+        let max_dim = embed.max(ffn).max(q_dim);
+        let per_tok = 3 * embed + 2 * q_dim + 2 * kv_dim + 2 * ffn;
         Self {
-            x: vec![0.0; DENSE_MAX_BATCH * cfg.embed_dim],
-            xb: vec![0.0; DENSE_MAX_BATCH * cfg.embed_dim],
-            q: vec![0.0; DENSE_MAX_BATCH * q_dim],
-            k: vec![0.0; DENSE_MAX_BATCH * kv_dim],
-            v: vec![0.0; DENSE_MAX_BATCH * kv_dim],
-            attn_out: vec![0.0; DENSE_MAX_BATCH * q_dim],
-            proj_out: vec![0.0; DENSE_MAX_BATCH * cfg.embed_dim],
-            gate: vec![0.0; DENSE_MAX_BATCH * cfg.ffn_dim],
-            up: vec![0.0; DENSE_MAX_BATCH * cfg.ffn_dim],
-            quant_ins,
+            arena: vec![0.0; DENSE_MAX_BATCH * per_tok],
+            quant_ins: core::array::from_fn(|_| QuantInput::with_max_dim(max_dim)),
+            embed,
+            q_dim,
+            kv_dim,
+            ffn,
         }
+    }
+
+    fn parts(&mut self) -> (DenseBatchSlices<'_>, &mut [QuantInput; DENSE_MAX_BATCH]) {
+        let e = DENSE_MAX_BATCH * self.embed;
+        let qn = DENSE_MAX_BATCH * self.q_dim;
+        let kvn = DENSE_MAX_BATCH * self.kv_dim;
+        let fn_ = DENSE_MAX_BATCH * self.ffn;
+        let (x, rest) = self.arena.split_at_mut(e);
+        let (xb, rest) = rest.split_at_mut(e);
+        let (q, rest) = rest.split_at_mut(qn);
+        let (k, rest) = rest.split_at_mut(kvn);
+        let (v, rest) = rest.split_at_mut(kvn);
+        let (attn_out, rest) = rest.split_at_mut(qn);
+        let (proj_out, rest) = rest.split_at_mut(e);
+        let (gate, up) = rest.split_at_mut(fn_);
+        (
+            DenseBatchSlices {
+                x,
+                xb,
+                q,
+                k,
+                v,
+                attn_out,
+                proj_out,
+                gate,
+                up: &mut up[..fn_],
+            },
+            &mut self.quant_ins,
+        )
+    }
+}
+
+struct DenseDecodeSlices<'a> {
+    x: &'a mut [f32],
+    xb: &'a mut [f32],
+    q: &'a mut [f32],
+    k: &'a mut [f32],
+    v: &'a mut [f32],
+    attn_out: &'a mut [f32],
+    proj_out: &'a mut [f32],
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
+}
+
+fn split_dense_arena(
+    arena: &mut [f32],
+    embed: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    ffn: usize,
+) -> DenseDecodeSlices<'_> {
+    let (x, rest) = arena.split_at_mut(embed);
+    let (xb, rest) = rest.split_at_mut(embed);
+    let (q, rest) = rest.split_at_mut(q_dim);
+    let (k, rest) = rest.split_at_mut(kv_dim);
+    let (v, rest) = rest.split_at_mut(kv_dim);
+    let (attn_out, rest) = rest.split_at_mut(q_dim);
+    let (proj_out, rest) = rest.split_at_mut(embed);
+    let (gate, up) = rest.split_at_mut(ffn);
+    DenseDecodeSlices {
+        x,
+        xb,
+        q,
+        k,
+        v,
+        attn_out,
+        proj_out,
+        gate,
+        up: &mut up[..ffn],
     }
 }
 
 /// Pre-allocated per-session inference workspace (zero heap allocations during token decode).
 pub struct InferenceState {
     pub kv: KvCache,
-    x: Vec<f32>,
-    xb: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    attn_out: Vec<f32>,
-    proj_out: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
+    dense_arena: Vec<f32>,
+    dense_dims: (usize, usize, usize, usize),
     pub logits: Vec<f32>,
     quant_in: QuantInput,
     dense_batch: Option<DenseBatchScratch>,
@@ -333,20 +398,16 @@ impl InferenceState {
     }
 
     fn with_kv(cfg: &ModelConfig, kv: KvCache) -> Self {
+        let embed = cfg.embed_dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let max_dim = cfg.embed_dim.max(cfg.ffn_dim).max(q_dim);
+        let ffn = cfg.ffn_dim;
+        let max_dim = embed.max(ffn).max(q_dim);
+        let arena_len = 3 * embed + 2 * q_dim + 2 * kv_dim + 2 * ffn;
         Self {
             kv,
-            x: vec![0.0; cfg.embed_dim],
-            xb: vec![0.0; cfg.embed_dim],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            attn_out: vec![0.0; q_dim],
-            proj_out: vec![0.0; cfg.embed_dim],
-            gate: vec![0.0; cfg.ffn_dim],
-            up: vec![0.0; cfg.ffn_dim],
+            dense_arena: vec![0.0; arena_len],
+            dense_dims: (embed, q_dim, kv_dim, ffn),
             logits: vec![0.0; cfg.vocab_size],
             quant_in: QuantInput::with_max_dim(max_dim),
             dense_batch: None,
@@ -361,15 +422,8 @@ impl InferenceState {
             ModelBackend::Dense(_) => Self::new(&model.config),
             ModelBackend::Inkling2(ink) => Self {
                 kv: KvCache::empty(ink.config.max_seq_len),
-                x: Vec::new(),
-                xb: Vec::new(),
-                q: Vec::new(),
-                k: Vec::new(),
-                v: Vec::new(),
-                attn_out: Vec::new(),
-                proj_out: Vec::new(),
-                gate: Vec::new(),
-                up: Vec::new(),
+                dense_arena: Vec::new(),
+                dense_dims: (0, 0, 0, 0),
                 logits: vec![0.0; ink.config.vocab_size_unpadded],
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
@@ -379,15 +433,8 @@ impl InferenceState {
             },
             ModelBackend::Qwen4Exp(q4) => Self {
                 kv: KvCache::empty(q4.config.max_seq_len),
-                x: Vec::new(),
-                xb: Vec::new(),
-                q: Vec::new(),
-                k: Vec::new(),
-                v: Vec::new(),
-                attn_out: Vec::new(),
-                proj_out: Vec::new(),
-                gate: Vec::new(),
-                up: Vec::new(),
+                dense_arena: Vec::new(),
+                dense_dims: (0, 0, 0, 0),
                 logits: vec![0.0; q4.config.vocab_size],
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
@@ -395,6 +442,14 @@ impl InferenceState {
                 qwen4exp: Some(Qwen4ExpState::new(&q4.config)),
                 vocab_size: q4.config.vocab_size,
             },
+        }
+    }
+
+    /// Pre-allocates dense batched-prefill scratch so subsequent `forward_batch`
+    /// calls run with zero heap allocations.
+    pub fn ensure_batch_scratch(&mut self, model: &Model<'_>) {
+        if matches!(model.backend, ModelBackend::Dense(_)) && self.dense_batch.is_none() {
+            self.dense_batch = Some(DenseBatchScratch::new(&model.config));
         }
     }
 
@@ -458,6 +513,24 @@ impl InferenceState {
             &mut self.logits
         }
     }
+}
+
+fn arch_u64(gguf: &GgufFile<'_>, buf: &mut String, arch: &str, suffix: &str) -> Option<u64> {
+    buf.clear();
+    let _ = write!(buf, "{arch}.{suffix}");
+    gguf.get_u64(buf)
+}
+
+fn arch_f32(gguf: &GgufFile<'_>, buf: &mut String, arch: &str, suffix: &str) -> Option<f32> {
+    buf.clear();
+    let _ = write!(buf, "{arch}.{suffix}");
+    gguf.get_f32(buf)
+}
+
+fn blk_key<'b>(buf: &'b mut String, layer: usize, suffix: &str) -> &'b str {
+    buf.clear();
+    let _ = write!(buf, "blk.{layer}.{suffix}");
+    buf
 }
 
 fn load_matrix<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<WeightMatrix<'a>, &'static str> {
@@ -562,20 +635,17 @@ impl<'a> Model<'a> {
             });
         }
 
-        let get_arch_u64 = |suffix: &str| -> Option<u64> {
-            let key = format!("{}.{}", arch, suffix);
-            gguf.get_u64(&key)
-        };
-        let get_arch_f32 = |suffix: &str| -> Option<f32> {
-            let key = format!("{}.{}", arch, suffix);
-            gguf.get_f32(&key)
-        };
-
-        let n_layers = get_arch_u64("block_count").ok_or("missing block_count")? as usize;
-        let embed_dim = get_arch_u64("embedding_length").ok_or("missing embedding_length")? as usize;
-        let ffn_dim = get_arch_u64("feed_forward_length").ok_or("missing feed_forward_length")? as usize;
-        let n_heads = get_arch_u64("attention.head_count").ok_or("missing head_count")? as usize;
-        let n_kv_heads = get_arch_u64("attention.head_count_kv").unwrap_or(n_heads as u64) as usize;
+        let mut key_buf = String::with_capacity(64);
+        let n_layers = arch_u64(&gguf, &mut key_buf, &arch, "block_count")
+            .ok_or("missing block_count")? as usize;
+        let embed_dim = arch_u64(&gguf, &mut key_buf, &arch, "embedding_length")
+            .ok_or("missing embedding_length")? as usize;
+        let ffn_dim = arch_u64(&gguf, &mut key_buf, &arch, "feed_forward_length")
+            .ok_or("missing feed_forward_length")? as usize;
+        let n_heads = arch_u64(&gguf, &mut key_buf, &arch, "attention.head_count")
+            .ok_or("missing head_count")? as usize;
+        let n_kv_heads = arch_u64(&gguf, &mut key_buf, &arch, "attention.head_count_kv")
+            .unwrap_or(n_heads as u64) as usize;
 
         let token_embd = load_matrix(&gguf, "token_embd.weight")?;
         let vocab_size = token_embd.rows;
@@ -586,16 +656,24 @@ impl<'a> Model<'a> {
 
         // Derive head_dim from metadata or blk.0.attn_q.weight rows (CRITICAL for Qwen3!).
         let q0 = load_matrix(&gguf, "blk.0.attn_q.weight")?;
-        let head_dim = get_arch_u64("attention.key_length")
+        let head_dim = arch_u64(&gguf, &mut key_buf, &arch, "attention.key_length")
             .map(|v| v as usize)
             .unwrap_or_else(|| q0.rows / n_heads);
 
-        let rms_norm_eps = get_arch_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
-        let rope_freq_base = get_arch_f32("rope.freq_base").unwrap_or(1_000_000.0);
+        let rms_norm_eps = arch_f32(
+            &gguf,
+            &mut key_buf,
+            &arch,
+            "attention.layer_norm_rms_epsilon",
+        )
+        .unwrap_or(1e-6);
+        let rope_freq_base =
+            arch_f32(&gguf, &mut key_buf, &arch, "rope.freq_base").unwrap_or(1_000_000.0);
         // Qwen2 / Qwen3 use NeoX split-half RoPE; Llama uses interleaved RoPE.
-        let rope_neox = arch.starts_with("qwen") || arch.starts_with("gemma") || arch.starts_with("phi");
+        let rope_neox =
+            arch.starts_with("qwen") || arch.starts_with("gemma") || arch.starts_with("phi");
 
-        let ctx_len = get_arch_u64("context_length")
+        let ctx_len = arch_u64(&gguf, &mut key_buf, &arch, "context_length")
             .map(|v| (v as usize).min(max_seq_len))
             .unwrap_or(max_seq_len);
 
@@ -606,20 +684,22 @@ impl<'a> Model<'a> {
             (token_embd.data.len() + output.data.len()) as u64
         };
         for l in 0..n_layers {
-            let attn_norm = load_f32_vec(&gguf, &format!("blk.{l}.attn_norm.weight"))?;
-            let attn_q = load_matrix(&gguf, &format!("blk.{l}.attn_q.weight"))?;
-            let attn_k = load_matrix(&gguf, &format!("blk.{l}.attn_k.weight"))?;
-            let attn_v = load_matrix(&gguf, &format!("blk.{l}.attn_v.weight"))?;
-            let attn_output = load_matrix(&gguf, &format!("blk.{l}.attn_output.weight"))?;
-            let attn_q_bias = load_optional_f32_vec(&gguf, &format!("blk.{l}.attn_q.bias"));
-            let attn_k_bias = load_optional_f32_vec(&gguf, &format!("blk.{l}.attn_k.bias"));
-            let attn_v_bias = load_optional_f32_vec(&gguf, &format!("blk.{l}.attn_v.bias"));
-            let attn_q_norm = load_optional_f32_vec(&gguf, &format!("blk.{l}.attn_q_norm.weight"));
-            let attn_k_norm = load_optional_f32_vec(&gguf, &format!("blk.{l}.attn_k_norm.weight"));
-            let ffn_norm = load_f32_vec(&gguf, &format!("blk.{l}.ffn_norm.weight"))?;
-            let ffn_gate = load_matrix(&gguf, &format!("blk.{l}.ffn_gate.weight"))?;
-            let ffn_up = load_matrix(&gguf, &format!("blk.{l}.ffn_up.weight"))?;
-            let ffn_down = load_matrix(&gguf, &format!("blk.{l}.ffn_down.weight"))?;
+            let attn_norm = load_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_norm.weight"))?;
+            let attn_q = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_q.weight"))?;
+            let attn_k = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_k.weight"))?;
+            let attn_v = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_v.weight"))?;
+            let attn_output = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_output.weight"))?;
+            let attn_q_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_q.bias"));
+            let attn_k_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_k.bias"));
+            let attn_v_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_v.bias"));
+            let attn_q_norm =
+                load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_q_norm.weight"));
+            let attn_k_norm =
+                load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_k_norm.weight"));
+            let ffn_norm = load_f32_vec(&gguf, blk_key(&mut key_buf, l, "ffn_norm.weight"))?;
+            let ffn_gate = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_gate.weight"))?;
+            let ffn_up = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_up.weight"))?;
+            let ffn_down = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_down.weight"))?;
 
             total_weight_bytes += (attn_q.data.len()
                 + attn_k.data.len()
@@ -651,15 +731,25 @@ impl<'a> Model<'a> {
         let half = head_dim / 2;
         let mut rope_cos = vec![0.0f32; ctx_len * half];
         let mut rope_sin = vec![0.0f32; ctx_len * half];
-        let mut inv_freq = vec![0.0f64; half];
-        for i in 0..half {
-            inv_freq[i] = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (head_dim as f64));
+        let mut inv_stack = [0.0f64; 128];
+        let mut inv_heap = if half > inv_stack.len() {
+            vec![0.0f64; half]
+        } else {
+            Vec::new()
+        };
+        let inv_freq = if half <= inv_stack.len() {
+            &mut inv_stack[..half]
+        } else {
+            &mut inv_heap[..half]
+        };
+        for (i, slot) in inv_freq.iter_mut().enumerate() {
+            *slot = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (head_dim as f64));
         }
         for pos in 0..ctx_len {
             let p = pos as f64;
             let row = pos * half;
-            for i in 0..half {
-                let (s, c) = f64_sin_cos(p * inv_freq[i]);
+            for (i, &inv) in inv_freq.iter().enumerate() {
+                let (s, c) = f64_sin_cos(p * inv);
                 rope_sin[row + i] = s as f32;
                 rope_cos[row + i] = c as f32;
             }
@@ -712,7 +802,10 @@ impl<'a> Model<'a> {
             return Ok(0);
         }
         let cfg = &self.config;
-        let kv_dim = cfg.n_kv_heads.checked_mul(cfg.head_dim).ok_or("KV width overflow")?;
+        let kv_dim = cfg
+            .n_kv_heads
+            .checked_mul(cfg.head_dim)
+            .ok_or("KV width overflow")?;
         cfg.n_layers
             .checked_mul(cfg.max_seq_len)
             .and_then(|n| n.checked_mul(kv_dim))
@@ -735,13 +828,16 @@ impl<'a> Model<'a> {
             return Err("incorrect KV cache reservation");
         }
         let (keys, values) = storage.split_at_mut(elements / 2);
-        Ok(InferenceState::with_kv(cfg, KvCache {
-            max_seq_len: cfg.max_seq_len,
-            kv_dim,
-            k_cache: KvBuffer::Arena(keys),
-            v_cache: KvBuffer::Arena(values),
-            pos: 0,
-        }))
+        Ok(InferenceState::with_kv(
+            cfg,
+            KvCache {
+                max_seq_len: cfg.max_seq_len,
+                kv_dim,
+                k_cache: KvBuffer::Arena(keys),
+                v_cache: KvBuffer::Arena(values),
+                pos: 0,
+            },
+        ))
     }
 
     pub fn supports_batched_spec(&self) -> bool {
@@ -788,7 +884,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Parallel matrix-vector multiply: `out = W * x` across all P-cores.
+    // Parallel matrix-vector multiply: `out = W * x` across all P-cores.
     fn matvec_parallel(
         &self,
         w: WeightMatrix<'_>,
@@ -822,7 +918,7 @@ impl<'a> Model<'a> {
         });
     }
 
-    /// Fused parallel dispatch for Q, K, V projections sharing a single barrier!
+    // Fused parallel dispatch for Q, K, V projections sharing a single barrier.
     fn matvec_qkv_parallel(
         &self,
         wq: WeightMatrix<'_>,
@@ -836,12 +932,21 @@ impl<'a> Model<'a> {
         runner: &dyn ParallelRunner,
     ) {
         let total_rows = wq.rows + wk.rows + wv.rows;
+        if total_rows == 0 {
+            return;
+        }
         let rq = wq.rows;
         let rqk = wq.rows + wk.rows;
+        let caps = self.caps;
+        if runner.worker_count() <= 1 || total_rows < 64 {
+            matvec_row_range(wq.ty, wq.data, wq.cols, 0, wq.rows, x, q_in, q_out, caps);
+            matvec_row_range(wk.ty, wk.data, wk.cols, 0, wk.rows, x, q_in, k_out, caps);
+            matvec_row_range(wv.ty, wv.data, wv.cols, 0, wv.rows, x, q_in, v_out, caps);
+            return;
+        }
         let q_addr = q_out.as_mut_ptr() as usize;
         let k_addr = k_out.as_mut_ptr() as usize;
         let v_addr = v_out.as_mut_ptr() as usize;
-        let caps = self.caps;
 
         runner.run_parallel(&|wid, total| {
             let chunk = ((total_rows + total - 1) / total + 3) & !3;
@@ -880,7 +985,7 @@ impl<'a> Model<'a> {
         });
     }
 
-    /// Fused parallel dispatch for FFN gate + up projections sharing a single barrier!
+    // Fused parallel dispatch for FFN gate + up projections sharing a single barrier.
     fn matvec_pair_parallel(
         &self,
         wa: WeightMatrix<'_>,
@@ -893,9 +998,17 @@ impl<'a> Model<'a> {
     ) {
         let ra = wa.rows;
         let total_rows = wa.rows + wb.rows;
+        if total_rows == 0 {
+            return;
+        }
+        let caps = self.caps;
+        if runner.worker_count() <= 1 || total_rows < 64 {
+            matvec_row_range(wa.ty, wa.data, wa.cols, 0, wa.rows, x, q_in, a_out, caps);
+            matvec_row_range(wb.ty, wb.data, wb.cols, 0, wb.rows, x, q_in, b_out, caps);
+            return;
+        }
         let a_addr = a_out.as_mut_ptr() as usize;
         let b_addr = b_out.as_mut_ptr() as usize;
-        let caps = self.caps;
 
         runner.run_parallel(&|wid, total| {
             let chunk = ((total_rows + total - 1) / total + 3) & !3;
@@ -923,7 +1036,7 @@ impl<'a> Model<'a> {
         });
     }
 
-    /// Batched parallel matrix-matrix multiply across `batch` tokens (`out[t*stride + r]`).
+    // Batched parallel matrix-matrix multiply across `batch` tokens (`out[t*stride + r]`).
     fn matmul_batch_parallel(
         &self,
         w: WeightMatrix<'_>,
@@ -997,10 +1110,54 @@ impl<'a> Model<'a> {
         let rv = wv.rows;
         let rqk = rq + rk;
         let total_rows = rqk + rv;
+        if total_rows == 0 {
+            return;
+        }
         let q_addr = q_out.as_mut_ptr() as usize;
         let k_addr = k_out.as_mut_ptr() as usize;
         let v_addr = v_out.as_mut_ptr() as usize;
         let caps = self.caps;
+        if runner.worker_count() <= 1 || total_rows < 64 {
+            unsafe {
+                matmul_batch_row_range_ptr(
+                    wq.ty,
+                    wq.data,
+                    wq.cols,
+                    0,
+                    rq,
+                    x_f32s,
+                    x_qs,
+                    q_addr as *mut f32,
+                    rq,
+                    caps,
+                );
+                matmul_batch_row_range_ptr(
+                    wk.ty,
+                    wk.data,
+                    wk.cols,
+                    0,
+                    rk,
+                    x_f32s,
+                    x_qs,
+                    k_addr as *mut f32,
+                    rk,
+                    caps,
+                );
+                matmul_batch_row_range_ptr(
+                    wv.ty,
+                    wv.data,
+                    wv.cols,
+                    0,
+                    rv,
+                    x_f32s,
+                    x_qs,
+                    v_addr as *mut f32,
+                    rv,
+                    caps,
+                );
+            }
+            return;
+        }
 
         runner.run_parallel(&|wid, total| {
             let chunk = ((total_rows + total - 1) / total + 3) & !3;
@@ -1078,9 +1235,41 @@ impl<'a> Model<'a> {
         let ra = wa.rows;
         let rb = wb.rows;
         let total_rows = ra + rb;
+        if total_rows == 0 {
+            return;
+        }
         let a_addr = a_out.as_mut_ptr() as usize;
         let b_addr = b_out.as_mut_ptr() as usize;
         let caps = self.caps;
+        if runner.worker_count() <= 1 || total_rows < 64 {
+            unsafe {
+                matmul_batch_row_range_ptr(
+                    wa.ty,
+                    wa.data,
+                    wa.cols,
+                    0,
+                    ra,
+                    x_f32s,
+                    x_qs,
+                    a_addr as *mut f32,
+                    ra,
+                    caps,
+                );
+                matmul_batch_row_range_ptr(
+                    wb.ty,
+                    wb.data,
+                    wb.cols,
+                    0,
+                    rb,
+                    x_f32s,
+                    x_qs,
+                    b_addr as *mut f32,
+                    rb,
+                    caps,
+                );
+            }
+            return;
+        }
 
         runner.run_parallel(&|wid, total| {
             let chunk = ((total_rows + total - 1) / total + 3) & !3;
@@ -1126,8 +1315,8 @@ impl<'a> Model<'a> {
         });
     }
 
-    /// Runs a chunk of `2..=DENSE_MAX_BATCH` prompt tokens through dense transformer layers,
-    /// reading each Q8_0/IQ4_NL/MXFP4 weight block ONCE across all tokens in the chunk.
+    // Runs a chunk of `2..=DENSE_MAX_BATCH` prompt tokens through dense transformer layers,
+    // reading each Q8_0/IQ4_NL/MXFP4 weight block ONCE across all tokens in the chunk.
     fn forward_dense_batch_chunk(
         &self,
         dense: &DenseWeights<'_>,
@@ -1141,6 +1330,9 @@ impl<'a> Model<'a> {
         let base_pos = state.kv.pos;
         if base_pos + b_cnt > self.config.max_seq_len {
             return Err("KV cache context window full");
+        }
+        if self.config.vocab_size == 0 {
+            return Err("empty vocabulary");
         }
 
         let embed = self.config.embed_dim;
@@ -1157,10 +1349,11 @@ impl<'a> Model<'a> {
         let rope_neox = self.config.rope_neox;
         let caps = self.caps;
 
-        let mut bs = state
+        let mut scratch = state
             .dense_batch
             .take()
             .unwrap_or_else(|| DenseBatchScratch::new(&self.config));
+        let (bs, quant_ins) = scratch.parts();
 
         // 1. Dequantize token embeddings for all tokens in the batch
         let emb_stride = dense.token_embd.ty.row_bytes(dense.token_embd.cols);
@@ -1180,7 +1373,7 @@ impl<'a> Model<'a> {
                 runner.poll_progress();
             }
             if runner.is_cancelled() {
-                state.dense_batch = Some(bs);
+                state.dense_batch = Some(scratch);
                 return Err(CANCELLED_ERR);
             }
 
@@ -1194,17 +1387,17 @@ impl<'a> Model<'a> {
                 );
                 Self::prepare_input(
                     &bs.xb[t * embed..(t + 1) * embed],
-                    &mut bs.quant_ins[t],
+                    &mut quant_ins[t],
                     &[layer.attn_q.ty, layer.attn_k.ty, layer.attn_v.ty],
                     caps,
                 );
             }
             {
                 let mut x_refs: [&[f32]; DENSE_MAX_BATCH] = [&[]; DENSE_MAX_BATCH];
-                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&bs.quant_ins[0]; DENSE_MAX_BATCH];
+                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&quant_ins[0]; DENSE_MAX_BATCH];
                 for t in 0..b_cnt {
                     x_refs[t] = &bs.xb[t * embed..(t + 1) * embed];
-                    q_refs[t] = &bs.quant_ins[t];
+                    q_refs[t] = &quant_ins[t];
                 }
                 self.matmul_qkv_batch_parallel(
                     layer.attn_q,
@@ -1333,17 +1526,17 @@ impl<'a> Model<'a> {
             for t in 0..b_cnt {
                 Self::prepare_input(
                     &bs.attn_out[t * q_dim..(t + 1) * q_dim],
-                    &mut bs.quant_ins[t],
+                    &mut quant_ins[t],
                     &[layer.attn_output.ty],
                     caps,
                 );
             }
             {
                 let mut x_refs: [&[f32]; DENSE_MAX_BATCH] = [&[]; DENSE_MAX_BATCH];
-                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&bs.quant_ins[0]; DENSE_MAX_BATCH];
+                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&quant_ins[0]; DENSE_MAX_BATCH];
                 for t in 0..b_cnt {
                     x_refs[t] = &bs.attn_out[t * q_dim..(t + 1) * q_dim];
-                    q_refs[t] = &bs.quant_ins[t];
+                    q_refs[t] = &quant_ins[t];
                 }
                 self.matmul_batch_parallel(
                     layer.attn_output,
@@ -1373,17 +1566,17 @@ impl<'a> Model<'a> {
                 );
                 Self::prepare_input(
                     &bs.xb[t * embed..(t + 1) * embed],
-                    &mut bs.quant_ins[t],
+                    &mut quant_ins[t],
                     &[layer.ffn_gate.ty, layer.ffn_up.ty],
                     caps,
                 );
             }
             {
                 let mut x_refs: [&[f32]; DENSE_MAX_BATCH] = [&[]; DENSE_MAX_BATCH];
-                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&bs.quant_ins[0]; DENSE_MAX_BATCH];
+                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&quant_ins[0]; DENSE_MAX_BATCH];
                 for t in 0..b_cnt {
                     x_refs[t] = &bs.xb[t * embed..(t + 1) * embed];
-                    q_refs[t] = &bs.quant_ins[t];
+                    q_refs[t] = &quant_ins[t];
                 }
                 self.matmul_pair_batch_parallel(
                     layer.ffn_gate,
@@ -1401,14 +1594,14 @@ impl<'a> Model<'a> {
                 let g = &mut bs.gate[t * ffn..(t + 1) * ffn];
                 let u = &bs.up[t * ffn..(t + 1) * ffn];
                 silu_mul_in_place(g, u, caps);
-                Self::prepare_input(g, &mut bs.quant_ins[t], &[layer.ffn_down.ty], caps);
+                Self::prepare_input(g, &mut quant_ins[t], &[layer.ffn_down.ty], caps);
             }
             {
                 let mut x_refs: [&[f32]; DENSE_MAX_BATCH] = [&[]; DENSE_MAX_BATCH];
-                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&bs.quant_ins[0]; DENSE_MAX_BATCH];
+                let mut q_refs: [&QuantInput; DENSE_MAX_BATCH] = [&quant_ins[0]; DENSE_MAX_BATCH];
                 for t in 0..b_cnt {
                     x_refs[t] = &bs.gate[t * ffn..(t + 1) * ffn];
-                    q_refs[t] = &bs.quant_ins[t];
+                    q_refs[t] = &quant_ins[t];
                 }
                 self.matmul_batch_parallel(
                     layer.ffn_down,
@@ -1432,18 +1625,20 @@ impl<'a> Model<'a> {
 
         if compute_last_logits {
             let last_x = &bs.x[(b_cnt - 1) * embed..b_cnt * embed];
-            rms_norm_slice(last_x, &dense.output_norm, eps, &mut state.xb, caps);
-            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty], caps);
+            let (d_embed, d_q, d_kv, d_ffn) = state.dense_dims;
+            let ds = split_dense_arena(&mut state.dense_arena, d_embed, d_q, d_kv, d_ffn);
+            rms_norm_slice(last_x, &dense.output_norm, eps, ds.xb, caps);
+            Self::prepare_input(ds.xb, &mut state.quant_in, &[dense.output.ty], caps);
             self.matvec_parallel(
                 dense.output,
-                &state.xb,
+                ds.xb,
                 &state.quant_in,
                 &mut state.logits,
                 runner,
             );
         }
 
-        state.dense_batch = Some(bs);
+        state.dense_batch = Some(scratch);
         Ok(())
     }
 
@@ -1507,8 +1702,7 @@ impl<'a> Model<'a> {
                 if fast_batch {
                     let total_chunks = (tokens.len() + DENSE_MAX_BATCH - 1) / DENSE_MAX_BATCH;
                     for (ci, chunk) in tokens.chunks(DENSE_MAX_BATCH).enumerate() {
-                        let want_last =
-                            logits_mode == LogitsMode::Last && (ci + 1 == total_chunks);
+                        let want_last = logits_mode == LogitsMode::Last && (ci + 1 == total_chunks);
                         if chunk.len() == 1 {
                             self.forward_token(chunk[0], state, runner, want_last)?;
                         } else {
@@ -1561,12 +1755,22 @@ impl<'a> Model<'a> {
         if pos >= self.config.max_seq_len {
             return Err("KV cache context window full");
         }
+        if self.config.vocab_size == 0 {
+            return Err("empty vocabulary");
+        }
         let tok = (token as usize).min(self.config.vocab_size - 1);
+        let ds = split_dense_arena(
+            &mut state.dense_arena,
+            state.dense_dims.0,
+            state.dense_dims.1,
+            state.dense_dims.2,
+            state.dense_dims.3,
+        );
 
-        // 1. Lookup and dequantize token embedding into state.x.
+        // 1. Lookup and dequantize token embedding into ds.x.
         let emb_stride = dense.token_embd.ty.row_bytes(dense.token_embd.cols);
         let emb_row = &dense.token_embd.data[tok * emb_stride..(tok + 1) * emb_stride];
-        dequantize_row(dense.token_embd.ty, emb_row, &mut state.x);
+        dequantize_row(dense.token_embd.ty, emb_row, ds.x);
 
         let n_heads = self.config.n_heads;
         let n_kv_heads = self.config.n_kv_heads;
@@ -1588,11 +1792,11 @@ impl<'a> Model<'a> {
                 return Err(CANCELLED_ERR);
             }
             // Pre-attention RMSNorm
-            rms_norm_slice(&state.x, &layer.attn_norm, eps, &mut state.xb, caps);
+            rms_norm_slice(ds.x, &layer.attn_norm, eps, ds.xb, caps);
 
             // Quantize normalized hidden state once for fused Q/K/V matvec
             Self::prepare_input(
-                &state.xb,
+                ds.xb,
                 &mut state.quant_in,
                 &[layer.attn_q.ty, layer.attn_k.ty, layer.attn_v.ty],
                 caps,
@@ -1601,43 +1805,43 @@ impl<'a> Model<'a> {
                 layer.attn_q,
                 layer.attn_k,
                 layer.attn_v,
-                &state.xb,
+                ds.xb,
                 &state.quant_in,
-                &mut state.q,
-                &mut state.k,
-                &mut state.v,
+                ds.q,
+                ds.k,
+                ds.v,
                 runner,
             );
 
             // Optional QKV biases (Qwen2/2.5)
             if let Some(bq) = &layer.attn_q_bias {
-                add_in_place(&mut state.q, bq, caps);
+                add_in_place(ds.q, bq, caps);
             }
             if let Some(bk) = &layer.attn_k_bias {
-                add_in_place(&mut state.k, bk, caps);
+                add_in_place(ds.k, bk, caps);
             }
             if let Some(bv) = &layer.attn_v_bias {
-                add_in_place(&mut state.v, bv, caps);
+                add_in_place(ds.v, bv, caps);
             }
 
             // Per-head QK-Norm (Qwen3!)
             if let Some(q_norm) = &layer.attn_q_norm {
                 for h in 0..n_heads {
                     let s = h * head_dim;
-                    rms_norm_in_place(&mut state.q[s..s + head_dim], q_norm, eps, caps);
+                    rms_norm_in_place(&mut ds.q[s..s + head_dim], q_norm, eps, caps);
                 }
             }
             if let Some(k_norm) = &layer.attn_k_norm {
                 for h in 0..n_kv_heads {
                     let s = h * head_dim;
-                    rms_norm_in_place(&mut state.k[s..s + head_dim], k_norm, eps, caps);
+                    rms_norm_in_place(&mut ds.k[s..s + head_dim], k_norm, eps, caps);
                 }
             }
 
             // Rotary Position Embeddings (RoPE) on Q and K
             for h in 0..n_heads {
                 apply_rope_in_place(
-                    &mut state.q[h * head_dim..(h + 1) * head_dim],
+                    &mut ds.q[h * head_dim..(h + 1) * head_dim],
                     rope_c,
                     rope_s,
                     rope_neox,
@@ -1646,7 +1850,7 @@ impl<'a> Model<'a> {
             }
             for h in 0..n_kv_heads {
                 apply_rope_in_place(
-                    &mut state.k[h * head_dim..(h + 1) * head_dim],
+                    &mut ds.k[h * head_dim..(h + 1) * head_dim],
                     rope_c,
                     rope_s,
                     rope_neox,
@@ -1657,16 +1861,8 @@ impl<'a> Model<'a> {
             // Store K and V into F16 KV cache at (l, pos)
             let kv_off = state.kv.offset(l, pos);
             let kv_dim = state.kv.kv_dim;
-            f32_to_f16_slice(
-                &state.k,
-                &mut state.kv.k_cache[kv_off..kv_off + kv_dim],
-                caps,
-            );
-            f32_to_f16_slice(
-                &state.v,
-                &mut state.kv.v_cache[kv_off..kv_off + kv_dim],
-                caps,
-            );
+            f32_to_f16_slice(ds.k, &mut state.kv.k_cache[kv_off..kv_off + kv_dim], caps);
+            f32_to_f16_slice(ds.v, &mut state.kv.v_cache[kv_off..kv_off + kv_dim], caps);
 
             // Grouped-Query Attention (KV-head-grouped Flash-GQA across all P-cores)
             let seq_len = pos + 1;
@@ -1674,7 +1870,7 @@ impl<'a> Model<'a> {
             let k_layer = &state.kv.k_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
             let v_layer = &state.kv.v_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
             gqa_attention_f16_grouped(
-                &state.q,
+                ds.q,
                 k_layer,
                 v_layer,
                 seq_len,
@@ -1682,33 +1878,33 @@ impl<'a> Model<'a> {
                 n_kv_heads,
                 head_dim,
                 attn_scale,
-                &mut state.attn_out,
+                ds.attn_out,
                 caps,
                 runner,
             );
 
             // Attention output projection + residual add
             Self::prepare_input(
-                &state.attn_out,
+                ds.attn_out,
                 &mut state.quant_in,
                 &[layer.attn_output.ty],
                 caps,
             );
             self.matvec_parallel(
                 layer.attn_output,
-                &state.attn_out,
+                ds.attn_out,
                 &state.quant_in,
-                &mut state.proj_out,
+                ds.proj_out,
                 runner,
             );
-            add_in_place(&mut state.x, &state.proj_out, caps);
+            add_in_place(ds.x, ds.proj_out, caps);
 
             // Pre-FFN RMSNorm
-            rms_norm_slice(&state.x, &layer.ffn_norm, eps, &mut state.xb, caps);
+            rms_norm_slice(ds.x, &layer.ffn_norm, eps, ds.xb, caps);
 
             // Fused FFN gate + up projections
             Self::prepare_input(
-                &state.xb,
+                ds.xb,
                 &mut state.quant_in,
                 &[layer.ffn_gate.ty, layer.ffn_up.ty],
                 caps,
@@ -1716,37 +1912,37 @@ impl<'a> Model<'a> {
             self.matvec_pair_parallel(
                 layer.ffn_gate,
                 layer.ffn_up,
-                &state.xb,
+                ds.xb,
                 &state.quant_in,
-                &mut state.gate,
-                &mut state.up,
+                ds.gate,
+                ds.up,
                 runner,
             );
 
             // SwiGLU activation: gate[i] = silu(gate[i]) * up[i]
-            silu_mul_in_place(&mut state.gate[..self.config.ffn_dim], &state.up, caps);
+            silu_mul_in_place(&mut ds.gate[..self.config.ffn_dim], ds.up, caps);
 
             // FFN down projection + residual add
-            Self::prepare_input(&state.gate, &mut state.quant_in, &[layer.ffn_down.ty], caps);
+            Self::prepare_input(ds.gate, &mut state.quant_in, &[layer.ffn_down.ty], caps);
             self.matvec_parallel(
                 layer.ffn_down,
-                &state.gate,
+                ds.gate,
                 &state.quant_in,
-                &mut state.proj_out,
+                ds.proj_out,
                 runner,
             );
-            add_in_place(&mut state.x, &state.proj_out, caps);
+            add_in_place(ds.x, ds.proj_out, caps);
         }
 
         state.kv.pos += 1;
 
         // 3. Final RMSNorm + LM Head logits (only when predicting next token)
         if compute_logits {
-            rms_norm_slice(&state.x, &dense.output_norm, eps, &mut state.xb, caps);
-            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty], caps);
+            rms_norm_slice(ds.x, &dense.output_norm, eps, ds.xb, caps);
+            Self::prepare_input(ds.xb, &mut state.quant_in, &[dense.output.ty], caps);
             self.matvec_parallel(
                 dense.output,
-                &state.xb,
+                ds.xb,
                 &state.quant_in,
                 &mut state.logits,
                 runner,
@@ -1827,10 +2023,12 @@ fn eval_gqa_sub_group(
         }
 
         for g in 0..g_cnt {
-            let m_new = if tile_max[g] > m[g] { tile_max[g] } else { m[g] };
-            if m_new == f32::NEG_INFINITY
-                && !scores_tile[g][..step].iter().any(|v| v.is_nan())
-            {
+            let m_new = if tile_max[g] > m[g] {
+                tile_max[g]
+            } else {
+                m[g]
+            };
+            if m_new == f32::NEG_INFINITY && !scores_tile[g][..step].iter().any(|v| v.is_nan()) {
                 scores_tile[g][..step].fill(0.0);
                 continue;
             }
@@ -1983,6 +2181,9 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
         if self.repeat_penalty > 1.0 {
             let start = recent_tokens.len().saturating_sub(64);
             let window = &recent_tokens[start..];
@@ -2008,7 +2209,7 @@ impl Sampler {
             }
         }
 
-        if self.temperature <= 0.01 || self.top_k <= 1 {
+        if !self.temperature.is_finite() || self.temperature <= 0.01 || self.top_k <= 1 {
             let mut best_idx = 0usize;
             let mut best_val = f32::NEG_INFINITY;
             for (i, &v) in logits.iter().enumerate() {
@@ -2020,23 +2221,22 @@ impl Sampler {
             return best_idx as u32;
         }
 
-        // Top-K selection into a small sorted buffer (no full vocab sort!).
+        // Top-K selection using a bounded O(log K) min-heap (no full vocab sort!).
         let k = self.top_k.min(64).min(logits.len());
         let mut top: [(usize, f32); 64] = [(0, f32::NEG_INFINITY); 64];
-        let mut min_top = f32::NEG_INFINITY;
-        let mut min_pos = 0usize;
-
-        for (i, &v) in logits.iter().enumerate() {
-            if v > min_top {
-                top[min_pos] = (i, v);
-                min_top = top[0].1;
-                min_pos = 0;
-                for j in 1..k {
-                    if top[j].1 < min_top {
-                        min_top = top[j].1;
-                        min_pos = j;
-                    }
-                }
+        let heap = &mut top[..k];
+        for (i, &v) in logits.iter().take(k).enumerate() {
+            if v > f32::NEG_INFINITY {
+                heap[i] = (i, v);
+            }
+        }
+        for start in (0..(k / 2)).rev() {
+            sift_down_min_heap(heap, start);
+        }
+        for (i, &v) in logits.iter().enumerate().skip(k) {
+            if v > heap[0].1 {
+                heap[0] = (i, v);
+                sift_down_min_heap(heap, 0);
             }
         }
 
@@ -2044,6 +2244,9 @@ impl Sampler {
         cand.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let max_v = cand[0].1;
+        if !max_v.is_finite() {
+            return cand[0].0 as u32;
+        }
         let inv_t = 1.0 / self.temperature;
         let mut probs = [0.0f32; 64];
         let mut sum = 0.0f32;
@@ -2052,21 +2255,24 @@ impl Sampler {
             probs[i] = p;
             sum += p;
         }
+        if !sum.is_finite() || sum <= 0.0 {
+            return cand[0].0 as u32;
+        }
 
         // Top-P truncation
         let mut cum = 0.0f32;
         let mut cut = k;
-        for i in 0..k {
-            probs[i] /= sum;
-            cum += probs[i];
+        for (i, p) in probs.iter_mut().take(k).enumerate() {
+            *p /= sum;
+            cum += *p;
             if cum >= self.top_p {
                 cut = i + 1;
                 break;
             }
         }
         let mut norm = 0.0f32;
-        for i in 0..cut {
-            norm += probs[i];
+        for &p in &probs[..cut] {
+            norm += p;
         }
         let r = self.next_f32() * norm;
         let mut acc = 0.0f32;
@@ -2077,5 +2283,27 @@ impl Sampler {
             }
         }
         cand[0].0 as u32
+    }
+}
+
+#[inline]
+fn sift_down_min_heap(heap: &mut [(usize, f32)], mut idx: usize) {
+    let len = heap.len();
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let smallest = if right < len && heap[right].1 < heap[left].1 {
+            right
+        } else {
+            left
+        };
+        if heap[idx].1 <= heap[smallest].1 {
+            break;
+        }
+        heap.swap(idx, smallest);
+        idx = smallest;
     }
 }

@@ -36,6 +36,11 @@ use cranos_runtime::system_config::{
 };
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
+use cranos_runtime::ui_frame_hotpath::{
+    ReportMarkKind, report_line_mark, write_cores_summary_into, write_display_mode_into,
+    write_drawing_stats_into, write_gigabytes_into, write_ipv4_into, write_mac_lower_into,
+    write_percent_into, write_prefixed_u64_into,
+};
 use cranos_runtime::user_message::{InstallFailure, NetFailure, install_notice};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
@@ -95,21 +100,21 @@ impl SystemTab {
         }
     }
 
-    /// Name of the page in the desktop API and in the tags of the sidebar.
-    pub const fn id(self) -> &'static str {
+    /// Sidebar control tag of this page.
+    pub const fn tag(self) -> &'static str {
         match self {
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Apps => "apps",
-            Self::Storage => "storage",
-            Self::Keyboard => "keyboard",
-            Self::Shortcuts => "shortcuts",
-            Self::Installer => "installer",
-            Self::Audio => "audio",
-            Self::Network => "network",
-            Self::Displays => "displays",
-            Self::LockScreen => "lock",
-            Self::Triage => "triage",
+            Self::General => "settings:general",
+            Self::Appearance => "settings:appearance",
+            Self::Apps => "settings:apps",
+            Self::Storage => "settings:storage",
+            Self::Keyboard => "settings:keyboard",
+            Self::Shortcuts => "settings:shortcuts",
+            Self::Installer => "settings:installer",
+            Self::Audio => "settings:audio",
+            Self::Network => "settings:network",
+            Self::Displays => "settings:displays",
+            Self::LockScreen => "settings:lock",
+            Self::Triage => "settings:triage",
         }
     }
 }
@@ -267,7 +272,7 @@ pub fn SystemWindowView(props: SystemViewProps, scroll: ScrollState, shared: Sha
                 }
                 for &(page, symbol) in *pages {
                     SidebarRow(
-                        format!("settings:{}", page.id()),
+                        String::from(page.tag()),
                         symbol,
                         Some(tint(page)),
                         page.name().into(),
@@ -328,11 +333,18 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
         let rows = Rows::default();
         rows.value("CranOS", crate::VERSION);
         rows.value("Processor", sys.cpu_brand.trim());
-        rows.value("Cores", format!("{} cores, {} threads", sys.physical_cores, sys.logical_cores));
-        rows.value("Memory", format!("{} GB", (sys.ram_mib + 512) / 1024));
+        let mut cores = String::with_capacity(32);
+        write_cores_summary_into(&mut cores, sys.physical_cores, sys.logical_cores);
+        rows.value("Cores", cores);
+        let mut mem = String::with_capacity(16);
+        cranos_runtime::openai_sse::push_u64_dec(&mut mem, ((sys.ram_mib + 512) / 1024) as u64);
+        mem.push_str(" GB");
+        rows.value("Memory", mem);
         rows.value("Screen", sys.gop_res.as_str());
         if let Some(address) = link.as_ref().and_then(|link| link.address) {
-            rows.value("Address", format!("{}.{}.{}.{}", address[0], address[1], address[2], address[3]));
+            let mut ip = String::with_capacity(16);
+            write_ipv4_into(&mut ip, address);
+            rows.value("Address", ip);
         }
     });
     SectionTitle("Date and Time".into());
@@ -370,7 +382,11 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
             };
             let on = cfg.boot_on_start(&app);
             let action = UiAction::UpdateConfig(ConfigChange::SetBootOnStart { app, enabled: !on });
-            rows.switch(&format!("startup:{}", id.dock_label().to_ascii_lowercase()), id.name(), "", on, act(&sh, action));
+            let lower = id.dock_label_lower();
+            let mut tag = String::with_capacity(8 + lower.len());
+            tag.push_str("startup:");
+            tag.push_str(lower);
+            rows.switch(&tag, id.name(), "", on, act(&sh, action));
         }
     });
     Note("Linux and Windows apps have their own switch under Applications and Containers.".into(), palette().label_secondary);
@@ -863,7 +879,9 @@ fn shortcuts_page(props: &SystemViewProps, shared: &Shared) {
 }
 
 fn gigabytes(mib: u64) -> String {
-    if mib < 10 * 1024 { format!("{mib} MB") } else { format!("{} GB", (mib + 512) / 1024) }
+    let mut out = String::with_capacity(16);
+    write_gigabytes_into(&mut out, mib);
+    out
 }
 
 fn storage_page(props: &SystemViewProps, shared: &Shared) {
@@ -1082,7 +1100,9 @@ fn kept_card_rows(shared: &Shared) {
         for (index, (name, program)) in programs.iter().enumerate() {
             let (sh, program) = (Rc::clone(&sh), program.clone());
             rows.row(name.clone(), "Closed. It keeps its pictures on the graphics card, so it opens at once.", move || {
-                button(&sh, &format!("card:end:{index}"), "End", ButtonKind::Normal, UiAction::EndKeptCard(program.clone()));
+                let mut tag = String::with_capacity(16);
+                write_prefixed_u64_into(&mut tag, "card:end:", index as u64);
+                button(&sh, &tag, "End", ButtonKind::Normal, UiAction::EndKeptCard(program.clone()));
             });
         }
     });
@@ -1181,11 +1201,17 @@ fn image_rows(store: &Rc<StorageSnapshot>, shared: &Shared) {
         }
         for image in &st.discovered_images {
             let warm = crate::vm_snapshot_host::has_base_snapshot(&image.image);
-            let parts = [(image.has_venus_core, "graphics"), (image.has_audio, "sound"), (image.has_home, "home"), (image.has_vfs_ro, "host files")];
-            let parts: Vec<_> = parts.into_iter().filter(|p| p.0).map(|p| p.1).collect();
             let mut detail = gigabytes(image.size_mib as u64);
-            if !parts.is_empty() {
-                detail.push_str(&format!(", {}", parts.join(", ")));
+            for (enabled, label) in [
+                (image.has_venus_core, "graphics"),
+                (image.has_audio, "sound"),
+                (image.has_home, "home"),
+                (image.has_vfs_ro, "host files"),
+            ] {
+                if enabled {
+                    detail.push_str(", ");
+                    detail.push_str(label);
+                }
             }
             let (sh, image) = (Rc::clone(&sh), image.clone());
             rows.row(image.image.clone(), detail, move || {
@@ -1530,7 +1556,13 @@ fn sound_page(props: &SystemViewProps, shared: &Shared) {
             rows.note("No program plays sound.");
         }
         for s in &audio.active_streams {
-            let state = if s.muted { "Muted".into() } else { format!("{} %", s.gain_pct) };
+            let state = if s.muted {
+                String::from("Muted")
+            } else {
+                let mut pct = String::with_capacity(8);
+                write_percent_into(&mut pct, u64::from(s.gain_pct));
+                pct
+            };
             rows.row(format!("{} {}", s.kind, s.id), format!("{} frames wait", s.queued_frames), move || hint(&state));
         }
     });
@@ -1618,10 +1650,11 @@ fn wifi_state(props: &SystemViewProps, shared: &Shared) {
         if let Some(notice) = &notice {
             rows.note(notice.clone());
         }
-        let m = info.mac;
+        let mut mac_str = String::with_capacity(17);
+        write_mac_lower_into(&mut mac_str, info.mac);
         rows.note(format!(
-            "MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, firmware {}, sent {}, received {}, errors {}, CCMP errors {}, replays {}",
-            m[0], m[1], m[2], m[3], m[4], m[5], info.fw_version, info.tx_packets, info.rx_packets, info.tx_errors, info.rx_ccmp_errors, info.rx_replays
+            "MAC {mac_str}, firmware {}, sent {}, received {}, errors {}, CCMP errors {}, replays {}",
+            info.fw_version, info.tx_packets, info.rx_packets, info.tx_errors, info.rx_ccmp_errors, info.rx_replays
         ));
     });
 }
@@ -1995,7 +2028,8 @@ fn displays_page(props: &SystemViewProps, shared: &Shared) {
             });
         }
         for d in displays.iter() {
-            let mode = format!("{} x {}, {} Hz", d.width, d.height, d.fps);
+            let mut mode = String::with_capacity(32);
+            write_display_mode_into(&mut mode, d.width, d.height, d.fps, None, false);
             rows.row(d.label.clone(), d.transport.clone(), move || hint(&mode));
         }
     });
@@ -2012,7 +2046,11 @@ fn output_rows(rows: &Rows, output: &Connector, saved: Option<&DisplayOutputPref
     };
     let best = output.current.as_ref().or(output.preferred_mode());
     let detail = match best {
-        Some(m) => format!("{} x {}, {} Hz, {} modes", m.width, m.height, m.hz_rounded(), output.mode_count),
+        Some(m) => {
+            let mut s = String::with_capacity(40);
+            write_display_mode_into(&mut s, m.width, m.height, m.hz_rounded(), Some(output.mode_count as usize), false);
+            s
+        }
         None => format!("{} modes", output.mode_count),
     };
     let layout = saved.map_or(DisplayLayout::Mirror, |s| s.layout);
@@ -2042,8 +2080,8 @@ fn output_rows(rows: &Rows, output: &Connector, saved: Option<&DisplayOutputPref
             layout,
         };
         let choices = modes.iter().map(|m| {
-            let best = if m.is_preferred() { " (best)" } else { "" };
-            let label = format!("{} x {}, {} Hz{best}", m.width, m.height, m.hz_rounded());
+            let mut label = String::with_capacity(32);
+            write_display_mode_into(&mut label, m.width, m.height, m.hz_rounded(), None, m.is_preferred());
             let on = (m.width, m.height, m.hz_rounded()) == (now.0, now.1, (now.2 + 500) / 1000);
             let UiAction::ApplyDisplayMode { name, width, height, millihz, .. } = set(mode(m), layout) else {
                 unreachable!("`set` makes this action")
@@ -2099,15 +2137,16 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
         });
         snapshot_store_row(&rows);
     });
-    let report = props.report.clone();
+    let report = Rc::new(props.report.clone());
+    let report_parts = Rc::clone(&report);
     let checking = crate::triage_look::is_running();
     Group(move || {
         let p = palette();
         let rows = Rows::default();
-        if report.is_empty() || checking {
+        if report_parts.is_empty() || checking {
             rows.note("The check of the hardware runs.");
         }
-        for part in health::parts(&report) {
+        for part in health::parts(&report_parts) {
             let (word, color) = match part.state {
                 health::State::Good => ("Good", p.green),
                 health::State::Warning => ("Warning", p.orange),
@@ -2116,10 +2155,10 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
             rows.row(part.name, part.text, move || Badge(word.into(), color));
         }
     });
-    let (report, sys) = (props.report.clone(), props.sys.clone());
+    let sys = props.sys.clone();
     Details("diagnostics:details".into(), move || {
         computer(&sys);
-        let report = report.clone();
+        let report = Rc::clone(&report);
         Group(move || {
             for line in report.lines().filter(|line| !line.trim().is_empty()) {
                 ReportLine(line.into());
@@ -2132,6 +2171,16 @@ fn diagnostics_page(props: &SystemViewProps, shared: &Shared) {
 fn computer(sys: &SystemSummary) {
     let present = crate::fb::ui_present_stats();
     let huge = if sys.huge_pages_1g { ", pages of 1 GiB" } else { "" };
+    let mut drawing = String::with_capacity(112);
+    write_drawing_stats_into(
+        &mut drawing,
+        present.mode,
+        present.last_us,
+        present.avg_us,
+        present.gpu_blits,
+        present.cpu_blits,
+        present.total_bytes,
+    );
     let facts = [
         (
             "Processor",
@@ -2141,13 +2190,7 @@ fn computer(sys: &SystemSummary) {
         ("Memory", format!("{} MiB{huge}, {} MiB for models", sys.ram_mib, sys.arena_mib)),
         ("Storage", sys.storage_summary.clone()),
         ("Display", sys.gop_res.clone()),
-        (
-            "Drawing",
-            format!(
-                "{}, last {} us, mean {} us, {} copies by the GPU and {} by the processor, {} MiB",
-                present.mode, present.last_us, present.avg_us, present.gpu_blits, present.cpu_blits, present.total_bytes >> 20
-            ),
-        ),
+        ("Drawing", drawing),
         ("Input", sys.input_summary.clone()),
         ("Network", sys.net_summary.clone()),
         ("Sound", sys.audio_summary.clone()),
@@ -2166,19 +2209,24 @@ fn computer(sys: &SystemSummary) {
 fn ReportLine(line: String) {
     let p = palette();
     let body = line.trim_start();
-    let mark = [("[CRITICAL]", "Problem", p.red), ("[WARN]", "Warning", p.orange), ("[OK]", "Good", p.green)]
-        .into_iter()
-        .find_map(|(mark, name, color)| body.strip_prefix(mark).map(|rest| (name, color, String::from(rest.trim_start()))));
+    let mark = report_line_mark(&line).map(|(kind, name, offset)| {
+        let color = match kind {
+            ReportMarkKind::Problem => p.red,
+            ReportMarkKind::Warning => p.orange,
+            ReportMarkKind::Good => p.green,
+        };
+        (name, color, offset)
+    });
     let heading = body.ends_with(':') && !line.starts_with(' ');
     Row(
         Modifier::empty().fill_max_width().padding_symmetric(0.0, if heading || mark.is_some() { space::XS } else { 1.0 }),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || match &mark {
-            Some((name, color, rest)) => {
-                Badge(String::from(*name), *color);
-                Text(rest.clone(), Modifier::empty().weight(1.0), text(p.label, size::BODY));
+        move || match mark {
+            Some((name, color, offset)) => {
+                Badge(String::from(name), color);
+                Text(String::from(&line[offset..]), Modifier::empty().weight(1.0), text(p.label, size::BODY));
             }
             None => {
                 let style = if heading { strong(p.label, size::BODY) } else { text(p.label_secondary, size::CAPTION) };

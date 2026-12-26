@@ -28,6 +28,10 @@ use cranos_runtime::gpu_startup_policy::{
     SharedServiceState, evaluate_model_load_gpu, select_gpu_startup_mode,
 };
 use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
+use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
+use cranos_runtime::tool_json_hotpath::{
+    contains_ascii_case_insensitive, write_gpu_upload_progress_into,
+};
 
 use crate::cpu;
 use crate::ext4::{self, DiscoveredModel};
@@ -554,10 +558,10 @@ impl ActiveModelLoad {
             None => {
                 net::set_model_loading(false);
                 if let Some(client) = http_client {
-                    let body = format!(
-                        "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
-                        tools::json_escape(&selector)
-                    );
+                    let mut body = String::with_capacity(48 + selector.len());
+                    body.push_str("{\"ok\":false,\"error\":\"no model matched '");
+                    push_json_escape_loose(&mut body, &selector);
+                    body.push_str("'\"}\n");
                     client.answer_status("404 Not Found", &body);
                 }
             }
@@ -625,10 +629,10 @@ impl ActiveModelLoad {
             s.notify();
         }
         if let Some(client) = task.http_client {
-            let body = format!(
-                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                tools::json_escape(reason)
-            );
+            let mut body = String::with_capacity(32 + reason.len());
+            body.push_str("{\"ok\":false,\"error\":\"");
+            push_json_escape_loose(&mut body, reason);
+            body.push_str("\"}\n");
             client.answer_status("500 Internal Server Error", &body);
         }
         true
@@ -1327,9 +1331,7 @@ impl ActiveModelLoad {
                         last_ui_ns = now;
                         let mut s = shared.borrow_mut();
                         if let Some(lp) = s.loading_progress.as_mut() {
-                            lp.stage = format!(
-                                "Uploading weights to graphics card ({done}/{total})..."
-                            );
+                            write_gpu_upload_progress_into(&mut lp.stage, done, total);
                         }
                         s.thermal_pill = power::format_header_pill();
                         s.notify();
@@ -2009,14 +2011,22 @@ impl ActiveModelLoad {
                     sess.parse_ms
                 );
                 let http_body = task.http_client.map(|_| {
-                    format!(
-                        "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{},\"inference\":{}}}\n",
-                        idx,
-                        tools::json_escape(sess.model_name()),
-                        sess.model_size_mib(),
-                        sess.parse_ms,
-                        net::inference_json(Some(sess.inference()))
-                    )
+                    let inf_json = net::inference_json(Some(sess.inference()));
+                    let mut body = String::with_capacity(
+                        96 + sess.model_name().len() + inf_json.len(),
+                    );
+                    body.push_str("{\"ok\":true,\"index\":");
+                    push_u64_dec(&mut body, idx as u64);
+                    body.push_str(",\"model\":\"");
+                    push_json_escape_loose(&mut body, sess.model_name());
+                    body.push_str("\",\"size_mib\":");
+                    push_u64_dec(&mut body, sess.model_size_mib());
+                    body.push_str(",\"parse_ms\":");
+                    push_u64_dec(&mut body, sess.parse_ms);
+                    body.push_str(",\"inference\":");
+                    body.push_str(&inf_json);
+                    body.push_str("}\n");
+                    body
                 });
                 let queued = {
                     let mut s = shared.borrow_mut();
@@ -2088,10 +2098,10 @@ impl ActiveModelLoad {
             s.notify();
         }
         if let Some(client) = task.http_client {
-            let body = format!(
-                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                tools::json_escape(&ui_msg)
-            );
+            let mut body = String::with_capacity(32 + ui_msg.len());
+            body.push_str("{\"ok\":false,\"error\":\"");
+            push_json_escape_loose(&mut body, &ui_msg);
+            body.push_str("\"}\n");
             client.answer_status("500 Internal Server Error", &body);
         }
     }
@@ -2139,16 +2149,16 @@ fn resolve_model_selector(
     models: &[DiscoveredModel],
     selector: &str,
 ) -> Option<(usize, DiscoveredModel)> {
-    if let Ok(idx) = selector.trim().parse::<usize>()
+    let trimmed = selector.trim();
+    if let Ok(idx) = trimmed.parse::<usize>()
         && let Some(m) = models.get(idx)
     {
         return Some((idx, m.clone()));
     }
-    let needle = selector.trim().to_ascii_lowercase();
     models.iter().enumerate().find_map(|(idx, m)| {
-        if m.title.to_ascii_lowercase().contains(&needle)
-            || m.filename.to_ascii_lowercase().contains(&needle)
-            || m.path.to_ascii_lowercase().contains(&needle)
+        if contains_ascii_case_insensitive(&m.title, trimmed)
+            || contains_ascii_case_insensitive(&m.filename, trimmed)
+            || contains_ascii_case_insensitive(&m.path, trimmed)
         {
             Some((idx, m.clone()))
         } else {

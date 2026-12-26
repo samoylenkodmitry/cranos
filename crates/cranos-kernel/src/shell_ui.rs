@@ -17,6 +17,11 @@ use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::hotkeys::HotkeyAction;
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
+use cranos_runtime::ui_frame_hotpath::{
+    ModelActivityKind, workspace_number_str, write_guest_name_into, write_keyboard_pill_into,
+    write_model_activity_into, write_percent_into, write_prefixed_u64_into,
+    write_truncated_bar_title_into, write_workspace_label_into,
+};
 use cranos_shell::calendar;
 use cranos_shell::controls::{
     ButtonKind, IconButton, Label, PushButton, Segments, Slider, panel,
@@ -195,10 +200,9 @@ fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
         x += width;
     };
     add(Slot::Own(BarMenu::System), String::new());
-    let mut name: String = front.name().chars().take(32).collect();
-    if name.chars().count() == 32 {
-        name.push('…');
-    }
+    let front_name = front.name();
+    let mut name = String::with_capacity(front_name.len().min(36) + 3);
+    write_truncated_bar_title_into(&mut name, &front_name, 32);
     add(Slot::Own(BarMenu::App), name);
     let guest = matches!(front, Front::Guest(..) | Front::Builtin(AppId::Guest));
     if !guest
@@ -247,32 +251,44 @@ fn toggle_slot(shared: &Shared, slot: Slot) {
 
 /// Work of the language model in a few words, or `None` while it is idle.
 fn model_activity(s: &UiShared) -> Option<String> {
-    if let Some(load) = &s.loading_progress {
-        let percent = load.done_bytes * 100 / load.total_bytes.max(1);
-        return Some(format!("Loading {percent} %"));
-    }
-    match s.phase {
-        SessionPhase::Idle => None,
-        _ if s.llm_gpu_cooling => Some(String::from("Waiting for GPU to cool")),
-        SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
-            Some(format!("Tool {done}/{total}"))
+    let kind = if let Some(load) = &s.loading_progress {
+        ModelActivityKind::Loading {
+            done_bytes: load.done_bytes,
+            total_bytes: load.total_bytes,
         }
-        SessionPhase::Prefilling { done, total, .. } if s.llm_waiting_busy_cores => {
-            Some(format!("Reading {done}/{total} (busy cores, Esc to cancel)"))
+    } else {
+        match s.phase {
+            SessionPhase::Idle => return None,
+            _ if s.llm_gpu_cooling => ModelActivityKind::Cooling,
+            SessionPhase::Prefilling { done, total, is_tool: true, .. } => {
+                ModelActivityKind::ToolPrefill { done, total }
+            }
+            SessionPhase::Prefilling { done, total, .. } if s.llm_waiting_busy_cores => {
+                ModelActivityKind::ReadingBusy { done, total }
+            }
+            SessionPhase::Prefilling { done, total, .. } => {
+                ModelActivityKind::Reading { done, total }
+            }
+            SessionPhase::Generating if s.llm_waiting_busy_cores => ModelActivityKind::WritingBusy,
+            SessionPhase::Generating if s.perf.last_tok_per_sec_x10 > 0 => {
+                ModelActivityKind::WritingRate {
+                    tok_per_sec_x10: s.perf.last_tok_per_sec_x10,
+                }
+            }
+            SessionPhase::Generating => ModelActivityKind::Writing,
         }
-        SessionPhase::Prefilling { done, total, .. } => Some(format!("Reading {done}/{total}")),
-        SessionPhase::Generating if s.llm_waiting_busy_cores => {
-            Some(String::from("Writing (busy cores, Esc to cancel)"))
-        }
-        SessionPhase::Generating if s.perf.last_tok_per_sec_x10 > 0 => {
-            Some(format!("Writing, {} tok/s", tenths(s.perf.last_tok_per_sec_x10)))
-        }
-        SessionPhase::Generating => Some(String::from("Writing")),
-    }
+    };
+    let mut out = String::with_capacity(48);
+    write_model_activity_into(&mut out, kind);
+    Some(out)
 }
 
 fn tenths(value: u64) -> String {
-    format!("{}.{}", value / 10, value % 10)
+    let mut out = String::with_capacity(8);
+    cranos_runtime::openai_sse::push_u64_dec(&mut out, value / 10);
+    out.push('.');
+    cranos_runtime::openai_sse::push_u64_dec(&mut out, value % 10);
+    out
 }
 
 /// Menu bar: menus of the front program at the left, state of the system at the right.
@@ -328,8 +344,14 @@ fn BarTitles(shared: &Shared) {
                 let bold = slot == Slot::Own(BarMenu::App);
                 let tag = match slot {
                     Slot::Own(BarMenu::App) => String::from("bar:app"),
-                    Slot::Host { index, .. } => format!("bar:menu:{index}"),
-                    _ => format!("bar:{}", label.to_lowercase()),
+                    Slot::Own(BarMenu::Container) => String::from("bar:container"),
+                    Slot::Own(BarMenu::Window) => String::from("bar:window"),
+                    Slot::Own(BarMenu::System) => String::from("bar:system"),
+                    Slot::Host { index, .. } => {
+                        let mut tag = String::with_capacity(16);
+                        write_prefixed_u64_into(&mut tag, "bar:menu:", index as u64);
+                        tag
+                    }
                 };
                 BarText(tag, label, bold, open, follow, toggle);
             }
@@ -356,16 +378,33 @@ fn battery_look(supply: Supply, battery: &Battery) -> (Symbol, Option<Color>) {
 }
 
 #[composable(no_skip)]
+fn status_pill(
+    tag: &str,
+    name: &str,
+    symbol: Symbol,
+    tint: Option<Color>,
+    value: String,
+    open: bool,
+    run: impl Fn() + 'static,
+) {
+    BarSymbol(tag.into(), name.into(), symbol, tint, value, open, false, run);
+}
+
+#[composable(no_skip)]
 fn BarStatus(shared: &Shared) {
     use crate::gpu_status::GpuStatus;
     let p = palette();
     let s = shared.borrow();
-    let status = |tag: &str, name: &str, symbol, tint, value: String, open, run: Rc<dyn Fn()>| {
-        BarSymbol(tag.into(), name.into(), symbol, tint, value, open, false, move || run());
-    };
     if let Some(activity) = model_activity(&s) {
-        let run = Rc::new(act(shared, UiAction::WinOpen(AppId::Chat)));
-        status("bar:model", "AI model", Symbol::Pulse, Some(p.teal), activity, false, run);
+        status_pill(
+            "bar:model",
+            "AI model",
+            Symbol::Pulse,
+            Some(p.teal),
+            activity,
+            false,
+            act(shared, UiAction::WinOpen(AppId::Chat)),
+        );
     }
     let gpu = s.desktop.gpu;
     if !matches!(gpu, GpuStatus::Idle | GpuStatus::Native) {
@@ -374,13 +413,26 @@ fn BarStatus(shared: &Shared) {
             GpuStatus::Starting | GpuStatus::Stopping => Some(p.orange),
             _ => None,
         };
-        let run = Rc::new(act(shared, UiAction::WinOpen(AppId::Models)));
-        status("bar:gpu", "GPU", Symbol::Chip, tint, gpu.label(), false, run);
+        status_pill(
+            "bar:gpu",
+            "GPU",
+            Symbol::Chip,
+            tint,
+            gpu.label(),
+            false,
+            act(shared, UiAction::WinOpen(AppId::Models)),
+        );
     }
     if s.airgap_mode {
-        let run = Rc::new(open_settings(shared, SystemTab::Network));
-        let value = String::from("Air gap");
-        status("bar:airgap", "Air gap", Symbol::Lock, Some(p.orange), value, false, run);
+        status_pill(
+            "bar:airgap",
+            "Air gap",
+            Symbol::Lock,
+            Some(p.orange),
+            String::from("Air gap"),
+            false,
+            open_settings(shared, SystemTab::Network),
+        );
     }
     for tray in cranpose::menu_host::trays() {
         TrayIcon(tray, s.desktop.open_tray_id, shared);
@@ -392,60 +444,125 @@ fn BarStatus(shared: &Shared) {
     } else {
         (None, String::new())
     };
-    let run = Rc::new({
+    let toggle_clip = {
         let shared = Rc::clone(shared);
         move || {
             let mut s = shared.borrow_mut();
             s.desktop.toggle_clipboard();
             s.notify();
         }
-    });
+    };
     let open = s.desktop.clipboard_open;
-    status("bar:clipboard", "Clipboard", Symbol::Clipboard, tint, value, open, run);
+    status_pill("bar:clipboard", "Clipboard", Symbol::Clipboard, tint, value, open, toggle_clip);
 
     let open = s.desktop.notices.open;
     let value = crate::notices::unseen(&s.desktop);
-    let run = Rc::new(change(shared, move |d| crate::notices::toggle(d, open)));
-    status("bar:notices", "Messages", Symbol::Bell, None, value, open, run);
+    status_pill(
+        "bar:notices",
+        "Messages",
+        Symbol::Bell,
+        None,
+        value,
+        open,
+        change(shared, move |d| crate::notices::toggle(d, open)),
+    );
 
     let audio = crate::audio::config();
     let muted = audio.muted || audio.volume_pct == 0;
     let symbol = if muted { Symbol::SpeakerOff } else { Symbol::Speaker };
-    let run = Rc::new(open_settings(shared, SystemTab::Audio));
-    status("bar:sound", "Sound", symbol, None, String::new(), false, run);
+    status_pill(
+        "bar:sound",
+        "Sound",
+        symbol,
+        None,
+        String::new(),
+        false,
+        open_settings(shared, SystemTab::Audio),
+    );
 
     if !s.airgap_mode {
         let symbol = link_symbol(s.sys.link.as_ref());
-        let run = Rc::new(open_settings(shared, SystemTab::Network));
-        status("bar:network", "Network", symbol, None, String::new(), false, run);
+        status_pill(
+            "bar:network",
+            "Network",
+            symbol,
+            None,
+            String::new(),
+            false,
+            open_settings(shared, SystemTab::Network),
+        );
     }
 
     // The keyboards of CranOS have no light for Caps Lock, so the item shows it.
     let keyboard = s.desktop.keyboard;
-    let mut words = Vec::new();
-    if keyboard.can_switch {
-        words.push(keyboard.layout.short());
-    }
-    if keyboard.caps_lock {
-        words.push("Caps");
-    }
-    if !words.is_empty() {
-        let name = format!("Keyboard layout: {}", keyboard.layout.name());
-        status("bar:keyboard", &name, Symbol::Keyboard, None, words.join(" "), false, Rc::new(crate::input::next_layout));
+    if keyboard.can_switch || keyboard.caps_lock {
+        let mut name = String::with_capacity(24 + keyboard.layout.name().len());
+        let mut value = String::with_capacity(12);
+        if write_keyboard_pill_into(
+            &mut name,
+            &mut value,
+            keyboard.layout.name(),
+            keyboard.layout.short(),
+            keyboard.can_switch,
+            keyboard.caps_lock,
+        ) {
+            status_pill(
+                "bar:keyboard",
+                &name,
+                Symbol::Keyboard,
+                None,
+                value,
+                false,
+                crate::input::next_layout,
+            );
+        }
     }
 
     let ws = s.desktop.active_ws;
-    let run = Rc::new(act(shared, UiAction::SwitchWorkspace(1 - ws)));
-    status("bar:workspace", "Desktop", Symbol::Desktop, None, format!("{}", ws + 1), false, run);
+    let ws_label = match workspace_number_str(ws) {
+        Some(static_s) => String::from(static_s),
+        None => {
+            let mut buf = String::with_capacity(4);
+            write_workspace_label_into(&mut buf, ws);
+            buf
+        }
+    };
+    status_pill(
+        "bar:workspace",
+        "Desktop",
+        Symbol::Desktop,
+        None,
+        ws_label,
+        false,
+        act(shared, UiAction::SwitchWorkspace(1 - ws)),
+    );
 
     let open = s.desktop.power_menu_open;
-    let run = Rc::new(change(shared, move |d| d.power_menu_open = !open));
-    if let Some((supply, Some(battery))) = crate::battery::supply().map(|supply| (supply, supply.battery)) {
+    if let Some((supply, Some(battery))) =
+        crate::battery::supply().map(|supply| (supply, supply.battery))
+    {
         let (symbol, tint) = battery_look(supply, &battery);
-        let run = Rc::clone(&run) as Rc<dyn Fn()>;
-        status("bar:battery", "Battery", symbol, tint, format!("{} %", battery.percent), open, run);
+        let mut pct = String::with_capacity(8);
+        write_percent_into(&mut pct, u64::from(battery.percent));
+        status_pill(
+            "bar:battery",
+            "Battery",
+            symbol,
+            tint,
+            pct,
+            open,
+            change(shared, move |d| d.power_menu_open = !open),
+        );
     }
-    status("bar:control", "Control Center", Symbol::Controls, None, String::new(), open, run);
+    status_pill(
+        "bar:control",
+        "Control Center",
+        Symbol::Controls,
+        None,
+        String::new(),
+        open,
+        change(shared, move |d| d.power_menu_open = !open),
+    );
     let open = s.desktop.calendar.is_some();
     let show = change(shared, move |d| {
         d.calendar = crate::local_time::now().filter(|_| !open).map(|now| now.month());
@@ -461,9 +578,11 @@ fn TrayIcon(tray: cranpose::menu_host::HostTray, open: Option<u64>, shared: &Sha
     let icon = tray.spec.icon.clone();
     let shared = Rc::clone(shared);
     let fill = if open == Some(owner) { palette().control_pressed } else { Color::TRANSPARENT };
+    let mut tray_tag = String::with_capacity(28);
+    write_prefixed_u64_into(&mut tray_tag, "bar:tray:", owner);
     Button(
         Modifier::empty()
-            .test_tag(format!("bar:tray:{owner}"))
+            .test_tag(tray_tag)
             .content_description(tray.spec.tooltip.clone())
             .height(metric::CONTROL_H)
             .background(fill)
@@ -503,20 +622,22 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     let d = &s.desktop;
     let screen = Size::new(d.screen_w, d.screen_h);
 
-    let front = Front::of(&s);
-    for BarSlot { slot, x, .. } in bar_slots(&s, &front) {
-        if !slot_is_open(d, slot) {
-            continue;
-        }
-        let (name, items) = match slot {
-            Slot::Own(BarMenu::System) => ("__system_menu", system_menu(&shared, d)),
-            Slot::Own(BarMenu::App) => ("__app_menu", app_menu(&shared, &front)),
-            Slot::Own(BarMenu::Window) => ("__window_menu", window_menu(&shared, d, &front)),
-            Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared, &front)),
-            Slot::Host { owner, index } => ("__app_menubar", host_menu(&shared, d, owner, index)),
-        };
-        if !items.is_empty() {
-            MenuPopover(name, x, TOP_BAR_H + 2.0, screen, items);
+    if d.bar_menu.is_some() || d.open_menubar_menu.is_some() {
+        let front = Front::of(&s);
+        for BarSlot { slot, x, .. } in bar_slots(&s, &front) {
+            if !slot_is_open(d, slot) {
+                continue;
+            }
+            let (name, items) = match slot {
+                Slot::Own(BarMenu::System) => ("__system_menu", system_menu(&shared, d)),
+                Slot::Own(BarMenu::App) => ("__app_menu", app_menu(&shared, &front)),
+                Slot::Own(BarMenu::Window) => ("__window_menu", window_menu(&shared, d, &front)),
+                Slot::Own(BarMenu::Container) => ("__container_menu", container_menu(&shared, &front)),
+                Slot::Host { owner, index } => ("__app_menubar", host_menu(&shared, d, owner, index)),
+            };
+            if !items.is_empty() {
+                MenuPopover(name, x, TOP_BAR_H + 2.0, screen, items);
+            }
         }
     }
 
@@ -1745,29 +1866,32 @@ fn SnapPreview(zone: SnapZone, d: &DesktopState) {
 
 /// Name of a guest window in the dock and in the menus.
 pub fn guest_name(task: &V2DockTask) -> String {
-    if task.title.is_empty() || task.title.eq_ignore_ascii_case(&task.app_label) {
-        task.app_label.clone()
-    } else if task.app_label.is_empty() {
-        task.title.clone()
-    } else {
-        format!("{} — {}", task.app_label, task.title)
-    }
+    let mut out = String::with_capacity(task.app_label.len() + task.title.len() + 5);
+    write_guest_name_into(&mut out, &task.app_label, &task.title);
+    out
 }
 
 /// Programs with a unique name for each one.
 pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
-    let names: Vec<String> = programs
+    let dup_flags: Vec<bool> = programs
         .iter()
-        .map(|item| {
-            if programs.iter().filter(|other| other.name == item.name).count() > 1 {
-                format!("{} #{}", item.name, item.status.run.unwrap_or(item.status.handle))
-            } else {
-                item.name.clone()
-            }
-        })
+        .map(|item| programs.iter().filter(|other| other.name == item.name).count() > 1)
         .collect();
-    programs.into_iter().zip(names).collect()
+    let mut out = Vec::with_capacity(programs.len());
+    for (item, dup) in programs.into_iter().zip(dup_flags) {
+        let label = if dup {
+            let mut s = String::with_capacity(item.name.len() + 24);
+            s.push_str(&item.name);
+            s.push_str(" #");
+            cranos_runtime::openai_sse::push_u64_dec(&mut s, item.status.run.unwrap_or(item.status.handle));
+            s
+        } else {
+            item.name.clone()
+        };
+        out.push((item, label));
+    }
+    out
 }
 
 pub fn running_programs() -> Vec<(Entry, String)> {
@@ -1801,6 +1925,7 @@ struct Drawing {
     picture: cranos_shell::wallpaper::Picture,
     size: (u32, u32),
     pixels: Vec<u8>,
+    columns: Vec<Vec<cranos_shell::wallpaper::Column>>,
     /// Rows that are ready.
     done: usize,
 }
@@ -1812,7 +1937,7 @@ impl Drawing {
     fn new(look: cranos_shell::theme::Appearance, size: (u32, u32)) -> Self {
         let picture = cranos_shell::wallpaper::Picture::new(look, size.0, size.1);
         let pixels = vec![0u8; picture.row_bytes() * size.1 as usize];
-        Self { picture, size, pixels, done: 0 }
+        Self { picture, size, pixels, columns: Vec::new(), done: 0 }
     }
 
     /// Draws the next `rows` rows with all cores.
@@ -1823,8 +1948,10 @@ impl Drawing {
         let rows = self.done - first;
         let workers = crate::smp::physical_cores().clamp(1, 16);
         // The pooled cores must not allocate.
-        let mut columns: Vec<_> = (0..workers).map(|_| picture.columns()).collect();
-        let (out, columns) = (self.pixels.as_mut_ptr() as usize, columns.as_mut_ptr() as usize);
+        if self.columns.len() < workers {
+            self.columns.resize_with(workers, || picture.columns());
+        }
+        let (out, columns) = (self.pixels.as_mut_ptr() as usize, self.columns.as_mut_ptr() as usize);
         crate::smp::parallel_run(workers, &|worker, total| {
             let (from, end) = (first + rows * worker / total, first + rows * (worker + 1) / total);
             // SAFETY: each worker has its own rows and its own columns, and `parallel_run` returns

@@ -111,6 +111,18 @@ pub const AX200_CSR_INT_ACK_RX: u32 = AX200_CSR_INT_BIT_FH_RX
 /// while active bursts stay hardware-masked under NAPI.
 pub const AX200_INT_COALESCING_64US: u8 = 0x02;
 
+/// Returns `true` when raw Realtek RTL8168/8111/8125 `IntrStatus` (`0x3E`) indicates a genuine
+/// hardware RX interrupt (ignoring bus-unplugged `0xFFFF` and non-RX status bits like `TOK`).
+pub const fn rtl8168_status_has_rx_irq(intr_status: u16) -> bool {
+    intr_status != u16::MAX && (intr_status & RTL8168_INTR_MASK_RX) != 0
+}
+
+/// Returns `true` when raw Intel E1000/E1000e `ICR` (`0x00C0`) indicates a genuine hardware RX
+/// interrupt (ignoring bus-unplugged `0xFFFF_FFFF` and non-RX bits such as `TXDW`/`LSC`).
+pub const fn e1000_status_has_rx_irq(icr: u32) -> bool {
+    icr != u32::MAX && (icr & E1000_IMS_MASK_RX) != 0
+}
+
 /// Returns `true` when raw AX200 `CSR_INT` / `CSR_FH_INT_STATUS` readings indicate a genuine
 /// hardware RX interrupt (ignoring bus-unplugged `0xFFFF_FFFF` and power-gated `0xA5A5_A5A*`
 /// sentinels, and ignoring non-RX bits such as `HW_ERR` / `RF_KILL`).
@@ -310,6 +322,16 @@ pub trait NicIrqOps {
     /// Non-destructively inspects the next host-RAM RX descriptor (`OWN == 0` / `DD == 1`) with
     /// zero MMIO reads, returning `true` if a completed frame is waiting to be drained.
     fn has_pending_rx_descriptor(&self) -> bool;
+    /// Masks RX interrupts, inspects and clears latched hardware RX interrupt status, and returns
+    /// `true` if this NIC actually triggered an RX interrupt or has a completed RX descriptor.
+    ///
+    /// Used by [`NicIrqState::disarm_on_shared_wake`] when multiple NICs (e.g., wired RTL8168 and
+    /// Intel AX200 Wi-Fi) share the same MSI vector so only the waking NIC increments `wakes`.
+    fn mask_and_check_rx_irq_cause(&self) -> bool {
+        self.mask_hw_rx_irq();
+        self.clear_hw_irq_status();
+        true
+    }
 }
 
 /// Snapshot of wired NIC RX interrupt telemetry exposed via `/health` and `/api/net`.
@@ -453,6 +475,32 @@ impl NicIrqState {
         } else {
             false
         }
+    }
+
+    /// Disarms RX interrupts immediately after BSP wakes from idle on a shared MSI vector,
+    /// attributing the wake to this NIC only when it was armed AND its own hardware RX cause
+    /// register or RX descriptor ring confirms an RX event via
+    /// [`NicIrqOps::mask_and_check_rx_irq_cause`].
+    pub fn disarm_on_shared_wake(&mut self, ops: &impl NicIrqOps, vector_fired: bool) -> bool {
+        if self.msi.is_none() {
+            self.armed = false;
+            return false;
+        }
+        let was_armed = self.armed;
+        if !was_armed && !vector_fired {
+            return false;
+        }
+        self.armed = false;
+        if vector_fired && was_armed {
+            if ops.mask_and_check_rx_irq_cause() {
+                self.wakes = self.wakes.saturating_add(1);
+                return true;
+            }
+            return false;
+        }
+        ops.mask_hw_rx_irq();
+        ops.clear_hw_irq_status();
+        false
     }
 
     /// Quiesces interrupt state prior to ACPI S3 sleep or reboot teardown.

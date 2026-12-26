@@ -812,6 +812,65 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_uefi_ovmf_probe (Unrestricted-Guest 16->32->64 UEFI reset vector,
+            # fw_cfg, CMOS/RTC, ACPI PM Timer, PCIe NVMe + MSI, Bochs VBE GOP, CRNVTXU1 CoW fork).
+            uefi_code, raw_uefi = client.post_json("/vm/vtx_uefi_ovmf_probe", {})
+            uefi_resp = json.loads(raw_uefi)
+            print(
+                f"POST /vm/vtx_uefi_ovmf_probe -> HTTP {uefi_code}: {json.dumps(uefi_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert uefi_code == 200, (uefi_code, uefi_resp)
+                assert uefi_resp["supported"] is True, uefi_resp
+                assert uefi_resp["ok"] is True, uefi_resp
+                assert uefi_resp["reset_cs_base"] == 0xFFFF_0000, uefi_resp
+                assert uefi_resp["reset_rip"] == 0xFFF0, uefi_resp
+                assert uefi_resp["unrestricted_guest"] is True, uefi_resp
+                assert uefi_resp["transitioned_16_to_32_to_64"] is True, uefi_resp
+                assert uefi_resp["fw_cfg_verified"] is True, uefi_resp
+                assert uefi_resp["cmos_rtc_verified"] is True, uefi_resp
+                assert uefi_resp["pm_timer_monotonic"] is True, uefi_resp
+                assert uefi_resp["pcie_nvme_probed"] is True, uefi_resp
+                assert uefi_resp["nvme_msi_delivered"] is True, uefi_resp
+                assert uefi_resp["nvme_msi_count_base"] >= 4, uefi_resp
+                assert uefi_resp["nvme_msi_count_clone"] > uefi_resp["nvme_msi_count_base"], uefi_resp
+                assert uefi_resp["nvme_sector_crc_ok"] is True, uefi_resp
+                assert uefi_resp["nvme_clone_sector_crc_ok"] is True, uefi_resp
+                assert uefi_resp["bochs_gop_enabled"] is True, uefi_resp
+                assert uefi_resp["gop_frame1_crc"] != 0, uefi_resp
+                assert uefi_resp["gop_frame2_crc"] != 0, uefi_resp
+                assert uefi_resp["gop_frame1_crc"] != uefi_resp["gop_frame2_crc"], uefi_resp
+                assert uefi_resp["base_frame1_preserved"] is True, uefi_resp
+                assert uefi_resp["snapshot_crc_ok"] is True, uefi_resp
+                assert uefi_resp["uefi_cow_fork_us"] < 1000, uefi_resp
+                assert uefi_resp["clone_cow_4k_pages"] > 0, uefi_resp
+                assert uefi_resp["clone_isolated"] is True, uefi_resp
+                assert uefi_resp["arena_bytes_after"] == 0, uefi_resp
+                print(
+                    f"PASS Intel VT-x live 16->32->64 UEFI reset vector + fw_cfg + CMOS/PM + PCIe NVMe/MSI + Bochs GOP + CoW fork: "
+                    f"boot_us={uefi_resp['uefi_boot_us']} fork_us={uefi_resp['uefi_cow_fork_us']} "
+                    f"msi=(base:{uefi_resp['nvme_msi_count_base']},clone:{uefi_resp['nvme_msi_count_clone']}) "
+                    f"gop=({uefi_resp['gop_width']}x{uefi_resp['gop_height']} "
+                    f"f1:0x{uefi_resp['gop_frame1_crc']:08x} f2:0x{uefi_resp['gop_frame2_crc']:08x}) "
+                    f"cow_4k={uefi_resp['clone_cow_4k_pages']} lazy_splits={uefi_resp['clone_lazy_splits_2m_to_4k']} "
+                    f"snap={uefi_resp['snapshot_bytes']}B vpids=(base:{uefi_resp['base_vpid']},clone:{uefi_resp['clone_vpid']}) "
+                    f"arena_after={uefi_resp['arena_bytes_after']}",
+                    flush=True,
+                )
+            else:
+                assert uefi_code == 501, (uefi_code, uefi_resp)
+                assert uefi_resp["supported"] is False, uefi_resp
+                assert uefi_resp["ok"] is False, uefi_resp
+                assert isinstance(uefi_resp["error"], str) and uefi_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), uefi_resp
+                print(
+                    f"PASS Intel VT-x UEFI/OVMF probe non-VMX graceful fallback (HTTP 501): "
+                    f"{uefi_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

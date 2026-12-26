@@ -1,31 +1,175 @@
 //! Application icons and one-color symbols. All of them are drawn, so they fit any size.
 
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
+
 use cranpose::prelude::*;
+use cranpose_ui::TileMode;
 
 use crate::picture::Picture;
 use crate::theme::{self, palette};
 
 const WHITE: Color = Color::from_rgb_u8(255, 255, 255);
 
-/// One stroke or fill of a drawing, in the units of its grid.
+// One stroke or fill of a drawing, in the units of its grid.
 enum Op {
-    /// Open or closed SVG path with the line width of the drawing.
+    // Open or closed SVG path with the line width of the drawing.
     Line(&'static str),
-    /// Filled SVG path.
+    // Filled SVG path.
     Fill(&'static str),
-    /// Circle outline: center and radius.
+    // Circle outline: center and radius.
     Ring(f32, f32, f32),
-    /// Filled circle.
+    // Filled circle.
     Dot(f32, f32, f32),
-    /// Rounded rectangle outline: left, top, width, height, radius.
+    // Rounded rectangle outline: left, top, width, height, radius.
     Frame(f32, f32, f32, f32, f32),
-    /// Filled rounded rectangle.
+    // Filled rounded rectangle.
     Block(f32, f32, f32, f32, f32),
 }
 
 use Op::{Block, Dot, Fill, Frame, Line, Ring};
 
-/// Draws `ops` from a square grid of `grid` units into the square at (`x`, `y`).
+#[derive(Clone, Copy)]
+enum Step {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+fn parse_steps(d: &str) -> Option<Vec<Step>> {
+    let mut steps = Vec::with_capacity(8);
+    let mut at = (0.0f32, 0.0f32);
+    let mut words = d.split_ascii_whitespace();
+    let mut command = "";
+    while let Some(word) = words.next() {
+        let first = if word.as_bytes()[0].is_ascii_alphabetic() {
+            command = word;
+            if command == "Z" {
+                steps.push(Step::Close);
+                continue;
+            }
+            words.next()?
+        } else {
+            word
+        };
+        let first: f32 = first.parse().ok()?;
+        let mut next = || words.next()?.parse::<f32>().ok();
+        match command {
+            "M" | "L" => {
+                at = (first, next()?);
+                if command == "M" {
+                    steps.push(Step::Move(at.0, at.1));
+                    command = "L";
+                } else {
+                    steps.push(Step::Line(at.0, at.1));
+                }
+            }
+            "H" => {
+                at.0 = first;
+                steps.push(Step::Line(at.0, at.1));
+            }
+            "V" => {
+                at.1 = first;
+                steps.push(Step::Line(at.0, at.1));
+            }
+            "Q" => {
+                let c = (first, next()?);
+                at = (next()?, next()?);
+                steps.push(Step::Quad(c.0, c.1, at.0, at.1));
+            }
+            "C" => {
+                let a = (first, next()?);
+                let b = (next()?, next()?);
+                at = (next()?, next()?);
+                steps.push(Step::Cubic(a.0, a.1, b.0, b.1, at.0, at.1));
+            }
+            _ => return None,
+        }
+    }
+    Some(steps)
+}
+
+fn apply_steps(steps: &[Step], x: f32, y: f32, k: f32, path: &mut Path) {
+    let place = |px: f32, py: f32| Point::new(x + px * k, y + py * k);
+    for &step in steps {
+        match step {
+            Step::Move(px, py) => path.move_to(place(px, py)),
+            Step::Line(px, py) => path.line_to(place(px, py)),
+            Step::Quad(cx, cy, px, py) => path.quadratic_to(place(cx, cy), place(px, py)),
+            Step::Cubic(a, b, c, d, px, py) => path.cubic_to(place(a, b), place(c, d), place(px, py)),
+            Step::Close => path.close(),
+        }
+    }
+}
+
+const SVG_CACHE_SLOTS: usize = 256;
+
+type SvgCacheEntry = (usize, usize, Box<[Step]>);
+
+struct IconScratch {
+    direct: [Option<SvgCacheEntry>; SVG_CACHE_SLOTS],
+    overflow: Vec<SvgCacheEntry>,
+    path: Path,
+}
+
+impl Default for IconScratch {
+    fn default() -> Self {
+        Self {
+            direct: [const { None }; SVG_CACHE_SLOTS],
+            overflow: Vec::new(),
+            path: Path::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static ICON_SCRATCH: RefCell<IconScratch> = RefCell::new(IconScratch::default());
+}
+
+fn lookup_or_parse<'a>(
+    direct: &'a mut [Option<SvgCacheEntry>; SVG_CACHE_SLOTS],
+    overflow: &'a mut Vec<SvgCacheEntry>,
+    d: &'static str,
+) -> Option<&'a [Step]> {
+    let key = (d.as_ptr() as usize, d.len());
+    let slot = (key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & (SVG_CACHE_SLOTS - 1);
+    if direct[slot].as_ref().is_some_and(|(ptr, len, _)| (*ptr, *len) == key) {
+        return direct[slot].as_ref().map(|(_, _, steps)| &**steps);
+    }
+    if let Some(pos) = overflow.iter().position(|(ptr, len, _)| (*ptr, *len) == key) {
+        return Some(&overflow[pos].2);
+    }
+    let boxed: Box<[Step]> = parse_steps(d)?.into_boxed_slice();
+    if direct[slot].is_none() {
+        direct[slot] = Some((key.0, key.1, boxed));
+        return direct[slot].as_ref().map(|(_, _, steps)| &**steps);
+    }
+    overflow.push((key.0, key.1, boxed));
+    Some(&overflow.last()?.2)
+}
+
+fn draw_static_svg(scope: &mut dyn DrawScope, d: &'static str, x: f32, y: f32, k: f32, brush: Brush, style: DrawStyle) {
+    ICON_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let IconScratch { direct, overflow, path } = &mut *scratch;
+            path.reset();
+            if let Some(steps) = lookup_or_parse(direct, overflow, d) {
+                apply_steps(steps, x, y, k, path);
+                scope.draw_path(path, brush, style);
+            }
+        } else {
+            let mut path = Path::new();
+            if let Some(steps) = parse_steps(d) {
+                apply_steps(&steps, x, y, k, &mut path);
+                scope.draw_path(&path, brush, style);
+            }
+        }
+    });
+}
+
+// Draws `ops` from a square grid of `grid` units into the square at (`x`, `y`).
 fn paint(
     scope: &mut dyn DrawScope,
     ops: &[Op],
@@ -41,11 +185,8 @@ fn paint(
     for op in ops {
         let brush = Brush::solid(color);
         match *op {
-            Line(d) | Fill(d) => {
-                let Some(path) = trace(d, x, y, k) else { continue };
-                let style = if matches!(op, Fill(_)) { DrawStyle::Fill } else { DrawStyle::Stroke(stroke) };
-                scope.draw_path(&path, brush, style);
-            }
+            Line(d) => draw_static_svg(scope, d, x, y, k, brush, DrawStyle::Stroke(stroke)),
+            Fill(d) => draw_static_svg(scope, d, x, y, k, brush, DrawStyle::Fill),
             Ring(cx, cy, r) => scope.draw_circle_stroked(brush, point(cx, cy), r * k, stroke),
             Dot(cx, cy, r) => scope.draw_circle(brush, point(cx, cy), r * k),
             Frame(l, t, w, h, r) => {
@@ -58,58 +199,12 @@ fn paint(
     }
 }
 
-/// Reads the absolute SVG commands `M L H V C Q Z` and places the path at (`x`, `y`).
+// Reads the absolute SVG commands `M L H V C Q Z` and places the path at (`x`, `y`).
+#[cfg(test)]
 fn trace(d: &str, x: f32, y: f32, k: f32) -> Option<Path> {
+    let steps = parse_steps(d)?;
     let mut path = Path::new();
-    let mut at = (0.0f32, 0.0f32);
-    let mut words = d.split_ascii_whitespace();
-    let mut command = "";
-    while let Some(word) = words.next() {
-        let first = if word.as_bytes()[0].is_ascii_alphabetic() {
-            command = word;
-            if command == "Z" {
-                path.close();
-                continue;
-            }
-            words.next()?
-        } else {
-            word
-        };
-        let first: f32 = first.parse().ok()?;
-        let mut next = || words.next()?.parse::<f32>().ok();
-        let place = |px: f32, py: f32| Point::new(x + px * k, y + py * k);
-        match command {
-            "M" | "L" => {
-                at = (first, next()?);
-                if command == "M" {
-                    path.move_to(place(at.0, at.1));
-                    command = "L";
-                } else {
-                    path.line_to(place(at.0, at.1));
-                }
-            }
-            "H" => {
-                at.0 = first;
-                path.line_to(place(at.0, at.1));
-            }
-            "V" => {
-                at.1 = first;
-                path.line_to(place(at.0, at.1));
-            }
-            "Q" => {
-                let control = place(first, next()?);
-                at = (next()?, next()?);
-                path.quadratic_to(control, place(at.0, at.1));
-            }
-            "C" => {
-                let a = place(first, next()?);
-                let b = place(next()?, next()?);
-                at = (next()?, next()?);
-                path.cubic_to(a, b, place(at.0, at.1));
-            }
-            _ => return None,
-        }
-    }
+    apply_steps(&steps, x, y, k, &mut path);
     Some(path)
 }
 
@@ -176,7 +271,7 @@ pub enum Symbol {
     BatteryCharging,
 }
 
-/// The case of a battery and its pole.
+// The case of a battery and its pole.
 const CASE: Op = Op::Frame(1.6, 6.8, 18.6, 10.4, 2.6);
 const POLE: Op = Op::Block(21.2, 10.0, 1.4, 4.0, 0.7);
 
@@ -372,40 +467,92 @@ const TILE: f32 = 6.0;
 const TILE_SIDE: f32 = 88.0;
 const TILE_RADIUS: f32 = 20.5;
 
+fn make_tile_brush(colors: [Color; 2]) -> Brush {
+    Brush::LinearGradient {
+        colors: Arc::from(colors),
+        stops: None,
+        start: Point { x: 0.0, y: 0.0 },
+        end: Point { x: 0.0, y: f32::INFINITY },
+        tile_mode: TileMode::Clamp,
+    }
+}
+
+fn named_tile_brush(slot: usize, colors: [Color; 2]) -> Brush {
+    static NAMED: [OnceLock<Brush>; 15] = [const { OnceLock::new() }; 15];
+    NAMED[slot].get_or_init(|| make_tile_brush(colors)).clone()
+}
+
+fn letter_tile_brush(slot: usize) -> Brush {
+    const TILES: [[Color; 2]; 7] = [
+        [Color::from_rgb_u8(255, 142, 120), Color::from_rgb_u8(222, 62, 74)],
+        [Color::from_rgb_u8(120, 182, 255), Color::from_rgb_u8(44, 96, 222)],
+        [Color::from_rgb_u8(134, 222, 150), Color::from_rgb_u8(30, 146, 96)],
+        [Color::from_rgb_u8(255, 200, 104), Color::from_rgb_u8(230, 126, 30)],
+        [Color::from_rgb_u8(196, 150, 255), Color::from_rgb_u8(122, 66, 216)],
+        [Color::from_rgb_u8(116, 220, 224), Color::from_rgb_u8(18, 130, 150)],
+        [Color::from_rgb_u8(255, 150, 196), Color::from_rgb_u8(214, 54, 128)],
+    ];
+    static LETTERS: [OnceLock<Brush>; 7] = [const { OnceLock::new() }; 7];
+    LETTERS[slot % TILES.len()]
+        .get_or_init(|| make_tile_brush(TILES[slot % TILES.len()]))
+        .clone()
+}
+
+fn settings_rays() -> &'static [(f32, f32); 8] {
+    static RAYS: OnceLock<[(f32, f32); 8]> = OnceLock::new();
+    RAYS.get_or_init(|| {
+        core::array::from_fn(|i| {
+            let a = core::f32::consts::FRAC_PI_4 * i as f32;
+            (libm::sinf(a), libm::cosf(a))
+        })
+    })
+}
+
+fn uppercase_first_into<'a>(name: &str, buf: &'a mut [u8; 16]) -> &'a str {
+    let Some(ch) = name.trim().chars().next() else {
+        return "";
+    };
+    if ch.is_ascii() {
+        buf[0] = (ch as u8).to_ascii_uppercase();
+        return core::str::from_utf8(&buf[..1]).unwrap_or("");
+    }
+    let mut len = 0;
+    for up in ch.to_uppercase() {
+        let mut enc = [0u8; 4];
+        let s = up.encode_utf8(&mut enc);
+        if len + s.len() <= buf.len() {
+            buf[len..len + s.len()].copy_from_slice(s.as_bytes());
+            len += s.len();
+        }
+    }
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
 impl AppIcon {
-    /// Top and bottom color of the tile.
-    fn tile(&self) -> [Color; 2] {
+    // Cached gradient brush of the tile with zero per-frame Vec allocations.
+    fn tile_brush(&self) -> Brush {
         let rgb = Color::from_rgb_u8;
         match self {
-            Self::Launcher | Self::More => [rgb(98, 100, 116), rgb(56, 57, 70)],
-            Self::Files => [rgb(112, 196, 255), rgb(24, 118, 236)],
-            Self::Chat => [rgb(176, 122, 255), rgb(98, 58, 224)],
-            Self::Models => [rgb(255, 168, 92), rgb(232, 80, 84)],
-            Self::Settings => [rgb(172, 176, 186), rgb(98, 102, 114)],
-            Self::Terminal => [rgb(64, 66, 74), rgb(20, 21, 26)],
-            Self::Editor => [rgb(74, 100, 214), rgb(38, 46, 138)],
-            Self::Web => [rgb(98, 224, 236), rgb(16, 128, 224)],
-            Self::Library => [rgb(255, 214, 116), rgb(240, 146, 32)],
-            Self::Scripts => [rgb(122, 230, 154), rgb(22, 156, 104)],
-            Self::Containers => [rgb(108, 208, 224), rgb(14, 112, 150)],
-            Self::Headset => [rgb(248, 132, 196), rgb(172, 44, 148)],
-            Self::Installer => [rgb(92, 204, 255), rgb(10, 116, 224)],
-            Self::Program => [rgb(250, 250, 253), rgb(210, 213, 224)],
-            Self::Monitor => [rgb(52, 58, 72), rgb(22, 25, 34)],
+            Self::Launcher | Self::More => named_tile_brush(0, [rgb(98, 100, 116), rgb(56, 57, 70)]),
+            Self::Files => named_tile_brush(1, [rgb(112, 196, 255), rgb(24, 118, 236)]),
+            Self::Chat => named_tile_brush(2, [rgb(176, 122, 255), rgb(98, 58, 224)]),
+            Self::Models => named_tile_brush(3, [rgb(255, 168, 92), rgb(232, 80, 84)]),
+            Self::Settings => named_tile_brush(4, [rgb(172, 176, 186), rgb(98, 102, 114)]),
+            Self::Terminal => named_tile_brush(5, [rgb(64, 66, 74), rgb(20, 21, 26)]),
+            Self::Editor => named_tile_brush(6, [rgb(74, 100, 214), rgb(38, 46, 138)]),
+            Self::Web => named_tile_brush(7, [rgb(98, 224, 236), rgb(16, 128, 224)]),
+            Self::Library => named_tile_brush(8, [rgb(255, 214, 116), rgb(240, 146, 32)]),
+            Self::Scripts => named_tile_brush(9, [rgb(122, 230, 154), rgb(22, 156, 104)]),
+            Self::Containers => named_tile_brush(10, [rgb(108, 208, 224), rgb(14, 112, 150)]),
+            Self::Headset => named_tile_brush(11, [rgb(248, 132, 196), rgb(172, 44, 148)]),
+            Self::Installer => named_tile_brush(12, [rgb(92, 204, 255), rgb(10, 116, 224)]),
+            Self::Program => named_tile_brush(13, [rgb(250, 250, 253), rgb(210, 213, 224)]),
+            Self::Monitor => named_tile_brush(14, [rgb(52, 58, 72), rgb(22, 25, 34)]),
             Self::Letter(name) => {
-                const TILES: [[Color; 2]; 7] = [
-                    [Color::from_rgb_u8(255, 142, 120), Color::from_rgb_u8(222, 62, 74)],
-                    [Color::from_rgb_u8(120, 182, 255), Color::from_rgb_u8(44, 96, 222)],
-                    [Color::from_rgb_u8(134, 222, 150), Color::from_rgb_u8(30, 146, 96)],
-                    [Color::from_rgb_u8(255, 200, 104), Color::from_rgb_u8(230, 126, 30)],
-                    [Color::from_rgb_u8(196, 150, 255), Color::from_rgb_u8(122, 66, 216)],
-                    [Color::from_rgb_u8(116, 220, 224), Color::from_rgb_u8(18, 130, 150)],
-                    [Color::from_rgb_u8(255, 150, 196), Color::from_rgb_u8(214, 54, 128)],
-                ];
                 let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
-                TILES[hash as usize % TILES.len()]
+                letter_tile_brush(hash as usize)
             }
-            Self::Picture(_) => [Color::TRANSPARENT; 2],
+            Self::Picture(_) => Brush::solid(Color::TRANSPARENT),
         }
     }
 
@@ -425,7 +572,7 @@ impl AppIcon {
             Brush::solid(Color::from_rgb_u8(0, 0, 0).with_alpha(0.28)),
             corners,
         );
-        scope.draw_round_rect_at(tile, Brush::vertical_gradient_default(self.tile().to_vec()), corners);
+        scope.draw_round_rect_at(tile, self.tile_brush(), corners);
         let ink = |scope: &mut dyn DrawScope, ops: &[Op], width: f32, color: Color| {
             paint(scope, ops, 100.0, (x, y, side), width, color);
         };
@@ -467,14 +614,13 @@ impl AppIcon {
                 ], 5.0, WHITE);
             }
             Self::Settings => {
-                for i in 0..8 {
-                    let a = core::f32::consts::FRAC_PI_4 * i as f32;
-                    let (s, c) = (libm::sinf(a), libm::cosf(a));
+                let stroke = Stroke::new(9.0 * k).with_cap(StrokeCap::Round);
+                for &(s, c) in settings_rays() {
                     scope.draw_line(
                         Brush::solid(WHITE),
                         Point::new(x + (50.0 + 20.0 * c) * k, y + (50.0 + 20.0 * s) * k),
                         Point::new(x + (50.0 + 29.0 * c) * k, y + (50.0 + 29.0 * s) * k),
-                        Stroke::new(9.0 * k).with_cap(StrokeCap::Round),
+                        stroke,
                     );
                 }
                 ink(scope, &[Ring(50.0, 50.0, 17.5)], 9.0, WHITE);
@@ -539,14 +685,15 @@ impl AppIcon {
             // It is drawn above.
             Self::Picture(_) => {}
             Self::Letter(name) => {
-                let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
+                let mut buf = [0u8; 16];
+                let first = uppercase_first_into(name, &mut buf);
                 let mut drawn = DrawTextStyle { font_size: 50.0 * k, ..DrawTextStyle::default() };
                 drawn.font_weight.0 = 500;
-                let extent = scope.measure_text(&first, &drawn);
+                let extent = scope.measure_text(first, &drawn);
                 scope.draw_text_from(
                     Point::new(x + 50.0 * k - extent.size.width * 0.5, y + 50.0 * k - extent.size.height * 0.5),
                     Brush::solid(WHITE),
-                    &first,
+                    first,
                     &drawn,
                 );
             }
@@ -602,7 +749,7 @@ impl FileKind {
         Self::Book, Self::Model, Self::Disk, Self::Program, Self::Other,
     ];
 
-    /// Mark on the sheet of paper and its color.
+    // Mark on the sheet of paper and its color.
     fn mark(self) -> (Option<Symbol>, Color) {
         let rgb = Color::from_rgb_u8;
         match self {

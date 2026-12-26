@@ -30,6 +30,52 @@ use signature::Verifier;
 use crate::cpu;
 use crate::local_time;
 use crate::net::AsyncTcpStream;
+use crate::sync::SpinMutex;
+use cranos_runtime::http_wire::{
+    TLS13_VERIFY_MSG_MAX, build_tls13_certificate_verify_msg,
+};
+
+const TLS_RX_RECORD_CAP: usize = 32_768;
+const TLS_TX_RECORD_CAP: usize = 8_192;
+const MAX_STACK_INTERMEDIATES: usize = 8;
+
+struct TlsScratch {
+    rx_rec: Vec<u8>,
+    tx_rec: Vec<u8>,
+}
+
+static TLS_SCRATCH_POOL: SpinMutex<Option<TlsScratch>> = SpinMutex::new(None);
+
+struct TlsScratchGuard(Option<TlsScratch>);
+
+impl TlsScratchGuard {
+    fn acquire() -> Self {
+        let existing = TLS_SCRATCH_POOL.lock().take();
+        let scratch = existing.unwrap_or_else(|| TlsScratch {
+            rx_rec: vec![0u8; TLS_RX_RECORD_CAP],
+            tx_rec: vec![0u8; TLS_TX_RECORD_CAP],
+        });
+        Self(Some(scratch))
+    }
+
+    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        let s = self.0.as_mut().expect("TlsScratchGuard active");
+        (&mut s.rx_rec, &mut s.tx_rec)
+    }
+}
+
+impl Drop for TlsScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.0.take() {
+            scratch.rx_rec.fill(0);
+            scratch.tx_rec.fill(0);
+            let mut slot = TLS_SCRATCH_POOL.lock();
+            if slot.is_none() {
+                *slot = Some(scratch);
+            }
+        }
+    }
+}
 
 /// The random source of the kernel, see [`cranos_runtime::entropy`].
 struct Random;
@@ -211,24 +257,48 @@ fn scheme_to_alg(s: SignatureScheme) -> Result<&'static dyn SignatureVerificatio
 }
 
 struct MozillaWebPkiVerifier {
-    host: Option<String>,
+    host_buf: [u8; 256],
+    host_len: u16,
+    host_overflow: Option<String>,
     leaf_der: Vec<u8>,
-    transcript_hash: Vec<u8>,
+    transcript_hash: [u8; 64],
+    transcript_hash_len: u8,
 }
 
 impl MozillaWebPkiVerifier {
     fn new() -> Self {
         Self {
-            host: None,
+            host_buf: [0u8; 256],
+            host_len: 0,
+            host_overflow: None,
             leaf_der: Vec::new(),
-            transcript_hash: Vec::new(),
+            transcript_hash: [0u8; 64],
+            transcript_hash_len: 0,
+        }
+    }
+
+    fn host_str(&self) -> Option<&str> {
+        if let Some(ref s) = self.host_overflow {
+            Some(s.as_str())
+        } else if self.host_len > 0 {
+            core::str::from_utf8(&self.host_buf[..self.host_len as usize]).ok()
+        } else {
+            None
         }
     }
 }
 
 impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
     fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
-        self.host = Some(String::from(hostname));
+        let bytes = hostname.as_bytes();
+        if bytes.len() <= self.host_buf.len() {
+            self.host_buf[..bytes.len()].copy_from_slice(bytes);
+            self.host_len = bytes.len() as u16;
+            self.host_overflow = None;
+        } else {
+            self.host_len = 0;
+            self.host_overflow = Some(String::from(hostname));
+        }
         Ok(())
     }
 
@@ -237,16 +307,37 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
         transcript: &CS::Hash,
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
-        let mut ders: Vec<&[u8]> = Vec::with_capacity(cert.entries.len());
+        let mut leaf: Option<&[u8]> = None;
+        let mut stack_intermediates: [CertificateDer<'_>; MAX_STACK_INTERMEDIATES] =
+            core::array::from_fn(|_| CertificateDer::from(&[][..]));
+        let mut stack_count = 0usize;
+        let mut overflow_intermediates: Vec<CertificateDer<'_>> = Vec::new();
+
         for entry in &cert.entries {
             if let CertificateEntryRef::X509(der) = entry {
-                ders.push(der);
+                if leaf.is_none() {
+                    leaf = Some(der);
+                } else if overflow_intermediates.is_empty() && stack_count < MAX_STACK_INTERMEDIATES
+                {
+                    stack_intermediates[stack_count] = CertificateDer::from(*der);
+                    stack_count += 1;
+                } else {
+                    if overflow_intermediates.is_empty() {
+                        overflow_intermediates.reserve(cert.entries.len());
+                        overflow_intermediates
+                            .extend(stack_intermediates[..stack_count].iter().cloned());
+                    }
+                    overflow_intermediates.push(CertificateDer::from(*der));
+                }
             }
         }
-        let (&leaf, rest) = ders.split_first().ok_or(TlsError::InvalidCertificate)?;
+        let leaf = leaf.ok_or(TlsError::InvalidCertificate)?;
         let leaf_cert = CertificateDer::from(leaf);
-        let intermediates: Vec<CertificateDer<'_>> =
-            rest.iter().map(|&d| CertificateDer::from(d)).collect();
+        let intermediates: &[CertificateDer<'_>] = if overflow_intermediates.is_empty() {
+            &stack_intermediates[..stack_count]
+        } else {
+            &overflow_intermediates
+        };
         let ee = EndEntityCert::try_from(&leaf_cert).map_err(|_| TlsError::InvalidCertificate)?;
 
         // Without a time nobody can tell a good certificate from an old one.
@@ -258,19 +349,19 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
         ee.verify_for_usage(
             ALL_ALGS,
             webpki_roots::TLS_SERVER_ROOTS,
-            &intermediates,
+            intermediates,
             now,
             KeyUsage::server_auth(),
             None,
             None,
         )
         .map_err(|e| {
-            crate::kprintln!("[tls] cert verify failed for {:?}: {:?}", self.host, e);
+            crate::kprintln!("[tls] cert verify failed for {:?}: {:?}", self.host_str(), e);
             TlsError::InvalidCertificate
         })?;
 
-        if let Some(ref host) = self.host {
-            let sname = ServerName::try_from(host.as_str())
+        if let Some(host) = self.host_str() {
+            let sname = ServerName::try_from(host)
                 .map_err(|_| TlsError::InvalidCertificate)?;
             ee.verify_is_valid_for_subject_name(&sname).map_err(|e| {
                 crate::kprintln!("[tls] hostname verify failed for {}: {:?}", host, e);
@@ -281,33 +372,35 @@ impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
         self.leaf_der.clear();
         self.leaf_der.extend_from_slice(leaf);
         let digest = transcript.clone().finalize();
-        self.transcript_hash.clear();
-        self.transcript_hash.extend_from_slice(digest.as_slice());
+        let digest_bytes = digest.as_slice();
+        if digest_bytes.is_empty() || digest_bytes.len() > self.transcript_hash.len() {
+            return Err(TlsError::InvalidCertificate);
+        }
+        self.transcript_hash[..digest_bytes.len()].copy_from_slice(digest_bytes);
+        self.transcript_hash_len = digest_bytes.len() as u8;
         Ok(())
     }
 
     fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
-        if self.leaf_der.is_empty() || self.transcript_hash.is_empty() {
+        let hash_len = self.transcript_hash_len as usize;
+        if self.leaf_der.is_empty() || hash_len == 0 {
             return Err(TlsError::InvalidCertificate);
         }
         let leaf_cert = CertificateDer::from(self.leaf_der.as_slice());
         let ee = EndEntityCert::try_from(&leaf_cert).map_err(|_| TlsError::InvalidCertificate)?;
         let alg = scheme_to_alg(verify.signature_scheme)?;
 
-        // RFC 8446 Section 4.4.3: 64 spaces + context string + 0x00 + transcript hash.
-        const CTX: &[u8] = b"TLS 1.3, server CertificateVerify";
-        let mut msg = Vec::with_capacity(64 + CTX.len() + 1 + self.transcript_hash.len());
-        msg.resize(64, 0x20);
-        msg.extend_from_slice(CTX);
-        msg.push(0x00);
-        msg.extend_from_slice(&self.transcript_hash);
+        let mut msg_buf = [0u8; TLS13_VERIFY_MSG_MAX];
+        let msg_len =
+            build_tls13_certificate_verify_msg(&self.transcript_hash[..hash_len], &mut msg_buf)
+                .ok_or(TlsError::InvalidCertificate)?;
 
-        ee.verify_signature(alg, &msg, verify.signature)
+        ee.verify_signature(alg, &msg_buf[..msg_len], verify.signature)
             .map_err(|e| {
                 crate::kprintln!(
                     "[tls] handshake sig verify failed ({:?}) for {:?}: {:?}",
                     verify.signature_scheme,
-                    self.host,
+                    self.host_str(),
                     e
                 );
                 TlsError::InvalidSignature
@@ -390,31 +483,36 @@ impl AsyncWrite for AsyncTlsSocket {
     }
 }
 
-async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
+#[derive(Clone, Copy)]
+struct TlsExchangeReq<'a> {
     ip: [u8; 4],
-    host: &str,
+    host: &'a str,
     port: u16,
-    request: &[u8],
+    request: &'a [u8],
     max_bytes: usize,
     timeout_ms: u64,
+}
+
+async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
+    req: TlsExchangeReq<'_>,
+    rx_rec: &mut [u8],
+    tx_rec: &mut [u8],
 ) -> Result<Vec<u8>, TlsError> {
-    let tcp = AsyncTcpStream::connect(ip, port, timeout_ms)
+    let tcp = AsyncTcpStream::connect(req.ip, req.port, req.timeout_ms)
         .await
         .map_err(|_| TlsError::IoError)?;
     let sock = AsyncTlsSocket { inner: tcp };
-    let mut rx_rec = vec![0u8; 32_768];
-    let mut tx_rec = vec![0u8; 8_192];
     let config = TlsConfig::new()
-        .with_server_name(host)
+        .with_server_name(req.host)
         .enable_rsa_signatures();
     let mut conn: TlsConnection<'_, AsyncTlsSocket, CS> =
-        TlsConnection::new(sock, &mut rx_rec, &mut tx_rec);
+        TlsConnection::new(sock, rx_rec, tx_rec);
     conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new()))
         .await?;
 
     let mut sent = 0usize;
-    while sent < request.len() {
-        let n = conn.write(&request[sent..]).await?;
+    while sent < req.request.len() {
+        let n = conn.write(&req.request[sent..]).await?;
         if n == 0 {
             return Err(TlsError::ConnectionClosed);
         }
@@ -422,15 +520,15 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
     }
     conn.flush().await?;
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(req.max_bytes.min(8_192));
     let mut chunk = [0u8; 4096];
-    let deadline = cpu::now_nanos() + timeout_ms.saturating_mul(2) * 1_000_000;
+    let deadline = cpu::now_nanos() + req.timeout_ms.saturating_mul(2) * 1_000_000;
     let mut read_err = false;
-    while out.len() < max_bytes && cpu::now_nanos() < deadline {
+    while out.len() < req.max_bytes && cpu::now_nanos() < deadline {
         match conn.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
-                let take = n.min(max_bytes - out.len());
+                let take = n.min(req.max_bytes - out.len());
                 out.extend_from_slice(&chunk[..take]);
                 if take < n || crate::web::http_response_complete(&out) {
                     break;
@@ -462,22 +560,30 @@ pub async fn https_exchange_async(
     max_bytes: usize,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
-    match exchange_with_suite_async::<Aes128GcmSha256>(ip, host, port, request, max_bytes, timeout_ms)
-        .await
-    {
+    let mut scratch = TlsScratchGuard::acquire();
+    let req = TlsExchangeReq {
+        ip,
+        host,
+        port,
+        request,
+        max_bytes,
+        timeout_ms,
+    };
+    let (rx_rec, tx_rec) = scratch.buffers_mut();
+    match exchange_with_suite_async::<Aes128GcmSha256>(req, rx_rec, tx_rec).await {
         Ok(data) => Ok(data),
         Err(TlsError::IoError) => Err(format!("TLS 1.3 TCP connect failed for {}", host)),
         Err(first_err) => {
-            exchange_with_suite_async::<Aes256GcmSha384>(
-                ip, host, port, request, max_bytes, timeout_ms,
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "TLS 1.3 failed for {} (aes128={:?}, aes256={:?})",
-                    host, first_err, e
-                )
-            })
+            rx_rec.fill(0);
+            tx_rec.fill(0);
+            exchange_with_suite_async::<Aes256GcmSha384>(req, rx_rec, tx_rec)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "TLS 1.3 failed for {} (aes128={:?}, aes256={:?})",
+                        host, first_err, e
+                    )
+                })
         }
     }
 }

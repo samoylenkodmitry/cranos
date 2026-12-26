@@ -36,6 +36,9 @@ use cranos_runtime::generated_app::{
 };
 use cranos_runtime::lifecycle::{ActionId, Command, InstanceId};
 use cranos_runtime::tasks::{ActionCaller, Sensor};
+use cranos_runtime::ui_frame_hotpath::{
+    write_prefixed_u64_into, write_scoped_auto_key_into, write_scoped_key_into,
+};
 use cranos_shell::controls::{Action as Click, ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::{self, palette, radius, size, space, text};
 use cranpose::{rememberWindowStateAt};
@@ -975,7 +978,10 @@ impl PersistentStore {
                 Val::Opaque(id) if (*id & TAG_MASK) == TAG_STATE => {
                     let idx = (*id & IDX_MASK) as usize;
                     if let Some(cell) = self.states.get(idx).and_then(val_to_state) {
-                        snap.set_slot(format!("__cell:{key}"), cell);
+                        let mut slot_key = String::with_capacity(7 + key.len());
+                        slot_key.push_str("__cell:");
+                        slot_key.push_str(key);
+                        snap.set_slot(slot_key, cell);
                     }
                 }
                 Val::Opaque(id) if (*id & TAG_MASK) == TAG_TEXT_STATE => {
@@ -1108,21 +1114,33 @@ struct FrameArena {
 }
 
 impl FrameArena {
+    fn reset_for_frame(&mut self, draw_size: Size) {
+        self.modifiers.clear();
+        self.colors.clear();
+        self.brushes.clear();
+        self.styles.clear();
+        self.arrangements.clear();
+        self.alignments.clear();
+        self.specs.clear();
+        self.draw_ops.clear();
+        self.draw_size = draw_size;
+        self.key_prefix.clear();
+        self.slot_seq = 0;
+        self.node_seq = 0;
+        self.first_error = None;
+    }
+
     fn next_auto_key(&mut self, kind: &str) -> String {
         self.slot_seq = self.slot_seq.wrapping_add(1);
-        if self.key_prefix.is_empty() {
-            format!("{kind}#{}", self.slot_seq)
-        } else {
-            format!("{}/{kind}#{}", self.key_prefix.join("/"), self.slot_seq)
-        }
+        let mut out = String::with_capacity(kind.len() + 12 + self.key_prefix.len() * 8);
+        write_scoped_auto_key_into(&mut out, &self.key_prefix, kind, self.slot_seq);
+        out
     }
 
     fn scoped_key(&self, raw: &str) -> String {
-        if self.key_prefix.is_empty() {
-            String::from(raw)
-        } else {
-            format!("{}/{raw}", self.key_prefix.join("/"))
-        }
+        let mut out = String::with_capacity(raw.len() + self.key_prefix.len() * 8);
+        write_scoped_key_into(&mut out, &self.key_prefix, raw);
+        out
     }
 
     fn next_node_key(&mut self) -> u64 {
@@ -1482,11 +1500,10 @@ impl<'h> ComposeHost<'h> {
             unreachable!("make_draw_callback called on headless host");
         };
         let live = live.clone();
+        let arena = Rc::new(RefCell::new(FrameArena::default()));
+        let replay_ops: RefCell<Vec<ScriptDrawOp>> = RefCell::new(Vec::new());
         Rc::new(move |scope: &mut dyn DrawScope| {
-            let arena = Rc::new(RefCell::new(FrameArena {
-                draw_size: scope.size(),
-                ..FrameArena::default()
-            }));
+            arena.borrow_mut().reset_for_frame(scope.size());
             let steps = Rc::new(Cell::new(0));
             let mut host = ComposeHost {
                 backend: HostBackend::Live(live.clone()),
@@ -1501,8 +1518,11 @@ impl<'h> ComposeHost<'h> {
                 steps,
                 &mut host,
             );
-            let ops = core::mem::take(&mut arena.borrow_mut().draw_ops);
+            let mut ops = replay_ops.borrow_mut();
+            ops.clear();
+            core::mem::swap(&mut arena.borrow_mut().draw_ops, &mut *ops);
             replay_draw_ops(&ops, scope);
+            ops.clear();
         })
     }
 
@@ -3925,32 +3945,27 @@ fn map_interaction_err(control: &str, err: String) -> PreviewDiagnostic {
 pub fn ComposeAppsView(host_rev: u64) {
     let _ = host_rev;
     let store = remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
+    let frame_arena =
+        remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
     let rev_state = rememberMutableStateOf(|| 0u64);
     let _rev_tick = rev_state.get();
 
-    let (active_name, active_code, active_rev, state_gen, rights, snap, undo_ready) = {
+    let (active_name, active_rev, state_gen, rights, undo_ready) = {
         let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-        let target = mgr
-            .active_name
-            .clone()
-            .unwrap_or_else(|| String::from("showcase"));
-        match mgr.registry.app(&target) {
+        let target = mgr.active_name.as_deref().unwrap_or("showcase");
+        match mgr.registry.app(target) {
             Some(app) => (
                 app.name.clone(),
-                app.current.code.clone(),
                 app.current.id.0,
                 mgr.state_gen,
                 app.rights.clone(),
-                app.live_state.clone(),
                 app.previous.is_some() && app.previous_state.is_some(),
             ),
             None => (
                 String::from("showcase"),
-                String::from(STARTER_SHOWCASE),
                 1,
                 mgr.state_gen,
                 AppRights::standard_ui(),
-                AppStateSnapshot::new(1),
                 false,
             ),
         }
@@ -3966,8 +3981,16 @@ pub fn ComposeAppsView(host_rev: u64) {
             sync_live_snapshot(&prev_name, prev_snap);
             st = store.borrow_mut();
         }
-        let hydrate = st.bound_name != active_name || st.revision != active_rev || st.state_gen != state_gen;
+        let hydrate =
+            st.bound_name != active_name || st.revision != active_rev || st.state_gen != state_gen;
         if hydrate {
+            let (active_code, snap) = {
+                let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                match mgr.registry.app(&active_name) {
+                    Some(app) => (app.current.code.clone(), app.live_state.clone()),
+                    None => (String::from(STARTER_SHOWCASE), AppStateSnapshot::new(1)),
+                }
+            };
             st.hydrate_from(&active_name, active_rev, state_gen, &active_code, &snap);
         }
         let running = st.advance_clock();
@@ -3981,6 +4004,7 @@ pub fn ComposeAppsView(host_rev: u64) {
             tabs.push(name);
         }
     }
+    let tabs = Rc::new(tabs);
 
     Column(
         Modifier::empty().fill_max_size().padding(10.0),
@@ -3991,7 +4015,7 @@ pub fn ComposeAppsView(host_rev: u64) {
         move || {
             crate::tasks::TaskLauncher(crate::tasks::view_revision());
             crate::interactive::Launcher(crate::interactive::revision());
-            let tabs_row = tabs.clone();
+            let tabs_row = Rc::clone(&tabs);
             let active_row = active_name.clone();
             let store_reset = Rc::clone(&store);
             let active_for_undo = Rc::new(active_name.clone());
@@ -4002,7 +4026,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                     vertical_alignment: VerticalAlignment::CenterVertically,
                 },
                 move || {
-                    let t2 = tabs_row.clone();
+                    let t2 = Rc::clone(&tabs_row);
                     let a2 = active_row.clone();
                     Row(
                         Modifier::empty(),
@@ -4014,7 +4038,10 @@ pub fn ComposeAppsView(host_rev: u64) {
                             for app_name in t2.iter().take(10) {
                                 let is_cur = *app_name == a2;
                                 let target = app_name.clone();
-                                ToggleButton(format!("compose:{app_name}"), app_name.clone(), is_cur, move || {
+                                let mut tag = String::with_capacity(8 + app_name.len());
+                                tag.push_str("compose:");
+                                tag.push_str(app_name);
+                                ToggleButton(tag, app_name.clone(), is_cur, move || {
                                     let _ = select_app(&target);
                                     rev_state.set(rev_state.get().wrapping_add(1));
                                 });
@@ -4051,6 +4078,7 @@ pub fn ComposeAppsView(host_rev: u64) {
 
             let prog_box = program.clone();
             let store_box = Rc::clone(&store);
+            let arena_box = Rc::clone(&frame_arena);
             let perr_box = parse_err.clone();
             let rights_box = rights.clone();
             let active_box = active_name.clone();
@@ -4065,7 +4093,8 @@ pub fn ComposeAppsView(host_rev: u64) {
                     propagate_min_constraints: false,
                 },
                 move || {
-                    let arena = Rc::new(RefCell::new(FrameArena::default()));
+                    arena_box.borrow_mut().reset_for_frame(Size::ZERO);
+                    let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
                         let steps = Rc::new(Cell::new(0));
                         let prog_c = Rc::clone(prog);
@@ -4164,9 +4193,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                     run,
                     inst.title.clone(),
                     inst.current_revision.id.0,
-                    inst.current_revision.code.clone(),
                     inst.rights.clone(),
-                    inst.state.clone(),
                 ))
             })
             .collect();
@@ -4174,18 +4201,31 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             .retain(|(s, _)| list.iter().any(|(id, ..)| id == s));
         list
     };
-    for (surface, run, title, rev_id, code, rights, snap) in views {
+    for (surface, run, title, rev_id, rights) in views {
         cranpose::key(0x434D_5053_0000_0000u64 ^ surface, move || {
             let place = first_place(120.0 + (surface % 8) as f32 * 28.0, 460.0, 320.0);
             let win_state = rememberWindowStateAt(place.x, place.y, 460.0, 320.0);
             bind_window(surface, win_state);
-            let store = remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
+            let store =
+                remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
+            let frame_arena =
+                remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
             let rev_tick = rememberMutableStateOf(|| 0u64);
             let _t = rev_tick.get();
             let (program, parse_err) = {
                 let mut st = store.borrow_mut();
                 if st.revision != rev_id || st.state_gen != run {
-                    st.hydrate_from(&title, rev_id, run, &code, &snap);
+                    let fetched = {
+                        let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                        mgr.registry
+                            .instances()
+                            .iter()
+                            .find(|inst| inst.status().run == Some(run))
+                            .map(|inst| (inst.current_revision.code.clone(), inst.state.clone()))
+                    };
+                    if let Some((code, snap)) = fetched {
+                        st.hydrate_from(&title, rev_id, run, &code, &snap);
+                    }
                 }
                 let running = st.advance_clock();
                 if running {
@@ -4193,10 +4233,14 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 }
                 (st.program.clone(), st.last_error.clone())
             };
+            let mut win_id = String::with_capacity(28);
+            write_prefixed_u64_into(&mut win_id, "compose:", surface);
+            let mut detail = String::with_capacity(28);
+            write_prefixed_u64_into(&mut detail, "Instance ", run);
             let window = AppWindow {
-                id: format!("compose:{surface}"),
+                id: win_id,
                 title: title.clone(),
-                detail: format!("Instance {run}"),
+                detail,
                 state: win_state,
                 active: front == Some(win_state),
                 limits: None,
@@ -4206,14 +4250,17 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             };
             let prog_box = program.clone();
             let store_box = Rc::clone(&store);
+            let arena_box = Rc::clone(&frame_arena);
             let rights_box = rights.clone();
             let perr_box = parse_err.clone();
             AppWindow(
                 window,
                 Modifier::empty(),
                 move || {
+                    let mut stop_tag = String::with_capacity(32);
+                    write_prefixed_u64_into(&mut stop_tag, "compose:stop:", surface);
                     PushButton(
-                        format!("compose:stop:{surface}"),
+                        stop_tag,
                         "Stop".into(),
                         ButtonKind::Normal,
                         true,
@@ -4221,7 +4268,8 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                     );
                 },
                 move || {
-                    let arena = Rc::new(RefCell::new(FrameArena::default()));
+                    arena_box.borrow_mut().reset_for_frame(Size::ZERO);
+                    let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
                         let steps = Rc::new(Cell::new(0));
                         let mut host = ComposeHost {

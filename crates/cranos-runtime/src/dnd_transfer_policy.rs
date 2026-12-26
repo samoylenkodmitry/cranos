@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::crc32_ieee_update;
 
 /// Maximum length allowed for a dropped filename or synthetic payload label.
 pub const MAX_FILENAME_BYTES: usize = 180;
@@ -375,7 +375,7 @@ pub enum DropOutcome {
 }
 
 /// Persisted `CRNDRG01` snapshot restored by [`decode_policy`] and [`decode_or_default`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PersistedDndPolicy {
     /// Global DND policy and byte/file limits.
     pub global: DndGlobalPolicy,
@@ -528,18 +528,20 @@ impl DndBroker {
                     "combined drop bytes exceed max_total_drop_bytes",
                 ));
             }
-            let filename = sanitize_drop_filename(item.filename)?;
-            let header = verify_payload_header(
+            let filename = sanitize_drop_filename_ref(item.filename)?;
+            let mut mime = String::with_capacity(item.declared_mime.len());
+            let is_executable = verify_payload_header_into(
                 item.declared_mime,
                 item.header_bytes,
                 item.declared_size_bytes,
+                &mut mime,
             )?;
-            contains_executable |= header.is_executable;
+            contains_executable |= is_executable;
             verified.push(VerifiedDndItem {
-                filename,
-                mime: header.normalized_mime,
+                filename: String::from(filename),
+                mime,
                 size_bytes: item.declared_size_bytes,
-                is_executable: header.is_executable,
+                is_executable,
             });
         }
 
@@ -791,23 +793,40 @@ impl DndBroker {
         self.active_drag.as_ref()
     }
 
+    /// Encodes global DND rules and per-container overrides directly into reusable `out` in
+    /// CRC32-signed `CRNDRG01` format with zero heap allocations in steady state.
+    pub fn encode_policy_into(&self, out: &mut String) {
+        let mut policy_line = [0u8; 128];
+        let policy_len = format_policy_line(&self.policy, &mut policy_line);
+        let mut crc = crc32_ieee_update(0, &policy_line[..policy_len]);
+
+        let mut container_line = [0u8; 64];
+        for (&cid, &mode) in &self.container_policies {
+            let line_len = format_container_line(cid, mode, &mut container_line);
+            crc = crc32_ieee_update(crc, &container_line[..line_len]);
+        }
+
+        out.push_str(POLICY_MAGIC);
+        out.push_str("\ncrc32=");
+        push_hex_u32(out, crc);
+        out.push('\n');
+        if let Ok(s) = core::str::from_utf8(&policy_line[..policy_len]) {
+            out.push_str(s);
+        }
+        for (&cid, &mode) in &self.container_policies {
+            let line_len = format_container_line(cid, mode, &mut container_line);
+            if let Ok(s) = core::str::from_utf8(&container_line[..line_len]) {
+                out.push_str(s);
+            }
+        }
+    }
+
     /// Encodes global DND rules and per-container overrides into CRC32-signed `CRNDRG01` format.
     pub fn encode_policy(&self) -> String {
-        let mut body = format!(
-            "POLICY {} {} {} {} {} {} {}\n",
-            bool_bit(self.policy.dnd_enabled),
-            bool_bit(self.policy.abort_on_lock_screen),
-            bool_bit(self.policy.require_owner_confirm_cross_container),
-            bool_bit(self.policy.require_owner_confirm_executable),
-            self.policy.max_files_per_drop,
-            self.policy.max_single_file_bytes,
-            self.policy.max_total_drop_bytes,
-        );
-        for (&cid, &mode) in &self.container_policies {
-            body.push_str(&format!("CONTAINER {cid} {}\n", mode.as_str()));
-        }
-        let crc = crc32_ieee(body.as_bytes());
-        format!("{POLICY_MAGIC}\ncrc32={crc:08x}\n{body}")
+        let cap = 96 + self.container_policies.len() * 32;
+        let mut out = String::with_capacity(cap);
+        self.encode_policy_into(&mut out);
+        out
     }
 
     /// Applies a validated [`PersistedDndPolicy`] onto `self`.
@@ -861,26 +880,17 @@ impl DndBroker {
         if self.grants.len() < MAX_RETAINED_GRANTS {
             return;
         }
-        let removable: Vec<u64> = self
-            .grants
-            .iter()
-            .filter_map(|(&id, g)| (g.consumed || g.revoked).then_some(id))
-            .collect();
-        for id in removable {
-            self.grants.remove(&id);
-        }
+        self.grants.retain(|_, g| !(g.consumed || g.revoked));
         while self.grants.len() >= MAX_RETAINED_GRANTS {
-            let Some(&oldest_id) = self.grants.keys().next() else {
+            if self.grants.pop_first().is_none() {
                 break;
-            };
-            self.grants.remove(&oldest_id);
+            }
         }
     }
 }
 
-/// Strictly validates a dropped filename against traversal, separators, NUL/control, whitespace
-/// traps, and Unicode bidirectional override characters (such as `U+202E` RLO spoofing).
-pub fn sanitize_drop_filename(raw: &str) -> Result<String, DndError> {
+/// Validates a dropped filename without allocating, returning the clean borrowed slice.
+pub fn sanitize_drop_filename_ref(raw: &str) -> Result<&str, DndError> {
     if raw.is_empty() || raw.len() > MAX_FILENAME_BYTES {
         return Err(DndError::UnsafeFilename("empty or oversized filename"));
     }
@@ -894,6 +904,14 @@ pub fn sanitize_drop_filename(raw: &str) -> Result<String, DndError> {
     }
     if raw.contains('/') || raw.contains('\\') {
         return Err(DndError::UnsafeFilename("path separator rejected"));
+    }
+    if raw.is_ascii() {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(DndError::UnsafeFilename(
+                "control or bidirectional override character rejected",
+            ));
+        }
+        return Ok(raw);
     }
     for ch in raw.chars() {
         if ch.is_control()
@@ -912,7 +930,13 @@ pub fn sanitize_drop_filename(raw: &str) -> Result<String, DndError> {
             ));
         }
     }
-    Ok(String::from(raw))
+    Ok(raw)
+}
+
+/// Strictly validates a dropped filename against traversal, separators, NUL/control, whitespace
+/// traps, and Unicode bidirectional override characters (such as `U+202E` RLO spoofing).
+pub fn sanitize_drop_filename(raw: &str) -> Result<String, DndError> {
+    sanitize_drop_filename_ref(raw).map(String::from)
 }
 
 #[derive(Clone, Copy)]
@@ -956,49 +980,56 @@ fn detect_executable_magic(bytes: &[u8]) -> Option<ExecutableMagic> {
     None
 }
 
-fn is_valid_mime_token(part: &str) -> bool {
-    !part.is_empty()
-        && part.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'_' | b'-')
-        })
-}
-
-fn is_declared_executable_mime(mime: &str) -> bool {
+fn is_declared_executable_mime_bytes(mime: &[u8]) -> bool {
     matches!(
         mime,
-        "application/x-executable"
-            | "application/x-elf"
-            | "application/x-sharedlib"
-            | "application/x-msdownload"
-            | "application/vnd.microsoft.portable-executable"
-            | "application/x-dosexec"
-            | "application/x-sh"
-            | "application/x-shellscript"
-            | "text/x-shellscript"
-            | "application/x-mach-binary"
+        b"application/x-executable"
+            | b"application/x-elf"
+            | b"application/x-sharedlib"
+            | b"application/x-msdownload"
+            | b"application/vnd.microsoft.portable-executable"
+            | b"application/x-dosexec"
+            | b"application/x-sh"
+            | b"application/x-shellscript"
+            | b"text/x-shellscript"
+            | b"application/x-mach-binary"
     )
 }
 
-/// Verifies `header_bytes` against `declared_mime`, unconditionally blocking executable binaries
-/// disguised as documents, images, text, or media.
-pub fn verify_payload_header(
+fn verify_payload_header_stack(
     declared_mime: &str,
     header_bytes: &[u8],
     declared_size_bytes: u64,
-) -> Result<PayloadHeaderVerdict, DndError> {
+    mime_buf: &mut [u8; MAX_MIME_BYTES],
+) -> Result<(usize, bool), DndError> {
     let trimmed = declared_mime.trim();
     if trimmed != declared_mime || trimmed.is_empty() || trimmed.len() > MAX_MIME_BYTES {
         return Err(DndError::InvalidMimeType(
             "empty, padded, or oversized MIME",
         ));
     }
-    let normalized = trimmed.to_ascii_lowercase();
-    let Some((top, sub)) = normalized.split_once('/') else {
+    let raw = trimmed.as_bytes();
+    let mut slash_pos = None;
+    for (idx, &b) in raw.iter().enumerate() {
+        let lo = b.to_ascii_lowercase();
+        if lo == b'/' {
+            if slash_pos.is_some() {
+                return Err(DndError::InvalidMimeType("invalid MIME characters"));
+            }
+            slash_pos = Some(idx);
+        } else if !matches!(lo, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+' | b'_' | b'-') {
+            return Err(DndError::InvalidMimeType("invalid MIME characters"));
+        }
+        mime_buf[idx] = lo;
+    }
+    let Some(slash) = slash_pos else {
         return Err(DndError::InvalidMimeType("MIME must have type/subtype"));
     };
-    if sub.contains('/') || !is_valid_mime_token(top) || !is_valid_mime_token(sub) {
+    if slash == 0 || slash + 1 >= raw.len() {
         return Err(DndError::InvalidMimeType("invalid MIME characters"));
     }
+    let normalized_bytes = &mime_buf[..raw.len()];
+
     let header_len_u64 = u64::try_from(header_bytes.len())
         .map_err(|_| DndError::MimeMagicMismatch("header length overflow"))?;
     if header_len_u64 > declared_size_bytes {
@@ -1012,28 +1043,28 @@ pub fn verify_payload_header(
         ));
     }
 
-    let declared_exec = is_declared_executable_mime(&normalized);
+    let declared_exec = is_declared_executable_mime_bytes(normalized_bytes);
     if !declared_exec && let Some(exec_magic) = detect_executable_magic(header_bytes) {
         return Err(DndError::DisguisedExecutablePayload(exec_magic.label()));
     }
 
-    match normalized.as_str() {
-        "image/png" => {
+    match normalized_bytes {
+        b"image/png" => {
             if !header_bytes.starts_with(PNG_MAGIC) {
                 return Err(DndError::MimeMagicMismatch("missing PNG magic header"));
             }
         }
-        "image/jpeg" => {
+        b"image/jpeg" => {
             if !header_bytes.starts_with(JPEG_MAGIC) {
                 return Err(DndError::MimeMagicMismatch("missing JPEG magic header"));
             }
         }
-        "application/pdf" => {
+        b"application/pdf" => {
             if !header_bytes.starts_with(PDF_MAGIC) {
                 return Err(DndError::MimeMagicMismatch("missing %PDF- magic header"));
             }
         }
-        "text/plain" => {
+        b"text/plain" => {
             if header_bytes.contains(&0) {
                 return Err(DndError::MimeMagicMismatch("text/plain contains NUL byte"));
             }
@@ -1045,14 +1076,63 @@ pub fn verify_payload_header(
     }
 
     let is_executable = declared_exec || detect_executable_magic(header_bytes).is_some();
+    Ok((raw.len(), is_executable))
+}
+
+/// Validates `header_bytes` and `declared_mime` with zero heap allocations, returning `true`
+/// when the payload is an authorized executable type.
+pub fn verify_payload_header_check(
+    declared_mime: &str,
+    header_bytes: &[u8],
+    declared_size_bytes: u64,
+) -> Result<bool, DndError> {
+    let mut buf = [0u8; MAX_MIME_BYTES];
+    let (_, is_executable) =
+        verify_payload_header_stack(declared_mime, header_bytes, declared_size_bytes, &mut buf)?;
+    Ok(is_executable)
+}
+
+/// Validates `header_bytes` and writes the normalized lowercase MIME type into `normalized_mime_out`
+/// with zero heap allocations in steady state.
+pub fn verify_payload_header_into(
+    declared_mime: &str,
+    header_bytes: &[u8],
+    declared_size_bytes: u64,
+    normalized_mime_out: &mut String,
+) -> Result<bool, DndError> {
+    let mut buf = [0u8; MAX_MIME_BYTES];
+    let (len, is_executable) =
+        verify_payload_header_stack(declared_mime, header_bytes, declared_size_bytes, &mut buf)?;
+    normalized_mime_out.clear();
+    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+        normalized_mime_out.push_str(s);
+    }
+    Ok(is_executable)
+}
+
+/// Verifies `header_bytes` against `declared_mime`, unconditionally blocking executable binaries
+/// disguised as documents, images, text, or media.
+pub fn verify_payload_header(
+    declared_mime: &str,
+    header_bytes: &[u8],
+    declared_size_bytes: u64,
+) -> Result<PayloadHeaderVerdict, DndError> {
+    let mut normalized_mime = String::with_capacity(declared_mime.len());
+    let is_executable = verify_payload_header_into(
+        declared_mime,
+        header_bytes,
+        declared_size_bytes,
+        &mut normalized_mime,
+    )?;
     Ok(PayloadHeaderVerdict {
-        normalized_mime: normalized,
+        normalized_mime,
         is_executable,
     })
 }
 
-/// Decodes and validates a CRC32-authenticated `CRNDRG01` policy document.
-pub fn decode_policy(raw: &str) -> Result<PersistedDndPolicy, DndError> {
+/// Decodes and validates a CRC32-authenticated `CRNDRG01` policy document directly into `out`,
+/// reusing its container policy vector with zero heap allocations in steady state.
+pub fn decode_policy_into(raw: &str, out: &mut PersistedDndPolicy) -> Result<(), DndError> {
     let mut lines = raw.lines();
     let Some(magic) = lines.next() else {
         return Err(DndError::CorruptLedger("empty CRNDRG01 ledger"));
@@ -1072,63 +1152,120 @@ pub fn decode_policy(raw: &str) -> Result<PersistedDndPolicy, DndError> {
         .find('\n')
         .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
         .unwrap_or(raw.len());
-    if crc32_ieee(&raw.as_bytes()[body_start..]) != expected_crc {
+    if crc32_ieee_update(0, &raw.as_bytes()[body_start..]) != expected_crc {
         return Err(DndError::CorruptLedger("CRC32 checksum mismatch"));
     }
 
     let Some(policy_line) = lines.next() else {
         return Err(DndError::CorruptLedger("missing POLICY line"));
     };
-    let pfields: Vec<&str> = policy_line.split(' ').collect();
-    if pfields.len() != 8 || pfields[0] != "POLICY" {
+    let mut ps = policy_line.split(' ');
+    if ps.next() != Some("POLICY") {
+        return Err(DndError::CorruptLedger("invalid POLICY arity"));
+    }
+    let f1 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f2 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f3 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f4 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f5 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f6 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    let f7 = ps
+        .next()
+        .ok_or(DndError::CorruptLedger("invalid POLICY arity"))?;
+    if ps.next().is_some() {
         return Err(DndError::CorruptLedger("invalid POLICY arity"));
     }
     let global = DndGlobalPolicy {
-        dnd_enabled: parse_bool_bit(pfields[1])?,
-        abort_on_lock_screen: parse_bool_bit(pfields[2])?,
-        require_owner_confirm_cross_container: parse_bool_bit(pfields[3])?,
-        require_owner_confirm_executable: parse_bool_bit(pfields[4])?,
-        max_files_per_drop: pfields[5]
+        dnd_enabled: parse_bool_bit(f1)?,
+        abort_on_lock_screen: parse_bool_bit(f2)?,
+        require_owner_confirm_cross_container: parse_bool_bit(f3)?,
+        require_owner_confirm_executable: parse_bool_bit(f4)?,
+        max_files_per_drop: f5
             .parse::<usize>()
             .map_err(|_| DndError::CorruptLedger("invalid max_files_per_drop"))?,
-        max_single_file_bytes: pfields[6]
+        max_single_file_bytes: f6
             .parse::<u64>()
             .map_err(|_| DndError::CorruptLedger("invalid max_single_file_bytes"))?,
-        max_total_drop_bytes: pfields[7]
+        max_total_drop_bytes: f7
             .parse::<u64>()
             .map_err(|_| DndError::CorruptLedger("invalid max_total_drop_bytes"))?,
     };
     global.validate()?;
 
-    let mut container_policies = Vec::new();
-    let mut seen = BTreeMap::new();
+    out.global = global;
+    out.container_policies.clear();
+    let mut seen_cids = [0u64; 512];
+    const HASH_MASK: usize = 511;
+
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 3 || fields[0] != "CONTAINER" {
+        let mut fs = line.split(' ');
+        if fs.next() != Some("CONTAINER") {
+            out.container_policies.clear();
             return Err(DndError::CorruptLedger("invalid CONTAINER record"));
         }
-        if container_policies.len() >= MAX_CONTAINER_DND_POLICIES {
+        let Some(cid_s) = fs.next() else {
+            out.container_policies.clear();
+            return Err(DndError::CorruptLedger("invalid CONTAINER record"));
+        };
+        let Some(mode_s) = fs.next() else {
+            out.container_policies.clear();
+            return Err(DndError::CorruptLedger("invalid CONTAINER record"));
+        };
+        if fs.next().is_some() {
+            out.container_policies.clear();
+            return Err(DndError::CorruptLedger("invalid CONTAINER record"));
+        }
+        if out.container_policies.len() >= MAX_CONTAINER_DND_POLICIES {
+            out.container_policies.clear();
             return Err(DndError::TooManyContainerPolicies);
         }
-        let cid = fields[1]
-            .parse::<u32>()
-            .map_err(|_| DndError::CorruptLedger("invalid container id"))?;
-        if seen.insert(cid, ()).is_some() {
-            return Err(DndError::CorruptLedger("duplicate CONTAINER record"));
+        let Ok(cid) = cid_s.parse::<u32>() else {
+            out.container_policies.clear();
+            return Err(DndError::CorruptLedger("invalid container id"));
+        };
+        let key = u64::from(cid) + 1;
+        let mut pos = ((key.wrapping_mul(0x9E37_79B1)) >> 16) as usize & HASH_MASK;
+        while seen_cids[pos] != 0 {
+            if seen_cids[pos] == key {
+                out.container_policies.clear();
+                return Err(DndError::CorruptLedger("duplicate CONTAINER record"));
+            }
+            pos = (pos + 1) & HASH_MASK;
         }
-        let mode = DndDirectionPolicy::parse(fields[2]).ok_or(DndError::CorruptLedger(
-            "unknown container direction policy",
-        ))?;
-        container_policies.push((cid, mode));
+        seen_cids[pos] = key;
+
+        let Some(mode) = DndDirectionPolicy::parse(mode_s) else {
+            out.container_policies.clear();
+            return Err(DndError::CorruptLedger(
+                "unknown container direction policy",
+            ));
+        };
+        out.container_policies.push((cid, mode));
     }
 
-    Ok(PersistedDndPolicy {
-        global,
-        container_policies,
-    })
+    Ok(())
+}
+
+/// Decodes and validates a CRC32-authenticated `CRNDRG01` policy document.
+pub fn decode_policy(raw: &str) -> Result<PersistedDndPolicy, DndError> {
+    let mut out = PersistedDndPolicy::default();
+    decode_policy_into(raw, &mut out)?;
+    Ok(out)
 }
 
 /// Decodes a `CRNDRG01` store or falls back strictly fail-closed on corruption.
@@ -1240,8 +1377,84 @@ pub fn run_selftest() -> Result<DndSelftestSummary, DndError> {
     })
 }
 
-const fn bool_bit(val: bool) -> &'static str {
-    if val { "1" } else { "0" }
+fn push_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let end = *pos + src.len();
+    buf[*pos..end].copy_from_slice(src);
+    *pos = end;
+}
+
+fn push_u64_buf(buf: &mut [u8], pos: &mut usize, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut p = tmp.len();
+    loop {
+        p -= 1;
+        tmp[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    push_bytes(buf, pos, &tmp[p..]);
+}
+
+fn format_policy_line(p: &DndGlobalPolicy, buf: &mut [u8; 128]) -> usize {
+    let mut pos = 0usize;
+    push_bytes(buf, &mut pos, b"POLICY ");
+    push_bytes(buf, &mut pos, if p.dnd_enabled { b"1 " } else { b"0 " });
+    push_bytes(
+        buf,
+        &mut pos,
+        if p.abort_on_lock_screen { b"1 " } else { b"0 " },
+    );
+    push_bytes(
+        buf,
+        &mut pos,
+        if p.require_owner_confirm_cross_container {
+            b"1 "
+        } else {
+            b"0 "
+        },
+    );
+    push_bytes(
+        buf,
+        &mut pos,
+        if p.require_owner_confirm_executable {
+            b"1 "
+        } else {
+            b"0 "
+        },
+    );
+    push_u64_buf(buf, &mut pos, p.max_files_per_drop as u64);
+    push_bytes(buf, &mut pos, b" ");
+    push_u64_buf(buf, &mut pos, p.max_single_file_bytes);
+    push_bytes(buf, &mut pos, b" ");
+    push_u64_buf(buf, &mut pos, p.max_total_drop_bytes);
+    push_bytes(buf, &mut pos, b"\n");
+    pos
+}
+
+fn format_container_line(cid: u32, mode: DndDirectionPolicy, buf: &mut [u8; 64]) -> usize {
+    let mut pos = 0usize;
+    push_bytes(buf, &mut pos, b"CONTAINER ");
+    push_u64_buf(buf, &mut pos, u64::from(cid));
+    push_bytes(buf, &mut pos, b" ");
+    push_bytes(buf, &mut pos, mode.as_str().as_bytes());
+    push_bytes(buf, &mut pos, b"\n");
+    pos
+}
+
+fn push_hex_u32(out: &mut String, mut v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 8];
+    let mut i = 8;
+    while i > 0 {
+        i -= 1;
+        buf[i] = HEX[(v & 0x0F) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
 }
 
 fn parse_bool_bit(raw: &str) -> Result<bool, DndError> {

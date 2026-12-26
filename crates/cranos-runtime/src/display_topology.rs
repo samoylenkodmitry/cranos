@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::crc32_ieee_update;
 use crate::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
 
 /// Minimum valid horizontal resolution in pixels.
@@ -267,24 +267,73 @@ impl ConnectedOutput {
 
     /// Computes a deterministic CRC32 fingerprint of the connector's valid mode table.
     pub fn mode_fingerprint(&self) -> u32 {
-        let mut canonical: Vec<(u32, u32, u32, u8)> = self
-            .modes
-            .iter()
-            .filter(|m| m.is_valid())
-            .map(|m| (m.width, m.height, m.refresh_mhz, u8::from(m.preferred)))
-            .collect();
-        canonical.sort_unstable();
-        canonical.dedup();
-        let mut raw = Vec::with_capacity(self.name.len() + 1 + canonical.len() * 13);
-        raw.extend_from_slice(self.name.as_bytes());
-        raw.push(0);
-        for (w, h, r, p) in canonical {
-            raw.extend_from_slice(&w.to_le_bytes());
-            raw.extend_from_slice(&h.to_le_bytes());
-            raw.extend_from_slice(&r.to_le_bytes());
-            raw.push(p);
+        const STACK_MODES: usize = 64;
+        let mut stack: [(u32, u32, u32, u8); STACK_MODES] = [(0, 0, 0, 0); STACK_MODES];
+        let mut stack_len = 0usize;
+        let mut heap: Option<Vec<(u32, u32, u32, u8)>> = None;
+
+        for m in &self.modes {
+            if !m.is_valid() {
+                continue;
+            }
+            let item = (m.width, m.height, m.refresh_mhz, u8::from(m.preferred));
+            if let Some(vec) = &mut heap {
+                vec.push(item);
+            } else if stack_len < STACK_MODES {
+                stack[stack_len] = item;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(self.modes.len());
+                vec.extend_from_slice(&stack);
+                vec.push(item);
+                heap = Some(vec);
+            }
         }
-        crc32_ieee(&raw)
+
+        let mut crc = crc32_ieee_update(0, self.name.as_bytes());
+        crc = crc32_ieee_update(crc, &[0u8]);
+
+        let mut batch = [0u8; 13 * 16];
+        let mut batch_len = 0usize;
+        let feed_modes = |modes: &mut [(u32, u32, u32, u8)],
+                          crc: &mut u32,
+                          batch: &mut [u8; 13 * 16],
+                          batch_len: &mut usize| {
+            modes.sort_unstable();
+            let mut prev: Option<(u32, u32, u32, u8)> = None;
+            for &item in modes.iter() {
+                if prev == Some(item) {
+                    continue;
+                }
+                prev = Some(item);
+                let (w, h, r, p) = item;
+                if *batch_len + 13 > batch.len() {
+                    *crc = crc32_ieee_update(*crc, &batch[..*batch_len]);
+                    *batch_len = 0;
+                }
+                let off = *batch_len;
+                batch[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                batch[off + 4..off + 8].copy_from_slice(&h.to_le_bytes());
+                batch[off + 8..off + 12].copy_from_slice(&r.to_le_bytes());
+                batch[off + 12] = p;
+                *batch_len += 13;
+            }
+        };
+
+        if let Some(mut vec) = heap {
+            feed_modes(&mut vec, &mut crc, &mut batch, &mut batch_len);
+        } else {
+            feed_modes(
+                &mut stack[..stack_len],
+                &mut crc,
+                &mut batch,
+                &mut batch_len,
+            );
+        }
+        if batch_len > 0 {
+            crc = crc32_ieee_update(crc, &batch[..batch_len]);
+        }
+        crc
     }
 
     /// Returns the best matching valid mode for `(width, height)` and optional `refresh_mhz`.
@@ -529,20 +578,40 @@ impl DisplayProfileStore {
         self.profiles.push(profile);
     }
 
-    /// Encodes the store into the deterministic CRC32-authenticated `CRNDSP01` binary format.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Returns the exact serialized `CRNDSP01` byte length of this store.
+    pub fn encoded_len(&self) -> usize {
+        let single_len = match &self.arrangement {
+            LayoutArrangement::Single(name) => name.len().min(MAX_CONNECTOR_NAME_BYTES),
+            _ => 0,
+        };
+        let primary_len = self
+            .primary_connector
+            .as_deref()
+            .unwrap_or("")
+            .len()
+            .min(MAX_CONNECTOR_NAME_BYTES);
+        let mut len = CONFIG_MAGIC.len() + 1 + (2 + single_len) + (2 + primary_len) + 2 + 4;
+        for p in self.profiles.iter().take(MAX_SAVED_PROFILES) {
+            len += 2 + p.name.len().min(MAX_CONNECTOR_NAME_BYTES) + 27;
+        }
+        len
+    }
+
+    /// Encodes the store directly into `out` in the CRC32-authenticated `CRNDSP01` format.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.encoded_len());
         out.extend_from_slice(CONFIG_MAGIC);
         out.push(self.arrangement.tag());
         match &self.arrangement {
-            LayoutArrangement::Single(name) => write_str(&mut out, name),
-            _ => write_str(&mut out, ""),
+            LayoutArrangement::Single(name) => write_str(out, name),
+            _ => write_str(out, ""),
         }
-        write_str(&mut out, self.primary_connector.as_deref().unwrap_or(""));
+        write_str(out, self.primary_connector.as_deref().unwrap_or(""));
         let count = self.profiles.len().min(MAX_SAVED_PROFILES) as u16;
         out.extend_from_slice(&count.to_le_bytes());
         for p in self.profiles.iter().take(count as usize) {
-            write_str(&mut out, &p.name);
+            write_str(out, &p.name);
             out.extend_from_slice(&p.mode_fingerprint.to_le_bytes());
             out.extend_from_slice(&p.width.to_le_bytes());
             out.extend_from_slice(&p.height.to_le_bytes());
@@ -553,8 +622,14 @@ impl DisplayProfileStore {
             let flags = u8::from(p.enabled) | (u8::from(p.primary) << 1);
             out.push(flags);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee_update(0, out);
         out.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes the store into the deterministic CRC32-authenticated `CRNDSP01` binary format.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -570,14 +645,14 @@ impl DisplayProfileStore {
             raw[body_len + 2],
             raw[body_len + 3],
         ]);
-        if crc32_ieee(&raw[..body_len]) != expected_crc {
+        if crc32_ieee_update(0, &raw[..body_len]) != expected_crc {
             return Err(TopologyError::CorruptConfig);
         }
 
         let mut cur = CONFIG_MAGIC.len();
         let body = &raw[..body_len];
         let arr_tag = read_u8(body, &mut cur)?;
-        let single_name = read_str(body, &mut cur)?;
+        let single_name = read_str_slice(body, &mut cur)?;
         let arrangement = match arr_tag {
             0 => LayoutArrangement::ExtendRight,
             1 => LayoutArrangement::ExtendLeft,
@@ -588,13 +663,13 @@ impl DisplayProfileStore {
                 if single_name.is_empty() {
                     return Err(TopologyError::CorruptConfig);
                 }
-                LayoutArrangement::Single(single_name)
+                LayoutArrangement::Single(String::from(single_name))
             }
             6 => LayoutArrangement::Custom,
             _ => return Err(TopologyError::CorruptConfig),
         };
-        let primary_raw = read_str(body, &mut cur)?;
-        let primary_connector = (!primary_raw.is_empty()).then_some(primary_raw);
+        let primary_raw = read_str_slice(body, &mut cur)?;
+        let primary_connector = (!primary_raw.is_empty()).then(|| String::from(primary_raw));
 
         let count = read_u16(body, &mut cur)? as usize;
         if count > MAX_SAVED_PROFILES {
@@ -602,8 +677,8 @@ impl DisplayProfileStore {
         }
         let mut profiles = Vec::with_capacity(count);
         for _ in 0..count {
-            let name = read_str(body, &mut cur)?;
-            if name.is_empty() {
+            let name_slice = read_str_slice(body, &mut cur)?;
+            if name_slice.is_empty() {
                 return Err(TopologyError::CorruptConfig);
             }
             let mode_fingerprint = read_u32(body, &mut cur)?;
@@ -618,7 +693,7 @@ impl DisplayProfileStore {
                 return Err(TopologyError::CorruptConfig);
             }
             profiles.push(SavedMonitorProfile {
-                name,
+                name: String::from(name_slice),
                 mode_fingerprint,
                 width,
                 height,
@@ -645,16 +720,35 @@ impl DisplayProfileStore {
         Self::decode(raw).unwrap_or_default()
     }
 
-    /// Computes the IEEE CRC32 checksum of the serialized store.
+    /// Computes the IEEE CRC32 checksum of the serialized store without heap allocations.
     pub fn config_crc32(&self) -> u32 {
-        let encoded = self.encode();
-        let n = encoded.len();
-        u32::from_le_bytes([
-            encoded[n - 4],
-            encoded[n - 3],
-            encoded[n - 2],
-            encoded[n - 1],
-        ])
+        let mut crc = crc32_ieee_update(0, CONFIG_MAGIC);
+        crc = crc32_ieee_update(crc, &[self.arrangement.tag()]);
+        crc = crc32_str_field(
+            crc,
+            match &self.arrangement {
+                LayoutArrangement::Single(name) => name.as_str(),
+                _ => "",
+            },
+        );
+        crc = crc32_str_field(crc, self.primary_connector.as_deref().unwrap_or(""));
+        let count = self.profiles.len().min(MAX_SAVED_PROFILES) as u16;
+        crc = crc32_ieee_update(crc, &count.to_le_bytes());
+
+        let mut tail = [0u8; 27];
+        for p in self.profiles.iter().take(count as usize) {
+            crc = crc32_str_field(crc, &p.name);
+            tail[0..4].copy_from_slice(&p.mode_fingerprint.to_le_bytes());
+            tail[4..8].copy_from_slice(&p.width.to_le_bytes());
+            tail[8..12].copy_from_slice(&p.height.to_le_bytes());
+            tail[12..16].copy_from_slice(&p.refresh_mhz.to_le_bytes());
+            tail[16..18].copy_from_slice(&p.scale_pct.to_le_bytes());
+            tail[18..22].copy_from_slice(&p.custom_x.to_le_bytes());
+            tail[22..26].copy_from_slice(&p.custom_y.to_le_bytes());
+            tail[26] = u8::from(p.enabled) | (u8::from(p.primary) << 1);
+            crc = crc32_ieee_update(crc, &tail);
+        }
+        crc
     }
 }
 
@@ -724,7 +818,50 @@ impl DisplayTopology {
         store: &DisplayProfileStore,
         available_vram_bytes: Option<u64>,
     ) -> Result<Self, TopologyError> {
-        Self::build(outputs, store, available_vram_bytes, false)
+        let mut out = Self {
+            arrangement: LayoutArrangement::ExtendRight,
+            placements: Vec::new(),
+            primary_connector: String::new(),
+            virtual_physical_width: 0,
+            virtual_physical_height: 0,
+            virtual_logical_width: 0,
+            virtual_logical_height: 0,
+            min_scanout_vram_bytes: 0,
+        };
+        Self::reconcile_into(outputs, store, available_vram_bytes, &mut out)?;
+        Ok(out)
+    }
+
+    /// Reconciles live outputs directly into `out`, reusing `out.placements` and string capacity
+    /// with zero heap allocations for up to 8 connected monitors in steady state.
+    pub fn reconcile_into(
+        outputs: &[ConnectedOutput],
+        store: &DisplayProfileStore,
+        available_vram_bytes: Option<u64>,
+        out: &mut DisplayTopology,
+    ) -> Result<(), TopologyError> {
+        let Some(first) = outputs.first() else {
+            return Err(TopologyError::NoConnectedDisplays);
+        };
+        const STACK_HEADS: usize = 8;
+        let dummy = ValidOutput {
+            out: first,
+            preferred_mode: ConnectorMode {
+                width: 0,
+                height: 0,
+                refresh_mhz: 0,
+                preferred: false,
+            },
+            mode_fingerprint: 0,
+        };
+        let mut stack: [ValidOutput<'_>; STACK_HEADS] = [dummy; STACK_HEADS];
+        let mut heap: Option<Vec<ValidOutput<'_>>> = None;
+        let valid_len = collect_valid_outputs(outputs, &mut stack, &mut heap)?;
+        let valid = match &heap {
+            Some(v) => v.as_slice(),
+            None => &stack[..valid_len],
+        };
+        Self::build_valid_into(valid, store, available_vram_bytes, false, out)
     }
 
     /// Transactionally validates and applies `update`, mutating `store` only on success.
@@ -734,7 +871,7 @@ impl DisplayTopology {
         update: &TopologyUpdate,
         available_vram_bytes: Option<u64>,
     ) -> Result<Self, TopologyError> {
-        let valid_outputs = filter_valid_outputs(outputs)?;
+        let valid_outputs = collect_valid_vec(outputs)?;
         let mut candidate = if update.reset_auto {
             DisplayProfileStore::new()
         } else {
@@ -742,27 +879,42 @@ impl DisplayTopology {
         };
 
         // Ensure every currently connected monitor has a baseline saved profile before patching.
-        let current_topo = Self::reconcile(&valid_outputs, &candidate, None)?;
-        for p in &current_topo.placements {
-            if candidate.profile_for(&p.name).is_none() {
-                candidate.upsert_profile(SavedMonitorProfile {
-                    name: p.name.clone(),
-                    mode_fingerprint: p.mode_fingerprint,
-                    width: p.mode.width,
-                    height: p.mode.height,
-                    refresh_mhz: p.mode.refresh_mhz,
-                    scale_pct: p.scale_pct,
-                    custom_x: p.physical_rect.x,
-                    custom_y: p.physical_rect.y,
-                    enabled: p.enabled,
-                    primary: p.primary,
-                });
+        if valid_outputs
+            .iter()
+            .any(|v| candidate.profile_for(&v.out.name).is_none())
+        {
+            let mut baseline = Self {
+                arrangement: LayoutArrangement::ExtendRight,
+                placements: Vec::new(),
+                primary_connector: String::new(),
+                virtual_physical_width: 0,
+                virtual_physical_height: 0,
+                virtual_logical_width: 0,
+                virtual_logical_height: 0,
+                min_scanout_vram_bytes: 0,
+            };
+            Self::build_valid_into(&valid_outputs, &candidate, None, false, &mut baseline)?;
+            for p in &baseline.placements {
+                if candidate.profile_for(&p.name).is_none() {
+                    candidate.upsert_profile(SavedMonitorProfile {
+                        name: p.name.clone(),
+                        mode_fingerprint: p.mode_fingerprint,
+                        width: p.mode.width,
+                        height: p.mode.height,
+                        refresh_mhz: p.mode.refresh_mhz,
+                        scale_pct: p.scale_pct,
+                        custom_x: p.physical_rect.x,
+                        custom_y: p.physical_rect.y,
+                        enabled: p.enabled,
+                        primary: p.primary,
+                    });
+                }
             }
         }
 
         if let Some(arr) = &update.arrangement {
             if let LayoutArrangement::Single(target) = arr
-                && !valid_outputs.iter().any(|o| o.name == *target)
+                && !valid_outputs.iter().any(|v| v.out.name == *target)
             {
                 return Err(TopologyError::UnknownConnector);
             }
@@ -776,8 +928,9 @@ impl DisplayTopology {
             } else {
                 // Returning from Single to a multi-monitor arrangement re-enables connected heads
                 // unless the same update explicitly disables a monitor.
-                for out in &valid_outputs {
-                    if let Some(prof) = candidate.profiles.iter_mut().find(|p| p.name == out.name) {
+                for v in &valid_outputs {
+                    if let Some(prof) = candidate.profiles.iter_mut().find(|p| p.name == v.out.name)
+                    {
                         prof.enabled = true;
                     }
                 }
@@ -786,32 +939,30 @@ impl DisplayTopology {
 
         let mut requested_primary = update.primary.clone();
         for patch in &update.monitors {
-            let Some(out) = valid_outputs.iter().find(|o| o.name == patch.name) else {
+            let Some(v) = valid_outputs.iter().find(|v| v.out.name == patch.name) else {
                 return Err(TopologyError::UnknownConnector);
             };
+            let out = v.out;
             if let Some(scale) = patch.scale_pct
                 && !(MIN_SCALE_PCT..=MAX_SCALE_PCT).contains(&scale)
             {
                 return Err(TopologyError::InvalidScale);
             }
-            let fp = out.mode_fingerprint();
+            let fp = v.mode_fingerprint;
             let mut prof = candidate
                 .profile_for(&out.name)
                 .cloned()
-                .unwrap_or_else(|| {
-                    let def = select_preferred_mode(&out.modes).expect("validated output has mode");
-                    SavedMonitorProfile {
-                        name: out.name.clone(),
-                        mode_fingerprint: fp,
-                        width: def.width,
-                        height: def.height,
-                        refresh_mhz: def.refresh_mhz,
-                        scale_pct: DEFAULT_SCALE_PCT,
-                        custom_x: 0,
-                        custom_y: 0,
-                        enabled: true,
-                        primary: false,
-                    }
+                .unwrap_or_else(|| SavedMonitorProfile {
+                    name: out.name.clone(),
+                    mode_fingerprint: fp,
+                    width: v.preferred_mode.width,
+                    height: v.preferred_mode.height,
+                    refresh_mhz: v.preferred_mode.refresh_mhz,
+                    scale_pct: DEFAULT_SCALE_PCT,
+                    custom_x: 0,
+                    custom_y: 0,
+                    enabled: true,
+                    primary: false,
                 });
             prof.mode_fingerprint = fp;
 
@@ -856,7 +1007,7 @@ impl DisplayTopology {
         }
 
         if let Some(primary_name) = requested_primary {
-            if !valid_outputs.iter().any(|o| o.name == primary_name) {
+            if !valid_outputs.iter().any(|v| v.out.name == primary_name) {
                 return Err(TopologyError::UnknownConnector);
             }
             if let Some(prof) = candidate.profile_for(&primary_name)
@@ -873,12 +1024,28 @@ impl DisplayTopology {
         // Strict check: refuse disabling every connected monitor on explicit update.
         let any_enabled = valid_outputs
             .iter()
-            .any(|out| candidate.profile_for(&out.name).is_none_or(|p| p.enabled));
+            .any(|v| candidate.profile_for(&v.out.name).is_none_or(|p| p.enabled));
         if !any_enabled {
             return Err(TopologyError::AtLeastOneActiveDisplayRequired);
         }
 
-        let topology = Self::build(&valid_outputs, &candidate, available_vram_bytes, true)?;
+        let mut topology = Self {
+            arrangement: LayoutArrangement::ExtendRight,
+            placements: Vec::new(),
+            primary_connector: String::new(),
+            virtual_physical_width: 0,
+            virtual_physical_height: 0,
+            virtual_logical_width: 0,
+            virtual_logical_height: 0,
+            min_scanout_vram_bytes: 0,
+        };
+        Self::build_valid_into(
+            &valid_outputs,
+            &candidate,
+            available_vram_bytes,
+            true,
+            &mut topology,
+        )?;
         // Persist resolved coordinates back into candidate store so hotplug reconnect restores them.
         for p in &topology.placements {
             candidate.upsert_profile(SavedMonitorProfile {
@@ -899,24 +1066,26 @@ impl DisplayTopology {
         Ok(topology)
     }
 
-    fn build(
-        outputs: &[ConnectedOutput],
+    fn build_valid_into(
+        valid_outputs: &[ValidOutput<'_>],
         store: &DisplayProfileStore,
         available_vram_bytes: Option<u64>,
         strict_custom_overlap: bool,
-    ) -> Result<Self, TopologyError> {
-        let valid_outputs = filter_valid_outputs(outputs)?;
-        let mut effective_arrangement = store.arrangement.clone();
+        target: &mut DisplayTopology,
+    ) -> Result<(), TopologyError> {
+        let effective_arrangement = match &store.arrangement {
+            LayoutArrangement::Single(single_name)
+                if !valid_outputs.iter().any(|v| v.out.name == *single_name) =>
+            {
+                &LayoutArrangement::ExtendRight
+            }
+            other => other,
+        };
 
-        if let LayoutArrangement::Single(ref single_name) = effective_arrangement
-            && !valid_outputs.iter().any(|o| o.name == *single_name)
-        {
-            effective_arrangement = LayoutArrangement::ExtendRight;
-        }
-
-        let mut placements: Vec<MonitorPlacement> = Vec::with_capacity(valid_outputs.len());
-        for out in &valid_outputs {
-            let fp = out.mode_fingerprint();
+        target.placements.truncate(valid_outputs.len());
+        for (slot_idx, v) in valid_outputs.iter().enumerate() {
+            let out = v.out;
+            let fp = v.mode_fingerprint;
             let saved = store.profile_for(&out.name);
             let mode = saved
                 .and_then(|prof| {
@@ -931,47 +1100,62 @@ impl DisplayTopology {
                         out.find_supported_mode(prof.width, prof.height, Some(prof.refresh_mhz))
                     })
                 })
-                .or_else(|| select_preferred_mode(&out.modes))
-                .ok_or(TopologyError::UnsupportedMode)?;
+                .unwrap_or(v.preferred_mode);
 
             let scale_pct = saved
                 .map(|p| p.scale_pct)
                 .filter(|&s| (MIN_SCALE_PCT..=MAX_SCALE_PCT).contains(&s))
                 .unwrap_or(DEFAULT_SCALE_PCT);
 
-            let enabled = match &effective_arrangement {
+            let enabled = match effective_arrangement {
                 LayoutArrangement::Single(single_name) => out.name == *single_name,
                 _ => saved.is_none_or(|p| p.enabled),
             };
 
             let (cx, cy) = saved.map_or((0, 0), |p| (p.custom_x, p.custom_y));
-            placements.push(MonitorPlacement {
-                connector_id: out.connector_id,
-                name: out.name.clone(),
-                mode,
-                mode_fingerprint: fp,
-                scale_pct,
-                physical_rect: DisplayRect {
-                    x: cx,
-                    y: cy,
-                    width: mode.width,
-                    height: mode.height,
-                },
-                logical_rect: DisplayRect {
-                    x: 0,
-                    y: 0,
-                    width: scaled_dim(mode.width, scale_pct),
-                    height: scaled_dim(mode.height, scale_pct),
-                },
-                primary: false,
-                enabled,
-            });
+            let physical_rect = DisplayRect {
+                x: cx,
+                y: cy,
+                width: mode.width,
+                height: mode.height,
+            };
+            let logical_rect = DisplayRect {
+                x: 0,
+                y: 0,
+                width: scaled_dim(mode.width, scale_pct),
+                height: scaled_dim(mode.height, scale_pct),
+            };
+            if let Some(existing) = target.placements.get_mut(slot_idx) {
+                existing.connector_id = out.connector_id;
+                existing.name.clear();
+                existing.name.push_str(&out.name);
+                existing.mode = mode;
+                existing.mode_fingerprint = fp;
+                existing.scale_pct = scale_pct;
+                existing.physical_rect = physical_rect;
+                existing.logical_rect = logical_rect;
+                existing.primary = false;
+                existing.enabled = enabled;
+            } else {
+                target.placements.push(MonitorPlacement {
+                    connector_id: out.connector_id,
+                    name: out.name.clone(),
+                    mode,
+                    mode_fingerprint: fp,
+                    scale_pct,
+                    physical_rect,
+                    logical_rect,
+                    primary: false,
+                    enabled,
+                });
+            }
         }
+        let placements = &mut target.placements;
 
         // Hotplug safeguard: if every connected monitor was marked disabled in saved state,
         // promote surviving connected monitors back to enabled so the desktop is never dark.
         if !placements.iter().any(|p| p.enabled) {
-            for p in &mut placements {
+            for p in placements.iter_mut() {
                 p.enabled = true;
             }
         }
@@ -995,21 +1179,46 @@ impl DisplayTopology {
             .or_else(|| placements.iter().position(|p| p.enabled))
             .ok_or(TopologyError::AtLeastOneActiveDisplayRequired)?;
         placements[primary_idx].primary = true;
-        let primary_connector = placements[primary_idx].name.clone();
+        target.primary_connector.clear();
+        target
+            .primary_connector
+            .push_str(&placements[primary_idx].name);
 
         // Order enabled indices with primary first, followed by remaining enabled monitors.
-        let mut order: Vec<usize> = Vec::with_capacity(placements.len());
-        order.push(primary_idx);
-        for (i, p) in placements.iter().enumerate() {
-            if i != primary_idx && p.enabled {
-                order.push(i);
+        const STACK_ORDER: usize = 16;
+        let mut stack_order = [0usize; STACK_ORDER];
+        let mut heap_order: Option<Vec<usize>> = if placements.len() > STACK_ORDER {
+            Some(Vec::with_capacity(placements.len()))
+        } else {
+            None
+        };
+        let mut stack_len = 0usize;
+        if let Some(ref mut vec) = heap_order {
+            vec.push(primary_idx);
+            for (i, p) in placements.iter().enumerate() {
+                if i != primary_idx && p.enabled {
+                    vec.push(i);
+                }
+            }
+        } else {
+            stack_order[0] = primary_idx;
+            stack_len = 1;
+            for (i, p) in placements.iter().enumerate() {
+                if i != primary_idx && p.enabled {
+                    stack_order[stack_len] = i;
+                    stack_len += 1;
+                }
             }
         }
+        let order = match &heap_order {
+            Some(vec) => vec.as_slice(),
+            None => &stack_order[..stack_len],
+        };
 
         place_monitors(
-            &mut placements,
-            &order,
-            &effective_arrangement,
+            placements,
+            order,
+            effective_arrangement,
             strict_custom_overlap,
         )?;
 
@@ -1018,7 +1227,7 @@ impl DisplayTopology {
         let mut max_phys_b = 0i64;
         let mut max_log_r = 0i64;
         let mut max_log_b = 0i64;
-        for p in &placements {
+        for p in placements.iter() {
             if !p.enabled {
                 continue;
             }
@@ -1039,16 +1248,13 @@ impl DisplayTopology {
             });
         }
 
-        Ok(Self {
-            arrangement: effective_arrangement,
-            placements,
-            primary_connector,
-            virtual_physical_width: max_phys_r.clamp(0, u32::MAX as i64) as u32,
-            virtual_physical_height: max_phys_b.clamp(0, u32::MAX as i64) as u32,
-            virtual_logical_width: max_log_r.clamp(0, u32::MAX as i64) as u32,
-            virtual_logical_height: max_log_b.clamp(0, u32::MAX as i64) as u32,
-            min_scanout_vram_bytes,
-        })
+        assign_arrangement(&mut target.arrangement, effective_arrangement);
+        target.virtual_physical_width = max_phys_r.clamp(0, u32::MAX as i64) as u32;
+        target.virtual_physical_height = max_phys_b.clamp(0, u32::MAX as i64) as u32;
+        target.virtual_logical_width = max_log_r.clamp(0, u32::MAX as i64) as u32;
+        target.virtual_logical_height = max_log_b.clamp(0, u32::MAX as i64) as u32;
+        target.min_scanout_vram_bytes = min_scanout_vram_bytes;
+        Ok(())
     }
 
     /// Returns the number of currently enabled physical monitors.
@@ -1078,12 +1284,14 @@ impl DisplayTopology {
     /// Clamps logical pointer `(x, y)` to the nearest enabled monitor so pointers never stray
     /// into dead zones around heterogeneous monitor edges or off disconnected screens.
     pub fn clamp_logical_pointer(&self, x: i32, y: i32) -> (i32, i32) {
-        clamp_across_rects(&self.placements, x, y, |p| p.logical_rect)
+        let (cx, cy, _) = clamp_across_rects(&self.placements, x, y, |p| p.logical_rect);
+        (cx, cy)
     }
 
     /// Clamps physical pointer `(x, y)` to the nearest enabled monitor.
     pub fn clamp_physical_pointer(&self, x: i32, y: i32) -> (i32, i32) {
-        clamp_across_rects(&self.placements, x, y, |p| p.physical_rect)
+        let (cx, cy, _) = clamp_across_rects(&self.placements, x, y, |p| p.physical_rect);
+        (cx, cy)
     }
 
     /// Maps logical desktop coordinate `(x, y)` to `(monitor, local_phys_x, local_phys_y)` after
@@ -1093,8 +1301,12 @@ impl DisplayTopology {
         x: i32,
         y: i32,
     ) -> Option<(&MonitorPlacement, u32, u32)> {
-        let (cx, cy) = self.clamp_logical_pointer(x, y);
-        let mon = self.monitor_at_logical(cx, cy)?;
+        let (cx, cy, idx) = clamp_across_rects(&self.placements, x, y, |p| p.logical_rect);
+        let mon = self
+            .placements
+            .get(idx?)
+            .filter(|m| m.enabled && m.logical_rect.contains(cx, cy))
+            .or_else(|| self.monitor_at_logical(cx, cy))?;
         let rel_lx = (cx - mon.logical_rect.x).max(0) as u64;
         let rel_ly = (cy - mon.logical_rect.y).max(0) as u64;
         let px = ((rel_lx * mon.scale_pct as u64) / 100)
@@ -1105,14 +1317,75 @@ impl DisplayTopology {
     }
 }
 
-fn filter_valid_outputs(
-    outputs: &[ConnectedOutput],
-) -> Result<Vec<ConnectedOutput>, TopologyError> {
-    let valid: Vec<ConnectedOutput> = outputs
-        .iter()
-        .filter(|o| !o.name.is_empty() && select_preferred_mode(&o.modes).is_some())
-        .cloned()
-        .collect();
+#[derive(Clone, Copy)]
+struct ValidOutput<'a> {
+    out: &'a ConnectedOutput,
+    preferred_mode: ConnectorMode,
+    mode_fingerprint: u32,
+}
+
+fn collect_valid_outputs<'a>(
+    outputs: &'a [ConnectedOutput],
+    stack: &mut [ValidOutput<'a>; 8],
+    heap: &mut Option<Vec<ValidOutput<'a>>>,
+) -> Result<usize, TopologyError> {
+    let mut len = 0usize;
+    for o in outputs {
+        if o.name.is_empty() {
+            continue;
+        }
+        let Some(preferred_mode) = select_preferred_mode(&o.modes) else {
+            continue;
+        };
+        let item = ValidOutput {
+            out: o,
+            preferred_mode,
+            mode_fingerprint: o.mode_fingerprint(),
+        };
+        if let Some(vec) = heap {
+            vec.push(item);
+        } else if len < 8 {
+            stack[len] = item;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(outputs.len());
+            vec.extend_from_slice(stack);
+            vec.push(item);
+            *heap = Some(vec);
+            len += 1;
+        }
+    }
+    if len == 0 {
+        return Err(TopologyError::NoConnectedDisplays);
+    }
+    Ok(len)
+}
+
+fn assign_arrangement(dst: &mut LayoutArrangement, src: &LayoutArrangement) {
+    match (dst, src) {
+        (LayoutArrangement::Single(d), LayoutArrangement::Single(s)) => {
+            d.clear();
+            d.push_str(s);
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}
+
+fn collect_valid_vec(outputs: &[ConnectedOutput]) -> Result<Vec<ValidOutput<'_>>, TopologyError> {
+    let mut valid = Vec::with_capacity(outputs.len());
+    for o in outputs {
+        if o.name.is_empty() {
+            continue;
+        }
+        let Some(preferred_mode) = select_preferred_mode(&o.modes) else {
+            continue;
+        };
+        valid.push(ValidOutput {
+            out: o,
+            preferred_mode,
+            mode_fingerprint: o.mode_fingerprint(),
+        });
+    }
     if valid.is_empty() {
         return Err(TopologyError::NoConnectedDisplays);
     }
@@ -1299,15 +1572,15 @@ fn clamp_across_rects(
     x: i32,
     y: i32,
     rect_of: impl Fn(&MonitorPlacement) -> DisplayRect,
-) -> (i32, i32) {
-    let mut best: Option<(u128, bool, (i32, i32))> = None;
-    for p in placements {
+) -> (i32, i32, Option<usize>) {
+    let mut best: Option<(u128, bool, usize, (i32, i32))> = None;
+    for (idx, p) in placements.iter().enumerate() {
         if !p.enabled {
             continue;
         }
         let r = rect_of(p);
         if r.contains(x, y) {
-            return (x, y);
+            return (x, y, Some(idx));
         }
         let (cx, cy) = r.clamp_point(x, y);
         let dx = (cx as i64 - x as i64).unsigned_abs() as u128;
@@ -1315,15 +1588,25 @@ fn clamp_across_rects(
         let dist2 = dx * dx + dy * dy;
         let take = match best {
             None => true,
-            Some((best_d, best_pri, _)) => {
+            Some((best_d, best_pri, _, _)) => {
                 dist2 < best_d || (dist2 == best_d && p.primary && !best_pri)
             }
         };
         if take {
-            best = Some((dist2, p.primary, (cx, cy)));
+            best = Some((dist2, p.primary, idx, (cx, cy)));
         }
     }
-    best.map_or((0, 0), |(_, _, pt)| pt)
+    match best {
+        Some((_, _, idx, pt)) => (pt.0, pt.1, Some(idx)),
+        None => (0, 0, None),
+    }
+}
+
+fn crc32_str_field(crc: u32, s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(MAX_CONNECTOR_NAME_BYTES) as u16;
+    let crc = crc32_ieee_update(crc, &len.to_le_bytes());
+    crc32_ieee_update(crc, &bytes[..len as usize])
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {
@@ -1360,7 +1643,7 @@ fn read_i32(buf: &[u8], cur: &mut usize) -> Result<i32, TopologyError> {
     Ok(i32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]))
 }
 
-fn read_str(buf: &[u8], cur: &mut usize) -> Result<String, TopologyError> {
+fn read_str_slice<'a>(buf: &'a [u8], cur: &mut usize) -> Result<&'a str, TopologyError> {
     let len = read_u16(buf, cur)? as usize;
     if len > MAX_CONNECTOR_NAME_BYTES {
         return Err(TopologyError::CorruptConfig);
@@ -1368,7 +1651,5 @@ fn read_str(buf: &[u8], cur: &mut usize) -> Result<String, TopologyError> {
     let end = cur.checked_add(len).ok_or(TopologyError::CorruptConfig)?;
     let sl = buf.get(*cur..end).ok_or(TopologyError::CorruptConfig)?;
     *cur = end;
-    core::str::from_utf8(sl)
-        .map(String::from)
-        .map_err(|_| TopologyError::CorruptConfig)
+    core::str::from_utf8(sl).map_err(|_| TopologyError::CorruptConfig)
 }

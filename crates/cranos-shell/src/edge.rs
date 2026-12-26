@@ -16,7 +16,7 @@ pub const BOTTOM: f32 = REACH + DROP;
 
 const REACH: f32 = 36.0;
 const DROP: f32 = 10.0;
-/// The shadow fades to less than one color step at `REACH`.
+// The shadow fades to less than one color step at `REACH`.
 const SOFTNESS: f32 = 14.0;
 
 const ACTIVE: u32 = 142;
@@ -35,17 +35,23 @@ pub fn corner(shadow: bool, level: WindowLevel, height: f32) -> f32 {
     }
 }
 
-/// Coverage of the top left `radius` x `radius` corner of a window, row by row.
-fn corner_cover(radius: u32) -> Vec<u8> {
+// Coverage of the top left `radius` x `radius` corner of a window, row by row, plus outline weights.
+fn fill_corner_tables(radius: u32, cover: &mut Vec<u8>, line: &mut Vec<f32>) {
     let r = radius as f32;
-    let mut out = vec![0u8; (radius * radius) as usize];
-    for (i, cover) in out.iter_mut().enumerate() {
-        let dx = r - (i as u32 % radius) as f32 - 0.5;
-        let dy = r - (i as u32 / radius) as f32 - 0.5;
-        let inside = (r - libm::sqrtf(dx * dx + dy * dy) + 0.5).clamp(0.0, 1.0);
-        *cover = libm::roundf(inside * 255.0) as u8;
+    let count = (radius * radius) as usize;
+    cover.resize(count, 0);
+    line.resize(count, 0.0);
+    for i in 0..count {
+        let x = i as u32 % radius;
+        let y = i as u32 / radius;
+        let dx = r - x as f32 - 0.5;
+        let dy = r - y as f32 - 0.5;
+        let dist = libm::sqrtf(dx * dx + dy * dy);
+        let inside = (r - dist + 0.5).clamp(0.0, 1.0);
+        cover[i] = libm::roundf(inside * 255.0) as u8;
+        let far = (r - dist - 0.5).abs().min(1.0);
+        line[i] = 1.0 - far * far * (3.0 - 2.0 * far);
     }
-    out
 }
 
 /// Round corners of one window surface.
@@ -53,6 +59,7 @@ fn corner_cover(radius: u32) -> Vec<u8> {
 pub struct Corners {
     radius: u32,
     cover: Vec<u8>,
+    line_cover: Vec<f32>,
 }
 
 impl Corners {
@@ -66,7 +73,7 @@ impl Corners {
             return false;
         }
         self.radius = radius;
-        self.cover = corner_cover(radius);
+        fill_corner_tables(radius, &mut self.cover, &mut self.line_cover);
         true
     }
 
@@ -103,14 +110,26 @@ impl Corners {
             return;
         }
         let ink = [line.r(), line.g(), line.b()].map(|c| c * 255.0);
+        let alpha_line = line.a();
+        let r_usize = r as usize;
         for y in rows {
             let from_edge = y.min(height - 1 - y);
             let mut draw = |x: u32| {
-                let cover = self.line_cover(x.min(width - 1 - x), from_edge) * line.a();
+                let mx = x.min(width - 1 - x);
+                let base_cover = if mx < r && from_edge < r {
+                    self.line_cover[from_edge as usize * r_usize + mx as usize]
+                } else if mx == 0 || from_edge == 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let cover = base_cover * alpha_line;
                 let at = (y as usize * width as usize + x as usize) * 4;
                 if let Some([red, green, blue, alpha]) = rgba.get_mut(at..at + 4) {
-                    for (old, ink) in [red, green, blue].into_iter().zip(ink) {
-                        *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
+                    if cover > 0.0 {
+                        for (old, ink) in [red, green, blue].into_iter().zip(ink) {
+                            *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
+                        }
                     }
                     *alpha = 255;
                 }
@@ -119,18 +138,6 @@ impl Corners {
             (0..side).for_each(&mut draw);
             (width - side..width).for_each(&mut draw);
         }
-    }
-
-    /// Part of a pixel below the line. `x` and `y` count from the nearer edges.
-    fn line_cover(&self, x: u32, y: u32) -> f32 {
-        let r = self.radius;
-        if x >= r || y >= r {
-            return if x == 0 || y == 0 { 1.0 } else { 0.0 };
-        }
-        let (dx, dy) = ((r - x) as f32 - 0.5, (r - y) as f32 - 0.5);
-        // Distance from the middle of the line. Cranpose uses the same smooth step.
-        let far = (r as f32 - libm::sqrtf(dx * dx + dy * dy) - 0.5).abs().min(1.0);
-        1.0 - far * far * (3.0 - 2.0 * far)
     }
 }
 
@@ -162,13 +169,24 @@ pub fn strength(active: bool, level: WindowLevel) -> u32 {
 /// a program can have a clear margin. Its shadow starts at the picture and not at the margin.
 pub fn visible_part(rgba: &[u8], width: u32, height: u32) -> (i32, i32, i32, i32) {
     let whole = (0, 0, width as i32, height as i32);
+    if width == 0 || height == 0 {
+        return whole;
+    }
     let mut part = (whole.2, whole.3, 0, 0);
-    for (y, row) in (0..).zip(rgba.chunks_exact((width as usize * 4).max(4))) {
-        let seen = |px: &[u8]| px[3] != 0;
-        let Some(first) = row.chunks_exact(4).position(seen) else {
+    for (y, row) in (0..).zip(rgba.chunks_exact(width as usize * 4)) {
+        let (pixels, _) = row.as_chunks::<4>();
+        if pixels.is_empty() {
             continue;
+        }
+        let (first, after) = if pixels[0][3] != 0 && pixels[pixels.len() - 1][3] != 0 {
+            (0usize, pixels.len() as i32)
+        } else {
+            let Some(first) = pixels.iter().position(|px| px[3] != 0) else {
+                continue;
+            };
+            let after = pixels.iter().rposition(|px| px[3] != 0).map_or(0, |last| last as i32 + 1);
+            (first, after)
         };
-        let after = row.chunks_exact(4).rposition(seen).map_or(0, |last| last as i32 + 1);
         part = (part.0.min(first as i32), part.1.min(y), part.2.max(after), y + 1);
     }
     if part.0 < part.2 { part } else { whole }
@@ -184,6 +202,25 @@ pub struct ShadowBand {
     pub rgba: Vec<u8>,
 }
 
+fn fill_band_alpha(columns: core::ops::Range<i32>, rows: core::ops::Range<i32>, across: &[u8], down: &[u8]) -> ShadowBand {
+    let mut rgba = vec![0u8; across.len() * down.len() * 4];
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    let row_len = across.len().max(1);
+    for (&y, out_row) in down.iter().zip(pixels.chunks_exact_mut(row_len)) {
+        let y32 = u32::from(y);
+        for (&x, px) in across.iter().zip(out_row) {
+            px[3] = ((u32::from(x) * y32 + 127) / 255) as u8;
+        }
+    }
+    ShadowBand {
+        x: columns.start,
+        y: rows.start,
+        width: columns.len() as u32,
+        height: rows.len() as u32,
+        rgba,
+    }
+}
+
 /// Shadow of a window of `width` x `height` pixels in four parts around it, for a compositor
 /// that blends pictures. The upper and the lower part reach below the window as far as its
 /// round corners show them.
@@ -194,31 +231,34 @@ pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [Shadow
     let inside = (corner as i32).min((h - 1) / 2);
     let (left, right) = (-px(LEFT), w + px(RIGHT));
     let drop = drop_px(scale);
-    let (mut across, mut down) = (Vec::new(), Vec::new());
+
+    let full_x_range = left..right;
+    let side_y_range = inside..h - inside;
+    let top_y_range = -px(TOP)..inside;
+    let bottom_y_range = h - inside..h + px(BOTTOM);
+    let left_x_range = left..0;
+    let right_x_range = w..right;
+
+    let mut full_across = Vec::with_capacity(full_x_range.len());
+    density(0, w, full_x_range.clone(), scale, &mut full_across);
+    let left_len = (-left).max(0) as usize;
+    let right_start = (w - left).max(0) as usize;
+    let left_across = &full_across[..left_len.min(full_across.len())];
+    let right_across = &full_across[right_start.min(full_across.len())..];
+
+    let mut side_down = Vec::with_capacity(side_y_range.len());
+    density(drop, h + drop, side_y_range.clone(), scale, &mut side_down);
+    let mut top_down = Vec::with_capacity(top_y_range.len());
+    density(drop, h + drop, top_y_range.clone(), scale, &mut top_down);
+    let mut bottom_down = Vec::with_capacity(bottom_y_range.len());
+    density(drop, h + drop, bottom_y_range.clone(), scale, &mut bottom_down);
+
     [
-        (left..right, -px(TOP)..inside),
-        (left..0, inside..h - inside),
-        (w..right, inside..h - inside),
-        (left..right, h - inside..h + px(BOTTOM)),
+        fill_band_alpha(full_x_range.clone(), top_y_range, &full_across, &top_down),
+        fill_band_alpha(left_x_range, side_y_range.clone(), left_across, &side_down),
+        fill_band_alpha(right_x_range, side_y_range, right_across, &side_down),
+        fill_band_alpha(full_x_range, bottom_y_range, &full_across, &bottom_down),
     ]
-    .map(|(columns, rows)| {
-        density(0, w, columns.clone(), scale, &mut across);
-        density(drop, h + drop, rows.clone(), scale, &mut down);
-        let mut rgba = Vec::with_capacity(across.len() * down.len() * 4);
-        for &y in &down {
-            for &x in &across {
-                let alpha = (u32::from(x) * u32::from(y) + 127) / 255;
-                rgba.extend_from_slice(&[0, 0, 0, alpha as u8]);
-            }
-        }
-        ShadowBand {
-            x: columns.start,
-            y: rows.start,
-            width: columns.len() as u32,
-            height: rows.len() as u32,
-            rgba,
-        }
-    })
 }
 
 #[cfg(test)]

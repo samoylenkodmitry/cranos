@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::{crc32_ieee, crc32_ieee_update};
 
 /// Binary magic header for persisted [`InputPolicyConfig`] (`CRNINP01`).
 pub const INPUT_POLICY_MAGIC: [u8; 8] = *b"CRNINP01";
@@ -393,7 +393,7 @@ pub struct KeymapPolicy {
     layout_len: u8,
     active_index: u8,
     window_layouts: [(FocusTargetId, LayoutCode); MAX_WINDOW_LAYOUTS],
-    window_used: [bool; MAX_WINDOW_LAYOUTS],
+    window_used_mask: u32,
     window_next_evict: usize,
     /// Scope deciding whether layout changes apply globally or per focused window.
     pub layout_scope: LayoutScope,
@@ -414,7 +414,7 @@ impl Default for KeymapPolicy {
             layout_len: 1,
             active_index: 0,
             window_layouts: [(FocusTargetId::DESKTOP, LayoutCode::US); MAX_WINDOW_LAYOUTS],
-            window_used: [false; MAX_WINDOW_LAYOUTS],
+            window_used_mask: 0,
             window_next_evict: 0,
             layout_scope: LayoutScope::Global,
             caps_lock_mode: CapsLockMode::CapsLock,
@@ -463,8 +463,11 @@ impl KeymapPolicy {
     /// Active layout for `target` (respects [`Self::layout_scope`]).
     pub fn active_layout_for(&self, target: FocusTargetId) -> LayoutCode {
         if self.layout_scope == LayoutScope::PerWindow {
-            for (idx, &used) in self.window_used.iter().enumerate() {
-                if used && self.window_layouts[idx].0 == target {
+            let mut m = self.window_used_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.window_layouts[idx].0 == target {
                     return self.window_layouts[idx].1;
                 }
             }
@@ -523,18 +526,21 @@ impl KeymapPolicy {
     }
 
     fn bind_window_layout(&mut self, target: FocusTargetId, code: LayoutCode) {
-        for (idx, &used) in self.window_used.iter().enumerate() {
-            if used && self.window_layouts[idx].0 == target {
+        let mut m = self.window_used_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.window_layouts[idx].0 == target {
                 self.window_layouts[idx].1 = code;
                 return;
             }
         }
-        for (idx, used) in self.window_used.iter_mut().enumerate() {
-            if !*used {
-                *used = true;
-                self.window_layouts[idx] = (target, code);
-                return;
-            }
+        let free_mask = !self.window_used_mask;
+        if free_mask != 0 {
+            let idx = free_mask.trailing_zeros() as usize;
+            self.window_used_mask |= 1u32 << idx;
+            self.window_layouts[idx] = (target, code);
+            return;
         }
         let slot = self.window_next_evict % MAX_WINDOW_LAYOUTS;
         self.window_next_evict = (slot + 1) % MAX_WINDOW_LAYOUTS;
@@ -542,9 +548,12 @@ impl KeymapPolicy {
     }
 
     fn clear_window_binding(&mut self, target: FocusTargetId) {
-        for (idx, used) in self.window_used.iter_mut().enumerate() {
-            if *used && self.window_layouts[idx].0 == target {
-                *used = false;
+        let mut m = self.window_used_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.window_layouts[idx].0 == target {
+                self.window_used_mask &= !(1u32 << idx);
             }
         }
     }
@@ -939,8 +948,12 @@ impl Default for InputPolicyConfig {
 }
 
 impl InputPolicyConfig {
-    /// Encodes the policy configuration as a CRC32-authenticated `CRNINP01` binary payload.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+    /// Returns exact encoded wire byte length of this configuration in `CRNINP01` format.
+    pub fn encoded_len(&self) -> usize {
+        27 + self.layouts.len() * 9 + self.device_profiles.len() * PROFILE_ENTRY_BYTES
+    }
+
+    fn validate_for_encode(&self) -> Result<(), &'static str> {
         if self.layouts.is_empty() || self.layouts.len() > MAX_LAYOUTS {
             return Err("config must specify 1..=8 layouts");
         }
@@ -955,53 +968,57 @@ impl InputPolicyConfig {
                 return Err("duplicate layout code");
             }
         }
+        Ok(())
+    }
 
-        let tp = self.touchpad.sanitized();
-        let rep = self.repeat.sanitized();
-        let mut out = Vec::with_capacity(
-            32 + self.layouts.len() * 9 + self.device_profiles.len() * PROFILE_ENTRY_BYTES,
-        );
-        out.extend_from_slice(&INPUT_POLICY_MAGIC);
-        out.push(INPUT_POLICY_VERSION);
-        out.push(0);
-        out.push(self.layouts.len() as u8);
-        out.push(self.active_index as u8);
-        out.push(self.layout_scope as u8);
-        out.push(self.caps_lock_mode as u8);
-        out.push(u8::from(self.swap_alt_super));
-        out.extend_from_slice(&rep.delay_ms.to_le_bytes());
-        out.push(rep.rate_hz);
-        for code in &self.layouts {
-            out.push(code.len);
-            out.extend_from_slice(&code.bytes);
+    fn profile_bytes(p: &SavedDeviceProfile) -> [u8; PROFILE_ENTRY_BYTES] {
+        let prof = p.profile.sanitized();
+        let mut buf = [0u8; PROFILE_ENTRY_BYTES];
+        buf[0..4].copy_from_slice(&p.id.0.to_le_bytes());
+        buf[4] = p.bus as u8;
+        buf[5] = p.class as u8;
+        buf[6..8].copy_from_slice(&p.vendor_id.to_le_bytes());
+        buf[8..10].copy_from_slice(&p.product_id.to_le_bytes());
+        buf[10] = prof.accel_profile as u8;
+        buf[11] = u8::from(prof.left_handed);
+        buf[12..14].copy_from_slice(&prof.sensitivity_pct.to_le_bytes());
+        buf[14..16].copy_from_slice(&prof.scroll_scale_pct.to_le_bytes());
+        buf
+    }
+
+    fn wire_view(&self) -> ConfigWireView<'_> {
+        ConfigWireView {
+            layouts: &self.layouts,
+            active_index: self.active_index,
+            layout_scope: self.layout_scope,
+            caps_lock_mode: self.caps_lock_mode,
+            swap_alt_super: self.swap_alt_super,
+            repeat: self.repeat,
+            touchpad: self.touchpad,
+            auto_disable_touchpad_on_mouse: self.auto_disable_touchpad_on_mouse,
+            device_profiles: &self.device_profiles,
         }
+    }
 
-        let tp_flags = u8::from(tp.tap_to_click)
-            | (u8::from(tp.natural_scroll) << 1)
-            | (u8::from(tp.two_finger_right_click) << 2)
-            | (u8::from(tp.three_finger_swipe) << 3)
-            | (u8::from(tp.dwt_enabled) << 4)
-            | (u8::from(self.auto_disable_touchpad_on_mouse) << 5);
-        out.push(tp_flags);
-        out.push(tp.edge_palm_margin_pct);
-        out.extend_from_slice(&tp.dwt_window_ms.to_le_bytes());
+    /// Computes the `CRNINP01` IEEE CRC32 digest on the stack with zero heap allocations.
+    pub fn crc32(&self) -> Result<u32, &'static str> {
+        self.validate_for_encode()?;
+        Ok(self.wire_view().crc32())
+    }
 
-        out.push(self.device_profiles.len() as u8);
-        for p in &self.device_profiles {
-            let prof = p.profile.sanitized();
-            out.extend_from_slice(&p.id.0.to_le_bytes());
-            out.push(p.bus as u8);
-            out.push(p.class as u8);
-            out.extend_from_slice(&p.vendor_id.to_le_bytes());
-            out.extend_from_slice(&p.product_id.to_le_bytes());
-            out.push(prof.accel_profile as u8);
-            out.push(u8::from(prof.left_handed));
-            out.extend_from_slice(&prof.sensitivity_pct.to_le_bytes());
-            out.extend_from_slice(&prof.scroll_scale_pct.to_le_bytes());
-        }
+    /// Encodes this configuration directly into caller-owned `out` (`out.clear()` first) with
+    /// zero heap allocations when `out` has capacity for [`Self::encoded_len`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        self.validate_for_encode()?;
+        self.wire_view().encode_into(out);
+        Ok(())
+    }
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+    /// Encodes the policy configuration as a CRC32-authenticated `CRNINP01` binary payload.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.validate_for_encode()?;
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -1185,16 +1202,18 @@ struct DeviceSlot {
 }
 
 impl DeviceSlot {
+    const EMPTY_DEVICE: InputDevice = InputDevice::new(
+        DeviceId(0),
+        InputBus::UsbHid,
+        InputClass::Keyboard,
+        DeviceLabel::new("empty"),
+        0,
+        0,
+    );
+
     const fn empty() -> Self {
         Self {
-            device: InputDevice::new(
-                DeviceId(0),
-                InputBus::UsbHid,
-                InputClass::Keyboard,
-                DeviceLabel::new("empty"),
-                0,
-                0,
-            ),
+            device: Self::EMPTY_DEVICE,
             user_disabled: false,
             held_keys: [0u64; 4],
             key_targets: [FocusTargetId::DESKTOP; 256],
@@ -1353,7 +1372,11 @@ impl DeviceSlot {
 /// touchpad palm rejection, and multi-pointer scaling.
 pub struct InputPolicyEngine {
     slots: [DeviceSlot; MAX_DEVICES],
-    active: [bool; MAX_DEVICES],
+    active_mask: u16,
+    keyboard_mask: u16,
+    active_mouse_mask: u16,
+    touchpad_mask: u16,
+    last_slot: u8,
     saved_profiles: [Option<SavedDeviceProfile>; MAX_SAVED_PROFILES],
     keymap: KeymapPolicy,
     touchpad: TouchpadPolicy,
@@ -1373,14 +1396,18 @@ impl InputPolicyEngine {
     pub const fn new() -> Self {
         Self {
             slots: [DeviceSlot::empty(); MAX_DEVICES],
-            active: [false; MAX_DEVICES],
+            active_mask: 0,
+            keyboard_mask: 0,
+            active_mouse_mask: 0,
+            touchpad_mask: 0,
+            last_slot: MAX_DEVICES as u8,
             saved_profiles: [None; MAX_SAVED_PROFILES],
             keymap: KeymapPolicy {
                 layouts: [LayoutCode::US; MAX_LAYOUTS],
                 layout_len: 1,
                 active_index: 0,
                 window_layouts: [(FocusTargetId::DESKTOP, LayoutCode::US); MAX_WINDOW_LAYOUTS],
-                window_used: [false; MAX_WINDOW_LAYOUTS],
+                window_used_mask: 0,
                 window_next_evict: 0,
                 layout_scope: LayoutScope::Global,
                 caps_lock_mode: CapsLockMode::CapsLock,
@@ -1434,40 +1461,85 @@ impl InputPolicyEngine {
         Ok(engine)
     }
 
-    /// Exports an [`InputPolicyConfig`] snapshot suitable for `CRNINP01` serialization.
-    pub fn export_config(&self) -> InputPolicyConfig {
-        let layouts = self.keymap.layouts().to_vec();
-        let active_code = self.keymap.active_layout_for(FocusTargetId::DESKTOP);
-        let active_index = layouts.iter().position(|&c| c == active_code).unwrap_or(0);
-
-        let mut device_profiles = Vec::new();
+    fn collect_exported_profiles(
+        &self,
+        buf: &mut [SavedDeviceProfile; MAX_SAVED_PROFILES],
+    ) -> usize {
+        let mut count = 0usize;
         for &saved in self.saved_profiles.iter().flatten() {
-            if device_profiles.len() < MAX_SAVED_PROFILES {
-                device_profiles.push(saved);
+            if count < MAX_SAVED_PROFILES {
+                buf[count] = saved;
+                count += 1;
             }
         }
-        for (idx, &is_active) in self.active.iter().enumerate() {
-            if !is_active {
-                continue;
-            }
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let dev = &self.slots[idx].device;
-            if let Some(existing) = device_profiles.iter_mut().find(|p| p.id == dev.id) {
+            if let Some(existing) = buf[..count].iter_mut().find(|p| p.id == dev.id) {
                 existing.profile = dev.pointer_profile;
-            } else if device_profiles.len() < MAX_SAVED_PROFILES
-                && dev.pointer_profile != PointerProfile::default()
+            } else if count < MAX_SAVED_PROFILES && dev.pointer_profile != PointerProfile::default()
             {
-                device_profiles.push(SavedDeviceProfile {
+                buf[count] = SavedDeviceProfile {
                     id: dev.id,
                     bus: dev.bus,
                     class: dev.class,
                     vendor_id: dev.vendor_id,
                     product_id: dev.product_id,
                     profile: dev.pointer_profile,
-                });
+                };
+                count += 1;
             }
         }
+        count
+    }
 
-        InputPolicyConfig {
+    const EMPTY_SAVED_PROFILE: SavedDeviceProfile = SavedDeviceProfile {
+        id: DeviceId(0),
+        bus: InputBus::UsbHid,
+        class: InputClass::Mouse,
+        vendor_id: 0,
+        product_id: 0,
+        profile: PointerProfile {
+            accel_profile: AccelProfile::AdaptiveDesktop,
+            sensitivity_pct: 100,
+            scroll_scale_pct: 100,
+            left_handed: false,
+        },
+    };
+
+    /// Exports an [`InputPolicyConfig`] snapshot directly into caller-owned `out`, reusing `out`'s
+    /// vector capacities without allocating.
+    pub fn export_config_into(&self, out: &mut InputPolicyConfig) {
+        let layouts = self.keymap.layouts();
+        out.layouts.clear();
+        out.layouts.extend_from_slice(layouts);
+        let active_code = self.keymap.active_layout_for(FocusTargetId::DESKTOP);
+        out.active_index = layouts.iter().position(|&c| c == active_code).unwrap_or(0);
+        out.layout_scope = self.keymap.layout_scope;
+        out.caps_lock_mode = self.keymap.caps_lock_mode;
+        out.swap_alt_super = self.keymap.swap_alt_super;
+        out.repeat = self.keymap.repeat;
+        out.touchpad = self.touchpad;
+        out.auto_disable_touchpad_on_mouse = self.auto_disable_touchpad_on_mouse;
+
+        let mut prof_buf = [Self::EMPTY_SAVED_PROFILE; MAX_SAVED_PROFILES];
+        let prof_count = self.collect_exported_profiles(&mut prof_buf);
+        out.device_profiles.clear();
+        out.device_profiles
+            .extend_from_slice(&prof_buf[..prof_count]);
+    }
+
+    /// Exports and serializes `CRNINP01` configuration bytes directly into caller-owned `out`
+    /// (`out.clear()` first) with zero heap allocations when `out` has capacity.
+    pub fn export_config_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let layouts = self.keymap.layouts();
+        let active_code = self.keymap.active_layout_for(FocusTargetId::DESKTOP);
+        let active_index = layouts.iter().position(|&c| c == active_code).unwrap_or(0);
+        let mut prof_buf = [Self::EMPTY_SAVED_PROFILE; MAX_SAVED_PROFILES];
+        let prof_count = self.collect_exported_profiles(&mut prof_buf);
+        ConfigWireView {
             layouts,
             active_index,
             layout_scope: self.keymap.layout_scope,
@@ -1476,8 +1548,27 @@ impl InputPolicyEngine {
             repeat: self.keymap.repeat,
             touchpad: self.touchpad,
             auto_disable_touchpad_on_mouse: self.auto_disable_touchpad_on_mouse,
-            device_profiles,
+            device_profiles: &prof_buf[..prof_count],
         }
+        .encode_into(out);
+        Ok(())
+    }
+
+    /// Exports an [`InputPolicyConfig`] snapshot suitable for `CRNINP01` serialization.
+    pub fn export_config(&self) -> InputPolicyConfig {
+        let mut out = InputPolicyConfig {
+            layouts: Vec::with_capacity(self.keymap.layouts().len()),
+            active_index: 0,
+            layout_scope: self.keymap.layout_scope,
+            caps_lock_mode: self.keymap.caps_lock_mode,
+            swap_alt_super: self.keymap.swap_alt_super,
+            repeat: self.keymap.repeat,
+            touchpad: self.touchpad,
+            auto_disable_touchpad_on_mouse: self.auto_disable_touchpad_on_mouse,
+            device_profiles: Vec::with_capacity(MAX_SAVED_PROFILES),
+        };
+        self.export_config_into(&mut out);
+        out
     }
 
     /// Immutable reference to the keymap policy.
@@ -1534,11 +1625,11 @@ impl InputPolicyEngine {
         if self.find_slot(dev.id).is_some() {
             return Err("device already connected");
         }
-        let free = self
-            .active
-            .iter()
-            .position(|&a| !a)
-            .ok_or("input device registry full")?;
+        let free_mask = !self.active_mask;
+        if free_mask == 0 {
+            return Err("input device registry full");
+        }
+        let free = free_mask.trailing_zeros() as usize;
 
         dev.battery_pct = dev.battery_pct.map(|p| p.min(100));
         dev.pointer_profile = self
@@ -1550,11 +1641,16 @@ impl InputPolicyEngine {
             dev.status = DeviceStatus::Active;
         }
 
-        let mut slot = DeviceSlot::empty();
+        let slot = &mut self.slots[free];
         slot.device = dev;
         slot.user_disabled = user_disabled;
-        self.slots[free] = slot;
-        self.active[free] = true;
+        slot.layout_toggle_down = false;
+        slot.frac_x_milli = 0;
+        slot.frac_y_milli = 0;
+        slot.frac_sv_milli = 0;
+        slot.frac_sh_milli = 0;
+        self.active_mask |= 1u16 << free;
+        self.refresh_slot_masks(free);
 
         let _ = self.reconcile_touchpad_auto_state(emit);
         Ok(())
@@ -1579,8 +1675,18 @@ impl InputPolicyEngine {
     ) -> Result<usize, &'static str> {
         let idx = self.find_slot(id).ok_or("device not connected")?;
         let mut released = self.slots[idx].flush_all_held(emit);
-        self.active[idx] = false;
-        self.slots[idx] = DeviceSlot::empty();
+        self.slots[idx].device = DeviceSlot::EMPTY_DEVICE;
+        self.slots[idx].user_disabled = false;
+        self.slots[idx].layout_toggle_down = false;
+        self.slots[idx].frac_x_milli = 0;
+        self.slots[idx].frac_y_milli = 0;
+        self.slots[idx].frac_sv_milli = 0;
+        self.slots[idx].frac_sh_milli = 0;
+        self.active_mask &= !(1u16 << idx);
+        self.refresh_slot_masks(idx);
+        if usize::from(self.last_slot) == idx {
+            self.last_slot = MAX_DEVICES as u8;
+        }
         released += self.reconcile_touchpad_auto_state(emit);
         Ok(released)
     }
@@ -1607,10 +1713,13 @@ impl InputPolicyEngine {
         let mut released = 0usize;
         if enabled {
             self.slots[idx].device.status = DeviceStatus::Active;
+            self.refresh_slot_masks(idx);
             released += self.reconcile_touchpad_auto_state(emit);
         } else {
             released += self.slots[idx].flush_all_held(emit);
             self.slots[idx].device.status = DeviceStatus::Disabled;
+            self.refresh_slot_masks(idx);
+            released += self.reconcile_touchpad_auto_state(emit);
         }
         Ok(released)
     }
@@ -1654,21 +1763,24 @@ impl InputPolicyEngine {
     }
 
     /// Total count of connected input devices.
+    #[inline]
     pub fn connected_count(&self) -> usize {
-        self.active.iter().filter(|&&a| a).count()
+        self.active_mask.count_ones() as usize
     }
 
     /// Returns total held keys + held buttons summed across all connected devices.
     pub fn total_held_count(&self) -> usize {
         let mut total = 0usize;
-        for (idx, &is_active) in self.active.iter().enumerate() {
-            if !is_active {
-                continue;
-            }
-            for w in self.slots[idx].held_keys {
-                total += w.count_ones() as usize;
-            }
-            total += self.slots[idx].held_buttons.count_ones() as usize;
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &self.slots[idx];
+            total += (slot.held_keys[0].count_ones()
+                + slot.held_keys[1].count_ones()
+                + slot.held_keys[2].count_ones()
+                + slot.held_keys[3].count_ones()
+                + slot.held_buttons.count_ones()) as usize;
         }
         total
     }
@@ -1680,10 +1792,11 @@ impl InputPolicyEngine {
         emit: &mut impl FnMut(SyntheticRelease),
     ) -> usize {
         let mut released = 0usize;
-        for idx in 0..MAX_DEVICES {
-            if self.active[idx] {
-                released += self.slots[idx].flush_for_target(target, emit);
-            }
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            released += self.slots[idx].flush_for_target(target, emit);
         }
         released
     }
@@ -1730,6 +1843,7 @@ impl InputPolicyEngine {
                 active_layout: self.keymap.active_layout_for(cur_target),
             };
         };
+        self.last_slot = idx as u8;
         let slot = &self.slots[idx];
         if slot.device.class != InputClass::Keyboard || slot.device.status != DeviceStatus::Active {
             return ProcessedKeyEvent {
@@ -1817,10 +1931,10 @@ impl InputPolicyEngine {
     /// Processes a raw mouse, touchpad, or VR pointer event (`0` heap allocations on hot path).
     pub fn process_pointer_event(&mut self, ev: RawPointerEvent) -> ProcessedPointerEvent {
         let cur_target = self.active_focus;
-        let shortcut_mod = self.any_shortcut_modifier_held();
         let Some(idx) = self.find_slot(ev.device_id) else {
             return disabled_pointer_out(cur_target, PointerEventStatus::IgnoredDeviceDisabled);
         };
+        self.last_slot = idx as u8;
         let (class, status, prof) = {
             let dev = &self.slots[idx].device;
             (dev.class, dev.status, dev.pointer_profile)
@@ -1841,37 +1955,23 @@ impl InputPolicyEngine {
         };
 
         let is_touchpad = class == InputClass::Touchpad;
-        if is_touchpad && !shortcut_mod {
-            if let Some((x_pct, _y_pct)) = ev.surface_pos_pct {
-                let margin = self.touchpad.edge_palm_margin_pct;
-                if margin > 0 && (x_pct < margin || x_pct > 100 - margin) {
-                    self.palm.edge_suppressed_events += 1;
-                    self.slots[idx].frac_x_milli = 0;
-                    self.slots[idx].frac_y_milli = 0;
-                    if let Some((orig_target, logical_btn)) = released_btn {
-                        return ProcessedPointerEvent {
-                            status: PointerEventStatus::Forwarded,
-                            target: orig_target,
-                            dx: 0,
-                            dy: 0,
-                            scroll_v: 0,
-                            scroll_h: 0,
-                            button: Some((logical_btn, false)),
-                            three_finger_swipe: false,
-                        };
-                    }
-                    return disabled_pointer_out(
-                        cur_target,
-                        PointerEventStatus::SuppressedPalmEdge,
-                    );
-                }
-            }
-            if self.touchpad.dwt_enabled
+        if is_touchpad {
+            let margin = self.touchpad.edge_palm_margin_pct;
+            let in_edge_margin = margin > 0
+                && ev
+                    .surface_pos_pct
+                    .is_some_and(|(x_pct, _)| x_pct < margin || x_pct > 100 - margin);
+            let in_dwt = !in_edge_margin
+                && self.touchpad.dwt_enabled
                 && self
                     .palm
-                    .is_dwt_active(ev.timestamp_ms, self.touchpad.dwt_window_ms)
-            {
-                self.palm.suppressed_events += 1;
+                    .is_dwt_active(ev.timestamp_ms, self.touchpad.dwt_window_ms);
+            if (in_edge_margin || in_dwt) && !self.any_shortcut_modifier_held() {
+                if in_edge_margin {
+                    self.palm.edge_suppressed_events += 1;
+                } else {
+                    self.palm.suppressed_events += 1;
+                }
                 self.slots[idx].frac_x_milli = 0;
                 self.slots[idx].frac_y_milli = 0;
                 if let Some((orig_target, logical_btn)) = released_btn {
@@ -1886,7 +1986,14 @@ impl InputPolicyEngine {
                         three_finger_swipe: false,
                     };
                 }
-                return disabled_pointer_out(cur_target, PointerEventStatus::SuppressedDwt);
+                return disabled_pointer_out(
+                    cur_target,
+                    if in_edge_margin {
+                        PointerEventStatus::SuppressedPalmEdge
+                    } else {
+                        PointerEventStatus::SuppressedDwt
+                    },
+                );
             }
         }
 
@@ -1939,18 +2046,18 @@ impl InputPolicyEngine {
 
     /// Returns `true` when any active keyboard currently holds Ctrl, Alt, Shift, or Super.
     pub fn any_shortcut_modifier_held(&self) -> bool {
-        for (idx, &is_active) in self.active.iter().enumerate() {
-            if !is_active || self.slots[idx].device.class != InputClass::Keyboard {
-                continue;
-            }
-            for usage in hid_usage::LEFT_CTRL..=hid_usage::RIGHT_SUPER {
-                if self.slots[idx].is_key_held(usage) {
-                    return true;
-                }
-            }
-            if self.slots[idx].is_key_held(hid_usage::CAPS_LOCK)
-                && self.slots[idx].physical_to_logical_key[hid_usage::CAPS_LOCK as usize]
-                    == hid_usage::LEFT_CTRL
+        // HID usages 0xE0..=0xE7 sit at held_keys[3] bits 32..=39; CAPS_LOCK (0x39) at word 0 bit 57.
+        const SHORTCUT_MOD_MASK: u64 = 0xFFu64 << 32;
+        const CAPS_LOCK_BIT: u64 = 1u64 << (hid_usage::CAPS_LOCK & 63);
+        let mut kbs = self.keyboard_mask;
+        while kbs != 0 {
+            let idx = kbs.trailing_zeros() as usize;
+            kbs &= kbs - 1;
+            let slot = &self.slots[idx];
+            if (slot.held_keys[3] & SHORTCUT_MOD_MASK) != 0
+                || ((slot.held_keys[0] & CAPS_LOCK_BIT) != 0
+                    && slot.physical_to_logical_key[hid_usage::CAPS_LOCK as usize]
+                        == hid_usage::LEFT_CTRL)
             {
                 return true;
             }
@@ -1958,9 +2065,10 @@ impl InputPolicyEngine {
         false
     }
 
-    /// Serializes a compact status summary JSON (used by `GET /input/policy/status`).
-    pub fn status_json(&self) -> String {
-        let mut out = String::with_capacity(1024);
+    /// Serializes a compact status summary JSON directly into caller-owned `out` (`out.clear()` first)
+    /// without allocating when `out` has sufficient capacity.
+    pub fn status_json_into(&self, out: &mut String) {
+        out.clear();
         let active_layout = self.keymap.active_layout_for(self.active_focus);
         let _ = write!(
             out,
@@ -1987,28 +2095,29 @@ impl InputPolicyEngine {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{}\"", code.as_str());
+            out.push('"');
+            out.push_str(code.as_str());
+            out.push('"');
         }
         out.push_str("],\"devices\":[");
         let mut first = true;
-        for (idx, &is_active) in self.active.iter().enumerate() {
-            if !is_active {
-                continue;
-            }
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             if !first {
                 out.push(',');
             }
             first = false;
             let dev = &self.slots[idx].device;
-            out.push_str("{\"id\":");
             let _ = write!(
                 out,
-                "{},\"bus\":\"{}\",\"class\":\"{}\",\"label\":",
+                "{{\"id\":{},\"bus\":\"{}\",\"class\":\"{}\",\"label\":",
                 dev.id.0,
                 dev.bus.as_str(),
                 dev.class.as_str()
             );
-            push_json_str(&mut out, dev.label.as_str());
+            push_json_str(out, dev.label.as_str());
             let _ = write!(
                 out,
                 ",\"status\":\"{}\",\"accel\":\"{}\",\"sensitivity_pct\":{},\"left_handed\":{}}}",
@@ -2019,31 +2128,74 @@ impl InputPolicyEngine {
             );
         }
         out.push_str("]}\n");
+    }
+
+    /// Serializes a compact status summary JSON (used by `GET /input/policy/status`).
+    pub fn status_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        self.status_json_into(&mut out);
         out
     }
 
-    fn find_slot(&self, id: DeviceId) -> Option<usize> {
-        self.active
-            .iter()
-            .enumerate()
-            .position(|(i, &a)| a && self.slots[i].device.id == id)
+    fn refresh_slot_masks(&mut self, idx: usize) {
+        let bit = 1u16 << idx;
+        if (self.active_mask & bit) == 0 {
+            self.keyboard_mask &= !bit;
+            self.active_mouse_mask &= !bit;
+            self.touchpad_mask &= !bit;
+            return;
+        }
+        let dev = &self.slots[idx].device;
+        if dev.class == InputClass::Keyboard {
+            self.keyboard_mask |= bit;
+        } else {
+            self.keyboard_mask &= !bit;
+        }
+        if dev.class == InputClass::Mouse && dev.status == DeviceStatus::Active {
+            self.active_mouse_mask |= bit;
+        } else {
+            self.active_mouse_mask &= !bit;
+        }
+        if dev.class == InputClass::Touchpad {
+            self.touchpad_mask |= bit;
+        } else {
+            self.touchpad_mask &= !bit;
+        }
     }
 
-    fn has_active_external_mouse(&self) -> bool {
-        self.active.iter().enumerate().any(|(i, &a)| {
-            a && self.slots[i].device.class == InputClass::Mouse
-                && self.slots[i].device.status == DeviceStatus::Active
-        })
+    #[inline]
+    fn find_slot(&self, id: DeviceId) -> Option<usize> {
+        let hint = usize::from(self.last_slot);
+        if hint < MAX_DEVICES
+            && (self.active_mask & (1u16 << hint)) != 0
+            && self.slots[hint].device.id == id
+        {
+            return Some(hint);
+        }
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.slots[idx].device.id == id {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    const fn has_active_external_mouse(&self) -> bool {
+        self.active_mouse_mask != 0
     }
 
     fn reconcile_touchpad_auto_state(&mut self, emit: &mut impl FnMut(SyntheticRelease)) -> usize {
         let should_suppress =
             self.auto_disable_touchpad_on_mouse && self.has_active_external_mouse();
         let mut released = 0usize;
-        for idx in 0..MAX_DEVICES {
-            if !self.active[idx] || self.slots[idx].device.class != InputClass::Touchpad {
-                continue;
-            }
+        let mut tp_mask = self.touchpad_mask;
+        while tp_mask != 0 {
+            let idx = tp_mask.trailing_zeros() as usize;
+            tp_mask &= tp_mask - 1;
             if self.slots[idx].user_disabled {
                 self.slots[idx].device.status = DeviceStatus::Disabled;
                 continue;
@@ -2302,18 +2454,99 @@ fn step_accum(acc: &mut i64, delta_milli: i64) -> i32 {
     whole.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
+struct ConfigWireView<'a> {
+    layouts: &'a [LayoutCode],
+    active_index: usize,
+    layout_scope: LayoutScope,
+    caps_lock_mode: CapsLockMode,
+    swap_alt_super: bool,
+    repeat: KeyRepeatConfig,
+    touchpad: TouchpadPolicy,
+    auto_disable_touchpad_on_mouse: bool,
+    device_profiles: &'a [SavedDeviceProfile],
+}
+
+impl<'a> ConfigWireView<'a> {
+    fn emit_body(&self, mut sink: impl FnMut(&[u8])) {
+        let tp = self.touchpad.sanitized();
+        let rep = self.repeat.sanitized();
+        let mut hdr = [0u8; 18];
+        hdr[0..8].copy_from_slice(&INPUT_POLICY_MAGIC);
+        hdr[8] = INPUT_POLICY_VERSION;
+        hdr[9] = 0;
+        hdr[10] = self.layouts.len() as u8;
+        hdr[11] = self.active_index as u8;
+        hdr[12] = self.layout_scope as u8;
+        hdr[13] = self.caps_lock_mode as u8;
+        hdr[14] = u8::from(self.swap_alt_super);
+        hdr[15..17].copy_from_slice(&rep.delay_ms.to_le_bytes());
+        hdr[17] = rep.rate_hz;
+        sink(&hdr);
+        for code in self.layouts {
+            let mut lbuf = [0u8; 9];
+            lbuf[0] = code.len;
+            lbuf[1..9].copy_from_slice(&code.bytes);
+            sink(&lbuf);
+        }
+        let tp_flags = u8::from(tp.tap_to_click)
+            | (u8::from(tp.natural_scroll) << 1)
+            | (u8::from(tp.two_finger_right_click) << 2)
+            | (u8::from(tp.three_finger_swipe) << 3)
+            | (u8::from(tp.dwt_enabled) << 4)
+            | (u8::from(self.auto_disable_touchpad_on_mouse) << 5);
+        let mut tp_buf = [0u8; 5];
+        tp_buf[0] = tp_flags;
+        tp_buf[1] = tp.edge_palm_margin_pct;
+        tp_buf[2..4].copy_from_slice(&tp.dwt_window_ms.to_le_bytes());
+        tp_buf[4] = self.device_profiles.len() as u8;
+        sink(&tp_buf);
+        for p in self.device_profiles {
+            sink(&InputPolicyConfig::profile_bytes(p));
+        }
+    }
+
+    fn crc32(&self) -> u32 {
+        let mut crc = 0u32;
+        self.emit_body(|chunk| {
+            crc = crc32_ieee_update(crc, chunk);
+        });
+        crc
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        let exact = 27 + self.layouts.len() * 9 + self.device_profiles.len() * PROFILE_ENTRY_BYTES;
+        out.clear();
+        out.reserve(exact);
+        self.emit_body(|chunk| out.extend_from_slice(chunk));
+        let crc = crc32_ieee(out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), exact);
+    }
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
+    let mut start = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let rep = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1f => Some(" "),
+            _ => None,
+        };
+        if let Some(esc) = rep {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str(esc);
+            start = i + 1;
         }
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }

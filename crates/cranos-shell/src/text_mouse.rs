@@ -57,7 +57,7 @@ impl Spot {
     }
 }
 
-/// Way of the pointer between two clicks that still belong together. A finger needs more, a mouse does not.
+// Way of the pointer between two clicks that still belong together. A finger needs more, a mouse does not.
 const CLICK_SLOP: f32 = 5.0;
 
 /// Presses of the mouse on one text.
@@ -65,7 +65,7 @@ const CLICK_SLOP: f32 = 5.0;
 pub struct Presses {
     clicks: u8,
     last: Option<(PointerUptime, Point)>,
-    /// What the press selected, while the button is down.
+    // What the press selected, while the button is down.
     held: Option<SelectionAnchor>,
 }
 
@@ -102,7 +102,7 @@ impl Presses {
     }
 }
 
-/// The word under the pointer. Between words it is a row of one character, for example of spaces.
+// The word under the pointer. Between words it is a row of one character, for example of spaces.
 fn word(text: &str, spot: Spot) -> SelectionAnchor {
     let mut found = SelectionAnchor::at(text, spot.over, SelectionGranularity::Word);
     let under = text[spot.over..].chars().next().filter(|c| *c != '\n');
@@ -128,7 +128,7 @@ pub struct Shown {
 pub struct TextMouse {
     shown: RefCell<Option<Shown>>,
     presses: RefCell<Presses>,
-    /// Cursor from the last press, until the cursor moves on.
+    // Cursor from the last press, until the cursor moves on.
     pressed: Cell<Option<TextEdit>>,
 }
 
@@ -204,20 +204,41 @@ impl TextMouse {
     }
 }
 
+fn floor_char_boundary(text: &str, pos: usize) -> usize {
+    let mut idx = pos.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn min_fitting_start(text: &str, end: usize, fits: &impl Fn(&str) -> bool) -> usize {
+    if end == 0 || fits(&text[..end]) {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = end;
+    while lo < hi {
+        let mid = floor_char_boundary(text, lo + (hi - lo) / 2);
+        if fits(&text[mid..end]) {
+            hi = mid;
+        } else {
+            lo = (mid + text[mid..].chars().next().map_or(1, char::len_utf8)).min(end);
+        }
+    }
+    lo
+}
+
 /// First visible byte of a line that is wider than its field. The cursor stays in view, and the text moves
 /// only when it must. `fits` tells if a part of the text has room.
 pub fn first_visible(text: &str, first: usize, cursor: usize, fits: impl Fn(&str) -> bool) -> usize {
-    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
-    // The smallest start from which the text up to `end` fits.
-    let from = |end: usize| {
-        let before = &starts[..starts.partition_point(|&at| at <= end)];
-        before.get(before.partition_point(|&at| !fits(&text[at..end]))).copied().unwrap_or(end)
-    };
-    // The end of the text leaves no empty room at the right.
-    let most = from(text.len()).min(cursor);
-    let least = from(cursor).min(most);
-    let first = first.clamp(least, most);
-    starts[starts.partition_point(|&at| at <= first) - 1].max(least)
+    if text.is_empty() || fits(text) {
+        return 0;
+    }
+    let cursor = floor_char_boundary(text, cursor);
+    let most = min_fitting_start(text, text.len(), &fits).min(cursor);
+    let least = min_fitting_start(text, cursor, &fits).min(most);
+    floor_char_boundary(text, first.clamp(least, most)).max(least)
 }
 
 /// Scroll place that shows a part of a page from `top` to `bottom`. The page moves only when it must.

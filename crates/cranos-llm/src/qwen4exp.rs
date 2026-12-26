@@ -1,14 +1,14 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::math::{f16_to_f32, f32_exp, f32_sqrt, f64_pow, f64_sin_cos, sigmoid, silu, softplus};
 use crate::model::ParallelRunner;
 use crate::quant::{
-    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, dot_f32_vec,
-    f32_to_f16_slice, matmul_batch_row_range, matvec_row_range, needs_q8_0, needs_q8_k,
+    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, dot_f32_vec, f32_to_f16_slice,
+    matmul_batch_row_range, matvec_row_range, needs_q8_0, needs_q8_k,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -177,9 +177,9 @@ pub struct Qwen4ExpModel<'a> {
 /// Reusable per-slot scratch for parallel CPU MoE expert evaluation (shared with hybrid GPU path).
 pub struct Qwen4MoeScratch {
     pub cur_q: QuantInput,
-    pub gates: Vec<f32>,     // [n_used * ff_exp]
-    pub ups: Vec<f32>,       // [n_used * ff_exp]
-    pub outs: Vec<f32>,      // [n_used * embed_dim]
+    pub gates: Vec<f32>, // [n_used * ff_exp]
+    pub ups: Vec<f32>,   // [n_used * ff_exp]
+    pub outs: Vec<f32>,  // [n_used * embed_dim]
     pub slot_qs: Vec<QuantInput>,
 }
 
@@ -276,33 +276,38 @@ impl Qwen4ExpState {
         } else {
             0
         };
-        let max_pools = if c.idx_kpool > 0 {
-            c.max_seq_len / c.idx_kpool
-        } else {
-            0
-        };
+        let max_pools = c.max_seq_len.checked_div(c.idx_kpool).unwrap_or(0);
+        let has_recr = n_recr_layers > 0;
+        let has_attn = n_attn_layers > 0;
+        let has_idx = has_attn && c.idx_kpool > 1;
+        let has_shexp = c.ff_shexp > 0;
         let max_q_dim = c
             .hc_dim
             .max(c.embed_dim * 2)
-            .max(c.ssm_d_inner)
-            .max(q_dim)
+            .max(if has_recr { c.ssm_d_inner } else { 0 })
+            .max(if has_attn { q_dim } else { 0 })
             .max(c.embed_dim)
             .max(c.ff_shexp);
         Self {
             pos: 0,
-            token_history: Vec::with_capacity(if has_ple { c.max_seq_len.min(64) } else { 0 }),
+            token_history: Vec::with_capacity(if has_ple { c.max_seq_len } else { 0 }),
             conv_states: vec![0.0; n_recr_layers * c.ssm_conv_dim * conv_hist],
-            ssm_states: vec![
-                0.0;
-                n_recr_layers * c.ssm_n_v_heads * c.ssm_d_state * c.ssm_d_state
-            ],
+            ssm_states: vec![0.0; n_recr_layers * c.ssm_n_v_heads * c.ssm_d_state * c.ssm_d_state],
             ple_hist: vec![0.0; ple_hist_len * c.hc_dim],
             ple_hist_pos: 0,
             ple_hist_len,
             k_cache: vec![0u16; n_attn_layers * c.max_seq_len * kv_dim],
             v_cache: vec![0u16; n_attn_layers * c.max_seq_len * kv_dim],
-            idx_pool_acc: vec![0.0; n_attn_layers * c.idx_head_dim],
-            idx_pooled_k: vec![0u16; n_attn_layers * max_pools * c.idx_head_dim],
+            idx_pool_acc: if has_idx {
+                vec![0.0; n_attn_layers * c.idx_head_dim]
+            } else {
+                Vec::new()
+            },
+            idx_pooled_k: if has_idx && max_pools > 0 {
+                vec![0u16; n_attn_layers * max_pools * c.idx_head_dim]
+            } else {
+                Vec::new()
+            },
             max_pools,
             res_hc: vec![0.0; c.hc_dim],
             hc_xn: vec![0.0; c.hc_dim],
@@ -310,32 +315,128 @@ impl Qwen4ExpState {
             hc_gate: vec![0.0; c.hc_dim],
             cur: vec![0.0; c.embed_dim],
             block_out: vec![0.0; c.embed_dim],
-            ple_emb: vec![0.0; c.embed_dim],
-            ple_key: vec![0.0; c.hc_dim],
-            ple_val: vec![0.0; c.embed_dim],
-            ple_gated: vec![0.0; c.hc_dim],
-            ple_normed: vec![0.0; c.hc_dim],
-            ple_qnorm: vec![0.0; c.embed_dim],
-            qkv_buf: vec![0.0; c.ssm_conv_dim + c.ssm_d_inner],
-            z_buf: vec![0.0; c.ssm_d_inner],
-            ba_buf: vec![0.0; c.ssm_n_v_heads * 2],
-            conv_out: vec![0.0; c.ssm_conv_dim],
-            ssm_out: vec![0.0; c.ssm_d_inner],
-            q_full: vec![0.0; q_dim * 2],
-            q_buf: vec![0.0; q_dim],
-            k_buf: vec![0.0; kv_dim],
-            v_buf: vec![0.0; kv_dim],
-            attn_gate: vec![0.0; q_dim],
-            attn_out: vec![0.0; q_dim],
-            scores: vec![0.0; c.n_heads * c.max_seq_len],
-            idx_k_raw: vec![0.0; c.idx_head_dim],
-            idx_q: vec![0.0; c.idx_n_heads * c.idx_head_dim],
-            idx_scores: Vec::with_capacity(max_pools),
-            idx_sel_toks: Vec::with_capacity(c.idx_top_k + c.idx_kpool),
+            ple_emb: if has_ple {
+                vec![0.0; c.embed_dim]
+            } else {
+                Vec::new()
+            },
+            ple_key: if has_ple {
+                vec![0.0; c.hc_dim]
+            } else {
+                Vec::new()
+            },
+            ple_val: if has_ple {
+                vec![0.0; c.embed_dim]
+            } else {
+                Vec::new()
+            },
+            ple_gated: if has_ple {
+                vec![0.0; c.hc_dim]
+            } else {
+                Vec::new()
+            },
+            ple_normed: if has_ple {
+                vec![0.0; c.hc_dim]
+            } else {
+                Vec::new()
+            },
+            ple_qnorm: if has_ple {
+                vec![0.0; c.embed_dim]
+            } else {
+                Vec::new()
+            },
+            qkv_buf: if has_recr {
+                vec![0.0; c.ssm_conv_dim + c.ssm_d_inner]
+            } else {
+                Vec::new()
+            },
+            z_buf: if has_recr {
+                vec![0.0; c.ssm_d_inner]
+            } else {
+                Vec::new()
+            },
+            ba_buf: if has_recr {
+                vec![0.0; c.ssm_n_v_heads * 2]
+            } else {
+                Vec::new()
+            },
+            conv_out: if has_recr {
+                vec![0.0; c.ssm_conv_dim]
+            } else {
+                Vec::new()
+            },
+            ssm_out: if has_recr {
+                vec![0.0; c.ssm_d_inner]
+            } else {
+                Vec::new()
+            },
+            q_full: if has_attn {
+                vec![0.0; q_dim * 2]
+            } else {
+                Vec::new()
+            },
+            q_buf: if has_attn {
+                vec![0.0; q_dim]
+            } else {
+                Vec::new()
+            },
+            k_buf: if has_attn {
+                vec![0.0; kv_dim]
+            } else {
+                Vec::new()
+            },
+            v_buf: if has_attn {
+                vec![0.0; kv_dim]
+            } else {
+                Vec::new()
+            },
+            attn_gate: if has_attn {
+                vec![0.0; q_dim]
+            } else {
+                Vec::new()
+            },
+            attn_out: if has_attn {
+                vec![0.0; q_dim]
+            } else {
+                Vec::new()
+            },
+            scores: if has_attn {
+                vec![0.0; c.n_heads * c.max_seq_len]
+            } else {
+                Vec::new()
+            },
+            idx_k_raw: if has_idx {
+                vec![0.0; c.idx_head_dim]
+            } else {
+                Vec::new()
+            },
+            idx_q: if has_idx && max_pools > 0 {
+                vec![0.0; c.idx_n_heads * c.idx_head_dim]
+            } else {
+                Vec::new()
+            },
+            idx_scores: Vec::with_capacity(if has_idx { max_pools } else { 0 }),
+            idx_sel_toks: Vec::with_capacity(if has_idx && max_pools > 0 {
+                c.idx_top_k + c.idx_kpool
+            } else {
+                0
+            }),
             router_logits: vec![0.0; c.n_experts],
-            shexp_gate: vec![0.0; c.ff_shexp],
-            shexp_up: vec![0.0; c.ff_shexp],
-            shexp_out: vec![0.0; c.embed_dim],
+            shexp_gate: if has_shexp {
+                vec![0.0; c.ff_shexp]
+            } else {
+                Vec::new()
+            },
+            shexp_up: if has_shexp {
+                vec![0.0; c.ff_shexp]
+            } else {
+                Vec::new()
+            },
+            shexp_out: if has_shexp {
+                vec![0.0; c.embed_dim]
+            } else {
+                Vec::new()
+            },
             quant_in: QuantInput::with_max_dim(max_q_dim),
             moe_scratch: Qwen4MoeScratch::new(c.embed_dim, c.ff_exp, c.n_experts_used),
         }
@@ -364,8 +465,15 @@ impl Qwen4ExpState {
     }
 }
 
+fn blk_key<'b>(buf: &'b mut String, il: usize, suffix: &str) -> &'b str {
+    buf.clear();
+    let _ = write!(buf, "blk.{il}.{suffix}");
+    buf
+}
+
 fn load_layer<'a>(
     gguf: &GgufFile<'a>,
+    key_buf: &mut String,
     il: usize,
     is_recr_layer: bool,
     has_ple: bool,
@@ -374,8 +482,12 @@ fn load_layer<'a>(
     compress_ratio: usize,
 ) -> Result<(Qwen4Layer<'a>, u64), &'static str> {
     let mut layer_bytes = 0u64;
-    let hc_attn = load_hc(gguf, &format!("blk.{il}.hc_attn"), true)?;
-    let hc_ffn = load_hc(gguf, &format!("blk.{il}.hc_ffn"), true)?;
+    let mut hc_prefix = String::with_capacity(32);
+    let _ = write!(&mut hc_prefix, "blk.{il}.hc_attn");
+    let hc_attn = load_hc(gguf, key_buf, &hc_prefix, true)?;
+    hc_prefix.clear();
+    let _ = write!(&mut hc_prefix, "blk.{il}.hc_ffn");
+    let hc_ffn = load_hc(gguf, key_buf, &hc_prefix, true)?;
     for hc in [&hc_attn, &hc_ffn] {
         layer_bytes += hc.up.data.len() as u64
             + hc.down_inject.map_or(0, |m| m.data.len() as u64)
@@ -384,16 +496,16 @@ fn load_layer<'a>(
     }
 
     let ple = if has_ple {
-        let key = load_mat(gguf, &format!("blk.{il}.ple_key.weight"))?;
-        let value = load_mat(gguf, &format!("blk.{il}.ple_value.weight"))?;
+        let key = load_mat(gguf, blk_key(key_buf, il, "ple_key.weight"))?;
+        let value = load_mat(gguf, blk_key(key_buf, il, "ple_value.weight"))?;
         layer_bytes += (key.data.len() + value.data.len()) as u64;
         Some(Qwen4PleWeights {
             key,
             value,
-            norm_key: load_f32_all(gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
-            norm_query: load_f32_all(gguf, &format!("blk.{il}.ple_norm_query.weight"))?,
-            norm_conv: load_f32_all(gguf, &format!("blk.{il}.ple_norm_conv.weight"))?,
-            conv1d: load_f32_all(gguf, &format!("blk.{il}.ple_conv1d.weight"))?,
+            norm_key: load_f32_all(gguf, blk_key(key_buf, il, "ple_norm_key.weight"))?,
+            norm_query: load_f32_all(gguf, blk_key(key_buf, il, "ple_norm_query.weight"))?,
+            norm_conv: load_f32_all(gguf, blk_key(key_buf, il, "ple_norm_conv.weight"))?,
+            conv1d: load_f32_all(gguf, blk_key(key_buf, il, "ple_conv1d.weight"))?,
         })
     } else {
         None
@@ -401,30 +513,30 @@ fn load_layer<'a>(
 
     let mixer = if is_recr_layer {
         let (qkv_gate, qkv, gate) =
-            if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.attn_qkv_gate.weight")) {
+            if let Some(m) = load_opt_mat(gguf, blk_key(key_buf, il, "attn_qkv_gate.weight")) {
                 (Some(m), None, None)
             } else {
                 (
                     None,
-                    Some(load_mat(gguf, &format!("blk.{il}.attn_qkv.weight"))?),
-                    Some(load_mat(gguf, &format!("blk.{il}.attn_gate.weight"))?),
+                    Some(load_mat(gguf, blk_key(key_buf, il, "attn_qkv.weight"))?),
+                    Some(load_mat(gguf, blk_key(key_buf, il, "attn_gate.weight"))?),
                 )
             };
         let (beta_alpha, beta, alpha) =
-            if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.ssm_beta_alpha.weight")) {
+            if let Some(m) = load_opt_mat(gguf, blk_key(key_buf, il, "ssm_beta_alpha.weight")) {
                 (Some(m), None, None)
             } else {
                 (
                     None,
-                    Some(load_mat(gguf, &format!("blk.{il}.ssm_beta.weight"))?),
-                    Some(load_mat(gguf, &format!("blk.{il}.ssm_alpha.weight"))?),
+                    Some(load_mat(gguf, blk_key(key_buf, il, "ssm_beta.weight"))?),
+                    Some(load_mat(gguf, blk_key(key_buf, il, "ssm_alpha.weight"))?),
                 )
             };
-        let conv1d = load_f32_all(gguf, &format!("blk.{il}.ssm_conv1d.weight"))?;
-        let dt_bias = load_f32_all(gguf, &format!("blk.{il}.ssm_dt.bias"))?;
-        let ssm_a = load_f32_all(gguf, &format!("blk.{il}.ssm_a"))?;
-        let ssm_norm = load_f32_all(gguf, &format!("blk.{il}.ssm_norm.weight"))?;
-        let ssm_out = load_mat(gguf, &format!("blk.{il}.ssm_out.weight"))?;
+        let conv1d = load_f32_all(gguf, blk_key(key_buf, il, "ssm_conv1d.weight"))?;
+        let dt_bias = load_f32_all(gguf, blk_key(key_buf, il, "ssm_dt.bias"))?;
+        let ssm_a = load_f32_all(gguf, blk_key(key_buf, il, "ssm_a"))?;
+        let ssm_norm = load_f32_all(gguf, blk_key(key_buf, il, "ssm_norm.weight"))?;
+        let ssm_out = load_mat(gguf, blk_key(key_buf, il, "ssm_out.weight"))?;
         layer_bytes += qkv_gate.map_or(0, |m| m.data.len() as u64)
             + qkv.map_or(0, |m| m.data.len() as u64)
             + gate.map_or(0, |m| m.data.len() as u64)
@@ -446,21 +558,21 @@ fn load_layer<'a>(
             ssm_out,
         })
     } else {
-        let wq = load_mat(gguf, &format!("blk.{il}.attn_q.weight"))?;
-        let wk = load_mat(gguf, &format!("blk.{il}.attn_k.weight"))?;
-        let wv = load_mat(gguf, &format!("blk.{il}.attn_v.weight"))?;
-        let wo = load_mat(gguf, &format!("blk.{il}.attn_output.weight"))?;
-        let q_norm = load_f32_all(gguf, &format!("blk.{il}.attn_q_norm.weight"))?;
-        let k_norm = load_f32_all(gguf, &format!("blk.{il}.attn_k_norm.weight"))?;
-        let idx_q_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.q_proj.weight"));
-        let idx_k_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.k_proj.weight"));
+        let wq = load_mat(gguf, blk_key(key_buf, il, "attn_q.weight"))?;
+        let wk = load_mat(gguf, blk_key(key_buf, il, "attn_k.weight"))?;
+        let wv = load_mat(gguf, blk_key(key_buf, il, "attn_v.weight"))?;
+        let wo = load_mat(gguf, blk_key(key_buf, il, "attn_output.weight"))?;
+        let q_norm = load_f32_all(gguf, blk_key(key_buf, il, "attn_q_norm.weight"))?;
+        let k_norm = load_f32_all(gguf, blk_key(key_buf, il, "attn_k_norm.weight"))?;
+        let idx_q_proj = load_opt_mat(gguf, blk_key(key_buf, il, "indexer.q_proj.weight"));
+        let idx_k_proj = load_opt_mat(gguf, blk_key(key_buf, il, "indexer.k_proj.weight"));
         let idx_q_norm = if idx_q_proj.is_some() {
-            load_f32_all(gguf, &format!("blk.{il}.indexer.q_norm.weight"))?
+            load_f32_all(gguf, blk_key(key_buf, il, "indexer.q_norm.weight"))?
         } else {
             Vec::new()
         };
         let idx_k_norm = if idx_k_proj.is_some() {
-            load_f32_all(gguf, &format!("blk.{il}.indexer.k_norm.weight"))?
+            load_f32_all(gguf, blk_key(key_buf, il, "indexer.k_norm.weight"))?
         } else {
             Vec::new()
         };
@@ -482,15 +594,18 @@ fn load_layer<'a>(
         })
     };
 
-    let ffn_gate_inp = load_mat(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?;
-    let ffn_gate_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_gate_exps.weight"))?;
-    let ffn_up_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_up_exps.weight"))?;
-    let ffn_down_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_down_exps.weight"))?;
-    let ffn_gate_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_gate_shexp.weight"));
-    let ffn_up_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_up_shexp.weight"));
-    let ffn_down_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_down_shexp.weight"));
+    let ffn_gate_inp = load_mat(gguf, blk_key(key_buf, il, "ffn_gate_inp.weight"))?;
+    let ffn_gate_exps = load_exp3d(gguf, blk_key(key_buf, il, "ffn_gate_exps.weight"))?;
+    let ffn_up_exps = load_exp3d(gguf, blk_key(key_buf, il, "ffn_up_exps.weight"))?;
+    let ffn_down_exps = load_exp3d(gguf, blk_key(key_buf, il, "ffn_down_exps.weight"))?;
+    let ffn_gate_shexp = load_opt_mat(gguf, blk_key(key_buf, il, "ffn_gate_shexp.weight"));
+    let ffn_up_shexp = load_opt_mat(gguf, blk_key(key_buf, il, "ffn_up_shexp.weight"));
+    let ffn_down_shexp = load_opt_mat(gguf, blk_key(key_buf, il, "ffn_down_shexp.weight"));
     let ffn_gate_inp_shexp = if ffn_gate_shexp.is_some() {
-        Some(load_f32_all(gguf, &format!("blk.{il}.ffn_gate_inp_shexp.weight"))?)
+        Some(load_f32_all(
+            gguf,
+            blk_key(key_buf, il, "ffn_gate_inp_shexp.weight"),
+        )?)
     } else {
         None
     };
@@ -548,7 +663,9 @@ fn load_opt_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Option<Qwen4Mat<'a>> {
 }
 
 fn load_exp3d<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<Qwen4Exp3d<'a>, &'static str> {
-    let (info, data) = gguf.tensor_bytes(name).ok_or("missing qwen4exp 3D expert")?;
+    let (info, data) = gguf
+        .tensor_bytes(name)
+        .ok_or("missing qwen4exp 3D expert")?;
     if info.n_dims < 3 {
         return Err("expected 3D expert tensor");
     }
@@ -567,30 +684,39 @@ fn load_exp3d<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<Qwen4Exp3d<'a>, &'s
 }
 
 fn load_f32_all(gguf: &GgufFile<'_>, name: &str) -> Result<Vec<f32>, &'static str> {
-    let (info, data) = gguf.tensor_bytes(name).ok_or("missing qwen4exp f32 tensor")?;
+    let (info, data) = gguf
+        .tensor_bytes(name)
+        .ok_or("missing qwen4exp f32 tensor")?;
     let total = info.dims[0] * info.dims[1] * info.dims[2] * info.dims[3];
     let mut out = vec![0.0f32; total];
     dequantize_row(info.ty, data, &mut out);
     Ok(out)
 }
 
+fn prefix_key<'b>(buf: &'b mut String, prefix: &str, suffix: &str) -> &'b str {
+    buf.clear();
+    let _ = write!(buf, "{prefix}{suffix}");
+    buf
+}
+
 fn load_hc<'a>(
     gguf: &GgufFile<'a>,
+    key_buf: &mut String,
     prefix: &str,
     need_inject: bool,
 ) -> Result<Qwen4HcWeights<'a>, &'static str> {
-    let norm = load_f32_all(gguf, &format!("{prefix}_norm.weight"))?;
-    let up = load_mat(gguf, &format!("{prefix}_up.weight"))?;
+    let norm = load_f32_all(gguf, prefix_key(key_buf, prefix, "_norm.weight"))?;
+    let up = load_mat(gguf, prefix_key(key_buf, prefix, "_up.weight"))?;
     let (down_inject, down, inject) = if need_inject {
-        if let Some(m) = load_opt_mat(gguf, &format!("{prefix}_down_inject.weight")) {
+        if let Some(m) = load_opt_mat(gguf, prefix_key(key_buf, prefix, "_down_inject.weight")) {
             (Some(m), None, None)
         } else {
-            let d = load_mat(gguf, &format!("{prefix}_down.weight"))?;
-            let inj = load_mat(gguf, &format!("{prefix}_inject.weight"))?;
+            let d = load_mat(gguf, prefix_key(key_buf, prefix, "_down.weight"))?;
+            let inj = load_mat(gguf, prefix_key(key_buf, prefix, "_inject.weight"))?;
             (None, Some(d), Some(inj))
         }
     } else {
-        let d = load_mat(gguf, &format!("{prefix}_down.weight"))?;
+        let d = load_mat(gguf, prefix_key(key_buf, prefix, "_down.weight"))?;
         (None, Some(d), None)
     };
     Ok(Qwen4HcWeights {
@@ -620,11 +746,6 @@ fn prepare_quant_caps(x: &[f32], q: &mut QuantInput, types: &[GgmlType], caps: S
     if want_q8_k {
         q.prepare_q8_k_fast(x, caps);
     }
-}
-
-#[inline]
-fn prepare_quant(x: &[f32], q: &mut QuantInput, types: &[GgmlType]) {
-    prepare_quant_caps(x, q, types, SimdCaps::default());
 }
 
 #[inline]
@@ -698,9 +819,8 @@ fn matvec_par(
         let s = (wid * chunk).min(rows);
         let e = (s + chunk).min(rows);
         if s < e {
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut((out_addr as *mut f32).add(s), e - s)
-            };
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((out_addr as *mut f32).add(s), e - s) };
             matvec_row_range(w.ty, w.data, cols, s, e, x, q, dst, caps);
         }
     });
@@ -713,71 +833,161 @@ impl<'a> Qwen4ExpModel<'a> {
         name: String,
         max_seq_len: usize,
     ) -> Result<Self, &'static str> {
-        let get_u = |s: &str| gguf.get_u64(&format!("{arch}.{s}"));
-        let get_f = |s: &str| gguf.get_f32(&format!("{arch}.{s}"));
+        let mut key_buf = String::with_capacity(64);
+        let arch_k = |buf: &mut String, s: &str| {
+            buf.clear();
+            let _ = write!(buf, "{arch}.{s}");
+        };
 
-        let block_count = get_u("block_count").ok_or("missing qwen4exp block_count")? as usize;
-        let nextn = get_u("nextn_predict_layers").unwrap_or(0) as usize;
+        let block_count = {
+            arch_k(&mut key_buf, "block_count");
+            gguf.get_u64(&key_buf)
+                .ok_or("missing qwen4exp block_count")? as usize
+        };
+        let nextn = {
+            arch_k(&mut key_buf, "nextn_predict_layers");
+            gguf.get_u64(&key_buf).unwrap_or(0) as usize
+        };
         let n_layers = block_count.saturating_sub(nextn);
         if n_layers == 0 {
             return Err("qwen4exp n_layers is zero");
         }
-        let embed_dim = get_u("embedding_length").ok_or("missing embedding_length")? as usize;
-        let hc_count = get_u("hyper_connection.count").unwrap_or(4) as usize;
-        let hc_low_rank = get_u("hyper_connection.low_rank").unwrap_or(256) as usize;
+        let embed_dim = {
+            arch_k(&mut key_buf, "embedding_length");
+            gguf.get_u64(&key_buf).ok_or("missing embedding_length")? as usize
+        };
+        let hc_count = {
+            arch_k(&mut key_buf, "hyper_connection.count");
+            gguf.get_u64(&key_buf).unwrap_or(4) as usize
+        };
+        let hc_low_rank = {
+            arch_k(&mut key_buf, "hyper_connection.low_rank");
+            gguf.get_u64(&key_buf).unwrap_or(256) as usize
+        };
         let hc_dim = hc_count * embed_dim;
-        let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
-        let rope_dim = get_u("rope.dimension_count").unwrap_or(64) as usize;
-        let rope_freq_base = get_f("rope.freq_base").unwrap_or(10_000_000.0);
-        let n_heads = get_u("attention.head_count").ok_or("missing head_count")? as usize;
-        let n_kv_heads = get_u("attention.head_count_kv").unwrap_or(2) as usize;
-        let head_dim = get_u("attention.key_length").unwrap_or(256) as usize;
-        let ctx_len = get_u("context_length")
-            .map(|v| (v as usize).min(max_seq_len))
-            .unwrap_or(max_seq_len);
+        let rms_norm_eps = {
+            arch_k(&mut key_buf, "attention.layer_norm_rms_epsilon");
+            gguf.get_f32(&key_buf).unwrap_or(1e-6)
+        };
+        let rope_dim = {
+            arch_k(&mut key_buf, "rope.dimension_count");
+            gguf.get_u64(&key_buf).unwrap_or(64) as usize
+        };
+        let rope_freq_base = {
+            arch_k(&mut key_buf, "rope.freq_base");
+            gguf.get_f32(&key_buf).unwrap_or(10_000_000.0)
+        };
+        let n_heads = {
+            arch_k(&mut key_buf, "attention.head_count");
+            gguf.get_u64(&key_buf).ok_or("missing head_count")? as usize
+        };
+        let n_kv_heads = {
+            arch_k(&mut key_buf, "attention.head_count_kv");
+            gguf.get_u64(&key_buf).unwrap_or(2) as usize
+        };
+        let head_dim = {
+            arch_k(&mut key_buf, "attention.key_length");
+            gguf.get_u64(&key_buf).unwrap_or(256) as usize
+        };
+        let ctx_len = {
+            arch_k(&mut key_buf, "context_length");
+            gguf.get_u64(&key_buf)
+                .map(|v| (v as usize).min(max_seq_len))
+                .unwrap_or(max_seq_len)
+        };
 
-        let idx_n_heads = get_u("attention.indexer.head_count").unwrap_or(4) as usize;
-        let idx_head_dim = get_u("attention.indexer.key_length").unwrap_or(128) as usize;
-        let idx_top_k = get_u("attention.indexer.top_k").unwrap_or(2048) as usize;
-        let compress_ratios = gguf
-            .get_u32_or_array(&format!("{arch}.attention.compress_ratios"), block_count)
-            .unwrap_or_else(|| vec![0u32; block_count]);
+        let idx_n_heads = {
+            arch_k(&mut key_buf, "attention.indexer.head_count");
+            gguf.get_u64(&key_buf).unwrap_or(4) as usize
+        };
+        let idx_head_dim = {
+            arch_k(&mut key_buf, "attention.indexer.key_length");
+            gguf.get_u64(&key_buf).unwrap_or(128) as usize
+        };
+        let idx_top_k = {
+            arch_k(&mut key_buf, "attention.indexer.top_k");
+            gguf.get_u64(&key_buf).unwrap_or(2048) as usize
+        };
+        let compress_ratios = {
+            arch_k(&mut key_buf, "attention.compress_ratios");
+            gguf.get_u32_or_array(&key_buf, block_count)
+        };
         let idx_kpool = compress_ratios
-            .iter()
-            .take(n_layers)
-            .copied()
-            .find(|&r| r > 0)
+            .as_ref()
+            .and_then(|v| v.iter().take(n_layers).copied().find(|&r| r > 0))
             .unwrap_or(0) as usize;
 
-        let ssm_d_conv = get_u("ssm.conv_kernel").unwrap_or(4) as usize;
-        let ssm_d_state = get_u("ssm.state_size").unwrap_or(128) as usize;
-        let ssm_n_k_heads = get_u("ssm.group_count").unwrap_or(16) as usize;
-        let ssm_n_v_heads = get_u("ssm.time_step_rank").unwrap_or(32) as usize;
-        let ssm_d_inner = get_u("ssm.inner_size").unwrap_or((ssm_n_v_heads * ssm_d_state) as u64) as usize;
+        let ssm_d_conv = {
+            arch_k(&mut key_buf, "ssm.conv_kernel");
+            gguf.get_u64(&key_buf).unwrap_or(4) as usize
+        };
+        let ssm_d_state = {
+            arch_k(&mut key_buf, "ssm.state_size");
+            gguf.get_u64(&key_buf).unwrap_or(128) as usize
+        };
+        let ssm_n_k_heads = {
+            arch_k(&mut key_buf, "ssm.group_count");
+            gguf.get_u64(&key_buf).unwrap_or(16) as usize
+        };
+        let ssm_n_v_heads = {
+            arch_k(&mut key_buf, "ssm.time_step_rank");
+            gguf.get_u64(&key_buf).unwrap_or(32) as usize
+        };
+        let ssm_d_inner = {
+            arch_k(&mut key_buf, "ssm.inner_size");
+            gguf.get_u64(&key_buf)
+                .unwrap_or((ssm_n_v_heads * ssm_d_state) as u64) as usize
+        };
         let ssm_conv_dim = 2 * ssm_n_k_heads * ssm_d_state + ssm_n_v_heads * ssm_d_state;
 
-        let n_experts = get_u("expert_count").ok_or("missing expert_count")? as usize;
-        let n_experts_used = get_u("expert_used_count").unwrap_or(8) as usize;
-        let ff_exp = gguf
-            .get_u32_or_array(&format!("{arch}.expert_feed_forward_length"), block_count)
-            .and_then(|v| v.first().copied())
-            .unwrap_or(512) as usize;
-        let ff_shexp = get_u("expert_shared_feed_forward_length").unwrap_or(512) as usize;
-        let expert_weights_scale = get_f("expert_weights_scale").unwrap_or(0.0);
+        let n_experts = {
+            arch_k(&mut key_buf, "expert_count");
+            gguf.get_u64(&key_buf).ok_or("missing expert_count")? as usize
+        };
+        let n_experts_used = {
+            arch_k(&mut key_buf, "expert_used_count");
+            gguf.get_u64(&key_buf).unwrap_or(8) as usize
+        };
+        let ff_exp = {
+            arch_k(&mut key_buf, "expert_feed_forward_length");
+            gguf.get_u32_or_array(&key_buf, block_count)
+                .and_then(|v| v.first().copied())
+                .unwrap_or(512) as usize
+        };
+        let ff_shexp = {
+            arch_k(&mut key_buf, "expert_shared_feed_forward_length");
+            gguf.get_u64(&key_buf).unwrap_or(512) as usize
+        };
+        let expert_weights_scale = {
+            arch_k(&mut key_buf, "expert_weights_scale");
+            gguf.get_f32(&key_buf).unwrap_or(0.0)
+        };
 
-        let full_attn_interval = get_u("full_attention_interval").unwrap_or(4).max(1) as usize;
-        let is_recr: Vec<bool> =
-            if let Some(arr) = gguf.get_bool_array(&format!("{arch}.attention.recurrent_layers")) {
+        let full_attn_interval = {
+            arch_k(&mut key_buf, "full_attention_interval");
+            gguf.get_u64(&key_buf).unwrap_or(4).max(1) as usize
+        };
+        let is_recr: Vec<bool> = {
+            arch_k(&mut key_buf, "attention.recurrent_layers");
+            if let Some(arr) = gguf.get_bool_array(&key_buf) {
                 (0..n_layers)
-                    .map(|i| arr.get(i).copied().unwrap_or((i + 1) % full_attn_interval != 0))
+                    .map(|i| {
+                        arr.get(i)
+                            .copied()
+                            .unwrap_or((i + 1) % full_attn_interval != 0)
+                    })
                     .collect()
             } else {
                 (0..n_layers)
                     .map(|i| (i + 1) % full_attn_interval != 0)
                     .collect()
-            };
+            }
+        };
 
-        let ple_layers_arr = gguf.get_u32_or_array(&format!("{arch}.ple.layers"), 1);
+        let ple_layers_arr = {
+            arch_k(&mut key_buf, "ple.layers");
+            gguf.get_u32_or_array(&key_buf, 1)
+        };
         let ple_layer = ple_layers_arr
             .as_ref()
             .and_then(|v| v.first().copied())
@@ -794,23 +1004,47 @@ impl<'a> Qwen4ExpModel<'a> {
             ple_head_offsets,
             ple_head_vocab_sizes,
         ) = if ple_layer.is_some() {
-            let ng = get_u("ple.ngram_size").unwrap_or(3) as usize;
-            let hpg = get_u("ple.heads_per_ngram").unwrap_or(8) as usize;
+            let ng = {
+                arch_k(&mut key_buf, "ple.ngram_size");
+                gguf.get_u64(&key_buf).unwrap_or(3) as usize
+            };
+            let hpg = {
+                arch_k(&mut key_buf, "ple.heads_per_ngram");
+                gguf.get_u64(&key_buf).unwrap_or(8) as usize
+            };
             let nh = ng.saturating_sub(1) * hpg;
-            let hd = get_u("embedding_length_per_layer_input")
-                .or_else(|| get_u("embedding_length_per_layer"))
-                .unwrap_or(128) as usize;
-            let ck = get_u("ple.conv_kernel").unwrap_or(4) as usize;
-            let eos = get_u("ple.eos_token_id").unwrap_or(248044) as u32;
-            let mult = gguf
-                .get_u64_array(&format!("{arch}.ple.layer_multipliers"))
-                .ok_or("missing ple.layer_multipliers")?;
-            let offs = gguf
-                .get_u64_array(&format!("{arch}.ple.head_offsets"))
-                .ok_or("missing ple.head_offsets")?;
-            let vsz = gguf
-                .get_u64_array(&format!("{arch}.ple.head_vocab_sizes"))
-                .ok_or("missing ple.head_vocab_sizes")?;
+            let hd = {
+                arch_k(&mut key_buf, "embedding_length_per_layer_input");
+                gguf.get_u64(&key_buf)
+                    .or_else(|| {
+                        arch_k(&mut key_buf, "embedding_length_per_layer");
+                        gguf.get_u64(&key_buf)
+                    })
+                    .unwrap_or(128) as usize
+            };
+            let ck = {
+                arch_k(&mut key_buf, "ple.conv_kernel");
+                gguf.get_u64(&key_buf).unwrap_or(4) as usize
+            };
+            let eos = {
+                arch_k(&mut key_buf, "ple.eos_token_id");
+                gguf.get_u64(&key_buf).unwrap_or(248044) as u32
+            };
+            let mult = {
+                arch_k(&mut key_buf, "ple.layer_multipliers");
+                gguf.get_u64_array(&key_buf)
+                    .ok_or("missing ple.layer_multipliers")?
+            };
+            let offs = {
+                arch_k(&mut key_buf, "ple.head_offsets");
+                gguf.get_u64_array(&key_buf)
+                    .ok_or("missing ple.head_offsets")?
+            };
+            let vsz = {
+                arch_k(&mut key_buf, "ple.head_vocab_sizes");
+                gguf.get_u64_array(&key_buf)
+                    .ok_or("missing ple.head_vocab_sizes")?
+            };
             if mult.len() < ng || offs.len() < nh || vsz.len() < nh {
                 return Err("short ple metadata array");
             }
@@ -823,22 +1057,21 @@ impl<'a> Qwen4ExpModel<'a> {
         let vocab_size = token_embd.rows;
         let tied_out = gguf.tensor_bytes("output.weight").is_none();
         let output = load_opt_mat(gguf, "output.weight").unwrap_or(token_embd);
-        let output_hc = load_hc(gguf, "output_hc", false)?;
+        let output_hc = load_hc(gguf, &mut key_buf, "output_hc", false)?;
 
         let per_layer_embd = if ple_layer.is_some() {
             Some(load_mat(gguf, "per_layer_token_embd.weight")?)
         } else {
             None
         };
-        let per_layer_embd_scale = if let Some((info, data)) =
-            gguf.tensor_bytes("per_layer_token_embd.scale")
-        {
-            let mut s = [1.0f32; 1];
-            dequantize_row(info.ty, data, &mut s);
-            s[0]
-        } else {
-            1.0f32
-        };
+        let per_layer_embd_scale =
+            if let Some((info, data)) = gguf.tensor_bytes("per_layer_token_embd.scale") {
+                let mut s = [1.0f32; 1];
+                dequantize_row(info.ty, data, &mut s);
+                s[0]
+            } else {
+                1.0f32
+            };
 
         let mut total_weight_bytes = token_embd.data.len() as u64;
         if !tied_out {
@@ -847,8 +1080,8 @@ impl<'a> Qwen4ExpModel<'a> {
         if let Some(ple_t) = per_layer_embd {
             total_weight_bytes += ple_t.data.len() as u64;
         }
-        total_weight_bytes += output_hc.up.data.len() as u64
-            + output_hc.down.map_or(0, |m| m.data.len() as u64);
+        total_weight_bytes +=
+            output_hc.up.data.len() as u64 + output_hc.down.map_or(0, |m| m.data.len() as u64);
 
         let mut layers = Vec::with_capacity(n_layers);
         let mut n_recr_layers = 0usize;
@@ -864,19 +1097,38 @@ impl<'a> Qwen4ExpModel<'a> {
                 n_attn_layers += 1;
                 (0, s)
             };
-            let cr = compress_ratios.get(il).copied().unwrap_or(0) as usize;
-            let (layer, layer_bytes) =
-                load_layer(gguf, il, is_recr[il], ple_layer == Some(il), recr_slot, attn_slot, cr)?;
+            let cr = compress_ratios
+                .as_ref()
+                .and_then(|v| v.get(il).copied())
+                .unwrap_or(0) as usize;
+            let (layer, layer_bytes) = load_layer(
+                gguf,
+                &mut key_buf,
+                il,
+                is_recr[il],
+                ple_layer == Some(il),
+                recr_slot,
+                attn_slot,
+                cr,
+            )?;
             total_weight_bytes += layer_bytes;
             layers.push(layer);
         }
 
-        let mtp = if let Some(eh_proj) = load_opt_mat(gguf, &format!("blk.{n_layers}.nextn.eh_proj.weight")) {
-            let cr = compress_ratios.get(n_layers).copied().unwrap_or(idx_kpool as u32) as usize;
-            let (layer, _) = load_layer(gguf, n_layers, false, false, 0, 0, cr)?;
-            let enorm = load_f32_all(gguf, &format!("blk.{n_layers}.nextn.enorm.weight"))?;
-            let hnorm = load_f32_all(gguf, &format!("blk.{n_layers}.nextn.hnorm.weight"))?;
-            let hc_head = load_hc(gguf, &format!("blk.{n_layers}.nextn.hc_head"), false)?;
+        let mtp = if let Some(eh_proj) = load_opt_mat(
+            gguf,
+            blk_key(&mut key_buf, n_layers, "nextn.eh_proj.weight"),
+        ) {
+            let cr = compress_ratios
+                .as_ref()
+                .and_then(|v| v.get(n_layers).copied())
+                .unwrap_or(idx_kpool as u32) as usize;
+            let (layer, _) = load_layer(gguf, &mut key_buf, n_layers, false, false, 0, 0, cr)?;
+            let enorm = load_f32_all(gguf, blk_key(&mut key_buf, n_layers, "nextn.enorm.weight"))?;
+            let hnorm = load_f32_all(gguf, blk_key(&mut key_buf, n_layers, "nextn.hnorm.weight"))?;
+            let mut hc_prefix = String::with_capacity(32);
+            let _ = write!(&mut hc_prefix, "blk.{n_layers}.nextn.hc_head");
+            let hc_head = load_hc(gguf, &mut key_buf, &hc_prefix, false)?;
             Some(Qwen4MtpWeights {
                 layer,
                 eh_proj,
@@ -892,15 +1144,25 @@ impl<'a> Qwen4ExpModel<'a> {
         let half = rope_dim / 2;
         let mut rope_cos = vec![0.0f32; ctx_len * half];
         let mut rope_sin = vec![0.0f32; ctx_len * half];
-        let mut inv_freq = vec![0.0f64; half];
-        for i in 0..half {
-            inv_freq[i] = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (rope_dim as f64));
+        let mut inv_stack = [0.0f64; 128];
+        let mut inv_heap = if half > inv_stack.len() {
+            vec![0.0f64; half]
+        } else {
+            Vec::new()
+        };
+        let inv_freq = if half <= inv_stack.len() {
+            &mut inv_stack[..half]
+        } else {
+            &mut inv_heap[..half]
+        };
+        for (i, slot) in inv_freq.iter_mut().enumerate() {
+            *slot = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (rope_dim as f64));
         }
         for pos in 0..ctx_len {
             let p = pos as f64;
             let row = pos * half;
-            for i in 0..half {
-                let (s, c) = f64_sin_cos(p * inv_freq[i]);
+            for (i, &inv) in inv_freq.iter().enumerate() {
+                let (s, c) = f64_sin_cos(p * inv);
                 rope_sin[row + i] = s as f32;
                 rope_cos[row + i] = c as f32;
             }
@@ -1084,7 +1346,15 @@ impl<'a> Qwen4ExpModel<'a> {
         runner: &dyn ParallelRunner,
         scratch: &mut Qwen4MoeScratch,
     ) {
-        self.eval_routed_experts_layer(&self.layers[layer_idx], cur, top_idx, top_w, out, runner, scratch);
+        self.eval_routed_experts_layer(
+            &self.layers[layer_idx],
+            cur,
+            top_idx,
+            top_w,
+            out,
+            runner,
+            scratch,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1192,7 +1462,17 @@ impl<'a> Qwen4ExpModel<'a> {
                                 rlen,
                             )
                         };
-                        matvec_row_range(gate_exps.ty, gw, embed, tr0, tr1, cur, cur_q, g_dst, caps);
+                        matvec_row_range(
+                            gate_exps.ty,
+                            gw,
+                            embed,
+                            tr0,
+                            tr1,
+                            cur,
+                            cur_q,
+                            g_dst,
+                            caps,
+                        );
                         matvec_row_range(
                             up_exps.ty,
                             uw,
@@ -1300,7 +1580,10 @@ impl<'a> Qwen4ExpModel<'a> {
                     core::slice::from_raw_parts_mut((ups_addr as *mut f32).add(slot * ff), ff)
                 };
                 let o_dst = unsafe {
-                    core::slice::from_raw_parts_mut((outs_addr as *mut f32).add(slot * embed), embed)
+                    core::slice::from_raw_parts_mut(
+                        (outs_addr as *mut f32).add(slot * embed),
+                        embed,
+                    )
                 };
                 let sq = unsafe { &mut *(slot_qs_addr as *mut QuantInput).add(slot) };
 
@@ -1338,7 +1621,7 @@ impl<'a> Qwen4ExpModel<'a> {
 
 /// Reusable zero-allocation scratchpad for grouped batched CPU MoE evaluation (`B = 1..=8`).
 pub struct Qwen4GroupedMoeScratch {
-    x_qs: Vec<QuantInput>,
+    x_qs: [QuantInput; 8],
     mid_f32: Vec<f32>,
     mid_sq: Vec<QuantInput>,
     embed: usize,
@@ -1348,10 +1631,7 @@ pub struct Qwen4GroupedMoeScratch {
 impl Qwen4GroupedMoeScratch {
     pub fn new(embed: usize, ff: usize, _max_workers: usize) -> Self {
         const MAX_PAIRS: usize = 64; // <= 8 tokens * 8 routed experts
-        let mut x_qs = Vec::with_capacity(8);
-        for _ in 0..8 {
-            x_qs.push(QuantInput::with_max_dim(embed));
-        }
+        let x_qs = core::array::from_fn(|_| QuantInput::with_max_dim(embed));
         let mut mid_sq = Vec::with_capacity(MAX_PAIRS);
         for _ in 0..MAX_PAIRS {
             mid_sq.push(QuantInput::with_max_dim(ff));
@@ -1474,7 +1754,7 @@ impl<'a> Qwen4ExpModel<'a> {
         const FF_TILE: usize = 16;
         let ff_tiles = ff.div_ceil(FF_TILE);
         let total_ff_tiles = n_active_exps * ff_tiles;
-        runner.run_parallel(&|wid, total| {
+        let pass1_work = |wid: usize, total: usize| {
             let n_w = total.max(1);
             let t_lo = wid * total_ff_tiles / n_w;
             let t_hi = (wid + 1) * total_ff_tiles / n_w;
@@ -1497,7 +1777,8 @@ impl<'a> Qwen4ExpModel<'a> {
                 let uw = up_exps.expert_slice(eid);
 
                 let mut x_f_arr: [&[f32]; 8] = [&[]; 8];
-                let mut x_q_arr: [&QuantInput; 8] = [unsafe { &*(x_qs_addr as *const QuantInput) }; 8];
+                let mut x_q_arr: [&QuantInput; 8] =
+                    [unsafe { &*(x_qs_addr as *const QuantInput) }; 8];
                 for k in 0..plen {
                     let t = pair_tok[ps + k] as usize;
                     x_f_arr[k] = &cur_batch[t * embed..(t + 1) * embed];
@@ -1548,7 +1829,12 @@ impl<'a> Qwen4ExpModel<'a> {
                 }
                 cur_t = ae_end;
             }
-        });
+        };
+        if workers > 1 {
+            runner.run_parallel(&pass1_work);
+        } else {
+            pass1_work(0, 1);
+        }
 
         // Pass 2: quantize all active SwiGLU intermediates (<= 64 * 512 f32s).
         if workers >= 2 && n_pairs > 4 {
@@ -1576,7 +1862,7 @@ impl<'a> Qwen4ExpModel<'a> {
         const EMB_TILE: usize = 16;
         const DOWN_SUB: usize = 32;
         let emb_tiles = embed.div_ceil(EMB_TILE);
-        runner.run_parallel(&|wid, total| {
+        let pass3_work = |wid: usize, total: usize| {
             let n_w = total.max(1);
             let t_lo = wid * emb_tiles / n_w;
             let t_hi = (wid + 1) * emb_tiles / n_w;
@@ -1592,7 +1878,8 @@ impl<'a> Qwen4ExpModel<'a> {
                 let ps = exp_pstart[e] as usize;
                 let dw = down_exps.expert_slice(miss_eids[e]);
                 let mut g_f_arr: [&[f32]; 8] = [&[]; 8];
-                let mut sq_arr: [&QuantInput; 8] = [unsafe { &*(msq_addr as *const QuantInput) }; 8];
+                let mut sq_arr: [&QuantInput; 8] =
+                    [unsafe { &*(msq_addr as *const QuantInput) }; 8];
                 for k in 0..plen {
                     let pi = ps + k;
                     g_f_arr[k] = unsafe {
@@ -1634,12 +1921,16 @@ impl<'a> Qwen4ExpModel<'a> {
                     r0 = r1;
                 }
             }
-        });
+        };
+        if workers > 1 {
+            runner.run_parallel(&pass3_work);
+        } else {
+            pass3_work(0, 1);
+        }
     }
 }
 
 impl<'a> Qwen4ExpModel<'a> {
-
     fn run_hc_mix(
         &self,
         hc_w: &Qwen4HcWeights<'_>,
@@ -1670,7 +1961,7 @@ impl<'a> Qwen4ExpModel<'a> {
         }
 
         if let Some(di) = hc_w.down_inject {
-            prepare_quant(xn, q_in, &[di.ty]);
+            prepare_quant_caps(xn, q_in, &[di.ty], self.caps);
             matvec_par(di, xn, q_in, &mut lo_inj[..lr + hc], self.caps, runner);
             for v in &mut lo_inj[..lr + hc] {
                 *v *= inv_hc;
@@ -1687,7 +1978,7 @@ impl<'a> Qwen4ExpModel<'a> {
             } else {
                 1
             };
-            prepare_quant(xn, q_in, &tys[..n_ty]);
+            prepare_quant_caps(xn, q_in, &tys[..n_ty], self.caps);
             matvec_par(down, xn, q_in, &mut lo_inj[..lr], self.caps, runner);
             for v in &mut lo_inj[..lr] {
                 *v *= inv_hc;
@@ -1703,7 +1994,7 @@ impl<'a> Qwen4ExpModel<'a> {
         for v in &mut lo_inj[..lr] {
             *v = silu(*v);
         }
-        prepare_quant(&lo_inj[..lr], q_in, &[hc_w.up.ty]);
+        prepare_quant_caps(&lo_inj[..lr], q_in, &[hc_w.up.ty], self.caps);
         matvec_par(hc_w.up, &lo_inj[..lr], q_in, gate, self.caps, runner);
 
         mixed[..embed].fill(0.0);
@@ -1744,7 +2035,12 @@ impl<'a> Qwen4ExpModel<'a> {
         let eps = c.rms_norm_eps;
         let inv_sqrt_d = 1.0 / f32_sqrt(embed as f32);
 
-        prepare_quant(&state.ple_emb, &mut state.quant_in, &[ple.key.ty, ple.value.ty]);
+        prepare_quant_caps(
+            &state.ple_emb,
+            &mut state.quant_in,
+            &[ple.key.ty, ple.value.ty],
+            self.caps,
+        );
         matvec_par(
             ple.key,
             &state.ple_emb,
@@ -1775,9 +2071,11 @@ impl<'a> Qwen4ExpModel<'a> {
                 eps,
                 &mut state.ple_qnorm,
             );
-            let dot =
-                dot_f32_vec(&state.ple_key[off..off + embed], &state.ple_qnorm, self.caps)
-                    * inv_sqrt_d;
+            let dot = dot_f32_vec(
+                &state.ple_key[off..off + embed],
+                &state.ple_qnorm,
+                self.caps,
+            ) * inv_sqrt_d;
             let sgn = if dot > 0.0 {
                 1.0f32
             } else if dot < 0.0 {
@@ -1842,7 +2140,7 @@ impl<'a> Qwen4ExpModel<'a> {
         let caps = self.caps;
 
         if let Some(m) = dn.qkv_gate {
-            prepare_quant(&state.cur, &mut state.quant_in, &[m.ty]);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[m.ty], caps);
             matvec_par(
                 m,
                 &state.cur,
@@ -1851,11 +2149,13 @@ impl<'a> Qwen4ExpModel<'a> {
                 caps,
                 runner,
             );
-            state.z_buf.copy_from_slice(&state.qkv_buf[conv_dim..conv_dim + d_inner]);
+            state
+                .z_buf
+                .copy_from_slice(&state.qkv_buf[conv_dim..conv_dim + d_inner]);
         } else {
             let wqkv = dn.qkv.unwrap();
             let wg = dn.gate.unwrap();
-            prepare_quant(&state.cur, &mut state.quant_in, &[wqkv.ty, wg.ty]);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[wqkv.ty, wg.ty], caps);
             matvec_par(
                 wqkv,
                 &state.cur,
@@ -1864,11 +2164,18 @@ impl<'a> Qwen4ExpModel<'a> {
                 caps,
                 runner,
             );
-            matvec_par(wg, &state.cur, &state.quant_in, &mut state.z_buf, caps, runner);
+            matvec_par(
+                wg,
+                &state.cur,
+                &state.quant_in,
+                &mut state.z_buf,
+                caps,
+                runner,
+            );
         }
 
         if let Some(ba) = dn.beta_alpha {
-            prepare_quant(&state.cur, &mut state.quant_in, &[ba.ty]);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[ba.ty], caps);
             matvec_row_range(
                 ba.ty,
                 ba.data,
@@ -1883,7 +2190,7 @@ impl<'a> Qwen4ExpModel<'a> {
         } else {
             let wb = dn.beta.unwrap();
             let wa = dn.alpha.unwrap();
-            prepare_quant(&state.cur, &mut state.quant_in, &[wb.ty, wa.ty]);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[wb.ty, wa.ty], caps);
             matvec_row_range(
                 wb.ty,
                 wb.data,
@@ -1956,7 +2263,7 @@ impl<'a> Qwen4ExpModel<'a> {
         let z_buf: &[f32] = &state.z_buf;
         let ssm_norm: &[f32] = &dn.ssm_norm;
 
-        runner.run_parallel(&|wid, total| {
+        let deltanet_work = |wid: usize, total: usize| {
             let mut h = wid;
             while h < n_v {
                 let hk = h % n_k;
@@ -1966,10 +2273,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 let dec = decay[h];
                 let bv = beta[h];
                 let mat = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (s_addr as *mut f32).add(h * sd * sd),
-                        sd * sd,
-                    )
+                    core::slice::from_raw_parts_mut((s_addr as *mut f32).add(h * sd * sd), sd * sd)
                 };
                 let oh = unsafe {
                     core::slice::from_raw_parts_mut((out_addr as *mut f32).add(h * sd), sd)
@@ -1994,9 +2298,14 @@ impl<'a> Qwen4ExpModel<'a> {
                 }
                 h += total;
             }
-        });
+        };
+        if runner.worker_count() > 1 {
+            runner.run_parallel(&deltanet_work);
+        } else {
+            deltanet_work(0, 1);
+        }
 
-        prepare_quant(&state.ssm_out, &mut state.quant_in, &[dn.ssm_out.ty]);
+        prepare_quant_caps(&state.ssm_out, &mut state.quant_in, &[dn.ssm_out.ty], caps);
         matvec_par(
             dn.ssm_out,
             &state.ssm_out,
@@ -2035,7 +2344,7 @@ impl<'a> Qwen4ExpModel<'a> {
             let kpool = qsa.compress_ratio;
             let id = c.idx_head_dim;
             let acc_base = attn_slot * id;
-            prepare_quant(&state.cur, &mut state.quant_in, &[ik_proj.ty]);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[ik_proj.ty], caps);
             matvec_row_range(
                 ik_proj.ty,
                 ik_proj.data,
@@ -2076,7 +2385,7 @@ impl<'a> Qwen4ExpModel<'a> {
             let top_pools = c.idx_top_k / kpool;
             if n_pool > top_pools {
                 let inh = c.idx_n_heads;
-                prepare_quant(&state.cur, &mut state.quant_in, &[iq_proj.ty]);
+                prepare_quant_caps(&state.cur, &mut state.quant_in, &[iq_proj.ty], caps);
                 matvec_par(
                     iq_proj,
                     &state.cur,
@@ -2104,11 +2413,9 @@ impl<'a> Qwen4ExpModel<'a> {
                     }
                     state.idx_scores.push((sc * iscale, b));
                 }
-                state
-                    .idx_scores
-                    .select_nth_unstable_by(top_pools, |a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
+                state.idx_scores.select_nth_unstable_by(top_pools, |a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
                 state.idx_sel_toks.clear();
                 for &(_, b) in &state.idx_scores[..top_pools] {
                     let base_t = b * kpool;
@@ -2128,14 +2435,36 @@ impl<'a> Qwen4ExpModel<'a> {
             false
         };
 
-        prepare_quant(
+        prepare_quant_caps(
             &state.cur,
             &mut state.quant_in,
             &[qsa.wq.ty, qsa.wk.ty, qsa.wv.ty],
+            caps,
         );
-        matvec_par(qsa.wq, &state.cur, &state.quant_in, &mut state.q_full, caps, runner);
-        matvec_par(qsa.wk, &state.cur, &state.quant_in, &mut state.k_buf, caps, runner);
-        matvec_par(qsa.wv, &state.cur, &state.quant_in, &mut state.v_buf, caps, runner);
+        matvec_par(
+            qsa.wq,
+            &state.cur,
+            &state.quant_in,
+            &mut state.q_full,
+            caps,
+            runner,
+        );
+        matvec_par(
+            qsa.wk,
+            &state.cur,
+            &state.quant_in,
+            &mut state.k_buf,
+            caps,
+            runner,
+        );
+        matvec_par(
+            qsa.wv,
+            &state.cur,
+            &state.quant_in,
+            &mut state.v_buf,
+            caps,
+            runner,
+        );
 
         // De-interleave [q_h (256) | gate_h (256)] per head, apply Q/K RMSNorm and partial NeoX IMRoPE.
         for h in 0..nh {
@@ -2182,7 +2511,10 @@ impl<'a> Qwen4ExpModel<'a> {
                 let kvh_off = (h / kv_group) * hd;
                 let n_att = if use_sparse { sel_toks.len() } else { seq_len };
                 let sc = unsafe {
-                    core::slice::from_raw_parts_mut((scores_addr as *mut f32).add(h * max_seq), n_att)
+                    core::slice::from_raw_parts_mut(
+                        (scores_addr as *mut f32).add(h * max_seq),
+                        n_att,
+                    )
                 };
                 let mut max_s = f32::NEG_INFINITY;
                 if use_sparse {
@@ -2240,7 +2572,7 @@ impl<'a> Qwen4ExpModel<'a> {
             head_work(0, 1);
         }
 
-        prepare_quant(&state.attn_out, &mut state.quant_in, &[qsa.wo.ty]);
+        prepare_quant_caps(&state.attn_out, &mut state.quant_in, &[qsa.wo.ty], caps);
         matvec_par(
             qsa.wo,
             &state.attn_out,
@@ -2263,7 +2595,7 @@ impl<'a> Qwen4ExpModel<'a> {
         let caps = self.caps;
 
         // Router: softmax over all experts, top-k selection, renormalize.
-        prepare_quant(&state.cur, &mut state.quant_in, &[l.ffn_gate_inp.ty]);
+        prepare_quant_caps(&state.cur, &mut state.quant_in, &[l.ffn_gate_inp.ty], caps);
         matvec_row_range(
             l.ffn_gate_inp.ty,
             l.ffn_gate_inp.data,
@@ -2318,13 +2650,27 @@ impl<'a> Qwen4ExpModel<'a> {
             l.ffn_gate_inp_shexp.as_deref(),
         ) {
             let sff = c.ff_shexp;
-            prepare_quant(&state.cur, &mut state.quant_in, &[wg.ty, wu.ty]);
-            matvec_par(wg, &state.cur, &state.quant_in, &mut state.shexp_gate, caps, runner);
-            matvec_par(wu, &state.cur, &state.quant_in, &mut state.shexp_up, caps, runner);
+            prepare_quant_caps(&state.cur, &mut state.quant_in, &[wg.ty, wu.ty], caps);
+            matvec_par(
+                wg,
+                &state.cur,
+                &state.quant_in,
+                &mut state.shexp_gate,
+                caps,
+                runner,
+            );
+            matvec_par(
+                wu,
+                &state.cur,
+                &state.quant_in,
+                &mut state.shexp_up,
+                caps,
+                runner,
+            );
             for i in 0..sff {
                 state.shexp_gate[i] = silu(state.shexp_gate[i]) * state.shexp_up[i];
             }
-            prepare_quant(&state.shexp_gate, &mut state.quant_in, &[wd.ty]);
+            prepare_quant_caps(&state.shexp_gate, &mut state.quant_in, &[wd.ty], caps);
             matvec_par(
                 wd,
                 &state.shexp_gate,
@@ -2357,8 +2703,8 @@ impl<'a> Qwen4ExpModel<'a> {
         // Gather PLE n-gram embedding BEFORE pushing `token` to history.
         if c.ple_layer.is_some() {
             self.lookup_ple_embd(&state.token_history, token, &mut state.ple_emb);
+            state.token_history.push(token);
         }
-        state.token_history.push(token);
 
         // Init hc parallel streams as identical copies of token embedding.
         self.lookup_token_embd(token, &mut state.cur);
@@ -2430,7 +2776,12 @@ impl<'a> Qwen4ExpModel<'a> {
                 &mut state.quant_in,
                 runner,
             );
-            prepare_quant(&state.cur, &mut state.quant_in, &[self.output.ty]);
+            prepare_quant_caps(
+                &state.cur,
+                &mut state.quant_in,
+                &[self.output.ty],
+                self.caps,
+            );
             matvec_par(
                 self.output,
                 &state.cur,
@@ -2465,14 +2816,19 @@ impl<'a> Qwen4ExpModel<'a> {
             return Err("MTP KV cache context window full");
         }
         let eps = c.rms_norm_eps;
-        rms_norm_slice(&prev_res_hc[..c.hc_dim], &mtp.hnorm, eps, &mut state.hc_xn[..c.hc_dim]);
+        rms_norm_slice(
+            &prev_res_hc[..c.hc_dim],
+            &mtp.hnorm,
+            eps,
+            &mut state.hc_xn[..c.hc_dim],
+        );
         self.lookup_token_embd(token, &mut state.cur[..dim]);
         rms_norm_in_place(&mut state.cur[..dim], &mtp.enorm, eps);
         for s in 0..c.hc_count {
             let eh_in = &mut state.hc_gate[..2 * dim];
             eh_in[..dim].copy_from_slice(&state.cur[..dim]);
             eh_in[dim..2 * dim].copy_from_slice(&state.hc_xn[s * dim..(s + 1) * dim]);
-            prepare_quant(eh_in, &mut state.quant_in, &[mtp.eh_proj.ty]);
+            prepare_quant_caps(eh_in, &mut state.quant_in, &[mtp.eh_proj.ty], self.caps);
             matvec_par(
                 mtp.eh_proj,
                 eh_in,

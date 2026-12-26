@@ -33,7 +33,7 @@ use cranos_runtime::driver_sdk::{
     SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
     USB_EP_DESC_WIRE_LEN, USB_IFACE_DESC_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN,
     USB_MAX_IFACE_EPS, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader, UsbControlReqHeader,
-    driver_elf_filename, hex_decode_into, hex_encode_into, persist_registry_to,
+    driver_elf_filename_buf, hex_decode_into, hex_encode_into, persist_registry_to,
     restore_registry_from, truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
@@ -42,6 +42,19 @@ use cranos_runtime::driver_service::{
 use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
     classify_driver_drain_evidence, driver_teardown_action,
+};
+use cranos_runtime::ui_apps_drvhost_hotpath::{
+    BootRestoredDriverJsonView, CameraDriverJsonView, CompletedTrialSummaryView, DriverJobDoneView,
+    DriverStatusHeaderView, DriverTrialDetailView, InstalledDriverJsonView,
+    UsbInterfaceDeviceJsonView, push_boot_restored_json_into, push_camera_driver_json_into, push_driver_receipt_json_into, push_installed_driver_json_into,
+    push_sim_device_json_into, push_usb_hid_device_json_into, push_usb_interface_device_json_into,
+    push_uvc_camera_json_into, write_camera_status_header_into, write_completed_trial_summary_into,
+    write_driver_cancel_json_into, write_driver_elf_path_from_sha_into, write_driver_esp_path_into,
+    write_driver_fault_json_into, write_driver_install_json_into, write_driver_job_done_json_into,
+    write_driver_job_running_json_into, write_driver_job_unknown_json_into,
+    write_driver_rollback_json_into, write_driver_status_footer_into,
+    write_driver_status_header_into, write_driver_trial_detail_into,
+    write_driver_trial_queued_json_into, write_driver_uninstall_json_into,
 };
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT,
@@ -993,19 +1006,19 @@ pub(crate) fn completed_trial_summary(id: u64) -> Option<(bool, [u8; 32], String
     let receipt = slot.lookup(id)?;
     let rep = receipt.result()?;
     let sha = hex_decode_32(&rep.elf_sha256).unwrap_or([0; 32]);
-    let detail = if rep.passed {
-        format!(
-            "trial id={id} passed exit={} ops={} leaked={}",
-            rep.exit_code, rep.granted_ops, rep.leaked_bytes
-        )
-    } else {
-        format!(
-            "trial id={id} failed exit={} fault={:?} {}",
-            rep.exit_code,
-            rep.fault_vector,
-            rep.error.as_deref().unwrap_or("")
-        )
-    };
+    let mut detail = String::with_capacity(64);
+    write_completed_trial_summary_into(
+        &mut detail,
+        &CompletedTrialSummaryView {
+            id,
+            passed: rep.passed,
+            exit_code: rep.exit_code,
+            fault_vector: rep.fault_vector,
+            granted_ops: rep.granted_ops,
+            leaked_bytes: rep.leaked_bytes,
+            error: rep.error.as_deref(),
+        },
+    );
     Some((rep.passed, sha, detail))
 }
 
@@ -1027,14 +1040,6 @@ pub fn iommu_driver_domain_active() -> bool {
 /// Enqueues a mediated nonessential USB HID report from kernel xHCI without exposing raw MMIO/DMA.
 pub fn push_hid_report(report: HidReport) {
     HOST.lock().hid_queue.push(report);
-}
-
-fn write_sha256_hex(out: &mut String, digest: &[u8; 32]) {
-    let mut hex = [0u8; 64];
-    let _ = hex_encode_into(digest, &mut hex);
-    if let Ok(s) = core::str::from_utf8(&hex) {
-        out.push_str(s);
-    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1845,10 +1850,8 @@ fn poll_trial_slot() -> bool {
                 manifest
                     .validate(iommu_ok)
                     .map_err(|e| format!("policy rejected at boot: {e:?}"))?;
-                let elf_path = format!(
-                    "/esp/EFI/cranos/{}",
-                    driver_elf_filename(&manifest.elf_sha256)
-                );
+                let mut elf_path = String::with_capacity(28);
+                write_driver_elf_path_from_sha_into(&mut elf_path, &manifest.elf_sha256);
                 let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
                     .map_err(|e| format!("driver binary {elf_path} unreadable: {e}"))?;
                 if sha256(&elf) != manifest.elf_sha256 {
@@ -2147,7 +2150,8 @@ fn load_driver_elf_sync(
     if !cranos_runtime::service::valid_filename(name) {
         return Err(String::from("invalid driver ELF filename"));
     }
-    let path = format!("/esp/EFI/cranos/{name}");
+    let mut path = String::with_capacity(16 + name.len());
+    write_driver_esp_path_into(&mut path, name);
     fat32::read_complete(&path, MAX_DRIVER_ELF_BYTES.min(WORKER_IMAGE_LIMIT))
         .map_err(|e| format!("cannot read {path}: {e}"))
 }
@@ -2269,12 +2273,9 @@ pub fn trial_json(body: &str) -> Result<String, String> {
         revision,
         &elf_hex_resp[..12]
     );
-    Ok(format!(
-        "{{\"ok\":true,\"id\":{},\"elf_sha256\":\"{}\",\"allocated_bytes\":{}}}\n",
-        receipt.id,
-        elf_hex_resp,
-        process::allocated()
-    ))
+    let mut out = String::with_capacity(144);
+    write_driver_trial_queued_json_into(&mut out, receipt.id, &elf_hex_resp, process::allocated());
+    Ok(out)
 }
 
 async fn run_single_trial(
@@ -2295,15 +2296,18 @@ async fn run_single_trial(
                 && !out.pci_teardown.quarantined
                 && (!out.pci_teardown.had_iommu || out.pci_teardown.ram_reusable);
             let stdout = String::from_utf8_lossy(&out.worker.stdout).into_owned();
-            let detail = format!(
-                "exit={} fault={:?} ops={} denied={} revoked={} leaked={} iommu_evts={}",
-                out.worker.exit_code,
-                out.worker.fault_vector,
-                out.granted_ops,
-                out.unauthorized_attempts,
-                out.total_revoked,
-                out.leaked_bytes,
-                out.pci_teardown.evt_count
+            let mut detail = String::with_capacity(96);
+            write_driver_trial_detail_into(
+                &mut detail,
+                &DriverTrialDetailView {
+                    exit_code: out.worker.exit_code,
+                    fault_vector: out.worker.fault_vector,
+                    granted_ops: out.granted_ops,
+                    unauthorized_attempts: out.unauthorized_attempts,
+                    total_revoked: out.total_revoked,
+                    leaked_bytes: out.leaked_bytes,
+                    iommu_evts: out.pci_teardown.evt_count,
+                },
             );
             let safe_out: String = truncate_utf8_bytes(stdout.trim(), 160)
                 .chars()
@@ -2529,12 +2533,9 @@ async fn run_fault_recovery_trial(
 pub fn cancel_json(id: u64) -> String {
     let mut slot = driver_slot();
     let cancelled = slot.cancel(id, DriverJobReport::cancelled);
-    format!(
-        "{{\"ok\":true,\"id\":{},\"cancelled\":{},\"allocated_bytes\":{}}}\n",
-        id,
-        cancelled,
-        process::allocated()
-    )
+    let mut out = String::with_capacity(80);
+    write_driver_cancel_json_into(&mut out, id, cancelled, process::allocated());
+    out
 }
 
 /// Promotes a trial-verified driver to persistent two-bank ESP storage atomically.
@@ -2584,8 +2585,10 @@ pub fn install_json(body: &str) -> Result<String, String> {
 
     // Persist verified driver ELF first so the registry never points at a missing binary.
     // Create ONLY when absent (`fat32::NOT_FOUND`); any other read error aborts fail-closed.
-    let elf_name = driver_elf_filename(&pending.manifest.elf_sha256);
-    let elf_path = format!("/esp/EFI/cranos/{elf_name}");
+    let elf_name_buf = driver_elf_filename_buf(&pending.manifest.elf_sha256);
+    let elf_name = core::str::from_utf8(&elf_name_buf).unwrap_or("00000000.DRV");
+    let mut elf_path = String::with_capacity(28);
+    write_driver_esp_path_into(&mut elf_path, elf_name);
     match fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES) {
         Ok(existing) => {
             if sha256(&existing) != pending.manifest.elf_sha256 {
@@ -2614,14 +2617,15 @@ pub fn install_json(body: &str) -> Result<String, String> {
         &elf_hex[..12],
     );
 
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"revision\":{},\"elf_file\":\"{}\",\"elf_sha256\":\"{}\"}}\n",
-        esc(&pending.manifest.name),
+    let mut out = String::with_capacity(160 + pending.manifest.name.len());
+    write_driver_install_json_into(
+        &mut out,
+        &pending.manifest.name,
         pending.manifest.revision,
-        esc(&elf_name),
-        elf_hex
-    ))
+        elf_name,
+        &elf_hex,
+    );
+    Ok(out)
 }
 
 /// Rolls back an installed driver to its previous revision and persists the inactive bank.
@@ -2642,10 +2646,8 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
     restored
         .validate(iommu_pci_isolatable())
         .map_err(|e| format!("rollback manifest policy rejected: {e:?}"))?;
-    let elf_path = format!(
-        "/esp/EFI/cranos/{}",
-        driver_elf_filename(&restored.elf_sha256)
-    );
+    let mut elf_path = String::with_capacity(28);
+    write_driver_elf_path_from_sha_into(&mut elf_path, &restored.elf_sha256);
     let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
         .map_err(|e| format!("rollback ELF {elf_path} unreadable: {e}"))?;
     if sha256(&elf) != restored.elf_sha256 {
@@ -2657,13 +2659,9 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
     persist_staged_registry(staged_registry, Some(name))?;
     crate::driver_service::stop_for_lifecycle_change(name, "driver rolled back");
 
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\"}}\n",
-        esc(name),
-        rev,
-        hex_encode(&restored.elf_sha256)
-    ))
+    let mut out = String::with_capacity(128 + name.len());
+    write_driver_rollback_json_into(&mut out, name, rev, &restored.elf_sha256);
+    Ok(out)
 }
 
 /// Removes an installed driver from the persistent two-bank registry.
@@ -2680,12 +2678,9 @@ pub fn uninstall_json(body: &str) -> Result<String, String> {
     persist_staged_registry(staged_registry, Some(name))?;
     crate::driver_service::stop_for_lifecycle_change(name, "driver uninstalled");
 
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"removed_revision\":{}}}\n",
-        esc(name),
-        removed.revision
-    ))
+    let mut out = String::with_capacity(64 + name.len());
+    write_driver_uninstall_json_into(&mut out, name, removed.revision);
+    Ok(out)
 }
 
 /// Injects or resets a fault on a simulated peripheral.
@@ -2725,81 +2720,77 @@ pub fn fault_json(body: &str) -> Result<String, String> {
         }
         other => return Err(format!("unknown fault action '{other}'")),
     }
-    Ok(format!(
-        "{{\"ok\":true,\"device_id\":{},\"fault_mode\":\"{:?}\",\"resets\":{}}}\n",
-        device_id,
-        dev.fault_mode(),
-        dev.resets
-    ))
+    let mut out = String::with_capacity(96);
+    write_driver_fault_json_into(&mut out, device_id, dev.fault_mode(), dev.resets);
+    Ok(out)
 }
 
 pub fn job_status_json(id: u64) -> String {
     let slot = driver_slot();
     let Some(ticket) = slot.lookup(id) else {
-        return format!(
-            "{{\"ok\":false,\"error\":\"unknown driver job id\",\"allocated_bytes\":{}}}\n",
-            process::allocated()
-        );
+        let mut out = String::with_capacity(96);
+        write_driver_job_unknown_json_into(&mut out, process::allocated());
+        return out;
     };
     let Some(report) = ticket.result() else {
-        return format!(
-            "{{\"ok\":true,\"id\":{},\"running\":true,\"polls\":{},\"longest_us\":{},\"allocated_bytes\":{}}}\n",
+        let mut out = String::with_capacity(112);
+        write_driver_job_running_json_into(
+            &mut out,
             id,
             slot.polls,
             slot.longest_ns / 1000,
-            process::allocated()
+            process::allocated(),
         );
+        return out;
     };
-    let esc = crate::tools::json_escape;
-    let err_json = match report.error.as_deref() {
-        Some(e) => format!("\"{}\"", esc(e)),
-        None => String::from("null"),
-    };
-    let fault_json = report
-        .fault_vector
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"iommu_had_domain\":{},\"iommu_evt_count\":{},\"iommu_io_page_fault\":{},\"iommu_quarantined\":{},\"iommu_ram_reusable\":{},\"iommu_cmd_restored\":{},\"iommu_flr_attempted\":{},\"iommu_flr_ok\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
-        report.error.is_none(),
-        id,
-        report.cancelled,
-        report.passed,
-        esc(&report.name),
-        report.revision,
-        esc(&report.elf_sha256),
-        report.exit_code,
-        fault_json,
-        report.fault_rip,
-        report.granted_ops,
-        report.unauthorized_attempts,
-        report.total_revoked,
-        report.active_grants_after,
-        report.leaked_bytes,
-        report.fault_rounds_completed,
-        report.crash_recoveries,
-        report.sim_resets,
-        report.iommu_had_domain,
-        report.iommu_evt_count,
-        report.iommu_io_page_fault,
-        report.iommu_quarantined,
-        report.iommu_ram_reusable,
-        report.iommu_cmd_restored,
-        report.iommu_flr_attempted,
-        report.iommu_flr_ok,
-        esc(&report.stdout),
-        esc(&report.stderr),
-        err_json,
-        report.cpu_ns,
-        report.syscalls,
-        report.peak_bytes,
-        process::allocated()
-    )
+    let mut out = String::with_capacity(
+        768 + report.name.len()
+            + report.elf_sha256.len()
+            + report.stdout.len()
+            + report.stderr.len()
+            + report.error.as_deref().map_or(0, str::len),
+    );
+    write_driver_job_done_json_into(
+        &mut out,
+        &DriverJobDoneView {
+            id,
+            cancelled: report.cancelled,
+            passed: report.passed,
+            name: &report.name,
+            revision: report.revision,
+            elf_sha256: &report.elf_sha256,
+            exit_code: report.exit_code,
+            fault_vector: report.fault_vector,
+            fault_rip: report.fault_rip,
+            granted_ops: report.granted_ops,
+            unauthorized_attempts: report.unauthorized_attempts,
+            total_revoked: report.total_revoked,
+            active_grants_after: report.active_grants_after,
+            leaked_bytes: report.leaked_bytes,
+            fault_rounds_completed: report.fault_rounds_completed,
+            crash_recoveries: report.crash_recoveries,
+            sim_resets: report.sim_resets,
+            iommu_had_domain: report.iommu_had_domain,
+            iommu_evt_count: report.iommu_evt_count,
+            iommu_io_page_fault: report.iommu_io_page_fault,
+            iommu_quarantined: report.iommu_quarantined,
+            iommu_ram_reusable: report.iommu_ram_reusable,
+            iommu_cmd_restored: report.iommu_cmd_restored,
+            iommu_flr_attempted: report.iommu_flr_attempted,
+            iommu_flr_ok: report.iommu_flr_ok,
+            stdout: &report.stdout,
+            stderr: &report.stderr,
+            error: report.error.as_deref(),
+            cpu_ns: report.cpu_ns,
+            syscalls: report.syscalls,
+            peak_bytes: report.peak_bytes,
+            allocated_bytes: process::allocated(),
+        },
+    );
+    out
 }
 
 pub fn receipts_json() -> String {
-    use core::fmt::Write as _;
-
-    let esc = crate::tools::json_escape;
     let host = HOST.lock();
     let receipts = host.registry.receipts();
     let mut out = String::with_capacity(32 + receipts.len() * 192);
@@ -2808,31 +2799,13 @@ pub fn receipts_json() -> String {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"action\":\"{}\",\"driver\":\"{}\",\"revision\":{},\"elf_sha256\":\"",
-            esc(&r.action),
-            esc(&r.driver),
-            r.revision,
-        );
-        write_sha256_hex(&mut out, &r.elf_sha256);
-        let _ = write!(out, "\",\"ok\":{},\"fault_vector\":", r.ok);
-        match r.fault_vector {
-            Some(v) => {
-                let _ = write!(out, "{v}");
-            }
-            None => out.push_str("null"),
-        }
-        let _ = write!(out, ",\"detail\":\"{}\"}}", esc(&r.detail));
+        push_driver_receipt_json_into(&mut out, r);
     }
     out.push_str("]}\n");
     out
 }
 
 pub fn status_json() -> String {
-    use core::fmt::Write as _;
-
-    let esc = crate::tools::json_escape;
     let slot = driver_slot();
     let busy = slot.busy();
     let running_id = slot.running_id();
@@ -2856,53 +2829,36 @@ pub fn status_json() -> String {
     let active_bank = host.active_bank;
 
     let mut out = String::with_capacity(1024);
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":",
-        DRIVER_ABI_VERSION,
-        iommu_hw,
-        iommu_iso,
-        iommu_dom,
-        busy,
-    );
-    match running_id {
-        Some(id) => {
-            let _ = write!(out, "{id}");
-        }
-        None => out.push_str("null"),
-    }
-    let _ = write!(
-        out,
-        ",\"autostart_pending\":{},\"service_autostart_pending\":{},\"services_running\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":",
-        autostart_pending,
-        service_autostart_pending,
-        services_running,
-        allocated_bytes,
-        store_generation,
-    );
-    match active_bank {
-        Some(b) => {
-            let _ = write!(out, "{b}");
-        }
-        None => out.push_str("null"),
-    }
-    let _ = write!(
-        out,
-        ",\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[",
-        hid_queue_len, hid_queue_dropped,
+    write_driver_status_header_into(
+        &mut out,
+        &DriverStatusHeaderView {
+            abi_version: DRIVER_ABI_VERSION,
+            iommu_hw_present: iommu_hw,
+            iommu_pci_isolatable: iommu_iso,
+            iommu_driver_domain_active: iommu_dom,
+            busy,
+            running_id,
+            autostart_pending,
+            service_autostart_pending,
+            services_running,
+            allocated_bytes,
+            store_generation,
+            active_bank,
+            hid_queue_len,
+            hid_queue_dropped,
+        },
     );
     for (i, d) in host.sim_devices.values().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"device_id\":{},\"fault_mode\":\"{:?}\",\"resets\":{},\"reads\":{},\"writes\":{}}}",
+        push_sim_device_json_into(
+            &mut out,
             d.device_id,
             d.fault_mode(),
             d.resets,
             d.reads,
-            d.writes
+            d.writes,
         );
     }
     out.push_str("],\"usb_hid_devices\":[");
@@ -2910,105 +2866,46 @@ pub fn status_json() -> String {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"vendor_id\":{vid},\"product_id\":{pid},\"vid_hex\":\"{vid:04x}\",\"pid_hex\":\"{pid:04x}\",\"interface\":{iface},\"events\":{events}}}"
-        );
+        push_usb_hid_device_json_into(&mut out, vid, pid, iface, events);
     }
     out.push_str("],\"usb_interface_devices\":[");
     for (i, u) in usb_interfaces.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[",
-            u.instance_id,
-            u.vendor_id,
-            u.product_id,
-            u.vendor_id,
-            u.product_id,
-            u.interface,
-            u.class,
-            u.subclass,
-            u.protocol,
-            u.speed,
-            u.device_interface_count,
+        push_usb_interface_device_json_into(
+            &mut out,
+            &UsbInterfaceDeviceJsonView {
+                instance_id: u.instance_id,
+                vendor_id: u.vendor_id,
+                product_id: u.product_id,
+                interface: u.interface,
+                class: u.class,
+                subclass: u.subclass,
+                protocol: u.protocol,
+                speed: u.speed,
+                device_interface_count: u.device_interface_count,
+                endpoints: &u.endpoints,
+            },
         );
-        for (j, e) in u.endpoints.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"attrs\":{},\"mps\":{},\"burst\":{},\"interval\":{}}}",
-                e.ep_addr, e.ep_addr, e.attrs, e.mps, e.burst, e.interval
-            );
-        }
-        out.push_str("]}");
     }
     out.push_str("],\"installed\":[");
     for (i, (cur, prev)) in host.registry.iter_installed().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":",
-            esc(&cur.name),
-            cur.revision,
+        push_installed_driver_json_into(
+            &mut out,
+            &InstalledDriverJsonView {
+                name: &cur.name,
+                revision: cur.revision,
+                previous_revision: prev.map(|p| p.revision),
+                launch_mode: cur.launch_mode.as_str(),
+                device: cur.device,
+                elf_sha256: &cur.elf_sha256,
+                source_sha256: cur.source_sha256.as_ref(),
+            },
         );
-        match prev {
-            Some(p) => {
-                let _ = write!(out, "{}", p.revision);
-            }
-            None => out.push_str("null"),
-        }
-        let _ = write!(out, ",\"launch_mode\":\"{}\",\"device\":\"", cur.launch_mode.as_str());
-        match cur.device {
-            DeviceMatch::Sim { device_id } => {
-                let _ = write!(out, "sim:{device_id}");
-            }
-            DeviceMatch::UsbHid {
-                vendor_id,
-                product_id,
-                interface,
-            } => {
-                let _ = write!(out, "usb_hid:{vendor_id:04x}:{product_id:04x}:{interface}");
-            }
-            DeviceMatch::UsbInterface {
-                vendor_id,
-                product_id,
-                interface,
-            } => {
-                let _ = write!(
-                    out,
-                    "usb_interface:{vendor_id:04x}:{product_id:04x}:{interface}"
-                );
-            }
-            DeviceMatch::Pci {
-                vendor_id,
-                device_id,
-            } => {
-                let _ = write!(out, "pci:{vendor_id:04x}:{device_id:04x}");
-            }
-        }
-        let _ = write!(
-            out,
-            "\",\"elf_file\":\"{}\",\"elf_sha256\":\"",
-            esc(&driver_elf_filename(&cur.elf_sha256)),
-        );
-        write_sha256_hex(&mut out, &cur.elf_sha256);
-        out.push_str("\",\"source_sha256\":");
-        match cur.source_sha256 {
-            Some(h) => {
-                out.push('"');
-                write_sha256_hex(&mut out, &h);
-                out.push('"');
-            }
-            None => out.push_str("null"),
-        }
-        out.push('}');
     }
     out.push_str("],\"services\":[");
     for (i, s) in services_json.iter().enumerate() {
@@ -3022,112 +2919,45 @@ pub fn status_json() -> String {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"ok\":{},\"exit_code\":{},\"fault_vector\":",
-            esc(&b.name),
-            b.revision,
-            esc(&b.elf_sha256),
-            b.ok,
-            b.exit_code,
-        );
-        match b.fault_vector {
-            Some(v) => {
-                let _ = write!(out, "{v}");
-            }
-            None => out.push_str("null"),
-        }
-        let _ = write!(
-            out,
-            ",\"granted_ops\":{},\"active_grants_after\":{},\"detail\":\"{}\"}}",
-            b.granted_ops,
-            b.active_grants_after,
-            esc(&b.detail)
+        push_boot_restored_json_into(
+            &mut out,
+            &BootRestoredDriverJsonView {
+                name: &b.name,
+                revision: b.revision,
+                elf_sha256: &b.elf_sha256,
+                ok: b.ok,
+                exit_code: b.exit_code,
+                fault_vector: b.fault_vector,
+                granted_ops: b.granted_ops,
+                active_grants_after: b.active_grants_after,
+                detail: &b.detail,
+            },
         );
     }
     drop(host);
-    let _ = write!(out, "],\"receipts_count\":{receipts_count}}}\n");
+    write_driver_status_footer_into(&mut out, receipts_count);
     out
 }
 
 /// Read-only status snapshot of mediated USB-UVC cameras discovered behind trusted `xhci`,
 /// matching isolated Ring-3 `usb_interface` drivers, and camera frame lease pool bounds.
 pub fn camera_status_json() -> String {
-    use core::fmt::Write as _;
-
-    let esc = crate::tools::json_escape;
     let cameras_raw = xhci::generic_uvc_cameras();
     let (services_running, _, _) = crate::driver_service::status_snapshot();
     let mut out = String::with_capacity(512 + cameras_raw.len() * 384);
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"mediated_ring3_only\":true,\"services_running\":{},\"lease_pool\":{{\"default_slots\":{},\"max_slots\":{},\"max_frame_bytes\":{}}},\"cameras\":[",
-        services_running,
-        cranos_runtime::usb_uvc::UVC_DEFAULT_LEASE_SLOTS,
-        cranos_runtime::usb_uvc::UVC_MAX_LEASE_SLOTS,
-        cranos_runtime::usb_uvc::UVC_MAX_FRAME_BYTES,
-    );
+    write_camera_status_header_into(&mut out, services_running);
     for (i, cam) in cameras_raw.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"speed\":{},\"uvc_version\":\"{}\",\"vc_interface\":{},\"vs_interface\":{},\"clock_hz\":{},\"endpoints\":[",
+        push_uvc_camera_json_into(
+            &mut out,
             cam.instance_id,
             cam.vendor_id,
             cam.product_id,
-            cam.vendor_id,
-            cam.product_id,
             cam.speed,
-            cam.uvc.version.as_str(),
-            cam.uvc.vc_interface,
-            cam.uvc.vs_interface,
-            cam.uvc.clock_hz,
+            &cam.uvc,
         );
-        for (j, e) in cam.uvc.endpoints.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"alt_setting\":{},\"mode\":\"{}\",\"max_packet_size\":{}}}",
-                e.ep_addr,
-                e.ep_addr,
-                e.alt_setting,
-                e.mode.as_str(),
-                e.max_packet_size
-            );
-        }
-        out.push_str("],\"formats\":[");
-        for (j, f) in cam.uvc.formats.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"format_index\":{},\"pixel_format\":\"{}\",\"default_frame_index\":{},\"frames\":[",
-                f.format_index,
-                f.pixel_format.as_str(),
-                f.default_frame_index,
-            );
-            for (k, fr) in f.frames.iter().enumerate() {
-                if k > 0 {
-                    out.push(',');
-                }
-                let _ = write!(
-                    out,
-                    "{{\"frame_index\":{},\"width\":{},\"height\":{},\"default_interval_100ns\":{},\"max_frame_bytes\":{}}}",
-                    fr.frame_index,
-                    fr.width,
-                    fr.height,
-                    fr.default_interval_100ns,
-                    fr.max_frame_bytes
-                );
-            }
-            out.push_str("]}");
-        }
-        out.push_str("]}");
     }
     out.push_str("],\"drivers\":[");
     let host = HOST.lock();
@@ -3153,25 +2983,17 @@ pub fn camera_status_json() -> String {
             out.push(',');
         }
         written_drivers += 1;
-        let _ = write!(
-            out,
-            "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":",
-            esc(&cur.name),
-            cur.revision,
-        );
-        match prev {
-            Some(p) => {
-                let _ = write!(out, "{}", p.revision);
-            }
-            None => out.push_str("null"),
-        }
-        let _ = write!(
-            out,
-            ",\"launch_mode\":\"{}\",\"vendor_id\":{},\"product_id\":{},\"interface\":{}}}",
-            cur.launch_mode.as_str(),
-            vendor_id,
-            product_id,
-            interface
+        push_camera_driver_json_into(
+            &mut out,
+            &CameraDriverJsonView {
+                name: &cur.name,
+                revision: cur.revision,
+                previous_revision: prev.map(|p| p.revision),
+                launch_mode: cur.launch_mode.as_str(),
+                vendor_id,
+                product_id,
+                interface,
+            },
         );
     }
     drop(host);

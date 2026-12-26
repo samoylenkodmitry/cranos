@@ -290,6 +290,7 @@ pub mod unix_clock;
 pub mod unsaved_files;
 pub mod update_acceptance;
 pub mod url_scheme_router;
+pub mod ui_apps_drvhost_hotpath;
 pub mod usb_adb;
 pub mod usb_device_policy;
 pub mod usb_generic;

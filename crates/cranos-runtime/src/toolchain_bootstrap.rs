@@ -3,16 +3,14 @@
 //! and 3-generation transactional toolchain rollback (`Recovery` / `Stable` / `Candidate`)
 //! persisted via a CRC32-authenticated two-bank ledger (`CRNBST01`).
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
-use crate::dev_loop::hex_encode_32;
 
 /// Binary magic header for the two-bank bootstrap ledger.
 pub const BOOTSTRAP_STORE_MAGIC: &[u8; 8] = b"CRNBST01";
@@ -249,6 +247,36 @@ impl BootstrapError {
     }
 }
 
+pub(crate) fn write_hex_32(f: &mut impl fmt::Write, bytes: &[u8; 32]) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    let s = core::str::from_utf8(&buf).unwrap_or("");
+    f.write_str(s)
+}
+
+struct Hex32<'a>(&'a [u8; 32]);
+
+impl fmt::Display for Hex32<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex_32(f, self.0)
+    }
+}
+
+struct OptHex32(Option<[u8; 32]>);
+
+impl fmt::Display for OptHex32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(h) => write_hex_32(f, h),
+            None => f.write_str("none"),
+        }
+    }
+}
+
 impl fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -267,10 +295,8 @@ impl fmt::Display for BootstrapError {
                 f,
                 "{} parent compiler mismatch: expected {}, got {}",
                 stage.as_str(),
-                hex_encode_32(expected),
-                actual
-                    .map(|h| hex_encode_32(&h))
-                    .unwrap_or_else(|| String::from("none"))
+                Hex32(expected),
+                OptHex32(*actual),
             ),
             Self::InputClosureMismatch { field } => {
                 write!(f, "bootstrap input closure mismatch on '{field}'")
@@ -278,24 +304,20 @@ impl fmt::Display for BootstrapError {
             Self::CompilerEquivalenceMismatch { stage_b, stage_c } => write!(
                 f,
                 "A->B->C compiler equivalence failed: StageB {} != StageC {}",
-                hex_encode_32(stage_b),
-                hex_encode_32(stage_c)
+                Hex32(stage_b),
+                Hex32(stage_c)
             ),
             Self::ArtifactEquivalenceMismatch { stage_b, stage_c } => write!(
                 f,
                 "A->B->C built artifact equivalence failed: StageB {} != StageC {}",
-                hex_encode_32(stage_b),
-                hex_encode_32(stage_c)
+                Hex32(stage_b),
+                Hex32(stage_c)
             ),
             Self::KernelEquivalenceMismatch { stage_b, stage_c } => write!(
                 f,
                 "A->B->C built kernel equivalence failed: StageB {} != StageC {}",
-                stage_b
-                    .map(|h| hex_encode_32(&h))
-                    .unwrap_or_else(|| String::from("none")),
-                stage_c
-                    .map(|h| hex_encode_32(&h))
-                    .unwrap_or_else(|| String::from("none"))
+                OptHex32(*stage_b),
+                OptHex32(*stage_c),
             ),
             Self::InvalidDifferentialCorpus { reason } => {
                 write!(f, "invalid differential corpus: {reason}")
@@ -310,8 +332,8 @@ impl fmt::Display for BootstrapError {
             } => write!(
                 f,
                 "differential case '{case}' reference rustc {} != pinned {}",
-                hex_encode_32(actual),
-                hex_encode_32(expected)
+                Hex32(actual),
+                Hex32(expected)
             ),
             Self::DifferentialMismatch {
                 case,
@@ -322,8 +344,8 @@ impl fmt::Display for BootstrapError {
             } => write!(
                 f,
                 "differential mismatch on '{case}': ref=({}, exit={reference_exit_code}) != cand=({}, exit={candidate_exit_code})",
-                hex_encode_32(reference_output),
-                hex_encode_32(candidate_output)
+                Hex32(reference_output),
+                Hex32(candidate_output)
             ),
             Self::RecoveryNotInitialized => {
                 write!(f, "immutable recovery toolchain seed is not initialized")
@@ -344,13 +366,13 @@ impl fmt::Display for BootstrapError {
             Self::PromotionHashMismatch { expected, actual } => write!(
                 f,
                 "promotion provenance hash mismatch: requested {}, staged {}",
-                hex_encode_32(expected),
-                hex_encode_32(actual)
+                Hex32(expected),
+                Hex32(actual)
             ),
             Self::MissingVerificationReceipt { provenance_hash } => write!(
                 f,
                 "no passing verification receipt bound to provenance {}",
-                hex_encode_32(provenance_hash)
+                Hex32(provenance_hash)
             ),
             Self::GenerationOverflow => write!(f, "bootstrap ledger generation overflow"),
             Self::CorruptLedger(msg) => write!(f, "corrupt bootstrap ledger: {msg}"),
@@ -493,14 +515,16 @@ impl DifferentialCorpus {
                 ),
             });
         }
-        let mut seen = BTreeSet::new();
-        for case in &self.cases {
+        let mut seen = [""; MAX_DIFF_CASES];
+        for (seen_len, case) in self.cases.iter().enumerate() {
             validate_ascii_field("case.name", &case.name, MAX_TEXT_LEN, false)?;
-            if !seen.insert(case.name.as_str()) {
+            let name = case.name.as_str();
+            if seen[..seen_len].contains(&name) {
                 return Err(BootstrapError::DuplicateDifferentialCase {
                     name: case.name.clone(),
                 });
             }
+            seen[seen_len] = name;
             require_non_zero("case.reference_rustc_sha256", &case.reference_rustc_sha256)?;
             require_non_zero(
                 "case.reference_output_sha256",
@@ -865,21 +889,44 @@ pub struct BootstrapReceipt {
 impl BootstrapReceipt {
     /// Computes the expected SHA-256 chain hash for this receipt.
     pub fn compute_entry_hash(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"CRNBST01:RCPT");
-        h.update(self.id.to_le_bytes());
-        h.update(self.timestamp_ns.to_le_bytes());
-        h.update([
-            self.action as u8,
-            self.resulting_slot as u8,
-            u8::from(self.ok),
-        ]);
-        hash_opt_32(&mut h, self.provenance_hash);
-        hash_opt_32(&mut h, self.compiler_sha256);
-        hash_str(&mut h, &self.detail);
-        h.update(self.prev_hash);
-        h.finalize().into()
+        compute_receipt_entry_hash(&ReceiptHashFields {
+            id: self.id,
+            timestamp_ns: self.timestamp_ns,
+            action: self.action as u8,
+            resulting_slot: self.resulting_slot as u8,
+            ok: self.ok,
+            provenance_hash: self.provenance_hash,
+            compiler_sha256: self.compiler_sha256,
+            detail_bytes: self.detail.as_bytes(),
+            prev_hash: self.prev_hash,
+        })
     }
+}
+
+struct ReceiptHashFields<'a> {
+    id: u64,
+    timestamp_ns: u64,
+    action: u8,
+    resulting_slot: u8,
+    ok: bool,
+    provenance_hash: Option<[u8; 32]>,
+    compiler_sha256: Option<[u8; 32]>,
+    detail_bytes: &'a [u8],
+    prev_hash: [u8; 32],
+}
+
+fn compute_receipt_entry_hash(f: &ReceiptHashFields<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"CRNBST01:RCPT");
+    h.update(f.id.to_le_bytes());
+    h.update(f.timestamp_ns.to_le_bytes());
+    h.update([f.action, f.resulting_slot, u8::from(f.ok)]);
+    hash_opt_32(&mut h, f.provenance_hash);
+    hash_opt_32(&mut h, f.compiler_sha256);
+    h.update((f.detail_bytes.len() as u32).to_le_bytes());
+    h.update(f.detail_bytes);
+    h.update(f.prev_hash);
+    h.finalize().into()
 }
 
 /// Three-generation transactional toolchain bootstrap state persisted across two ESP banks.
@@ -1003,16 +1050,21 @@ impl ToolchainBootstrapStore {
         recovery.generation = 0;
         let prov = recovery.provenance_hash;
         let compiler = recovery.compiler_sha256;
-        let detail = format!("initialized recovery seed ({})", recovery.target_triple);
+        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
+        let _ = write!(
+            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
+            "initialized recovery seed ({})",
+            recovery.target_triple
+        );
         self.recovery = Some(recovery);
         self.active_slot = ToolchainSlot::Recovery;
-        Ok(self.push_receipt(
+        Ok(self.push_receipt_owned(
             timestamp_ns,
             BootstrapAction::InitializeRecovery,
             true,
             Some(prov),
             Some(compiler),
-            &detail,
+            detail,
         ))
     }
 
@@ -1032,18 +1084,20 @@ impl ToolchainBootstrapStore {
             .checked_add(1)
             .ok_or(BootstrapError::GenerationOverflow)?;
         let record = ToolchainRecord::from_verdict(candidate_gen, &verdict);
-        let detail = format!(
+        let mut detail = String::with_capacity(64);
+        let _ = write!(
+            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
             "verified A->B->C gen={candidate_gen} diff_cases={}",
             verdict.differential_case_count
         );
         self.candidate = Some(record);
-        let receipt = self.push_receipt(
+        let receipt = self.push_receipt_owned(
             timestamp_ns,
             BootstrapAction::StageCandidate,
             true,
             Some(verdict.candidate_provenance_hash),
             Some(verdict.compiler_sha256),
-            &detail,
+            detail,
         );
         Ok((verdict, receipt))
     }
@@ -1057,14 +1111,19 @@ impl ToolchainBootstrapStore {
         error: &BootstrapError,
         timestamp_ns: u64,
     ) -> &BootstrapReceipt {
-        let detail = format!("{}: {error}", error.code());
-        self.push_receipt(
+        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(128));
+        let _ = write!(
+            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
+            "{}: {error}",
+            error.code()
+        );
+        self.push_receipt_owned(
             timestamp_ns,
             BootstrapAction::VerifyCandidateFailed,
             false,
             provenance_hash,
             compiler_sha256,
-            &detail,
+            detail,
         )
     }
 
@@ -1119,14 +1178,18 @@ impl ToolchainBootstrapStore {
         self.toolchain_generation = next_gen;
         self.active_slot = ToolchainSlot::Stable;
 
-        let detail = format!("promoted candidate to stable gen={next_gen}");
-        self.push_receipt(
+        let mut detail = String::with_capacity(48);
+        let _ = write!(
+            TruncatedAsciiWriter(&mut detail, MAX_TEXT_LEN),
+            "promoted candidate to stable gen={next_gen}"
+        );
+        self.push_receipt_owned(
             timestamp_ns,
             BootstrapAction::PromoteCandidate,
             true,
             Some(prov),
             Some(compiler),
-            &detail,
+            detail,
         );
         let stable_ref = self.stable.as_ref().unwrap();
         let receipt_ref = self.receipts.last().unwrap();
@@ -1145,45 +1208,52 @@ impl ToolchainBootstrapStore {
         if self.recovery.is_none() {
             return Err(BootstrapError::RecoveryNotInitialized);
         }
-        let clean_reason = sanitize_detail(reason);
+        let reason_trimmed = clean_detail_slice(reason);
         if self.candidate.is_some() {
             self.candidate = None;
-            let (slot, action, detail) = if self.stable.is_some() {
+            let (slot, action, prefix) = if self.stable.is_some() {
                 (
                     ToolchainSlot::Stable,
                     BootstrapAction::RollbackToStable,
-                    format!("discarded candidate -> stable: {clean_reason}"),
+                    "discarded candidate -> stable: ",
                 )
             } else {
                 (
                     ToolchainSlot::Recovery,
                     BootstrapAction::RollbackToRecovery,
-                    format!("discarded candidate -> recovery: {clean_reason}"),
+                    "discarded candidate -> recovery: ",
                 )
             };
             self.active_slot = slot;
             let active = self.active_record();
             let prov = active.map(|r| r.provenance_hash);
             let compiler = active.map(|r| r.compiler_sha256);
-            let receipt = self.push_receipt(timestamp_ns, action, true, prov, compiler, &detail);
+            let cap = (prefix.len() + reason_trimmed.len().min(MAX_TEXT_LEN / 2)).min(MAX_TEXT_LEN);
+            let mut detail = String::with_capacity(cap);
+            detail.push_str(prefix);
+            write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
+            let receipt =
+                self.push_receipt_owned(timestamp_ns, action, true, prov, compiler, detail);
             return Ok((slot, receipt));
         }
 
         if self.stable.is_some() {
-            self.invalidate_stable(&clean_reason, timestamp_ns)
+            self.invalidate_stable(reason, timestamp_ns)
         } else {
             self.active_slot = ToolchainSlot::Recovery;
             let active = self.recovery.as_ref();
             let prov = active.map(|r| r.provenance_hash);
             let compiler = active.map(|r| r.compiler_sha256);
-            let detail = format!("already on immutable recovery: {clean_reason}");
-            let receipt = self.push_receipt(
+            let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
+            detail.push_str("already on immutable recovery: ");
+            write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
+            let receipt = self.push_receipt_owned(
                 timestamp_ns,
                 BootstrapAction::RollbackToRecovery,
                 true,
                 prov,
                 compiler,
-                &detail,
+                detail,
             );
             Ok((ToolchainSlot::Recovery, receipt))
         }
@@ -1199,86 +1269,48 @@ impl ToolchainBootstrapStore {
         if self.recovery.is_none() {
             return Err(BootstrapError::RecoveryNotInitialized);
         }
-        let clean_reason = sanitize_detail(reason);
+        let reason_trimmed = clean_detail_slice(reason);
         self.candidate = None;
         self.stable = None;
         self.active_slot = ToolchainSlot::Recovery;
         let rec = self.recovery.as_ref().unwrap();
         let prov = Some(rec.provenance_hash);
         let compiler = Some(rec.compiler_sha256);
-        let detail = format!("invalidated stable -> recovery: {clean_reason}");
-        let receipt = self.push_receipt(
+        let mut detail = String::with_capacity(MAX_TEXT_LEN.min(64));
+        detail.push_str("invalidated stable -> recovery: ");
+        write_sanitized_reason(&mut detail, reason_trimmed, MAX_TEXT_LEN / 2);
+        let receipt = self.push_receipt_owned(
             timestamp_ns,
             BootstrapAction::InvalidateStable,
             true,
             prov,
             compiler,
-            &detail,
+            detail,
         );
         Ok((ToolchainSlot::Recovery, receipt))
     }
 
     /// Verifies internal slot invariants and the complete SHA-256 receipt hash chain.
     pub fn verify_integrity(&self) -> Result<(), BootstrapError> {
+        validate_slot_meta(
+            self.recovery.as_ref().map(SlotMeta::from_record),
+            self.stable.as_ref().map(SlotMeta::from_record),
+            self.previous_stable.as_ref().map(SlotMeta::from_record),
+            self.candidate.as_ref().map(SlotMeta::from_record),
+            self.active_slot,
+            self.toolchain_generation,
+        )?;
         if let Some(rec) = &self.recovery {
             rec.validate()?;
-            if rec.generation != 0 {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "recovery toolchain record must have generation 0",
-                )));
-            }
-        } else if self.stable.is_some()
-            || self.previous_stable.is_some()
-            || self.candidate.is_some()
-            || self.active_slot != ToolchainSlot::Recovery
-        {
-            return Err(BootstrapError::CorruptLedger(String::from(
-                "non-recovery slots present without recovery seed",
-            )));
         }
-
         if let Some(st) = &self.stable {
             st.validate()?;
-            if !st.is_promotable() {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "stable record missing required bootstrap verification flags",
-                )));
-            }
-            if st.generation > self.toolchain_generation {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "stable generation exceeds store toolchain_generation",
-                )));
-            }
         }
         if let Some(prev) = &self.previous_stable {
             prev.validate()?;
-            if !prev.is_promotable() {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "previous_stable record missing required verification flags",
-                )));
-            }
         }
         if let Some(cand) = &self.candidate {
             cand.validate()?;
-            if !cand.is_promotable() {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "candidate record missing required verification flags",
-                )));
-            }
-        }
-        match self.active_slot {
-            ToolchainSlot::Recovery => {}
-            ToolchainSlot::Stable if self.stable.is_none() => {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "active_slot is Stable but stable record is missing",
-                )));
-            }
-            ToolchainSlot::Candidate if self.candidate.is_none() => {
-                return Err(BootstrapError::CorruptLedger(String::from(
-                    "active_slot is Candidate but candidate record is missing",
-                )));
-            }
-            _ => {}
         }
 
         if self.receipts.len() > MAX_RECEIPTS {
@@ -1330,23 +1362,30 @@ impl ToolchainBootstrapStore {
         Ok(())
     }
 
-    /// Encodes the store into a CRC32-authenticated `CRNBST01` binary envelope.
-    pub fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
+    fn encode_with_generation_into(
+        &self,
+        ledger_generation: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), BootstrapError> {
         self.verify_integrity()?;
-        let mut out = Vec::with_capacity(512 + self.receipts.len() * 144);
+        out.clear();
+        let want = 512 + self.receipts.len() * 144;
+        if out.capacity() < want {
+            out.reserve(want - out.len());
+        }
         out.extend_from_slice(BOOTSTRAP_STORE_MAGIC);
         out.extend_from_slice(&BOOTSTRAP_STORE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.ledger_generation.to_le_bytes());
+        out.extend_from_slice(&ledger_generation.to_le_bytes());
         out.extend_from_slice(&self.toolchain_generation.to_le_bytes());
         out.push(self.active_slot as u8);
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&self.next_receipt_id.to_le_bytes());
         out.extend_from_slice(&self.chain_anchor_id.to_le_bytes());
         out.extend_from_slice(&self.chain_anchor_hash);
-        write_opt_record(&mut out, self.recovery.as_ref());
-        write_opt_record(&mut out, self.stable.as_ref());
-        write_opt_record(&mut out, self.previous_stable.as_ref());
-        write_opt_record(&mut out, self.candidate.as_ref());
+        write_opt_record(out, self.recovery.as_ref());
+        write_opt_record(out, self.stable.as_ref());
+        write_opt_record(out, self.previous_stable.as_ref());
+        write_opt_record(out, self.candidate.as_ref());
         out.extend_from_slice(&(self.receipts.len() as u32).to_le_bytes());
         for r in &self.receipts {
             out.extend_from_slice(&r.id.to_le_bytes());
@@ -1355,13 +1394,13 @@ impl ToolchainBootstrapStore {
             out.push(r.resulting_slot as u8);
             out.push(u8::from(r.ok));
             out.push(0);
-            write_opt_hash(&mut out, r.provenance_hash);
-            write_opt_hash(&mut out, r.compiler_sha256);
-            write_str(&mut out, &r.detail);
+            write_opt_hash(out, r.provenance_hash);
+            write_opt_hash(out, r.compiler_sha256);
+            write_str(out, &r.detail);
             out.extend_from_slice(&r.prev_hash);
             out.extend_from_slice(&r.entry_hash);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
         if out.len() > MAX_BOOTSTRAP_STORE_BYTES {
             return Err(BootstrapError::CorruptLedger(format!(
@@ -1370,7 +1409,30 @@ impl ToolchainBootstrapStore {
                 MAX_BOOTSTRAP_STORE_BYTES
             )));
         }
+        Ok(())
+    }
+
+    /// Encodes the store into `out` after clearing it, reusing buffer capacity with zero intermediate allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), BootstrapError> {
+        self.encode_with_generation_into(self.ledger_generation, out)
+    }
+
+    /// Encodes the store into a CRC32-authenticated `CRNBST01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
+        let mut out = Vec::with_capacity(512 + self.receipts.len() * 144);
+        self.encode_into(&mut out)?;
         Ok(out)
+    }
+
+    /// Validates a `CRNBST01` envelope (CRC32, magic, version, slot invariants, and full receipt SHA-256 chain)
+    /// without allocating any heap buffers, returning `(ledger_generation, toolchain_generation, receipt_count)`.
+    pub fn verify_encoded_bytes(raw: &[u8]) -> Result<(u64, u64, usize), BootstrapError> {
+        let meta = verify_encoded_meta(raw)?;
+        Ok((
+            meta.ledger_generation,
+            meta.toolchain_generation,
+            meta.receipt_count,
+        ))
     }
 
     /// Decodes and verifies a `CRNBST01` binary envelope (length, CRC32, magic, version,
@@ -1480,14 +1542,14 @@ impl ToolchainBootstrapStore {
         Ok(store)
     }
 
-    fn push_receipt(
+    fn push_receipt_owned(
         &mut self,
         timestamp_ns: u64,
         action: BootstrapAction,
         ok: bool,
         provenance_hash: Option<[u8; 32]>,
         compiler_sha256: Option<[u8; 32]>,
-        detail: &str,
+        detail: String,
     ) -> &BootstrapReceipt {
         if self.receipts.len() >= MAX_RECEIPTS {
             let evicted = self.receipts.remove(0);
@@ -1508,7 +1570,7 @@ impl ToolchainBootstrapStore {
             ok,
             provenance_hash,
             compiler_sha256,
-            detail: truncate_ascii(detail, MAX_TEXT_LEN),
+            detail,
             prev_hash,
             entry_hash: ZERO_HASH,
         };
@@ -1616,14 +1678,13 @@ pub fn restore_store_from<IO: BootstrapStoreIo>(io: &IO) -> RestoredBootstrapSto
     }
 }
 
-/// Durably commits a staged [`ToolchainBootstrapStore`] to the inactive bank (`1 - active_bank`)
-/// with preflight checks, recovery-immutability check, write, byte-exact readback verification,
-/// and crash reconciliation on any uncertain I/O outcome.
-pub fn commit_store_to<IO: BootstrapStoreIo>(
+/// Durably commits a staged [`ToolchainBootstrapStore`] to `1 - active_bank` reusing caller `encode_buf`.
+pub fn commit_store_to_with_buf<IO: BootstrapStoreIo>(
     io: &IO,
     staged: &ToolchainBootstrapStore,
     expected_prev_gen: u64,
     active_bank: Option<usize>,
+    encode_buf: &mut Vec<u8>,
 ) -> Result<(usize, u64), BootstrapPersistError> {
     let target_bank = match active_bank {
         Some(cur) => 1 - cur,
@@ -1631,19 +1692,22 @@ pub fn commit_store_to<IO: BootstrapStoreIo>(
     };
     let target_path = BOOTSTRAP_STORE_BANKS[target_bank];
 
-    // Preflight prior active bank to enforce immutable Recovery across durable commits.
+    // Preflight prior active bank with zero heap allocations to enforce immutable Recovery.
     if let Some(prev_bank) = active_bank {
         let prev_path = BOOTSTRAP_STORE_BANKS[prev_bank];
         match io.read_bank(prev_path) {
-            Ok(Some(bytes)) => match ToolchainBootstrapStore::decode(&bytes) {
-                Ok(prev_store) => {
-                    if prev_store.ledger_generation != expected_prev_gen {
+            Ok(Some(bytes)) => match verify_encoded_meta(&bytes) {
+                Ok(prev_meta) => {
+                    if prev_meta.ledger_generation != expected_prev_gen {
                         return Err(BootstrapPersistError::AbortedClean(format!(
                             "active bank {prev_bank} generation {} != expected {expected_prev_gen}",
-                            prev_store.ledger_generation
+                            prev_meta.ledger_generation
                         )));
                     }
-                    if prev_store.recovery.is_some() && prev_store.recovery != staged.recovery {
+                    if !recovery_bytes_compatible(
+                        prev_meta.recovery_bytes,
+                        staged.recovery.as_ref(),
+                    ) {
                         return Err(BootstrapPersistError::AbortedClean(String::from(
                             "refused to alter immutable recovery toolchain seed",
                         )));
@@ -1668,10 +1732,10 @@ pub fn commit_store_to<IO: BootstrapStoreIo>(
         }
     }
 
-    // Preflight inactive destination bank: refuse if it already holds a newer valid generation.
+    // Preflight inactive destination bank with zero heap allocations.
     match io.read_bank(target_path) {
         Ok(Some(existing)) => {
-            if let Ok(parsed) = ToolchainBootstrapStore::decode(&existing)
+            if let Ok(parsed) = verify_encoded_meta(&existing)
                 && parsed.ledger_generation > expected_prev_gen
             {
                 return Err(BootstrapPersistError::AbortedClean(format!(
@@ -1691,79 +1755,102 @@ pub fn commit_store_to<IO: BootstrapStoreIo>(
     let next_gen = expected_prev_gen.checked_add(1).ok_or_else(|| {
         BootstrapPersistError::AbortedClean(String::from("bootstrap ledger generation overflow"))
     })?;
-    let mut committed = staged.clone();
-    committed.ledger_generation = next_gen;
-    let encoded = committed
-        .encode()
+    staged
+        .encode_with_generation_into(next_gen, encode_buf)
         .map_err(|e| BootstrapPersistError::AbortedClean(format!("{e}")))?;
 
-    if let Err(write_err) = io.write_bank(target_path, &encoded) {
+    let ctx = ReconcileCtx {
+        target_bank,
+        active_bank,
+        expected_prev_gen,
+        staged,
+        next_gen,
+        expected_encoded: encode_buf,
+    };
+
+    if let Err(write_err) = io.write_bank(target_path, encode_buf) {
         return reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            &committed,
+            &ctx,
             format!("write to {target_path} failed: {write_err}"),
         );
     }
 
     match io.read_bank(target_path) {
-        Ok(Some(read_back)) if read_back == encoded => Ok((target_bank, next_gen)),
+        Ok(Some(read_back)) if read_back == *encode_buf => Ok((target_bank, next_gen)),
         Ok(Some(_)) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            &committed,
+            &ctx,
             format!("destination bank {target_path} readback mismatch"),
         ),
         Ok(None) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            &committed,
+            &ctx,
             format!("destination bank {target_path} missing on readback"),
         ),
         Err(read_err) => reconcile_after_write(
             io,
-            target_bank,
-            active_bank,
-            expected_prev_gen,
-            &committed,
+            &ctx,
             format!("destination bank {target_path} readback failed: {read_err}"),
         ),
     }
 }
 
-fn reconcile_after_write<IO: BootstrapStoreIo>(
+/// Durably commits a staged [`ToolchainBootstrapStore`] to the inactive bank (`1 - active_bank`)
+/// with preflight checks, recovery-immutability check, write, byte-exact readback verification,
+/// and crash reconciliation on any uncertain I/O outcome.
+pub fn commit_store_to<IO: BootstrapStoreIo>(
     io: &IO,
+    staged: &ToolchainBootstrapStore,
+    expected_prev_gen: u64,
+    active_bank: Option<usize>,
+) -> Result<(usize, u64), BootstrapPersistError> {
+    let mut encode_buf = Vec::with_capacity(512 + staged.receipts.len() * 144);
+    commit_store_to_with_buf(io, staged, expected_prev_gen, active_bank, &mut encode_buf)
+}
+
+struct ReconcileCtx<'a> {
     target_bank: usize,
     active_bank: Option<usize>,
     expected_prev_gen: u64,
-    staged_committed: &ToolchainBootstrapStore,
+    staged: &'a ToolchainBootstrapStore,
+    next_gen: u64,
+    expected_encoded: &'a [u8],
+}
+
+fn reconcile_after_write<IO: BootstrapStoreIo>(
+    io: &IO,
+    ctx: &ReconcileCtx<'_>,
     cause: String,
 ) -> Result<(usize, u64), BootstrapPersistError> {
+    let target_bank = ctx.target_bank;
+    let active_bank = ctx.active_bank;
+    let expected_prev_gen = ctx.expected_prev_gen;
+    let next_gen = ctx.next_gen;
     let target_path = BOOTSTRAP_STORE_BANKS[target_bank];
     let target_read = io.read_bank(target_path);
-    if let Ok(Some(bytes)) = &target_read
-        && let Ok(parsed) = ToolchainBootstrapStore::decode(bytes)
-    {
-        if parsed == *staged_committed {
-            return Ok((target_bank, staged_committed.ledger_generation));
+    if let Ok(Some(bytes)) = &target_read {
+        if bytes.as_slice() == ctx.expected_encoded {
+            return Ok((target_bank, next_gen));
         }
-        if parsed.ledger_generation > expected_prev_gen {
-            return Err(BootstrapPersistError::Ambiguous(format!(
-                "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
-                parsed.ledger_generation, staged_committed.ledger_generation
-            )));
+        if let Ok(parsed) = ToolchainBootstrapStore::decode(bytes) {
+            let mut staged_committed = ctx.staged.clone();
+            staged_committed.ledger_generation = next_gen;
+            if parsed == staged_committed {
+                return Ok((target_bank, next_gen));
+            }
+            if parsed.ledger_generation > expected_prev_gen {
+                return Err(BootstrapPersistError::Ambiguous(format!(
+                    "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {next_gen}",
+                    parsed.ledger_generation
+                )));
+            }
         }
     }
 
     let target_cleanly_not_committed = match target_read {
         Ok(None) => true,
-        Ok(Some(bytes)) => match ToolchainBootstrapStore::decode(&bytes) {
+        Ok(Some(bytes)) => match verify_encoded_meta(&bytes) {
             Err(_) => true,
             Ok(parsed) => parsed.ledger_generation <= expected_prev_gen,
         },
@@ -1779,7 +1866,7 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
         Some(prev_bank) => {
             let prev_path = BOOTSTRAP_STORE_BANKS[prev_bank];
             match io.read_bank(prev_path) {
-                Ok(Some(bytes)) => match ToolchainBootstrapStore::decode(&bytes) {
+                Ok(Some(bytes)) => match verify_encoded_meta(&bytes) {
                     Ok(parsed) if parsed.ledger_generation == expected_prev_gen => {
                         Err(BootstrapPersistError::AbortedClean(cause))
                     }
@@ -1803,7 +1890,7 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
             let other_bank = 1 - target_bank;
             match io.read_bank(BOOTSTRAP_STORE_BANKS[other_bank]) {
                 Ok(None) => Err(BootstrapPersistError::AbortedClean(cause)),
-                Ok(Some(bytes)) => match ToolchainBootstrapStore::decode(&bytes) {
+                Ok(Some(bytes)) => match verify_encoded_meta(&bytes) {
                     Err(_) => Err(BootstrapPersistError::AbortedClean(cause)),
                     Ok(parsed) if parsed.ledger_generation <= expected_prev_gen => {
                         Err(BootstrapPersistError::AbortedClean(cause))
@@ -1819,6 +1906,314 @@ fn reconcile_after_write<IO: BootstrapStoreIo>(
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SlotMeta {
+    generation: u64,
+    promotable: bool,
+}
+
+impl SlotMeta {
+    const fn from_record(r: &ToolchainRecord) -> Self {
+        Self {
+            generation: r.generation,
+            promotable: r.is_promotable(),
+        }
+    }
+}
+
+fn validate_slot_meta(
+    recovery: Option<SlotMeta>,
+    stable: Option<SlotMeta>,
+    previous_stable: Option<SlotMeta>,
+    candidate: Option<SlotMeta>,
+    active_slot: ToolchainSlot,
+    toolchain_generation: u64,
+) -> Result<(), BootstrapError> {
+    if let Some(rec) = recovery {
+        if rec.generation != 0 {
+            return Err(BootstrapError::CorruptLedger(String::from(
+                "recovery toolchain record must have generation 0",
+            )));
+        }
+    } else if stable.is_some()
+        || previous_stable.is_some()
+        || candidate.is_some()
+        || active_slot != ToolchainSlot::Recovery
+    {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "non-recovery slots present without recovery seed",
+        )));
+    }
+    if let Some(st) = stable {
+        if !st.promotable {
+            return Err(BootstrapError::CorruptLedger(String::from(
+                "stable record missing required bootstrap verification flags",
+            )));
+        }
+        if st.generation > toolchain_generation {
+            return Err(BootstrapError::CorruptLedger(String::from(
+                "stable generation exceeds store toolchain_generation",
+            )));
+        }
+    }
+    if let Some(prev) = previous_stable
+        && !prev.promotable
+    {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "previous_stable record missing required verification flags",
+        )));
+    }
+    if let Some(cand) = candidate
+        && !cand.promotable
+    {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "candidate record missing required verification flags",
+        )));
+    }
+    match active_slot {
+        ToolchainSlot::Recovery => Ok(()),
+        ToolchainSlot::Stable if stable.is_none() => Err(BootstrapError::CorruptLedger(
+            String::from("active_slot is Stable but stable record is missing"),
+        )),
+        ToolchainSlot::Candidate if candidate.is_none() => Err(BootstrapError::CorruptLedger(
+            String::from("active_slot is Candidate but candidate record is missing"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+struct VerifiedMeta<'a> {
+    ledger_generation: u64,
+    toolchain_generation: u64,
+    receipt_count: usize,
+    recovery_bytes: &'a [u8],
+}
+
+fn verify_opt_record_slice<'a>(
+    cur: &mut Cursor<'a>,
+) -> Result<(Option<SlotMeta>, &'a [u8]), BootstrapError> {
+    let start = cur.pos;
+    let tag = cur.u8()?;
+    match tag {
+        0 => Ok((None, &cur.buf[start..cur.pos])),
+        1 => {
+            let generation = cur.u64()?;
+            let provenance_hash = cur.hash32()?;
+            let compiler_sha256 = cur.hash32()?;
+            let linker_sha256 = cur.hash32()?;
+            let sysroot_manifest_sha256 = cur.hash32()?;
+            let source_closure_sha256 = cur.hash32()?;
+            let built_artifact_sha256 = cur.hash32()?;
+            let built_kernel_sha256 = cur.opt_hash32()?;
+            let differential_corpus_sha256 = cur.opt_hash32()?;
+            let target_triple = cur.str_slice(MAX_TARGET_LEN)?;
+            let deterministic_flags = cur.str_slice(MAX_FLAGS_LEN)?;
+            let verified_equivalence = cur.bool()?;
+            let verified_differential = cur.bool()?;
+            require_non_zero("provenance_hash", &provenance_hash)?;
+            require_non_zero("compiler_sha256", &compiler_sha256)?;
+            require_non_zero("linker_sha256", &linker_sha256)?;
+            require_non_zero("sysroot_manifest_sha256", &sysroot_manifest_sha256)?;
+            require_non_zero("source_closure_sha256", &source_closure_sha256)?;
+            require_non_zero("built_artifact_sha256", &built_artifact_sha256)?;
+            if let Some(kernel) = &built_kernel_sha256 {
+                require_non_zero("built_kernel_sha256", kernel)?;
+            }
+            if let Some(diff) = &differential_corpus_sha256 {
+                require_non_zero("differential_corpus_sha256", diff)?;
+            }
+            validate_ascii_field("target_triple", target_triple, MAX_TARGET_LEN, false)?;
+            validate_ascii_field(
+                "deterministic_flags",
+                deterministic_flags,
+                MAX_FLAGS_LEN,
+                true,
+            )?;
+            let promotable = verified_equivalence
+                && verified_differential
+                && differential_corpus_sha256.is_some()
+                && generation >= 1;
+            Ok((
+                Some(SlotMeta {
+                    generation,
+                    promotable,
+                }),
+                &cur.buf[start..cur.pos],
+            ))
+        }
+        _ => Err(BootstrapError::CorruptLedger(String::from(
+            "invalid optional toolchain record tag",
+        ))),
+    }
+}
+
+fn recovery_bytes_compatible(prev_rec_bytes: &[u8], staged_rec: Option<&ToolchainRecord>) -> bool {
+    let mut cur = Cursor::new(prev_rec_bytes);
+    match cur.u8() {
+        Ok(0) => return true,
+        Ok(1) => {}
+        _ => return false,
+    }
+    let Some(r) = staged_rec else {
+        return false;
+    };
+    let Ok(generation) = cur.u64() else {
+        return false;
+    };
+    generation == r.generation
+        && cur.hash32().ok().as_ref() == Some(&r.provenance_hash)
+        && cur.hash32().ok().as_ref() == Some(&r.compiler_sha256)
+        && cur.hash32().ok().as_ref() == Some(&r.linker_sha256)
+        && cur.hash32().ok().as_ref() == Some(&r.sysroot_manifest_sha256)
+        && cur.hash32().ok().as_ref() == Some(&r.source_closure_sha256)
+        && cur.hash32().ok().as_ref() == Some(&r.built_artifact_sha256)
+        && cur.opt_hash32().ok() == Some(r.built_kernel_sha256)
+        && cur.opt_hash32().ok() == Some(r.differential_corpus_sha256)
+        && cur.str_slice(MAX_TARGET_LEN).ok() == Some(r.target_triple.as_str())
+        && cur.str_slice(MAX_FLAGS_LEN).ok() == Some(r.deterministic_flags.as_str())
+        && cur.bool().ok() == Some(r.verified_equivalence)
+        && cur.bool().ok() == Some(r.verified_differential)
+        && cur.remaining() == 0
+}
+
+fn verify_encoded_meta(raw: &[u8]) -> Result<VerifiedMeta<'_>, BootstrapError> {
+    const MIN_BYTES: usize = 8 + 4 + 8 + 8 + 4 + 8 + 8 + 32 + 4 + 4 + 4;
+    if raw.len() < MIN_BYTES || raw.len() > MAX_BOOTSTRAP_STORE_BYTES {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "bootstrap ledger blob length out of bounds",
+        )));
+    }
+    let body = &raw[..raw.len() - 4];
+    let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+    if crc32_ieee(body) != want_crc {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "bootstrap ledger CRC32 mismatch",
+        )));
+    }
+    let mut cur = Cursor::new(body);
+    if cur.take(8)? != BOOTSTRAP_STORE_MAGIC {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "bootstrap ledger magic mismatch",
+        )));
+    }
+    let version = cur.u32()?;
+    if version != BOOTSTRAP_STORE_VERSION {
+        return Err(BootstrapError::CorruptLedger(format!(
+            "unsupported bootstrap ledger version {version}"
+        )));
+    }
+    let ledger_generation = cur.u64()?;
+    let toolchain_generation = cur.u64()?;
+    let active_slot = ToolchainSlot::from_u8(cur.u8()?).ok_or_else(|| {
+        BootstrapError::CorruptLedger(String::from("invalid active_slot discriminant"))
+    })?;
+    if cur.take(3)? != [0, 0, 0] {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "non-zero reserved header padding bytes",
+        )));
+    }
+    let next_receipt_id = cur.u64()?;
+    let chain_anchor_id = cur.u64()?;
+    let chain_anchor_hash = cur.hash32()?;
+    let (rec_meta, recovery_bytes) = verify_opt_record_slice(&mut cur)?;
+    let (stable_meta, _) = verify_opt_record_slice(&mut cur)?;
+    let (prev_stable_meta, _) = verify_opt_record_slice(&mut cur)?;
+    let (cand_meta, _) = verify_opt_record_slice(&mut cur)?;
+    validate_slot_meta(
+        rec_meta,
+        stable_meta,
+        prev_stable_meta,
+        cand_meta,
+        active_slot,
+        toolchain_generation,
+    )?;
+
+    let receipt_count = cur.u32()? as usize;
+    if receipt_count > MAX_RECEIPTS {
+        return Err(BootstrapError::CorruptLedger(format!(
+            "receipt count {receipt_count} exceeds {MAX_RECEIPTS}"
+        )));
+    }
+    if chain_anchor_id == 0 && !hashes_equal(&chain_anchor_hash, &ZERO_HASH) {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "non-zero chain_anchor_hash with chain_anchor_id 0",
+        )));
+    }
+    let mut expected_prev = chain_anchor_hash;
+    let mut expected_id = chain_anchor_id
+        .checked_add(1)
+        .ok_or(BootstrapError::GenerationOverflow)?;
+    for _ in 0..receipt_count {
+        let id = cur.u64()?;
+        let timestamp_ns = cur.u64()?;
+        let action = BootstrapAction::from_u8(cur.u8()?).ok_or_else(|| {
+            BootstrapError::CorruptLedger(String::from("invalid BootstrapAction discriminant"))
+        })?;
+        let resulting_slot = ToolchainSlot::from_u8(cur.u8()?).ok_or_else(|| {
+            BootstrapError::CorruptLedger(String::from("invalid receipt slot discriminant"))
+        })?;
+        let ok = cur.bool()?;
+        if cur.u8()? != 0 {
+            return Err(BootstrapError::CorruptLedger(String::from(
+                "non-zero receipt padding byte",
+            )));
+        }
+        let provenance_hash = cur.opt_hash32()?;
+        let compiler_sha256 = cur.opt_hash32()?;
+        let detail = cur.str_slice(MAX_TEXT_LEN)?;
+        let prev_hash = cur.hash32()?;
+        let entry_hash = cur.hash32()?;
+
+        if id != expected_id {
+            return Err(BootstrapError::CorruptLedger(format!(
+                "receipt id gap: expected {expected_id}, got {id}"
+            )));
+        }
+        if !hashes_equal(&prev_hash, &expected_prev) {
+            return Err(BootstrapError::CorruptLedger(format!(
+                "receipt {id} prev_hash mismatch"
+            )));
+        }
+        let computed = compute_receipt_entry_hash(&ReceiptHashFields {
+            id,
+            timestamp_ns,
+            action: action as u8,
+            resulting_slot: resulting_slot as u8,
+            ok,
+            provenance_hash,
+            compiler_sha256,
+            detail_bytes: detail.as_bytes(),
+            prev_hash,
+        });
+        if !hashes_equal(&entry_hash, &computed) {
+            return Err(BootstrapError::CorruptLedger(format!(
+                "receipt {id} entry_hash tampered"
+            )));
+        }
+        expected_prev = entry_hash;
+        expected_id = expected_id
+            .checked_add(1)
+            .ok_or(BootstrapError::GenerationOverflow)?;
+    }
+    if cur.remaining() != 0 {
+        return Err(BootstrapError::CorruptLedger(String::from(
+            "trailing bytes in bootstrap ledger envelope",
+        )));
+    }
+    if next_receipt_id != expected_id {
+        return Err(BootstrapError::CorruptLedger(format!(
+            "next_receipt_id {next_receipt_id} != expected {expected_id}"
+        )));
+    }
+
+    Ok(VerifiedMeta {
+        ledger_generation,
+        toolchain_generation,
+        receipt_count,
+        recovery_bytes,
+    })
 }
 
 fn hashes_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -1866,18 +2261,37 @@ fn validate_ascii_field(
     Ok(())
 }
 
-fn sanitize_detail(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::from("operator requested rollback");
+struct TruncatedAsciiWriter<'a>(&'a mut String, usize);
+
+impl fmt::Write for TruncatedAsciiWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.0.len() >= self.1 {
+                break;
+            }
+            let ch = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '?'
+            };
+            self.0.push(ch);
+        }
+        Ok(())
     }
-    truncate_ascii(trimmed, MAX_TEXT_LEN / 2)
 }
 
-fn truncate_ascii(raw: &str, limit: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(limit));
-    for b in raw.bytes() {
-        if out.len() >= limit {
+fn clean_detail_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "operator requested rollback"
+    } else {
+        trimmed
+    }
+}
+
+fn write_sanitized_reason(out: &mut String, reason: &str, max_reason_bytes: usize) {
+    for &b in reason.as_bytes().iter().take(max_reason_bytes) {
+        if out.len() >= MAX_TEXT_LEN {
             break;
         }
         let ch = if (0x20..=0x7E).contains(&b) {
@@ -1887,7 +2301,6 @@ fn truncate_ascii(raw: &str, limit: usize) -> String {
         };
         out.push(ch);
     }
-    out
 }
 
 fn hash_opt_32(h: &mut Sha256, opt: Option<[u8; 32]>) {
@@ -2048,7 +2461,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn string(&mut self, max_len: usize) -> Result<String, BootstrapError> {
+    fn str_slice(&mut self, max_len: usize) -> Result<&'a str, BootstrapError> {
         let len = usize::from(self.u16()?);
         if len > max_len {
             return Err(BootstrapError::CorruptLedger(format!(
@@ -2056,9 +2469,12 @@ impl<'a> Cursor<'a> {
             )));
         }
         let bytes = self.take(len)?;
-        let text = core::str::from_utf8(bytes).map_err(|_| {
+        core::str::from_utf8(bytes).map_err(|_| {
             BootstrapError::CorruptLedger(String::from("non-UTF-8 string in bootstrap ledger"))
-        })?;
-        Ok(String::from(text))
+        })
+    }
+
+    fn string(&mut self, max_len: usize) -> Result<String, BootstrapError> {
+        self.str_slice(max_len).map(String::from)
     }
 }

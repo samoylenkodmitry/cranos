@@ -4,7 +4,6 @@
 //! picture, so the desktop draws nothing while it is open. Keys and clicks from the network stop before
 //! the input queue.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,6 +11,9 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::hotkeys::{HotkeyAction, HotkeyModifiers};
+use cranos_runtime::kernel_session_docs_hotpath::{
+    format_lock_end_line_into, format_lock_keyboard_label_into, format_password_dots_into,
+};
 use cranos_runtime::lock::{self, Derive, Disk, Key, Press, Screen, Typed, View};
 use cranos_runtime::store_keys::Older;
 use cranos_runtime::session_end::{Goal, Origin};
@@ -27,7 +29,6 @@ use crate::cranpose_host::CranposeHost;
 use crate::input::{self, InputEvent, KeyCode, KeyedEvent};
 use crate::store_key::{self, file};
 use crate::sync::SpinMutex;
-use crate::ui_kit::counted;
 use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
 
 const KEY_PATH: &str = "/esp/EFI/cranos/LOCK.KEY";
@@ -212,7 +213,7 @@ enum Click {
 }
 
 struct State {
-    picture: RefCell<Picture>,
+    picture: RefCell<Rc<Picture>>,
     clicks: RefCell<Vec<Click>>,
     /// Counts the changes of the picture.
     changes: RefCell<Option<MutableState<u64>>>,
@@ -241,7 +242,7 @@ impl Drop for Cover {
 impl Cover {
     pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]], dark: bool) -> Self {
         let state = Rc::new(State {
-            picture: RefCell::new(picture(clock(), dark)),
+            picture: RefCell::new(Rc::new(picture(clock(), dark))),
             clicks: RefCell::default(),
             changes: RefCell::default(),
         });
@@ -285,33 +286,87 @@ impl Cover {
 
     /// Does the clicks and takes the new state into the picture.
     pub fn poll(&mut self, dark: bool) {
-        for click in self.state.clicks.take() {
-            match click {
-                Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
-                Click::Cancel => with(Screen::cancel),
-                Click::NextLayout => input::next_layout(),
-                // The panel of the desktop names the programs. This screen shows only their number, so a
-                // person who comes by learns no name and ends no program by force.
-                Click::End(goal) => {
-                    let _ = session_end::request(goal, Origin::Person);
+        let mut clicks = self.state.clicks.borrow_mut();
+        if !clicks.is_empty() {
+            let pending = core::mem::take(&mut *clicks);
+            drop(clicks);
+            for click in pending {
+                match click {
+                    Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
+                    Click::Cancel => with(Screen::cancel),
+                    Click::NextLayout => input::next_layout(),
+                    // The panel of the desktop names the programs. This screen shows only their number, so a
+                    // person who comes by learns no name and ends no program by force.
+                    Click::End(goal) => {
+                        let _ = session_end::request(goal, Origin::Person);
+                    }
+                    Click::KeepRunning => session_end::cancel(session_end::SESSION),
                 }
-                Click::KeepRunning => session_end::cancel(session_end::SESSION),
             }
-        }
-        let now = cpu::now_nanos();
-        let time = if now >= self.clock_ns {
-            self.clock_ns = now + 1_000_000_000;
-            clock()
         } else {
-            let old = self.state.picture.borrow();
-            (old.time.clone(), old.date.clone())
-        };
-        let picture = picture(time, dark);
-        if *self.state.picture.borrow() != picture {
-            self.state.picture.replace(picture);
-            if let Some(changes) = &*self.state.changes.borrow() {
+            drop(clicks);
+        }
+        if dark {
+            let changed = {
+                let mut cur = self.state.picture.borrow_mut();
+                if cur.dark {
+                    false
+                } else {
+                    self.clock_ns = 0;
+                    *cur = Rc::new(Picture { dark: true, ..Picture::default() });
+                    true
+                }
+            };
+            if changed && let Some(changes) = &*self.state.changes.borrow() {
                 changes.set(changes.get_non_reactive() + 1);
             }
+            return;
+        }
+        let now = cpu::now_nanos();
+        let next_clock = if now >= self.clock_ns || self.state.picture.borrow().dark {
+            self.clock_ns = now + 1_000_000_000;
+            Some(clock())
+        } else {
+            None
+        };
+        let keyboard = input::keyboard_status();
+        let layout = keyboard.can_switch.then(|| keyboard.layout.name());
+        let caps_lock = keyboard.caps_lock;
+        let screen = SCREEN.lock().view(now);
+        let ends = session_end::session_view().map(|view| End {
+            title: view.title,
+            programs: session_end::open_programs(),
+            cancel: view.cancel.is_some(),
+        });
+        let changed = {
+            let mut cur = self.state.picture.borrow_mut();
+            let clock_changed = next_clock
+                .as_ref()
+                .is_some_and(|(t, d)| *t != cur.time || *d != cur.date);
+            if cur.dark
+                || cur.layout != layout
+                || cur.caps_lock != caps_lock
+                || cur.screen != screen
+                || cur.ends != ends
+                || clock_changed
+            {
+                let (time, date) = next_clock.unwrap_or_else(|| (cur.time.clone(), cur.date.clone()));
+                *cur = Rc::new(Picture {
+                    dark: false,
+                    layout,
+                    caps_lock,
+                    screen,
+                    time,
+                    date,
+                    ends,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if changed && let Some(changes) = &*self.state.changes.borrow() {
+            changes.set(changes.get_non_reactive() + 1);
         }
     }
 }
@@ -335,11 +390,11 @@ fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
     let changes = rememberMutableStateOf(|| 0u64);
     state.changes.borrow_mut().get_or_insert(changes);
     let _ = changes.get();
-    let shown = state.picture.borrow().clone();
+    let shown = Rc::clone(&*state.picture.borrow());
     let state = Rc::clone(state);
     Box(Modifier::empty().fill_max_size(), BoxSpec::default(), move || {
         shell_ui::Wallpaper(width, height);
-        let (shown, state) = (shown.clone(), Rc::clone(&state));
+        let (shown, state) = (Rc::clone(&shown), Rc::clone(&state));
         if shown.dark {
             Box(Modifier::empty().fill_max_size().background(Color::BLACK).test_tag("display:off"), BoxSpec::default(), || {});
             return;
@@ -366,21 +421,22 @@ fn click(state: &Rc<State>, click: Click) -> impl Fn() + 'static {
 }
 
 #[composable(no_skip)]
-fn Entry(shown: &Picture, state: &Rc<State>) {
-    let (view, state) = (shown.screen.clone(), Rc::clone(state));
-    let (layout, caps_lock) = (shown.layout, shown.caps_lock);
+fn Entry(shown: &Rc<Picture>, state: &Rc<State>) {
+    let (shown, state) = (Rc::clone(shown), Rc::clone(state));
     Column(
         Modifier::empty(),
         ColumnSpec::default()
             .vertical_arrangement(LinearArrangement::spaced_by(space::M))
             .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
         move || {
+            let view = &shown.screen;
             SymbolView(Symbol::Lock, 36.0, WHITE);
             if !view.title.is_empty() {
                 Label(view.title.into(), strong(WHITE, size::HEADING), Modifier::empty().test_tag("lock:title"));
             }
             if let Some(name) = view.field {
-                let dots = "•".repeat(view.letters);
+                let mut dots = String::new();
+                format_password_dots_into(view.letters, &mut dots);
                 let cursor = Some(TextEdit::at_end(&dots));
                 let nothing = cranos_shell::text_mouse::OnEdit::new(|_| {});
                 TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), nothing);
@@ -390,7 +446,7 @@ fn Entry(shown: &Picture, state: &Rc<State>) {
             Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
             let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
             if view.field.is_some() {
-                Keys(layout, caps_lock, &state);
+                Keys(shown.layout, shown.caps_lock, &state);
             }
             let state = Rc::clone(&state);
             Row(
@@ -419,7 +475,8 @@ fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             if let Some(name) = layout {
-                let label = format!("Keyboard: {name}");
+                let mut label = String::new();
+                format_lock_keyboard_label_into(name, &mut label);
                 PushButton("lock:keyboard".into(), label, ButtonKind::Normal, true, click(&state, Click::NextLayout));
             }
             if caps_lock {
@@ -430,22 +487,20 @@ fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
 }
 
 #[composable(no_skip)]
-fn Ends(shown: &Picture, state: &Rc<State>) {
+fn Ends(shown: &Rc<Picture>, state: &Rc<State>) {
     if shown.screen.cancel {
         return;
     }
-    let (ends, state) = (shown.ends.clone(), Rc::clone(state));
+    let (shown, state) = (Rc::clone(shown), Rc::clone(state));
     Row(
         Modifier::empty().height(28.0),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || match &ends {
+        move || match &shown.ends {
             Some(End { title, programs, cancel }) => {
-                let line = match *programs {
-                    0 => format!("{title}."),
-                    n => format!("{title}. {} still open.", counted(n, "program is", "programs are")),
-                };
+                let mut line = String::new();
+                format_lock_end_line_into(title, *programs, &mut line);
                 Label(line, text(WHITE, size::BODY), Modifier::empty().test_tag("lock:ends"));
                 if *cancel {
                     PushButton("lock:keep".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::KeepRunning));

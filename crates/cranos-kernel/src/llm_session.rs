@@ -8,8 +8,12 @@ use cranos_llm::{
     ParallelRunner, RouteCrackEngine, Sampler,
 };
 
+use cranos_runtime::kernel_session_docs_hotpath::{
+    format_forced_tool_prompt_into, format_tool_call_id_into, parse_xml_function_call_into,
+    push_tool_context_full_notice, token_prefix_lcp,
+};
 use cranos_runtime::model_load::UploadPriority;
-use cranos_runtime::vram_layout::{discard_utf8_stream, push_json_escaped, push_utf8_stream_into};
+use cranos_runtime::vram_layout::{discard_utf8_stream, push_utf8_stream_into};
 
 use crate::cpu;
 use crate::kprintln;
@@ -169,61 +173,6 @@ enum InklingStreamMode {
     QwenTool,
 }
 
-/// Parses a MiniCPM5 / ZeroApp-2B XML function call body:
-/// ` name="exec_sandbox"><param name="code">mov rax, 42; ret</param>`
-/// into `(tool_name, compact_json_payload)` (unwrapping `<![CDATA[...]]>` when present).
-fn parse_xml_function_call(raw: &str) -> Option<(String, String)> {
-    let name_marker = "name=\"";
-    let n_pos = raw.find(name_marker)? + name_marker.len();
-    let n_end = raw[n_pos..].find('"')? + n_pos;
-    let tool_name = raw[n_pos..n_end].trim();
-    if tool_name.is_empty() {
-        return None;
-    }
-    let mut json = String::from("{");
-    let mut rest = &raw[n_end..];
-    let mut first = true;
-    while let Some(p_idx) = rest.find("<param") {
-        let after_tag = &rest[p_idx + 6..];
-        let Some(gt) = after_tag.find('>') else {
-            break;
-        };
-        let attrs = &after_tag[..gt];
-        let body_start = &after_tag[gt + 1..];
-        let Some(close_idx) = body_start.find("</param>") else {
-            break;
-        };
-        let mut val = &body_start[..close_idx];
-        if let Some(stripped) = val
-            .trim()
-            .strip_prefix("<![CDATA[")
-            .and_then(|s| s.strip_suffix("]]>"))
-        {
-            val = stripped;
-        }
-        if let Some(pn_off) = attrs.find(name_marker) {
-            let pn_s = pn_off + name_marker.len();
-            if let Some(pn_e) = attrs[pn_s..].find('"') {
-                let pname = attrs[pn_s..pn_s + pn_e].trim();
-                if !pname.is_empty() {
-                    if !first {
-                        json.push(',');
-                    }
-                    first = false;
-                    json.push('"');
-                    push_json_escaped(&mut json, pname);
-                    json.push_str("\":\"");
-                    push_json_escaped(&mut json, val);
-                    json.push('"');
-                }
-            }
-        }
-        rest = &body_start[close_idx + 8..];
-    }
-    json.push('}');
-    Some((String::from(tool_name), json))
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PerfMetrics {
     pub last_ttft_ms: u64,
@@ -380,6 +329,7 @@ pub struct LlmSession {
     header_buf: String,
     tool_name: String,
     tool_json_buf: String,
+    xml_json_buf: String,
     pending_tool_call: Option<(String, String)>,
     pending_build: Option<tools::BuildReceipt>,
     external_tools: bool,
@@ -542,6 +492,7 @@ impl LlmSession {
             header_buf: String::new(),
             tool_name: String::new(),
             tool_json_buf: String::new(),
+            xml_json_buf: String::new(),
             pending_tool_call: None,
             pending_build: None,
             external_tools: false,
@@ -1174,6 +1125,7 @@ impl LlmSession {
         self.header_buf.clear();
         self.tool_name.clear();
         self.tool_json_buf.clear();
+        self.xml_json_buf.clear();
         self.pending_tool_call = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
@@ -1228,6 +1180,7 @@ impl LlmSession {
         self.header_buf.clear();
         self.tool_name.clear();
         self.tool_json_buf.clear();
+        self.xml_json_buf.clear();
         self.pending_tool_call = None;
         self.cancel_pending_build();
         self.emitted_tool_calls.clear();
@@ -1283,9 +1236,11 @@ impl LlmSession {
         } = &req.tool_mode
         {
             let mut v = Vec::with_capacity(req.messages.len() + 1);
+            let mut content = String::new();
+            format_forced_tool_prompt_into(fname, &mut content);
             v.push(cranos_llm::ChatMessage {
                 role: cranos_llm::ChatRole::System,
-                content: alloc::format!("You must call the function `{}`.", fname),
+                content,
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -1320,14 +1275,7 @@ impl LlmSession {
         }
 
         // Exact token-ID longest common prefix (always leave >= 1 token to produce next logits).
-        let max_lcp = self
-            .kv_tokens
-            .len()
-            .min(full_tokens.len().saturating_sub(1));
-        let mut lcp = 0usize;
-        while lcp < max_lcp && self.kv_tokens[lcp] == full_tokens[lcp] {
-            lcp += 1;
-        }
+        let lcp = token_prefix_lcp(&self.kv_tokens, &full_tokens);
 
         let cur_loopcd = self.state_mut().loopcd_mode();
         let state_pos = self.state_pos();
@@ -1459,6 +1407,7 @@ impl LlmSession {
         self.header_buf.clear();
         self.tool_name.clear();
         self.tool_json_buf.clear();
+        self.xml_json_buf.clear();
         self.pending_tool_call = None;
         self.cancel_pending_build();
         self.external_tools = false;
@@ -1625,7 +1574,8 @@ impl LlmSession {
             }
             if tz.inkling2_invoke_tool_json_id == Some(tok) {
                 self.utf8_pending.clear();
-                self.tool_name = String::from(self.header_buf.trim());
+                self.tool_name.clear();
+                self.tool_name.push_str(self.header_buf.trim());
                 self.header_buf.clear();
                 self.tool_json_buf.clear();
                 self.stream_mode = InklingStreamMode::ToolJson;
@@ -1666,14 +1616,19 @@ impl LlmSession {
             if tz.tool_call_close_id == Some(tok) && self.stream_mode == InklingStreamMode::QwenTool
             {
                 self.utf8_pending.clear();
-                let raw = core::mem::take(&mut self.tool_json_buf);
+                let mut raw = core::mem::take(&mut self.tool_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
-                if let Some((name, json)) = crate::openai::parse_single_tool_call_body(&raw) {
+                let parsed = crate::openai::parse_single_tool_call_body(&raw);
+                raw.clear();
+                self.tool_json_buf = raw;
+                if let Some((name, json)) = parsed {
                     if self.external_tools {
                         let idx = self.emitted_tc_count;
                         self.emitted_tc_count += 1;
+                        let mut id = String::new();
+                        format_tool_call_id_into(self.tool_call_seq, idx, &mut id);
                         self.emitted_tool_calls.push(crate::openai::EmittedToolCall {
-                            id: alloc::format!("call_{}_{}", self.tool_call_seq, idx),
+                            id,
                             name,
                             arguments_json: json,
                         });
@@ -1711,12 +1666,21 @@ impl LlmSession {
             }
             if tz.xml_func_close_id == Some(tok) && self.stream_mode == InklingStreamMode::XmlTool {
                 self.utf8_pending.clear();
-                let raw = core::mem::take(&mut self.tool_json_buf);
+                let mut raw = core::mem::take(&mut self.tool_json_buf);
+                let mut name = core::mem::take(&mut self.tool_name);
+                let mut json = core::mem::take(&mut self.xml_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
-                if let Some((name, json)) = parse_xml_function_call(&raw) {
+                let ok = parse_xml_function_call_into(&raw, &mut name, &mut json);
+                raw.clear();
+                self.tool_json_buf = raw;
+                if ok {
                     self.pending_tool_call = Some((name, json));
                     return true;
                 }
+                name.clear();
+                json.clear();
+                self.tool_name = name;
+                self.xml_json_buf = json;
                 return false;
             }
             if self.stream_mode == InklingStreamMode::XmlTool {
@@ -1778,7 +1742,7 @@ impl LlmSession {
     }
 
     fn dispatch_pending_tool(&mut self, piece: &mut String) -> Option<StepResult> {
-        let (name, json) = self.pending_tool_call.take()?;
+        let (mut name, mut json) = self.pending_tool_call.take()?;
         let ctx = ToolContext {
             model_name: &self.model.config.name,
             model_size_mib: self.model_size_mib(),
@@ -1790,7 +1754,7 @@ impl LlmSession {
             decode_cores: self.decode_runner.worker_count(),
             caller: cranos_runtime::dev_loop::DevCaller::Llm,
         };
-        match cranos_runtime::tool_completion::dispatch_turn_tool(
+        let dispatched = cranos_runtime::tool_completion::dispatch_turn_tool(
             self.metrics.tool_calls,
             MAX_TOOL_HOPS_PER_TURN,
             tools::try_begin_invocation,
@@ -1805,7 +1769,8 @@ impl LlmSession {
                     cranos_runtime::tool_completion::DispatchedTool::Completed(outcome)
                 }
             },
-        ) {
+        );
+        let result = match dispatched {
             cranos_runtime::tool_completion::TurnDispatchOutcome::RejectedHopLimit
             | cranos_runtime::tool_completion::TurnDispatchOutcome::RejectedQueueFull => None,
             cranos_runtime::tool_completion::TurnDispatchOutcome::PendingAsync {
@@ -1833,7 +1798,19 @@ impl LlmSession {
                 );
                 self.complete_tool(piece, ticket, outcome)
             }
+        };
+        if name.capacity() > self.tool_name.capacity() {
+            name.clear();
+            self.tool_name = name;
         }
+        if json.capacity() > self.tool_json_buf.capacity() {
+            json.clear();
+            self.tool_json_buf = json;
+        } else if json.capacity() > self.xml_json_buf.capacity() {
+            json.clear();
+            self.xml_json_buf = json;
+        }
+        result
     }
 
     fn complete_tool(
@@ -1905,9 +1882,7 @@ impl LlmSession {
                 handle_id,
                 ..
             } => {
-                piece.push_str(&format!(
-                    "[Tool completed. Context full. Result stored as #{handle_id}. Turn ended.]\n"
-                ));
+                push_tool_context_full_notice(piece, handle_id);
                 None
             }
         };

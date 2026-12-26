@@ -325,6 +325,220 @@ pub struct FrameRef<'a> {
     pub payload: &'a [u8],
 }
 
+impl FrameRef<'_> {
+    /// Materializes an owned [`Frame`] for paths that retain or pass payloads by value.
+    pub fn to_owned(self) -> Frame {
+        Frame {
+            header: self.header,
+            payload: self.payload.to_vec(),
+        }
+    }
+}
+
+/// Fixed-capacity stack frame used by zero-allocation NVENC service command queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InlineWireFrame {
+    pub header: FrameHeader,
+    pub payload: [u8; 32],
+}
+
+impl InlineWireFrame {
+    pub(crate) fn new(
+        opcode: Opcode,
+        client_generation: u32,
+        seq: u64,
+        src: &[u8],
+    ) -> Result<Self, String> {
+        debug_assert!(src.len() <= 32);
+        if src.len() > 32 {
+            return Err(String::from("inline frame payload exceeds 32 bytes"));
+        }
+        let header = FrameHeader::new_request(opcode, client_generation, seq, src.len())?;
+        let mut payload = [0u8; 32];
+        payload[..src.len()].copy_from_slice(src);
+        Ok(Self { header, payload })
+    }
+
+    pub(crate) fn wire_len(&self) -> usize {
+        HEADER_BYTES + self.header.payload_len as usize
+    }
+
+    pub(crate) fn into_frame(self) -> Frame {
+        let len = self.header.payload_len as usize;
+        Frame {
+            header: self.header,
+            payload: self.payload[..len].to_vec(),
+        }
+    }
+
+    pub(crate) fn write_to_deque(&self, dst: &mut VecDeque<u8>) {
+        let len = self.header.payload_len as usize;
+        dst.reserve(HEADER_BYTES + len);
+        self.header.encode_into(dst);
+        dst.extend(&self.payload[..len]);
+    }
+
+    pub(crate) fn write_to_slice(&self, dst: &mut [u8]) -> usize {
+        let len = self.header.payload_len as usize;
+        let total = HEADER_BYTES + len;
+        dst[..HEADER_BYTES].copy_from_slice(&self.header.encode());
+        dst[HEADER_BYTES..total].copy_from_slice(&self.payload[..len]);
+        total
+    }
+}
+
+/// Bounded free-list of cleared `Vec<u8>` buffers for zero-allocation steady-state NVENC bitstreams.
+pub(crate) struct BitstreamPool {
+    bufs: Vec<Vec<u8>>,
+    max_keep: usize,
+}
+
+impl BitstreamPool {
+    pub(crate) const fn new(max_keep: usize) -> Self {
+        Self {
+            bufs: Vec::new(),
+            max_keep,
+        }
+    }
+
+    pub(crate) fn take(&mut self, needed_cap: usize) -> Vec<u8> {
+        if let Some(pos) = self.bufs.iter().position(|b| b.capacity() >= needed_cap) {
+            let mut buf = self.bufs.swap_remove(pos);
+            buf.clear();
+            return buf;
+        }
+        if let Some((pos, _)) = self
+            .bufs
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.capacity())
+        {
+            let mut buf = self.bufs.swap_remove(pos);
+            buf.clear();
+            if buf.capacity() < needed_cap {
+                buf.reserve(needed_cap);
+            }
+            return buf;
+        }
+        Vec::with_capacity(needed_cap)
+    }
+
+    pub(crate) fn put(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || self.max_keep == 0 {
+            return;
+        }
+        buf.clear();
+        if self.bufs.len() < self.max_keep {
+            self.bufs.push(buf);
+        } else if let Some((pos, _)) = self
+            .bufs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.capacity())
+            && self.bufs[pos].capacity() < buf.capacity()
+        {
+            self.bufs[pos] = buf;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bufs.clear();
+    }
+}
+
+pub(crate) fn drain_inline_frames_into(
+    queue: &mut VecDeque<InlineWireFrame>,
+    dst: &mut [u8],
+) -> usize {
+    let mut written = 0usize;
+    while let Some(front) = queue.front() {
+        let need = front.wire_len();
+        if dst.len() - written < need {
+            break;
+        }
+        let frame = queue.pop_front().unwrap();
+        written += frame.write_to_slice(&mut dst[written..written + need]);
+    }
+    written
+}
+
+/// Contiguous byte FIFO retaining its backing allocation across steady-state drain cycles.
+pub(crate) struct ByteStream {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl ByteStream {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.head)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head >= self.buf.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+
+    pub(crate) fn unread(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    fn prepare_append(&mut self, incoming: usize, compact_cap: usize) {
+        if self.head == 0 {
+            return;
+        }
+        let unread = self.buf.len() - self.head;
+        if unread == 0 {
+            self.clear();
+        } else if self.head >= unread || self.buf.len().saturating_add(incoming) > compact_cap {
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(unread);
+            self.head = 0;
+        }
+    }
+
+    pub(crate) fn append(&mut self, data: &[u8], compact_cap: usize) {
+        self.prepare_append(data.len(), compact_cap);
+        self.buf.extend_from_slice(data);
+    }
+
+    pub(crate) fn append_chunks(&mut self, chunks: &[&[u8]], total_len: usize, compact_cap: usize) {
+        self.prepare_append(total_len, compact_cap);
+        self.buf.reserve(total_len);
+        for chunk in chunks {
+            self.buf.extend_from_slice(chunk);
+        }
+    }
+
+    pub(crate) fn consume(&mut self, n: usize) {
+        self.head = self.head.saturating_add(n).min(self.buf.len());
+        if self.head >= self.buf.len() {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn drain_into(&mut self, dst: &mut [u8]) -> usize {
+        let avail = self.unread();
+        let take = avail.len().min(dst.len());
+        if take == 0 {
+            return 0;
+        }
+        dst[..take].copy_from_slice(&avail[..take]);
+        self.consume(take);
+        take
+    }
+}
+
 fn prepare_frame_header(
     opcode: Opcode,
     status_or_flags: u32,
@@ -522,6 +736,206 @@ pub(crate) fn validate_submit_fenced(
         return Err(String::from("invalid fenced Venus submission"));
     }
     Ok(())
+}
+
+pub(crate) fn pack_nvenc_init(
+    client_generation: u32,
+    seq: u64,
+    req: NvencInitReq,
+) -> Result<InlineWireFrame, String> {
+    if client_generation == 0 {
+        return Err(String::from("client_generation must be non-zero"));
+    }
+    if req.width == 0 || req.height == 0 || req.fps_num == 0 || req.fps_den == 0 {
+        return Err(String::from("NVENC dimensions and frame rate must be non-zero"));
+    }
+    let mut payload = [0u8; 32];
+    for (idx, field) in [
+        req.width,
+        req.height,
+        req.fps_num,
+        req.fps_den,
+        req.bitrate_bps,
+        req.max_bitrate_bps,
+        req.codec,
+        req.format,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        payload[idx * 4..idx * 4 + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    InlineWireFrame::new(Opcode::NvencInit, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_bind_resource(
+    client_generation: u32,
+    seq: u64,
+    req: NvencBindReq,
+) -> Result<InlineWireFrame, String> {
+    validate_user_client_gen(client_generation)?;
+    if req.slot_id >= MAX_NVENC_SLOTS {
+        return Err(format!("NVENC slot {} exceeds max {MAX_NVENC_SLOTS}", req.slot_id));
+    }
+    if req.mem_size == 0 || req.offset >= req.mem_size {
+        return Err(String::from("NVENC bind mem_size/offset out of range"));
+    }
+    let mut payload = [0u8; 32];
+    payload[0..4].copy_from_slice(&req.res_handle.to_le_bytes());
+    payload[4..8].copy_from_slice(&req.slot_id.to_le_bytes());
+    payload[8..12].copy_from_slice(&req.pitch.to_le_bytes());
+    payload[16..24].copy_from_slice(&req.mem_size.to_le_bytes());
+    payload[24..32].copy_from_slice(&req.offset.to_le_bytes());
+    InlineWireFrame::new(Opcode::NvencBindResource, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_encode_slot(
+    client_generation: u32,
+    seq: u64,
+    slot_id: u32,
+    flags: u32,
+    frame_index: u64,
+) -> Result<InlineWireFrame, String> {
+    validate_user_client_gen(client_generation)?;
+    if slot_id >= MAX_NVENC_SLOTS {
+        return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
+    }
+    let mut payload = [0u8; 16];
+    payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
+    payload[4..8].copy_from_slice(&flags.to_le_bytes());
+    payload[8..16].copy_from_slice(&frame_index.to_le_bytes());
+    InlineWireFrame::new(Opcode::NvencEncodeSlot, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_unbind_slot(
+    client_generation: u32,
+    seq: u64,
+    slot_id: u32,
+) -> Result<InlineWireFrame, String> {
+    validate_user_client_gen(client_generation)?;
+    if slot_id >= MAX_NVENC_SLOTS {
+        return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
+    }
+    let payload = pack_pair_u32(slot_id, 0);
+    InlineWireFrame::new(Opcode::NvencUnbindSlot, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_shutdown(client_generation: u32, seq: u64) -> Result<InlineWireFrame, String> {
+    if client_generation == 0 {
+        return Err(String::from("client_generation must be non-zero"));
+    }
+    InlineWireFrame::new(Opcode::NvencShutdown, client_generation, seq, &[])
+}
+
+pub(crate) fn pack_nvenc_read_chunk(
+    client_generation: u32,
+    seq: u64,
+    frame_index: u64,
+    offset: u32,
+    max_len: u32,
+) -> Result<InlineWireFrame, String> {
+    if client_generation == 0 {
+        return Err(String::from("client_generation must be non-zero"));
+    }
+    if max_len == 0 {
+        return Err(String::from("NVENC read chunk max_len must be non-zero"));
+    }
+    let mut payload = [0u8; 16];
+    payload[0..8].copy_from_slice(&frame_index.to_le_bytes());
+    payload[8..12].copy_from_slice(&offset.to_le_bytes());
+    payload[12..16].copy_from_slice(&max_len.to_le_bytes());
+    InlineWireFrame::new(Opcode::NvencReadChunk, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_alloc_host_slot(
+    client_generation: u32,
+    seq: u64,
+    slot_id: u32,
+    pitch_bytes: u32,
+) -> Result<InlineWireFrame, String> {
+    if !is_host_nvenc_generation(client_generation) {
+        return Err(String::from(
+            "ALLOC_HOST_SLOT requires reserved host client_generation",
+        ));
+    }
+    if seq == 0 {
+        return Err(String::from("ALLOC_HOST_SLOT seq must be non-zero"));
+    }
+    if slot_id >= MAX_HOST_NVENC_SLOTS {
+        return Err(format!(
+            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+        ));
+    }
+    if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
+        return Err(format!(
+            "host NVENC pitch {pitch_bytes} must be non-zero and 4-byte aligned"
+        ));
+    }
+    let payload = pack_pair_u32(slot_id, pitch_bytes);
+    InlineWireFrame::new(Opcode::NvencAllocHostSlot, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_encode_host_slot(
+    client_generation: u32,
+    seq: u64,
+    slot_id: u32,
+    flags: u32,
+    frame_index: u64,
+    slot_generation: u64,
+) -> Result<InlineWireFrame, String> {
+    if !is_host_nvenc_generation(client_generation) {
+        return Err(String::from(
+            "ENCODE_HOST_SLOT requires reserved host client_generation",
+        ));
+    }
+    if seq == 0 {
+        return Err(String::from("ENCODE_HOST_SLOT seq must be non-zero"));
+    }
+    if slot_id >= MAX_HOST_NVENC_SLOTS {
+        return Err(format!(
+            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+        ));
+    }
+    if (flags & !1u32) != 0 {
+        return Err(format!("invalid host NVENC encode flags {flags:#x}"));
+    }
+    if slot_generation == 0 {
+        return Err(String::from("ENCODE_HOST_SLOT slot_generation must be non-zero"));
+    }
+    let mut payload = [0u8; 24];
+    payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
+    payload[4..8].copy_from_slice(&flags.to_le_bytes());
+    payload[8..16].copy_from_slice(&frame_index.to_le_bytes());
+    payload[16..24].copy_from_slice(&slot_generation.to_le_bytes());
+    InlineWireFrame::new(Opcode::NvencEncodeHostSlot, client_generation, seq, &payload)
+}
+
+pub(crate) fn pack_nvenc_free_host_slot(
+    client_generation: u32,
+    seq: u64,
+    slot_id: u32,
+    slot_generation: u64,
+) -> Result<InlineWireFrame, String> {
+    if !is_host_nvenc_generation(client_generation) {
+        return Err(String::from(
+            "FREE_HOST_SLOT requires reserved host client_generation",
+        ));
+    }
+    if seq == 0 {
+        return Err(String::from("FREE_HOST_SLOT seq must be non-zero"));
+    }
+    if slot_id >= MAX_HOST_NVENC_SLOTS {
+        return Err(format!(
+            "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+        ));
+    }
+    if slot_generation == 0 {
+        return Err(String::from("FREE_HOST_SLOT slot_generation must be non-zero"));
+    }
+    let mut payload = [0u8; 16];
+    payload[0..4].copy_from_slice(&slot_id.to_le_bytes());
+    payload[8..16].copy_from_slice(&slot_generation.to_le_bytes());
+    InlineWireFrame::new(Opcode::NvencFreeHostSlot, client_generation, seq, &payload)
 }
 
 /// Complete decoded wire frame.
@@ -790,26 +1204,7 @@ impl Frame {
         seq: u64,
         req: NvencInitReq,
     ) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
-        }
-        if req.width == 0 || req.height == 0 || req.fps_num == 0 || req.fps_den == 0 {
-            return Err(String::from("NVENC dimensions and frame rate must be non-zero"));
-        }
-        let mut payload = Vec::with_capacity(32);
-        for field in [
-            req.width,
-            req.height,
-            req.fps_num,
-            req.fps_den,
-            req.bitrate_bps,
-            req.max_bitrate_bps,
-            req.codec,
-            req.format,
-        ] {
-            payload.extend_from_slice(&field.to_le_bytes());
-        }
-        Self::new_request(Opcode::NvencInit, client_generation, seq, payload)
+        pack_nvenc_init(client_generation, seq, req).map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_bind_resource(
@@ -817,25 +1212,7 @@ impl Frame {
         seq: u64,
         req: NvencBindReq,
     ) -> Result<Self, String> {
-        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "client_generation must be non-zero and below reserved host range",
-            ));
-        }
-        if req.slot_id >= MAX_NVENC_SLOTS {
-            return Err(format!("NVENC slot {} exceeds max {MAX_NVENC_SLOTS}", req.slot_id));
-        }
-        if req.mem_size == 0 || req.offset >= req.mem_size {
-            return Err(String::from("NVENC bind mem_size/offset out of range"));
-        }
-        let mut payload = Vec::with_capacity(32);
-        payload.extend_from_slice(&req.res_handle.to_le_bytes());
-        payload.extend_from_slice(&req.slot_id.to_le_bytes());
-        payload.extend_from_slice(&req.pitch.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&req.mem_size.to_le_bytes());
-        payload.extend_from_slice(&req.offset.to_le_bytes());
-        Self::new_request(Opcode::NvencBindResource, client_generation, seq, payload)
+        pack_nvenc_bind_resource(client_generation, seq, req).map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_encode_slot(
@@ -845,19 +1222,8 @@ impl Frame {
         flags: u32,
         frame_index: u64,
     ) -> Result<Self, String> {
-        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "client_generation must be non-zero and below reserved host range",
-            ));
-        }
-        if slot_id >= MAX_NVENC_SLOTS {
-            return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
-        }
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&slot_id.to_le_bytes());
-        payload.extend_from_slice(&flags.to_le_bytes());
-        payload.extend_from_slice(&frame_index.to_le_bytes());
-        Self::new_request(Opcode::NvencEncodeSlot, client_generation, seq, payload)
+        pack_nvenc_encode_slot(client_generation, seq, slot_id, flags, frame_index)
+            .map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_unbind_slot(
@@ -865,25 +1231,11 @@ impl Frame {
         seq: u64,
         slot_id: u32,
     ) -> Result<Self, String> {
-        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "client_generation must be non-zero and below reserved host range",
-            ));
-        }
-        if slot_id >= MAX_NVENC_SLOTS {
-            return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
-        }
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&slot_id.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        Self::new_request(Opcode::NvencUnbindSlot, client_generation, seq, payload)
+        pack_nvenc_unbind_slot(client_generation, seq, slot_id).map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_shutdown(client_generation: u32, seq: u64) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
-        }
-        Self::new_request(Opcode::NvencShutdown, client_generation, seq, Vec::new())
+        pack_nvenc_shutdown(client_generation, seq).map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_read_chunk(
@@ -893,17 +1245,8 @@ impl Frame {
         offset: u32,
         max_len: u32,
     ) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
-        }
-        if max_len == 0 {
-            return Err(String::from("NVENC read chunk max_len must be non-zero"));
-        }
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&frame_index.to_le_bytes());
-        payload.extend_from_slice(&offset.to_le_bytes());
-        payload.extend_from_slice(&max_len.to_le_bytes());
-        Self::new_request(Opcode::NvencReadChunk, client_generation, seq, payload)
+        pack_nvenc_read_chunk(client_generation, seq, frame_index, offset, max_len)
+            .map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_alloc_host_slot(
@@ -912,28 +1255,8 @@ impl Frame {
         slot_id: u32,
         pitch_bytes: u32,
     ) -> Result<Self, String> {
-        if !is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "ALLOC_HOST_SLOT requires reserved host client_generation",
-            ));
-        }
-        if seq == 0 {
-            return Err(String::from("ALLOC_HOST_SLOT seq must be non-zero"));
-        }
-        if slot_id >= MAX_HOST_NVENC_SLOTS {
-            return Err(format!(
-                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-            ));
-        }
-        if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
-            return Err(format!(
-                "host NVENC pitch {pitch_bytes} must be non-zero and 4-byte aligned"
-            ));
-        }
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&slot_id.to_le_bytes());
-        payload.extend_from_slice(&pitch_bytes.to_le_bytes());
-        Self::new_request(Opcode::NvencAllocHostSlot, client_generation, seq, payload)
+        pack_nvenc_alloc_host_slot(client_generation, seq, slot_id, pitch_bytes)
+            .map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_encode_host_slot(
@@ -944,31 +1267,15 @@ impl Frame {
         frame_index: u64,
         slot_generation: u64,
     ) -> Result<Self, String> {
-        if !is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "ENCODE_HOST_SLOT requires reserved host client_generation",
-            ));
-        }
-        if seq == 0 {
-            return Err(String::from("ENCODE_HOST_SLOT seq must be non-zero"));
-        }
-        if slot_id >= MAX_HOST_NVENC_SLOTS {
-            return Err(format!(
-                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-            ));
-        }
-        if (flags & !1u32) != 0 {
-            return Err(format!("invalid host NVENC encode flags {flags:#x}"));
-        }
-        if slot_generation == 0 {
-            return Err(String::from("ENCODE_HOST_SLOT slot_generation must be non-zero"));
-        }
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(&slot_id.to_le_bytes());
-        payload.extend_from_slice(&flags.to_le_bytes());
-        payload.extend_from_slice(&frame_index.to_le_bytes());
-        payload.extend_from_slice(&slot_generation.to_le_bytes());
-        Self::new_request(Opcode::NvencEncodeHostSlot, client_generation, seq, payload)
+        pack_nvenc_encode_host_slot(
+            client_generation,
+            seq,
+            slot_id,
+            flags,
+            frame_index,
+            slot_generation,
+        )
+        .map(InlineWireFrame::into_frame)
     }
 
     pub fn nvenc_free_host_slot(
@@ -977,27 +1284,8 @@ impl Frame {
         slot_id: u32,
         slot_generation: u64,
     ) -> Result<Self, String> {
-        if !is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "FREE_HOST_SLOT requires reserved host client_generation",
-            ));
-        }
-        if seq == 0 {
-            return Err(String::from("FREE_HOST_SLOT seq must be non-zero"));
-        }
-        if slot_id >= MAX_HOST_NVENC_SLOTS {
-            return Err(format!(
-                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
-            ));
-        }
-        if slot_generation == 0 {
-            return Err(String::from("FREE_HOST_SLOT slot_generation must be non-zero"));
-        }
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&slot_id.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&slot_generation.to_le_bytes());
-        Self::new_request(Opcode::NvencFreeHostSlot, client_generation, seq, payload)
+        pack_nvenc_free_host_slot(client_generation, seq, slot_id, slot_generation)
+            .map(InlineWireFrame::into_frame)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -1389,8 +1677,19 @@ pub struct NvencEncodeResp {
     pub chunk: Vec<u8>,
 }
 
-impl NvencEncodeResp {
-    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+/// Borrowed zero-allocation view of `OP_NVENC_ENCODE_SLOT` / `OP_ENCODE_HOST_SLOT` reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvencEncodeRespRef<'a> {
+    pub frame_index: u64,
+    pub total_bitstream_bytes: u32,
+    pub encode_us: u32,
+    pub picture_type: u32,
+    pub chunk: &'a [u8],
+}
+
+impl<'a> NvencEncodeRespRef<'a> {
+    /// Parses an NVENC encode reply payload in place without copying chunk bytes.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 24 {
             return Err(format!(
                 "NVENC_ENCODE_SLOT response too short ({})",
@@ -1422,7 +1721,20 @@ impl NvencEncodeResp {
             total_bitstream_bytes,
             encode_us,
             picture_type,
-            chunk: payload[24..].to_vec(),
+            chunk: &payload[24..],
+        })
+    }
+}
+
+impl NvencEncodeResp {
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        let r = NvencEncodeRespRef::decode(payload)?;
+        Ok(Self {
+            frame_index: r.frame_index,
+            total_bitstream_bytes: r.total_bitstream_bytes,
+            encode_us: r.encode_us,
+            picture_type: r.picture_type,
+            chunk: r.chunk.to_vec(),
         })
     }
 }

@@ -24,9 +24,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_protocol::{
-    AllocHostSlotResp, Frame, FrameHeader, MAX_HOST_NVENC_SLOT_BYTES, MAX_HOST_NVENC_SLOTS,
-    MAX_PAYLOAD, NvencEncodeResp, NvencInitReq, Opcode, ServiceBackingRegions, WireStatus,
-    validate_host_slot_pfn_runs,
+    AllocHostSlotResp, BitstreamPool, Frame, FrameHeader, FrameRef, InlineWireFrame,
+    MAX_HOST_NVENC_SLOT_BYTES, MAX_HOST_NVENC_SLOTS, MAX_PAYLOAD, NvencEncodeRespRef,
+    NvencInitReq, Opcode, ServiceBackingRegions, WireStatus, drain_inline_frames_into,
+    pack_nvenc_alloc_host_slot, pack_nvenc_encode_host_slot, pack_nvenc_free_host_slot,
+    pack_nvenc_init, pack_nvenc_read_chunk, pack_nvenc_shutdown, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::{
     HOST_NVENC_CHANNELS, host_nvenc_channel_gen, host_nvenc_channel_index,
@@ -229,6 +231,7 @@ struct HostChannel {
     slots: [Option<HostSlot>; MAX_HOST_NVENC_SLOTS as usize],
     pending: Option<PendingHostOp>,
     completed_frames: u64,
+    bitstream_pool: BitstreamPool,
 }
 
 impl HostChannel {
@@ -238,6 +241,7 @@ impl HostChannel {
             slots: [None, None],
             pending: None,
             completed_frames: 0,
+            bitstream_pool: BitstreamPool::new(4),
         }
     }
 
@@ -273,7 +277,7 @@ pub struct HostNvencPool {
     channels: [HostChannel; HOST_NVENC_CHANNELS],
     pinned_ranges: BTreeMap<u64, Range<u64>>,
     seen_slot_generations: BTreeSet<u64>,
-    tx_frames: VecDeque<Frame>,
+    tx_frames: VecDeque<InlineWireFrame>,
     events: VecDeque<HostNvencEvent>,
 }
 
@@ -351,7 +355,30 @@ impl HostNvencPool {
 
     /// Pops the next whole host->service `"CGPU"` frame without mid-frame tearing.
     pub fn pop_service_tx_frame(&mut self) -> Option<Frame> {
-        self.tx_frames.pop_front()
+        self.tx_frames.pop_front().map(InlineWireFrame::into_frame)
+    }
+
+    /// Encodes the next whole host->service `"CGPU"` frame directly into `dst` without
+    /// intermediate allocation. Returns `false` when no frame is queued.
+    pub fn write_next_service_tx_to_deque(&mut self, dst: &mut VecDeque<u8>) -> bool {
+        let Some(frame) = self.tx_frames.pop_front() else {
+            return false;
+        };
+        frame.write_to_deque(dst);
+        true
+    }
+
+    /// Drains whole queued host->service `"CGPU"` frames directly into `dst` without allocating.
+    pub fn drain_service_tx_into(&mut self, dst: &mut [u8]) -> usize {
+        drain_inline_frames_into(&mut self.tx_frames, dst)
+    }
+
+    /// Returns a consumed `HostEncodedFrame.bitstream` buffer back into `channel`'s pool for
+    /// zero-allocation steady-state encoding.
+    pub fn recycle_encoded_bitstream(&mut self, channel: usize, bitstream: Vec<u8>) {
+        if let Some(ch) = self.channels.get_mut(channel) {
+            ch.bitstream_pool.put(bitstream);
+        }
     }
 
     /// Returns `true` while any host NVENC frame is queued or awaiting a GPU-service reply.
@@ -468,7 +495,7 @@ impl HostNvencPool {
             ));
         }
         let seq = self.alloc_seq();
-        let frame = Frame::nvenc_init(cgen, seq, req)?;
+        let frame = pack_nvenc_init(cgen, seq, req)?;
         self.channels[channel].pending = Some(PendingHostOp::Init { seq, req });
         self.tx_frames.push_back(frame);
         Ok(())
@@ -525,7 +552,7 @@ impl HostNvencPool {
             ));
         }
         let seq = self.alloc_seq();
-        let frame = Frame::nvenc_alloc_host_slot(cgen, seq, slot_id, pitch_bytes)?;
+        let frame = pack_nvenc_alloc_host_slot(cgen, seq, slot_id, pitch_bytes)?;
         self.channels[channel].pending = Some(PendingHostOp::Alloc {
             seq,
             slot_id,
@@ -657,7 +684,7 @@ impl HostNvencPool {
         };
         let seq = self.alloc_seq();
         let frame =
-            Frame::nvenc_encode_host_slot(cgen, seq, slot_id, flags, frame_index, slot_generation)?;
+            pack_nvenc_encode_host_slot(cgen, seq, slot_id, flags, frame_index, slot_generation)?;
         self.channels[channel].pending = Some(PendingHostOp::Encode {
             seq,
             slot_id,
@@ -699,7 +726,7 @@ impl HostNvencPool {
         }
         let slot_generation = slot.slot_generation;
         let seq = self.alloc_seq();
-        let frame = Frame::nvenc_free_host_slot(cgen, seq, slot_id, slot_generation)?;
+        let frame = pack_nvenc_free_host_slot(cgen, seq, slot_id, slot_generation)?;
         if let Some(slot) = self.channels[channel].slots[slot_id as usize].as_mut() {
             slot.state = HostSlotState::Freeing;
         }
@@ -730,7 +757,7 @@ impl HostNvencPool {
             return Err(format!("host NVENC channel {channel} has no open session"));
         }
         let seq = self.alloc_seq();
-        let frame = Frame::nvenc_shutdown(cgen, seq)?;
+        let frame = pack_nvenc_shutdown(cgen, seq)?;
         self.channels[channel].pending = Some(PendingHostOp::Shutdown { seq });
         self.tx_frames.push_back(frame);
         Ok(())
@@ -841,6 +868,7 @@ impl HostNvencPool {
             }
             ch.session = None;
             ch.slots = [None, None];
+            ch.bitstream_pool.clear();
         }
         self.events.push_back(HostNvencEvent::ServiceLost);
     }
@@ -852,6 +880,22 @@ impl HostNvencPool {
     pub fn handle_service_frame(
         &mut self,
         frame: Frame,
+        page_hook: impl FnMut(HostPageOp<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.handle_service_frame_ref(
+            FrameRef {
+                header: frame.header,
+                payload: &frame.payload,
+            },
+            page_hook,
+        )
+    }
+
+    /// Processes one borrowed decoded `"CGPU"` frame belonging to a host NVENC channel without
+    /// copying or allocating on steady-state encode paths.
+    pub fn handle_service_frame_ref(
+        &mut self,
+        frame: FrameRef<'_>,
         mut page_hook: impl FnMut(HostPageOp<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(channel) = host_nvenc_channel_index(frame.header.client_generation) else {
@@ -925,7 +969,7 @@ impl HostNvencPool {
                         height,
                         pitch_bytes,
                         expected_size,
-                        &frame.payload,
+                        frame.payload,
                         &mut page_hook,
                     );
                     if res.is_err() {
@@ -955,12 +999,14 @@ impl HostNvencPool {
                         result: Err(wire_err("ENCODE_HOST_SLOT", status)),
                     });
                 } else {
-                    match NvencEncodeResp::decode(&frame.payload) {
+                    match NvencEncodeRespRef::decode(frame.payload) {
                         Ok(resp)
                             if resp.frame_index == frame_index
                                 && (resp.total_bitstream_bytes as usize) <= MAX_NVENC_BITSTREAM =>
                         {
                             let total = resp.total_bitstream_bytes as usize;
+                            let mut assembled = self.channels[channel].bitstream_pool.take(total);
+                            assembled.extend_from_slice(resp.chunk);
                             if resp.chunk.len() == total {
                                 if let Some(sess) = self.channels[channel].session.as_mut() {
                                     sess.sent_first_frame = true;
@@ -977,12 +1023,10 @@ impl HostNvencPool {
                                         frame_index,
                                         encode_us: resp.encode_us,
                                         picture_type: resp.picture_type,
-                                        bitstream: resp.chunk,
+                                        bitstream: assembled,
                                     }),
                                 });
                             } else {
-                                let mut assembled = Vec::with_capacity(total);
-                                assembled.extend_from_slice(&resp.chunk);
                                 self.request_next_chunk(
                                     channel,
                                     slot_id,
@@ -1030,6 +1074,7 @@ impl HostNvencPool {
                 ..
             } => {
                 if status != Some(WireStatus::Ok) {
+                    self.channels[channel].bitstream_pool.put(assembled);
                     if drops_service_session(status) {
                         self.channels[channel].orphan_live_slots();
                     }
@@ -1043,19 +1088,20 @@ impl HostNvencPool {
                     || frame.payload.len() > requested_max
                     || assembled.len().saturating_add(frame.payload.len()) > total_bytes
                 {
+                    let got_len = frame.payload.len();
+                    let assembled_len = assembled.len();
+                    self.channels[channel].bitstream_pool.put(assembled);
                     self.channels[channel].orphan_live_slots();
                     self.events.push_back(HostNvencEvent::Encoded {
                         channel,
                         slot_id,
                         frame_index,
                         result: Err(format!(
-                            "NVENC_READ_CHUNK invalid chunk len {} (requested_max={requested_max}, assembled={}, total={total_bytes})",
-                            frame.payload.len(),
-                            assembled.len()
+                            "NVENC_READ_CHUNK invalid chunk len {got_len} (requested_max={requested_max}, assembled={assembled_len}, total={total_bytes})",
                         )),
                     });
                 } else {
-                    assembled.extend_from_slice(&frame.payload);
+                    assembled.extend_from_slice(frame.payload);
                     if assembled.len() < total_bytes {
                         self.request_next_chunk(
                             channel,
@@ -1221,13 +1267,14 @@ impl HostNvencPool {
         assembled: Vec<u8>,
     ) {
         let Some(cgen) = host_nvenc_channel_gen(channel) else {
+            self.channels[channel].bitstream_pool.put(assembled);
             return;
         };
         let offset = assembled.len() as u32;
         let remaining = total_bytes.saturating_sub(assembled.len());
         let max_len = remaining.min(MAX_PAYLOAD);
         let seq = self.alloc_seq();
-        match Frame::nvenc_read_chunk(cgen, seq, frame_index, offset, max_len as u32) {
+        match pack_nvenc_read_chunk(cgen, seq, frame_index, offset, max_len as u32) {
             Ok(frame) => {
                 self.channels[channel].pending = Some(PendingHostOp::EncodeChunks {
                     seq,
@@ -1242,6 +1289,7 @@ impl HostNvencPool {
                 self.tx_frames.push_back(frame);
             }
             Err(err) => {
+                self.channels[channel].bitstream_pool.put(assembled);
                 self.channels[channel].orphan_live_slots();
                 self.events.push_back(HostNvencEvent::Encoded {
                     channel,

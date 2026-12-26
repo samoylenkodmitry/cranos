@@ -1952,6 +1952,20 @@ impl VenusBridge {
         Some((entry.token, take, entry.npt_action))
     }
 
+    /// Pops the next completed VirtIO-GPU response into caller-owned `dst` (retaining `dst`'s
+    /// capacity for zero steady-state allocations without truncating oversized replies), returning
+    /// `(token, npt_action)`.
+    pub fn pop_guest_completion_vec(
+        &mut self,
+        grant: ClientGrant,
+        dst: &mut Vec<u8>,
+    ) -> Option<(u16, Option<GuestNptAction>)> {
+        let entry = self.pop_ready_entry(grant)?;
+        dst.clear();
+        dst.extend_from_slice(entry.reply.as_slice());
+        Some((entry.token, entry.npt_action))
+    }
+
     // The pending record owns the range until confirmation or quarantine. A guest
     // completion can be dropped during teardown, even after the resource was removed.
     fn begin_blob_unmap(
@@ -2272,7 +2286,9 @@ impl VenusBridge {
         })
     }
 
-    fn handle_service_frame_ref(&mut self, frame: FrameRef<'_>) -> Result<(), String> {
+    /// Processes one already-decoded borrowed wire frame received from the GPU-service VM
+    /// without allocating a `Frame` payload vector.
+    pub fn handle_service_frame_ref(&mut self, frame: FrameRef<'_>) -> Result<(), String> {
         let completed_grant = self.handle_service_frame_inner(frame)?;
         if let Some(grant) = completed_grant {
             self.drain_client_queue(grant)?;

@@ -1230,6 +1230,83 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_venus_v2_nested_probe (Phase 22: VirtIO-GPU Venus 3D fence ring +
+            # Real Linux 6.18.65 VMCALL Zygote/V2 multi-window bridge + 2-level App Re-Snapshot
+            # Base -> Child A -> CRNVTXL2 -> Destroy 0 B -> Cold-Reload -> Grandchildren A1 || A2!).
+            p22_code, raw_p22 = client.post_json("/vm/vtx_venus_v2_nested_probe", {})
+            p22_resp = json.loads(raw_p22)
+            print(
+                f"POST /vm/vtx_venus_v2_nested_probe -> HTTP {p22_code}: {json.dumps(p22_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p22_code == 200, (p22_code, p22_resp)
+                assert p22_resp["supported"] is True, p22_resp
+                assert p22_resp["ok"] is True, p22_resp
+                assert p22_resp["zygote_hello_ok"] is True, p22_resp
+                assert p22_resp["zygote_spawn_roundtrip_ok"] is True, p22_resp
+                assert p22_resp["wmv2_probe_ok"] is True, p22_resp
+                assert p22_resp["child_a_win_count"] >= 2, p22_resp
+                assert p22_resp["child_a_win1_crc"] != 0, p22_resp
+                assert p22_resp["child_a_win2_crc"] != 0, p22_resp
+                assert p22_resp["child_a_win1_crc"] != p22_resp["child_a_win2_crc"], p22_resp
+                assert p22_resp["child_a_targeted_input_ok"] is True, p22_resp
+                assert p22_resp["child_a_venus_capset_ok"] is True, p22_resp
+                assert p22_resp["child_a_venus_fence"] == 1, p22_resp
+                assert p22_resp["child_a_venus_crc"] != 0, p22_resp
+                assert p22_resp["child_a_venus_msix"] >= 1, p22_resp
+                assert p22_resp["sha256_distinct"] is True, p22_resp
+                assert p22_resp["child_a_lineage_gen"] == 1, p22_resp
+                assert p22_resp["child_a_parent_sha_matches_base"] is True, p22_resp
+                assert p22_resp["child_a_crnvtxl2_noalloc_ok"] is True, p22_resp
+                assert p22_resp["child_a_crnvtx22_noalloc_ok"] is True, p22_resp
+                assert p22_resp["arena_bytes_mid"] == 0, p22_resp
+                assert p22_resp["a1_ok"] is True, p22_resp
+                assert p22_resp["a2_ok"] is True, p22_resp
+                assert p22_resp["a1_host_apic"] != p22_resp["a2_host_apic"], p22_resp
+                assert p22_resp["a1_vpid"] != p22_resp["a2_vpid"], p22_resp
+                assert p22_resp["a1_eptp"] != p22_resp["a2_eptp"], p22_resp
+                assert p22_resp["a1_fork_us"] < 1000, p22_resp
+                assert p22_resp["a2_fork_us"] < 1000, p22_resp
+                assert p22_resp["grandchildren_simultaneous"] is True, p22_resp
+                assert p22_resp["a1_inherited_child_a"] is True, p22_resp
+                assert p22_resp["a2_inherited_child_a"] is True, p22_resp
+                assert p22_resp["a1_win1_crc"] != p22_resp["a2_win1_crc"], p22_resp
+                assert p22_resp["a1_win2_crc"] != p22_resp["a2_win2_crc"], p22_resp
+                assert p22_resp["a1_win1_crc"] != p22_resp["child_a_win1_crc"], p22_resp
+                assert p22_resp["a2_win1_crc"] != p22_resp["child_a_win1_crc"], p22_resp
+                assert p22_resp["a1_venus_fence"] > p22_resp["child_a_venus_fence"], p22_resp
+                assert p22_resp["a2_venus_fence"] > p22_resp["child_a_venus_fence"], p22_resp
+                assert p22_resp["a1_venus_fence"] != p22_resp["a2_venus_fence"], p22_resp
+                assert p22_resp["a1_venus_crc"] != p22_resp["a2_venus_crc"], p22_resp
+                assert p22_resp["a1_venus_msix"] >= 1, p22_resp
+                assert p22_resp["a2_venus_msix"] >= 1, p22_resp
+                assert p22_resp["base_snapshot_preserved"] is True, p22_resp
+                assert p22_resp["child_a_snapshot_preserved"] is True, p22_resp
+                assert p22_resp["arena_bytes_after"] == 0, p22_resp
+                print(
+                    f"PASS Intel VT-x Phase 22 Venus 3D + VMCALL Zygote/V2 Multi-Window + "
+                    f"2-Level App Re-Snapshot: real_linux={p22_resp['real_linux_present']} "
+                    f"lineage=(base:{p22_resp['base_sha256_prefix']}->childA:{p22_resp['child_a_sha256_prefix']}) "
+                    f"childA=(wins:{p22_resp['child_a_win_count']},venus_f:{p22_resp['child_a_venus_fence']},reload:{p22_resp['child_a_reload_us']}us) "
+                    f"gc=(A1:apic {p22_resp['a1_host_apic']}/{p22_resp['a1_fork_us']}us/f{p22_resp['a1_venus_fence']} || "
+                    f"A2:apic {p22_resp['a2_host_apic']}/{p22_resp['a2_fork_us']}us/f{p22_resp['a2_venus_fence']}) "
+                    f"arena=(mid:{p22_resp['arena_bytes_mid']},after:{p22_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p22_code == 501, (p22_code, p22_resp)
+                assert p22_resp["supported"] is False, p22_resp
+                assert p22_resp["ok"] is False, p22_resp
+                assert isinstance(p22_resp["error"], str) and p22_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p22_resp
+                print(
+                    f"PASS Intel VT-x Phase 22 Venus+V2+Multi-Gen probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p22_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

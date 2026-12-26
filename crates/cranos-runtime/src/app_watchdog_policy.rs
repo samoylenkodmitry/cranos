@@ -20,6 +20,8 @@
 
 use alloc::vec::Vec;
 
+use crate::block_volume::crc32_ieee;
+
 /// Stable ABI identifier for the app watchdog policy status endpoint.
 pub const APP_WATCHDOG_ABI_VERSION: u64 = 0x5741_5443_0001_0001;
 
@@ -938,7 +940,7 @@ pub fn encode_policy(config: &WatchdogPolicyConfig) -> Result<Vec<u8>, WatchdogC
     out.extend_from_slice(&config.energy_drain_threshold.to_le_bytes());
     out.extend_from_slice(&config.ephemeral_hard_rss_kib.to_le_bytes());
 
-    let crc = ieee_crc32(&out);
+    let crc = crc32_ieee(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
@@ -961,7 +963,7 @@ pub fn decode_policy(bytes: &[u8]) -> Result<WatchdogPolicyConfig, WatchdogCodec
         bytes[body_len + 2],
         bytes[body_len + 3],
     ]);
-    if ieee_crc32(&bytes[..body_len]) != stored_crc {
+    if crc32_ieee(&bytes[..body_len]) != stored_crc {
         return Err(WatchdogCodecError::ChecksumMismatch);
     }
 
@@ -1001,18 +1003,6 @@ pub fn decode_policy_or_default(bytes: &[u8]) -> (WatchdogPolicyConfig, bool) {
         Ok(cfg) => (cfg, false),
         Err(_) => (WatchdogPolicyConfig::default(), true),
     }
-}
-
-fn ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 /// Deterministic self-test report returned by `run_selftest()` and

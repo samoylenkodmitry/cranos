@@ -26,6 +26,8 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt;
 
+use crate::block_volume::crc32_ieee;
+
 /// Binary magic header for persisted service supervisor policy overlays.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNSVC01";
 /// Binary schema version for persisted service supervisor policy overlays.
@@ -1695,18 +1697,6 @@ impl<'a> CodecReader<'a> {
     fn read_u64(&mut self) -> Result<u64, SupervisorError> {
         Ok(u64::from_le_bytes(self.read_bytes::<8>()?))
     }
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
 }
 
 /// Builds the canonical 10-service CranOS dependency topology spanning `BootCritical`,

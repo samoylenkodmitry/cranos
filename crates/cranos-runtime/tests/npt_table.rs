@@ -10,8 +10,8 @@ extern crate alloc;
 mod npt;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::gpu_protocol::{
     Frame, FrameDecoder, GrantedBlobPageTable, MapBlobResp, Opcode, ServiceBackingRegions,
@@ -28,7 +28,14 @@ const CLIENT: ClientGrant = ClientGrant {
 };
 
 static ALLOC_LOCK: Mutex<()> = Mutex::new(());
-static FAIL_4K_ZEROED: AtomicBool = AtomicBool::new(false);
+
+// The tests run at the same time, so both belong to one thread.
+thread_local! {
+    /// No page for a table of this thread.
+    static FAIL_4K_ZEROED: Cell<bool> = const { Cell::new(false) };
+    /// Pages of a table that this thread gave back.
+    static FREED_4K: Cell<usize> = const { Cell::new(0) };
+}
 
 struct PageFaultInjector;
 
@@ -43,7 +50,7 @@ unsafe impl GlobalAlloc for PageFaultInjector {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if layout.align() == 4096
             && layout.size() == 4096
-            && FAIL_4K_ZEROED.load(Ordering::SeqCst)
+            && FAIL_4K_ZEROED.get()
         {
             return std::ptr::null_mut();
         }
@@ -51,6 +58,9 @@ unsafe impl GlobalAlloc for PageFaultInjector {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.align() == 4096 && layout.size() == 4096 {
+            FREED_4K.set(FREED_4K.get() + 1);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -232,13 +242,33 @@ fn mixed_unmap_and_remap_preallocates_pruned_paths_before_first_flush() {
         },
         || {
             flushes += 1;
-            FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+            FAIL_4K_ZEROED.set(true);
         },
     );
-    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(false);
     res.unwrap();
     assert_eq!(npt.table_page_count(), count_before);
     assert_eq!(flushes, 2);
+}
+
+#[test]
+fn a_page_of_the_table_stays_until_each_processor_left_it() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+    let gpa = 1u64 << 39;
+    let whole = NptSpan { page_size: NptPageSize::Page2M, ..leaf_4k(gpa, SVC_RAM_HPA) };
+    let mut change = |map_spans: Vec<NptSpan>, unmap_guest_ranges, freed_after| {
+        let before = FREED_4K.get();
+        npt.apply_diff(&NptDiff { map_spans, unmap_guest_ranges }, || assert_eq!(FREED_4K.get(), before)).unwrap();
+        assert_eq!(FREED_4K.get() - before, freed_after);
+    };
+    change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
+    // The last entry of three tables leaves with this range.
+    change(vec![], vec![gpa..gpa + PAGE_4K], 3);
+    change(vec![leaf_4k(gpa, SVC_RAM_HPA)], vec![], 0);
+    change(vec![], vec![gpa..gpa + PAGE_2M], 3);
+    change(vec![whole], vec![], 0);
+    change(vec![], vec![gpa..gpa + PAGE_2M], 2);
 }
 
 #[test]
@@ -419,9 +449,9 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert!(mem[init_bytes..].iter().all(|&b| b == 0xA5));
 
     // Lazy fault in chunk 4 must perform zero heap allocations, zero ONLY chunk 4, and map it.
-    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(true);
     let faulted = npt.fault_demand_ram_with(4 * PAGE_2M + 0x1234, || None).unwrap();
-    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(false);
     assert!(faulted);
     assert!(bitmap.is_chunk_mapped(4));
     assert_eq!(npt.demand_fault_count(), 1);
@@ -473,9 +503,9 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
         || {},
     )
     .unwrap();
-    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(true);
     let faulted5 = npt.fault_demand_ram_with(5 * PAGE_2M, || None).unwrap();
-    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(false);
     assert!(faulted5);
     assert!(mem[c4_end..].iter().all(|&b| b == 0));
     assert_eq!(npt.demand_fault_count(), 4);
@@ -494,9 +524,9 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert_eq!(npt.reclaim_demand_chunk(4 * PAGE_2M, || flushes += 1), None);
     assert_eq!(flushes, 1);
     // Next guest fault re-zeroes and remaps chunk 4 cleanly with zero heap allocs.
-    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(true);
     assert!(npt.fault_demand_ram_with(4 * PAGE_2M + 99, || None).unwrap());
-    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(false);
     assert!(bitmap.is_chunk_mapped(4));
     assert_eq!(mem[c4_start + 99], 0);
     assert_eq!(npt.demand_fault_count(), 5);
@@ -535,11 +565,11 @@ fn sparse_npt_allocates_non_contiguous_frames_lazily_and_returns_reclaimed_hpa()
     assert!(!mem.is_range_backed(10 * PAGE_2M, 4096));
 
     // Demand-fault chunk 10 (GPA 20 MiB) with zero NPT page-table heap allocations.
-    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(true);
     let faulted = npt
         .fault_demand_ram_with(10 * PAGE_2M + 128, || pool.alloc_sparse_frame(vm, 0))
         .unwrap();
-    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    FAIL_4K_ZEROED.set(false);
     assert!(faulted);
     assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
     let hpa10 = mem.chunk_hpa(10).expect("chunk 10 must be backed");
@@ -606,13 +636,20 @@ fn cow_snapshot_host_dma_write_privatizes_chunk_without_mutating_shared_frame() 
     // Host DMA write touching chunk 1 (shared CoW) + chunk 2 (unmapped demand) must privatize
     // chunk 1, demand-zero chunk 2, flush TLB, and leave immutable `snap_hpa1` untouched!
     let mut flushes = 0usize;
+    let root_pa = npt.root_pa();
     npt.ensure_ram_range_writable_with(
         PAGE_2M + (FRAME_2M as u64) - 64,
         128,
         || pool.alloc_sparse_frame(clone_vm, 0),
-        || flushes += 1,
+        || {
+            flushes += 1;
+            // Another processor can still use the shared page, so the private one has no entry yet.
+            assert_eq!(walk_npt_gpa(root_pa, PAGE_2M), None);
+            assert_eq!(walk_npt_gpa(root_pa, 0), Some(snap_hpa0));
+        },
     )
     .unwrap();
+    assert_eq!(walk_npt_gpa(root_pa, PAGE_2M), mem.chunk_hpa(1));
     assert_eq!(flushes, 1);
     assert!(npt.is_cow_gpa(0));
     assert!(!npt.is_cow_gpa(PAGE_2M));

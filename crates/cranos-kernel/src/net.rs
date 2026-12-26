@@ -3858,6 +3858,12 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/security/loader/policy" {
+            let body = crate::elf_loader_policy::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/security/loader/selftest" {
+            let body = crate::elf_loader_policy::selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/packages/tx/policy" {
             let body = crate::package_update_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -4119,6 +4125,9 @@ impl NetStack {
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_zygote_probe" {
             let (status, body) = crate::vtx::run_vtx_zygote_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_net_fb_probe" {
+            let (status, body) = crate::vtx::run_vtx_net_fb_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
             let img_path = query_param(path, "path")

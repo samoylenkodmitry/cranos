@@ -62,6 +62,14 @@ use cranos_runtime::vtx_mmio::{
     extract_mmio_store, populate_vtx_snapshot_probe_ram, snapshot_probe_guest_state,
 };
 
+use cranos_runtime::vtx_net_fb::{
+    VIRTIO_DEVICE_ID_NET, VIRTIO_NET_HDR_BYTES, VTX_FB_MAGIC, VTX_FB_MMIO_GPA, VTX_FB_PROBE_HEIGHT,
+    VTX_FB_PROBE_WIDTH, VTX_NET_DEFAULT_MAC, VTX_NET_GSI, VTX_NET_MMIO_GPA, VTX_NET_QUEUE_TX,
+    VTX_NF_RAM_BYTES, VTX_NF_RX_BUF_GPA, VTX_NF_SCRATCH_GPA, VTX_NF_VMCALL_REPORT,
+    VtxGuestFramebuffer, VtxVirtioNet, VtxVirtioNetRxStatus, VtxVirtioNetSnapshot,
+    build_expected_probe_fb_surface, build_loopback_reply_frame, build_probe_tx_eth_frame,
+    net_fb_probe_guest_state, populate_vtx_net_fb_probe_ram,
+};
 use cranos_runtime::vtx_smp::{
     VTX_LINUX_USERSPACE_BANNER, VTX_SMP_AP_REPLY_VAL, VTX_SMP_AP_SIPI_VECTOR,
     VTX_SMP_BSP_MAILBOX_VAL, VTX_SMP_MAILBOX_GPA, VTX_SMP_RAM_BYTES, VTX_SMP_VMCALL_REPORT,
@@ -6564,6 +6572,606 @@ fn format_zygote_probe_err(supported: bool, error: String) -> String {
         "base_sentinel_preserved": false,
         "clone_b_observed_base_sentinel": false,
         "clone_a_isolated_from_b": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Live VirtIO-Net (`0xD000_2000`, GSI 6) + Guest Framebuffer (`0xD000_3000`)
+// Probe (`POST /vm/vtx_net_fb_probe`)
+// ============================================================================
+
+#[derive(Default)]
+struct NetFbProbeTelemetry {
+    exits: u32,
+    intr_exits: u32,
+    hlt_waits: u32,
+    irq_window_exits: u32,
+    irqs_injected: u32,
+    tx_echoed: u32,
+    rx_delivered: u32,
+    fb_presents: u32,
+    halted: bool,
+    vmcall_irq_count: Option<u64>,
+    vmcall_fb_seq: Option<u64>,
+    vmcall_fb_crc32: Option<u64>,
+    vm_error: Option<u32>,
+    error: Option<String>,
+}
+
+impl VtxVcpu {
+    fn dispatch_virtio_net_mmio(
+        &mut self,
+        net: &mut VtxVirtioNet,
+        bus: &mut VtxDeviceBus,
+        gpa: u64,
+        guest_rip: u64,
+        tx_echoed: &mut u32,
+        rx_delivered: &mut u32,
+    ) -> Result<bool, String> {
+        if !net.contains_gpa(gpa) {
+            return Ok(false);
+        }
+        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let mut insn_buf = [0u8; 15];
+        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn_buf);
+        let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+            format!("VirtIO-Net MMIO decode failed at rip={guest_rip:#x} gpa={gpa:#x}: {err:?}")
+        })?;
+        let off = gpa - net.mmio_base();
+        let width = access.width.bytes() as u8;
+        if access.is_write {
+            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+            let written = extract_mmio_store(reg_val, &access) as u32;
+            let eff = net.mmio_write(off, width, written);
+            bus.set_ioapic_irq(net.gsi(), eff.irq_level);
+            if eff.notify_queue == Some(VTX_NET_QUEUE_TX) {
+                let tx_res = net.process_tx_queue(
+                    |g, d| self.read_guest_gpa_slice(g, d),
+                    |g, s| self.write_guest_gpa_slice(g, s),
+                );
+                while let Some(tx_frame) = net.take_tx_frame() {
+                    *tx_echoed = tx_echoed.saturating_add(1);
+                    if let Some(reply) = build_loopback_reply_frame(&tx_frame)
+                        && matches!(
+                            net.inject_rx_frame(
+                                &reply,
+                                |g, d| self.read_guest_gpa_slice(g, d),
+                                |g, s| self.write_guest_gpa_slice(g, s),
+                            ),
+                            VtxVirtioNetRxStatus::Delivered { .. }
+                        )
+                    {
+                        *rx_delivered = rx_delivered.saturating_add(1);
+                    }
+                }
+                bus.set_ioapic_irq(net.gsi(), tx_res.irq_level || net.irq_level());
+            }
+        } else {
+            let val = u64::from(net.mmio_read(off, width));
+            if let Some(reg) = access.reg {
+                let old = self.regs.read_mmio_reg(reg);
+                self.regs
+                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+            }
+        }
+        let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32).ok_or_else(|| {
+            format!(
+                "invalid decoded VirtIO-Net MMIO insn_len={} at rip={guest_rip:#x}",
+                access.insn_len
+            )
+        })?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|err| format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"))?;
+        Ok(true)
+    }
+
+    fn dispatch_guest_fb_mmio(
+        &mut self,
+        fb: &mut VtxGuestFramebuffer,
+        gpa: u64,
+        guest_rip: u64,
+        fb_presents: &mut u32,
+    ) -> Result<bool, String> {
+        if !fb.contains_gpa(gpa) {
+            return Ok(false);
+        }
+        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let mut insn_buf = [0u8; 15];
+        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn_buf);
+        let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+            format!("Guest FB MMIO decode failed at rip={guest_rip:#x} gpa={gpa:#x}: {err:?}")
+        })?;
+        let off = gpa - fb.mmio_base();
+        if access.is_write {
+            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+            let written = extract_mmio_store(reg_val, &access) as u32;
+            if fb.mmio_write(off, written) {
+                fb.present(|g, d| self.read_guest_gpa_slice(g, d))
+                    .map_err(|err| format!("Guest FB present failed: {err:?}"))?;
+                *fb_presents = fb_presents.saturating_add(1);
+            }
+        } else {
+            let val = u64::from(fb.mmio_read(off));
+            if let Some(reg) = access.reg {
+                let old = self.regs.read_mmio_reg(reg);
+                self.regs
+                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+            }
+        }
+        let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32).ok_or_else(|| {
+            format!(
+                "invalid decoded Guest FB MMIO insn_len={} at rip={guest_rip:#x}",
+                access.insn_len
+            )
+        })?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|err| format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"))?;
+        Ok(true)
+    }
+
+    fn run_net_fb_probe_loop(
+        &mut self,
+        bus: &mut VtxDeviceBus,
+        net: &mut VtxVirtioNet,
+        fb: &mut VtxGuestFramebuffer,
+        max_exits: u32,
+    ) -> NetFbProbeTelemetry {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(1024);
+        let mut last_ns = cpu::now_nanos();
+        let mut t = NetFbProbeTelemetry::default();
+
+        while t.exits < max_exits {
+            let now = cpu::now_nanos();
+            let elapsed = now.saturating_sub(last_ns);
+            last_ns = now;
+            bus.poll_interrupts(elapsed, &mut self.irq_injector);
+
+            match self.prepare_irq_injection() {
+                Ok(true) => t.irqs_injected += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    t.error = Some(err);
+                    break;
+                }
+            }
+
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            if status != 0 {
+                if status == 2 {
+                    t.vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                t.error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!(
+                        "VMLAUNCH/VMRESUME failed (VMfailValid, err={:?})",
+                        t.vm_error
+                    ),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    t.error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+
+            if decoded.vm_entry_failure {
+                t.error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                t.intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if t.intr_exits >= max_intr_exits {
+                    t.error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({}) at rip={guest_rip:#x}",
+                        t.intr_exits
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            t.exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => {
+                    t.irq_window_exits += 1;
+                    continue;
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    match self.dispatch_virtio_net_mmio(
+                        net,
+                        bus,
+                        gpa,
+                        guest_rip,
+                        &mut t.tx_echoed,
+                        &mut t.rx_delivered,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_guest_fb_mmio(fb, gpa, guest_rip, &mut t.fb_presents) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_device_mmio(bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            t.error = Some(format!(
+                                "unexpected EPT violation at GPA {gpa:#x} (r={} w={} x={})",
+                                info.read, info.write, info.execute
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                        t.error = Some(format!(
+                            "invalid VMCALL insn_len={inst_len} at rip={guest_rip:#x}"
+                        ));
+                        break;
+                    };
+                    if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                        t.error = Some(format!("VMWRITE(GuestRip) failed: {err:?}"));
+                        break;
+                    }
+                    self.regs.rax = 0;
+                    if args.nr == VTX_NF_VMCALL_REPORT {
+                        t.vmcall_irq_count = Some(args.arg0);
+                        t.vmcall_fb_seq = Some(args.arg1);
+                        t.vmcall_fb_crc32 = Some(args.arg2);
+                    }
+                    continue;
+                }
+                VmxExitReason::Hlt => {
+                    match self.handle_interruptible_hlt(
+                        bus,
+                        &mut last_ns,
+                        guest_rip,
+                        inst_len,
+                        VTX_HLT_TIMER_WAIT_CAP_NS,
+                    ) {
+                        Ok(true) => {
+                            t.halted = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            t.hlt_waits += 1;
+                            continue;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    t.error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+        }
+        t
+    }
+}
+
+/// Runs the live Intel VT-x VirtIO-Net (`0xD000_2000`, GSI 6) loopback + guest-rendered
+/// `64x32` RGBA8888 framebuffer present probe (`POST /vm/vtx_net_fb_probe`).
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without `#GP`.
+pub fn run_vtx_net_fb_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_net_fb_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_net_fb_probe_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+
+    let mut ram = match GuestRam2M::new() {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_net_fb_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = populate_vtx_net_fb_probe_ram(ram.as_mut_slice()) {
+        return (
+            "500 Internal Server Error",
+            format_net_fb_probe_err(true, format!("populate net+fb probe RAM failed: {err:?}")),
+        );
+    }
+
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: ram.phys_addr(),
+            size: VTX_NF_RAM_BYTES as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_net_fb_probe_err(true, format!("net+fb EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_net_fb_probe_err(true, err),
+            );
+        }
+    };
+    let guest_state = match net_fb_probe_guest_state(&caps) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_net_fb_probe_err(true, format!("net+fb guest state failed: {err:?}")),
+            );
+        }
+    };
+
+    let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+    let mut net = VtxVirtioNet::new(VTX_NET_MMIO_GPA, VTX_NET_GSI, VTX_NET_DEFAULT_MAC);
+    let mut fb = VtxGuestFramebuffer::new(VTX_FB_MMIO_GPA);
+    let mut vcpu = match VtxVcpu::new_configured(
+        caps,
+        ept,
+        GuestRamBacking::ExternalBorrowed,
+        guest_state,
+        VtxGuestRegs::default(),
+        VtxIrqInjector::new(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_net_fb_probe_err(true, err),
+            );
+        }
+    };
+
+    let vpid = vcpu.vpid();
+    let t = vcpu.run_net_fb_probe_loop(&mut bus, &mut net, &mut fb, 256);
+    drop(vcpu);
+
+    // Verify guest scratch results, byte-for-byte RX loopback payload, framebuffer CRC32, and
+    // CRNVTXN1 snapshot round-trip.
+    let ram_slice = ram.as_mut_slice();
+    let rd_u64 = |gpa: u64| -> u64 {
+        let off = gpa as usize;
+        u64::from_le_bytes(ram_slice[off..off + 8].try_into().unwrap())
+    };
+    let rd_u32 = |gpa: u64| -> u32 {
+        let off = gpa as usize;
+        u32::from_le_bytes(ram_slice[off..off + 4].try_into().unwrap())
+    };
+
+    let guest_rx_irqs = rd_u64(VTX_NF_SCRATCH_GPA);
+    let net_magic = rd_u64(VTX_NF_SCRATCH_GPA + 0x08) as u32;
+    let net_version = rd_u64(VTX_NF_SCRATCH_GPA + 0x10) as u32;
+    let net_device_id = rd_u64(VTX_NF_SCRATCH_GPA + 0x18) as u32;
+    let mac_w0 = rd_u32(VTX_NF_SCRATCH_GPA + 0x20).to_le_bytes();
+    let mac_w1 = rd_u32(VTX_NF_SCRATCH_GPA + 0x24).to_le_bytes();
+    let guest_mac = [
+        mac_w0[0], mac_w0[1], mac_w0[2], mac_w0[3], mac_w1[0], mac_w1[1],
+    ];
+    let rx_used_idx = rd_u64(VTX_NF_SCRATCH_GPA + 0x28);
+    let rx_used_len = rd_u64(VTX_NF_SCRATCH_GPA + 0x30);
+    let fb_magic = rd_u64(VTX_NF_SCRATCH_GPA + 0x48) as u32;
+    let fb_seq_guest = rd_u64(VTX_NF_SCRATCH_GPA + 0x50) as u32;
+    let fb_crc_guest = rd_u64(VTX_NF_SCRATCH_GPA + 0x58) as u32;
+
+    let expected_tx = build_probe_tx_eth_frame(VTX_NET_DEFAULT_MAC);
+    let expected_rx = build_loopback_reply_frame(&expected_tx).unwrap_or_default();
+    let rx_eth_off = (VTX_NF_RX_BUF_GPA + VIRTIO_NET_HDR_BYTES as u64) as usize;
+    let rx_payload_match = !expected_rx.is_empty()
+        && ram_slice[rx_eth_off..rx_eth_off + expected_rx.len()] == expected_rx[..];
+
+    let (_exp_fb_bytes, expected_fb_crc32, expected_fb_nonzero) = build_expected_probe_fb_surface();
+    let fb_present = fb.last_present();
+    let fb_crc32_actual = fb_present.map_or(0, |p| p.crc32);
+    let fb_nonzero_actual = fb_present.map_or(0, |p| p.nonzero_pixels);
+    let fb_crc32_match = fb_present.is_some_and(|p| {
+        p.seq == 1
+            && p.width == VTX_FB_PROBE_WIDTH
+            && p.height == VTX_FB_PROBE_HEIGHT
+            && p.crc32 == expected_fb_crc32
+            && p.nonzero_pixels == expected_fb_nonzero
+    }) && fb_magic == VTX_FB_MAGIC
+        && fb_seq_guest == 1
+        && fb_crc_guest == expected_fb_crc32;
+
+    let snap = net.capture_snapshot();
+    let encoded_snap = snap.encode();
+    let net_snapshot_crc_ok =
+        VtxVirtioNetSnapshot::decode(&encoded_snap).is_ok_and(|decoded| decoded == snap);
+
+    drop(ram);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    let stats = net.stats();
+    let bus_stats = bus.stats();
+    let ok = t.error.is_none()
+        && t.halted
+        && net_magic == VIRTIO_MMIO_MAGIC
+        && net_version == VIRTIO_MMIO_VERSION_MODERN
+        && net_device_id == VIRTIO_DEVICE_ID_NET
+        && guest_mac == VTX_NET_DEFAULT_MAC
+        && stats.tx_frames_ok == 1
+        && stats.rx_frames_ok == 1
+        && stats.tx_malformed == 0
+        && stats.rx_malformed == 0
+        && t.tx_echoed == 1
+        && t.rx_delivered == 1
+        && rx_used_idx == 1
+        && rx_used_len == (VIRTIO_NET_HDR_BYTES + expected_rx.len()) as u64
+        && rx_payload_match
+        && guest_rx_irqs == 1
+        && bus_stats.lapic_eois >= 1
+        && t.fb_presents == 1
+        && fb_crc32_match
+        && t.vmcall_irq_count == Some(1)
+        && t.vmcall_fb_seq == Some(1)
+        && t.vmcall_fb_crc32 == Some(u64::from(expected_fb_crc32))
+        && net_snapshot_crc_ok
+        && arena_bytes_after == 0;
+
+    let error = t.error.or_else(|| {
+        if ok {
+            None
+        } else {
+            Some(format!(
+                "net+fb probe mismatch: halted={} tx={} rx={} rx_match={} irqs={} fb_presents={} fb_crc_match={} snap_crc={}",
+                t.halted,
+                stats.tx_frames_ok,
+                stats.rx_frames_ok,
+                rx_payload_match,
+                guest_rx_irqs,
+                t.fb_presents,
+                fb_crc32_match,
+                net_snapshot_crc_ok
+            ))
+        }
+    });
+
+    let mut out = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "vpid": vpid,
+        "exits": t.exits,
+        "intr_exits": t.intr_exits,
+        "hlt_waits": t.hlt_waits,
+        "irqs_injected": t.irqs_injected,
+        "lapic_eois": bus_stats.lapic_eois,
+        "net_magic": net_magic,
+        "net_version": net_version,
+        "net_device_id": net_device_id,
+        "guest_mac": format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            guest_mac[0], guest_mac[1], guest_mac[2], guest_mac[3], guest_mac[4], guest_mac[5]
+        ),
+        "tx_frames": stats.tx_frames_ok,
+        "rx_frames": stats.rx_frames_ok,
+        "tx_bytes": stats.tx_bytes,
+        "rx_bytes": stats.rx_bytes,
+        "rx_used_idx": rx_used_idx,
+        "rx_used_len": rx_used_len,
+        "rx_payload_match": rx_payload_match,
+        "guest_rx_irqs": guest_rx_irqs,
+        "fb_magic": fb_magic,
+        "fb_presents": t.fb_presents,
+        "fb_width": VTX_FB_PROBE_WIDTH,
+        "fb_height": VTX_FB_PROBE_HEIGHT,
+        "fb_crc32": fb_crc32_actual,
+        "fb_expected_crc32": expected_fb_crc32,
+        "fb_nonzero_pixels": fb_nonzero_actual,
+        "fb_crc32_match": fb_crc32_match,
+        "net_snapshot_bytes": encoded_snap.len(),
+        "net_snapshot_crc_ok": net_snapshot_crc_ok,
+        "halted": t.halted,
+        "arena_bytes_after": arena_bytes_after,
+        "vm_error": t.vm_error,
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_net_fb_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "tx_frames": 0,
+        "rx_frames": 0,
+        "rx_payload_match": false,
+        "guest_rx_irqs": 0,
+        "fb_presents": 0,
+        "fb_crc32_match": false,
+        "net_snapshot_crc_ok": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

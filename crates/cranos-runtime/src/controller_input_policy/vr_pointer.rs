@@ -229,26 +229,22 @@ impl VrPointerArbitrator {
         }
 
         match self.dominant {
-            Some(HandSide::Left) => VrPointerOutput {
-                dominant_hand: Some(HandSide::Left),
-                cursor_active: true,
-                cursor_x_permille: left.hit_x_permille,
-                cursor_y_permille: left.hit_y_permille,
-                primary_click_down: left.trigger_pressed,
-                secondary_click_down: left.grip_pressed,
-                handed_off,
-                handoff_count: self.handoff_count,
-            },
-            Some(HandSide::Right) => VrPointerOutput {
-                dominant_hand: Some(HandSide::Right),
-                cursor_active: true,
-                cursor_x_permille: right.hit_x_permille,
-                cursor_y_permille: right.hit_y_permille,
-                primary_click_down: right.trigger_pressed,
-                secondary_click_down: right.grip_pressed,
-                handed_off,
-                handoff_count: self.handoff_count,
-            },
+            Some(hand) => {
+                let aim = match hand {
+                    HandSide::Left => left,
+                    HandSide::Right => right,
+                };
+                VrPointerOutput {
+                    dominant_hand: Some(hand),
+                    cursor_active: true,
+                    cursor_x_permille: aim.hit_x_permille,
+                    cursor_y_permille: aim.hit_y_permille,
+                    primary_click_down: aim.trigger_pressed,
+                    secondary_click_down: aim.grip_pressed,
+                    handed_off,
+                    handoff_count: self.handoff_count,
+                }
+            }
             None => VrPointerOutput {
                 dominant_hand: None,
                 cursor_active: false,

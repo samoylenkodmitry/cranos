@@ -196,8 +196,24 @@ impl RgbGainPermille {
 
     /// Multiplies user calibration gain by circadian Night-Light gain, enforcing the hard `250`
     /// permille anti-blackout floor on every output channel.
+    #[inline]
     pub const fn compose_safe(self, warmth: Self) -> Self {
+        const fn clamp_gain(v: u16) -> u16 {
+            if v < MIN_SAFE_GAIN_PERMILLE {
+                MIN_SAFE_GAIN_PERMILLE
+            } else if v > MAX_GAIN_PERMILLE {
+                MAX_GAIN_PERMILLE
+            } else {
+                v
+            }
+        }
         const fn scale(a: u16, b: u16) -> u16 {
+            if b == MAX_GAIN_PERMILLE {
+                return clamp_gain(a);
+            }
+            if a == MAX_GAIN_PERMILLE {
+                return clamp_gain(b);
+            }
             let v = ((a as u32) * (b as u32) + 500) / 1_000;
             if v < MIN_SAFE_GAIN_PERMILLE as u32 {
                 MIN_SAFE_GAIN_PERMILLE
@@ -279,10 +295,14 @@ impl DisplayColorConfig {
 
     /// Computes SDR-in-HDR content white scale in permille (`1_000` for SDR, `(sdr * 1000) / max`
     /// for `Bt2020Hdr`).
+    #[inline]
     pub const fn sdr_white_scale_permille(&self) -> u16 {
         match self.color_space {
             ColorSpace::Srgb | ColorSpace::DisplayP3 => MAX_GAIN_PERMILLE,
             ColorSpace::Bt2020Hdr => {
+                if self.max_luminance_nits == 0 {
+                    return MAX_GAIN_PERMILLE;
+                }
                 let scaled =
                     ((self.sdr_white_nits as u32) * 1_000) / (self.max_luminance_nits as u32);
                 if scaled < 100 {

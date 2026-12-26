@@ -137,27 +137,23 @@ impl ResponseCurve {
     }
 }
 
-const fn isqrt_u64(n: u64) -> u64 {
+const fn isqrt_u64(mut n: u64) -> u64 {
     if n < 2 {
         return n;
     }
-    let mut lo = 1u64;
-    let mut hi = if n < (u32::MAX as u64) {
-        n
-    } else {
-        u32::MAX as u64
-    };
-    let mut ans = 1u64;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if mid <= n / mid {
-            ans = mid;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
+    let shift = (63 - n.leading_zeros()) & !1;
+    let mut bit = 1u64 << shift;
+    let mut res = 0u64;
+    while bit != 0 {
+        let t = res + bit;
+        res >>= 1;
+        if n >= t {
+            n -= t;
+            res += bit;
         }
+        bit >>= 2;
     }
-    ans
+    res
 }
 
 /// Anti-drift radial deadzone, center bias offset, and integer curve configuration.
@@ -230,35 +226,43 @@ impl StickCalibration {
 
     /// Evaluates radial anti-drift deadzone, outer saturation, curve shaping, and axial clamp
     /// using purely deterministic overflow-safe integer math across full `i16::MIN..=i16::MAX`.
+    #[inline]
     pub const fn shape_stick(&self, raw_x: i16, raw_y: i16) -> (i16, i16) {
+        if raw_x == self.center_bias_x && raw_y == self.center_bias_y {
+            return (0, 0);
+        }
         let bx = (raw_x as i64) - (self.center_bias_x as i64);
         let by = (raw_y as i64) - (self.center_bias_y as i64);
         let r2 = (bx * bx) as u64 + (by * by) as u64;
-        let r = isqrt_u64(r2);
 
         let full = STICK_FULL_SCALE as u64;
         let inner_r = (full * (self.inner_deadzone_permille as u64)) / 1_000;
         let outer_r = (full * (self.outer_saturation_permille as u64)) / 1_000;
-        if r <= inner_r || outer_r <= inner_r {
+        // floor(sqrt(r2)) <= inner_r iff r2 < (inner_r + 1)^2, avoiding isqrt inside deadzones.
+        if outer_r <= inner_r || r2 < (inner_r + 1) * (inner_r + 1) {
             return (0, 0);
         }
 
-        let span = outer_r - inner_r;
-        let num = r - inner_r;
-        let clamped_num = if num > span { span } else { num };
-        let t_q15 = (clamped_num * full) / span;
+        let r = isqrt_u64(r2);
+        let shaped_q15 = if r >= outer_r {
+            full
+        } else {
+            let span = outer_r - inner_r;
+            let num = r - inner_r;
+            let t_q15 = (num * full) / span;
 
-        let shaped_q15 = match self.curve {
-            ResponseCurve::Linear => t_q15,
-            ResponseCurve::PrecisionCubic => {
-                let t2 = (t_q15 * t_q15) / full;
-                let t3 = (t2 * t_q15) / full;
-                (3 * t3 + t_q15 + 2) / 4
-            }
-            ResponseCurve::FastSnap => {
-                let inv = full - t_q15;
-                let inv2 = (inv * inv) / full;
-                full - inv2
+            match self.curve {
+                ResponseCurve::Linear => t_q15,
+                ResponseCurve::PrecisionCubic => {
+                    let t2 = (t_q15 * t_q15) / full;
+                    let t3 = (t2 * t_q15) / full;
+                    (3 * t3 + t_q15 + 2) / 4
+                }
+                ResponseCurve::FastSnap => {
+                    let inv = full - t_q15;
+                    let inv2 = (inv * inv) / full;
+                    full - inv2
+                }
             }
         };
 
@@ -355,17 +359,20 @@ impl ButtonRemapTable {
     }
 
     /// Maps raw pressed bitmask `raw_mask` through this remap table with zero allocations.
+    #[inline]
     pub const fn apply_mask(&self, raw_mask: u16) -> u16 {
+        if raw_mask == 0 {
+            return 0;
+        }
         let mut out = 0u16;
-        let mut i = 0usize;
-        while i < MAX_BUTTONS {
-            if (raw_mask & (1u16 << i)) != 0 {
-                let target = self.map[i];
-                if (target as usize) < MAX_BUTTONS {
-                    out |= 1u16 << target;
-                }
+        let mut rem = raw_mask;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            let target = self.map[i];
+            if (target as usize) < MAX_BUTTONS {
+                out |= 1u16 << target;
             }
-            i += 1;
+            rem &= rem - 1;
         }
         out
     }

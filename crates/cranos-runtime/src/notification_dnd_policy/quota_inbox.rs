@@ -1,3 +1,4 @@
+use core::fmt::{Debug, Formatter};
 use core::str;
 
 use crate::shader_handles::fnv1a64;
@@ -21,10 +22,25 @@ pub const DEFAULT_BURST_TOKENS: u16 = 8;
 /// Default per-token refill interval (`750 ms` = `750_000 us`).
 pub const DEFAULT_REFILL_INTERVAL_US: u64 = 750_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const _: () = assert!(MAX_TRACKED_SENDERS == 32);
+const _: () = assert!(MAX_INBOX_ITEMS == 32);
+
+#[derive(Clone, Copy, Eq)]
 pub(crate) struct InlineText<const N: usize> {
     len: u8,
     bytes: [u8; N],
+}
+
+impl<const N: usize> PartialEq for InlineText<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl<const N: usize> Debug for InlineText<N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("InlineText").field(&self.as_str()).finish()
+    }
 }
 
 impl<const N: usize> InlineText<N> {
@@ -35,16 +51,14 @@ impl<const N: usize> InlineText<N> {
         }
     }
 
-    pub fn from_truncated(src: &str) -> Self {
-        let mut out = Self::empty();
+    pub fn write_truncated(&mut self, src: &str) {
         let raw = src.as_bytes();
         let mut take = raw.len().min(N);
         while take > 0 && !src.is_char_boundary(take) {
             take -= 1;
         }
-        out.bytes[..take].copy_from_slice(&raw[..take]);
-        out.len = take as u8;
-        out
+        self.bytes[..take].copy_from_slice(&raw[..take]);
+        self.len = take as u8;
     }
 
     pub fn as_str(&self) -> &str {
@@ -90,16 +104,18 @@ impl SenderQuotaConfig {
 
 #[derive(Clone, Copy, Debug)]
 struct SenderBucketSlot {
-    sender_hash: u64,
     milli_tokens: u64,
     last_refill_us: u64,
-    last_seen_us: u64,
     drops: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SenderBucketTable {
     config: SenderQuotaConfig,
+    occupied_mask: u32,
+    last_slot: u8,
+    sender_hashes: [u64; MAX_TRACKED_SENDERS],
+    last_seen_us: [u64; MAX_TRACKED_SENDERS],
     slots: [Option<SenderBucketSlot>; MAX_TRACKED_SENDERS],
 }
 
@@ -107,6 +123,10 @@ impl SenderBucketTable {
     pub const fn new(config: SenderQuotaConfig) -> Self {
         Self {
             config,
+            occupied_mask: 0,
+            last_slot: 0,
+            sender_hashes: [0; MAX_TRACKED_SENDERS],
+            last_seen_us: [0; MAX_TRACKED_SENDERS],
             slots: [None; MAX_TRACKED_SENDERS],
         }
     }
@@ -119,8 +139,13 @@ impl SenderBucketTable {
         config.validate()?;
         self.config = config;
         let max_milli = u64::from(config.burst_tokens) * 1_000;
-        for slot in self.slots.iter_mut().flatten() {
-            slot.milli_tokens = slot.milli_tokens.min(max_milli);
+        let mut active = self.occupied_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            if let Some(slot) = &mut self.slots[idx] {
+                slot.milli_tokens = slot.milli_tokens.min(max_milli);
+            }
+            active &= active - 1;
         }
         Ok(())
     }
@@ -134,7 +159,8 @@ impl SenderBucketTable {
             .expect("find_or_evict_slot guarantees occupied slot");
 
         let elapsed = now_us.saturating_sub(slot.last_refill_us);
-        if elapsed > 0 {
+        // Skip expensive u64 division during sub-refill spam bursts while keeping exact behavior.
+        if elapsed > 0 && elapsed.saturating_mul(1_000) >= self.config.refill_interval_us {
             let gained_milli = elapsed
                 .saturating_mul(1_000)
                 .checked_div(self.config.refill_interval_us)
@@ -149,7 +175,7 @@ impl SenderBucketTable {
                 slot.last_refill_us = slot.last_refill_us.saturating_add(consumed_elapsed);
             }
         }
-        slot.last_seen_us = now_us;
+        self.last_seen_us[slot_idx] = now_us;
 
         if slot.milli_tokens >= 1_000 {
             slot.milli_tokens -= 1_000;
@@ -161,26 +187,49 @@ impl SenderBucketTable {
     }
 
     fn find_or_evict_slot(&mut self, sender_hash: u64, now_us: u64, cap_milli: u64) -> usize {
-        let mut free_idx: Option<usize> = None;
-        let mut lru_idx = 0usize;
-        let mut lru_ts = u64::MAX;
-        for (idx, maybe) in self.slots.iter().enumerate() {
-            match maybe {
-                Some(s) if s.sender_hash == sender_hash => return idx,
-                Some(s) if s.last_seen_us < lru_ts => {
-                    lru_ts = s.last_seen_us;
+        let hint = usize::from(self.last_slot);
+        if (self.occupied_mask & (1u32 << hint)) != 0 && self.sender_hashes[hint] == sender_hash {
+            return hint;
+        }
+        let target = if self.occupied_mask != u32::MAX {
+            let mut active = self.occupied_mask;
+            while active != 0 {
+                let idx = active.trailing_zeros() as usize;
+                if self.sender_hashes[idx] == sender_hash {
+                    self.last_slot = idx as u8;
+                    return idx;
+                }
+                active &= active - 1;
+            }
+            (!self.occupied_mask).trailing_zeros() as usize
+        } else {
+            let mut lru_idx = 0usize;
+            let mut lru_ts = u64::MAX;
+            for (idx, (&h, &ts)) in self
+                .sender_hashes
+                .iter()
+                .zip(self.last_seen_us.iter())
+                .enumerate()
+            {
+                if h == sender_hash {
+                    self.last_slot = idx as u8;
+                    return idx;
+                }
+                if ts < lru_ts {
+                    lru_ts = ts;
                     lru_idx = idx;
                 }
-                None if free_idx.is_none() => free_idx = Some(idx),
-                _ => {}
             }
-        }
-        let target = free_idx.unwrap_or(lru_idx);
+            lru_idx
+        };
+
+        self.occupied_mask |= 1u32 << target;
+        self.last_slot = target as u8;
+        self.sender_hashes[target] = sender_hash;
+        self.last_seen_us[target] = now_us;
         self.slots[target] = Some(SenderBucketSlot {
-            sender_hash,
             milli_tokens: cap_milli,
             last_refill_us: now_us,
-            last_seen_us: now_us,
             drops: 0,
         });
         target
@@ -239,6 +288,9 @@ pub struct InboxSummary {
 
 #[derive(Clone, Debug)]
 pub(crate) struct InboxQueue {
+    occupied_mask: u32,
+    keyed_mask: u32,
+    seqs: [u64; MAX_INBOX_ITEMS],
     slots: [Option<InboxEntry>; MAX_INBOX_ITEMS],
     next_seq: u64,
     coalesced_updates: u64,
@@ -254,6 +306,9 @@ impl Default for InboxQueue {
 impl InboxQueue {
     pub const fn new() -> Self {
         Self {
+            occupied_mask: 0,
+            keyed_mask: 0,
+            seqs: [0; MAX_INBOX_ITEMS],
             slots: [None; MAX_INBOX_ITEMS],
             next_seq: 1,
             coalesced_updates: 0,
@@ -277,11 +332,18 @@ impl InboxQueue {
         };
 
         if collapse_hash != 0 {
-            for slot in self.slots.iter_mut().flatten() {
-                if slot.sender_hash == sender_hash && slot.collapse_hash == collapse_hash {
-                    slot.seq = self.next_seq;
-                    self.next_seq = self.next_seq.saturating_add(1);
-                    slot.title = InlineText::from_truncated(msg.title);
+            let mut keyed = self.keyed_mask;
+            while keyed != 0 {
+                let idx = keyed.trailing_zeros() as usize;
+                if let Some(slot) = &mut self.slots[idx]
+                    && slot.sender_hash == sender_hash
+                    && slot.collapse_hash == collapse_hash
+                {
+                    let seq = self.next_seq;
+                    self.next_seq = seq.saturating_add(1);
+                    self.seqs[idx] = seq;
+                    slot.seq = seq;
+                    slot.title.write_truncated(msg.title);
                     slot.urgency = urgency;
                     slot.body_redacted = body_redacted;
                     slot.timestamp_us = msg.timestamp_us;
@@ -289,67 +351,99 @@ impl InboxQueue {
                     self.coalesced_updates = self.coalesced_updates.saturating_add(1);
                     return true;
                 }
+                keyed &= keyed - 1;
             }
         }
 
-        let entry = InboxEntry {
-            seq: self.next_seq,
-            sender_hash,
-            collapse_hash,
-            sender: InlineText::from_truncated(msg.sender_id),
-            collapse_key: InlineText::from_truncated(msg.collapse_key),
-            title: InlineText::from_truncated(msg.title),
-            urgency,
-            body_redacted,
-            timestamp_us: msg.timestamp_us,
-            coalesce_count: 0,
-        };
-        self.next_seq = self.next_seq.saturating_add(1);
-
-        let mut free_idx: Option<usize> = None;
-        let mut oldest_idx = 0usize;
-        let mut oldest_seq = u64::MAX;
-        for (idx, maybe) in self.slots.iter().enumerate() {
-            match maybe {
-                None if free_idx.is_none() => free_idx = Some(idx),
-                Some(existing) if existing.seq < oldest_seq => {
-                    oldest_seq = existing.seq;
+        let dst = if self.occupied_mask != u32::MAX {
+            (!self.occupied_mask).trailing_zeros() as usize
+        } else {
+            self.evicted_oldest = self.evicted_oldest.saturating_add(1);
+            let mut oldest_idx = 0usize;
+            let mut oldest_seq = self.seqs[0];
+            for (idx, &seq) in self.seqs.iter().enumerate().skip(1) {
+                if seq < oldest_seq {
+                    oldest_seq = seq;
                     oldest_idx = idx;
                 }
-                _ => {}
             }
-        }
-        let dst = match free_idx {
-            Some(i) => i,
-            None => {
-                self.evicted_oldest = self.evicted_oldest.saturating_add(1);
-                oldest_idx
-            }
+            oldest_idx
         };
-        self.slots[dst] = Some(entry);
+
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        let bit = 1u32 << dst;
+        self.occupied_mask |= bit;
+        if collapse_hash != 0 {
+            self.keyed_mask |= bit;
+        } else {
+            self.keyed_mask &= !bit;
+        }
+        self.seqs[dst] = seq;
+
+        if let Some(slot) = &mut self.slots[dst] {
+            slot.seq = seq;
+            slot.sender_hash = sender_hash;
+            slot.collapse_hash = collapse_hash;
+            slot.sender.write_truncated(msg.sender_id);
+            slot.collapse_key.write_truncated(msg.collapse_key);
+            slot.title.write_truncated(msg.title);
+            slot.urgency = urgency;
+            slot.body_redacted = body_redacted;
+            slot.timestamp_us = msg.timestamp_us;
+            slot.coalesce_count = 0;
+        } else {
+            let mut sender = InlineText::empty();
+            sender.write_truncated(msg.sender_id);
+            let mut collapse_key = InlineText::empty();
+            collapse_key.write_truncated(msg.collapse_key);
+            let mut title = InlineText::empty();
+            title.write_truncated(msg.title);
+            self.slots[dst] = Some(InboxEntry {
+                seq,
+                sender_hash,
+                collapse_hash,
+                sender,
+                collapse_key,
+                title,
+                urgency,
+                body_redacted,
+                timestamp_us: msg.timestamp_us,
+                coalesce_count: 0,
+            });
+        }
         false
     }
 
-    pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+    pub const fn len(&self) -> usize {
+        self.occupied_mask.count_ones() as usize
     }
 
     pub fn find_by_collapse(&self, sender_hash: u64, collapse_key: &str) -> Option<&InboxEntry> {
-        if collapse_key.is_empty() {
+        if collapse_key.is_empty() || self.keyed_mask == 0 {
             return None;
         }
         let collapse_hash = fnv1a64(collapse_key.as_bytes()).max(1);
-        self.slots
-            .iter()
-            .flatten()
-            .find(|e| e.sender_hash == sender_hash && e.collapse_hash == collapse_hash)
+        let mut keyed = self.keyed_mask;
+        while keyed != 0 {
+            let idx = keyed.trailing_zeros() as usize;
+            if let Some(e) = &self.slots[idx]
+                && e.sender_hash == sender_hash
+                && e.collapse_hash == collapse_hash
+            {
+                return Some(e);
+            }
+            keyed &= keyed - 1;
+        }
+        None
     }
 
     pub fn clear(&mut self) {
-        self.slots = [None; MAX_INBOX_ITEMS];
+        self.occupied_mask = 0;
+        self.keyed_mask = 0;
     }
 
-    pub fn summary(&self) -> InboxSummary {
+    pub const fn summary(&self) -> InboxSummary {
         InboxSummary {
             count: self.len(),
             coalesced_updates: self.coalesced_updates,

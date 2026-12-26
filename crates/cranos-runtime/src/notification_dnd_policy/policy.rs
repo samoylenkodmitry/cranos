@@ -19,6 +19,7 @@ pub struct NotificationDndEngine {
     privacy: PrivacyIndicatorTracker,
     muted_senders: [u64; MAX_MUTED_SENDERS],
     muted_count: usize,
+    muted_bloom: u64,
     total_evaluated: u64,
     shown_banners: u64,
     redacted_banners: u64,
@@ -48,6 +49,7 @@ impl NotificationDndEngine {
             privacy: PrivacyIndicatorTracker::new(),
             muted_senders: [0; MAX_MUTED_SENDERS],
             muted_count: 0,
+            muted_bloom: 0,
             total_evaluated: 0,
             shown_banners: 0,
             redacted_banners: 0,
@@ -105,7 +107,8 @@ impl NotificationDndEngine {
     /// Mutes a pre-hashed sender identifier cleanly (idempotent).
     pub fn mute_sender_hash(&mut self, sender_hash: u64) -> Result<(), FocusError> {
         let h = sender_hash.max(1);
-        if self.muted_senders[..self.muted_count].contains(&h) {
+        let bit = 1u64 << (h & 63);
+        if (self.muted_bloom & bit) != 0 && self.muted_senders[..self.muted_count].contains(&h) {
             return Ok(());
         }
         if self.muted_count >= MAX_MUTED_SENDERS {
@@ -113,12 +116,16 @@ impl NotificationDndEngine {
         }
         self.muted_senders[self.muted_count] = h;
         self.muted_count += 1;
+        self.muted_bloom |= bit;
         Ok(())
     }
 
     /// Unmutes `sender_id`, returning `true` if it was present.
     pub fn unmute_sender(&mut self, sender_id: &str) -> bool {
         let h = fnv1a64(sender_id.as_bytes()).max(1);
+        if (self.muted_bloom & (1u64 << (h & 63))) == 0 {
+            return false;
+        }
         if let Some(pos) = self.muted_senders[..self.muted_count]
             .iter()
             .position(|&x| x == h)
@@ -126,6 +133,11 @@ impl NotificationDndEngine {
             self.muted_count -= 1;
             self.muted_senders[pos] = self.muted_senders[self.muted_count];
             self.muted_senders[self.muted_count] = 0;
+            let mut bloom = 0u64;
+            for &m in &self.muted_senders[..self.muted_count] {
+                bloom |= 1u64 << (m & 63);
+            }
+            self.muted_bloom = bloom;
             true
         } else {
             false
@@ -135,7 +147,8 @@ impl NotificationDndEngine {
     /// Returns `true` if `sender_id` is currently muted.
     pub fn is_sender_muted(&self, sender_id: &str) -> bool {
         let h = fnv1a64(sender_id.as_bytes()).max(1);
-        self.muted_senders[..self.muted_count].contains(&h)
+        (self.muted_bloom & (1u64 << (h & 63))) != 0
+            && self.muted_senders[..self.muted_count].contains(&h)
     }
 
     /// Active muted sender hashes.
@@ -186,7 +199,9 @@ impl NotificationDndEngine {
         }
 
         // 3. Explicit per-sender mute suppresses non-critical notifications immediately.
-        if self.muted_senders[..self.muted_count].contains(&sender_hash) {
+        if (self.muted_bloom & (1u64 << (sender_hash & 63))) != 0
+            && self.muted_senders[..self.muted_count].contains(&sender_hash)
+        {
             self.suppressed_muted = self.suppressed_muted.saturating_add(1);
             return NotificationDecision {
                 decision: DeliveryDecision::SuppressedMutedSender,
@@ -260,6 +275,9 @@ impl NotificationDndEngine {
         sender_id: &str,
         collapse_key: &str,
     ) -> Option<&InboxEntry> {
+        if collapse_key.is_empty() {
+            return None;
+        }
         let sender_hash = fnv1a64(sender_id.as_bytes()).max(1);
         self.inbox.find_by_collapse(sender_hash, collapse_key)
     }

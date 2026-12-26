@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Track F Stage 5 structured autonomous LLM development API, user-authorized autonomy policy,
 //! immutable source snapshot store, and tamper-evident hash-chained two-bank kernel receipt ledger
 //! (`CRNDEV01`, `/esp/CRANDEV0.DAT` & `/esp/CRANDEV1.DAT`).
@@ -353,6 +354,46 @@ pub struct SourceSearchHit {
     pub excerpt: String,
 }
 
+/// Reusable scratch buffer for [`SourceSnapshotStore::search_buffered`] that retains hit
+/// string capacities across zero-hit searches for guaranteed zero steady-state allocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceSearchBuffer {
+    active: usize,
+    slots: Vec<SourceSearchHit>,
+}
+
+impl SourceSearchBuffer {
+    pub const fn new() -> Self {
+        Self {
+            active: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            active: 0,
+            slots: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[SourceSearchHit] {
+        &self.slots[..self.active]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.active
+    }
+
+    pub fn clear(&mut self) {
+        self.active = 0;
+    }
+}
+
 /// Bounded in-memory store of immutable SHA-256-addressed source snapshots.
 #[derive(Clone, Debug, Default)]
 pub struct SourceSnapshotStore {
@@ -395,8 +436,40 @@ impl SourceSnapshotStore {
         parent_id: Option<u64>,
         patches: &[(String, Option<Vec<u8>>)],
     ) -> Result<SourceSnapshot, String> {
+        let idx = self.create_snapshot_inner(parent_id, patches)?;
+        Ok(self.snapshots[idx].clone())
+    }
+
+    /// Creates a new immutable snapshot and returns its `(id, sha256)` without cloning the file map.
+    pub fn create_snapshot_id(
+        &mut self,
+        parent_id: Option<u64>,
+        patches: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(u64, [u8; 32]), String> {
+        let idx = self.create_snapshot_inner(parent_id, patches)?;
+        let snap = &self.snapshots[idx];
+        Ok((snap.id, snap.sha256))
+    }
+
+    fn create_snapshot_inner(
+        &mut self,
+        parent_id: Option<u64>,
+        patches: &[(String, Option<Vec<u8>>)],
+    ) -> Result<usize, String> {
         if patches.is_empty() {
             return Err(String::from("source.patch requires at least one file entry"));
+        }
+        for (path, content) in patches {
+            validate_snapshot_path(path).map_err(|e| format!("{path}: {e}"))?;
+            if let Some(bytes) = content
+                && bytes.len() > MAX_SNAPSHOT_FILE_BYTES
+            {
+                return Err(format!(
+                    "file '{path}' ({} B) exceeds {} B limit",
+                    bytes.len(),
+                    MAX_SNAPSHOT_FILE_BYTES
+                ));
+            }
         }
         let mut files = match parent_id {
             Some(pid) => self
@@ -407,17 +480,14 @@ impl SourceSnapshotStore {
             None => BTreeMap::new(),
         };
         for (path, content) in patches {
-            validate_snapshot_path(path).map_err(|e| format!("{path}: {e}"))?;
             match content {
                 Some(bytes) => {
-                    if bytes.len() > MAX_SNAPSHOT_FILE_BYTES {
-                        return Err(format!(
-                            "file '{path}' ({} B) exceeds {} B limit",
-                            bytes.len(),
-                            MAX_SNAPSHOT_FILE_BYTES
-                        ));
+                    if let Some(existing) = files.get_mut(path) {
+                        existing.clear();
+                        existing.extend_from_slice(bytes);
+                    } else {
+                        files.insert(path.clone(), bytes.clone());
                     }
-                    files.insert(path.clone(), bytes.clone());
                 }
                 None => {
                     files.remove(path);
@@ -456,18 +526,16 @@ impl SourceSnapshotStore {
         let sha256 = compute_snapshot_sha256(&files);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let snap = SourceSnapshot {
+        while self.snapshots.len() >= MAX_SOURCE_SNAPSHOTS {
+            self.snapshots.remove(0);
+        }
+        self.snapshots.push(SourceSnapshot {
             id,
             parent_id,
             sha256,
             files,
-        };
-        self.snapshots.push(snap.clone());
-        if self.snapshots.len() > MAX_SOURCE_SNAPSHOTS {
-            let overflow = self.snapshots.len() - MAX_SOURCE_SNAPSHOTS;
-            self.snapshots.drain(0..overflow);
-        }
-        Ok(snap)
+        });
+        Ok(self.snapshots.len() - 1)
     }
 
     /// Searches UTF-8 files in the latest snapshot (or specified `snapshot_id`) case-insensitively.
@@ -477,37 +545,152 @@ impl SourceSnapshotStore {
         snapshot_id: Option<u64>,
         max_hits: usize,
     ) -> Vec<SourceSearchHit> {
-        let needle = query.trim().to_ascii_lowercase();
+        let mut hits = Vec::new();
+        self.search_into(query, snapshot_id, max_hits, &mut hits);
+        hits
+    }
+
+    /// Zero-allocation steady-state search writing matching hits into `out`.
+    pub fn search_into(
+        &self,
+        query: &str,
+        snapshot_id: Option<u64>,
+        max_hits: usize,
+        out: &mut Vec<SourceSearchHit>,
+    ) {
+        let count = self.search_slots_impl(query, snapshot_id, max_hits, out);
+        out.truncate(count);
+    }
+
+    /// Zero-allocation steady-state search writing into [`SourceSearchBuffer`], preserving slot
+    /// capacities even across zero-hit searches.
+    pub fn search_buffered(
+        &self,
+        query: &str,
+        snapshot_id: Option<u64>,
+        max_hits: usize,
+        buf: &mut SourceSearchBuffer,
+    ) {
+        buf.active = self.search_slots_impl(query, snapshot_id, max_hits, &mut buf.slots);
+    }
+
+    fn search_slots_impl(
+        &self,
+        query: &str,
+        snapshot_id: Option<u64>,
+        max_hits: usize,
+        slots: &mut Vec<SourceSearchHit>,
+    ) -> usize {
+        let needle = query.trim();
         if needle.is_empty() || max_hits == 0 {
-            return Vec::new();
+            return 0;
         }
         let snap = match snapshot_id {
             Some(id) => self.get(id),
             None => self.latest(),
         };
         let Some(snap) = snap else {
-            return Vec::new();
+            return 0;
         };
-        let mut hits = Vec::new();
+        let matcher = AsciiCaseMatcher::new(needle.as_bytes());
+        let mut hit_count = 0usize;
         for (path, bytes) in &snap.files {
             let Ok(text) = core::str::from_utf8(bytes) else {
                 continue;
             };
             for (idx, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&needle) {
-                    hits.push(SourceSearchHit {
-                        snapshot_id: snap.id,
-                        path: path.clone(),
-                        line: idx + 1,
-                        excerpt: sanitize_bounded_utf8(line.trim(), 160),
-                    });
-                    if hits.len() >= max_hits {
-                        return hits;
+                if matcher.contains(line.as_bytes()) {
+                    if hit_count < slots.len() {
+                        let slot = &mut slots[hit_count];
+                        slot.snapshot_id = snap.id;
+                        slot.path.clear();
+                        slot.path.push_str(path);
+                        slot.line = idx + 1;
+                        sanitize_bounded_utf8_into(line.trim(), 160, &mut slot.excerpt);
+                    } else {
+                        slots.push(SourceSearchHit {
+                            snapshot_id: snap.id,
+                            path: path.clone(),
+                            line: idx + 1,
+                            excerpt: sanitize_bounded_utf8(line.trim(), 160),
+                        });
+                    }
+                    hit_count += 1;
+                    if hit_count >= max_hits {
+                        return hit_count;
                     }
                 }
             }
         }
-        hits
+        hit_count
+    }
+}
+
+struct AsciiCaseMatcher<'a> {
+    prefix: &'a [u8],
+    last_lo: u8,
+    last_up: u8,
+    first_only: bool,
+    skip: [u8; 256],
+}
+
+impl<'a> AsciiCaseMatcher<'a> {
+    fn new(needle: &'a [u8]) -> Self {
+        let m = needle.len();
+        debug_assert!(m > 0);
+        let last = needle[m - 1];
+        let last_lo = last.to_ascii_lowercase();
+        let last_up = last.to_ascii_uppercase();
+        if m == 1 {
+            return Self {
+                prefix: &[],
+                last_lo,
+                last_up,
+                first_only: true,
+                skip: [1; 256],
+            };
+        }
+        let default_shift = m.min(u8::MAX as usize) as u8;
+        let mut skip = [default_shift; 256];
+        let mut idx = 0usize;
+        while idx < m - 1 {
+            let d = (m - 1 - idx).min(u8::MAX as usize) as u8;
+            let b = needle[idx];
+            skip[b.to_ascii_lowercase() as usize] = d;
+            skip[b.to_ascii_uppercase() as usize] = d;
+            idx += 1;
+        }
+        Self {
+            prefix: &needle[..m - 1],
+            last_lo,
+            last_up,
+            first_only: false,
+            skip,
+        }
+    }
+
+    fn contains(&self, haystack: &[u8]) -> bool {
+        if self.first_only {
+            let lo = self.last_lo;
+            let up = self.last_up;
+            return haystack.iter().any(|&b| b == lo || b == up);
+        }
+        let m = self.prefix.len() + 1;
+        if m > haystack.len() {
+            return false;
+        }
+        let last_idx = self.prefix.len();
+        let lo = self.last_lo;
+        let up = self.last_up;
+        let mut i = 0usize;
+        while i + m <= haystack.len() {
+            let tail = haystack[i + last_idx];
+            if (tail == lo || tail == up) && haystack[i..i + last_idx].eq_ignore_ascii_case(self.prefix) {
+                return true;
+            }
+            i += self.skip[tail as usize] as usize;
+        }
+        false
     }
 }
 
@@ -544,19 +727,25 @@ pub struct NewReceipt<'a> {
     pub detail: &'a str,
 }
 
-fn sanitize_bounded_utf8(raw: &str, max_bytes: usize) -> String {
-    let mut clean = String::with_capacity(raw.len().min(max_bytes));
+fn sanitize_bounded_utf8_into(raw: &str, max_bytes: usize, out: &mut String) {
+    out.clear();
+    out.reserve(raw.len().min(max_bytes));
     for ch in raw.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
             c if c.is_control() => ' ',
             c => c,
         };
-        if clean.len() + mapped.len_utf8() > max_bytes {
+        if out.len() + mapped.len_utf8() > max_bytes {
             break;
         }
-        clean.push(mapped);
+        out.push(mapped);
     }
+}
+
+fn sanitize_bounded_utf8(raw: &str, max_bytes: usize) -> String {
+    let mut clean = String::new();
+    sanitize_bounded_utf8_into(raw, max_bytes, &mut clean);
     clean
 }
 
@@ -682,34 +871,84 @@ impl DevLedger {
         Ok(self.policy)
     }
 
-    /// Appends a kernel-issued tamper-evident receipt to the hash chain.
-    pub fn record_receipt(&mut self, input: NewReceipt<'_>) -> DevReceipt {
+    fn record_receipt_inner(&mut self, input: NewReceipt<'_>) -> usize {
         let prev_hash = self.chain_head_hash();
         let id = self.next_receipt_id;
         self.next_receipt_id = self.next_receipt_id.saturating_add(1);
-        let mut receipt = DevReceipt {
-            id,
-            timestamp_ns: input.timestamp_ns,
-            op: input.op,
-            caller: input.caller,
-            ok: input.ok,
-            policy_denied: input.policy_denied,
-            subject: sanitize_bounded_utf8(input.subject, MAX_RECEIPT_SUBJECT_BYTES),
-            input_sha256: input.input_sha256,
-            artifact_sha256: input.artifact_sha256,
-            parent_receipt_id: input.parent_receipt_id,
-            detail: sanitize_bounded_utf8(input.detail, MAX_RECEIPT_DETAIL_BYTES),
-            prev_hash,
-            entry_hash: [0; 32],
-        };
-        receipt.entry_hash = compute_receipt_hash(&receipt);
-        self.receipts.push(receipt.clone());
-        while self.receipts.len() > MAX_DEV_RECEIPTS {
-            let evicted = self.receipts.remove(0);
-            self.chain_anchor_id = evicted.id;
-            self.chain_anchor_hash = evicted.entry_hash;
+        if self.receipts.len() >= MAX_DEV_RECEIPTS {
+            while self.receipts.len() > MAX_DEV_RECEIPTS {
+                let evicted = self.receipts.remove(0);
+                self.chain_anchor_id = evicted.id;
+                self.chain_anchor_hash = evicted.entry_hash;
+            }
+            let mut reused = self.receipts.remove(0);
+            self.chain_anchor_id = reused.id;
+            self.chain_anchor_hash = reused.entry_hash;
+            reused.id = id;
+            reused.timestamp_ns = input.timestamp_ns;
+            reused.op = input.op;
+            reused.caller = input.caller;
+            reused.ok = input.ok;
+            reused.policy_denied = input.policy_denied;
+            sanitize_bounded_utf8_into(input.subject, MAX_RECEIPT_SUBJECT_BYTES, &mut reused.subject);
+            reused.input_sha256 = input.input_sha256;
+            reused.artifact_sha256 = input.artifact_sha256;
+            reused.parent_receipt_id = input.parent_receipt_id;
+            sanitize_bounded_utf8_into(input.detail, MAX_RECEIPT_DETAIL_BYTES, &mut reused.detail);
+            reused.prev_hash = prev_hash;
+            reused.entry_hash = compute_receipt_hash(&reused);
+            self.receipts.push(reused);
+        } else {
+            let mut receipt = DevReceipt {
+                id,
+                timestamp_ns: input.timestamp_ns,
+                op: input.op,
+                caller: input.caller,
+                ok: input.ok,
+                policy_denied: input.policy_denied,
+                subject: sanitize_bounded_utf8(input.subject, MAX_RECEIPT_SUBJECT_BYTES),
+                input_sha256: input.input_sha256,
+                artifact_sha256: input.artifact_sha256,
+                parent_receipt_id: input.parent_receipt_id,
+                detail: sanitize_bounded_utf8(input.detail, MAX_RECEIPT_DETAIL_BYTES),
+                prev_hash,
+                entry_hash: [0; 32],
+            };
+            receipt.entry_hash = compute_receipt_hash(&receipt);
+            self.receipts.push(receipt);
         }
-        receipt
+        self.receipts.len() - 1
+    }
+
+    /// Appends a kernel-issued tamper-evident receipt to the hash chain.
+    pub fn record_receipt(&mut self, input: NewReceipt<'_>) -> DevReceipt {
+        let idx = self.record_receipt_inner(input);
+        self.receipts[idx].clone()
+    }
+
+    /// Appends a tamper-evident receipt and returns its assigned ID with zero steady-state heap allocations.
+    pub fn record_receipt_id(&mut self, input: NewReceipt<'_>) -> u64 {
+        let idx = self.record_receipt_inner(input);
+        self.receipts[idx].id
+    }
+
+    /// Appends a tamper-evident receipt and copies it into `out`, reusing `out`'s string buffers.
+    pub fn record_receipt_into(&mut self, input: NewReceipt<'_>, out: &mut DevReceipt) {
+        let idx = self.record_receipt_inner(input);
+        let src = &self.receipts[idx];
+        out.id = src.id;
+        out.timestamp_ns = src.timestamp_ns;
+        out.op = src.op;
+        out.caller = src.caller;
+        out.ok = src.ok;
+        out.policy_denied = src.policy_denied;
+        out.subject.clone_from(&src.subject);
+        out.input_sha256 = src.input_sha256;
+        out.artifact_sha256 = src.artifact_sha256;
+        out.parent_receipt_id = src.parent_receipt_id;
+        out.detail.clone_from(&src.detail);
+        out.prev_hash = src.prev_hash;
+        out.entry_hash = src.entry_hash;
     }
 
     /// Verifies cryptographic hash-chain integrity and strict consecutive ID continuity from the
@@ -793,13 +1032,46 @@ impl DevLedger {
             .map(|r| r.id)
     }
 
+    /// Exact encoded byte length of this ledger as a `CRNDEV01` binary envelope.
+    pub fn encoded_byte_len(&self) -> usize {
+        let mut len = 8 + 4 + 8 + 8 + 8 + 32 + 1 + 3 + 8 + 4 + 4;
+        for r in &self.receipts {
+            len += 8 + 8 + 4;
+            len += if r.input_sha256.is_some() { 33 } else { 1 };
+            len += if r.artifact_sha256.is_some() { 33 } else { 1 };
+            len += if r.parent_receipt_id.is_some() { 9 } else { 1 };
+            len += 2 + r.subject.len();
+            len += 2 + r.detail.len();
+            len += 64;
+        }
+        len
+    }
+
     /// Encodes the ledger + policy into a CRC32-verified `CRNDEV01` binary envelope.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(self.encoded_byte_len());
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes the ledger + policy into `out` without reallocating when `out` has sufficient capacity.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.encode_with_generation_into(self.generation, out)
+    }
+
+    fn encode_with_generation_into(&self, generation: u64, out: &mut Vec<u8>) -> Result<(), String> {
         self.verify_chain()?;
-        let mut out = Vec::with_capacity(256 + self.receipts.len() * 160);
+        let exact_len = self.encoded_byte_len();
+        if exact_len > MAX_DEV_STORE_BYTES {
+            return Err(format!(
+                "encoded dev ledger ({exact_len} B) exceeds {MAX_DEV_STORE_BYTES} B limit"
+            ));
+        }
+        out.clear();
+        out.reserve(exact_len);
         out.extend_from_slice(DEV_STORE_MAGIC);
         out.extend_from_slice(&DEV_STORE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
         out.extend_from_slice(&self.next_receipt_id.to_le_bytes());
         out.extend_from_slice(&self.chain_anchor_id.to_le_bytes());
         out.extend_from_slice(&self.chain_anchor_hash);
@@ -814,8 +1086,8 @@ impl DevLedger {
             out.push(r.caller as u8);
             out.push(u8::from(r.ok));
             out.push(u8::from(r.policy_denied));
-            write_opt_hash(&mut out, r.input_sha256);
-            write_opt_hash(&mut out, r.artifact_sha256);
+            write_opt_hash(out, r.input_sha256);
+            write_opt_hash(out, r.artifact_sha256);
             match r.parent_receipt_id {
                 Some(pid) => {
                     out.push(1);
@@ -823,25 +1095,35 @@ impl DevLedger {
                 }
                 None => out.push(0),
             }
-            write_str(&mut out, &r.subject);
-            write_str(&mut out, &r.detail);
+            write_str(out, &r.subject);
+            write_str(out, &r.detail);
             out.extend_from_slice(&r.prev_hash);
             out.extend_from_slice(&r.entry_hash);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
-        if out.len() > MAX_DEV_STORE_BYTES {
-            return Err(format!(
-                "encoded dev ledger ({} B) exceeds {} B limit",
-                out.len(),
-                MAX_DEV_STORE_BYTES
-            ));
-        }
-        Ok(out)
+        Ok(())
     }
 
-    /// Decodes and verifies a `CRNDEV01` binary envelope (magic, version, CRC32, AND full SHA-256 chain).
-    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+    fn reset_empty(&mut self) {
+        self.generation = 0;
+        self.next_receipt_id = 1;
+        self.chain_anchor_id = 0;
+        self.chain_anchor_hash = [0; 32];
+        self.policy = AutonomyPolicy::default();
+        self.receipts.clear();
+    }
+
+    /// Decodes and verifies a `CRNDEV01` binary envelope into `self`, reusing receipt buffers.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), String> {
+        let res = self.decode_inner(raw);
+        if res.is_err() {
+            self.reset_empty();
+        }
+        res
+    }
+
+    fn decode_inner(&mut self, raw: &[u8]) -> Result<(), String> {
         if raw.len() < 8 + 4 + 8 + 8 + 8 + 32 + 4 + 8 + 4 + 4 || raw.len() > MAX_DEV_STORE_BYTES {
             return Err(String::from("dev ledger blob length out of bounds"));
         }
@@ -874,8 +1156,16 @@ impl DevLedger {
         if count > MAX_DEV_RECEIPTS {
             return Err(format!("dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"));
         }
-        let mut receipts = Vec::with_capacity(count);
-        for _ in 0..count {
+        self.generation = generation;
+        self.next_receipt_id = next_receipt_id;
+        self.chain_anchor_id = chain_anchor_id;
+        self.chain_anchor_hash = chain_anchor_hash;
+        self.policy = policy;
+        self.receipts.truncate(count);
+        if self.receipts.capacity() < count {
+            self.receipts.reserve(count - self.receipts.len());
+        }
+        for idx in 0..count {
             let id = cur.u64()?;
             let timestamp_ns = cur.u64()?;
             let op = DevOp::from_u8(cur.u8()?)
@@ -891,38 +1181,63 @@ impl DevLedger {
                 1 => Some(cur.u64()?),
                 _ => return Err(String::from("invalid parent_receipt_id tag")),
             };
-            let subject = cur.string(MAX_RECEIPT_SUBJECT_BYTES)?;
-            let detail = cur.string(MAX_RECEIPT_DETAIL_BYTES)?;
+            let subject_slice = cur.str_slice(MAX_RECEIPT_SUBJECT_BYTES)?;
+            let detail_slice = cur.str_slice(MAX_RECEIPT_DETAIL_BYTES)?;
             let prev_hash = cur.hash32()?;
             let entry_hash = cur.hash32()?;
-            receipts.push(DevReceipt {
-                id,
-                timestamp_ns,
-                op,
-                caller,
-                ok,
-                policy_denied,
-                subject,
-                input_sha256,
-                artifact_sha256,
-                parent_receipt_id,
-                detail,
-                prev_hash,
-                entry_hash,
-            });
+            if let Some(slot) = self.receipts.get_mut(idx) {
+                slot.id = id;
+                slot.timestamp_ns = timestamp_ns;
+                slot.op = op;
+                slot.caller = caller;
+                slot.ok = ok;
+                slot.policy_denied = policy_denied;
+                slot.subject.clear();
+                slot.subject.push_str(subject_slice);
+                slot.input_sha256 = input_sha256;
+                slot.artifact_sha256 = artifact_sha256;
+                slot.parent_receipt_id = parent_receipt_id;
+                slot.detail.clear();
+                slot.detail.push_str(detail_slice);
+                slot.prev_hash = prev_hash;
+                slot.entry_hash = entry_hash;
+            } else {
+                self.receipts.push(DevReceipt {
+                    id,
+                    timestamp_ns,
+                    op,
+                    caller,
+                    ok,
+                    policy_denied,
+                    subject: String::from(subject_slice),
+                    input_sha256,
+                    artifact_sha256,
+                    parent_receipt_id,
+                    detail: String::from(detail_slice),
+                    prev_hash,
+                    entry_hash,
+                });
+            }
         }
         if cur.remaining() != 0 {
             return Err(String::from("trailing bytes in dev ledger envelope"));
         }
-        let ledger = Self {
-            generation,
-            next_receipt_id,
-            chain_anchor_id,
-            chain_anchor_hash,
-            policy,
-            receipts,
-        };
-        ledger.verify_chain()?;
+        self.verify_chain()
+    }
+
+    fn matches_with_generation(&self, other: &Self, expected_gen: u64) -> bool {
+        self.generation == expected_gen
+            && self.next_receipt_id == other.next_receipt_id
+            && self.chain_anchor_id == other.chain_anchor_id
+            && self.chain_anchor_hash == other.chain_anchor_hash
+            && self.policy == other.policy
+            && self.receipts == other.receipts
+    }
+
+    /// Decodes and verifies a `CRNDEV01` binary envelope (magic, version, CRC32, AND full SHA-256 chain).
+    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        let mut ledger = Self::new();
+        ledger.decode_into(raw)?;
         Ok(ledger)
     }
 }
@@ -1003,15 +1318,13 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn string(&mut self, max_len: usize) -> Result<String, String> {
+    fn str_slice(&mut self, max_len: usize) -> Result<&'a str, String> {
         let len = usize::from(self.u16()?);
         if len > max_len {
             return Err(format!("dev ledger string len {len} > {max_len}"));
         }
         let bytes = self.take(len)?;
-        let s = core::str::from_utf8(bytes)
-            .map_err(|_| String::from("non-UTF-8 string in dev ledger"))?;
-        Ok(String::from(s))
+        core::str::from_utf8(bytes).map_err(|_| String::from("non-UTF-8 string in dev ledger"))
     }
 }
 
@@ -1037,6 +1350,7 @@ impl RestoredDevLedger {
     ///   revocation bank failed to read).
     /// - No valid bank was found, yet at least one bank existed and was corrupt (never silently
     ///   reset an existing corrupted store to default policy).
+    ///
     /// Fresh empty media (`active_bank == None, unreadable == 0, corrupt == 0`) and one valid
     /// bank alongside a single torn/corrupt bank (`active_bank == Some(_), unreadable == 0`)
     /// remain healthy.
@@ -1113,16 +1427,17 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
     }
 }
 
-/// Reconciles an uncertain write or readback on `target_bank` by re-reading validated banks.
-/// - Exact match of `staged_committed` on `target_bank` -> treated as durably committed (`Ok`).
-/// - Confirmed prior generation intact without any newer valid generation -> `AbortedClean`.
-/// - Otherwise (unreadable banks or unexpected newer generation) -> `Ambiguous`.
+// Reconciles an uncertain write or readback on `target_bank` by re-reading validated banks.
+// - Exact match of `staged` with `expected_next_gen` on `target_bank` -> committed (`Ok`).
+// - Confirmed prior generation intact without any newer valid generation -> `AbortedClean`.
+// - Otherwise (unreadable banks or unexpected newer generation) -> `Ambiguous`.
 fn reconcile_after_write<IO: DevStoreIo>(
     io: &IO,
     target_bank: usize,
     active_bank: Option<usize>,
     expected_prev_gen: u64,
-    staged_committed: &DevLedger,
+    staged: &DevLedger,
+    expected_next_gen: u64,
     cause: String,
 ) -> Result<(usize, u64), DevPersistError> {
     let target_name = DEV_STORE_BANKS[target_bank];
@@ -1130,13 +1445,13 @@ fn reconcile_after_write<IO: DevStoreIo>(
     if let Ok(Some(bytes)) = &target_read
         && let Ok(parsed) = DevLedger::decode(bytes)
     {
-        if parsed == *staged_committed {
-            return Ok((target_bank, staged_committed.generation));
+        if parsed.matches_with_generation(staged, expected_next_gen) {
+            return Ok((target_bank, expected_next_gen));
         }
         if parsed.generation > expected_prev_gen {
             return Err(DevPersistError::Ambiguous(format!(
                 "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
-                parsed.generation, staged_committed.generation
+                parsed.generation, expected_next_gen
             )));
         }
     }
@@ -1202,14 +1517,25 @@ fn reconcile_after_write<IO: DevStoreIo>(
     }
 }
 
-/// Crash-safely commits a cloned, staged `ledger` to the inactive bank (`1 - active_bank`) without
-/// exposing unverified state in memory. Performs destination preflight, write, byte-exact readback,
-/// and validated two-bank reconciliation on any uncertain write or readback outcome.
+/// Crash-safely commits a staged `ledger` to the inactive bank (`1 - active_bank`) without
+/// exposing unverified state in memory or cloning the entire receipt vector.
 pub fn commit_ledger_to<IO: DevStoreIo>(
     io: &IO,
     staged: &DevLedger,
     expected_prev_gen: u64,
     active_bank: Option<usize>,
+) -> Result<(usize, u64), DevPersistError> {
+    let mut scratch = Vec::new();
+    commit_ledger_into(io, staged, expected_prev_gen, active_bank, &mut scratch)
+}
+
+/// Zero-scratch-allocation variant of [`commit_ledger_to`] reusing `encoded_buf`.
+pub fn commit_ledger_into<IO: DevStoreIo>(
+    io: &IO,
+    staged: &DevLedger,
+    expected_prev_gen: u64,
+    active_bank: Option<usize>,
+    encoded_buf: &mut Vec<u8>,
 ) -> Result<(usize, u64), DevPersistError> {
     let target_bank = match active_bank {
         Some(cur) => 1 - cur,
@@ -1239,31 +1565,31 @@ pub fn commit_ledger_to<IO: DevStoreIo>(
     let next_gen = expected_prev_gen
         .checked_add(1)
         .ok_or_else(|| DevPersistError::AbortedClean(String::from("dev ledger generation overflow")))?;
-    let mut committed = staged.clone();
-    committed.generation = next_gen;
-    let encoded = committed
-        .encode()
+    staged
+        .encode_with_generation_into(next_gen, encoded_buf)
         .map_err(DevPersistError::AbortedClean)?;
 
-    if let Err(write_err) = io.write_bank(target_name, &encoded) {
+    if let Err(write_err) = io.write_bank(target_name, encoded_buf) {
         return reconcile_after_write(
             io,
             target_bank,
             active_bank,
             expected_prev_gen,
-            &committed,
+            staged,
+            next_gen,
             format!("write to {target_name} failed: {write_err}"),
         );
     }
 
     match io.read_bank(target_name) {
-        Ok(Some(read_back)) if read_back == encoded => Ok((target_bank, next_gen)),
+        Ok(Some(read_back)) if read_back == *encoded_buf => Ok((target_bank, next_gen)),
         Ok(Some(_)) => reconcile_after_write(
             io,
             target_bank,
             active_bank,
             expected_prev_gen,
-            &committed,
+            staged,
+            next_gen,
             format!("destination bank {target_name} readback mismatch"),
         ),
         Ok(None) => reconcile_after_write(
@@ -1271,7 +1597,8 @@ pub fn commit_ledger_to<IO: DevStoreIo>(
             target_bank,
             active_bank,
             expected_prev_gen,
-            &committed,
+            staged,
+            next_gen,
             format!("destination bank {target_name} missing on readback"),
         ),
         Err(read_err) => reconcile_after_write(
@@ -1279,7 +1606,8 @@ pub fn commit_ledger_to<IO: DevStoreIo>(
             target_bank,
             active_bank,
             expected_prev_gen,
-            &committed,
+            staged,
+            next_gen,
             format!("destination bank {target_name} readback failed: {read_err}"),
         ),
     }
@@ -1314,15 +1642,31 @@ pub fn select_published_artifact<'a>(
     Ok((name.as_str(), digest))
 }
 
-/// Formats a 32-byte digest as lowercase hex.
-pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+/// Formats a 32-byte digest into a fixed 64-byte ASCII hex array with zero heap allocations.
+pub const fn hex_encode_32_to_array(bytes: &[u8; 32]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+    let mut out = [0u8; 64];
+    let mut i = 0usize;
+    while i < 32 {
+        let b = bytes[i];
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+        i += 1;
     }
     out
+}
+
+/// Formats a 32-byte digest into `out` reusing its existing allocation.
+pub fn hex_encode_32_into(bytes: &[u8; 32], out: &mut String) {
+    let arr = hex_encode_32_to_array(bytes);
+    out.clear();
+    out.push_str(core::str::from_utf8(&arr).unwrap());
+}
+
+/// Formats a 32-byte digest as lowercase hex.
+pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let arr = hex_encode_32_to_array(bytes);
+    String::from(core::str::from_utf8(&arr).unwrap())
 }
 
 /// Decodes a 64-character hex string into a 32-byte SHA-256 digest.
@@ -1332,7 +1676,7 @@ pub fn hex_decode_32(s: &str) -> Result<[u8; 32], &'static str> {
         return Err("expected 64-character hex SHA-256 digest");
     }
     let mut out = [0u8; 32];
-    for (i, pair) in raw.chunks_exact(2).enumerate() {
+    for (i, pair) in raw.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(pair[0]).ok_or("invalid hex character in SHA-256 digest")?;
         let lo = hex_nibble(pair[1]).ok_or("invalid hex character in SHA-256 digest")?;
         out[i] = (hi << 4) | lo;

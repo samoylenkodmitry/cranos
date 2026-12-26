@@ -122,6 +122,7 @@ def self_test():
         (["scripts/gpu_service/display_frame.h"], every),
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], {**kernel, "builder": True}),
         (["scripts/guest_kernel/linux.config"], kernel), (["scripts/guest_kernel/build.py"], kernel),
+        (["scripts/guest_kernel/fuse_old_page.patch"], kernel),
         (["scripts/guest_kernel/test_builder.py"], host),
         (["docs/audio.md", "README.md"], host), ([MANUAL], host), ([MANUAL, "docs/audio.md"], host),
         ([MANUAL, "crates/cranos-kernel/src/ui.rs"], kernel), ([".github/workflows/cranos.yml"], every),

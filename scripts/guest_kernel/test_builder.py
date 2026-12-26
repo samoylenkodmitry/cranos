@@ -70,8 +70,14 @@ class BuilderTest(unittest.TestCase):
             config.write_text(self.fragment + "# changed\n")
             with patch("build.CONFIG", config):
                 self.assertNotEqual(build.cached(1), first)
-            # The second build does not load the archive again.
-            self.assertEqual(archives, [None, first / "source" / build.ARCHIVE])
+            change = Path(tmp) / "new.patch"
+            change.write_text("a patch\n")
+            with patch("build.PATCHES", [*build.PATCHES, change]):
+                self.assertNotEqual(build.cached(1), first)
+            # The later builds do not load the archive again.
+            self.assertEqual(len(archives), 3)
+            self.assertIsNone(archives[0])
+            self.assertTrue(all(path.name == build.ARCHIVE for path in archives[1:]))
 
     def test_leave_existing_output_intact(self):
         with tempfile.TemporaryDirectory() as tmp:

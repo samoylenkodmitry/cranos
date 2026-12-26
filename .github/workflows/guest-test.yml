@@ -86,7 +86,7 @@ jobs:
         if: steps.find.outputs.run == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config', 'scripts/guest_kernel/*.patch') }}
           path: dist/guest-kernel
       - name: Build the EFI
         if: steps.find.outputs.run == ''

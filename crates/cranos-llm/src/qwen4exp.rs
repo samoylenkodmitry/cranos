@@ -1,14 +1,17 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::gguf::{GgmlType, GgufFile};
-use crate::math::{f16_to_f32, f32_exp, f32_sqrt, f64_pow, f64_sin_cos, sigmoid, silu, softplus};
+use crate::math::{
+    add_in_place, apply_rope_in_place, axpy_f32_slice, build_rope_tables_recurrence, f16_to_f32,
+    f32_exp, f32_sqrt, rms_norm_in_place, rms_norm_slice, scale_in_place, sigmoid,
+    sigmoid_mul_in_place, silu, silu_mul_in_place, softmax_in_place, softplus, sum_sq_slice,
+};
 use crate::model::ParallelRunner;
 use crate::quant::{
-    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, dot_f32_vec, f32_to_f16_slice,
-    matmul_batch_row_range, matvec_row_range, needs_q8_0, needs_q8_k,
+    QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4, dot_f32_vec,
+    f32_to_f16_slice, matmul_batch_row_range, matvec_row_range, needs_q8_0, needs_q8_k,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -461,19 +464,52 @@ impl Qwen4ExpState {
     }
 
     pub fn restore_idx_pool_acc(&mut self, saved: &[f32]) {
-        self.idx_pool_acc.copy_from_slice(saved);
+        let len = self.idx_pool_acc.len().min(saved.len());
+        self.idx_pool_acc[..len].copy_from_slice(&saved[..len]);
     }
 }
 
-fn blk_key<'b>(buf: &'b mut String, il: usize, suffix: &str) -> &'b str {
+#[inline]
+fn push_usize(buf: &mut String, mut n: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&digits[i..]) {
+        buf.push_str(s);
+    }
+}
+
+#[inline]
+fn arch_key<'b>(buf: &'b mut String, arch: &str, suffix: &str) -> &'b str {
     buf.clear();
-    let _ = write!(buf, "blk.{il}.{suffix}");
+    buf.push_str(arch);
+    buf.push('.');
+    buf.push_str(suffix);
     buf
 }
 
+#[inline]
+fn blk_key<'b>(buf: &'b mut String, il: usize, suffix: &str) -> &'b str {
+    buf.clear();
+    buf.push_str("blk.");
+    push_usize(buf, il);
+    buf.push('.');
+    buf.push_str(suffix);
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_layer<'a>(
     gguf: &GgufFile<'a>,
     key_buf: &mut String,
+    hc_prefix: &mut String,
     il: usize,
     is_recr_layer: bool,
     has_ple: bool,
@@ -482,12 +518,8 @@ fn load_layer<'a>(
     compress_ratio: usize,
 ) -> Result<(Qwen4Layer<'a>, u64), &'static str> {
     let mut layer_bytes = 0u64;
-    let mut hc_prefix = String::with_capacity(32);
-    let _ = write!(&mut hc_prefix, "blk.{il}.hc_attn");
-    let hc_attn = load_hc(gguf, key_buf, &hc_prefix, true)?;
-    hc_prefix.clear();
-    let _ = write!(&mut hc_prefix, "blk.{il}.hc_ffn");
-    let hc_ffn = load_hc(gguf, key_buf, &hc_prefix, true)?;
+    let hc_attn = load_hc(gguf, key_buf, blk_key(hc_prefix, il, "hc_attn"), true)?;
+    let hc_ffn = load_hc(gguf, key_buf, blk_key(hc_prefix, il, "hc_ffn"), true)?;
     for hc in [&hc_attn, &hc_ffn] {
         layer_bytes += hc.up.data.len() as u64
             + hc.down_inject.map_or(0, |m| m.data.len() as u64)
@@ -693,9 +725,11 @@ fn load_f32_all(gguf: &GgufFile<'_>, name: &str) -> Result<Vec<f32>, &'static st
     Ok(out)
 }
 
+#[inline]
 fn prefix_key<'b>(buf: &'b mut String, prefix: &str, suffix: &str) -> &'b str {
     buf.clear();
-    let _ = write!(buf, "{prefix}{suffix}");
+    buf.push_str(prefix);
+    buf.push_str(suffix);
     buf
 }
 
@@ -749,53 +783,11 @@ fn prepare_quant_caps(x: &[f32], q: &mut QuantInput, types: &[GgmlType], caps: S
 }
 
 #[inline]
-fn rms_norm_slice(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let mut ss = 0.0f32;
-    for &v in x {
-        ss += v * v;
-    }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        out[i] = x[i] * scale * w[i];
-    }
-}
-
-#[inline]
-fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
-    }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        x[i] = x[i] * scale * w[i];
-    }
-}
-
-#[inline]
-fn l2_norm_in_place(x: &mut [f32], eps: f32) {
+fn l2_norm_in_place(x: &mut [f32], eps: f32, caps: SimdCaps) {
     // Matches build_gdn_l2_norm: scale(rms_norm(x, eps / n), 1 / sqrt(n)) = x / sqrt(sum(x^2) + eps).
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
-    }
+    let ss = sum_sq_slice(x, caps);
     let inv = 1.0 / f32_sqrt(ss + eps);
-    for v in x.iter_mut() {
-        *v *= inv;
-    }
-}
-
-#[inline]
-fn apply_neox_partial_rope(head: &mut [f32], cos: &[f32], sin: &[f32]) {
-    let half = cos.len();
-    for i in 0..half {
-        let x0 = head[i];
-        let x1 = head[i + half];
-        let c = cos[i];
-        let s = sin[i];
-        head[i] = x0 * c - x1 * s;
-        head[i + half] = x0 * s + x1 * c;
-    }
+    scale_in_place(x, inv, caps);
 }
 
 fn matvec_par(
@@ -815,7 +807,7 @@ fn matvec_par(
     }
     let out_addr = out.as_mut_ptr() as usize;
     runner.run_parallel(&|wid, total| {
-        let chunk = (((rows + total - 1) / total) + 3) & !3;
+        let chunk = (rows.div_ceil(total) + 3) & !3;
         let s = (wid * chunk).min(rows);
         let e = (s + chunk).min(rows);
         if s < e {
@@ -834,9 +826,9 @@ impl<'a> Qwen4ExpModel<'a> {
         max_seq_len: usize,
     ) -> Result<Self, &'static str> {
         let mut key_buf = String::with_capacity(64);
+        let mut hc_prefix = String::with_capacity(40);
         let arch_k = |buf: &mut String, s: &str| {
-            buf.clear();
-            let _ = write!(buf, "{arch}.{s}");
+            let _ = arch_key(buf, &arch, s);
         };
 
         let block_count = {
@@ -860,6 +852,9 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "hyper_connection.count");
             gguf.get_u64(&key_buf).unwrap_or(4) as usize
         };
+        if hc_count == 0 || hc_count > 8 {
+            return Err("qwen4exp hc_count out of supported range 1..=8");
+        }
         let hc_low_rank = {
             arch_k(&mut key_buf, "hyper_connection.low_rank");
             gguf.get_u64(&key_buf).unwrap_or(256) as usize
@@ -889,6 +884,9 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "attention.key_length");
             gguf.get_u64(&key_buf).unwrap_or(256) as usize
         };
+        if n_heads == 0 || n_kv_heads == 0 || n_heads < n_kv_heads || head_dim == 0 {
+            return Err("qwen4exp invalid attention head geometry");
+        }
         let ctx_len = {
             arch_k(&mut key_buf, "context_length");
             gguf.get_u64(&key_buf)
@@ -904,6 +902,9 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "attention.indexer.key_length");
             gguf.get_u64(&key_buf).unwrap_or(128) as usize
         };
+        if idx_head_dim > 256 {
+            return Err("qwen4exp idx_head_dim exceeds 256");
+        }
         let idx_top_k = {
             arch_k(&mut key_buf, "attention.indexer.top_k");
             gguf.get_u64(&key_buf).unwrap_or(2048) as usize
@@ -933,6 +934,9 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "ssm.time_step_rank");
             gguf.get_u64(&key_buf).unwrap_or(32) as usize
         };
+        if ssm_n_v_heads > 64 {
+            return Err("qwen4exp ssm_n_v_heads exceeds 64");
+        }
         let ssm_d_inner = {
             arch_k(&mut key_buf, "ssm.inner_size");
             gguf.get_u64(&key_buf)
@@ -948,6 +952,9 @@ impl<'a> Qwen4ExpModel<'a> {
             arch_k(&mut key_buf, "expert_used_count");
             gguf.get_u64(&key_buf).unwrap_or(8) as usize
         };
+        if n_experts_used > 16 {
+            return Err("qwen4exp n_experts_used exceeds 16");
+        }
         let ff_exp = {
             arch_k(&mut key_buf, "expert_feed_forward_length");
             gguf.get_u32_or_array(&key_buf, block_count)
@@ -1026,6 +1033,9 @@ impl<'a> Qwen4ExpModel<'a> {
                 arch_k(&mut key_buf, "ple.conv_kernel");
                 gguf.get_u64(&key_buf).unwrap_or(4) as usize
             };
+            if ck == 0 || ck > 9 {
+                return Err("qwen4exp ple_conv_kernel out of range 1..=9");
+            }
             let eos = {
                 arch_k(&mut key_buf, "ple.eos_token_id");
                 gguf.get_u64(&key_buf).unwrap_or(248044) as u32
@@ -1087,8 +1097,8 @@ impl<'a> Qwen4ExpModel<'a> {
         let mut n_recr_layers = 0usize;
         let mut n_attn_layers = 0usize;
 
-        for il in 0..n_layers {
-            let (recr_slot, attn_slot) = if is_recr[il] {
+        for (il, &recr) in is_recr.iter().enumerate().take(n_layers) {
+            let (recr_slot, attn_slot) = if recr {
                 let s = n_recr_layers;
                 n_recr_layers += 1;
                 (s, 0)
@@ -1104,8 +1114,9 @@ impl<'a> Qwen4ExpModel<'a> {
             let (layer, layer_bytes) = load_layer(
                 gguf,
                 &mut key_buf,
+                &mut hc_prefix,
                 il,
-                is_recr[il],
+                recr,
                 ple_layer == Some(il),
                 recr_slot,
                 attn_slot,
@@ -1123,12 +1134,25 @@ impl<'a> Qwen4ExpModel<'a> {
                 .as_ref()
                 .and_then(|v| v.get(n_layers).copied())
                 .unwrap_or(idx_kpool as u32) as usize;
-            let (layer, _) = load_layer(gguf, &mut key_buf, n_layers, false, false, 0, 0, cr)?;
+            let (layer, _) = load_layer(
+                gguf,
+                &mut key_buf,
+                &mut hc_prefix,
+                n_layers,
+                false,
+                false,
+                0,
+                0,
+                cr,
+            )?;
             let enorm = load_f32_all(gguf, blk_key(&mut key_buf, n_layers, "nextn.enorm.weight"))?;
             let hnorm = load_f32_all(gguf, blk_key(&mut key_buf, n_layers, "nextn.hnorm.weight"))?;
-            let mut hc_prefix = String::with_capacity(32);
-            let _ = write!(&mut hc_prefix, "blk.{n_layers}.nextn.hc_head");
-            let hc_head = load_hc(gguf, &mut key_buf, &hc_prefix, false)?;
+            let hc_head = load_hc(
+                gguf,
+                &mut key_buf,
+                blk_key(&mut hc_prefix, n_layers, "nextn.hc_head"),
+                false,
+            )?;
             Some(Qwen4MtpWeights {
                 layer,
                 eh_proj,
@@ -1140,33 +1164,18 @@ impl<'a> Qwen4ExpModel<'a> {
             None
         };
 
-        // Precompute partial NeoX IMRoPE table for 1D text positions (p_t == p_h == p_w == pos).
+        // Precompute partial NeoX IMRoPE table for 1D text positions via f64 recurrence
+        // with exact re-anchoring every 32 positions (zero temporary heap allocations).
         let half = rope_dim / 2;
         let mut rope_cos = vec![0.0f32; ctx_len * half];
         let mut rope_sin = vec![0.0f32; ctx_len * half];
-        let mut inv_stack = [0.0f64; 128];
-        let mut inv_heap = if half > inv_stack.len() {
-            vec![0.0f64; half]
-        } else {
-            Vec::new()
-        };
-        let inv_freq = if half <= inv_stack.len() {
-            &mut inv_stack[..half]
-        } else {
-            &mut inv_heap[..half]
-        };
-        for (i, slot) in inv_freq.iter_mut().enumerate() {
-            *slot = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (rope_dim as f64));
-        }
-        for pos in 0..ctx_len {
-            let p = pos as f64;
-            let row = pos * half;
-            for (i, &inv) in inv_freq.iter().enumerate() {
-                let (s, c) = f64_sin_cos(p * inv);
-                rope_sin[row + i] = s as f32;
-                rope_cos[row + i] = c as f32;
-            }
-        }
+        build_rope_tables_recurrence(
+            &mut rope_cos,
+            &mut rope_sin,
+            ctx_len,
+            rope_dim,
+            rope_freq_base,
+        );
 
         let config = Qwen4ExpConfig {
             arch,
@@ -1326,10 +1335,11 @@ impl<'a> Qwen4ExpModel<'a> {
             }
         }
         if self.per_layer_embd_scale != 1.0 {
-            let s = self.per_layer_embd_scale;
-            for v in &mut out[..c.ple_n_heads * hd] {
-                *v *= s;
-            }
+            scale_in_place(
+                &mut out[..c.ple_n_heads * hd],
+                self.per_layer_embd_scale,
+                self.caps,
+            );
         }
     }
 
@@ -1346,15 +1356,10 @@ impl<'a> Qwen4ExpModel<'a> {
         runner: &dyn ParallelRunner,
         scratch: &mut Qwen4MoeScratch,
     ) {
-        self.eval_routed_experts_layer(
-            &self.layers[layer_idx],
-            cur,
-            top_idx,
-            top_w,
-            out,
-            runner,
-            scratch,
-        );
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return;
+        };
+        self.eval_routed_experts_layer(layer, cur, top_idx, top_w, out, runner, scratch);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1370,7 +1375,14 @@ impl<'a> Qwen4ExpModel<'a> {
     ) {
         let embed = self.config.embed_dim;
         let ff = self.config.ff_exp;
-        let k = top_idx.len();
+        if cur.len() < embed || out.len() < embed {
+            return;
+        }
+        let k = top_idx.len().min(top_w.len()).min(scratch.slot_qs.len());
+        if k == 0 {
+            out[..embed].fill(0.0);
+            return;
+        }
         let caps = self.caps;
 
         prepare_quant_caps(
@@ -1387,11 +1399,6 @@ impl<'a> Qwen4ExpModel<'a> {
         let outs_addr = scratch.outs.as_mut_ptr() as usize;
         let slot_qs_addr = scratch.slot_qs.as_mut_ptr() as usize;
         let cur_q: &QuantInput = &scratch.cur_q;
-
-        if k == 0 {
-            out[..embed].fill(0.0);
-            return;
-        }
         let workers = runner.worker_count().max(1);
 
         // Single-worker fast path: contiguous sequential matvecs with L1-local buffers (no 16-row thrash).
@@ -1407,9 +1414,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 let o_buf = &mut scratch.outs[..embed];
                 matvec_row_range(gate_exps.ty, gw, embed, 0, ff, cur, cur_q, g_buf, caps);
                 matvec_row_range(up_exps.ty, uw, embed, 0, ff, cur, cur_q, u_buf, caps);
-                for i in 0..ff {
-                    g_buf[i] = silu(g_buf[i]) * u_buf[i];
-                }
+                silu_mul_in_place(g_buf, u_buf, caps);
                 prepare_quant_caps(g_buf, &mut scratch.slot_qs[0], &[down_exps.ty], caps);
                 matvec_row_range(
                     down_exps.ty,
@@ -1422,10 +1427,7 @@ impl<'a> Qwen4ExpModel<'a> {
                     o_buf,
                     caps,
                 );
-                let w = top_w[slot];
-                for i in 0..embed {
-                    out[i] += o_buf[i] * w;
-                }
+                axpy_f32_slice(&mut out[..embed], o_buf, top_w[slot], caps);
             }
             return;
         }
@@ -1484,9 +1486,7 @@ impl<'a> Qwen4ExpModel<'a> {
                             &mut u_buf[..rlen],
                             caps,
                         );
-                        for i in 0..rlen {
-                            g_dst[i] = silu(g_dst[i]) * u_buf[i];
-                        }
+                        silu_mul_in_place(g_dst, &u_buf[..rlen], caps);
                         tr0 = tr1;
                     }
                     cur_t = slot_end;
@@ -1553,9 +1553,7 @@ impl<'a> Qwen4ExpModel<'a> {
                             caps,
                         );
                         let off = r0 - s0;
-                        for i in 0..rlen {
-                            dst[off + i] += o_buf[i] * w;
-                        }
+                        axpy_f32_slice(&mut dst[off..off + rlen], &o_buf[..rlen], w, caps);
                         r0 = r1;
                     }
                 }
@@ -1589,9 +1587,7 @@ impl<'a> Qwen4ExpModel<'a> {
 
                 matvec_row_range(gate_exps.ty, gw, embed, 0, ff, cur, cur_q, g_dst, caps);
                 matvec_row_range(up_exps.ty, uw, embed, 0, ff, cur, cur_q, u_dst, caps);
-                for i in 0..ff {
-                    g_dst[i] = silu(g_dst[i]) * u_dst[i];
-                }
+                silu_mul_in_place(g_dst, u_dst, caps);
                 prepare_quant_caps(g_dst, sq, &[down_exps.ty], caps);
                 matvec_row_range(
                     down_exps.ty,
@@ -1610,11 +1606,8 @@ impl<'a> Qwen4ExpModel<'a> {
 
         out[..embed].fill(0.0);
         for slot in 0..k {
-            let w = top_w[slot];
             let src = &scratch.outs[slot * embed..(slot + 1) * embed];
-            for i in 0..embed {
-                out[i] += src[i] * w;
-            }
+            axpy_f32_slice(&mut out[..embed], src, top_w[slot], caps);
         }
     }
 }
@@ -1672,12 +1665,22 @@ impl<'a> Qwen4ExpModel<'a> {
         runner: &dyn ParallelRunner,
         scratch: &mut Qwen4GroupedMoeScratch,
     ) {
-        let n_exp = miss_eids.len().min(64);
+        let n_exp = miss_eids
+            .len()
+            .min(miss_masks.len())
+            .min(miss_weights.len())
+            .min(64);
+        let b_tok = b_tok.min(8);
         if n_exp == 0 || b_tok == 0 {
             return;
         }
-        let l = &self.layers[layer_idx];
+        let Some(l) = self.layers.get(layer_idx) else {
+            return;
+        };
         let embed = self.config.embed_dim;
+        if cur_batch.len() < b_tok * embed || out.len() < b_tok * embed {
+            return;
+        }
         let ff = self.config.ff_exp;
         let caps = self.caps;
         let gate_exps = l.ffn_gate_exps;
@@ -1698,10 +1701,10 @@ impl<'a> Qwen4ExpModel<'a> {
             exp_pstart[e] = n_pairs as u8;
             let m = miss_masks[e];
             let mut cnt = 0u8;
-            for t in 0..b_tok {
+            for (t, &wt) in miss_weights[e].iter().enumerate().take(b_tok) {
                 if ((m >> t) & 1) != 0 && n_pairs < 64 {
                     pair_tok[n_pairs] = t as u8;
-                    pair_wt[n_pairs] = miss_weights[e][t];
+                    pair_wt[n_pairs] = wt;
                     n_pairs += 1;
                     cnt += 1;
                 }
@@ -1813,6 +1816,13 @@ impl<'a> Qwen4ExpModel<'a> {
                         FF_TILE,
                         caps,
                     );
+                    if rlen == FF_TILE {
+                        silu_mul_in_place(
+                            &mut g_tile[..plen * FF_TILE],
+                            &u_tile[..plen * FF_TILE],
+                            caps,
+                        );
+                    }
                     for k in 0..plen {
                         let dst = unsafe {
                             core::slice::from_raw_parts_mut(
@@ -1821,9 +1831,14 @@ impl<'a> Qwen4ExpModel<'a> {
                             )
                         };
                         let base = k * FF_TILE;
-                        for i in 0..rlen {
-                            dst[i] = silu(g_tile[base + i]) * u_tile[base + i];
+                        if rlen != FF_TILE {
+                            silu_mul_in_place(
+                                &mut g_tile[base..base + rlen],
+                                &u_tile[base..base + rlen],
+                                caps,
+                            );
                         }
+                        dst.copy_from_slice(&g_tile[base..base + rlen]);
                     }
                     tr0 = tr1;
                 }
@@ -1872,8 +1887,8 @@ impl<'a> Qwen4ExpModel<'a> {
             let s0 = t_lo * EMB_TILE;
             let s1 = (t_hi * EMB_TILE).min(embed);
             let mut o_tile = [0.0f32; 8 * DOWN_SUB];
-            for ae in 0..n_active_exps {
-                let e = active_exps[ae] as usize;
+            for &e_u8 in active_exps.iter().take(n_active_exps) {
+                let e = e_u8 as usize;
                 let plen = exp_plen[e] as usize;
                 let ps = exp_pstart[e] as usize;
                 let dw = down_exps.expert_slice(miss_eids[e]);
@@ -1914,9 +1929,7 @@ impl<'a> Qwen4ExpModel<'a> {
                             )
                         };
                         let base = k * DOWN_SUB;
-                        for i in 0..rlen {
-                            dst[i] += o_tile[base + i] * wt;
-                        }
+                        axpy_f32_slice(dst, &o_tile[base..base + rlen], wt, caps);
                     }
                     r0 = r1;
                 }
@@ -1931,6 +1944,7 @@ impl<'a> Qwen4ExpModel<'a> {
 }
 
 impl<'a> Qwen4ExpModel<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn run_hc_mix(
         &self,
         hc_w: &Qwen4HcWeights<'_>,
@@ -1957,15 +1971,14 @@ impl<'a> Qwen4ExpModel<'a> {
                 &hc_w.norm[off..off + embed],
                 eps,
                 &mut xn[off..off + embed],
+                self.caps,
             );
         }
 
         if let Some(di) = hc_w.down_inject {
             prepare_quant_caps(xn, q_in, &[di.ty], self.caps);
             matvec_par(di, xn, q_in, &mut lo_inj[..lr + hc], self.caps, runner);
-            for v in &mut lo_inj[..lr + hc] {
-                *v *= inv_hc;
-            }
+            scale_in_place(&mut lo_inj[..lr + hc], inv_hc, self.caps);
             if let Some(inj) = inject_out {
                 inj[..hc].copy_from_slice(&lo_inj[lr..lr + hc]);
             }
@@ -1980,14 +1993,10 @@ impl<'a> Qwen4ExpModel<'a> {
             };
             prepare_quant_caps(xn, q_in, &tys[..n_ty], self.caps);
             matvec_par(down, xn, q_in, &mut lo_inj[..lr], self.caps, runner);
-            for v in &mut lo_inj[..lr] {
-                *v *= inv_hc;
-            }
+            scale_in_place(&mut lo_inj[..lr], inv_hc, self.caps);
             if let (Some(iw), Some(inj)) = (hc_w.inject, inject_out) {
                 matvec_par(iw, xn, q_in, &mut inj[..hc], self.caps, runner);
-                for v in &mut inj[..hc] {
-                    *v *= inv_hc;
-                }
+                scale_in_place(&mut inj[..hc], inv_hc, self.caps);
             }
         }
 
@@ -1997,16 +2006,18 @@ impl<'a> Qwen4ExpModel<'a> {
         prepare_quant_caps(&lo_inj[..lr], q_in, &[hc_w.up.ty], self.caps);
         matvec_par(hc_w.up, &lo_inj[..lr], q_in, gate, self.caps, runner);
 
-        mixed[..embed].fill(0.0);
-        for s in 0..hc {
+        if hc == 0 {
+            mixed[..embed].fill(0.0);
+            return;
+        }
+        let hc_dim = hc * embed;
+        sigmoid_mul_in_place(&mut xn[..hc_dim], &gate[..hc_dim], self.caps);
+        mixed[..embed].copy_from_slice(&xn[..embed]);
+        for s in 1..hc {
             let off = s * embed;
-            for i in 0..embed {
-                mixed[i] += xn[off + i] * sigmoid(gate[off + i]);
-            }
+            add_in_place(&mut mixed[..embed], &xn[off..off + embed], self.caps);
         }
-        for i in 0..embed {
-            mixed[i] *= inv_hc;
-        }
+        scale_in_place(&mut mixed[..embed], inv_hc, self.caps);
     }
 
     #[inline]
@@ -2015,10 +2026,12 @@ impl<'a> Qwen4ExpModel<'a> {
         let hc = self.config.hc_count;
         for s in 0..hc {
             let w = 2.0 * sigmoid(inject[s]);
-            let dst = &mut res_hc[s * embed..(s + 1) * embed];
-            for i in 0..embed {
-                dst[i] += block_out[i] * w;
-            }
+            axpy_f32_slice(
+                &mut res_hc[s * embed..(s + 1) * embed],
+                &block_out[..embed],
+                w,
+                self.caps,
+            );
         }
     }
 
@@ -2064,12 +2077,14 @@ impl<'a> Qwen4ExpModel<'a> {
                 &mut state.ple_key[off..off + embed],
                 &ple.norm_key[off..off + embed],
                 eps,
+                self.caps,
             );
             rms_norm_slice(
                 &state.res_hc[off..off + embed],
                 &ple.norm_query[off..off + embed],
                 eps,
                 &mut state.ple_qnorm,
+                self.caps,
             );
             let dot = dot_f32_vec(
                 &state.ple_key[off..off + embed],
@@ -2086,14 +2101,14 @@ impl<'a> Qwen4ExpModel<'a> {
             let mag = f32_sqrt(if dot < 0.0 { -dot } else { dot }.max(1e-6));
             let gate = sigmoid(sgn * mag);
             let g_dst = &mut state.ple_gated[off..off + embed];
-            for i in 0..embed {
-                g_dst[i] = state.ple_val[i] * gate;
-            }
+            g_dst.copy_from_slice(&state.ple_val[..embed]);
+            scale_in_place(g_dst, gate, self.caps);
             rms_norm_slice(
                 g_dst,
                 &ple.norm_conv[off..off + embed],
                 eps,
                 &mut state.ple_normed[off..off + embed],
+                self.caps,
             );
         }
 
@@ -2102,23 +2117,47 @@ impl<'a> Qwen4ExpModel<'a> {
         let hist = state.ple_hist_len;
         let hpos = state.ple_hist_pos;
         let mut tap_bases = [0usize; 8];
-        for k in 0..kern - 1 {
-            tap_bases[k] = ((hpos + k * dil) % hist) * hc_dim;
+        for (k, slot) in tap_bases
+            .iter_mut()
+            .enumerate()
+            .take(kern.saturating_sub(1))
+        {
+            *slot = ((hpos + k * dil) % hist) * hc_dim;
         }
         let w = &ple.conv1d;
-        for ch in 0..hc_dim {
-            let wb = ch * kern;
-            let mut acc = 0.0f32;
-            for k in 0..kern - 1 {
-                acc += w[wb + k] * state.ple_hist[tap_bases[k] + ch];
+        if kern == 4 {
+            let t0 = &state.ple_hist[tap_bases[0]..tap_bases[0] + hc_dim];
+            let t1 = &state.ple_hist[tap_bases[1]..tap_bases[1] + hc_dim];
+            let t2 = &state.ple_hist[tap_bases[2]..tap_bases[2] + hc_dim];
+            let (w_chunks, _) = w[..hc_dim * 4].as_chunks::<4>();
+            for (((((dst, &gated), &xn), (&h0, &h1)), &h2), wc) in state.res_hc[..hc_dim]
+                .iter_mut()
+                .zip(&state.ple_gated[..hc_dim])
+                .zip(&state.ple_normed[..hc_dim])
+                .zip(t0.iter().zip(t1))
+                .zip(t2)
+                .zip(w_chunks)
+            {
+                let acc = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xn;
+                *dst += gated + silu(acc);
             }
-            let xn = state.ple_normed[ch];
-            acc += w[wb + kern - 1] * xn;
-            state.res_hc[ch] += state.ple_gated[ch] + silu(acc);
+        } else {
+            for ch in 0..hc_dim {
+                let wb = ch * kern;
+                let mut acc = 0.0f32;
+                for k in 0..kern.saturating_sub(1) {
+                    acc += w[wb + k] * state.ple_hist[tap_bases[k] + ch];
+                }
+                let xn = state.ple_normed[ch];
+                acc += w[wb + kern - 1] * xn;
+                state.res_hc[ch] += state.ple_gated[ch] + silu(acc);
+            }
         }
-        let write_base = hpos * hc_dim;
-        state.ple_hist[write_base..write_base + hc_dim].copy_from_slice(&state.ple_normed);
-        state.ple_hist_pos = (hpos + 1) % hist;
+        if hist > 0 {
+            let write_base = hpos * hc_dim;
+            state.ple_hist[write_base..write_base + hc_dim].copy_from_slice(&state.ple_normed);
+            state.ple_hist_pos = (hpos + 1) % hist;
+        }
     }
 
     fn run_deltanet(
@@ -2223,33 +2262,64 @@ impl<'a> Qwen4ExpModel<'a> {
             decay[h] = f32_exp(g);
         }
 
-        // Causal depthwise conv1d + SiLU (per-channel contiguous [conv_dim][d_conv - 1] history).
+        // Causal depthwise conv1d + vectorized SiLU (`conv_out = sum * sigmoid(sum)`).
         let cbase = recr_slot * conv_dim * hist;
         let cstate = &mut state.conv_states[cbase..cbase + conv_dim * hist];
         let cw = &dn.conv1d;
-        for ch in 0..conv_dim {
-            let x = state.qkv_buf[ch];
-            let sb = ch * hist;
-            let wb = ch * d_conv;
-            let mut sum = 0.0f32;
-            for k in 0..hist {
-                sum += cstate[sb + k] * cw[wb + k];
+        if d_conv == 4 {
+            let (s_chunks, _) = cstate.as_chunks_mut::<3>();
+            let (w_chunks, _) = cw[..conv_dim * 4].as_chunks::<4>();
+            for (((qkv_v, out_v), sc), wc) in state.qkv_buf[..conv_dim]
+                .iter_mut()
+                .zip(&mut state.conv_out[..conv_dim])
+                .zip(s_chunks)
+                .zip(w_chunks)
+            {
+                let x = *qkv_v;
+                let s0 = sc[0];
+                let s1 = sc[1];
+                let s2 = sc[2];
+                let sum = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + x * wc[3];
+                sc[0] = s1;
+                sc[1] = s2;
+                sc[2] = x;
+                *qkv_v = sum;
+                *out_v = sum;
             }
-            sum += x * cw[wb + hist];
-            for k in 0..hist - 1 {
-                cstate[sb + k] = cstate[sb + k + 1];
+        } else {
+            for ch in 0..conv_dim {
+                let x = state.qkv_buf[ch];
+                let sb = ch * hist;
+                let wb = ch * d_conv;
+                let mut sum = 0.0f32;
+                for k in 0..hist {
+                    sum += cstate[sb + k] * cw[wb + k];
+                }
+                sum += x * cw[wb + hist];
+                if hist > 0 {
+                    for k in 0..hist - 1 {
+                        cstate[sb + k] = cstate[sb + k + 1];
+                    }
+                    cstate[sb + hist - 1] = x;
+                }
+                state.qkv_buf[ch] = sum;
+                state.conv_out[ch] = sum;
             }
-            cstate[sb + hist - 1] = x;
-            state.conv_out[ch] = silu(sum);
         }
+        sigmoid_mul_in_place(
+            &mut state.conv_out[..conv_dim],
+            &state.qkv_buf[..conv_dim],
+            caps,
+        );
 
         let k_off = n_k * sd;
         let v_off = 2 * n_k * sd;
         for h in 0..n_k {
-            l2_norm_in_place(&mut state.conv_out[h * sd..(h + 1) * sd], eps);
+            l2_norm_in_place(&mut state.conv_out[h * sd..(h + 1) * sd], eps, caps);
             l2_norm_in_place(
                 &mut state.conv_out[k_off + h * sd..k_off + (h + 1) * sd],
                 eps,
+                caps,
             );
         }
 
@@ -2280,22 +2350,19 @@ impl<'a> Qwen4ExpModel<'a> {
                 };
                 for j in 0..sd {
                     let row = &mut mat[j * sd..(j + 1) * sd];
-                    for v in row.iter_mut() {
-                        *v *= dec;
-                    }
-                    let pred = dot_f32_vec(row, kh, caps);
+                    // Fuse decay + delta update into 1 SIMD dot + 1 RMW pass + 1 SIMD dot
+                    // (cuts state-matrix writes in half while preserving AVX2/NEON `dot_f32_vec`).
+                    let pred = dot_f32_vec(row, kh, caps) * dec;
                     let d = (vh[j] - pred) * bv;
-                    for i in 0..sd {
-                        row[i] += d * kh[i];
+                    for (r, &k) in row.iter_mut().zip(kh) {
+                        *r = *r * dec + d * k;
                     }
                     oh[j] = dot_f32_vec(row, qh, caps) * scale;
                 }
                 // Gated RMSNorm with sigmoid(z) (qwen4exp diff vs Qwen3.5 silu).
-                rms_norm_in_place(oh, ssm_norm, eps);
+                rms_norm_in_place(oh, ssm_norm, eps, caps);
                 let zh = &z_buf[h * sd..(h + 1) * sd];
-                for j in 0..sd {
-                    oh[j] *= sigmoid(zh[j]);
-                }
+                sigmoid_mul_in_place(oh, zh, caps);
                 h += total;
             }
         };
@@ -2360,9 +2427,11 @@ impl<'a> Qwen4ExpModel<'a> {
             if in_pool == 0 {
                 state.idx_pool_acc[acc_base..acc_base + id].copy_from_slice(&state.idx_k_raw[..id]);
             } else {
-                for i in 0..id {
-                    state.idx_pool_acc[acc_base + i] += state.idx_k_raw[i];
-                }
+                add_in_place(
+                    &mut state.idx_pool_acc[acc_base..acc_base + id],
+                    &state.idx_k_raw[..id],
+                    caps,
+                );
             }
             if in_pool + 1 == kpool {
                 let pool_idx = pos / kpool;
@@ -2370,18 +2439,17 @@ impl<'a> Qwen4ExpModel<'a> {
                 let inv = 1.0 / (kpool as f32);
                 let mut tmp = [0.0f32; 256];
                 let t = &mut tmp[..id];
-                for i in 0..id {
-                    t[i] = state.idx_pool_acc[acc_base + i] * inv;
-                }
-                rms_norm_in_place(t, &qsa.idx_k_norm, eps);
+                t.copy_from_slice(&state.idx_pool_acc[acc_base..acc_base + id]);
+                scale_in_place(t, inv, caps);
+                rms_norm_in_place(t, &qsa.idx_k_norm, eps, caps);
                 let frc = &self.rope_cos[first_pos * half..(first_pos + 1) * half];
                 let frs = &self.rope_sin[first_pos * half..(first_pos + 1) * half];
-                apply_neox_partial_rope(t, frc, frs);
+                apply_rope_in_place(t, frc, frs, true, caps);
                 let dst_off = (attn_slot * state.max_pools + pool_idx) * id;
                 f32_to_f16_slice(t, &mut state.idx_pooled_k[dst_off..dst_off + id], caps);
             }
 
-            let n_pool = seq_len / kpool;
+            let n_pool = (seq_len / kpool).min(state.max_pools);
             let top_pools = c.idx_top_k / kpool;
             if n_pool > top_pools {
                 let inh = c.idx_n_heads;
@@ -2396,8 +2464,8 @@ impl<'a> Qwen4ExpModel<'a> {
                 );
                 for h in 0..inh {
                     let qh = &mut state.idx_q[h * id..(h + 1) * id];
-                    rms_norm_in_place(qh, &qsa.idx_q_norm, eps);
-                    apply_neox_partial_rope(qh, rc, rs);
+                    rms_norm_in_place(qh, &qsa.idx_q_norm, eps, caps);
+                    apply_rope_in_place(qh, rc, rs, true, caps);
                 }
                 let iscale = 1.0 / f32_sqrt(id as f32);
                 state.idx_scores.clear();
@@ -2405,11 +2473,21 @@ impl<'a> Qwen4ExpModel<'a> {
                 for b in 0..n_pool {
                     let kp = &state.idx_pooled_k[pbase + b * id..pbase + (b + 1) * id];
                     let mut sc = 0.0f32;
-                    for h in 0..inh {
-                        let d = dot_f16_vec(kp, &state.idx_q[h * id..(h + 1) * id], caps);
-                        if d > 0.0 {
-                            sc += d;
+                    let mut h = 0usize;
+                    while h < inh {
+                        let g_cnt = (inh - h).min(4);
+                        let mut q_arr: [&[f32]; 4] = [&[]; 4];
+                        for g in 0..g_cnt {
+                            q_arr[g] = &state.idx_q[(h + g) * id..(h + g + 1) * id];
                         }
+                        let mut dots = [0.0f32; 4];
+                        dot_f16_vec_group4(kp, &q_arr[..g_cnt], &mut dots, caps);
+                        for &d in &dots[..g_cnt] {
+                            if d > 0.0 {
+                                sc += d;
+                            }
+                        }
+                        h += g_cnt;
                     }
                     state.idx_scores.push((sc * iscale, b));
                 }
@@ -2472,13 +2550,13 @@ impl<'a> Qwen4ExpModel<'a> {
             let dst = h * hd;
             state.q_buf[dst..dst + hd].copy_from_slice(&state.q_full[src..src + hd]);
             state.attn_gate[dst..dst + hd].copy_from_slice(&state.q_full[src + hd..src + 2 * hd]);
-            rms_norm_in_place(&mut state.q_buf[dst..dst + hd], &qsa.q_norm, eps);
-            apply_neox_partial_rope(&mut state.q_buf[dst..dst + hd], rc, rs);
+            rms_norm_in_place(&mut state.q_buf[dst..dst + hd], &qsa.q_norm, eps, caps);
+            apply_rope_in_place(&mut state.q_buf[dst..dst + hd], rc, rs, true, caps);
         }
         for h in 0..nkv {
             let dst = h * hd;
-            rms_norm_in_place(&mut state.k_buf[dst..dst + hd], &qsa.k_norm, eps);
-            apply_neox_partial_rope(&mut state.k_buf[dst..dst + hd], rc, rs);
+            rms_norm_in_place(&mut state.k_buf[dst..dst + hd], &qsa.k_norm, eps, caps);
+            apply_rope_in_place(&mut state.k_buf[dst..dst + hd], rc, rs, true, caps);
         }
 
         let kv_layer_base = attn_slot * c.max_seq_len * kv_dim;
@@ -2503,66 +2581,127 @@ impl<'a> Qwen4ExpModel<'a> {
         let scores_addr = state.scores.as_mut_ptr() as usize;
         let max_seq = c.max_seq_len;
         let attn_scale = 1.0 / f32_sqrt(hd as f32);
+        let workers = runner.worker_count().max(1);
+        let group_max = (nh / workers).clamp(1, 4).min(kv_group.max(1));
+        let sub_per_kv = kv_group.max(1).div_ceil(group_max);
+        let total_jobs = nkv * sub_per_kv;
 
         let head_work = |wid: usize, total: usize| {
-            let mut h = wid;
-            while h < nh {
-                let qh = &q_buf[h * hd..(h + 1) * hd];
-                let kvh_off = (h / kv_group) * hd;
+            let mut job = wid;
+            while job < total_jobs {
+                let kv_h = job / sub_per_kv;
+                let sub = job % sub_per_kv;
+                let h_start = kv_h * kv_group + sub * group_max;
+                let h_end = (h_start + group_max).min(((kv_h + 1) * kv_group).min(nh));
+                if h_start >= h_end {
+                    job += total;
+                    continue;
+                }
+                let g_cnt = h_end - h_start;
+                let kvh_off = kv_h * hd;
                 let n_att = if use_sparse { sel_toks.len() } else { seq_len };
-                let sc = unsafe {
+
+                let mut q_arr: [&[f32]; 4] = [&[]; 4];
+                for (g, slot) in q_arr.iter_mut().enumerate().take(g_cnt) {
+                    let h = h_start + g;
+                    *slot = &q_buf[h * hd..(h + 1) * hd];
+                }
+                let q_group = &q_arr[..g_cnt];
+
+                let sc_span = unsafe {
                     core::slice::from_raw_parts_mut(
-                        (scores_addr as *mut f32).add(h * max_seq),
-                        n_att,
+                        (scores_addr as *mut f32).add(h_start * max_seq),
+                        g_cnt * max_seq,
                     )
                 };
-                let mut max_s = f32::NEG_INFINITY;
+                let mut sc_storage: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+                let mut rest = sc_span;
+                for slot in sc_storage.iter_mut().take(g_cnt) {
+                    let (head, tail) = rest.split_at_mut(max_seq);
+                    *slot = &mut head[..n_att];
+                    rest = tail;
+                }
+                let sc_group = &mut sc_storage[..g_cnt];
+
                 if use_sparse {
                     for (si, &t) in sel_toks.iter().enumerate() {
                         let kh = &k_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
-                        let s = dot_f16_vec(kh, qh, caps) * attn_scale;
-                        sc[si] = s;
-                        if s > max_s {
-                            max_s = s;
+                        let mut dots = [0.0f32; 4];
+                        dot_f16_vec_group4(kh, q_group, &mut dots, caps);
+                        for g in 0..g_cnt {
+                            sc_group[g][si] = dots[g] * attn_scale;
                         }
                     }
                 } else {
                     for t in 0..seq_len {
                         let kh = &k_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
-                        let s = dot_f16_vec(kh, qh, caps) * attn_scale;
-                        sc[t] = s;
-                        if s > max_s {
-                            max_s = s;
+                        let mut dots = [0.0f32; 4];
+                        dot_f16_vec_group4(kh, q_group, &mut dots, caps);
+                        for g in 0..g_cnt {
+                            sc_group[g][t] = dots[g] * attn_scale;
                         }
                     }
                 }
-                let mut sum_e = 0.0f32;
-                for v in sc.iter_mut() {
-                    let e = f32_exp(*v - max_s);
-                    *v = e;
-                    sum_e += e;
+
+                for sc in sc_group.iter_mut() {
+                    softmax_in_place(sc, caps);
                 }
-                let inv_e = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
-                let oh = unsafe {
-                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(h * hd), hd)
+
+                let out_span = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(h_start * hd),
+                        g_cnt * hd,
+                    )
                 };
-                oh.fill(0.0);
+                out_span.fill(0.0);
+                let mut out_storage: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+                let mut out_rest = out_span;
+                for slot in out_storage.iter_mut().take(g_cnt) {
+                    let (head, tail) = out_rest.split_at_mut(hd);
+                    *slot = head;
+                    out_rest = tail;
+                }
+                let out_group = &mut out_storage[..g_cnt];
+
                 if use_sparse {
                     for (si, &t) in sel_toks.iter().enumerate() {
-                        let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
-                        axpy_f16_vec(oh, vh, sc[si] * inv_e, caps);
+                        let mut w = [0.0f32; 4];
+                        let mut any_nz = false;
+                        for g in 0..g_cnt {
+                            let wg = sc_group[g][si];
+                            w[g] = wg;
+                            if wg != 0.0 {
+                                any_nz = true;
+                            }
+                        }
+                        if any_nz {
+                            let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                            axpy_f16_vec_group4(out_group, vh, &w, caps);
+                        }
                     }
                 } else {
                     for t in 0..seq_len {
-                        let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
-                        axpy_f16_vec(oh, vh, sc[t] * inv_e, caps);
+                        let mut w = [0.0f32; 4];
+                        let mut any_nz = false;
+                        for g in 0..g_cnt {
+                            let wg = sc_group[g][t];
+                            w[g] = wg;
+                            if wg != 0.0 {
+                                any_nz = true;
+                            }
+                        }
+                        if any_nz {
+                            let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                            axpy_f16_vec_group4(out_group, vh, &w, caps);
+                        }
                     }
                 }
-                let gh = &attn_gate[h * hd..(h + 1) * hd];
-                for i in 0..hd {
-                    oh[i] *= sigmoid(gh[i]);
+                for (g, out_h) in out_group.iter_mut().enumerate().take(g_cnt) {
+                    let h = h_start + g;
+                    let gh = &attn_gate[h * hd..(h + 1) * hd];
+                    sigmoid_mul_in_place(out_h, gh, caps);
                 }
-                h += total;
+                job += total;
             }
         };
 
@@ -2607,7 +2746,7 @@ impl<'a> Qwen4ExpModel<'a> {
             &mut state.router_logits[..ne],
             caps,
         );
-        crate::math::softmax_in_place(&mut state.router_logits[..ne], caps);
+        softmax_in_place(&mut state.router_logits[..ne], caps);
 
         let mut top_idx = [0usize; 16];
         let mut top_w = [0.0f32; 16];
@@ -2628,8 +2767,8 @@ impl<'a> Qwen4ExpModel<'a> {
         } else {
             inv_w
         };
-        for i in 0..k {
-            top_w[i] *= scale;
+        for w in top_w.iter_mut().take(k) {
+            *w *= scale;
         }
 
         self.eval_routed_experts_layer(
@@ -2667,9 +2806,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 caps,
                 runner,
             );
-            for i in 0..sff {
-                state.shexp_gate[i] = silu(state.shexp_gate[i]) * state.shexp_up[i];
-            }
+            silu_mul_in_place(&mut state.shexp_gate[..sff], &state.shexp_up[..sff], caps);
             prepare_quant_caps(&state.shexp_gate, &mut state.quant_in, &[wd.ty], caps);
             matvec_par(
                 wd,
@@ -2680,9 +2817,12 @@ impl<'a> Qwen4ExpModel<'a> {
                 runner,
             );
             let sgate = sigmoid(dot_f32_vec(wgate_inp, &state.cur, caps));
-            for i in 0..c.embed_dim {
-                state.block_out[i] += state.shexp_out[i] * sgate;
-            }
+            axpy_f32_slice(
+                &mut state.block_out[..c.embed_dim],
+                &state.shexp_out[..c.embed_dim],
+                sgate,
+                caps,
+            );
         }
     }
 
@@ -2698,6 +2838,9 @@ impl<'a> Qwen4ExpModel<'a> {
         let pos = state.pos;
         if pos >= c.max_seq_len {
             return Err("KV cache context window full");
+        }
+        if compute_logits && logits_out.len() < c.vocab_size {
+            return Err("logits buffer too small");
         }
 
         // Gather PLE n-gram embedding BEFORE pushing `token` to history.
@@ -2821,9 +2964,10 @@ impl<'a> Qwen4ExpModel<'a> {
             &mtp.hnorm,
             eps,
             &mut state.hc_xn[..c.hc_dim],
+            self.caps,
         );
         self.lookup_token_embd(token, &mut state.cur[..dim]);
-        rms_norm_in_place(&mut state.cur[..dim], &mtp.enorm, eps);
+        rms_norm_in_place(&mut state.cur[..dim], &mtp.enorm, eps, self.caps);
         for s in 0..c.hc_count {
             let eh_in = &mut state.hc_gate[..2 * dim];
             eh_in[..dim].copy_from_slice(&state.cur[..dim]);

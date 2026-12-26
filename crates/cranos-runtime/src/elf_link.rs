@@ -15,12 +15,12 @@
 
 #![forbid(unsafe_code)]
 
+use crate::elf_archive::{ARCHIVE_MAGIC, Archive, ArchiveError, MemberKind, THIN_ARCHIVE_MAGIC};
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::cmp::Ordering;
 use sha2::{Digest, Sha256};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
-const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
@@ -1056,6 +1056,7 @@ fn parse_and_register_object<'a>(
 struct ArchiveMember<'a> {
     archive_name: &'a str,
     member_name: &'a str,
+    header_offset: u64,
     bytes: &'a [u8],
     loaded: bool,
 }
@@ -1077,6 +1078,93 @@ impl Default for ArchiveHead {
     }
 }
 
+fn format_archive_error(archive_name: &str, err: ArchiveError) -> String {
+    match err {
+        ArchiveError::BadHeaderTrailer { offset } => {
+            format!("{archive_name}: malformed ar member header at {offset}")
+        }
+        other => format!("{archive_name}: {other}"),
+    }
+}
+
+// Inserts `(sym_name, member_idx)` into the flat archive index, deduplicating repeat entries for
+// the same member and preserving strictly ascending `member_idx` order so sorted symbol tables
+// (e.g. BSD `__.SYMDEF SORTED`) match standard first-member-in-archive precedence.
+fn insert_archive_symbol<'a>(
+    sym_name: &'a str,
+    member_idx: u32,
+    archive_index: &mut FlatStrMap<'a, ArchiveHead>,
+    archive_extra: &mut Vec<(u32, u32)>,
+) {
+    if sym_name.is_empty() {
+        return;
+    }
+    let h = hash_str(sym_name);
+    let (head, inserted) = archive_index.entry_or_insert_with_hash(
+        sym_name,
+        h,
+        ArchiveHead {
+            first: member_idx,
+            extra_head: NO_CHAIN,
+            extra_tail: NO_CHAIN,
+        },
+    );
+    if inserted || head.first == member_idx {
+        return;
+    }
+    if member_idx < head.first {
+        let displaced = head.first;
+        head.first = member_idx;
+        let node_idx = archive_extra.len() as u32;
+        let old_head = head.extra_head;
+        archive_extra.push((displaced, old_head));
+        head.extra_head = node_idx;
+        if head.extra_tail == NO_CHAIN {
+            head.extra_tail = node_idx;
+        }
+        return;
+    }
+    if head.extra_head == NO_CHAIN {
+        let node_idx = archive_extra.len() as u32;
+        archive_extra.push((member_idx, NO_CHAIN));
+        head.extra_head = node_idx;
+        head.extra_tail = node_idx;
+        return;
+    }
+    let tail_idx = head.extra_tail as usize;
+    let tail_member = archive_extra[tail_idx].0;
+    if member_idx == tail_member {
+        return;
+    }
+    if member_idx > tail_member {
+        let node_idx = archive_extra.len() as u32;
+        archive_extra.push((member_idx, NO_CHAIN));
+        archive_extra[tail_idx].1 = node_idx;
+        head.extra_tail = node_idx;
+        return;
+    }
+    let mut prev = NO_CHAIN;
+    let mut cur = head.extra_head;
+    while cur != NO_CHAIN {
+        let (m, next) = archive_extra[cur as usize];
+        if m == member_idx {
+            return;
+        }
+        if member_idx < m {
+            let node_idx = archive_extra.len() as u32;
+            archive_extra.push((member_idx, cur));
+            if prev == NO_CHAIN {
+                head.extra_head = node_idx;
+            } else {
+                archive_extra[prev as usize].1 = node_idx;
+            }
+            return;
+        }
+        prev = cur;
+        cur = next;
+    }
+}
+
 fn parse_archive_into<'a>(
     archive_name: &'a str,
     bytes: &'a [u8],
@@ -1084,87 +1172,56 @@ fn parse_archive_into<'a>(
     archive_index: &mut FlatStrMap<'a, ArchiveHead>,
     archive_extra: &mut Vec<(u32, u32)>,
 ) -> Result<(), String> {
-    if bytes.len() < 8 || &bytes[0..8] != AR_MAGIC {
-        return Err(format!("{archive_name}: invalid ar archive magic"));
-    }
-    let mut pos = 8usize;
-    let mut long_names: Option<&'a [u8]> = None;
-    while pos + 60 <= bytes.len() {
-        let hdr = &bytes[pos..pos + 60];
-        if &hdr[58..60] != b"`\n" {
-            return Err(format!(
-                "{archive_name}: malformed ar member header at {pos}"
-            ));
-        }
-        let raw_name = core::str::from_utf8(&hdr[0..16]).unwrap_or("").trim_end();
-        let size_str = core::str::from_utf8(&hdr[48..58])
-            .map_err(|_| format!("{archive_name}: non-UTF8 member size"))?
-            .trim();
-        let size: usize = size_str
-            .parse()
-            .map_err(|_| format!("{archive_name}: invalid member size '{size_str}'"))?;
-        let data_start = pos + 60;
-        let data_end = data_start
-            .checked_add(size)
-            .ok_or_else(|| format!("{archive_name}: member size overflow"))?;
-        if data_end > bytes.len() {
-            return Err(format!("{archive_name}: truncated member '{raw_name}'"));
-        }
-        let mut payload = &bytes[data_start..data_end];
-        let next_pos = data_end + (size & 1);
+    let archive = Archive::parse(bytes).map_err(|err| format_archive_error(archive_name, err))?;
+    let base_idx = archives.len();
+    let use_embedded_symtab = archive.symbol_count() > 0;
+    archives.reserve(archive.member_count());
 
-        let member_name: &'a str = if raw_name == "/"
-            || raw_name == "/SYM64/"
-            || raw_name == "__.SYMDEF"
-            || raw_name == "__.SYMDEF SORTED"
+    for member in archive.iter_members() {
+        // Skip Rust crate metadata (`lib.rmeta`), non-ELF entries, and non-x86-64 objects.
+        if member.kind != MemberKind::Elf64X86_64Object
+            || member.data.len() < 64
+            || rd_u16(member.data, 16) != Some(ET_REL)
         {
-            pos = next_pos;
             continue;
-        } else if raw_name == "//" {
-            long_names = Some(payload);
-            pos = next_pos;
-            continue;
-        } else if let Some(rest) = raw_name.strip_prefix("#1/") {
-            let name_len: usize = rest.trim().parse().unwrap_or(0);
-            if name_len > payload.len() {
-                return Err(format!(
-                    "{archive_name}: truncated BSD extended member name"
-                ));
-            }
-            let n = core::str::from_utf8(&payload[..name_len])
-                .unwrap_or("")
-                .trim_end_matches('\0');
-            payload = &payload[name_len..];
-            n
-        } else if let Some(off_str) = raw_name.strip_prefix('/') {
-            let off: usize = off_str.trim().parse().unwrap_or(0);
-            if let Some(table) = long_names.and_then(|t| t.get(off..)) {
-                let end = table
-                    .iter()
-                    .position(|&b| b == b'/' || b == b'\n' || b == 0)
-                    .unwrap_or(table.len());
-                core::str::from_utf8(&table[..end]).unwrap_or("")
-            } else {
-                raw_name
-            }
-        } else {
-            raw_name.trim_end_matches('/')
-        };
-
-        // Skip rlib metadata members (`lib.rmeta`, etc.) and non-ELF entries.
-        if payload.len() >= 64 && payload[0..4] == ELF_MAGIC && rd_u16(payload, 16) == Some(ET_REL)
-        {
-            let m_idx = archives.len() as u32;
-            scan_elf_defined_globals_into(payload, m_idx, archive_index, archive_extra)?;
-            archives.push(ArchiveMember {
-                archive_name,
-                member_name,
-                bytes: payload,
-                loaded: false,
-            });
         }
-        pos = next_pos;
+        let m_idx = archives.len() as u32;
+        if !use_embedded_symtab {
+            scan_elf_defined_globals_into(member.data, m_idx, archive_index, archive_extra)?;
+        }
+        archives.push(ArchiveMember {
+            archive_name,
+            member_name: member.name,
+            header_offset: member.header_offset,
+            bytes: member.data,
+            loaded: false,
+        });
     }
+
+    if use_embedded_symtab {
+        let added = &archives[base_idx..];
+        let mut last_lookup: Option<(u64, Option<u32>)> = None;
+        for (sym_name, target_offset) in archive.iter_symbols() {
+            if sym_name.is_empty() {
+                continue;
+            }
+            let m_idx_opt = match last_lookup {
+                Some((cached_off, cached_idx)) if cached_off == target_offset => cached_idx,
+                _ => {
+                    let resolved = added
+                        .binary_search_by_key(&target_offset, |m| m.header_offset)
+                        .ok()
+                        .map(|rel| (base_idx + rel) as u32);
+                    last_lookup = Some((target_offset, resolved));
+                    resolved
+                }
+            };
+            if let Some(m_idx) = m_idx_opt {
+                insert_archive_symbol(sym_name, m_idx, archive_index, archive_extra);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1235,31 +1292,7 @@ fn scan_elf_defined_globals_into<'a>(
         }
         let name_off = rd_u32(st_bytes, off).unwrap_or(0) as usize;
         let sym_name = read_cstr(strtab, name_off);
-        if sym_name.is_empty() {
-            continue;
-        }
-        let h = hash_str(sym_name);
-        let (head, inserted) = archive_index.entry_or_insert_with_hash(
-            sym_name,
-            h,
-            ArchiveHead {
-                first: member_idx,
-                extra_head: NO_CHAIN,
-                extra_tail: NO_CHAIN,
-            },
-        );
-        if !inserted {
-            let node_idx = archive_extra.len() as u32;
-            archive_extra.push((member_idx, NO_CHAIN));
-            if head.extra_head == NO_CHAIN {
-                head.extra_head = node_idx;
-                head.extra_tail = node_idx;
-            } else {
-                let prev_tail = head.extra_tail as usize;
-                archive_extra[prev_tail].1 = node_idx;
-                head.extra_tail = node_idx;
-            }
-        }
+        insert_archive_symbol(sym_name, member_idx, archive_index, archive_extra);
     }
     Ok(())
 }
@@ -1446,7 +1479,7 @@ pub fn link_within_budget<'a>(
     let mut input_archive_bytes = 0usize;
 
     for input in inputs {
-        if input.bytes.len() >= 8 && &input.bytes[0..8] == AR_MAGIC {
+        if input.bytes.starts_with(ARCHIVE_MAGIC) || input.bytes.starts_with(THIN_ARCHIVE_MAGIC) {
             input_archive_bytes = input_archive_bytes.saturating_add(input.bytes.len());
             parse_archive_into(
                 input.name,

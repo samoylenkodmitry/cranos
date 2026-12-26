@@ -18,6 +18,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::notices::push_u64_dec;
 use crate::storage_rpc::{RpcTicket, VfsMessage};
 use crate::surface::Binding;
 use crate::vfs_bridge::{STATUS_EAGAIN, STATUS_ENOENT, STATUS_ESTALE, STATUS_OK};
@@ -56,7 +57,11 @@ pub struct Request {
 
 /// The number of a guest in a storage request. 0 is the desktop.
 pub fn origin(id: Binding) -> u16 {
-    if id.instance == 0 { 0 } else { (id.instance % 65_535) as u16 + 1 }
+    if id.instance == 0 {
+        0
+    } else {
+        (id.instance % 65_535) as u16 + 1
+    }
 }
 
 /// The order to save the memory of the program on this surface.
@@ -68,11 +73,16 @@ pub struct Save {
 
 #[derive(Debug, PartialEq, Eq)]
 enum State {
-    /// No number, or one that the service does not have.
+    // No number, or one that the service does not have.
     None,
-    Sending { number: u64, save: Save, ticket: RpcTicket, until_ns: u64 },
+    Sending {
+        number: u64,
+        save: Save,
+        ticket: RpcTicket,
+        until_ns: u64,
+    },
     Watched(u64),
-    /// The service did not watch the folder at the last try.
+    // The service did not watch the folder at the last try.
     Refused,
 }
 
@@ -131,7 +141,12 @@ impl Homes {
 
     /// `lasts`: the volume of the folder still knows the numbers after a restart of the computer.
     pub fn open(&mut self, id: Binding, folder: Folder, lasts: bool) {
-        self.0.push(Home { id, folder, lasts, state: State::None });
+        self.0.push(Home {
+            id,
+            folder,
+            lasts,
+            state: State::None,
+        });
     }
 
     /// False when a copy of this program is worthless after a restart. True for a program without a home
@@ -173,7 +188,12 @@ impl Homes {
     pub fn sent(&mut self, save: Save, number: u64, ticket: RpcTicket, now_ns: u64) {
         if let Some(home) = self.0.iter_mut().find(|h| h.id.surface == save.surface) {
             let until_ns = now_ns.saturating_add(WATCH_NS);
-            home.state = State::Sending { number, save, ticket, until_ns };
+            home.state = State::Sending {
+                number,
+                save,
+                ticket,
+                until_ns,
+            };
         }
     }
 
@@ -186,11 +206,51 @@ impl Homes {
 
     /// False after a refusal. True for a program without a home folder.
     pub fn can_watch(&self, surface: u64) -> bool {
-        self.0.iter().all(|h| h.id.surface != surface || h.state != State::Refused)
+        self.0
+            .iter()
+            .all(|h| h.id.surface != surface || h.state != State::Refused)
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.0.iter().any(|h| matches!(h.state, State::Sending { .. }))
+        self.0
+            .iter()
+            .any(|h| matches!(h.state, State::Sending { .. }))
+    }
+
+    /// Collects completed or timed-out watches into `out` (cleared first) without allocating once `out` fits.
+    pub fn poll_into(
+        &mut self,
+        now_ns: u64,
+        mut answer: impl FnMut(RpcTicket) -> Option<i16>,
+        out: &mut Vec<Watched>,
+    ) {
+        out.clear();
+        for home in &mut self.0 {
+            let State::Sending {
+                number,
+                save,
+                ticket,
+                until_ns,
+            } = home.state
+            else {
+                continue;
+            };
+            let status = answer(ticket);
+            if status.is_none() && now_ns < until_ns {
+                continue;
+            }
+            let end = Watched {
+                save,
+                status,
+                left: status.is_none().then_some(ticket),
+            };
+            home.state = if end.ok() {
+                State::Watched(number)
+            } else {
+                State::Refused
+            };
+            out.push(end);
+        }
     }
 
     /// Returns the watches with an answer and those that wait too long. `answer` looks for the status
@@ -199,19 +259,10 @@ impl Homes {
     pub fn poll(
         &mut self,
         now_ns: u64,
-        mut answer: impl FnMut(RpcTicket) -> Option<i16>,
+        answer: impl FnMut(RpcTicket) -> Option<i16>,
     ) -> Vec<Watched> {
         let mut ends = Vec::new();
-        for home in &mut self.0 {
-            let State::Sending { number, save, ticket, until_ns } = home.state else { continue };
-            let status = answer(ticket);
-            if status.is_none() && now_ns < until_ns {
-                continue;
-            }
-            let end = Watched { save, status, left: status.is_none().then_some(ticket) };
-            home.state = if end.ok() { State::Watched(number) } else { State::Refused };
-            ends.push(end);
-        }
+        self.poll_into(now_ns, answer, &mut ends);
         ends
     }
 
@@ -229,8 +280,17 @@ impl Homes {
 
 impl Home {
     fn request(&self, step: u32, number: u64) -> Request {
-        let origin = if step == STEP_WATCH { origin(self.id) } else { 0 };
-        Request { step, number, origin, folder: self.folder.clone() }
+        let origin = if step == STEP_WATCH {
+            origin(self.id)
+        } else {
+            0
+        };
+        Request {
+            step,
+            number,
+            origin,
+            folder: self.folder.clone(),
+        }
     }
 }
 
@@ -262,21 +322,48 @@ impl Start {
         }
     }
 
+    /// Formats any start notice for `label` into `out`, returning `true` when non-empty.
+    pub fn notice_into(self, label: &str, out: &mut String) -> bool {
+        out.clear();
+        let suffix = match self {
+            Self::Continue(_) | Self::New => return false,
+            Self::Changed => " started fresh, because its files changed.",
+            Self::Stale => " started fresh, because its files may have changed.",
+            Self::Unknown => " started fresh. CranOS could not check its files.",
+        };
+        out.reserve(label.len() + suffix.len());
+        out.push_str(label);
+        out.push_str(suffix);
+        true
+    }
+
     /// The person loses text that was never saved, so CranOS says it.
     pub fn notice(self, label: &str) -> Option<String> {
-        match self {
-            Self::Continue(_) | Self::New => None,
-            Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
-            Self::Stale => Some(alloc::format!("{label} started fresh, because its files may have changed.")),
-            Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
-        }
+        let mut out = String::new();
+        self.notice_into(label, &mut out).then_some(out)
     }
+}
+
+/// Formats the directory comparison log line into `out`, returning `true` when entries > 0.
+pub fn compared_into(label: &str, reply: &VfsMessage, out: &mut String) -> bool {
+    out.clear();
+    if reply.arg1 == 0 {
+        return false;
+    }
+    out.reserve(label.len() + 64);
+    out.push_str(label);
+    out.push_str(": CranOS compared ");
+    push_u64_dec(out, u64::from(reply.arg1));
+    out.push_str(" entries of its home in ");
+    push_u64_dec(out, reply.arg0 / 1000);
+    out.push_str(" ms.");
+    true
 }
 
 /// The line in the log after a comparison. `reply` has the time in microseconds and the number of entries.
 pub fn compared(label: &str, reply: &VfsMessage) -> Option<String> {
-    (reply.arg1 > 0)
-        .then(|| alloc::format!("{label}: CranOS compared {} entries of its home in {} ms.", reply.arg1, reply.arg0 / 1000))
+    let mut out = String::new();
+    compared_into(label, reply, &mut out).then_some(out)
 }
 
 /// The wait for an answer to [`STEP_ASK`]. It has no end, because a fresh start would lose the text of the
@@ -288,7 +375,10 @@ pub struct Question {
 
 impl Question {
     pub fn new(now_ns: u64) -> Self {
-        Self { began_ns: now_ns, told: false }
+        Self {
+            began_ns: now_ns,
+            told: false,
+        }
     }
 
     /// The service still checks the files. The desktop asks again after [`ASK_AGAIN_NS`].
@@ -296,12 +386,23 @@ impl Question {
         status == STATUS_EAGAIN
     }
 
-    /// Tells the person once why the program does not open yet.
-    pub fn notice(&mut self, label: &str, now_ns: u64) -> Option<String> {
+    /// Formats the one-time wait notice for `label` into `out`, returning `true` if emitted.
+    pub fn notice_into(&mut self, label: &str, now_ns: u64, out: &mut String) -> bool {
+        out.clear();
         if self.told || now_ns.saturating_sub(self.began_ns) < CHECK_NS {
-            return None;
+            return false;
         }
         self.told = true;
-        Some(alloc::format!("CranOS checks the files of {label}. It opens after that."))
+        out.reserve(label.len() + 50);
+        out.push_str("CranOS checks the files of ");
+        out.push_str(label);
+        out.push_str(". It opens after that.");
+        true
+    }
+
+    /// Tells the person once why the program does not open yet.
+    pub fn notice(&mut self, label: &str, now_ns: u64) -> Option<String> {
+        let mut out = String::new();
+        self.notice_into(label, now_ns, &mut out).then_some(out)
     }
 }

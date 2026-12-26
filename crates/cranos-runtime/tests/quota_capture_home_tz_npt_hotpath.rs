@@ -886,10 +886,10 @@ fn zero_alloc_steady_state_proof_across_all_five_modules() {
             store.begin_retries_into(&mut retries);
         }
     });
-    // 20 cycles * (file_name.clone() + Arc::new(bytes) + DocumentWork.pending_saves) == 60 allocs
-    // (0 eviction planner allocs, 0 complete_save_into allocs).
+    // 20 cycles * (file_name.clone() + Arc::new(bytes)) == 40 allocs
+    // (0 eviction planner allocs, 0 DocumentWork pending_save allocs, 0 complete_save_into allocs).
     assert_eq!(
-        evict_allocs, 60,
+        evict_allocs, 40,
         "unexpected extra eviction allocs: {evict_allocs}"
     );
 

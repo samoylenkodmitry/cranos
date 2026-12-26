@@ -24,6 +24,7 @@ use crate::vr_bus::Codec;
 use crate::vr_presentation::{
     BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
 };
+use crate::windows_container::{DEFAULT_PROCESSORS, MOST_PROCESSORS};
 use alloc::{format, string::String, vec::Vec};
 
 trait ConfigSink {
@@ -481,6 +482,8 @@ pub struct SystemConfig {
     /// Explicit GPU startup ownership override (`Auto` follows live capabilities; `NativeOnly`
     /// forces bare-metal native GSP without starting `gpu-service`).
     pub gpu_mode: GpuModePreference,
+    /// The processors of the Windows of all Windows programs. `None`: nobody chose a number.
+    pub windows_processors: Option<u8>,
     pub containers: Vec<ContainerPref>,
     /// Containers whose messages get no banner.
     pub muted: Vec<String>,
@@ -857,6 +860,20 @@ impl SystemConfig {
         self.unknown.retain(|line| !line.trim_start().starts_with("gpu.mode="));
     }
 
+    /// `None` goes back to the default.
+    pub fn set_windows_processors(&mut self, count: Option<u8>) -> Result<(), &'static str> {
+        if count.is_some_and(|count| !(1..=MOST_PROCESSORS).contains(&count.into())) {
+            return Err("unsupported windows_processors");
+        }
+        self.windows_processors = count;
+        self.unknown.retain(|line| !line.trim_start().starts_with("windows.processors="));
+        Ok(())
+    }
+
+    pub fn windows_processors(&self) -> usize {
+        self.windows_processors.map_or(DEFAULT_PROCESSORS, usize::from)
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -1035,6 +1052,9 @@ impl SystemConfig {
         }
         if self.gpu_mode != GpuModePreference::Auto {
             push_kv_str(w, "gpu.mode", self.gpu_mode.as_str());
+        }
+        if let Some(count) = self.windows_processors {
+            push_kv_u32(w, "windows.processors", u32::from(count));
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -1302,6 +1322,7 @@ impl SystemConfig {
         self.keyboard_switch = KeyboardSwitch::Standard;
         self.idle = IdleConfig::default();
         self.gpu_mode = GpuModePreference::Auto;
+        self.windows_processors = None;
         self.containers.clear();
         self.muted.clear();
         self.intents.clear();
@@ -1337,6 +1358,7 @@ impl SystemConfig {
         self.keyboard_switch = KeyboardSwitch::Standard;
         self.idle = IdleConfig::default();
         self.gpu_mode = GpuModePreference::Auto;
+        self.windows_processors = None;
         self.hotkeys_custom = false;
         self.profiles.clear();
         self.apps.clear();
@@ -1455,6 +1477,12 @@ impl SystemConfig {
                 "gpu.mode" => match GpuModePreference::parse(value) {
                     Some(mode) => self.gpu_mode = mode,
                     None => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
+                },
+                "windows.processors" => match value.parse() {
+                    Ok(count) if (1..=MOST_PROCESSORS).contains(&usize::from(count)) => {
+                        self.windows_processors = Some(count);
+                    }
+                    _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "audio.volume_pct" => {
                     self.audio.volume_pct =

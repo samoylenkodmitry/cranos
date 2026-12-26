@@ -251,17 +251,24 @@ impl NvmeGuestMem for Rig {
 struct CountingDisk {
     disk: Disk,
     writes: Vec<u64>,
+    /// Somebody still has to fetch these blocks.
+    away: core::ops::Range<u64>,
+    missing: bool,
 }
 impl NvmeBackend for CountingDisk {
     fn total_sectors(&self) -> u64 {
         self.disk.total_sectors()
     }
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
-        self.disk.read_sectors(lba, dst)
+        self.missing = self.away.contains(&lba);
+        !self.missing && self.disk.read_sectors(lba, dst)
     }
     fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
         self.writes.push(lba);
         self.disk.write_sectors(lba, src)
+    }
+    fn take_missing(&mut self) -> bool {
+        core::mem::take(&mut self.missing)
     }
 }
 
@@ -274,6 +281,8 @@ fn rig() -> (Rig, CountingDisk, VirtualNvme) {
     let disk = CountingDisk {
         disk: Disk(vec![0u8; 64 << 10]),
         writes: Vec::new(),
+        away: 0..0,
+        missing: false,
     };
     let nvme = VirtualNvme::new(disk.total_sectors());
     (
@@ -402,6 +411,48 @@ fn submission_queues_share_a_full_cq_in_turn() {
     );
     assert_eq!(d.writes, [10, 20, 11, 21, 12, 22]);
     assert!(!nvme.irq_pending);
+}
+
+#[test]
+fn a_command_waits_in_its_queue_for_a_block_that_somebody_fetches() {
+    let (mut m, mut d, mut nvme) = rig();
+    enable(&mut nvme, &mut m, &mut d, 15, 15);
+    // Each of the two queues has its own completion queue with 16 entries.
+    let cqs = [IO_CQ, 0x9000];
+    for q in 0..2u32 {
+        let at = ASQ + u64::from(q) * 128;
+        m.write_gpa(at, &sqe(0x05, 1, 0, cqs[q as usize], (15 << 16) | (q + 1), 3));
+        m.write_gpa(at + 64, &sqe(0x01, 2, 0, IO_SQ[q as usize], (15 << 16) | (q + 1), ((q + 1) << 16) | 1));
+    }
+    nvme.write32(0x1000, 4, &mut m, &mut d);
+    nvme.write32(0x1004, 4, &mut m, &mut d);
+    d.disk.0[40 * 512..][..4].copy_from_slice(b"LATE");
+    d.away = 40..41;
+    // Queue 1 reads the block that is away. The write behind it waits too, and queue 2 goes on.
+    m.write_gpa(IO_SQ[0], &sqe(0x02, 7, 1, 0x10000, 40, 0));
+    m.write_gpa(IO_SQ[0] + 64, &sqe(0x01, 8, 1, 0x11000, 50, 0));
+    m.write_gpa(IO_SQ[1], &sqe(0x01, 9, 1, 0x11000, 60, 0));
+    nvme.irq_pending = false;
+    nvme.write32(0x1008, 2, &mut m, &mut d);
+    assert!(!nvme.irq_pending);
+    nvme.write32(0x1010, 1, &mut m, &mut d);
+    assert_eq!((cqe(&m, cqs[0], 0), cqe(&m, cqs[1], 0)), ((0, 0, 0, 0, 0), (9, 2, 1, 0, 1)));
+    assert_eq!(d.writes, [60]);
+    // The block is still away, so one more look changes nothing.
+    nvme.go_on(&mut m, &mut d);
+    assert_eq!((cqe(&m, cqs[0], 0), d.writes.len()), ((0, 0, 0, 0, 0), 1));
+    assert_eq!(&m.ram.0[0x10000..0x10004], &[0; 4]);
+
+    d.away = 0..0;
+    nvme.irq_pending = false;
+    for _ in 0..2 {
+        nvme.go_on(&mut m, &mut d);
+        assert_eq!((cqe(&m, cqs[0], 0), cqe(&m, cqs[0], 1)), ((7, 1, 1, 0, 1), (8, 1, 2, 0, 1)));
+        assert_eq!((cqe(&m, cqs[0], 2), cqe(&m, cqs[1], 1)), ((0, 0, 0, 0, 0), (0, 0, 0, 0, 0)));
+        assert_eq!(d.writes, [60, 50], "a command ran two times");
+    }
+    assert!(nvme.irq_pending);
+    assert_eq!(&m.ram.0[0x10000..0x10004], b"LATE");
 }
 
 #[test]

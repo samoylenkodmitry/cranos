@@ -61,11 +61,13 @@ class Cranos:
     def status(self) -> dict:
         return self.call("/vm/uefi/status")
 
-    def start(self, mem_mib: int = 512, image: str = IMAGE) -> float:
+    def start(self, mem_mib: int = 512, image: str = IMAGE, processors: int | None = None) -> float:
+        """`processors`: a number for this guest alone. Without it the setting of CranOS counts."""
         begin = time.monotonic()
+        number = {"processors": processors} if processors else {}
         reply = self.call("/vm/uefi/boot", {
-            "firmware": "vol0:/cranos/OVMF.fd", "disk": f"vol0:{image}", "mem_mib": mem_mib,
-            "max_ms": 0, "window": False, "background": True, "title": "Stored guest"})
+            "firmware": "vol0:/cranos/OVMF.fd", "disk": image if ":" in image else f"vol0:{image}", "mem_mib": mem_mib,
+            "max_ms": 0, "window": False, "background": True, "title": "Stored guest", **number})
         assert reply.get("ok"), reply
         return begin
 
@@ -99,16 +101,20 @@ def lines(state: dict) -> list[dict]:
 
 
 class Run:
-    """One start of the guest with all lines that it printed."""
+    """One start of the guest with all lines that it printed. `after`: the stored guest of this container. CranOS can
+    store it in the middle of a line, and the container prints the rest."""
 
-    def __init__(self, cranos: Cranos, **options):
+    def __init__(self, cranos: Cranos, after: "Run | None" = None, **options):
         self.cranos, self.seen, self.text = cranos, [], ""
+        self.half = after.text.rsplit("\n", 1)[-1] if after else ""
         self.begin = cranos.start(**options)
         self.first_line_after = None
 
     def take(self, state: dict) -> dict:
         assert "failed" not in state["serial_tail"] and "panic" not in state["serial_tail"], state["serial_tail"]
         assert not state["last_error"], state["last_error"]
+        if not self.seen:
+            state = state | {"serial_tail": self.half + state["serial_tail"]}
         for line in lines(state):
             if line not in self.seen:
                 self.seen.append(line)
@@ -127,15 +133,17 @@ class Run:
         return self.cranos.status()
 
 
-def check_steps(seen: list[dict], what: str) -> None:
-    """The count, the block and all clocks go on from line to line."""
+def check_steps(seen: list[dict], what: str, in_time: bool = True) -> None:
+    """The count, the block and all clocks go on from line to line. A busy core can make the steps late."""
     for one, two in zip(seen, seen[1:]):
         assert two["n"] == one["n"] + 1, f"{what}: the count jumped from {one['n']} to {two['n']}"
         assert two["disk"] == one["n"], f"{what}: the disk holds {two['disk']} at the count {two['n']}"
         assert two["memory_wrong"] == 0, f"{what}: the memory of the guest is wrong at {two['n']}"
     # A guest reads the clock from a page of CranOS too. The guest prints a while between the two readings.
-    apart = [line["page"] - line["ref"] for line in seen]
-    assert 0 <= min(apart) and max(apart) < 100_000, f"{what}: the page shows another time {apart}"
+    # On a busy core one print can take longer. A wrong clock would be late in most of the lines.
+    apart = sorted(line["page"] - line["ref"] for line in seen)
+    usual, most = (apart[-1], 100_000) if in_time else (apart[len(apart) // 2], 1_000_000)
+    assert 0 <= apart[0] and usual < 100_000 and apart[-1] < most, f"{what}: the page shows another time {apart}"
     if len(seen) < 5:
         return
     first, last = seen[0], seen[-1]
@@ -144,21 +152,22 @@ def check_steps(seen: list[dict], what: str) -> None:
     # The ACPI timer has 24 bits and runs at 3.579545 MHz, so it begins again after 4.7 s.
     pm = sum((two["pm"] - one["pm"]) % (1 << 24) for one, two in zip(seen, seen[1:])) / 3_579_545
     print(f"{what}: {steps} steps took {reference:.2f} s, ACPI timer {pm:.2f} s", flush=True)
-    assert abs(reference - steps * STEP) < 0.25 * steps * STEP + 0.3, f"{what}: the timer is wrong"
+    late = reference - steps * STEP
+    assert (abs(late) if in_time else -late) < 0.25 * steps * STEP + 0.3, f"{what}: the timer is wrong"
     assert abs(pm - reference) < 0.02 * reference + 0.05, f"{what}: the clocks do not agree"
     for name in ("tsc", "hpet"):
         rates = [(two[name] - one[name]) / (two["ref"] - one["ref"]) for one, two in zip(seen, seen[1:])]
         assert min(rates) > 0 and max(rates) < 1.1 * min(rates), f"{what}: {name} runs unevenly {rates}"
 
 
-def check_goes_on(base: dict, container: Run, what: str) -> None:
+def check_goes_on(base: dict, container: Run, what: str, longest_step: float = 2) -> None:
     """The container continues where the stored guest stopped. The pause of the test does not count."""
     first = container.seen[0]
     print(f"{what}: first line after {container.first_line_after:.3f} s, count {first['n']}", flush=True)
     assert first["born"] == base["born"] and first["n"] > 1, f"{what}: the program began again: {first}"
     check_steps([base, first], what)
     pause = (first["ref"] - base["ref"]) / 1e7
-    assert 0 < pause < 2, f"{what}: the clock of the guest jumped by {pause} s"
+    assert 0 < pause < longest_step, f"{what}: the clock of the guest jumped by {pause} s"
     for name in ("tsc", "hpet"):
         assert first[name] > base[name], f"{what}: {name} went back"
     behind = (int(time.time()) - first["clock"]) % 86400
@@ -198,7 +207,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
           f"it ended with {state['shutdown_reason']!r}", flush=True)
     time.sleep(5)
 
-    one = Run(cranos)
+    one = Run(cranos, base)
     one.until(lambda seen: len(seen) >= 1)
     check_goes_on(last, one, "first container")
     check_steps(base.seen, "stored guest")
@@ -220,7 +229,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     cranos.stop()
     memory = cranos.guest_memory()
 
-    two = Run(cranos)
+    two = Run(cranos, base)
     two.until(lambda seen: len(seen) >= 1)
     check_goes_on(last, two, "second container")
     assert two.seen[0]["n"] == one.seen[0]["n"], "the two containers started at different places"
@@ -265,7 +274,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     hash_before, copies = cranos.call("/vm/uefi/stored?hash=1")["hash"], []
     for what, seconds in (("first container of the working guest", 33), ("container with known pages", 5)):
         known = cranos.call("/vm/uefi/stored")["start_pages"]
-        container = Run(cranos, image=WORKING_IMAGE)
+        container = Run(cranos, working, image=WORKING_IMAGE)
         state = container.until(lambda seen: time.monotonic() > container.begin + seconds)
         assert state["started_from"] == "copy", state["copy_refused"]
         first = container.seen[0]

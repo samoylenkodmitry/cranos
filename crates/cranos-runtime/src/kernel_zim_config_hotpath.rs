@@ -1664,6 +1664,7 @@ pub struct ParsedConfigPatch<'a> {
     network_time: Option<bool>,
     has_keyboard_layouts: bool,
     gpu_mode: Option<GpuModePreference>,
+    windows_processors: Option<Option<u8>>,
 }
 
 impl ParsedConfigPatch<'_> {
@@ -1735,6 +1736,9 @@ impl ParsedConfigPatch<'_> {
         if let Some(mode) = self.gpu_mode {
             cfg.set_gpu_mode(mode);
         }
+        if let Some(count) = self.windows_processors {
+            cfg.set_windows_processors(count)?;
+        }
         cfg.vr.validate()
     }
 }
@@ -1786,6 +1790,7 @@ pub fn parse_config_patch<'a>(
         network_time: None,
         has_keyboard_layouts: false,
         gpu_mode: None,
+        windows_processors: None,
     };
 
     let mut saw_container_key = false;
@@ -1833,6 +1838,7 @@ pub fn parse_config_patch<'a>(
             "network_time" => 17,
             "keyboard_layouts" => 18,
             "gpu_mode" => 19,
+            "windows_processors" => 20,
             _ => 0,
         };
 
@@ -2158,6 +2164,19 @@ pub fn parse_config_patch<'a>(
                         .map_err(|()| ConfigPatchError::InvalidJson)?;
                     record_err!("invalid gpu_mode");
                 }
+            },
+            20 if cur.peek() == Some(b'n') => {
+                cur.consume_literal(b"null")
+                    .map_err(|()| ConfigPatchError::InvalidJson)?;
+                patch.windows_processors = Some(None);
+            }
+            20 => match cur
+                .parse_opt_u64()
+                .map_err(|()| ConfigPatchError::InvalidJson)?
+                .and_then(|count| u8::try_from(count).ok())
+            {
+                Some(count) => patch.windows_processors = Some(Some(count)),
+                None => record_err!("invalid windows_processors"),
             },
             _ => {}
         }

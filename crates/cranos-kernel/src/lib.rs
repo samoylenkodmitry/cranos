@@ -3861,6 +3861,7 @@ fn kernel_main(
                         agent_mode: agent_mode || container,
                         role,
                         network,
+                        processors: parsed.as_ref().and_then(|v| v.get("processors")?.as_u64()).map(|count| count as usize),
                         backing_override: None,
                         container_label: None,
                     };

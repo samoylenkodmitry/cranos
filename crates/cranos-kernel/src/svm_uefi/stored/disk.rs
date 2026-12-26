@@ -96,11 +96,12 @@ pub(in crate::svm_uefi) fn save() {
     let record = StoredWindows {
         processor: processor(),
         manifest: copy.manifest.clone(),
+        others: copy.others.clone(),
         network_card: copy.network_card,
         agent: copy.agent.clone(),
         disks: copy.disks.iter().map(|disk| disk.runs()).collect(),
     };
-    let mem_mib = copy.manifest.source.mem_mib;
+    let (mem_mib, vcpus) = (copy.manifest.source.mem_mib, copy.processors() as u8);
     match record.encode() {
         Ok(about) => save::start_system(System {
             memory: Arc::new(Parts::new(copy)),
@@ -108,6 +109,7 @@ pub(in crate::svm_uefi) fn save() {
             label: "Windows",
             about,
             mem_mib,
+            vcpus,
         }),
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
     }
@@ -144,6 +146,8 @@ pub(super) fn state() -> &'static str {
     match () {
         _ if is_saving() => "saving",
         _ if is_saved() => "saved",
+        // CranOS found no place for the new one, or its save comes.
+        _ if crate::vm_snapshot_store::has_slot(WINDOWS) => "older copy",
         _ => "no copy",
     }
 }
@@ -157,7 +161,8 @@ impl Drop for Frames {
     }
 }
 
-/// Loads the copy from the disk when it fits `container`.
+/// Loads the copy from the disk when it fits `container`. Its number of processors can differ from the setting. Programs
+/// use it until CranOS has the other copy, see [`windows_base`].
 pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
     // A click can come before the store is open. Without this wait the disk seems to have no copy.
     crate::vm_snapshot_store::opened().await;
@@ -173,6 +178,7 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
     let check = async |about: &[u8], bytes: usize| {
         let record = StoredWindows::decode(about).map_err(|_| Missing::Unfit)?;
         let fits = record.processor == processor()
+            && record.others.len() < MOST_PROCESSORS
             && record.agent.is_some() == container.agent_mode
             && record.network_card == (container.network != GuestNetwork::NoCard)
             && record.manifest.source.validate_for_restore(&wanted, false).is_ok();
@@ -223,6 +229,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
     let picture = ram.split_off(manifest.ram_chunks.len());
     Ok(StoredGuest {
         manifest,
+        others: record.others,
         ram,
         picture,
         disks,

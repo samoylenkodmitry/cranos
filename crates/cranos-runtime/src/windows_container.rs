@@ -16,6 +16,31 @@ use crate::registry::{File, Registry, Value};
 pub const CHANGES: &str = "In a container CranOS opens its own agent in place of the Windows desktop, adds the service \
     “CranOS” for the clock and stops automatic updates. The installed Windows stays as it is.";
 
+/// The most processors of a Windows container.
+pub const MOST_PROCESSORS: usize = 2;
+/// The number of processors when nobody chose one.
+pub const DEFAULT_PROCESSORS: usize = 1;
+
+/// A computer with fewer cores for guests gives Windows one processor. In the emulator a second one gave no gain
+/// beside the model when the guests had two cores.
+pub const CORES_FOR_MORE: usize = 4;
+
+/// Why Windows gets one processor and not the `wanted` ones. `cores`: how many cores of this computer can run a guest.
+pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
+    (wanted > 1 && cores < CORES_FOR_MORE).then(|| {
+        let few = match cores {
+            0 => String::from("no core"),
+            1 => String::from("one core"),
+            cores => format!("{cores} cores"),
+        };
+        format!("this computer has {few} for containers, so Windows gets one processor and not {wanted}")
+    })
+}
+
+/// What the person reads about the number of processors, on the same page.
+pub const PROCESSORS: &str = "The number counts for all Windows programs. In the emulator two busy threads of a program did \
+    about twice the work with two processors. Windows at rest also used more of the computer there.";
+
 /// The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";
 const DISK: [u8; 16] = *b"CranOS WinAgent0";
@@ -38,11 +63,22 @@ fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
 pub struct Preparation {
     begin_ns: u64,
     ready_ns: Option<u64>,
-    /// The time, the requests to the disks and the halts at the last look.
-    last: (u64, u64, u64),
+    /// The time and the counts at the last look.
+    last: (u64, Work),
     /// The last look at which Windows had done something.
     worked_ns: u64,
     quiet_looks: u32,
+}
+
+/// What Windows did since its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// The requests to the disks.
+    pub requests: u64,
+    /// The halts of all processors.
+    pub halts: u64,
+    /// How often the last processor with work halted. With one processor this is the number of its halts.
+    pub all_rest: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +118,7 @@ impl Preparation {
     }
 
     pub fn new(now_ns: u64) -> Self {
-        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, 0, 0), worked_ns: now_ns, quiet_looks: 0 }
+        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, Work::default()), worked_ns: now_ns, quiet_looks: 0 }
     }
 
     /// Windows stood still for this time, so it could not work.
@@ -100,17 +136,17 @@ impl Preparation {
 
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
     /// time, 0 before the first question. `wanted`: a program waits for the copy.
-    pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, requests: u64, halts: u64) -> Next {
+    pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, work: Work) -> Next {
         let clock = self.clock_works(now_ns, asked_ns) || self.ready_ns.is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
         if ready && clock && wanted {
             return Next::Store { quiet: false };
         }
-        let (then_ns, old_requests, old_halts) = self.last;
+        let (then_ns, old) = self.last;
         if now_ns.saturating_sub(then_ns) < Self::LOOK_NS {
             return Next::Wait;
         }
-        self.last = (now_ns, requests, halts);
-        if ready || (requests, halts) != (old_requests, old_halts) {
+        self.last = (now_ns, work);
+        if ready || work != old {
             self.worked_ns = now_ns;
         }
         if !ready {
@@ -124,8 +160,8 @@ impl Preparation {
         }
         // The time between two looks can be longer than a second when the desktop has work.
         let in_a_second = |count: u64| count.saturating_mul(Self::LOOK_NS) / (now_ns - then_ns);
-        let quiet = in_a_second(requests.saturating_sub(old_requests)) < Self::FEW_REQUESTS
-            && in_a_second(halts.saturating_sub(old_halts)) > Self::MANY_HALTS;
+        let quiet = in_a_second(work.requests.saturating_sub(old.requests)) < Self::FEW_REQUESTS
+            && in_a_second(work.all_rest.saturating_sub(old.all_rest)) > Self::MANY_HALTS;
         self.quiet_looks = if quiet { self.quiet_looks + 1 } else { 0 };
         let worked_ns = now_ns - *self.ready_ns.get_or_insert(now_ns);
         if (clock && self.quiet_looks >= Self::QUIET_LOOKS) || worked_ns > Self::LONGEST_WORK_NS {

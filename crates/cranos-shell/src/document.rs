@@ -1,6 +1,7 @@
 //! Markdown document with code cards. The chat, the library and the web reader show their text
 //! with it. The editor takes the color of its lines from here.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
@@ -68,60 +69,94 @@ fn parse_numbered_prefix(line: &str) -> Option<(String, &str)> {
     }
     if i > 0 && i + 1 < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' '
     {
-        let marker = format!("{}.", &line[..i]);
+        let mut marker = String::with_capacity(i + 1);
+        marker.push_str(&line[..i]);
+        marker.push('.');
         return Some((marker, line[i + 2..].trim_start()));
     }
     None
 }
 
-/// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) cleanly.
-fn strip_inline_md(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(raw.len());
+fn push_stripped_link_label(label: &str, out: &mut String) {
+    let mut copy_from = 0;
+    for (idx, b) in label.bytes().enumerate() {
+        if b == b'*' || b == b'`' {
+            out.push_str(&label[copy_from..idx]);
+            copy_from = idx + 1;
+        }
+    }
+    out.push_str(&label[copy_from..]);
+}
+
+/// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) into `out`.
+pub fn strip_inline_md_into(raw: &str, out: &mut String) {
+    out.clear();
+    let bytes = raw.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'[' | b'*' | b'_' | b'`')) {
+        out.push_str(raw);
+        return;
+    }
+    let n = bytes.len();
     let mut i = 0;
+    let mut copy_from = 0;
     while i < n {
-        // Inline link `[label](url)` -> `label`
-        if chars[i] == '['
-            && let Some(close_br) = (i + 1..n).find(|&k| chars[k] == ']')
-            && close_br + 1 < n
-            && chars[close_br + 1] == '('
-            && let Some(close_pr) = (close_br + 2..n).find(|&k| chars[k] == ')')
+        let b = bytes[i];
+        // ASCII delimiters (< 0x80) cannot appear inside multi-byte UTF-8 sequences.
+        if b == b'['
+            && let Some(rel_br) = bytes[i + 1..].iter().position(|&c| c == b']')
         {
-            for &c in &chars[i + 1..close_br] {
-                if c != '*' && c != '`' {
-                    out.push(c);
-                }
-            }
-            i = close_pr + 1;
-            continue;
-        }
-        // Bold `**` or `__`
-        if i + 1 < n && ((chars[i] == '*' && chars[i + 1] == '*') || (chars[i] == '_' && chars[i + 1] == '_')) {
-            i += 2;
-            continue;
-        }
-        // Inline code backtick
-        if chars[i] == '`' {
-            i += 1;
-            continue;
-        }
-        // Italic `*word*` (avoid eating math operators surrounded by spaces)
-        if chars[i] == '*' {
-            let prev_space = i == 0 || chars[i - 1].is_whitespace();
-            let next_space = i + 1 >= n || chars[i + 1].is_whitespace();
-            if !(prev_space && next_space) {
-                i += 1;
+            let close_br = i + 1 + rel_br;
+            if close_br + 1 < n
+                && bytes[close_br + 1] == b'('
+                && let Some(rel_pr) = bytes[close_br + 2..].iter().position(|&c| c == b')')
+            {
+                let close_pr = close_br + 2 + rel_pr;
+                out.push_str(&raw[copy_from..i]);
+                push_stripped_link_label(&raw[i + 1..close_br], out);
+                i = close_pr + 1;
+                copy_from = i;
                 continue;
             }
         }
-        out.push(chars[i]);
+        if i + 1 < n && ((b == b'*' && bytes[i + 1] == b'*') || (b == b'_' && bytes[i + 1] == b'_')) {
+            out.push_str(&raw[copy_from..i]);
+            i += 2;
+            copy_from = i;
+            continue;
+        }
+        if b == b'`' {
+            out.push_str(&raw[copy_from..i]);
+            i += 1;
+            copy_from = i;
+            continue;
+        }
+        if b == b'*' {
+            let prev_space = i == 0
+                || (bytes[i - 1] < 0x80 && (bytes[i - 1] as char).is_whitespace())
+                || (bytes[i - 1] >= 0x80 && raw[..i].chars().next_back().is_some_and(char::is_whitespace));
+            let next_space = i + 1 >= n
+                || (bytes[i + 1] < 0x80 && (bytes[i + 1] as char).is_whitespace())
+                || (bytes[i + 1] >= 0x80 && raw[i + 1..].chars().next().is_some_and(char::is_whitespace));
+            if !(prev_space && next_space) {
+                out.push_str(&raw[copy_from..i]);
+                i += 1;
+                copy_from = i;
+                continue;
+            }
+        }
         i += 1;
     }
+    out.push_str(&raw[copy_from..]);
+}
+
+/// Strips inline Markdown delimiters (`**`, `__`, `*`, `` ` ``, `[label](url)`) cleanly.
+pub fn strip_inline_md(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    strip_inline_md_into(raw, &mut out);
     out
 }
 
-/// Splits a leading `**Bold Title:** rest` span for highlighted list headers.
+// Splits a leading `**Bold Title:** rest` span for highlighted list headers.
 fn split_bold_lead(raw: &str) -> (Option<String>, String) {
     let t = raw.trim_start();
     if let Some(after) = t.strip_prefix("**")
@@ -130,10 +165,13 @@ fn split_bold_lead(raw: &str) -> (Option<String>, String) {
         let lead_raw = after[..end].trim();
         let rest_raw = after[end + 2..].trim_start();
         if !lead_raw.is_empty() && lead_raw.len() <= 84 {
-            let (lead, rest) = if let Some(r) = rest_raw.strip_prefix(':') {
-                (format!("{}:", strip_inline_md(lead_raw)), r.trim_start())
+            let mut lead = String::with_capacity(lead_raw.len() + 1);
+            strip_inline_md_into(lead_raw, &mut lead);
+            let rest = if let Some(r) = rest_raw.strip_prefix(':') {
+                lead.push(':');
+                r.trim_start()
             } else {
-                (strip_inline_md(lead_raw), rest_raw)
+                rest_raw
             };
             return (Some(lead), strip_inline_md(rest));
         }
@@ -142,15 +180,16 @@ fn split_bold_lead(raw: &str) -> (Option<String>, String) {
 }
 
 fn parse_markdown(src: &str) -> Vec<Block> {
-    let lines: Vec<&str> = src.lines().collect();
+    let mut lines = src.lines().peekable();
     let mut blocks = Vec::new();
-    let mut i = 0;
+    let mut inline_scratch = String::new();
 
-    while i < lines.len() && blocks.len() < MAX_BLOCKS {
-        let raw = lines[i];
+    while blocks.len() < MAX_BLOCKS {
+        let Some(raw) = lines.next() else {
+            break;
+        };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            i += 1;
             continue;
         }
 
@@ -161,22 +200,21 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() {
-                if lines[i].trim_start().starts_with("```") {
-                    i += 1;
+            let mut code = String::new();
+            let mut line_count = 0;
+            for code_line in lines.by_ref() {
+                if code_line.trim_start().starts_with("```") {
                     break;
                 }
-                if code_lines.len() < MAX_CODE_LINES {
-                    code_lines.push(lines[i]);
+                if line_count < MAX_CODE_LINES {
+                    if line_count > 0 {
+                        code.push('\n');
+                    }
+                    code.push_str(code_line);
+                    line_count += 1;
                 }
-                i += 1;
             }
-            blocks.push(Block::Code {
-                lang,
-                code: code_lines.join("\n"),
-            });
+            blocks.push(Block::Code { lang, code });
             continue;
         }
 
@@ -186,7 +224,6 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 level: 3,
                 text: strip_inline_md(h.trim()),
             });
-            i += 1;
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("## ") {
@@ -194,7 +231,6 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 level: 2,
                 text: strip_inline_md(h.trim()),
             });
-            i += 1;
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("# ") {
@@ -202,29 +238,30 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 level: 1,
                 text: strip_inline_md(h.trim()),
             });
-            i += 1;
             continue;
         }
 
         // Horizontal rule
         if is_rule_line(trimmed) {
             blocks.push(Block::Rule);
-            i += 1;
             continue;
         }
 
         // Markdown pipe table (header + separator + rows)
-        if trimmed.contains('|') && i + 1 < lines.len() && is_table_sep(lines[i + 1].trim()) {
+        if trimmed.contains('|') && lines.peek().is_some_and(|next| is_table_sep(next.trim())) {
             let headers = split_table_cells(trimmed);
-            i += 2;
+            lines.next();
             let mut rows = Vec::new();
-            while i < lines.len() && rows.len() < 16 {
-                let r = lines[i].trim();
+            while rows.len() < 16 {
+                let Some(next_raw) = lines.peek() else {
+                    break;
+                };
+                let r = next_raw.trim();
                 if r.is_empty() || !r.contains('|') {
                     break;
                 }
                 rows.push(split_table_cells(r));
-                i += 1;
+                lines.next();
             }
             blocks.push(Block::Table { headers, rows });
             continue;
@@ -233,12 +270,12 @@ fn parse_markdown(src: &str) -> Vec<Block> {
         // Blockquote `> `
         if let Some(q) = trimmed.strip_prefix("> ") {
             let mut joined = strip_inline_md(q.trim());
-            i += 1;
-            while i < lines.len() {
-                if let Some(q2) = lines[i].trim().strip_prefix("> ") {
+            while let Some(next_raw) = lines.peek() {
+                if let Some(q2) = next_raw.trim().strip_prefix("> ") {
+                    strip_inline_md_into(q2.trim(), &mut inline_scratch);
                     joined.push('\n');
-                    joined.push_str(&strip_inline_md(q2.trim()));
-                    i += 1;
+                    joined.push_str(&inline_scratch);
+                    lines.next();
                 } else {
                     break;
                 }
@@ -259,7 +296,6 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 lead,
                 body,
             });
-            i += 1;
             continue;
         }
 
@@ -267,15 +303,16 @@ fn parse_markdown(src: &str) -> Vec<Block> {
         if let Some((marker, rest)) = parse_numbered_prefix(trimmed) {
             let (lead, body) = split_bold_lead(rest);
             blocks.push(Block::Bullet { marker, lead, body });
-            i += 1;
             continue;
         }
 
         // Plain paragraph (coalesce consecutive non-special lines)
         let mut para = strip_inline_md(trimmed);
-        i += 1;
-        while i < lines.len() && para.len() < 900 {
-            let nxt = lines[i].trim();
+        while para.len() < 900 {
+            let Some(next_raw) = lines.peek() else {
+                break;
+            };
+            let nxt = next_raw.trim();
             if nxt.is_empty()
                 || nxt.starts_with("```")
                 || nxt.starts_with("# ")
@@ -287,18 +324,29 @@ fn parse_markdown(src: &str) -> Vec<Block> {
                 || nxt.starts_with("> ")
                 || is_rule_line(nxt)
                 || parse_numbered_prefix(nxt).is_some()
-                || (nxt.contains('|') && i + 1 < lines.len() && is_table_sep(lines[i + 1].trim()))
             {
                 break;
             }
+            if nxt.contains('|') {
+                let mut ahead = lines.clone();
+                ahead.next();
+                if ahead.peek().is_some_and(|after| is_table_sep(after.trim())) {
+                    break;
+                }
+            }
+            strip_inline_md_into(nxt, &mut inline_scratch);
             para.push(' ');
-            para.push_str(&strip_inline_md(nxt));
-            i += 1;
+            para.push_str(&inline_scratch);
+            lines.next();
         }
         blocks.push(Block::Paragraph(para));
     }
 
     blocks
+}
+
+fn eq_any_ascii_ci(op: &str, opts: &[&str]) -> bool {
+    opts.iter().any(|candidate| op.eq_ignore_ascii_case(candidate))
 }
 
 /// Color of one line of source code.
@@ -309,12 +357,39 @@ pub fn code_color(line: &str, is_asm: bool) -> Color {
         return p.label_secondary;
     }
     if is_asm {
-        let op = t.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        return match op.as_str() {
-            _ if t.ends_with(':') => p.orange,
-            "mov" | "lea" | "add" | "sub" | "imul" | "xor" | "and" | "or" | "shl" | "shr" | "inc" | "dec" | "cmp"
-            | "test" | "push" | "pop" | "nop" | "pause" => p.teal,
-            "ret" | "jmp" | "je" | "jne" | "jg" | "jl" | "jge" | "jle" | "call" => p.pink,
+        if t.ends_with(':') {
+            return p.orange;
+        }
+        let op = t.split_whitespace().next().unwrap_or("");
+        return match op.len() {
+            2 => {
+                if eq_any_ascii_ci(op, &["je", "jg", "jl"]) {
+                    p.pink
+                } else if op.eq_ignore_ascii_case("or") {
+                    p.teal
+                } else {
+                    p.label
+                }
+            }
+            3 => {
+                if eq_any_ascii_ci(op, &["mov", "lea", "add", "sub", "xor", "and", "shl", "shr", "inc", "dec", "cmp", "nop", "pop"]) {
+                    p.teal
+                } else if eq_any_ascii_ci(op, &["ret", "jmp", "jne", "jge", "jle"]) {
+                    p.pink
+                } else {
+                    p.label
+                }
+            }
+            4 => {
+                if eq_any_ascii_ci(op, &["imul", "test", "push"]) {
+                    p.teal
+                } else if op.eq_ignore_ascii_case("call") {
+                    p.pink
+                } else {
+                    p.label
+                }
+            }
+            5 if op.eq_ignore_ascii_case("pause") => p.teal,
             _ => p.label,
         };
     }
@@ -356,21 +431,30 @@ pub struct CodeActions {
 /// Document in the type size `base`.
 #[composable(no_skip)]
 pub fn Document(source: String, base: f32, actions: CodeActions) {
-    let blocks = parse_markdown(&source);
+    let cache = remember(|| RefCell::new((String::new(), Rc::<[Rc<Block>]>::from([]))));
+    let blocks = cache.with(|cell| {
+        let mut entry = cell.borrow_mut();
+        if entry.0 != source || entry.1.is_empty() {
+            entry.0.clear();
+            entry.0.push_str(&source);
+            entry.1 = parse_markdown(&source).into_iter().map(Rc::new).collect();
+        }
+        Rc::clone(&entry.1)
+    });
     Column(
         Modifier::empty().fill_max_width(),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
-            for block in &blocks {
+            for block in blocks.iter() {
                 draw(block, base, &actions);
             }
         },
     );
 }
 
-fn draw(block: &Block, base: f32, actions: &CodeActions) {
+fn draw(block: &Rc<Block>, base: f32, actions: &CodeActions) {
     let p = palette();
-    match block {
+    match &**block {
         Block::Heading { level, text: title } => {
             let size = match level {
                 1 => base + 7.0,
@@ -381,22 +465,25 @@ fn draw(block: &Block, base: f32, actions: &CodeActions) {
             Text(title.clone(), Modifier::empty().padding_each(0.0, above, 0.0, 0.0), strong(p.label, size));
         }
         Block::Code { lang, code } => code_card(lang, code, base, actions),
-        Block::Bullet { marker, lead, body } => {
-            let (marker, lead, body) = (marker.clone(), lead.clone(), body.clone());
+        Block::Bullet { .. } => {
+            let block = Rc::clone(block);
             Row(
                 Modifier::empty().fill_max_width().padding_each(space::XS, 0.0, 0.0, 0.0),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    let mark = if marker == "*" { "\u{2022}" } else { &marker };
+                    let Block::Bullet { marker, lead, body } = &*block else {
+                        return;
+                    };
+                    let mark = if marker == "*" { "\u{2022}" } else { marker.as_str() };
                     Text(mark.to_owned(), Modifier::empty(), text(p.label_secondary, base));
                     let mut line = AnnotatedString::builder();
-                    if let Some(lead) = &lead {
+                    if let Some(lead) = lead {
                         line = line.push_style(strong(p.label, base).span_style).append(lead).pop();
                         if !body.is_empty() {
                             line = line.append(" ");
                         }
                     }
-                    let line = line.append(&body).to_annotated_string();
+                    let line = line.append(body).to_annotated_string();
                     Text(line, Modifier::empty().weight(1.0), text(p.label, base));
                 },
             );
@@ -411,7 +498,7 @@ fn draw(block: &Block, base: f32, actions: &CodeActions) {
             });
             Text(quote, line.padding_each(space::M, 0.0, 0.0, 0.0), text(p.label_secondary, base));
         }
-        Block::Table { headers, rows } => table(headers, rows, base),
+        Block::Table { .. } => table(Rc::clone(block), base),
         Block::Rule => Separator(0.0),
         Block::Paragraph(paragraph) => {
             Text(paragraph.clone(), Modifier::empty(), text(p.label, base));
@@ -427,9 +514,9 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
         "rust" | "rs" => "rs",
         _ => "cs",
     };
-    let name = if lang.is_empty() { "code".to_owned() } else { lang.to_owned() };
+    let name = if lang.is_empty() { String::from("code") } else { String::from(lang) };
     let runnable = lang_is_runnable(lang);
-    let snippet = Rc::new(Snippet { code: code_text.to_owned(), is_asm, ending });
+    let snippet = Rc::new(Snippet { code: String::from(code_text), is_asm, ending });
     let actions = actions.clone();
     Column(
         Modifier::empty()
@@ -467,9 +554,8 @@ fn code_card(lang: &str, code_text: &str, base: f32, actions: &CodeActions) {
     );
 }
 
-fn table(headers: &[String], rows: &[Vec<String>], base: f32) {
+fn table(block: Rc<Block>, base: f32) {
     let p = palette();
-    let (headers, rows) = (headers.to_vec(), rows.to_vec());
     Column(
         Modifier::empty()
             .fill_max_width()
@@ -478,8 +564,11 @@ fn table(headers: &[String], rows: &[Vec<String>], base: f32) {
             .border(1.0, p.separator, RoundedCornerShape::uniform(radius::ROW)),
         ColumnSpec::default(),
         move || {
-            table_row(&headers, strong(p.label, base - 1.0));
-            for row in &rows {
+            let Block::Table { headers, rows } = &*block else {
+                return;
+            };
+            table_row(headers, strong(p.label, base - 1.0));
+            for row in rows {
                 Separator(0.0);
                 table_row(row, text(p.label, base - 1.0));
             }

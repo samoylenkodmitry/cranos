@@ -17,7 +17,7 @@ use crate::theme::{palette, radius, size, space, strong, text};
 
 pub const COLUMNS: usize = 6;
 const TILE_W: f32 = 108.0;
-/// Room for the icon and two lines of the name.
+// Room for the icon and two lines of the name.
 const TILE_H: f32 = 110.0;
 const RESULT_H: f32 = 44.0;
 const SECTION_H: f32 = 30.0;
@@ -42,40 +42,155 @@ pub struct LaunchItem {
     pub open: Action,
 }
 
-/// How well `query` matches. A higher value is a better match.
-fn score(query: &str, name: &str, words: &str) -> Option<u32> {
-    let (query, name, words) = (query.trim().to_lowercase(), name.to_lowercase(), words.to_lowercase());
-    if query.is_empty() {
+fn starts_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn word_starts_ascii_ci(text: &[u8], needle: &[u8], needle_alnum: bool) -> bool {
+    if !needle_alnum || text.len() < needle.len() {
+        return false;
+    }
+    let q0_lo = needle[0].to_ascii_lowercase();
+    let q0_hi = needle[0].to_ascii_uppercase();
+    let limit = text.len() - needle.len();
+    let mut at_word_start = true;
+    let mut i = 0;
+    while i <= limit {
+        let b = text[i];
+        if at_word_start && (b == q0_lo || b == q0_hi) && text[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            // Since `needle_alnum` is true, match bytes stay inside this word's alphanumeric span.
+            return true;
+        }
+        at_word_start = !b.is_ascii_alphanumeric();
+        i += 1;
+    }
+    false
+}
+
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let q0_lo = needle[0].to_ascii_lowercase();
+    let q0_hi = needle[0].to_ascii_uppercase();
+    let limit = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = hay[i];
+        if (b == q0_lo || b == q0_hi) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn subsequence_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0;
+    for &q in needle {
+        let q_lo = q.to_ascii_lowercase();
+        let q_hi = q.to_ascii_uppercase();
+        while i < hay.len() && hay[i] != q_lo && hay[i] != q_hi {
+            i += 1;
+        }
+        if i >= hay.len() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn score_with_query(
+    trimmed_query: &str,
+    needle_alnum: bool,
+    query_lower: &mut Option<String>,
+    name: &str,
+    words: &str,
+) -> Option<u32> {
+    if trimmed_query.is_ascii() && name.is_ascii() && words.is_ascii() {
+        let (qb, nb, wb) = (trimmed_query.as_bytes(), name.as_bytes(), words.as_bytes());
+        let short = 100u32.saturating_sub(nb.len() as u32);
+        let q0_lo = qb[0].to_ascii_lowercase();
+        let q0_hi = qb[0].to_ascii_uppercase();
+        let name_has_q0 = nb.iter().any(|&b| b == q0_lo || b == q0_hi);
+        if name_has_q0 {
+            if starts_ascii_ci(nb, qb) {
+                return Some(500 + short);
+            }
+            if word_starts_ascii_ci(nb, qb, needle_alnum) {
+                return Some(400 + short);
+            }
+        }
+        if word_starts_ascii_ci(wb, qb, needle_alnum) {
+            return Some(300 + short);
+        }
+        if name_has_q0 {
+            if contains_ascii_ci(nb, qb) {
+                return Some(200 + short);
+            }
+            if qb.len() > 1 && subsequence_ascii_ci(nb, qb) {
+                return Some(short);
+            }
+        }
         return None;
     }
+    let query = query_lower.get_or_insert_with(|| trimmed_query.to_lowercase());
+    score_unicode(query, name, words)
+}
+
+fn score_unicode(query_lower: &str, name: &str, words: &str) -> Option<u32> {
+    let name = name.to_lowercase();
     let starts = |text: &str| {
-        text.split(|c: char| !c.is_alphanumeric()).any(|word| !word.is_empty() && word.starts_with(&query))
+        text.split(|c: char| !c.is_alphanumeric()).any(|word| !word.is_empty() && word.starts_with(query_lower))
     };
-    // A shorter name is the closer match for one query.
     let short = 100u32.saturating_sub(name.chars().count() as u32);
-    if name.starts_with(&query) {
+    if name.starts_with(query_lower) {
         return Some(500 + short);
     }
     if starts(&name) {
         return Some(400 + short);
     }
-    if starts(&words) {
+    if !words.is_empty() && starts(&words.to_lowercase()) {
         return Some(300 + short);
     }
-    if name.contains(&query) {
+    if name.contains(query_lower) {
         return Some(200 + short);
     }
-    // The letters in order, as `sset` for System Settings.
     let mut rest = name.chars();
-    (query.chars().count() > 1 && query.chars().all(|q| rest.any(|c| c == q))).then_some(short)
+    (query_lower.chars().count() > 1 && query_lower.chars().all(|q| rest.any(|c| c == q))).then_some(short)
+}
+
+/// Indices into `items` that match `query`, best first, reusing caller buffers with zero heap churn.
+pub fn search_indices_into(
+    items: &[LaunchItem],
+    query: &str,
+    scored: &mut Vec<(u32, usize)>,
+    out: &mut Vec<usize>,
+) {
+    scored.clear();
+    out.clear();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let needle_alnum = trimmed.bytes().all(|b| b.is_ascii_alphanumeric());
+    let mut query_lower = None;
+    for (index, item) in items.iter().enumerate() {
+        if let Some(value) = score_with_query(trimmed, needle_alnum, &mut query_lower, &item.name, item.words) {
+            scored.push((value, index));
+        }
+    }
+    scored.sort_by_key(|&(value, _)| core::cmp::Reverse(value));
+    out.extend(scored.iter().map(|&(_, index)| index));
 }
 
 /// Items that match `query`, the best first. Equal matches keep their order.
 pub fn search(items: &[LaunchItem], query: &str) -> Vec<LaunchItem> {
-    let mut found: Vec<(u32, &LaunchItem)> =
-        items.iter().filter_map(|item| Some((score(query, &item.name, item.words)?, item))).collect();
-    found.sort_by_key(|(value, _)| core::cmp::Reverse(*value));
-    found.into_iter().map(|(_, item)| item.clone()).collect()
+    let mut scored = Vec::new();
+    let mut indices = Vec::new();
+    search_indices_into(items, query, &mut scored, &mut indices);
+    indices.into_iter().map(|index| items[index].clone()).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +229,7 @@ impl Line {
 /// Places of the items in the panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board {
-    lines: Vec<Line>,
+    lines: Rc<[Line]>,
 }
 
 impl Board {
@@ -131,7 +246,7 @@ impl Board {
             }
             from = to;
         }
-        Self { lines }
+        Self { lines: Rc::from(lines) }
     }
 
     /// One row for each result.
@@ -145,10 +260,10 @@ impl Board {
         SEARCH_H + if lines > 0.0 { lines + 2.0 * space::S } else { 0.0 }
     }
 
-    /// Top and bottom of the line with an item, from the top of the lines.
+    // Top and bottom of the line with an item, from the top of the lines.
     fn reach(&self, index: usize) -> Option<(f32, f32)> {
         let mut top = 0.0;
-        for line in &self.lines {
+        for line in self.lines.iter() {
             if line.items().contains(&index) {
                 return Some((top, top + line.height()));
             }
@@ -159,20 +274,31 @@ impl Board {
 
     /// Item that an arrow key selects. The first key selects the first item.
     pub fn step(&self, from: Option<usize>, step: Step) -> Option<usize> {
-        let rows: Vec<Range<usize>> =
-            self.lines.iter().map(Line::items).filter(|items| !items.is_empty()).collect();
-        let last = rows.last()?.end - 1;
+        let last = self.lines.iter().rev().map(Line::items).find(|r| !r.is_empty())?.end - 1;
         let Some(at) = from else {
             return Some(0);
         };
-        let row = rows.iter().position(|items| items.contains(&at))?;
-        let column = at - rows[row].start;
-        let in_row = |items: &Range<usize>| (items.start + column).min(items.end - 1);
+        let mut prev_row: Option<Range<usize>> = None;
+        let mut found: Option<(usize, Range<usize>)> = None;
+        for (idx, line) in self.lines.iter().enumerate() {
+            let items = line.items();
+            if items.is_empty() {
+                continue;
+            }
+            if items.contains(&at) {
+                found = Some((idx, items));
+                break;
+            }
+            prev_row = Some(items);
+        }
+        let (row_idx, cur_row) = found?;
+        let column = at - cur_row.start;
+        let in_row = |items: Range<usize>| (items.start + column).min(items.end - 1);
         Some(match step {
             Step::Left => at.saturating_sub(1),
             Step::Right => (at + 1).min(last),
-            Step::Up => row.checked_sub(1).map_or(at, |up| in_row(&rows[up])),
-            Step::Down => rows.get(row + 1).map_or(at, in_row),
+            Step::Up => prev_row.map_or(at, in_row),
+            Step::Down => self.lines[row_idx + 1..].iter().map(Line::items).find(|r| !r.is_empty()).map_or(at, in_row),
         })
     }
 }
@@ -213,6 +339,7 @@ pub struct Launcher {
 #[composable]
 pub fn LauncherPanel(state: Launcher) {
     let Launcher { query, edit, items, board, selected, keys, height, on_menu, on_edit } = state;
+    let items: Rc<[LaunchItem]> = Rc::from(items);
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let seen = remember(|| std::cell::Cell::new(None::<usize>));
     seen.with(|seen| {
@@ -232,7 +359,7 @@ pub fn LauncherPanel(state: Launcher) {
     });
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
         SearchField(query.clone(), edit, keys.clone(), on_edit.clone());
-        let (items, lines, on_menu) = (items.clone(), board.lines.clone(), on_menu.clone());
+        let (items, lines, on_menu) = (Rc::clone(&items), Rc::clone(&board.lines), on_menu.clone());
         if lines.is_empty() {
             return;
         }
@@ -247,16 +374,16 @@ pub fn LauncherPanel(state: Launcher) {
                 .padding_symmetric(PAD, space::S),
             ColumnSpec::default(),
             move || {
-                let (items, lines, on_menu) = (items.clone(), lines.clone(), on_menu.clone());
+                let (items, lines, on_menu) = (Rc::clone(&items), Rc::clone(&lines), on_menu.clone());
                 Column(
                     Modifier::empty().fill_max_size().vertical_scroll(scroll, false),
                     ColumnSpec::default(),
                     move || {
-                        for line in &lines {
+                        for line in lines.iter() {
                             match line {
                                 Line::Section(name) => Section(name),
                                 Line::Tiles(range) => {
-                                    TileRow(items[range.clone()].to_vec(), range.start, selected, on_menu.clone());
+                                    TileRow(Rc::clone(&items), range.clone(), selected, on_menu.clone());
                                 }
                                 Line::Result(index) => {
                                     let on = selected == Some(*index);
@@ -271,8 +398,8 @@ pub fn LauncherPanel(state: Launcher) {
     });
 }
 
-/// The typed text with its cursor. The keyboard belongs to the panel while it is open,
-/// so the field needs no focus and no blinking caret.
+// The typed text with its cursor. The keyboard belongs to the panel while it is open,
+// so the field needs no focus and no blinking caret.
 #[composable]
 fn SearchField(query: String, edit: TextEdit, keys: String, on_edit: OnEdit) {
     let p = palette();
@@ -314,15 +441,15 @@ fn Section(name: &'static str) {
 }
 
 #[composable]
-fn TileRow(items: Vec<LaunchItem>, first: usize, selected: Option<usize>, on_menu: MenuSink) {
+fn TileRow(items: Rc<[LaunchItem]>, range: Range<usize>, selected: Option<usize>, on_menu: MenuSink) {
     Row(Modifier::empty().height(TILE_H), RowSpec::default(), move || {
-        for (at, item) in items.iter().enumerate() {
-            Tile(item.clone(), first + at, selected == Some(first + at), on_menu.clone());
+        for index in range.clone() {
+            Tile(items[index].clone(), index, selected == Some(index), on_menu.clone());
         }
     });
 }
 
-/// Adds the click, the hover state and the menu to the place of an item.
+// Adds the click, the hover state and the menu to the place of an item.
 fn pressable(item: &LaunchItem, index: usize, over: MutableState<bool>, on_menu: MenuSink) -> Modifier {
     let open = item.open.clone();
     Modifier::empty()
@@ -348,7 +475,7 @@ fn pressable(item: &LaunchItem, index: usize, over: MutableState<bool>, on_menu:
         .clickable_with_indication(Indication::NONE, move |_| open.run())
 }
 
-/// Icon with a name under it.
+// Icon with a name under it.
 #[composable]
 fn Tile(item: LaunchItem, index: usize, selected: bool, on_menu: MenuSink) {
     let p = palette();
@@ -397,7 +524,7 @@ fn RunningDot() {
     );
 }
 
-/// Match of a search: icon, name and kind.
+// Match of a search: icon, name and kind.
 #[composable]
 fn ResultRow(item: LaunchItem, index: usize, selected: bool, on_menu: MenuSink) {
     let p = palette();

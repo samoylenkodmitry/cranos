@@ -9,18 +9,19 @@ use cranpose::prelude::*;
 use cranpose_ui::text::{AnnotatedString, TextLayoutOptions, prepare_text_layout};
 
 use crate::controls::CursorText;
+use crate::files::push_u64;
 use crate::text_mouse::{OnEdit, Shown, Spot, TextMouse, reveal};
 use crate::theme::{code, palette, size, space};
 
 const NUMBER_W: f32 = 34.0;
 const LINE_PAD: f32 = 2.0;
-/// Height of a line that no layout measured yet.
+// Height of a line that no layout measured yet.
 const LINE_H: f32 = 20.0;
 
-/// Sizes of the lines after the last layout.
+// Sizes of the lines after the last layout.
 type Sizes = Rc<RefCell<Vec<Rc<Cell<Size>>>>>;
 
-/// Number, top and height of the first line that `wanted` takes, or of the last line.
+// Number, top and height of the first line that `wanted` takes, or of the last line.
 fn find_line(sizes: &Sizes, wanted: impl Fn(usize, f32) -> bool) -> (usize, f32, f32) {
     let sizes = sizes.borrow();
     let mut place = (0, 0.0, LINE_H);
@@ -36,17 +37,26 @@ fn find_line(sizes: &Sizes, wanted: impl Fn(usize, f32) -> bool) -> (usize, f32,
     place
 }
 
-/// Bytes of each line without its line end.
-fn line_ranges(source: &str) -> Vec<Range<usize>> {
+/// Fills `out` with byte ranges for each line of `source` without line endings, reusing capacity.
+pub fn line_ranges_into(source: &str, out: &mut Vec<Range<usize>>) {
+    out.clear();
+    if out.capacity() == 0 {
+        out.reserve((source.len() / 32).max(8));
+    }
     let mut start = 0;
-    source
-        .split('\n')
-        .map(|line| {
-            let range = start..start + line.len();
-            start = range.end + 1;
-            range
-        })
-        .collect()
+    for line in source.split('\n') {
+        let end = start + line.len();
+        out.push(start..end);
+        start = end + 1;
+    }
+}
+
+// Bytes of each line without its line end.
+#[cfg(test)]
+fn line_ranges(source: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    line_ranges_into(source, &mut out);
+    out
 }
 
 /// The scrolled text. `edit` comes with the keyboard, and the page then follows the cursor. `ink` gives the
@@ -66,9 +76,19 @@ pub fn TextPage(
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let sizes = remember(Sizes::default).with(Rc::clone);
     let seen = remember(|| Rc::new(Cell::new(Seen::default()))).with(Rc::clone);
+    let line_cache = remember(|| RefCell::new((Rc::<str>::from(""), Rc::new(Vec::<Range<usize>>::new()))));
     BoxWithConstraints(modifier.background(palette().content), move |place| {
         let edit = edit.map(|edit| edit.within(&source));
-        let lines = Rc::new(line_ranges(&source));
+        let (source_rc, lines) = line_cache.with(|cell| {
+            let mut cached = cell.borrow_mut();
+            if &*cached.0 != source.as_str() || cached.1.is_empty() {
+                cached.0 = Rc::from(source.as_str());
+                let mut ranges = Vec::new();
+                line_ranges_into(&source, &mut ranges);
+                cached.1 = Rc::new(ranges);
+            }
+            (Rc::clone(&cached.0), Rc::clone(&cached.1))
+        });
         sizes.borrow_mut().resize_with(lines.len(), Rc::default);
         if mouse.has_put(edit, seen.get().edit) {
             seen.set(Seen { edit, tries: 0 });
@@ -76,13 +96,13 @@ pub fn TextPage(
             follow(&lines, &sizes, scroll, place.max_height().0, &seen, edit);
         }
         let room = place.max_width().0 - 2.0 * space::M - NUMBER_W;
-        let (text, found, measured) = (source.clone(), Rc::clone(&lines), Rc::clone(&sizes));
+        let (text_rc, found, measured) = (Rc::clone(&source_rc), Rc::clone(&lines), Rc::clone(&sizes));
         mouse.show(Shown {
-            text: source.clone(),
+            text: String::from(&*source_rc),
             edit,
             spot: Box::new(move |at| {
                 let (index, top, _) = find_line(&measured, |_, bottom| at.y < bottom);
-                let line = &text[found[index].clone()];
+                let line = &text_rc[found[index].clone()];
                 let at = Point { x: at.x - space::M - NUMBER_W, y: at.y - top - LINE_PAD };
                 let style = code(Color::WHITE, size::BODY);
                 let layout = prepare_text_layout(&AnnotatedString::from(line), &style, TextLayoutOptions::default(), Some(room));
@@ -90,20 +110,25 @@ pub fn TextPage(
             }),
             on_edit: on_edit.clone(),
         });
-        let (source, mouse, sizes) = (source.clone(), Rc::clone(&mouse), Rc::clone(&sizes));
+        let (source_rc, mouse, sizes) = (Rc::clone(&source_rc), Rc::clone(&mouse), Rc::clone(&sizes));
         let (tag, ink, on_edit) = (tag.clone(), Rc::clone(&ink), on_edit.clone());
         Column(
             Modifier::empty().fill_max_size().vertical_scroll(scroll, false).padding_symmetric(0.0, space::S),
             ColumnSpec::default(),
             move || {
-                let (source, lines, sizes) = (source.clone(), Rc::clone(&lines), Rc::clone(&sizes));
+                let (source_rc, lines, sizes) = (Rc::clone(&source_rc), Rc::clone(&lines), Rc::clone(&sizes));
                 let (tag, ink, on_edit, taken) = (tag.clone(), Rc::clone(&ink), on_edit.clone(), Rc::clone(&mouse));
                 Column(Modifier::empty().fill_max_width().then(mouse.modifier()), ColumnSpec::default(), move || {
+                    let measured_sizes = sizes.borrow();
                     for (index, range) in lines.iter().enumerate() {
-                        let line = &source[range.clone()];
-                        let (mouse, on_edit, size) = (Rc::clone(&taken), on_edit.clone(), Rc::clone(&sizes.borrow()[index]));
-                        let end = TextEdit::at(&source, range.end);
-                        CodeLine(format!("{tag}:{}", index + 1), index, range.start, line.into(), edit, caret, ink(line), size, move || {
+                        let line = &source_rc[range.clone()];
+                        let (mouse, on_edit, size) = (Rc::clone(&taken), on_edit.clone(), Rc::clone(&measured_sizes[index]));
+                        let end = TextEdit::at(&source_rc, range.end);
+                        let mut line_tag = String::with_capacity(tag.len() + 8);
+                        line_tag.push_str(&tag);
+                        line_tag.push(':');
+                        push_u64(&mut line_tag, (index + 1) as u64);
+                        CodeLine(line_tag, index, range.start, line.into(), edit, caret, ink(line), size, move || {
                             // The keyboard pressed this line. The mouse put the cursor already.
                             if !mouse.end_press() {
                                 on_edit.run(Some(end));
@@ -116,14 +141,14 @@ pub fn TextPage(
     });
 }
 
-/// The cursor that the page showed last, and the frames that tried to show the present one.
+// The cursor that the page showed last, and the frames that tried to show the present one.
 #[derive(Clone, Copy, Default)]
 struct Seen {
     edit: Option<TextEdit>,
     tries: u8,
 }
 
-/// Scrolls to the cursor after it moved. The page stays where the person scrolled it until the next move.
+// Scrolls to the cursor after it moved. The page stays where the person scrolled it until the next move.
 fn follow(
     lines: &[Range<usize>],
     sizes: &Sizes,
@@ -136,7 +161,7 @@ fn follow(
     let (Some(edit), Some(_)) = (edit.filter(|_| before != edit), before) else {
         return;
     };
-    let line = lines.iter().position(|line| edit.cursor() <= line.end).unwrap_or(0);
+    let line = lines.partition_point(|line| line.end < edit.cursor()).min(lines.len().saturating_sub(1));
     let (_, top, line_height) = find_line(sizes, |index, _| index == line);
     // The padding of the page belongs to the first line and to the last one.
     let bottom = top + line_height + 2.0 * space::S;
@@ -151,7 +176,7 @@ fn follow(
     }
 }
 
-/// One line: its number, its first byte in the text and its characters.
+// One line: its number, its first byte in the text and its characters.
 #[composable]
 #[allow(clippy::too_many_arguments)]
 fn CodeLine(
@@ -186,7 +211,9 @@ fn CodeLine(
             let (shown, selected) = (shown.clone(), selected.clone());
             Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
                 let number = if here { p.label } else { p.label_tertiary };
-                Text(format!("{}", index + 1), Modifier::empty().width(NUMBER_W), code(number, size::CAPTION));
+                let mut line_num = String::with_capacity(6);
+                push_u64(&mut line_num, (index + 1) as u64);
+                Text(line_num, Modifier::empty().width(NUMBER_W), code(number, size::CAPTION));
                 CursorText(shown.clone(), selected.clone(), cursor, false, Modifier::empty(), code(ink, size::BODY));
             });
         },

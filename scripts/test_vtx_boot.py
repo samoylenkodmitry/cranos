@@ -418,6 +418,48 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_net_fb_probe (VirtIO-Net loopback + guest framebuffer present).
+            nf_code, raw_nf = client.post_json("/vm/vtx_net_fb_probe", {})
+            nf_resp = json.loads(raw_nf)
+            print(
+                f"POST /vm/vtx_net_fb_probe -> HTTP {nf_code}: {json.dumps(nf_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert nf_code == 200, (nf_code, nf_resp)
+                assert nf_resp["supported"] is True, nf_resp
+                assert nf_resp["ok"] is True, nf_resp
+                assert nf_resp["tx_frames"] == 1, nf_resp
+                assert nf_resp["rx_frames"] == 1, nf_resp
+                assert nf_resp["rx_payload_match"] is True, nf_resp
+                assert nf_resp["guest_rx_irqs"] == 1, nf_resp
+                assert nf_resp["fb_presents"] == 1, nf_resp
+                assert nf_resp["fb_crc32_match"] is True, nf_resp
+                assert nf_resp["fb_nonzero_pixels"] == 64 * 32, nf_resp
+                assert nf_resp["net_snapshot_crc_ok"] is True, nf_resp
+                assert nf_resp["halted"] is True, nf_resp
+                assert nf_resp["arena_bytes_after"] == 0, nf_resp
+                print(
+                    f"PASS Intel VT-x VirtIO-Net + Guest FB probe: "
+                    f"mac={nf_resp['guest_mac']} tx={nf_resp['tx_frames']} rx={nf_resp['rx_frames']} "
+                    f"irqs={nf_resp['guest_rx_irqs']} fb={nf_resp['fb_width']}x{nf_resp['fb_height']} "
+                    f"crc=0x{nf_resp['fb_crc32']:08x} snap={nf_resp['net_snapshot_bytes']}B "
+                    f"vpid={nf_resp['vpid']}",
+                    flush=True,
+                )
+            else:
+                assert nf_code == 501, (nf_code, nf_resp)
+                assert nf_resp["supported"] is False, nf_resp
+                assert nf_resp["ok"] is False, nf_resp
+                assert isinstance(nf_resp["error"], str) and nf_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), nf_resp
+                print(
+                    f"PASS Intel VT-x net+fb probe non-VMX graceful fallback (HTTP 501): "
+                    f"{nf_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

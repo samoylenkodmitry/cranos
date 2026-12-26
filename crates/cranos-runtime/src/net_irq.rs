@@ -69,6 +69,57 @@ pub const E1000_IMS_MASK_RX: u32 = E1000_IMS_RXT0 | E1000_IMS_RXDMT0 | E1000_IMS
 /// imposing zero delay on the first packet after an idle pause >= 250 us).
 pub const E1000_ITR_250US: u32 = 976;
 
+/// Intel AX200 (`8086:2723`) 8-bit CSR Interrupt Coalescing Register (32 us units).
+pub const AX200_REG_CSR_INT_COALESCING: usize = 0x004;
+/// Intel AX200 32-bit W1C CSR Interrupt Status Register (`CSR_INT`).
+pub const AX200_REG_CSR_INT: usize = 0x008;
+/// Intel AX200 32-bit CSR Interrupt Mask Register (`CSR_INT_MASK`).
+pub const AX200_REG_CSR_INT_MASK: usize = 0x00C;
+/// Intel AX200 32-bit W1C Flow Handler Interrupt Status Register (`CSR_FH_INT_STATUS`).
+pub const AX200_REG_CSR_FH_INT_STATUS: usize = 0x010;
+/// Intel AX200 `CSR_INT` bit 31: Flow Handler RX DMA completion (`CSR_INT_BIT_FH_RX`).
+pub const AX200_CSR_INT_BIT_FH_RX: u32 = 1 << 31;
+/// Intel AX200 `CSR_INT` bit 29: Hardware fatal error (`CSR_INT_BIT_HW_ERR`).
+pub const AX200_CSR_INT_BIT_HW_ERR: u32 = 1 << 29;
+/// Intel AX200 `CSR_INT` bit 28: Periodic RX timer (`CSR_INT_BIT_RX_PERIODIC`).
+pub const AX200_CSR_INT_BIT_RX_PERIODIC: u32 = 1 << 28;
+/// Intel AX200 `CSR_INT` bit 27: Flow Handler TX completion (`CSR_INT_BIT_FH_TX`).
+pub const AX200_CSR_INT_BIT_FH_TX: u32 = 1 << 27;
+/// Intel AX200 `CSR_INT` bit 25: Firmware software error (`CSR_INT_BIT_SW_ERR`).
+pub const AX200_CSR_INT_BIT_SW_ERR: u32 = 1 << 25;
+/// Intel AX200 `CSR_INT` bit 7: Hardware RF-kill switch change (`CSR_INT_BIT_RF_KILL`).
+pub const AX200_CSR_INT_BIT_RF_KILL: u32 = 1 << 7;
+/// Intel AX200 `CSR_INT` bit 3: Software RX / firmware notification (`CSR_INT_BIT_SW_RX`).
+pub const AX200_CSR_INT_BIT_SW_RX: u32 = 1 << 3;
+/// Intel AX200 `CSR_INT` bit 1: NIC wakeup (`CSR_INT_BIT_WAKEUP`).
+pub const AX200_CSR_INT_BIT_WAKEUP: u32 = 1 << 1;
+/// Intel AX200 `CSR_INT_MASK` armed during idle sleep: RX DMA + SW RX + fatal/RF-kill wakeups.
+/// Excludes `FH_TX`, `RX_PERIODIC`, and `WAKEUP` to prevent spurious non-RX wakes.
+pub const AX200_CSR_INT_MASK_RX: u32 = AX200_CSR_INT_BIT_FH_RX
+    | AX200_CSR_INT_BIT_SW_RX
+    | AX200_CSR_INT_BIT_HW_ERR
+    | AX200_CSR_INT_BIT_SW_ERR
+    | AX200_CSR_INT_BIT_RF_KILL;
+/// Intel AX200 `CSR_INT` W1C acknowledge mask used by NAPI arm/disarm paths.
+/// Preserves `HW_ERR`, `SW_ERR`, and `RF_KILL` bits so `poll_hw_internal` never misses faults.
+pub const AX200_CSR_INT_ACK_RX: u32 = AX200_CSR_INT_BIT_FH_RX
+    | AX200_CSR_INT_BIT_SW_RX
+    | AX200_CSR_INT_BIT_RX_PERIODIC
+    | AX200_CSR_INT_BIT_FH_TX
+    | AX200_CSR_INT_BIT_WAKEUP;
+/// Intel AX200 `CSR_INT_COALESCING` setting (`2 * 32 us = 64 us`) for crisp idle wakeup latency
+/// while active bursts stay hardware-masked under NAPI.
+pub const AX200_INT_COALESCING_64US: u8 = 0x02;
+
+/// Returns `true` when raw AX200 `CSR_INT` / `CSR_FH_INT_STATUS` readings indicate a genuine
+/// hardware RX interrupt (ignoring bus-unplugged `0xFFFF_FFFF` and power-gated `0xA5A5_A5A*`
+/// sentinels, and ignoring non-RX bits such as `HW_ERR` / `RF_KILL`).
+pub const fn ax200_status_has_rx_irq(csr_int: u32, fh_int: u32) -> bool {
+    let csr_valid = csr_int != u32::MAX && (csr_int & 0xFFFF_FFF0) != 0xA5A5_A5A0;
+    let fh_valid = fh_int != u32::MAX && (fh_int & 0xFFFF_FFF0) != 0xA5A5_A5A0;
+    (csr_valid && (csr_int & AX200_CSR_INT_ACK_RX) != 0) || (fh_valid && fh_int != 0)
+}
+
 /// Decoded layout of a PCI Message Signaled Interrupts (MSI) capability structure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciMsiLayout {
@@ -421,5 +472,127 @@ impl NicIrqState {
             ops.mask_hw_rx_irq();
             ops.clear_hw_irq_status();
         }
+    }
+}
+
+/// Lifecycle phase gating when Intel AX200 hardware RX MSI interrupts may be armed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ax200Lifecycle {
+    /// Device probed or freshly reset; firmware has not finished MVM initialization.
+    #[default]
+    Uninitialized,
+    /// Firmware download and ALIVE / init handshake in progress (PCI MSI must stay disabled).
+    FirmwareLoading,
+    /// Firmware ALIVE + MVM initialized + RFH RX ring primed and radio active.
+    Ready,
+    /// Hardware RF-kill switch engaged; RX MSI arming is suppressed until radio resumes.
+    RfKillBlocked,
+    /// Device suspended for ACPI S3 or quiesced for reboot/shutdown.
+    Suspended,
+}
+
+/// Lifecycle-gated NAPI RX interrupt controller for Intel AX200 (`8086:2723`) Wi-Fi.
+///
+/// Guarantees `CSR_INT_MASK` is never unmasked for idle wakeups during firmware load, reset,
+/// RF-kill, or suspend, while preserving the exact zero-race post-unmask descriptor double-check
+/// used by wired Ethernet NICs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ax200IrqGate {
+    lifecycle: Ax200Lifecycle,
+    inner: NicIrqState,
+}
+
+impl Default for Ax200IrqGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ax200IrqGate {
+    /// Creates an uninitialized AX200 IRQ gate with MSI disabled.
+    pub const fn new() -> Self {
+        Self {
+            lifecycle: Ax200Lifecycle::Uninitialized,
+            inner: NicIrqState::disabled(),
+        }
+    }
+
+    /// Returns the current [`Ax200Lifecycle`] phase.
+    pub const fn lifecycle(&self) -> Ax200Lifecycle {
+        self.lifecycle
+    }
+
+    /// Returns `true` only when the radio is [`Ax200Lifecycle::Ready`] and PCI MSI is enabled.
+    pub const fn is_ready_for_msi(&self) -> bool {
+        matches!(self.lifecycle, Ax200Lifecycle::Ready) && self.inner.is_msi_enabled()
+    }
+
+    /// Returns `true` when `CSR_INT_MASK` is currently armed for an idle sleep.
+    pub const fn is_armed(&self) -> bool {
+        self.inner.is_armed()
+    }
+
+    /// Returns current AX200 IRQ telemetry (reports [`IrqMode::None`] while not ready/active).
+    pub const fn stats(&self) -> NicIrqStats {
+        let mut st = self.inner.stats();
+        if !matches!(self.lifecycle, Ax200Lifecycle::Ready) {
+            st.mode = IrqMode::None;
+            st.vector = 0;
+        }
+        st
+    }
+
+    /// Marks the start of firmware load or reload, disabling MSI arming until `on_firmware_ready`.
+    pub fn begin_firmware_load(&mut self, ops: &impl NicIrqOps) {
+        self.inner.on_suspend(ops);
+        self.inner.on_resume(None, ops);
+        self.lifecycle = Ax200Lifecycle::FirmwareLoading;
+    }
+
+    /// Transitions AX200 into [`Ax200Lifecycle::Ready`] after `finish_mvm_init` and PCI MSI setup,
+    /// ensuring `CSR_INT_MASK` starts cleanly masked until the first idle sleep.
+    pub fn on_firmware_ready(&mut self, msi: Option<PciMsiInfo>, ops: &impl NicIrqOps) {
+        self.lifecycle = Ax200Lifecycle::Ready;
+        self.inner.on_resume(msi, ops);
+    }
+
+    /// Updates hardware RF-kill gating; engaging RF-kill immediately masks RX interrupts.
+    pub fn on_rfkill_changed(&mut self, rfkill_blocked: bool, ops: &impl NicIrqOps) {
+        if rfkill_blocked {
+            self.inner.on_suspend(ops);
+            self.lifecycle = Ax200Lifecycle::RfKillBlocked;
+        } else if self.lifecycle == Ax200Lifecycle::RfKillBlocked {
+            self.lifecycle = Ax200Lifecycle::Ready;
+            if self.inner.is_msi_enabled() {
+                ops.mask_hw_rx_irq();
+                ops.clear_hw_irq_status();
+            }
+        }
+    }
+
+    /// Arms AX200 RX MSI before BSP idle sleep ONLY when [`Ax200Lifecycle::Ready`].
+    pub fn arm_for_idle(&mut self, ops: &impl NicIrqOps) -> ArmOutcome {
+        if self.lifecycle != Ax200Lifecycle::Ready {
+            return ArmOutcome::NotCapable;
+        }
+        self.inner.arm_for_idle(ops)
+    }
+
+    /// Masks AX200 `CSR_INT_MASK` immediately upon waking from idle sleep.
+    pub fn disarm_on_wake(&mut self, ops: &impl NicIrqOps, irq_fired: bool) -> bool {
+        self.inner.disarm_on_wake(ops, irq_fired)
+    }
+
+    /// Quiesces AX200 interrupt state on S3 suspend or reboot shutdown.
+    pub fn on_suspend(&mut self, ops: &impl NicIrqOps) {
+        self.inner.on_suspend(ops);
+        self.lifecycle = Ax200Lifecycle::Suspended;
+    }
+
+    /// Resets AX200 IRQ state back to [`Ax200Lifecycle::Uninitialized`] on hardware reset.
+    pub fn on_reset(&mut self, ops: &impl NicIrqOps) {
+        self.inner.on_suspend(ops);
+        self.inner.on_resume(None, ops);
+        self.lifecycle = Ax200Lifecycle::Uninitialized;
     }
 }

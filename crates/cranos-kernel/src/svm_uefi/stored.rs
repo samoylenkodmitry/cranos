@@ -16,6 +16,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::clock_rate::Moment;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
@@ -73,8 +74,8 @@ pub(super) struct Stopped<'a> {
     pub picture: &'a [u64; BOCHS_FB_FRAMES],
     pub picture_gpa: u64,
     pub varstore: Vec<u8>,
-    pub now_ns: u64,
-    pub now_tsc: u64,
+    /// The time of the copy, for each clock of the guest.
+    pub now: Moment,
     pub agent: Option<LocalTcpServer>,
 }
 
@@ -182,7 +183,7 @@ pub(super) fn keep(
     source: WinSourceFingerprint,
     quiet: bool,
 ) -> Result<(), String> {
-    let Stopped { exec, processor, now_ns, now_tsc, .. } = guest;
+    let Stopped { exec, processor, now, .. } = guest;
     let vmcb = processor.vmcb;
     let kernel_devices = {
         let mut blob = BinWriter::new();
@@ -205,8 +206,8 @@ pub(super) fn keep(
     let manifest = WinSnapshotManifest {
         source,
         clock: WinClockAnchor {
-            guest_tsc: unsafe { crate::guest_clock::guest_tsc(vmcb, now_tsc) },
-            guest_elapsed_ns: exec.hyperv.elapsed_ns(now_ns),
+            guest_tsc: unsafe { crate::guest_clock::guest_tsc(vmcb, now.tsc) },
+            guest_elapsed_ns: exec.hyperv.elapsed_ns(now.ns),
             tsc_hz: unsafe { crate::guest_clock::guest_hz(vmcb) },
         },
         vcpu: WinVcpuState {
@@ -235,7 +236,7 @@ pub(super) fn keep(
             lapic_irr: processor.irr,
             halted: processor.hlt.is_halted(),
         },
-        lapic: processor.lapic.snapshot_state(now_tsc),
+        lapic: processor.lapic.snapshot_state(now.tsc),
         bochs_fb_gpa: guest.picture_gpa,
         fw_varstore: guest.varstore,
         pci_blob: exec.pci.encode_snapshot(),
@@ -245,10 +246,10 @@ pub(super) fn keep(
         e1000_blob: exec.e1000.encode_snapshot(),
         eth_bridge_blob: exec.eth_bridge.encode_snapshot(),
         ioapic_blob: exec.ioapic.encode_snapshot(),
-        hpet_blob: exec.hpet.encode_snapshot(now_ns),
-        acpi_pm_blob: exec.acpi_pm.encode_snapshot(now_ns),
+        hpet_blob: exec.hpet.encode_snapshot(now.ns),
+        acpi_pm_blob: exec.acpi_pm.encode_snapshot(now.ns),
         cmos_blob: exec.cmos.encode_snapshot(),
-        hyperv_blob: exec.hyperv.encode_snapshot(now_ns),
+        hyperv_blob: exec.hyperv.encode_snapshot(now.ns),
         ps2_blob: exec.legacy.ps2.encode_snapshot(),
         fw_cfg_blob: exec.fw_cfg.encode_snapshot(),
         legacy_misc_blob: kernel_devices,
@@ -338,10 +339,9 @@ impl StoredGuest {
         &self,
         exec: &mut UefiExecBox,
         processor: &mut Processor,
-        now_ns: u64,
-        now_tsc: u64,
+        now: Moment,
     ) -> Result<(), String> {
-        self.try_load_devices(exec, processor, now_ns, now_tsc)
+        self.try_load_devices(exec, processor, now)
             .map_err(|why| format!("the stored guest is damaged: {why}"))
     }
 
@@ -349,8 +349,7 @@ impl StoredGuest {
         &self,
         exec: &mut UefiExecBox,
         processor: &mut Processor,
-        now_ns: u64,
-        now_tsc: u64,
+        now: Moment,
     ) -> Result<(), &'static str> {
         let copy = &self.manifest;
         exec.pci = VirtualPciBus::decode_snapshot(&copy.pci_blob)?;
@@ -359,12 +358,12 @@ impl StoredGuest {
         exec.xhci = VirtualXhci::decode_snapshot(&copy.xhci_blob)?;
         exec.eth_bridge = GuestEthBridge::decode_snapshot(&copy.eth_bridge_blob)?;
         exec.ioapic = VirtualIoapic::decode_snapshot(&copy.ioapic_blob)?;
-        processor.lapic.restore_state(&copy.lapic, now_tsc);
-        exec.hpet = VirtualHpet::decode_snapshot(&copy.hpet_blob, now_ns)?;
-        exec.acpi_pm = AcpiPm::decode_snapshot(&copy.acpi_pm_blob, now_ns)?;
+        processor.lapic.restore_state(&copy.lapic, now.tsc);
+        exec.hpet = VirtualHpet::decode_snapshot(&copy.hpet_blob, now.ns)?;
+        exec.acpi_pm = AcpiPm::decode_snapshot(&copy.acpi_pm_blob, now.ns)?;
         exec.cmos = VirtualCmos::decode_snapshot(&copy.cmos_blob)?;
         // The guest keeps the rate of its counter, see `guest_clock`.
-        exec.hyperv = HyperVState::decode_snapshot(&copy.hyperv_blob, now_ns, copy.clock.tsc_hz)?;
+        exec.hyperv = HyperVState::decode_snapshot(&copy.hyperv_blob, now.ns, copy.clock.tsc_hz)?;
         exec.fw_cfg.apply_snapshot(&copy.fw_cfg_blob)?;
         let mut blob = BinReader::new(&copy.legacy_misc_blob);
         exec.legacy.load(&mut blob)?;
@@ -386,7 +385,7 @@ impl StoredGuest {
     ///
     /// # Safety
     /// The control block of `processor` is the one of a guest that has not run yet. Its control fields are set.
-    pub(super) unsafe fn load_processor(&self, processor: &mut Processor, now_tsc: u64) {
+    pub(super) unsafe fn load_processor(&self, processor: &mut Processor, now: Moment) {
         let vmcb = processor.vmcb;
         let cpu = &self.manifest.vcpu;
         let clock = &self.manifest.clock;
@@ -412,7 +411,7 @@ impl StoredGuest {
             // The loop takes the task priority from the control block before each entry.
             let priority = (self.manifest.lapic.tpr >> 4) & 0xF;
             wr_u32(vmcb, VMCB_INT_CTL, (rd_u32(vmcb, VMCB_INT_CTL) & !0xFF) | priority);
-            crate::guest_clock::resume(vmcb, clock.guest_tsc, clock.tsc_hz, now_tsc);
+            crate::guest_clock::resume(vmcb, clock.guest_tsc, clock.tsc_hz, now.tsc);
         }
         processor.xcr0 = cpu.xcr0;
         processor.tsc_aux = cpu.tsc_aux;

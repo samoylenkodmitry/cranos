@@ -1,6 +1,7 @@
 use cranos_runtime::clock_rate::{
     Check, Clock, First, ONE, Rate, Reading, guest_ratio, is_same, scale, text, timer_port,
 };
+use cranos_runtime::win_platform::HyperVState;
 
 const TRUE_HZ: u64 = 3_493_300_000;
 const MS: u64 = 1_000_000;
@@ -217,4 +218,43 @@ fn the_table_names_the_port_of_the_timer() {
     new[208] = 0;
     assert_eq!(timer_port(&new), None);
     assert_eq!(timer_port(&old[..40]), None);
+}
+
+/// Windows computes its time from the counter of the processor and a page. CranOS answers the same question from its own
+/// clock. The guest of this test is stored and starts again, also in another boot of CranOS.
+#[test]
+fn a_guest_from_a_copy_has_the_same_time_on_both_clocks() {
+    const HOUR: u64 = 3600 * 1_000_000_000;
+    for (next_tsc, next_hz) in [(TRUE_HZ * 100, TRUE_HZ), (TRUE_HZ, TRUE_HZ + 3_000_000)] {
+        // Work can lie between two readings of the counter.
+        let counter = |mut tsc: u64, work_us: u64| {
+            move || {
+                tsc += TRUE_HZ / 1_000_000 * work_us;
+                tsc
+            }
+        };
+        let clock = Clock { tsc: 1_000, ns: 0, hz: TRUE_HZ };
+        let first = HyperVState::new(0, TRUE_HZ);
+        // The counter of a new guest is the one of the processor.
+        let page = first.reference_tsc_page(clock.now(TRUE_HZ), TRUE_HZ);
+        let by_page = |guest_tsc: u64| {
+            let field = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
+            (((guest_tsc as u128 * field(8) as u128) >> 64) as u64).wrapping_add(field(16))
+        };
+
+        let end = clock.moment(counter(TRUE_HZ * 50, 1));
+        let (copy, saved_tsc) = (first.encode_snapshot(end.ns), end.tsc);
+
+        let clock = Clock { tsc: 0, ns: 0, hz: next_hz };
+        let start = clock.moment(counter(next_tsc, 400));
+        let guest = HyperVState::decode_snapshot(&copy, start.ns, TRUE_HZ).unwrap();
+        let ratio = guest_ratio(TRUE_HZ, next_hz);
+        for later in [0, 1_000_000, HOUR, 12 * HOUR] {
+            let tsc = start.tsc + (later as u128 * next_hz as u128 / 1_000_000_000) as u64;
+            let guest_tsc = saved_tsc + scale(tsc, ratio) - scale(start.tsc, ratio);
+            let difference = by_page(guest_tsc).abs_diff(guest.elapsed_ns(clock.now(tsc)) / 100);
+            // In steps of 100 ns. The scale of the processor has 32 bits after the point.
+            assert!(difference <= 10 + (later / 100 >> 31), "{later} ns after the start: {difference}");
+        }
+    }
 }

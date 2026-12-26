@@ -2,7 +2,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use cranos_runtime::clock_rate::{self, Check, Clock, First, Rate, Reading};
+use cranos_runtime::clock_rate::{self, Check, Clock, First, Moment, Rate, Reading};
 use cranos_runtime::session_end::Goal;
 
 use crate::kprintln;
@@ -693,6 +693,11 @@ pub fn clock_json() -> alloc::string::String {
 #[inline]
 pub fn now_nanos() -> u64 {
     clock().now(unsafe { _rdtsc() })
+}
+
+/// The TSC and its time from one reading.
+pub fn moment() -> Moment {
+    clock().moment(|| unsafe { _rdtsc() })
 }
 
 /// Re-anchors the monotonic TSC clock after ACPI S3 resume so `now_nanos()` stays monotonic

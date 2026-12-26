@@ -3329,8 +3329,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     picture: fb_frames,
                     picture_gpa: b.bochs_fb_gpa,
                     varstore: flash,
-                    now_ns,
-                    now_tsc,
+                    now: cpu::moment(),
                     agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                 };
                 own_core::on_desktop(|| {
@@ -3691,8 +3690,9 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                         HV_X64_MSR_REFERENCE_TSC => {
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
-                                let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now_tsc) };
-                                let page = exec.hyperv.reference_tsc_page(now_msr, guest_tsc);
+                                let now = cpu::moment();
+                                let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now.tsc) };
+                                let page = exec.hyperv.reference_tsc_page(now.ns, guest_tsc);
                                 write_guest(npt, guest_mem, vm_id, val & !0xFFF, &page);
                             }
                         }
@@ -5007,7 +5007,9 @@ impl Guest<'_> {
 
         // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
         //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
-        let boot_start_ns = cpu::now_nanos();
+        // The building of the devices takes a while, so it does not lie between two readings.
+        let start = cpu::moment();
+        let boot_start_ns = start.ns;
         let mut fw_cfg_init = FwCfg::new(&self.acpi_cfg);
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
         fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
@@ -5050,10 +5052,8 @@ impl Guest<'_> {
         if cfg.network == GuestNetwork::NoCard {
             exec.pci.remove_network_card();
         }
-        // One reading of the clocks for all devices and for the processor.
-        let boot_start_tsc = unsafe { _rdtsc() };
         if let Some(copy) = &copy {
-            copy.load_devices(&mut exec, &mut p, boot_start_ns, boot_start_tsc)?;
+            copy.load_devices(&mut exec, &mut p, start)?;
         }
         UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
         if !((&p.host_xs as *const XsaveState) as usize).is_multiple_of(64)
@@ -5180,7 +5180,7 @@ impl Guest<'_> {
         }
 
         if let Some(copy) = &copy {
-            unsafe { copy.load_processor(&mut p, boot_start_tsc) };
+            unsafe { copy.load_processor(&mut p, start) };
         }
         let boot = Boot {
             exec,

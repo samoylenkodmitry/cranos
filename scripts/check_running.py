@@ -45,6 +45,7 @@ ERRORS = re.compile(r"PANIC|CPU EXCEPTION|compute timeout|card lost|\[snap-abort
 # The unit, the direction of a better value, and by how much and by which part the middle value may get worse.
 LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 2, 0.15), "MiB": ("low", 64, 0.1)}
 PARTS = ("linux", "windows", "model")
+HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
 class LiveClient(SafeClient):
@@ -410,15 +411,26 @@ def windows_program(m, args):
         m.stop_windows()
 
 
+def ask(m, question, tokens):
+    """Ask the model. A pause for a hot graphics card says nothing about the version, so its numbers do not count."""
+    mark = m.steps.log_text()[-300:]
+    answer = m.d.client.ask(question, tokens)
+    answer["paused"] = bool(HOT_CARD.search(m.log_after(mark)))
+    if answer["paused"]:
+        m.steps.note(f"the model waited for a cooler graphics card, first word after {answer['first']:.3g} s")
+    return answer
+
+
 def model(m, args):
     d, steps = m.d, m.steps
     m.cool()
     steps.value("load of the model", m.load_model(args.model, args.backend), "s")
     for question in QUESTIONS:
         m.cool()
-        answer = d.client.ask(question, 160)
-        steps.value("first word of an answer", answer["first"], "s")
-        if answer["speed"]:
+        answer = ask(m, question, 160)
+        if not answer["paused"]:
+            steps.value("first word of an answer", answer["first"], "s")
+        if answer["speed"] and not answer["paused"]:
             steps.value("speed of an answer", answer["speed"], "tokens/s")
         assert answer["words"] >= 10, f"the answer has {answer['words']} words"
     d.client.ask(LONG_QUESTION, 400, seen=lambda count: count >= 10)
@@ -445,10 +457,14 @@ def model_first(m, args):
     try:
         wait_for("begin of the answer", lambda: state["count"] > 5 or state.get("error"), 60)
         m.pause()
+        mark = steps.log_text()[-300:]
         surface, _, seconds = m.start(args.card or args.linux)
         at = state["count"]
         steps.value(f"{m.kind} beside the model", seconds, "s")
         time.sleep(2)
+        if state["count"] == at and HOT_CARD.search(m.log_after(mark)):
+            steps.note("the model waited for a cooler graphics card")
+            wait_for("word of the model after the pause", lambda: state["count"] > at or "error" in state, 60)
         assert "error" not in state, state["error"]
         assert "answer" not in state, "the answer ended before the program was open"
         assert state["count"] > at, "the model stopped while the program was open"
@@ -466,9 +482,9 @@ def program_first(m, args):
     surface, host, _ = m.start(args.card or args.linux)
     m.pause()
     m.load_model(args.model, args.backend)
-    answer = m.d.client.ask(QUESTIONS[1], 160)
+    answer = ask(m, QUESTIONS[1], 160)
     assert answer["words"] >= 10, f"the answer has {answer['words']} words"
-    if answer["speed"]:
+    if answer["speed"] and not answer["paused"]:
         m.steps.value("speed beside an open program", answer["speed"], "tokens/s")
     m.smooth("longest pause, program first")
     m.shows_text(surface, host)

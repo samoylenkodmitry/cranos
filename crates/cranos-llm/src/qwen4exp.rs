@@ -2275,42 +2275,19 @@ impl<'a> Qwen4ExpModel<'a> {
             &mut state.router_logits[..ne],
             caps,
         );
-        let mut max_l = f32::NEG_INFINITY;
-        for &v in &state.router_logits[..ne] {
-            if v > max_l {
-                max_l = v;
-            }
-        }
-        let mut sum_p = 0.0f32;
-        for v in &mut state.router_logits[..ne] {
-            let e = f32_exp(*v - max_l);
-            *v = e;
-            sum_p += e;
-        }
-        let inv_p = if sum_p > 0.0 { 1.0 / sum_p } else { 0.0 };
-        for v in &mut state.router_logits[..ne] {
-            *v *= inv_p;
-        }
+        crate::math::softmax_in_place(&mut state.router_logits[..ne], caps);
 
         let mut top_idx = [0usize; 16];
-        let mut top_w = [f32::NEG_INFINITY; 16];
-        for e in 0..ne {
-            let p = state.router_logits[e];
-            // Keep top-k sorted descending (tie-break lower expert id).
-            if p > top_w[k - 1] {
-                let mut ins = k - 1;
-                while ins > 0 && p > top_w[ins - 1] {
-                    top_w[ins] = top_w[ins - 1];
-                    top_idx[ins] = top_idx[ins - 1];
-                    ins -= 1;
-                }
-                top_w[ins] = p;
-                top_idx[ins] = e;
-            }
-        }
+        let mut top_w = [0.0f32; 16];
+        let picked = crate::routecrack::select_top_k_indices(
+            &state.router_logits[..ne],
+            k,
+            &mut top_idx,
+            &mut top_w,
+        );
         let mut w_sum = 0.0f32;
-        for i in 0..k {
-            w_sum += top_w[i];
+        for &w in &top_w[..picked] {
+            w_sum += w;
         }
         // Matches llama.cpp build_moe_ffn F16 min-normal clamp (6.103515625e-5 = 2^-14).
         let inv_w = 1.0 / w_sum.max(f16_to_f32(0x0400));

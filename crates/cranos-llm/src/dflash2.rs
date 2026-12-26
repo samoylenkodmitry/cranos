@@ -10,8 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::gguf::{GgmlType, GgufFile};
-use crate::math::f32_exp;
-use crate::quant::dequantize_row;
+use crate::math::exp_sub_sum_in_place;
+use crate::quant::{SimdCaps, dequantize_row, dot_row_f32};
 
 #[derive(Clone, Copy)]
 pub struct DFlash2Mat<'a> {
@@ -71,15 +71,16 @@ pub struct DFlash2Model<'a> {
     pub selector_hidden: DFlash2Mat<'a>, // [rank, dim]
     pub selector_prev: DFlash2Mat<'a>,   // [vocab, rank] (stays in RAM!)
     pub selector_next: DFlash2Mat<'a>,   // [vocab, rank] (stays in RAM!)
+    caps: SimdCaps,
 }
 
 fn load_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<DFlash2Mat<'a>, String> {
     let (info, data) = gguf
         .tensor_bytes(name)
         .ok_or_else(|| format!("dflash2: missing tensor '{name}'"))?;
-    let cols = info.dims[0] as usize;
-    let rows = if info.dims.len() >= 2 && info.dims[1] > 0 {
-        info.dims[1] as usize
+    let cols = info.dims[0];
+    let rows = if info.n_dims >= 2 && info.dims[1] > 0 {
+        info.dims[1]
     } else {
         1
     };
@@ -98,6 +99,11 @@ fn load_f32<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<&'a [f32], String> {
     if info.ty != GgmlType::F32 {
         return Err(format!("dflash2: expected F32 for '{name}'"));
     }
+    if !(data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+        || !data.len().is_multiple_of(4)
+    {
+        return Err(format!("dflash2: misaligned F32 tensor '{name}'"));
+    }
     let count = data.len() / 4;
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr() as *const f32, count) })
 }
@@ -115,7 +121,9 @@ impl<'a> DFlash2Model<'a> {
         let n_kv_heads = gguf.get_u64("dflash.attention.head_count_kv").unwrap_or(2) as usize;
         let head_dim = gguf.get_u64("dflash.attention.key_length").unwrap_or(128) as usize;
         let rope_dim = gguf.get_u64("dflash.rope.dimension_count").unwrap_or(128) as usize;
-        let rope_base = gguf.get_f32("dflash.rope.freq_base").unwrap_or(10_000_000.0);
+        let rope_base = gguf
+            .get_f32("dflash.rope.freq_base")
+            .unwrap_or(10_000_000.0);
         let rms_eps = gguf
             .get_f32("dflash.attention.layer_norm_rms_epsilon")
             .unwrap_or(1e-6);
@@ -128,7 +136,9 @@ impl<'a> DFlash2Model<'a> {
             .get_u64("dflash.attention.sliding_window")
             .unwrap_or(2048) as usize;
         let causal = gguf.get_bool("dflash.attention.causal").unwrap_or(true);
-        let mask_token_id = gguf.get_u64("tokenizer.ggml.mask_token_id").unwrap_or(248077) as u32;
+        let mask_token_id = gguf
+            .get_u64("tokenizer.ggml.mask_token_id")
+            .unwrap_or(248077) as u32;
 
         let target_layers: Vec<usize> = gguf
             .get_u64_array("dflash.target_layers")
@@ -197,6 +207,7 @@ impl<'a> DFlash2Model<'a> {
             selector_hidden,
             selector_prev,
             selector_next,
+            caps: SimdCaps::detect(),
         })
     }
 
@@ -204,6 +215,7 @@ impl<'a> DFlash2Model<'a> {
     /// `cand_ids` / `cand_unary`: `[n_draft * top_k]` for positions `1..=n_draft`.
     /// `gates`: `[n_draft * rank]` (`selector_hidden @ h[1..=n_draft]`).
     /// Stops early whenever `softmax(scores)[best] < p_min` (`p_min == 0.0` disables truncation).
+    #[allow(clippy::too_many_arguments)]
     pub fn select_greedy_draft(
         &self,
         anchor_token: u32,
@@ -217,26 +229,45 @@ impl<'a> DFlash2Model<'a> {
         out_tokens.clear();
         let rank = self.config.selector_rank;
         let top_k = self.config.selector_top_k;
-        if rank > 512 || top_k > 32 {
+        if n_draft == 0 || rank == 0 || rank > 512 || top_k == 0 || top_k > 32 {
+            return;
+        }
+        let Some(need_cands) = n_draft.checked_mul(top_k) else {
+            return;
+        };
+        let Some(need_gates) = n_draft.checked_mul(rank) else {
+            return;
+        };
+        if cand_ids.len() < need_cands || cand_unary.len() < need_cands || gates.len() < need_gates
+        {
             return;
         }
         let prev_rb = self.selector_prev.ty.row_bytes(rank);
         let next_rb = self.selector_next.ty.row_bytes(rank);
-        let mut prev_buf = [0.0f32; 512];
+        let prev_ty = self.selector_prev.ty;
+        let next_ty = self.selector_next.ty;
+        let prev_data = self.selector_prev.data;
+        let next_data = self.selector_next.data;
+        let caps = self.caps;
+
         let mut cond_buf = [0.0f32; 512];
-        let mut next_buf = [0.0f32; 512];
         let mut scores = [0.0f32; 32];
 
         let mut prev_tok = anchor_token as usize;
         for p in 0..n_draft {
-            if prev_tok >= self.config.vocab_size {
+            let Some(prev_end) = prev_tok.checked_add(1).and_then(|v| v.checked_mul(prev_rb))
+            else {
+                break;
+            };
+            if prev_tok >= self.config.vocab_size || prev_end > prev_data.len() {
                 break;
             }
-            let pr = &self.selector_prev.data[prev_tok * prev_rb..(prev_tok + 1) * prev_rb];
-            dequantize_row(self.selector_prev.ty, pr, &mut prev_buf[..rank]);
+            let pr = &prev_data[prev_tok * prev_rb..prev_end];
+            let cond = &mut cond_buf[..rank];
+            dequantize_row(prev_ty, pr, cond);
             let g = &gates[p * rank..(p + 1) * rank];
-            for r in 0..rank {
-                cond_buf[r] = prev_buf[r] * g[r];
+            for (dst, &gv) in cond.iter_mut().zip(g) {
+                *dst *= gv;
             }
 
             let c_ids = &cand_ids[p * top_k..(p + 1) * top_k];
@@ -245,14 +276,19 @@ impl<'a> DFlash2Model<'a> {
             let mut best_s = f32::NEG_INFINITY;
             for k in 0..top_k {
                 let cid = c_ids[k] as usize;
-                let mut dot = 0.0f32;
-                if cid < self.config.vocab_size {
-                    let nr = &self.selector_next.data[cid * next_rb..(cid + 1) * next_rb];
-                    dequantize_row(self.selector_next.ty, nr, &mut next_buf[..rank]);
-                    for r in 0..rank {
-                        dot += cond_buf[r] * next_buf[r];
+                let dot = if cid < self.config.vocab_size {
+                    match cid
+                        .checked_mul(next_rb)
+                        .and_then(|off| off.checked_add(next_rb).map(|end| (off, end)))
+                    {
+                        Some((off, end)) if end <= next_data.len() => {
+                            dot_row_f32(next_ty, &next_data[off..end], cond, caps)
+                        }
+                        _ => 0.0,
                     }
-                }
+                } else {
+                    0.0
+                };
                 let s = c_uni[k] + dot;
                 scores[k] = s;
                 if s > best_s {
@@ -261,11 +297,8 @@ impl<'a> DFlash2Model<'a> {
                 }
             }
             if p_min > 0.0 {
-                let mut sum_e = 0.0f32;
-                for k in 0..top_k {
-                    sum_e += f32_exp(scores[k] - best_s);
-                }
-                if 1.0 / sum_e < p_min {
+                let sum_e = exp_sub_sum_in_place(&mut scores[..top_k], best_s, caps);
+                if sum_e <= 0.0 || 1.0 / sum_e < p_min {
                     break;
                 }
             }

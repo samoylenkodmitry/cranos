@@ -297,6 +297,7 @@ pub mod win_snapshot;
 pub mod windows_disk;
 pub mod worker;
 pub mod write_queue;
+pub mod xapian_hwid_hotpath;
 pub mod xhci_init;
 pub mod xhci_quirks;
 pub mod zim_core;

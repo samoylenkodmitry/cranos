@@ -3,8 +3,8 @@
 //! PRF-384 (PTK expansion), AES-128 block cipher, RFC 3394 AES-128 Key Wrap/Unwrap,
 //! and AES-128-CCMP (RFC 3610 / IEEE 802.11i).
 
-use alloc::vec;
 use alloc::vec::Vec;
+use core::hint::black_box;
 
 /// Constant-time equality comparison for cryptographic MACs and integrity checks.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -15,7 +15,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    black_box(diff) == 0
 }
 
 // ============================================================================
@@ -118,18 +118,55 @@ impl Sha1 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
+        for &wi in &w[..20] {
+            let f = (b & c) | ((!b) & d);
             let temp = a
                 .rotate_left(5)
                 .wrapping_add(f)
                 .wrapping_add(e)
-                .wrapping_add(k)
+                .wrapping_add(0x5A82_7999)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[20..40] {
+            let f = b ^ c ^ d;
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0x6ED9_EBA1)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[40..60] {
+            let f = (b & c) | (b & d) | (c & d);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0x8F1B_BCDC)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[60..80] {
+            let f = b ^ c ^ d;
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0xCA62_C1D6)
                 .wrapping_add(wi);
             e = d;
             d = c;
@@ -195,25 +232,43 @@ pub fn pbkdf2_hmac_sha1_psk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
     ipad_ctx.update(&ipad);
     let mut opad_ctx = Sha1::new();
     opad_ctx.update(&opad);
+    let ipad_state = ipad_ctx.state;
+    let opad_state = opad_ctx.state;
 
-    let hmac_fast = |msg: &[u8]| -> [u8; 20] {
-        let mut inner = ipad_ctx.clone();
-        inner.update(msg);
-        let h = inner.finalize();
-        let mut outer = opad_ctx.clone();
-        outer.update(&h);
-        outer.finalize()
+    // Pre-padded single-block 64B workspace for exact 20-byte HMAC inputs (total_len = 84B = 672b).
+    let mut block20 = [0u8; 64];
+    block20[20] = 0x80;
+    block20[62..64].copy_from_slice(&672u16.to_be_bytes());
+
+    let mut stack_salt = [0u8; 64];
+    let mut heap_salt = if ssid.len() > 60 {
+        let mut v = Vec::with_capacity(ssid.len() + 4);
+        v.extend_from_slice(ssid);
+        v.extend_from_slice(&[0u8; 4]);
+        Some(v)
+    } else {
+        stack_salt[..ssid.len()].copy_from_slice(ssid);
+        None
     };
 
     let mut psk = [0u8; 32];
     for block_idx in 1u32..=2 {
-        let mut salt_blk = Vec::with_capacity(ssid.len() + 4);
-        salt_blk.extend_from_slice(ssid);
-        salt_blk.extend_from_slice(&block_idx.to_be_bytes());
-        let mut u = hmac_fast(&salt_blk);
+        let salt_msg: &[u8] = if let Some(ref mut v) = heap_salt {
+            v[ssid.len()..].copy_from_slice(&block_idx.to_be_bytes());
+            v.as_slice()
+        } else {
+            stack_salt[ssid.len()..ssid.len() + 4].copy_from_slice(&block_idx.to_be_bytes());
+            &stack_salt[..ssid.len() + 4]
+        };
+        let mut inner = ipad_ctx.clone();
+        inner.update(salt_msg);
+        let h0 = inner.finalize();
+        let mut outer = opad_ctx.clone();
+        outer.update(&h0);
+        let mut u = outer.finalize();
         let mut acc = u;
         for _ in 1..4096 {
-            u = hmac_fast(&u);
+            u = hmac_sha1_20(ipad_state, opad_state, &u, &mut block20);
             for j in 0..20 {
                 acc[j] ^= u[j];
             }
@@ -225,6 +280,30 @@ pub fn pbkdf2_hmac_sha1_psk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
         }
     }
     psk
+}
+
+#[inline]
+fn hmac_sha1_20(
+    ipad_state: [u32; 5],
+    opad_state: [u32; 5],
+    msg: &[u8; 20],
+    block: &mut [u8; 64],
+) -> [u8; 20] {
+    let mut inner_st = ipad_state;
+    block[..20].copy_from_slice(msg);
+    Sha1::compress(&mut inner_st, block);
+
+    let mut outer_st = opad_state;
+    for (i, w) in inner_st.iter().enumerate() {
+        block[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    Sha1::compress(&mut outer_st, block);
+
+    let mut out = [0u8; 20];
+    for (i, w) in outer_st.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
 }
 
 /// Pairwise Transient Key (48 bytes for CCMP-128): KCK (16) || KEK (16) || TK (16).
@@ -328,20 +407,7 @@ const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x
 
 #[inline]
 fn xtime(a: u8) -> u8 {
-    (a << 1) ^ if (a & 0x80) != 0 { 0x1b } else { 0 }
-}
-
-#[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if (b & 1) != 0 {
-            p ^= a;
-        }
-        a = xtime(a);
-        b >>= 1;
-    }
-    p
+    (a << 1) ^ ((a >> 7).wrapping_neg() & 0x1b)
 }
 
 #[derive(Clone)]
@@ -444,10 +510,31 @@ impl Aes128 {
                 for c in 0..4 {
                     let i = c * 4;
                     let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-                    s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-                    s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-                    s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-                    s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+                    let (x0_2, x1_2, x2_2, x3_2) = (xtime(a0), xtime(a1), xtime(a2), xtime(a3));
+                    let (x0_4, x1_4, x2_4, x3_4) =
+                        (xtime(x0_2), xtime(x1_2), xtime(x2_2), xtime(x3_2));
+                    let (x0_8, x1_8, x2_8, x3_8) =
+                        (xtime(x0_4), xtime(x1_4), xtime(x2_4), xtime(x3_4));
+                    let x0_9 = x0_8 ^ a0;
+                    let x1_9 = x1_8 ^ a1;
+                    let x2_9 = x2_8 ^ a2;
+                    let x3_9 = x3_8 ^ a3;
+                    let x0_11 = x0_9 ^ x0_2;
+                    let x1_11 = x1_9 ^ x1_2;
+                    let x2_11 = x2_9 ^ x2_2;
+                    let x3_11 = x3_9 ^ x3_2;
+                    let x0_13 = x0_9 ^ x0_4;
+                    let x1_13 = x1_9 ^ x1_4;
+                    let x2_13 = x2_9 ^ x2_4;
+                    let x3_13 = x3_9 ^ x3_4;
+                    let x0_14 = x0_8 ^ x0_4 ^ x0_2;
+                    let x1_14 = x1_8 ^ x1_4 ^ x1_2;
+                    let x2_14 = x2_8 ^ x2_4 ^ x2_2;
+                    let x3_14 = x3_8 ^ x3_4 ^ x3_2;
+                    s[i] = x0_14 ^ x1_11 ^ x2_13 ^ x3_9;
+                    s[i + 1] = x0_9 ^ x1_14 ^ x2_11 ^ x3_13;
+                    s[i + 2] = x0_13 ^ x1_9 ^ x2_14 ^ x3_11;
+                    s[i + 3] = x0_11 ^ x1_13 ^ x2_9 ^ x3_14;
                 }
             }
         }
@@ -457,44 +544,61 @@ impl Aes128 {
 
 const KEY_WRAP_IV: [u8; 8] = [0xA6; 8];
 
-/// RFC 3394 AES-128 Key Wrap (plaintext length must be a multiple of 8 bytes and >= 16 bytes).
-pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// RFC 3394 AES-128 Key Wrap writing directly into caller-owned `out` with zero heap
+/// allocations once `out` has capacity `>= 8 + plaintext.len()`.
+pub fn aes_key_wrap_into(
+    kek: &[u8; 16],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     if plaintext.len() < 16 || !plaintext.len().is_multiple_of(8) {
         return Err("invalid AES-KW plaintext length");
     }
     let n = plaintext.len() / 8;
     let aes = Aes128::new(kek);
-    let mut a = KEY_WRAP_IV;
-    let mut r = vec![[0u8; 8]; n];
-    for (dst, src) in r.iter_mut().zip(plaintext.as_chunks::<8>().0) {
-        *dst = *src;
-    }
+    out.clear();
+    out.reserve(8 + plaintext.len());
+    out.extend_from_slice(&KEY_WRAP_IV);
+    out.extend_from_slice(plaintext);
+
+    let (a_slice, r_bytes) = out.split_at_mut(8);
+    let mut a = [0u8; 8];
+    a.copy_from_slice(a_slice);
+
     for j in 0..6u64 {
-        for (i, ri) in r.iter_mut().enumerate() {
+        for i in 0..n {
+            let ri = &mut r_bytes[i * 8..(i + 1) * 8];
             let mut block = [0u8; 16];
             block[..8].copy_from_slice(&a);
             block[8..16].copy_from_slice(ri);
             let b = aes.encrypt_block(&block);
             let t = (n as u64) * j + (i as u64) + 1;
-            let mut msb = [0u8; 8];
-            msb.copy_from_slice(&b[..8]);
             let t_bytes = t.to_be_bytes();
             for k in 0..8 {
-                a[k] = msb[k] ^ t_bytes[k];
+                a[k] = b[k] ^ t_bytes[k];
             }
             ri.copy_from_slice(&b[8..16]);
         }
     }
+    out[..8].copy_from_slice(&a);
+    Ok(())
+}
+
+/// RFC 3394 AES-128 Key Wrap (plaintext length must be a multiple of 8 bytes and >= 16 bytes).
+pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::with_capacity(8 + plaintext.len());
-    out.extend_from_slice(&a);
-    for blk in r {
-        out.extend_from_slice(&blk);
-    }
+    aes_key_wrap_into(kek, plaintext, &mut out)?;
     Ok(out)
 }
 
-/// RFC 3394 AES-128 Key Unwrap verifying the standard `0xA6A6...A6` integrity register.
-pub fn aes_key_unwrap(kek: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// RFC 3394 AES-128 Key Unwrap verifying the standard `0xA6A6...A6` integrity register directly
+/// into caller-owned `out` with zero heap allocations once `out` has capacity `>= ciphertext.len() - 8`.
+/// Clears `out` fail-closed if verification fails.
+pub fn aes_key_unwrap_into(
+    kek: &[u8; 16],
+    ciphertext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     if ciphertext.len() < 24 || !ciphertext.len().is_multiple_of(8) {
         return Err("invalid AES-KW ciphertext length");
     }
@@ -502,10 +606,10 @@ pub fn aes_key_unwrap(kek: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, &'st
     let aes = Aes128::new(kek);
     let mut a = [0u8; 8];
     a.copy_from_slice(&ciphertext[..8]);
-    let mut r = vec![[0u8; 8]; n];
-    for i in 0..n {
-        r[i].copy_from_slice(&ciphertext[(i + 1) * 8..(i + 2) * 8]);
-    }
+    out.clear();
+    out.reserve(n * 8);
+    out.extend_from_slice(&ciphertext[8..]);
+
     for j in (0..6u64).rev() {
         for i in (0..n).rev() {
             let t = (n as u64) * j + (i as u64) + 1;
@@ -514,20 +618,75 @@ pub fn aes_key_unwrap(kek: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, &'st
             for k in 0..8 {
                 block[k] = a[k] ^ t_bytes[k];
             }
-            block[8..16].copy_from_slice(&r[i]);
+            let ri = &mut out[i * 8..(i + 1) * 8];
+            block[8..16].copy_from_slice(ri);
             let b = aes.decrypt_block(&block);
             a.copy_from_slice(&b[..8]);
-            r[i].copy_from_slice(&b[8..16]);
+            ri.copy_from_slice(&b[8..16]);
         }
     }
     if !ct_eq(&a, &KEY_WRAP_IV) {
+        out.fill(0);
+        out.clear();
         return Err("AES-KW integrity check failed");
     }
-    let mut out = Vec::with_capacity(n * 8);
-    for blk in r {
-        out.extend_from_slice(&blk);
-    }
+    Ok(())
+}
+
+/// RFC 3394 AES-128 Key Unwrap verifying the standard `0xA6A6...A6` integrity register.
+pub fn aes_key_unwrap(kek: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(ciphertext.len().saturating_sub(8));
+    aes_key_unwrap_into(kek, ciphertext, &mut out)?;
     Ok(out)
+}
+
+/// IEEE 802.11i AES-128-CCMP encryption directly into caller-owned `out` with zero heap
+/// allocations once `out` has capacity `>= plaintext.len() + 8`.
+pub fn ccmp_encrypt_into(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if plaintext.len() > u16::MAX as usize || aad.len() > 0xFEFF {
+        return Err("CCMP payload or AAD too large");
+    }
+    let aes = Aes128::new(key);
+    let tag = ccm_cbc_mac(&aes, nonce, aad, plaintext);
+
+    out.clear();
+    out.resize(plaintext.len() + 8, 0);
+    let mut ctr = [0u8; 16];
+    ctr[0] = 0x01; // L' = L - 1 = 1
+    ctr[1..14].copy_from_slice(nonce);
+
+    // S_0 masks the authentication tag
+    let s0 = aes.encrypt_block(&ctr);
+
+    let (msg_dst, mic_dst) = out.split_at_mut(plaintext.len());
+    let mut block_idx = 1u16;
+    let (p_chunks, p_rem) = plaintext.as_chunks::<16>();
+    let (d_chunks, d_rem) = msg_dst.as_chunks_mut::<16>();
+    for (src, dst) in p_chunks.iter().zip(d_chunks.iter_mut()) {
+        ctr[14..16].copy_from_slice(&block_idx.to_be_bytes());
+        let stream = aes.encrypt_block(&ctr);
+        for i in 0..16 {
+            dst[i] = src[i] ^ stream[i];
+        }
+        block_idx = block_idx.wrapping_add(1);
+    }
+    if !p_rem.is_empty() {
+        ctr[14..16].copy_from_slice(&block_idx.to_be_bytes());
+        let stream = aes.encrypt_block(&ctr);
+        for i in 0..p_rem.len() {
+            d_rem[i] = p_rem[i] ^ stream[i];
+        }
+    }
+    for i in 0..8 {
+        mic_dst[i] = tag[i] ^ s0[i];
+    }
+    Ok(())
 }
 
 /// IEEE 802.11i AES-128-CCMP (RFC 3610 CCM with M=8 byte MIC and L=2 length field, 13-byte nonce).
@@ -537,44 +696,20 @@ pub fn ccmp_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    if plaintext.len() > u16::MAX as usize || aad.len() > 0xFEFF {
-        return Err("CCMP payload or AAD too large");
-    }
-    let aes = Aes128::new(key);
-    let tag = ccm_cbc_mac(&aes, nonce, aad, plaintext);
-
     let mut out = Vec::with_capacity(plaintext.len() + 8);
-    let mut ctr = [0u8; 16];
-    ctr[0] = 0x01; // L' = L - 1 = 1
-    ctr[1..14].copy_from_slice(nonce);
-
-    // S_0 masks the authentication tag
-    ctr[14] = 0;
-    ctr[15] = 0;
-    let s0 = aes.encrypt_block(&ctr);
-
-    let mut block_idx = 1u16;
-    for chunk in plaintext.chunks(16) {
-        ctr[14..16].copy_from_slice(&block_idx.to_be_bytes());
-        let stream = aes.encrypt_block(&ctr);
-        for (i, &p) in chunk.iter().enumerate() {
-            out.push(p ^ stream[i]);
-        }
-        block_idx = block_idx.wrapping_add(1);
-    }
-    for i in 0..8 {
-        out.push(tag[i] ^ s0[i]);
-    }
+    ccmp_encrypt_into(key, nonce, aad, plaintext, &mut out)?;
     Ok(out)
 }
 
-/// IEEE 802.11i AES-128-CCMP decryption verifying the 8-byte MIC in constant time.
-pub fn ccmp_decrypt(
+/// IEEE 802.11i AES-128-CCMP decryption into caller-owned `out` verifying the 8-byte MIC in
+/// constant time with zero heap allocations once `out` is sized. Zeroes and clears `out` on error.
+pub fn ccmp_decrypt_into(
     key: &[u8; 16],
     nonce: &[u8; 13],
     aad: &[u8],
     ciphertext_and_mic: &[u8],
-) -> Result<Vec<u8>, &'static str> {
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     if ciphertext_and_mic.len() < 8 || aad.len() > 0xFEFF {
         return Err("CCMP ciphertext too short or AAD too large");
     }
@@ -591,25 +726,49 @@ pub fn ccmp_decrypt(
     ctr[1..14].copy_from_slice(nonce);
     let s0 = aes.encrypt_block(&ctr);
 
-    let mut plaintext = Vec::with_capacity(msg_len);
+    out.clear();
+    out.resize(msg_len, 0);
     let mut block_idx = 1u16;
-    for chunk in ciphertext.chunks(16) {
+    let (c_chunks, c_rem) = ciphertext.as_chunks::<16>();
+    let (d_chunks, d_rem) = out.as_chunks_mut::<16>();
+    for (src, dst) in c_chunks.iter().zip(d_chunks.iter_mut()) {
         ctr[14..16].copy_from_slice(&block_idx.to_be_bytes());
         let stream = aes.encrypt_block(&ctr);
-        for (i, &c) in chunk.iter().enumerate() {
-            plaintext.push(c ^ stream[i]);
+        for i in 0..16 {
+            dst[i] = src[i] ^ stream[i];
         }
         block_idx = block_idx.wrapping_add(1);
     }
+    if !c_rem.is_empty() {
+        ctr[14..16].copy_from_slice(&block_idx.to_be_bytes());
+        let stream = aes.encrypt_block(&ctr);
+        for i in 0..c_rem.len() {
+            d_rem[i] = c_rem[i] ^ stream[i];
+        }
+    }
 
-    let expected_tag = ccm_cbc_mac(&aes, nonce, aad, &plaintext);
+    let expected_tag = ccm_cbc_mac(&aes, nonce, aad, out);
     let mut expected_mic = [0u8; 8];
     for i in 0..8 {
         expected_mic[i] = expected_tag[i] ^ s0[i];
     }
     if !ct_eq(rx_mic, &expected_mic) {
+        out.fill(0);
+        out.clear();
         return Err("CCMP MIC verification failed");
     }
+    Ok(())
+}
+
+/// IEEE 802.11i AES-128-CCMP decryption verifying the 8-byte MIC in constant time.
+pub fn ccmp_decrypt(
+    key: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    ciphertext_and_mic: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let mut plaintext = Vec::with_capacity(ciphertext_and_mic.len().saturating_sub(8));
+    ccmp_decrypt_into(key, nonce, aad, ciphertext_and_mic, &mut plaintext)?;
     Ok(plaintext)
 }
 
@@ -623,23 +782,43 @@ fn ccm_cbc_mac(aes: &Aes128, nonce: &[u8; 13], aad: &[u8], plaintext: &[u8]) -> 
     let mut x = aes.encrypt_block(&b0);
 
     if has_aad {
-        let mut aad_buf = Vec::with_capacity(2 + aad.len() + 16);
-        aad_buf.extend_from_slice(&(aad.len() as u16).to_be_bytes());
-        aad_buf.extend_from_slice(aad);
-        while !aad_buf.len().is_multiple_of(16) {
-            aad_buf.push(0);
+        // Stream 2-byte AAD length prefix + AAD directly in 16-byte stack blocks (0 allocs).
+        let mut blk = [0u8; 16];
+        let len_be = (aad.len() as u16).to_be_bytes();
+        blk[0] = len_be[0];
+        blk[1] = len_be[1];
+        let first_take = aad.len().min(14);
+        blk[2..2 + first_take].copy_from_slice(&aad[..first_take]);
+        for i in 0..16 {
+            x[i] ^= blk[i];
         }
-        for blk in aad_buf.as_chunks::<16>().0 {
+        x = aes.encrypt_block(&x);
+
+        let (aad_chunks, aad_rem) = aad[first_take..].as_chunks::<16>();
+        for c in aad_chunks {
             for i in 0..16 {
-                x[i] ^= blk[i];
+                x[i] ^= c[i];
+            }
+            x = aes.encrypt_block(&x);
+        }
+        if !aad_rem.is_empty() {
+            for i in 0..aad_rem.len() {
+                x[i] ^= aad_rem[i];
             }
             x = aes.encrypt_block(&x);
         }
     }
 
-    for chunk in plaintext.chunks(16) {
-        for (i, &p) in chunk.iter().enumerate() {
-            x[i] ^= p;
+    let (p_chunks, p_rem) = plaintext.as_chunks::<16>();
+    for c in p_chunks {
+        for i in 0..16 {
+            x[i] ^= c[i];
+        }
+        x = aes.encrypt_block(&x);
+    }
+    if !p_rem.is_empty() {
+        for i in 0..p_rem.len() {
+            x[i] ^= p_rem[i];
         }
         x = aes.encrypt_block(&x);
     }

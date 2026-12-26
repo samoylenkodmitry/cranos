@@ -162,8 +162,15 @@ impl RingBytes {
 
     fn clear_zero(&mut self) {
         self.buf.fill(0);
-        self.buf.clear();
-        self.buf.shrink_to_fit();
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn reset_with_capacity(&mut self, cap: usize) {
+        if self.buf.len() != cap {
+            self.buf.resize(cap, 0);
+        }
+        self.buf.fill(0);
         self.head = 0;
         self.len = 0;
     }
@@ -206,10 +213,10 @@ impl LeaseSlot {
     }
 
     fn clear(&mut self) {
-        if let Some(mut rx) = self.rx.take() {
+        if let Some(rx) = &mut self.rx {
             rx.clear_zero();
         }
-        if let Some(mut tx) = self.tx.take() {
+        if let Some(tx) = &mut self.tx {
             tx.clear_zero();
         }
         self.active = false;
@@ -238,6 +245,7 @@ impl LeaseSlot {
 #[derive(Clone, Debug)]
 pub struct SerialLeasePool {
     slots: Vec<LeaseSlot>,
+    active_mask: u16,
     next_gen: u32,
     total_opened: u64,
     total_released: u64,
@@ -255,6 +263,7 @@ impl SerialLeasePool {
         }
         Ok(Self {
             slots: vec![LeaseSlot::empty(); max_slots],
+            active_mask: 0,
             next_gen: 1,
             total_opened: 0,
             total_released: 0,
@@ -264,15 +273,18 @@ impl SerialLeasePool {
     }
 
     pub fn active_leases(&self) -> usize {
-        self.slots.iter().filter(|s| s.active).count()
+        self.active_mask.count_ones() as usize
     }
 
     pub fn active_buffer_bytes(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.active)
-            .map(LeaseSlot::buffer_bytes)
-            .sum()
+        let mut sum = 0usize;
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            sum += self.slots[idx].buffer_bytes();
+            mask &= mask - 1;
+        }
+        sum
     }
 
     pub const fn capacity(&self) -> usize {
@@ -314,21 +326,36 @@ impl SerialLeasePool {
                 "ring capacity out of 256..=16384 bounds",
             ));
         }
-        let Some((idx, slot)) = self.slots.iter_mut().enumerate().find(|(_, s)| !s.active) else {
+        let valid_mask = if self.slots.len() >= SERIAL_MAX_LEASE_SLOTS {
+            u16::MAX
+        } else {
+            (1u16 << self.slots.len()) - 1
+        };
+        let free_mask = (!self.active_mask) & valid_mask;
+        if free_mask == 0 {
             self.exhaustion_rejections = self.exhaustion_rejections.saturating_add(1);
             return Err(SerialError::LeasePoolExhausted);
-        };
+        }
+        let idx = free_mask.trailing_zeros() as usize;
+        let slot = &mut self.slots[idx];
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         slot.generation = generation;
         slot.active = true;
+        self.active_mask |= 1u16 << idx;
         slot.owner_driver_id = driver_id;
         slot.owner_client_id = client_id;
         slot.instance_id = instance_id;
         slot.data_interface = data_interface;
         slot.line_coding = line_coding;
-        slot.rx = Some(RingBytes::with_fixed_capacity(ring_capacity));
-        slot.tx = Some(RingBytes::with_fixed_capacity(ring_capacity));
+        match &mut slot.rx {
+            Some(rx) => rx.reset_with_capacity(ring_capacity),
+            slot_rx => *slot_rx = Some(RingBytes::with_fixed_capacity(ring_capacity)),
+        }
+        match &mut slot.tx {
+            Some(tx) => tx.reset_with_capacity(ring_capacity),
+            slot_tx => *slot_tx = Some(RingBytes::with_fixed_capacity(ring_capacity)),
+        }
         slot.tx_bytes = 0;
         slot.rx_bytes = 0;
         slot.tx_backpressure = 0;
@@ -551,10 +578,12 @@ impl SerialLeasePool {
         Ok(())
     }
 
-    /// Explicitly releases a client-owned serial lease and zeroes/frees both ring buffers.
+    /// Explicitly releases a client-owned serial lease and zeroes both ring buffers in place
+    /// so subsequent reopen cycles reuse ring capacity without reallocating.
     pub fn release(&mut self, id: SerialLeaseId, client_id: u64) -> Result<(), SerialError> {
         let slot = self.slot_for_client_mut(id, client_id)?;
         slot.clear();
+        self.active_mask &= !(1u16 << id.slot());
         self.total_released = self.total_released.saturating_add(1);
         Ok(())
     }
@@ -581,9 +610,14 @@ impl SerialLeasePool {
 
     fn revoke_where(&mut self, predicate: impl Fn(&LeaseSlot) -> bool) -> usize {
         let mut count = 0usize;
-        for slot in &mut self.slots {
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = &mut self.slots[idx];
             if slot.active && predicate(slot) {
                 slot.clear();
+                self.active_mask &= !(1u16 << idx);
                 self.total_revoked = self.total_revoked.saturating_add(1);
                 count += 1;
             }

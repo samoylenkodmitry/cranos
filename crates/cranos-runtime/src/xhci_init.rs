@@ -134,7 +134,78 @@ struct PortEntry {
     stage: PortStage,
 }
 
+const INLINE_XHCI_PORTS: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct PortList {
+    inline: [PortEntry; INLINE_XHCI_PORTS],
+    inline_len: u8,
+    extra: Vec<PortEntry>,
+}
+
+impl PortList {
+    const fn new() -> Self {
+        Self {
+            inline: [PortEntry {
+                port: 0,
+                stage: PortStage::Done,
+            }; INLINE_XHCI_PORTS],
+            inline_len: 0,
+            extra: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.extra.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.extra.is_empty()
+    }
+
+    fn push(&mut self, entry: PortEntry) {
+        let idx = usize::from(self.inline_len);
+        if idx < INLINE_XHCI_PORTS {
+            self.inline[idx] = entry;
+            self.inline_len += 1;
+        } else {
+            self.extra.push(entry);
+        }
+    }
+
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut PortEntry)) {
+        for entry in &mut self.inline[..usize::from(self.inline_len)] {
+            f(entry);
+        }
+        for entry in &mut self.extra {
+            f(entry);
+        }
+    }
+
+    fn find_map_mut<R>(&mut self, mut f: impl FnMut(&mut PortEntry) -> Option<R>) -> Option<R> {
+        for entry in &mut self.inline[..usize::from(self.inline_len)] {
+            if let Some(res) = f(entry) {
+                return Some(res);
+            }
+        }
+        for entry in &mut self.extra {
+            if let Some(res) = f(entry) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn all_done(&self) -> bool {
+        self.inline[..usize::from(self.inline_len)]
+            .iter()
+            .all(|p| p.stage == PortStage::Done)
+            && self.extra.iter().all(|p| p.stage == PortStage::Done)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControllerStage {
     Unstarted,
     BiosHandoff { deadline_ns: u64 },
@@ -142,7 +213,7 @@ enum ControllerStage {
     Resetting { deadline_ns: u64 },
     Starting { deadline_ns: u64 },
     Settling { until_ns: u64, max_port: u8 },
-    ProbingPorts { ports: Vec<PortEntry> },
+    ProbingPorts,
     Ready,
     Failed,
 }
@@ -164,6 +235,7 @@ pub enum StepOutcome {
 /// Parallel non-blocking boot-time xHCI initialization scheduler.
 pub struct ParallelXhciInit {
     stages: Vec<ControllerStage>,
+    port_lists: Vec<PortList>,
 }
 
 impl ParallelXhciInit {
@@ -171,16 +243,26 @@ impl ParallelXhciInit {
     #[must_use]
     pub fn new(controller_count: usize) -> Self {
         let mut stages = Vec::with_capacity(controller_count);
+        let mut port_lists = Vec::with_capacity(controller_count);
         for _ in 0..controller_count {
             stages.push(ControllerStage::Unstarted);
+            port_lists.push(PortList::new());
         }
-        Self { stages }
+        Self { stages, port_lists }
     }
 
     /// Returns the number of tracked controllers.
     #[must_use]
     pub fn controller_count(&self) -> usize {
         self.stages.len()
+    }
+
+    /// Resets all tracked controllers back to `Unstarted` without reallocating internal storage.
+    pub fn reset(&mut self) {
+        self.stages.fill(ControllerStage::Unstarted);
+        for list in &mut self.port_lists {
+            list.clear();
+        }
     }
 
     /// Returns `true` if controller `idx` has finished all port probes and is ready to poll.
@@ -216,11 +298,11 @@ impl ParallelXhciInit {
 
         // 2. Advance port-level reset/settle stages across every ProbingPorts controller.
         for idx in 0..self.stages.len() {
-            let ControllerStage::ProbingPorts { ports } = &mut self.stages[idx] else {
+            if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
                 continue;
-            };
+            }
             ops.drain_events(idx);
-            for entry in ports.iter_mut() {
+            self.port_lists[idx].for_each_mut(|entry| {
                 match entry.stage {
                     PortStage::Resetting { deadline_ns } => {
                         let sc = ops.read_portsc(idx, entry.port);
@@ -263,38 +345,39 @@ impl ParallelXhciInit {
                     }
                     PortStage::Ready | PortStage::Done => {}
                 }
-            }
+            });
         }
 
         // 3. Address at most ONE ready port per tick across all controllers (PCI order).
-        'address: for idx in 0..self.stages.len() {
-            let ControllerStage::ProbingPorts { ports } = &mut self.stages[idx] else {
+        for idx in 0..self.stages.len() {
+            if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
                 continue;
-            };
-            for entry in ports.iter_mut() {
-                if entry.stage == PortStage::Ready {
-                    let port = entry.port;
-                    entry.stage = PortStage::Done;
-                    progressed = true;
-                    // Re-verify live connection/enable with no pending connect-status change
-                    // before allocating a device slot; leave CSC intact for runtime hotplug.
-                    let sc = ops.read_portsc(idx, port);
-                    if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
-                        ops.address_port(idx, port);
-                        break 'address;
-                    }
+            }
+            let addressed_now = self.port_lists[idx].find_map_mut(|entry| {
+                if entry.stage != PortStage::Ready {
+                    return None;
                 }
+                let port = entry.port;
+                entry.stage = PortStage::Done;
+                progressed = true;
+                // Re-verify live connection/enable with no pending connect-status change
+                // before allocating a device slot; leave CSC intact for runtime hotplug.
+                let sc = ops.read_portsc(idx, port);
+                if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
+                    ops.address_port(idx, port);
+                    return Some(());
+                }
+                None
+            });
+            if addressed_now.is_some() {
+                break;
             }
         }
 
         // 4. Mark any controller whose ports are all Done as Ready.
         for idx in 0..self.stages.len() {
-            let finished = match &self.stages[idx] {
-                ControllerStage::ProbingPorts { ports } => {
-                    ports.iter().all(|p| p.stage == PortStage::Done)
-                }
-                _ => false,
-            };
+            let finished = matches!(self.stages[idx], ControllerStage::ProbingPorts)
+                && self.port_lists[idx].all_done();
             if finished {
                 self.stages[idx] = ControllerStage::Ready;
                 ops.on_controller_ready(idx, now_ns);
@@ -407,7 +490,8 @@ impl ParallelXhciInit {
                         return (progressed, Some(until_ns));
                     }
                     // Controller settled: kick off resets for all connected ports in parallel.
-                    let mut ports = Vec::new();
+                    let ports = &mut self.port_lists[idx];
+                    ports.clear();
                     let mut earliest: Option<u64> = None;
                     for port in 1..=max_port {
                         let sc = ops.read_portsc(idx, port);
@@ -437,10 +521,10 @@ impl ParallelXhciInit {
                         ops.on_controller_ready(idx, now_ns);
                         return (true, None);
                     }
-                    self.stages[idx] = ControllerStage::ProbingPorts { ports };
+                    self.stages[idx] = ControllerStage::ProbingPorts;
                     return (true, earliest);
                 }
-                ControllerStage::ProbingPorts { .. }
+                ControllerStage::ProbingPorts
                 | ControllerStage::Ready
                 | ControllerStage::Failed => {
                     return (progressed, None);

@@ -6,7 +6,7 @@ use cranpose::window_host::WindowHost;
 use cranpose_app_shell::{AppShell, default_root_key};
 use cranpose_foundation::{PointerButton, PointerSource};
 use cranpose_render_common::text_fonts::TextFonts;
-use cranpose_render_pixels::{Picture, PixelsRenderer};
+use cranpose_render_pixels::{Picture, PixelRect, PixelsRenderer};
 
 const W: u32 = 560;
 const H: u32 = 384;
@@ -15,6 +15,7 @@ struct Shell {
     app: AppShell<PixelsRenderer>,
     host: WindowHost,
     picture: Picture,
+    damage: Vec<PixelRect>,
     cursor: (f32, f32),
     size: (u32, u32),
 }
@@ -37,6 +38,7 @@ impl Shell {
             app,
             host,
             picture: Picture::default(),
+            damage: Vec::with_capacity(16),
             cursor: (0., 0.),
             size: (W, H),
         }
@@ -84,9 +86,9 @@ impl Shell {
             self.app.run_pending_tasks();
             let _ = self.app.update_at_frame_time_nanos(now);
             self.app.primary().with_renderer(|renderer| {
-                let mut damage = Vec::new();
-                renderer.update_picture(&mut self.picture, w, h, 1., &mut damage);
-                for area in damage {
+                self.damage.clear();
+                renderer.update_picture(&mut self.picture, w, h, 1., &mut self.damage);
+                for &area in &self.damage {
                     renderer.draw_picture_area_in_frame(&self.picture, area, pixels, w);
                 }
             });

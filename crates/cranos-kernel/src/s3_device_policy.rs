@@ -1,15 +1,12 @@
 //! Kernel ACPI S3 device-policy manager and HTTP handlers for `GET /power/sleep/policy`,
 //! `POST /power/sleep/policy`, and `POST /power/sleep/selftest`.
 
-use alloc::string::{String, ToString};
-use cranos_runtime::compose_shell_files_hotpath::{
-    S3PolicyJsonScratch, write_prefixed_str_into, write_quoted_field_error_into,
-    write_s3_policy_json_into,
-};
+use alloc::string::String;
+use cranos_runtime::compose_shell_files_hotpath::{S3PolicyJsonScratch, write_s3_policy_json_into};
+use cranos_runtime::kernel_iommu_s3_handoff_hotpath::parse_s3_update_json;
 use cranos_runtime::s3_device_policy::{
-    S3HistoryRing, S3TargetProfile, SuspendDag, WakePolicy, WakeSource, run_selftest,
+    S3HistoryRing, S3TargetProfile, SuspendDag, WakePolicy, run_selftest,
 };
-use serde_json::Value;
 
 use crate::sync::SpinMutex;
 use crate::{boot_slots, fat32, kprintln, power};
@@ -111,7 +108,7 @@ fn render_policy_json(
     persist_status: Option<(bool, &str)>,
     scratch: &mut S3PolicyJsonScratch,
 ) -> String {
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(4096);
     write_s3_policy_json_into(
         target,
         dag,
@@ -150,123 +147,49 @@ pub fn policy_json(target_override: Option<&str>) -> Result<String, String> {
     ))
 }
 
-fn quoted_field_err(prefix: &str, field: &str, suffix: &str) -> String {
-    let mut out = String::new();
-    write_quoted_field_error_into(prefix, field, suffix, &mut out);
-    out
+enum PersistNote {
+    Owned(String),
+    Static(&'static str),
 }
 
-fn apply_source_list(
-    policy: &mut WakePolicy,
-    val: &Value,
-    field_name: &str,
-    enable: bool,
-) -> Result<(), String> {
-    let arr = val.as_array().ok_or_else(|| {
-        quoted_field_err("'", field_name, "' must be an array of wake source names")
-    })?;
-    for item in arr {
-        let name = item
-            .as_str()
-            .ok_or_else(|| quoted_field_err("entries in '", field_name, "' must be strings"))?;
-        let src = WakeSource::parse(name)
-            .map_err(|_| quoted_field_err("unknown wake source '", name, "'"))?;
-        policy.set_enabled(src, enable);
+impl PersistNote {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(s) => s.as_str(),
+            Self::Static(s) => s,
+        }
     }
-    Ok(())
 }
 
 /// Validates and applies a JSON update to the S3 `WakePolicy` allowlist (with optional ESP persistence).
 pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<String, String> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Err(String::from(
-            "empty body; expected JSON object updating S3 wake policy",
-        ));
-    }
-    let root: Value = serde_json::from_str(trimmed).map_err(|e| {
-        let mut msg = String::new();
-        write_prefixed_str_into("invalid JSON request: ", &e.to_string(), &mut msg);
-        msg
-    })?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| String::from("JSON body must be an object"))?;
-
-    let mut target = match target_override {
-        Some(raw) if !raw.trim().is_empty() => S3TargetProfile::parse(raw).map_err(String::from)?,
-        _ => default_target_profile(),
-    };
-    let mut persist = false;
-    let mut reset_default = false;
-    let mut enable_list: Option<&Value> = None;
-    let mut disable_list: Option<&Value> = None;
-    let mut explicit_sources: [Option<bool>; 8] = [None; 8];
-
-    for (key, val) in obj {
-        match key.as_str() {
-            "target" => {
-                if target_override.is_none() {
-                    let s = val
-                        .as_str()
-                        .ok_or_else(|| String::from("'target' must be a string"))?;
-                    target = S3TargetProfile::parse(s).map_err(String::from)?;
-                }
-            }
-            "persist" => {
-                persist = val
-                    .as_bool()
-                    .ok_or_else(|| String::from("'persist' must be a boolean"))?;
-            }
-            "reset_default" => {
-                reset_default = val
-                    .as_bool()
-                    .ok_or_else(|| String::from("'reset_default' must be a boolean"))?;
-            }
-            "enable" => enable_list = Some(val),
-            "disable" => disable_list = Some(val),
-            other => {
-                let src = WakeSource::parse(other)
-                    .map_err(|_| quoted_field_err("unknown S3 wake policy field '", other, "'"))?;
-                let flag = val
-                    .as_bool()
-                    .ok_or_else(|| quoted_field_err("'", other, "' must be a boolean"))?;
-                explicit_sources[src as usize] = Some(flag);
-            }
+    let override_target = match target_override {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(S3TargetProfile::parse(raw).map_err(String::from)?)
         }
-    }
+        _ => None,
+    };
+    let spec = parse_s3_update_json(body, target_override)?;
+    let target = override_target
+        .or(spec.target)
+        .unwrap_or_else(default_target_profile);
 
     ensure_initialized();
     let encoded_policy = {
         let mut st = STATE.lock();
-        let mut next = if reset_default {
-            WakePolicy::safe_default()
-        } else {
-            st.wake_policy
-        };
-        if let Some(arr) = enable_list {
-            apply_source_list(&mut next, arr, "enable", true)?;
-        }
-        if let Some(arr) = disable_list {
-            apply_source_list(&mut next, arr, "disable", false)?;
-        }
-        for (idx, flag) in explicit_sources.into_iter().enumerate() {
-            if let Some(flag) = flag {
-                next.set_enabled(WakeSource::ALL[idx], flag);
-            }
-        }
+        let next = spec.apply(st.wake_policy);
         st.wake_policy = next;
-        persist.then(|| next.encode())
+        spec.persist.then(|| next.encode())
     };
 
     let persist_status = encoded_policy.map(|bytes| {
         if boot_slots::mounted() {
             match fat32::write_file_safe(ESP_WAKE_POLICY_PATH, &bytes) {
-                Ok(note) => (true, note),
-                Err(err) => (false, String::from(err)),
+                Ok(note) => (true, PersistNote::Owned(note)),
+                Err(err) => (false, PersistNote::Static(err)),
             }
         } else {
-            (false, String::from("ESP volume not mounted"))
+            (false, PersistNote::Static("ESP volume not mounted"))
         }
     });
 

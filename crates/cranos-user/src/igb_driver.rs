@@ -86,15 +86,16 @@ const TX_BUFS_OFF: u32 = 0x2000;
 const RX_BUFS_OFF: u32 = 0x6000;
 const MAX_ETH_FRAME: usize = 1514;
 const MIN_ETH_FRAME: usize = 14;
+static ZERO_RING: [u8; RING_BYTES] = [0u8; RING_BYTES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NicError {
-    /// Descriptor ring ownership is verified consistent (unchanged or fully rearmed); caller may
-    /// report the error to the IPC client and keep serving on the same daemon instance.
+    // Descriptor ring ownership is verified consistent (unchanged or fully rearmed); caller may
+    // report the error to the IPC client and keep serving on the same daemon instance.
     Recoverable(i32),
-    /// Hardware or descriptor ring ownership is uncertain (e.g., TX DD timeout, missing MSI,
-    /// DMA/MMIO write failure, or unterminated RX fragment); caller must exit immediately so the
-    /// kernel supervisor tears down grants and resets hardware via PCIe FLR before restart.
+    // Hardware or descriptor ring ownership is uncertain (e.g., TX DD timeout, missing MSI,
+    // DMA/MMIO write failure, or unterminated RX fragment); caller must exit immediately so the
+    // kernel supervisor tears down grants and resets hardware via PCIe FLR before restart.
     Fatal(i32),
 }
 
@@ -233,8 +234,7 @@ impl IgbNic {
         let mac = Self::read_mac(mmio_h).unwrap_or(mac_before);
 
         // Initialize 8-slot TX & RX descriptor rings inside the 4 KiB-isolated IOVA span.
-        let zeros = [0u8; RING_BYTES];
-        if dma_write_inline(dma_h, TX_RING_OFF, &zeros) != RING_BYTES as i64 {
+        if dma_write_inline(dma_h, TX_RING_OFF, &ZERO_RING) != RING_BYTES as i64 {
             return Err(182);
         }
         let mut rx_ring = [0u8; RING_BYTES];
@@ -422,9 +422,9 @@ impl IgbNic {
         Ok(())
     }
 
-    /// Drains and re-arms continuation descriptors of a fragmented (`EOP == 0`) RX frame through
-    /// its terminal `EOP` descriptor. Escalates to `Fatal` if `EOP` does not arrive within the
-    /// ring bound / deadline or any DMA/MMIO re-arm step fails.
+    // Drains and re-arms continuation descriptors of a fragmented (`EOP == 0`) RX frame through
+    // its terminal `EOP` descriptor. Escalates to `Fatal` if `EOP` does not arrive within the
+    // ring bound / deadline or any DMA/MMIO re-arm step fails.
     fn drain_fragment_to_eop(&mut self, deadline_ns: u64) -> Result<(), NicError> {
         for _ in 0..RING_LEN {
             let slot = self.rx_next;
@@ -561,9 +561,9 @@ impl IgbNic {
     }
 }
 
-/// One-shot trial probe for Intel 82576 (`igb`): checks capability bounds, reads MAC, performs
-/// one real Ethernet TX+RX frame exchange over 4 KiB hardware IOMMU + physical PCI MSI, and exits
-/// cleanly so the kernel verifies PCIe FLR teardown before installation.
+// One-shot trial probe for Intel 82576 (`igb`): checks capability bounds, reads MAC, performs
+// one real Ethernet TX+RX frame exchange over 4 KiB hardware IOMMU + physical PCI MSI, and exits
+// cleanly so the kernel verifies PCIe FLR teardown before installation.
 pub(crate) fn run_pci_igb_probe(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,
@@ -644,8 +644,24 @@ pub(crate) fn run_pci_igb_probe(
     0
 }
 
-/// Persistent long-lived Ring-3 Intel 82576 (`igb`) NIC daemon serving lossless binary L2
-/// Ethernet frames over kernel-mediated IPC (`DRV_OP_SVC_POLL_REQ` / `DRV_OP_SVC_REPLY`).
+fn handle_nic_err(reply_buf: &mut String, req_id: u64, err: NicError) -> Option<i32> {
+    match err {
+        NicError::Recoverable(rc) => {
+            write_drv_rc_err_into(reply_buf, "IGB_XFER_ERR", rc);
+            svc_reply_inline(req_id, -1, reply_buf.as_bytes()).err()
+        }
+        NicError::Fatal(rc) => {
+            // Uncertain hardware/ring ownership: send error reply and exit immediately so
+            // the kernel supervisor tears down grants and performs hardware PCIe FLR.
+            write_drv_rc_err_into(reply_buf, "IGB_FATAL_ERR", rc);
+            let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
+            Some(rc)
+        }
+    }
+}
+
+// Persistent long-lived Ring-3 Intel 82576 (`igb`) NIC daemon serving lossless binary L2
+// Ethernet frames over kernel-mediated IPC (`DRV_OP_SVC_POLL_REQ` / `DRV_OP_SVC_REPLY`).
 pub(crate) fn run_service_igb(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,
@@ -713,20 +729,11 @@ pub(crate) fn run_service_igb(
                         return rc;
                     }
                 }
-                Err(NicError::Recoverable(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "IGB_XFER_ERR", rc);
-                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
+                Err(err) => {
+                    if let Some(rc) = handle_nic_err(&mut reply_buf, req_id, err) {
                         nic.shutdown();
-                        return r;
+                        return rc;
                     }
-                }
-                Err(NicError::Fatal(rc)) => {
-                    // Uncertain hardware/ring ownership: send error reply and exit immediately so
-                    // the kernel supervisor tears down grants and performs hardware PCIe FLR.
-                    write_drv_rc_err_into(&mut reply_buf, "IGB_FATAL_ERR", rc);
-                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
-                    nic.shutdown();
-                    return rc;
                 }
             }
         } else if let Err(rc) = svc_reply_inline(req_id, -1, b"IGB_UNKNOWN_CMD") {

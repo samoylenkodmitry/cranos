@@ -98,6 +98,7 @@ pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_hda_i2c_pci_boot_hotpath;
 pub mod kernel_io_drivers_hotpath;
+pub mod kernel_iommu_s3_handoff_hotpath;
 pub mod kernel_naga_net_input_pal_hotpath;
 pub mod kernel_services_hotpath;
 pub mod kernel_tail_apps_pol_hotpath;

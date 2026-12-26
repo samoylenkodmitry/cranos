@@ -35,15 +35,16 @@ const SECTOR_BYTES: usize = 512;
 const REQ_HDR_OFF: u32 = 0x3000; // 16 B VirtioBlkReqHeader
 const REQ_DATA_OFF: u32 = 0x4000; // 512 B sector buffer
 const REQ_STATUS_OFF: u32 = 0x5000; // 1 B VirtIO status writeback
+static ZERO_SECTOR: [u8; SECTOR_BYTES] = [0u8; SECTOR_BYTES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlkError {
-    /// Virtqueue ring ownership is verified consistent; caller may return an IPC error and keep
-    /// serving subsequent requests on the same instance.
+    // Virtqueue ring ownership is verified consistent; caller may return an IPC error and keep
+    // serving subsequent requests on the same instance.
     Recoverable(i32),
-    /// Hardware or virtqueue ownership is uncertain (e.g., stuck reset, doorbell failure, used
-    /// ring timeout, missing MSI-X, mismatched used descriptor id, or DMA error); caller must exit
-    /// immediately so the kernel supervisor tears down grants and performs PCIe FLR.
+    // Hardware or virtqueue ownership is uncertain (e.g., stuck reset, doorbell failure, used
+    // ring timeout, missing MSI-X, mismatched used descriptor id, or DMA error); caller must exit
+    // immediately so the kernel supervisor tears down grants and performs PCIe FLR.
     Fatal(i32),
 }
 
@@ -133,12 +134,10 @@ impl VirtioBlk {
             if dma_write_inline(self.queue.dma_h, REQ_DATA_OFF, data) != SECTOR_BYTES as i64 {
                 return Err(BlkError::Fatal(215));
             }
-        } else if req_type == VIRTIO_BLK_T_IN {
-            let zero_sector = [0u8; SECTOR_BYTES];
-            if dma_write_inline(self.queue.dma_h, REQ_DATA_OFF, &zero_sector) != SECTOR_BYTES as i64
-            {
-                return Err(BlkError::Fatal(215));
-            }
+        } else if req_type == VIRTIO_BLK_T_IN
+            && dma_write_inline(self.queue.dma_h, REQ_DATA_OFF, &ZERO_SECTOR) != SECTOR_BYTES as i64
+        {
+            return Err(BlkError::Fatal(215));
         }
         if dma_write_inline(self.queue.dma_h, REQ_STATUS_OFF, &[0xFF]) != 1 {
             return Err(BlkError::Fatal(215));
@@ -261,9 +260,9 @@ impl VirtioBlk {
     }
 }
 
-/// One-shot trial probe for VirtIO 1.0 PCIe Block Storage (`1af4:1042`): verifies PCI config HPA
-/// masking & capability bounds, reads sector 0 over 4 KiB hardware IOMMU + physical MSI-X, and
-/// resets cleanly so the kernel verifies hardware PCIe FLR teardown before installation.
+// One-shot trial probe for VirtIO 1.0 PCIe Block Storage (`1af4:1042`): verifies PCI config HPA
+// masking & capability bounds, reads sector 0 over 4 KiB hardware IOMMU + physical MSI-X, and
+// resets cleanly so the kernel verifies hardware PCIe FLR teardown before installation.
 pub(crate) fn run_pci_vblk_probe(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,
@@ -320,8 +319,22 @@ pub(crate) fn run_pci_vblk_probe(
     0
 }
 
-/// Persistent long-lived Ring-3 VirtIO 1.0 PCIe Block Storage daemon serving binary sector
-/// read/write/flush operations over kernel-mediated IPC (`DRV_OP_SVC_POLL_REQ`/`DRV_OP_SVC_REPLY`).
+fn handle_blk_err(reply_buf: &mut String, req_id: u64, err: BlkError) -> Option<i32> {
+    match err {
+        BlkError::Recoverable(rc) => {
+            write_drv_rc_err_into(reply_buf, "VBLK_IO_ERR", rc);
+            svc_reply_inline(req_id, -1, reply_buf.as_bytes()).err()
+        }
+        BlkError::Fatal(rc) => {
+            write_drv_rc_err_into(reply_buf, "VBLK_FATAL_ERR", rc);
+            let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
+            Some(rc)
+        }
+    }
+}
+
+// Persistent long-lived Ring-3 VirtIO 1.0 PCIe Block Storage daemon serving binary sector
+// read/write/flush operations over kernel-mediated IPC (`DRV_OP_SVC_POLL_REQ`/`DRV_OP_SVC_REPLY`).
 pub(crate) fn run_service_vblk(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,
@@ -381,18 +394,11 @@ pub(crate) fn run_service_vblk(
                         return rc;
                     }
                 }
-                Err(BlkError::Recoverable(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
-                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
+                Err(err) => {
+                    if let Some(rc) = handle_blk_err(&mut reply_buf, req_id, err) {
                         blk.shutdown();
-                        return r;
+                        return rc;
                     }
-                }
-                Err(BlkError::Fatal(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
-                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
-                    blk.shutdown();
-                    return rc;
                 }
             }
         } else if let Some(rest) = cmd.strip_prefix("write:") {
@@ -433,18 +439,11 @@ pub(crate) fn run_service_vblk(
                         return rc;
                     }
                 }
-                Err(BlkError::Recoverable(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
-                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
+                Err(err) => {
+                    if let Some(rc) = handle_blk_err(&mut reply_buf, req_id, err) {
                         blk.shutdown();
-                        return r;
+                        return rc;
                     }
-                }
-                Err(BlkError::Fatal(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
-                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
-                    blk.shutdown();
-                    return rc;
                 }
             }
         } else if cmd == "flush" {
@@ -456,18 +455,11 @@ pub(crate) fn run_service_vblk(
                         return rc;
                     }
                 }
-                Err(BlkError::Recoverable(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
-                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
+                Err(err) => {
+                    if let Some(rc) = handle_blk_err(&mut reply_buf, req_id, err) {
                         blk.shutdown();
-                        return r;
+                        return rc;
                     }
-                }
-                Err(BlkError::Fatal(rc)) => {
-                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
-                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
-                    blk.shutdown();
-                    return rc;
                 }
             }
         } else if cmd == "wait" {

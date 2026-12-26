@@ -3,18 +3,17 @@
 //! verification, Wheeler's Diverse Double-Compilation (DDC) verifier, end-to-end seed-to-production
 //! provenance auditing, and a CRC32-authenticated `CRNDDC01` certificate ledger.
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
-use crate::dev_loop::hex_encode_32;
 use crate::elf;
+use crate::toolchain_bootstrap::write_hex_32;
 
 /// Binary magic header for the CRC32-authenticated DDC certificate ledger.
 pub const DDC_CERT_MAGIC: &[u8; 8] = b"CRNDDC01";
@@ -958,9 +957,13 @@ impl DdcCertificateLedger {
         Ok(cert)
     }
 
-    /// Serializes the ledger into the CRC32-authenticated `CRNDDC01` binary wire format.
-    pub fn encode(&self) -> Result<Vec<u8>, DdcError> {
-        let mut out = Vec::with_capacity(64 + self.certificates.len() * 384);
+    /// Serializes the ledger into caller-provided `out` after clearing it (0 heap allocs when reused).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), DdcError> {
+        out.clear();
+        let want = 64 + self.certificates.len() * 384;
+        if out.capacity() < want {
+            out.reserve(want - out.len());
+        }
         out.extend_from_slice(DDC_CERT_MAGIC);
         out.extend_from_slice(&DDC_CERT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
@@ -970,10 +973,10 @@ impl DdcCertificateLedger {
         for cert in &self.certificates {
             out.extend_from_slice(&cert.cert_seq.to_le_bytes());
             out.extend_from_slice(&cert.timestamp_ns.to_le_bytes());
-            write_str(&mut out, &cert.seed_trusted_name)?;
-            write_str(&mut out, &cert.seed_untrusted_name)?;
-            write_str(&mut out, &cert.seed_trusted_lineage)?;
-            write_str(&mut out, &cert.seed_untrusted_lineage)?;
+            write_str(out, &cert.seed_trusted_name)?;
+            write_str(out, &cert.seed_untrusted_name)?;
+            write_str(out, &cert.seed_trusted_lineage)?;
+            write_str(out, &cert.seed_untrusted_lineage)?;
             out.extend_from_slice(&cert.stage0_binary_sha256);
             out.extend_from_slice(&cert.source_tree_sha256);
             out.extend_from_slice(&cert.stage1_trusted_sha256);
@@ -986,7 +989,7 @@ impl DdcCertificateLedger {
             out.push(u8::from(cert.stage1_diverged));
         }
 
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
         if out.len() > MAX_DDC_LEDGER_BYTES {
             return Err(DdcError::LedgerTooLarge {
@@ -994,98 +997,42 @@ impl DdcCertificateLedger {
                 max: MAX_DDC_LEDGER_BYTES,
             });
         }
+        Ok(())
+    }
+
+    /// Serializes the ledger into the CRC32-authenticated `CRNDDC01` binary wire format.
+    pub fn encode(&self) -> Result<Vec<u8>, DdcError> {
+        let mut out = Vec::with_capacity(64 + self.certificates.len() * 384);
+        self.encode_into(&mut out)?;
         Ok(out)
+    }
+
+    /// Validates a `CRNDDC01` binary ledger blob without allocating heap buffers, returning
+    /// `(generation, total_recorded, count)`.
+    pub fn verify_encoded(bytes: &[u8]) -> Result<(u64, u64, usize), DdcError> {
+        let (payload, generation, total_recorded, count) = validate_ddc_header(bytes)?;
+        let mut cur = 32usize;
+        for _ in 0..count {
+            let _ = parse_ddc_cert_entry(payload, &mut cur)?;
+        }
+        if cur != payload.len() {
+            return Err(DdcError::CorruptCertificateLedger(
+                "trailing bytes after final certificate",
+            ));
+        }
+        Ok((generation, total_recorded, count))
     }
 
     /// Decodes and authenticates a `CRNDDC01` binary ledger blob, failing closed on any CRC32,
     /// magic, version, truncation, trailing-bytes, or field violation.
     pub fn decode(bytes: &[u8]) -> Result<Self, DdcError> {
-        if bytes.len() < 36 {
-            return Err(DdcError::CorruptCertificateLedger("ledger blob too short"));
-        }
-        if bytes.len() > MAX_DDC_LEDGER_BYTES {
-            return Err(DdcError::LedgerTooLarge {
-                actual: bytes.len(),
-                max: MAX_DDC_LEDGER_BYTES,
-            });
-        }
-        let payload = &bytes[..bytes.len() - 4];
-        let stored_crc = read_u32_le(bytes, bytes.len() - 4)
-            .ok_or(DdcError::CorruptCertificateLedger("missing trailing CRC32"))?;
-        if crc32_ieee(payload) != stored_crc {
-            return Err(DdcError::CorruptCertificateLedger("CRC32 mismatch"));
-        }
-        if &payload[0..8] != DDC_CERT_MAGIC {
-            return Err(DdcError::CorruptCertificateLedger("invalid CRNDDC01 magic"));
-        }
-        let version = read_u32_le(payload, 8)
-            .ok_or(DdcError::CorruptCertificateLedger("truncated version"))?;
-        if version != DDC_CERT_VERSION {
-            return Err(DdcError::CorruptCertificateLedger(
-                "unsupported CRNDDC01 version",
-            ));
-        }
-        let generation = read_u64_le(payload, 12)
-            .ok_or(DdcError::CorruptCertificateLedger("truncated generation"))?;
-        let total_recorded = read_u64_le(payload, 20).ok_or(DdcError::CorruptCertificateLedger(
-            "truncated total_recorded",
-        ))?;
-        let count = read_u32_le(payload, 28)
-            .ok_or(DdcError::CorruptCertificateLedger("truncated count"))?
-            as usize;
-        if count > MAX_DDC_CERTIFICATES {
-            return Err(DdcError::CorruptCertificateLedger(
-                "certificate count exceeds MAX_DDC_CERTIFICATES",
-            ));
-        }
+        let (payload, generation, total_recorded, count) = validate_ddc_header(bytes)?;
 
         let mut cur = 32usize;
         let mut certificates = Vec::with_capacity(count);
         for _ in 0..count {
-            let cert_seq = take_u64(payload, &mut cur)?;
-            let timestamp_ns = take_u64(payload, &mut cur)?;
-            let seed_trusted_name = take_str(payload, &mut cur)?;
-            let seed_untrusted_name = take_str(payload, &mut cur)?;
-            let seed_trusted_lineage = take_str(payload, &mut cur)?;
-            let seed_untrusted_lineage = take_str(payload, &mut cur)?;
-            let stage0_binary_sha256 = take_hash(payload, &mut cur)?;
-            let source_tree_sha256 = take_hash(payload, &mut cur)?;
-            let stage1_trusted_sha256 = take_hash(payload, &mut cur)?;
-            let stage1_untrusted_sha256 = take_hash(payload, &mut cur)?;
-            let converged_compiler_sha256 = take_hash(payload, &mut cur)?;
-            let production_compiler_sha256 = take_hash(payload, &mut cur)?;
-            let corpus_digest = take_hash(payload, &mut cur)?;
-            let proof_digest = take_hash(payload, &mut cur)?;
-            let chain_digest = take_hash(payload, &mut cur)?;
-            let flag = take_u8(payload, &mut cur)?;
-            if flag > 1 {
-                return Err(DdcError::CorruptCertificateLedger(
-                    "invalid boolean flag in certificate",
-                ));
-            }
-            if cert_seq == 0 {
-                return Err(DdcError::CorruptCertificateLedger(
-                    "certificate sequence must be non-zero",
-                ));
-            }
-            certificates.push(DdcCertificate {
-                cert_seq,
-                timestamp_ns,
-                seed_trusted_name,
-                seed_untrusted_name,
-                seed_trusted_lineage,
-                seed_untrusted_lineage,
-                stage0_binary_sha256,
-                source_tree_sha256,
-                stage1_trusted_sha256,
-                stage1_untrusted_sha256,
-                converged_compiler_sha256,
-                production_compiler_sha256,
-                corpus_digest,
-                proof_digest,
-                chain_digest,
-                stage1_diverged: flag == 1,
-            });
+            let parsed = parse_ddc_cert_entry(payload, &mut cur)?;
+            certificates.push(parsed.into_owned());
         }
         if cur != payload.len() {
             return Err(DdcError::CorruptCertificateLedger(
@@ -1123,33 +1070,21 @@ impl DdcCertificateLedger {
         }
     }
 
-    /// Renders a read-only JSON status snapshot of the ledger and optional selftest report.
-    pub fn status_json(
+    /// Appends a read-only JSON status snapshot into `out` after clearing it (0 steady-state allocations).
+    pub fn write_status_json(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&DdcSelftestReport>,
-    ) -> String {
-        let latest_json = match self.latest() {
-            Some(c) => format!(
-                "{{\"cert_seq\":{},\"timestamp_ns\":{},\"seed_trusted\":\"{}\",\"seed_untrusted\":\"{}\",\"stage1_diverged\":{},\"converged_compiler_sha256\":\"{}\",\"production_compiler_sha256\":\"{}\",\"proof_digest\":\"{}\",\"chain_digest\":\"{}\"}}",
-                c.cert_seq,
-                c.timestamp_ns,
-                json_escape_simple(&c.seed_trusted_name),
-                json_escape_simple(&c.seed_untrusted_name),
-                c.stage1_diverged,
-                hex_encode_32(&c.converged_compiler_sha256),
-                hex_encode_32(&c.production_compiler_sha256),
-                hex_encode_32(&c.proof_digest),
-                hex_encode_32(&c.chain_digest),
-            ),
-            None => String::from("null"),
-        };
-        let selftest_json = match last_selftest {
-            Some(r) => r.to_json_object(),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":true,\"format_magic\":\"CRNDDC01\",\"format_version\":{},\"max_stage0_seed_bytes\":{},\"ledger_capacity\":{},\"ledger_generation\":{},\"certificates_stored\":{},\"total_recorded\":{},\"selftest_runs\":{},\"latest_certificate\":{},\"last_selftest\":{}}}\n",
+        out: &mut String,
+    ) {
+        out.clear();
+        let want = 512;
+        if out.capacity() < want {
+            out.reserve(want - out.len());
+        }
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"format_magic\":\"CRNDDC01\",\"format_version\":{},\"max_stage0_seed_bytes\":{},\"ledger_capacity\":{},\"ledger_generation\":{},\"certificates_stored\":{},\"total_recorded\":{},\"selftest_runs\":{},\"latest_certificate\":",
             DDC_CERT_VERSION,
             MAX_STAGE0_SEED_BYTES,
             MAX_DDC_CERTIFICATES,
@@ -1157,21 +1092,59 @@ impl DdcCertificateLedger {
             self.certificates.len(),
             self.total_recorded,
             selftest_runs,
-            latest_json,
-            selftest_json,
-        )
+        );
+        match self.latest() {
+            Some(c) => {
+                let _ = write!(
+                    out,
+                    "{{\"cert_seq\":{},\"timestamp_ns\":{},\"seed_trusted\":\"",
+                    c.cert_seq, c.timestamp_ns,
+                );
+                write_json_escaped_into(out, &c.seed_trusted_name);
+                out.push_str("\",\"seed_untrusted\":\"");
+                write_json_escaped_into(out, &c.seed_untrusted_name);
+                let _ = write!(
+                    out,
+                    "\",\"stage1_diverged\":{},\"converged_compiler_sha256\":\"",
+                    c.stage1_diverged,
+                );
+                let _ = write_hex_32(out, &c.converged_compiler_sha256);
+                out.push_str("\",\"production_compiler_sha256\":\"");
+                let _ = write_hex_32(out, &c.production_compiler_sha256);
+                out.push_str("\",\"proof_digest\":\"");
+                let _ = write_hex_32(out, &c.proof_digest);
+                out.push_str("\",\"chain_digest\":\"");
+                let _ = write_hex_32(out, &c.chain_digest);
+                out.push_str("\"}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(r) => r.write_json_object(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
+    /// Renders a read-only JSON status snapshot of the ledger and optional selftest report.
+    pub fn status_json(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&DdcSelftestReport>,
+    ) -> String {
+        let mut out = String::with_capacity(512);
+        self.write_status_json(selftest_runs, last_selftest, &mut out);
+        out
     }
 }
 
 impl DdcSelftestReport {
-    /// Renders this selftest report as a compact JSON object (without trailing newline).
-    pub fn to_json_object(&self) -> String {
-        let err_json = match &self.error {
-            Some(e) => format!("\"{}\"", json_escape_simple(e)),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":{},\"checks_passed\":{},\"stage0_seed_bytes\":{},\"clean_ddc_verified\":{},\"trojan_detected\":{},\"chain_audited\":{},\"ledger_crc_verified\":{},\"converged_compiler_sha256\":\"{}\",\"error\":{}}}",
+    /// Appends this selftest report as a compact JSON object (without trailing newline) into `out`.
+    pub fn write_json_object(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"checks_passed\":{},\"stage0_seed_bytes\":{},\"clean_ddc_verified\":{},\"trojan_detected\":{},\"chain_audited\":{},\"ledger_crc_verified\":{},\"converged_compiler_sha256\":\"",
             self.ok,
             self.checks_passed,
             self.stage0_seed_bytes,
@@ -1179,9 +1152,25 @@ impl DdcSelftestReport {
             self.trojan_detected,
             self.chain_audited,
             self.ledger_crc_verified,
-            hex_encode_32(&self.converged_compiler_sha256),
-            err_json,
-        )
+        );
+        let _ = write_hex_32(out, &self.converged_compiler_sha256);
+        out.push_str("\",\"error\":");
+        match &self.error {
+            Some(e) => {
+                out.push('"');
+                write_json_escaped_into(out, e);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    /// Renders this selftest report as a compact JSON object (without trailing newline).
+    pub fn to_json_object(&self) -> String {
+        let mut out = String::with_capacity(256);
+        self.write_json_object(&mut out);
+        out
     }
 }
 
@@ -1440,16 +1429,18 @@ fn validate_stage_output(
             "corpus_cases exceeds MAX_DDC_TEST_CORPUS",
         ));
     }
-    let mut seen = BTreeSet::new();
-    for case in &out.corpus_cases {
+    let mut seen = [""; MAX_DDC_TEST_CORPUS];
+    for (seen_len, case) in out.corpus_cases.iter().enumerate() {
         validate_text("corpus_case_name", &case.name)?;
         validate_non_zero_hash("corpus_input_sha256", case.input_sha256)?;
         validate_non_zero_hash("corpus_output_sha256", case.output_sha256)?;
-        if !seen.insert(case.name.as_str()) {
+        let name = case.name.as_str();
+        if seen[..seen_len].contains(&name) {
             return Err(DdcError::InvalidTestCorpus(
                 "duplicate test case name in DDC corpus",
             ));
         }
+        seen[seen_len] = name;
     }
     Ok(())
 }
@@ -1520,7 +1511,140 @@ fn take_hash(b: &[u8], cur: &mut usize) -> Result<[u8; 32], DdcError> {
     Ok(out)
 }
 
-fn take_str(b: &[u8], cur: &mut usize) -> Result<String, DdcError> {
+struct DdcCertSlice<'a> {
+    cert_seq: u64,
+    timestamp_ns: u64,
+    seed_trusted_name: &'a str,
+    seed_untrusted_name: &'a str,
+    seed_trusted_lineage: &'a str,
+    seed_untrusted_lineage: &'a str,
+    stage0_binary_sha256: [u8; 32],
+    source_tree_sha256: [u8; 32],
+    stage1_trusted_sha256: [u8; 32],
+    stage1_untrusted_sha256: [u8; 32],
+    converged_compiler_sha256: [u8; 32],
+    production_compiler_sha256: [u8; 32],
+    corpus_digest: [u8; 32],
+    proof_digest: [u8; 32],
+    chain_digest: [u8; 32],
+    stage1_diverged: bool,
+}
+
+impl DdcCertSlice<'_> {
+    fn into_owned(self) -> DdcCertificate {
+        DdcCertificate {
+            cert_seq: self.cert_seq,
+            timestamp_ns: self.timestamp_ns,
+            seed_trusted_name: String::from(self.seed_trusted_name),
+            seed_untrusted_name: String::from(self.seed_untrusted_name),
+            seed_trusted_lineage: String::from(self.seed_trusted_lineage),
+            seed_untrusted_lineage: String::from(self.seed_untrusted_lineage),
+            stage0_binary_sha256: self.stage0_binary_sha256,
+            source_tree_sha256: self.source_tree_sha256,
+            stage1_trusted_sha256: self.stage1_trusted_sha256,
+            stage1_untrusted_sha256: self.stage1_untrusted_sha256,
+            converged_compiler_sha256: self.converged_compiler_sha256,
+            production_compiler_sha256: self.production_compiler_sha256,
+            corpus_digest: self.corpus_digest,
+            proof_digest: self.proof_digest,
+            chain_digest: self.chain_digest,
+            stage1_diverged: self.stage1_diverged,
+        }
+    }
+}
+
+fn parse_ddc_cert_entry<'a>(
+    payload: &'a [u8],
+    cur: &mut usize,
+) -> Result<DdcCertSlice<'a>, DdcError> {
+    let cert_seq = take_u64(payload, cur)?;
+    let timestamp_ns = take_u64(payload, cur)?;
+    let seed_trusted_name = take_str_slice(payload, cur)?;
+    let seed_untrusted_name = take_str_slice(payload, cur)?;
+    let seed_trusted_lineage = take_str_slice(payload, cur)?;
+    let seed_untrusted_lineage = take_str_slice(payload, cur)?;
+    let stage0_binary_sha256 = take_hash(payload, cur)?;
+    let source_tree_sha256 = take_hash(payload, cur)?;
+    let stage1_trusted_sha256 = take_hash(payload, cur)?;
+    let stage1_untrusted_sha256 = take_hash(payload, cur)?;
+    let converged_compiler_sha256 = take_hash(payload, cur)?;
+    let production_compiler_sha256 = take_hash(payload, cur)?;
+    let corpus_digest = take_hash(payload, cur)?;
+    let proof_digest = take_hash(payload, cur)?;
+    let chain_digest = take_hash(payload, cur)?;
+    let flag = take_u8(payload, cur)?;
+    if flag > 1 {
+        return Err(DdcError::CorruptCertificateLedger(
+            "invalid boolean flag in certificate",
+        ));
+    }
+    if cert_seq == 0 {
+        return Err(DdcError::CorruptCertificateLedger(
+            "certificate sequence must be non-zero",
+        ));
+    }
+    Ok(DdcCertSlice {
+        cert_seq,
+        timestamp_ns,
+        seed_trusted_name,
+        seed_untrusted_name,
+        seed_trusted_lineage,
+        seed_untrusted_lineage,
+        stage0_binary_sha256,
+        source_tree_sha256,
+        stage1_trusted_sha256,
+        stage1_untrusted_sha256,
+        converged_compiler_sha256,
+        production_compiler_sha256,
+        corpus_digest,
+        proof_digest,
+        chain_digest,
+        stage1_diverged: flag == 1,
+    })
+}
+
+fn validate_ddc_header(bytes: &[u8]) -> Result<(&[u8], u64, u64, usize), DdcError> {
+    if bytes.len() < 36 {
+        return Err(DdcError::CorruptCertificateLedger("ledger blob too short"));
+    }
+    if bytes.len() > MAX_DDC_LEDGER_BYTES {
+        return Err(DdcError::LedgerTooLarge {
+            actual: bytes.len(),
+            max: MAX_DDC_LEDGER_BYTES,
+        });
+    }
+    let payload = &bytes[..bytes.len() - 4];
+    let stored_crc = read_u32_le(bytes, bytes.len() - 4)
+        .ok_or(DdcError::CorruptCertificateLedger("missing trailing CRC32"))?;
+    if crc32_ieee(payload) != stored_crc {
+        return Err(DdcError::CorruptCertificateLedger("CRC32 mismatch"));
+    }
+    if &payload[0..8] != DDC_CERT_MAGIC {
+        return Err(DdcError::CorruptCertificateLedger("invalid CRNDDC01 magic"));
+    }
+    let version =
+        read_u32_le(payload, 8).ok_or(DdcError::CorruptCertificateLedger("truncated version"))?;
+    if version != DDC_CERT_VERSION {
+        return Err(DdcError::CorruptCertificateLedger(
+            "unsupported CRNDDC01 version",
+        ));
+    }
+    let generation = read_u64_le(payload, 12)
+        .ok_or(DdcError::CorruptCertificateLedger("truncated generation"))?;
+    let total_recorded = read_u64_le(payload, 20).ok_or(DdcError::CorruptCertificateLedger(
+        "truncated total_recorded",
+    ))?;
+    let count = read_u32_le(payload, 28)
+        .ok_or(DdcError::CorruptCertificateLedger("truncated count"))? as usize;
+    if count > MAX_DDC_CERTIFICATES {
+        return Err(DdcError::CorruptCertificateLedger(
+            "certificate count exceeds MAX_DDC_CERTIFICATES",
+        ));
+    }
+    Ok((payload, generation, total_recorded, count))
+}
+
+fn take_str_slice<'a>(b: &'a [u8], cur: &mut usize) -> Result<&'a str, DdcError> {
     let len = read_u16_le(b, *cur)
         .ok_or(DdcError::CorruptCertificateLedger("truncated string len"))? as usize;
     *cur += 2;
@@ -1533,23 +1657,28 @@ fn take_str(b: &[u8], cur: &mut usize) -> Result<String, DdcError> {
         .get(*cur..*cur + len)
         .ok_or(DdcError::CorruptCertificateLedger("truncated string body"))?;
     *cur += len;
-    let s = core::str::from_utf8(slice)
-        .map_err(|_| DdcError::CorruptCertificateLedger("invalid UTF-8 in certificate"))?;
-    Ok(String::from(s))
+    core::str::from_utf8(slice)
+        .map_err(|_| DdcError::CorruptCertificateLedger("invalid UTF-8 in certificate"))
 }
 
-fn json_escape_simple(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {}
-            c => out.push(c),
+fn write_json_escaped_into(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => Some(""),
+            _ => continue,
+        };
+        out.push_str(&input[clean_start..i]);
+        if let Some(seq) = esc {
+            out.push_str(seq);
         }
+        clean_start = i + 1;
     }
-    out
+    out.push_str(&input[clean_start..]);
 }

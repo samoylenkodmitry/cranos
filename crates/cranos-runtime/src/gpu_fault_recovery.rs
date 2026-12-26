@@ -15,10 +15,9 @@
 //!   path performs zero heap allocations, and records faults in a fixed-capacity ring ledger.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::gpu_vas::{
     GPU_MAX_CLIENT_VASES, GpuAccessKind, GpuClientId, GpuVasError, GpuVasId, GpuVasManager,
@@ -524,9 +523,9 @@ impl FaultLedger {
         self.total_recorded
     }
 
-    /// Returns retained records in chronological order (oldest to newest).
-    pub fn chronological(&self) -> Vec<FaultRecord> {
-        let mut out = Vec::with_capacity(self.len);
+    /// Populates `out` with retained records in chronological order (0 heap allocs when reused).
+    pub fn chronological_into(&self, out: &mut Vec<FaultRecord>) {
+        out.clear();
         let start = if self.len < MAX_FAULT_RECORDS {
             0
         } else {
@@ -538,7 +537,24 @@ impl FaultLedger {
                 out.push(rec);
             }
         }
+    }
+
+    /// Returns retained records in chronological order (oldest to newest).
+    pub fn chronological(&self) -> Vec<FaultRecord> {
+        let mut out = Vec::with_capacity(self.len);
+        self.chronological_into(&mut out);
         out
+    }
+
+    fn iter_chronological(&self) -> impl Iterator<Item = &FaultRecord> {
+        let start = if self.len < MAX_FAULT_RECORDS {
+            0
+        } else {
+            self.write_idx
+        };
+        let len = self.len;
+        (0..len)
+            .filter_map(move |offset| self.entries[(start + offset) % MAX_FAULT_RECORDS].as_ref())
     }
 
     fn push(&mut self, mut record: FaultRecord) -> FaultRecord {
@@ -554,6 +570,28 @@ impl FaultLedger {
     }
 
     fn backfill_reclaim(&mut self, seq: u64, phys_bytes: u64, va_bytes: u64, pdbs: u32) {
+        if self.len == 0 {
+            return;
+        }
+        let start = if self.len < MAX_FAULT_RECORDS {
+            0
+        } else {
+            self.write_idx
+        };
+        if let Some(first) = self.entries[start]
+            && let Some(delta) = seq.checked_sub(first.seq)
+            && (delta as usize) < self.len
+        {
+            let idx = (start + delta as usize) % MAX_FAULT_RECORDS;
+            if let Some(rec) = self.entries[idx].as_mut()
+                && rec.seq == seq
+            {
+                rec.reclaimed_phys_bytes = rec.reclaimed_phys_bytes.saturating_add(phys_bytes);
+                rec.reclaimed_va_bytes = rec.reclaimed_va_bytes.saturating_add(va_bytes);
+                rec.reclaimed_pdbs = rec.reclaimed_pdbs.saturating_add(pdbs);
+                return;
+            }
+        }
         for slot in &mut self.entries {
             if let Some(rec) = slot.as_mut()
                 && rec.seq == seq
@@ -644,6 +682,7 @@ struct ActiveChannel {
     role: GpuClientRole,
     inflight: [Option<InflightSubmission>; MAX_INFLIGHT_PER_CLIENT],
     inflight_count: usize,
+    earliest_deadline_ns: u64,
     completed_submissions: u64,
 }
 
@@ -654,6 +693,7 @@ impl ActiveChannel {
             role,
             inflight: [None; MAX_INFLIGHT_PER_CLIENT],
             inflight_count: 0,
+            earliest_deadline_ns: u64::MAX,
             completed_submissions: 0,
         }
     }
@@ -666,6 +706,9 @@ impl ActiveChannel {
             if slot.is_none() {
                 *slot = Some(sub);
                 self.inflight_count += 1;
+                if sub.deadline_at_ns < self.earliest_deadline_ns {
+                    self.earliest_deadline_ns = sub.deadline_at_ns;
+                }
                 return true;
             }
         }
@@ -673,18 +716,47 @@ impl ActiveChannel {
     }
 
     fn complete_submission(&mut self, id: SubmissionId, limit: usize) -> bool {
+        let mut removed_deadline = None;
         for slot in self.inflight.iter_mut().take(limit) {
-            if slot.is_some_and(|s| s.id == id) {
+            if let Some(sub) = *slot
+                && sub.id == id
+            {
                 *slot = None;
                 self.inflight_count -= 1;
                 self.completed_submissions = self.completed_submissions.saturating_add(1);
-                return true;
+                removed_deadline = Some(sub.deadline_at_ns);
+                break;
             }
         }
-        false
+        let Some(dead) = removed_deadline else {
+            return false;
+        };
+        if self.inflight_count == 0 {
+            self.earliest_deadline_ns = u64::MAX;
+        } else if dead == self.earliest_deadline_ns {
+            let mut min_deadline = u64::MAX;
+            let mut seen = 0usize;
+            for slot in self.inflight.iter().take(limit) {
+                if let Some(sub) = *slot {
+                    if sub.deadline_at_ns < min_deadline {
+                        min_deadline = sub.deadline_at_ns;
+                    }
+                    seen += 1;
+                    if seen == self.inflight_count {
+                        break;
+                    }
+                }
+            }
+            self.earliest_deadline_ns = min_deadline;
+        }
+        true
     }
 
+    #[inline]
     fn earliest_expired(&self, now_ns: u64, limit: usize) -> Option<InflightSubmission> {
+        if self.inflight_count == 0 || now_ns < self.earliest_deadline_ns {
+            return None;
+        }
         let mut expired: Option<InflightSubmission> = None;
         for slot in self.inflight.iter().take(limit) {
             if let Some(sub) = *slot
@@ -762,6 +834,7 @@ pub struct GpuFaultController {
     history: BTreeMap<GpuClientId, ClientFaultHistory>,
     pending_reclaims: BTreeMap<TlbInvalidateTicket, u64>,
     pending_device_tickets: Vec<TlbInvalidateTicket>,
+    watchdog_scratch: Vec<(GpuClientId, InflightSubmission)>,
     ledger: FaultLedger,
     total_faults: u64,
     total_kills: u64,
@@ -794,6 +867,7 @@ impl GpuFaultController {
             history: BTreeMap::new(),
             pending_reclaims: BTreeMap::new(),
             pending_device_tickets: Vec::new(),
+            watchdog_scratch: Vec::new(),
             ledger: FaultLedger::new(),
             total_faults: 0,
             total_kills: 0,
@@ -1278,11 +1352,10 @@ impl GpuFaultController {
             outcome.pending_tlb_tickets.clear();
             if let Some(updated) = self
                 .ledger
-                .chronological()
-                .into_iter()
+                .iter_chronological()
                 .find(|r| r.seq == outcome.record.seq)
             {
-                outcome.record = updated;
+                outcome.record = *updated;
             }
             return Ok(outcome);
         }
@@ -1297,27 +1370,60 @@ impl GpuFaultController {
         Ok(outcome)
     }
 
+    /// Polls all active channels deterministically for expired submission deadlines, appending any
+    /// fault outcomes into `out` after clearing it (zero heap allocation when zero clients expire).
+    pub fn poll_watchdog_into(
+        &mut self,
+        vas_mgr: &mut GpuVasManager,
+        now_ns: u64,
+        out: &mut Vec<FaultOutcome>,
+    ) {
+        out.clear();
+        self.watchdog_scratch.clear();
+        let limit = self.config.max_inflight_per_client;
+        let mut first_expired: Option<(GpuClientId, InflightSubmission)> = None;
+        for (&cid, ch) in &self.channels {
+            if let Some(sub) = ch.earliest_expired(now_ns, limit) {
+                if first_expired.is_none() {
+                    first_expired = Some((cid, sub));
+                } else {
+                    self.watchdog_scratch.push((cid, sub));
+                }
+            }
+        }
+        let Some((first_cid, first_sub)) = first_expired else {
+            return;
+        };
+        self.push_watchdog_timeout(vas_mgr, first_cid, first_sub, now_ns, out);
+        for idx in 0..self.watchdog_scratch.len() {
+            let (cid, sub) = self.watchdog_scratch[idx];
+            self.push_watchdog_timeout(vas_mgr, cid, sub, now_ns, out);
+        }
+    }
+
+    fn push_watchdog_timeout(
+        &mut self,
+        vas_mgr: &mut GpuVasManager,
+        cid: GpuClientId,
+        sub: InflightSubmission,
+        now_ns: u64,
+        out: &mut Vec<FaultOutcome>,
+    ) {
+        let fault = GpuFaultKind::SubmissionTimeout {
+            submission_id: sub.id,
+            elapsed_ns: now_ns.saturating_sub(sub.submitted_at_ns),
+            deadline_ns: sub.deadline_at_ns.saturating_sub(sub.submitted_at_ns),
+        };
+        if let Ok(outcome) = self.handle_fault_begin(vas_mgr, Some(cid), fault, now_ns) {
+            out.push(outcome);
+        }
+    }
+
     /// Polls all active channels deterministically for expired submission deadlines, initiating
     /// Phase-1 preemption and VAS teardown only on timed-out clients while preserving siblings.
     pub fn poll_watchdog(&mut self, vas_mgr: &mut GpuVasManager, now_ns: u64) -> Vec<FaultOutcome> {
-        let limit = self.config.max_inflight_per_client;
-        let mut expired_clients: Vec<(GpuClientId, InflightSubmission)> = Vec::new();
-        for (&cid, ch) in &self.channels {
-            if let Some(sub) = ch.earliest_expired(now_ns, limit) {
-                expired_clients.push((cid, sub));
-            }
-        }
-        let mut outcomes = Vec::with_capacity(expired_clients.len());
-        for (cid, sub) in expired_clients {
-            let fault = GpuFaultKind::SubmissionTimeout {
-                submission_id: sub.id,
-                elapsed_ns: now_ns.saturating_sub(sub.submitted_at_ns),
-                deadline_ns: sub.deadline_at_ns.saturating_sub(sub.submitted_at_ns),
-            };
-            if let Ok(outcome) = self.handle_fault_begin(vas_mgr, Some(cid), fault, now_ns) {
-                outcomes.push(outcome);
-            }
-        }
+        let mut outcomes = Vec::new();
+        self.poll_watchdog_into(vas_mgr, now_ns, &mut outcomes);
         outcomes
     }
 
@@ -1369,10 +1475,16 @@ impl GpuFaultController {
         }
     }
 
-    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
-    pub fn status_json(&self, now_ns: u64) -> String {
+    /// Renders a structured read-only JSON status document into `out` after clearing it (0 steady-state allocations).
+    pub fn write_status_json(&self, now_ns: u64, out: &mut String) {
         let s = self.summary(now_ns);
-        let mut out = format!(
+        out.clear();
+        let want = 512 + self.ledger.len() * 256;
+        if out.capacity() < want {
+            out.reserve(want);
+        }
+        let _ = write!(
+            out,
             "{{\"ok\":true,\"device_lost\":{},\"fallback_display_active\":{},\"active_clients\":{},\"quarantined_clients\":{},\"pending_tlb_reclaims\":{},\"total_faults\":{},\"total_kills\":{},\"total_quarantines\":{},\"total_watchdog_timeouts\":{},\"total_device_resets\":{},\"total_completed_submissions\":{},\"total_aborted_submissions\":{},\"total_reclaimed_phys_bytes\":{},\"total_reclaimed_va_bytes\":{},\"total_reclaimed_pdbs\":{},\"watchdog_budgets_ms\":{{\"desktop_compositor\":{},\"native_shader\":{},\"venus_guest\":{},\"llm_compute\":{}}},\"quarantine_policy\":{{\"strikes\":{},\"window_ms\":{},\"cooldown_ms\":{}}},\"ledger_capacity\":{},\"ledger_len\":{},\"recent_faults\":[",
             s.device_lost,
             s.fallback_display_active,
@@ -1399,49 +1511,70 @@ impl GpuFaultController {
             MAX_FAULT_RECORDS,
             s.ledger_len,
         );
-        let recent = self.ledger.chronological();
-        for (idx, rec) in recent.iter().enumerate() {
+        for (idx, rec) in self.ledger.iter_chronological().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let client_str = match rec.client_id {
-                Some(c) => format!("{}", c.0),
-                None => String::from("null"),
-            };
-            let vas_str = match rec.vas_id {
-                Some(v) => format!("{}", v.0),
-                None => String::from("null"),
-            };
-            let role_str = match rec.role {
-                Some(r) => format!("\"{}\"", r.as_str()),
-                None => String::from("null"),
-            };
-            let xid_str = match rec.fault.xid_code() {
-                Some(code) => format!("{code}"),
-                None => String::from("null"),
-            };
-            let va_str = match rec.fault.faulting_va() {
-                Some(va) => format!("\"{va:#x}\""),
-                None => String::from("null"),
-            };
-            out.push_str(&format!(
-                "{{\"seq\":{},\"timestamp_ns\":{},\"client_id\":{},\"vas_id\":{},\"role\":{},\"xid\":{},\"fault\":\"{}\",\"faulting_va\":{},\"action\":\"{}\",\"reclaimed_phys_bytes\":{},\"reclaimed_va_bytes\":{},\"reclaimed_pdbs\":{},\"siblings_preserved\":{}}}",
-                rec.seq,
-                rec.timestamp_ns,
-                client_str,
-                vas_str,
-                role_str,
-                xid_str,
-                rec.fault.label(),
-                va_str,
+            let _ = write!(
+                out,
+                "{{\"seq\":{},\"timestamp_ns\":{},\"client_id\":",
+                rec.seq, rec.timestamp_ns,
+            );
+            match rec.client_id {
+                Some(c) => {
+                    let _ = write!(out, "{}", c.0);
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"vas_id\":");
+            match rec.vas_id {
+                Some(v) => {
+                    let _ = write!(out, "{}", v.0);
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"role\":");
+            match rec.role {
+                Some(r) => {
+                    out.push('"');
+                    out.push_str(r.as_str());
+                    out.push('"');
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"xid\":");
+            match rec.fault.xid_code() {
+                Some(code) => {
+                    let _ = write!(out, "{code}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"fault\":\"");
+            out.push_str(rec.fault.label());
+            out.push_str("\",\"faulting_va\":");
+            match rec.fault.faulting_va() {
+                Some(va) => {
+                    let _ = write!(out, "\"{va:#x}\"");
+                }
+                None => out.push_str("null"),
+            }
+            let _ = write!(
+                out,
+                ",\"action\":\"{}\",\"reclaimed_phys_bytes\":{},\"reclaimed_va_bytes\":{},\"reclaimed_pdbs\":{},\"siblings_preserved\":{}}}",
                 rec.action.label(),
                 rec.reclaimed_phys_bytes,
                 rec.reclaimed_va_bytes,
                 rec.reclaimed_pdbs,
                 rec.siblings_preserved,
-            ));
+            );
         }
         out.push_str("]}\n");
+    }
+
+    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
+    pub fn status_json(&self, now_ns: u64) -> String {
+        let mut out = String::with_capacity(512 + self.ledger.len() * 256);
+        self.write_status_json(now_ns, &mut out);
         out
     }
 

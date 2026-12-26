@@ -17,7 +17,7 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 With `--two` the guest has two processors that work, see `test_stored_uefi_processors_boot.py`:
 
 1. The drive has a copy of the guest with one processor. A person starts the guest with two, and CranOS stores it. The
-   power fails while the new copy goes to the drive. After the next power-on the old copy starts. With `--store 18` the
+   power fails while the new copy goes to the drive. After the next power-on the old copy starts. With `--small` the
    store has no place for both copies. The old one leaves first, so the guest then starts from the firmware.
 2. CranOS saves the new copy. After a power-off both processors go on.
 3. An older CranOS (`--older-efi`) does not know this copy. It starts the guest from the firmware and saves a copy of its
@@ -41,6 +41,7 @@ import time
 from cranos_ctl import CranosClient
 from fault_disk import FaultDisk
 from make_usb_image import build_image
+from saved_memory import write_store
 from test_lock_boot import PASSWORD, Person, change_password, set_password
 from test_pooled_vfs_boot import start_qemu
 from test_stored_uefi_boot import BLOCK, IMAGE, SCRIPTS, Cranos, Run, change_one_byte, check_goes_on, check_steps
@@ -48,6 +49,8 @@ from test_stored_uefi_processors_boot import check_both
 from test_uefi_vm_boot import build_ext4_with_files
 
 STORE_MIB = 1024
+# What the memory of a program leaves free in a small store. One copy takes 10 to 16 MiB.
+SMALL_MIB = 18
 KEY_NAME = "CranosBoardKey\0".encode("utf-16le")
 # The start of the header of a variable in OVMF: the mark and the state "added".
 VALID_HEAD = b"\xaa\x55\x3f\x00"
@@ -250,6 +253,7 @@ def with_two_processors(computer: Computer, older: Path | None, has_room: bool) 
         print(f"PASS a power cut in the save, the older copy {case}", flush=True)
         two, stored_two = store_and_save(cranos, 8, processors=2)
         check_both(two.text, "guest with two processors", 7)
+    assert has_room or b"mine/program" in computer.store(), "the memory of a program left for the guest"
     with computer.on() as cranos:
         container = goes_on(cranos, two, stored_two)
         check_both(container.text, "container after the power-off", 14)
@@ -271,7 +275,7 @@ def main() -> None:
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a built uefi_stored_probe.efi")
     args.add_argument("--two", action="store_true", help="only the part with two processors")
-    args.add_argument("--store", type=int, default=STORE_MIB, help="with --two: the size of the store in MiB")
+    args.add_argument("--small", action="store_true", help="with --two: the store has a place for only one copy")
     args.add_argument("--older-efi", type=Path, help="with --two: a CranOS that stores only guests with one processor")
     args.add_argument("--capture", type=Path, help="keep the last serial log of CranOS in this folder")
     args = args.parse_args()
@@ -292,13 +296,16 @@ def main() -> None:
         older = args.older_efi and tmp / "older.img"
         if older:
             build_image(str(args.older_efi), str(older), None)
-        store.write_bytes(b"\1" * (args.store << 20))
+        if args.small:
+            write_store(store, {"mine/program": 48}, spare_mib=SMALL_MIB)
+        else:
+            store.write_bytes(b"\1" * (STORE_MIB << 20))
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image,
                                      "cranos_root/cranos/snapshots.img": store})
         store.unlink()
         computer = Computer(tmp, esp, data)
         try:
-            with_two_processors(computer, older, args.store >= STORE_MIB) if args.two else exercise(computer)
+            with_two_processors(computer, older, not args.small) if args.two else exercise(computer)
         finally:
             if args.capture:
                 args.capture.mkdir(parents=True, exist_ok=True)

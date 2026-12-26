@@ -4,6 +4,11 @@
 //! field and enum variant so identically structured `ShaderSource::Naga` modules produce
 //! deterministic `CRNP` v2 digests across whitespace, comments, and compiler spans.
 
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    NagaMeshStageDigest, write_naga_constant, write_naga_f16_bits, write_naga_local_var,
+    write_naga_location_binding, write_naga_mesh_stage_info, write_naga_opt_resource_binding,
+    write_naga_opt_u8, write_naga_opt_u16, write_naga_scalar, write_naga_workgroup_size,
+};
 use cranos_runtime::shader_handles::CanonicalHasher;
 use wgpu::naga::diagnostic_filter::{
     DiagnosticFilter, DiagnosticFilterNode, FilterableTriggeringRule,
@@ -54,10 +59,7 @@ pub(super) fn hash_naga_module(module: &Module) -> u64 {
     h.write_len(constants.len());
     for (handle, c) in constants.iter() {
         let Constant { name, ty, init } = c;
-        h.write_handle(handle.index());
-        h.write_opt_str(name.as_deref());
-        h.write_handle(ty.index());
-        h.write_handle(init.index());
+        write_naga_constant(&mut h, handle.index(), name.as_deref(), ty.index(), init.index());
     }
 
     h.write_tag(0x04);
@@ -66,13 +68,7 @@ pub(super) fn hash_naga_module(module: &Module) -> u64 {
         let Override { name, id, ty, init } = ov;
         h.write_handle(handle.index());
         h.write_opt_str(name.as_deref());
-        match id {
-            Some(v) => {
-                h.write_u8(1);
-                h.write_u16(*v);
-            }
-            None => h.write_u8(0),
-        }
+        write_naga_opt_u16(&mut h, *id);
         h.write_handle(ty.index());
         h.write_opt_handle(init.map(Handle::index));
     }
@@ -91,14 +87,10 @@ pub(super) fn hash_naga_module(module: &Module) -> u64 {
         h.write_handle(handle.index());
         h.write_opt_str(name.as_deref());
         hash_address_space(&mut h, *space);
-        match binding {
-            Some(ResourceBinding { group, binding }) => {
-                h.write_u8(1);
-                h.write_u32(*group);
-                h.write_u32(*binding);
-            }
-            None => h.write_u8(0),
-        }
+        write_naga_opt_resource_binding(
+            &mut h,
+            binding.map(|ResourceBinding { group, binding }| (group, binding)),
+        );
         h.write_handle(ty.index());
         h.write_opt_handle(init.map(Handle::index));
         h.write_u8(memory_decorations.bits());
@@ -206,18 +198,11 @@ fn hash_scalar(h: &mut CanonicalHasher, s: Scalar) {
         ScalarKind::AbstractInt => 5,
         ScalarKind::AbstractFloat => 6,
     };
-    h.write_tag(kind_tag);
-    h.write_u8(width);
+    write_naga_scalar(h, kind_tag, width);
 }
 
 fn hash_opt_vector_size(h: &mut CanonicalHasher, size: Option<VectorSize>) {
-    match size {
-        Some(v) => {
-            h.write_u8(1);
-            h.write_u8(v as u8);
-        }
-        None => h.write_u8(0),
-    }
+    write_naga_opt_u8(h, size.map(|v| v as u8));
 }
 
 fn hash_address_space(h: &mut CanonicalHasher, space: AddressSpace) {
@@ -513,41 +498,27 @@ fn hash_opt_binding(h: &mut CanonicalHasher, binding: Option<&Binding>) {
             blend_src,
             per_primitive,
         }) => {
-            h.write_u8(2);
-            h.write_u32(*location);
-            match interpolation {
-                Some(i) => {
-                    h.write_u8(1);
-                    h.write_tag(match i {
-                        Interpolation::Perspective => 1,
-                        Interpolation::Linear => 2,
-                        Interpolation::Flat => 3,
-                        Interpolation::PerVertex => 4,
-                    });
-                }
-                None => h.write_u8(0),
-            }
-            match sampling {
-                Some(s) => {
-                    h.write_u8(1);
-                    h.write_tag(match s {
-                        Sampling::Center => 1,
-                        Sampling::Centroid => 2,
-                        Sampling::Sample => 3,
-                        Sampling::First => 4,
-                        Sampling::Either => 5,
-                    });
-                }
-                None => h.write_u8(0),
-            }
-            match blend_src {
-                Some(v) => {
-                    h.write_u8(1);
-                    h.write_u32(*v);
-                }
-                None => h.write_u8(0),
-            }
-            h.write_bool(*per_primitive);
+            let interpolation_tag = interpolation.map(|i| match i {
+                Interpolation::Perspective => 1,
+                Interpolation::Linear => 2,
+                Interpolation::Flat => 3,
+                Interpolation::PerVertex => 4,
+            });
+            let sampling_tag = sampling.map(|s| match s {
+                Sampling::Center => 1,
+                Sampling::Centroid => 2,
+                Sampling::Sample => 3,
+                Sampling::First => 4,
+                Sampling::Either => 5,
+            });
+            write_naga_location_binding(
+                h,
+                *location,
+                interpolation_tag,
+                sampling_tag,
+                *blend_src,
+                *per_primitive,
+            );
         }
     }
 }
@@ -562,11 +533,7 @@ fn hash_literal(h: &mut CanonicalHasher, lit: Literal) {
             h.write_tag(2);
             h.write_f32(v);
         }
-        Literal::F16(v) => {
-            h.write_tag(3);
-            let bits = if v.is_nan() { 0x7E00u16 } else { v.to_bits() };
-            h.write_u16(bits);
-        }
+        Literal::F16(v) => write_naga_f16_bits(h, v.is_nan(), v.to_bits()),
         Literal::U16(v) => {
             h.write_tag(4);
             h.write_u16(v);
@@ -1363,10 +1330,13 @@ fn hash_function(h: &mut CanonicalHasher, func: &Function) {
     h.write_len(local_variables.len());
     for (handle, lv) in local_variables.iter() {
         let LocalVariable { name, ty, init } = lv;
-        h.write_handle(handle.index());
-        h.write_opt_str(name.as_deref());
-        h.write_handle(ty.index());
-        h.write_opt_handle(init.map(Handle::index));
+        write_naga_local_var(
+            h,
+            handle.index(),
+            name.as_deref(),
+            ty.index(),
+            init.map(Handle::index),
+        );
     }
     h.write_len(expressions.len());
     for (handle, expr) in expressions.iter() {
@@ -1418,46 +1388,38 @@ fn hash_entry_point(h: &mut CanonicalHasher, ep: &EntryPoint) {
         }
         None => h.write_tag(0),
     }
-    for &w in workgroup_size {
-        h.write_u32(w);
-    }
-    match workgroup_size_overrides {
-        Some(arr) => {
-            h.write_u8(1);
-            for item in arr {
-                h.write_opt_handle(item.map(Handle::index));
-            }
-        }
-        None => h.write_u8(0),
-    }
+    write_naga_workgroup_size(
+        h,
+        *workgroup_size,
+        workgroup_size_overrides.map(|arr| arr.map(|item| item.map(Handle::index))),
+    );
     hash_function(h, function);
-    match mesh_info {
-        Some(MeshStageInfo {
-            topology,
-            max_vertices,
-            max_vertices_override,
-            max_primitives,
-            max_primitives_override,
-            vertex_output_type,
-            primitive_output_type,
-            output_variable,
-        }) => {
-            h.write_u8(1);
-            h.write_tag(match topology {
+    write_naga_mesh_stage_info(
+        h,
+        mesh_info.as_ref().map(|MeshStageInfo {
+                                    topology,
+                                    max_vertices,
+                                    max_vertices_override,
+                                    max_primitives,
+                                    max_primitives_override,
+                                    vertex_output_type,
+                                    primitive_output_type,
+                                    output_variable,
+                                }| NagaMeshStageDigest {
+            topology_tag: match topology {
                 MeshOutputTopology::Points => 1,
                 MeshOutputTopology::Lines => 2,
                 MeshOutputTopology::Triangles => 3,
-            });
-            h.write_u32(*max_vertices);
-            h.write_opt_handle(max_vertices_override.map(Handle::index));
-            h.write_u32(*max_primitives);
-            h.write_opt_handle(max_primitives_override.map(Handle::index));
-            h.write_handle(vertex_output_type.index());
-            h.write_handle(primitive_output_type.index());
-            h.write_handle(output_variable.index());
-        }
-        None => h.write_u8(0),
-    }
+            },
+            max_vertices: *max_vertices,
+            max_vertices_override: max_vertices_override.map(Handle::index),
+            max_primitives: *max_primitives,
+            max_primitives_override: max_primitives_override.map(Handle::index),
+            vertex_output_type: vertex_output_type.index(),
+            primitive_output_type: primitive_output_type.index(),
+            output_variable: output_variable.index(),
+        }),
+    );
     h.write_opt_handle(task_payload.map(Handle::index));
     h.write_opt_handle(incoming_ray_payload.map(Handle::index));
 }

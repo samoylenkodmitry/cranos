@@ -5,7 +5,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -18,6 +17,10 @@ use core::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use cranos_runtime::audio::MicSource;
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    is_valid_blob_segment, pcm_i16le_stereo_to_f32, unix_ns_to_ms_clamped,
+    write_blob_namespace_dir_into, write_blob_path_into,
+};
 use cranos_runtime::net_iface::{UdpDatagram, UdpSubId};
 use cranpose_audio::backend::{
     AudioInputBackend, AudioSource, InputFormat, InputPreset, Recorder, set_platform_input,
@@ -103,6 +106,7 @@ impl SocketProvider for CranosSocketProvider {
             local_addr: SocketAddr::V4(SocketAddrV4::new(*v4.ip(), port)),
             rx_queue: VecDeque::new(),
             rx_scratch: Vec::new(),
+            tx_scratch: [Vec::new()],
         }))
     }
 }
@@ -245,6 +249,7 @@ struct CranosUdpSocket {
     local_addr: SocketAddr,
     rx_queue: VecDeque<UdpDatagram>,
     rx_scratch: Vec<UdpDatagram>,
+    tx_scratch: [Vec<u8>; 1],
 }
 
 impl UdpSocket for CranosUdpSocket {
@@ -260,13 +265,15 @@ impl UdpSocket for CranosUdpSocket {
         if !net::is_ready() {
             return Err(SocketError::Io(String::from("network interface not ready")));
         }
+        self.tx_scratch[0].clear();
+        self.tx_scratch[0].extend_from_slice(data);
         let sent = net::udp_send_batch(
             None,
             dst.ip().octets(),
             None,
             self.local_addr.port(),
             dst.port(),
-            &[data.to_vec()],
+            &self.tx_scratch,
         );
         if sent == 0 {
             return Err(SocketError::WouldBlock);
@@ -303,9 +310,7 @@ struct CranosClockProvider;
 
 impl ClockProvider for CranosClockProvider {
     fn unix_time_ms(&self) -> u64 {
-        local_time::unix_now_ns()
-            .map(|ns| (ns / 1_000_000).max(0) as u64)
-            .unwrap_or_else(|| local_time::unix_or_built().saturating_mul(1_000))
+        unix_ns_to_ms_clamped(local_time::unix_now_ns(), local_time::unix_or_built())
     }
 
     fn monotonic_nanos(&self) -> u64 {
@@ -324,28 +329,27 @@ impl EntropyProvider for CranosEntropyProvider {
 struct CranosBlobStore;
 
 fn validate_segment(segment: &str) -> Result<(), BlobStoreError> {
-    if segment.is_empty()
-        || segment.starts_with('.')
-        || segment.contains("..")
-        || segment.encode_utf16().count() > 255
-        || !segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !is_valid_blob_segment(segment) {
         return Err(BlobStoreError::InvalidKey(String::from(segment)));
     }
     Ok(())
 }
 
 fn namespace_dir(namespace: &str) -> Result<String, BlobStoreError> {
-    validate_segment(namespace)?;
-    Ok(format!("{BLOB_ROOT}/{namespace}"))
+    let mut path = String::new();
+    if !write_blob_namespace_dir_into(BLOB_ROOT, namespace, &mut path) {
+        return Err(BlobStoreError::InvalidKey(String::from(namespace)));
+    }
+    Ok(path)
 }
 
 fn blob_path(namespace: &str, key: &str) -> Result<String, BlobStoreError> {
     validate_segment(namespace)?;
-    validate_segment(key)?;
-    Ok(format!("{BLOB_ROOT}/{namespace}/{key}"))
+    let mut path = String::new();
+    if !write_blob_path_into(BLOB_ROOT, namespace, key, &mut path) {
+        return Err(BlobStoreError::InvalidKey(String::from(key)));
+    }
+    Ok(path)
 }
 
 impl BlobStore for CranosBlobStore {
@@ -549,15 +553,7 @@ pub fn poll_audio_input() {
     };
     let n = if active.uses_headset {
         let bytes = audio::read_native_mic_pcm(&mut active.pcm_scratch);
-        let samples = (bytes / 2) & !1;
-        const INV_I16: f32 = 1.0 / 32_768.0;
-        for (dst, &[lo, hi]) in active.f32_scratch[..samples]
-            .iter_mut()
-            .zip(active.pcm_scratch[..samples * 2].as_chunks::<2>().0)
-        {
-            *dst = f32::from(i16::from_le_bytes([lo, hi])) * INV_I16;
-        }
-        samples
+        pcm_i16le_stereo_to_f32(&active.pcm_scratch[..bytes], &mut active.f32_scratch)
     } else {
         hda::poll_mic();
         hda::drain_mic_f32(&mut active.f32_scratch)

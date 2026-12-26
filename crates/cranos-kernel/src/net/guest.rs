@@ -5,6 +5,10 @@ use crate::sync::{SpinMutex, SpinMutexGuard};
 use cranos_runtime::{
     guest_net::{Link, Ports, Router, VrPeerGrant},
     guest_talk::Talk,
+    kernel_naga_net_input_pal_hotpath::{
+        GuestNetCounters, GuestNetStatusSnapshot, vr_grants_conflict,
+        write_guest_net_status_json_into,
+    },
     surface::Binding,
 };
 
@@ -62,19 +66,6 @@ fn link_for(st: &NetStack, iface: IfaceId) -> Option<Link> {
         gateway: lease.gw,
         dns: lease.dns,
     })
-}
-
-fn vr_grants_conflict(a: VrPeerGrant, b: VrPeerGrant) -> bool {
-    if a.tcp_port == b.tcp_port {
-        return true;
-    }
-    if let (Some(ua), Some(ub)) = (a.udp_ports, b.udp_ports)
-        && ua.first() <= ub.last()
-        && ub.first() <= ua.last()
-    {
-        return true;
-    }
-    false
 }
 
 fn select_egress_link(
@@ -261,20 +252,25 @@ pub fn reset_session(id: Binding) {
 }
 
 pub fn status(id: Binding) -> String {
-    let slot = active();
-    if let Some(entry) = slot.iter().flatten().find(|entry| entry.id() == id) {
-        match entry {
-            GuestNetSlot::Bound { router: r, .. } => format!(
-                r#"{{"sent":{},"received":{},"denied":{},"dropped":{},"peak_queued":{}}}"#,
-                r.sent, r.received, r.denied, r.dropped, r.high_water
-            ),
-            GuestNetSlot::Pending { .. } => {
-                String::from(r#"{"pending":true,"sent":0,"received":0,"denied":0,"dropped":0,"peak_queued":0}"#)
+    let snap = {
+        let slot = active();
+        match slot.iter().flatten().find(|entry| entry.id() == id) {
+            Some(GuestNetSlot::Bound { router: r, .. }) => {
+                GuestNetStatusSnapshot::Bound(GuestNetCounters {
+                    sent: r.sent,
+                    received: r.received,
+                    denied: r.denied,
+                    dropped: r.dropped,
+                    peak_queued: r.high_water,
+                })
             }
+            Some(GuestNetSlot::Pending { .. }) => GuestNetStatusSnapshot::Pending,
+            None => GuestNetStatusSnapshot::Missing,
         }
-    } else {
-        "null".into()
-    }
+    };
+    let mut out = String::new();
+    write_guest_net_status_json_into(snap, &mut out);
+    out
 }
 
 /// Returns `true` when this guest runs with the network permission.

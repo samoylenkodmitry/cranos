@@ -10,13 +10,19 @@
 //!   compositor (`live_window::handle_meta_v2_result`, `present_v2`, `poll_event_v2`).
 //! - Coordinates explicit `RecoveryDesktop` switching without input duplication or stuck keys.
 
-use alloc::format;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::guest_eth::GuestEthBridge;
 use cranos_runtime::guest_tcp::{LocalTcpServer, TcpEvent, WIN_AGENT_TCP_PORT};
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    build_unmap_meta_v2, clear_with_bounded_retention, derive_win_app_label,
+    encode_heartbeat_ack_frame, encode_heartbeat_frame, encode_hello_ack_frame,
+    encode_launch_app_into, encode_look_frame, encode_win_event_frame, encode_win_mapped_frame,
+    write_launch_error_into,
+};
 use cranos_runtime::surface::{Binding, KEY, RESIZE};
 use cranos_runtime::win_agent_proto::{
     AGENT_PROTO_VERSION, AgentFrame, AgentStreamDecoder, CAP_FRAME_REQUEST, FIRST_PROOF_HOST_CAPS,
@@ -27,8 +33,8 @@ use cranos_runtime::win_lifecycle::{
     WindowContinuityProof, WindowsEnvController, WindowsLaunchInbox,
 };
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2,
-    REQUEST_SHIFT, WM_V2_VERSION, WindowMetaV2,
+    CLOSE_REQUEST, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2, REQUEST_SHIFT,
+    WM_V2_VERSION,
 };
 
 use crate::sync::SpinMutex;
@@ -113,8 +119,7 @@ pub fn enqueue_app_launch(
         }
     }
     let display_label = if label.trim().is_empty() {
-        let file = exe_path.rsplit(['\\', '/']).next().unwrap_or(&exe_path);
-        file.strip_suffix(".exe").unwrap_or(file).into()
+        String::from(derive_win_app_label(&label, &exe_path))
     } else {
         label
     };
@@ -299,7 +304,9 @@ pub struct WinAgentHost {
     local_to_host: Vec<MappedWinLink>,
     held_raw_desktop_keys: Vec<u32>,
     pending_desktop_key_releases: Vec<u32>,
-    pending_agent_key_releases: Vec<(u32, u64, u32)>,
+    pending_agent_key_releases: VecDeque<(u32, u64, u32)>,
+    rx_frame: AgentFrame,
+    tx_scratch: Vec<u8>,
     last_heartbeat_tx_ns: u64,
     /// The look of the desktop that the agent has, or 0.
     look: u64,
@@ -343,7 +350,9 @@ impl WinAgentHost {
             local_to_host: Vec::new(),
             held_raw_desktop_keys: Vec::new(),
             pending_desktop_key_releases: Vec::new(),
-            pending_agent_key_releases: Vec::new(),
+            pending_agent_key_releases: VecDeque::new(),
+            rx_frame: AgentFrame::Heartbeat { millis: 0 },
+            tx_scratch: Vec::new(),
             last_heartbeat_tx_ns: 0,
             look: 0,
             frames_decoded: 0,
@@ -390,6 +399,8 @@ impl WinAgentHost {
         self.held_raw_desktop_keys.clear();
         self.pending_desktop_key_releases.clear();
         self.pending_agent_key_releases.clear();
+        self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.tx_scratch, 4096);
         self.ctrl.on_vm_stopped();
         clear_global_state_for_binding(b);
         crate::smp::wake_bsp();
@@ -474,6 +485,8 @@ impl WinAgentHost {
         self.held_raw_desktop_keys.clear();
         self.pending_desktop_key_releases.clear();
         self.pending_agent_key_releases.clear();
+        self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.tx_scratch, 4096);
     }
 
     /// Processes a TCP lifecycle event returned by `GuestEthBridge::handle_tx_frame_with_tcp`.
@@ -527,7 +540,7 @@ impl WinAgentHost {
                     {
                         let entry = (link.local_win_id, link.host_token, evdev_code);
                         if !self.pending_agent_key_releases.contains(&entry) {
-                            self.pending_agent_key_releases.push(entry);
+                            self.pending_agent_key_releases.push_back(entry);
                         }
                     }
                 }
@@ -583,15 +596,17 @@ impl WinAgentHost {
             }
         }
         if self.tcp.is_connected() && self.decoder.buffered_bytes() > 0 {
+            let mut rx_frame =
+                core::mem::replace(&mut self.rx_frame, AgentFrame::Heartbeat { millis: 0 });
             for _ in 0..32 {
-                match self.decoder.pop_frame() {
-                    Ok(Some(frame)) => {
-                        self.handle_frame(frame, binding, now_ns);
+                match self.decoder.pop_frame_into(&mut rx_frame) {
+                    Ok(true) => {
+                        self.handle_frame(&rx_frame, binding, now_ns);
                         if !self.tcp.is_connected() {
                             break;
                         }
                     }
-                    Ok(None) => break,
+                    Ok(false) => break,
                     Err(err) => {
                         kprintln!("[win-agent] stream error on decode ({err:?}) — resetting TCP");
                         self.tcp.force_reset();
@@ -600,6 +615,9 @@ impl WinAgentHost {
                     }
                 }
             }
+            if self.tcp.is_connected() {
+                self.rx_frame = rx_frame;
+            }
         }
 
         // 4. Flush any urgent agent key-up releases emitted on switch into RecoveryDesktop
@@ -607,22 +625,22 @@ impl WinAgentHost {
         //    like Shift never stick inside Windows), then when Ready flush launches & v2 events.
         if self.tcp.is_connected() && !self.pending_agent_key_releases.is_empty() {
             while let Some(&(local_win_id, host_token, evdev_code)) =
-                self.pending_agent_key_releases.first()
+                self.pending_agent_key_releases.front()
             {
                 if !self.tcp.can_send_urgent() {
                     break;
                 }
-                let wire_ev = AgentFrame::WinEvent {
-                    kind: KEY,
-                    a: evdev_code,
-                    b: 0,
+                let wire_ev = encode_win_event_frame(
+                    KEY,
+                    evdev_code,
+                    0,
                     local_win_id,
                     host_token,
-                    scale_milli: cranos_runtime::window_protocol_v2::SCALE_1X_MILLI,
-                    state_flags: 0,
-                };
-                if self.tcp.send_urgent(&wire_ev.encode(), now_ns) {
-                    self.pending_agent_key_releases.remove(0);
+                    cranos_runtime::window_protocol_v2::SCALE_1X_MILLI,
+                    0,
+                );
+                if self.tcp.send_urgent(&wire_ev, now_ns) {
+                    self.pending_agent_key_releases.pop_front();
                     self.events_sent = self.events_sent.saturating_add(1);
                 } else {
                     break;
@@ -634,16 +652,25 @@ impl WinAgentHost {
             // A program reads the look at its start, so the look goes first.
             let look = cranos_shell::theme::guest_answer();
             if look != self.look && self.tcp.can_send_urgent() {
-                let frame = AgentFrame::Look { dark: look == 1 };
-                if self.tcp.send_urgent(&frame.encode(), now_ns) {
+                let frame = encode_look_frame(look == 1);
+                if self.tcp.send_urgent(&frame, now_ns) {
                     self.look = look;
                 }
             }
             while self.ctrl.peek_ready_launch().is_some() {
                 let mut q = QUEUE.lock();
+                let tx_scratch = &mut self.tx_scratch;
+                let tcp = &mut self.tcp;
                 let sent = q.launches.dispatch_next(&mut self.ctrl, |launch| {
-                    self.tcp
-                        .send_normal(&AgentFrame::from(launch).encode(), now_ns)
+                    encode_launch_app_into(
+                        launch.req_id.0,
+                        launch.run_id.0,
+                        &launch.exe_path,
+                        &launch.args,
+                        &launch.working_dir,
+                        tx_scratch,
+                    );
+                    tcp.send_normal(tx_scratch, now_ns)
                 });
                 if sent.is_none() {
                     break;
@@ -691,16 +718,16 @@ impl WinAgentHost {
                         }
                         continue;
                     }
-                    let wire_ev = AgentFrame::WinEvent {
+                    let wire_ev = encode_win_event_frame(
                         kind,
-                        a: ev.a(),
-                        b: ev.b(),
+                        ev.a(),
+                        ev.b(),
                         local_win_id,
-                        host_token: ev.r8,
-                        scale_milli: ev.r9,
-                        state_flags: ev.r10,
-                    };
-                    if self.tcp.send_urgent(&wire_ev.encode(), now_ns) {
+                        ev.r8,
+                        ev.r9,
+                        ev.r10,
+                    );
+                    if self.tcp.send_urgent(&wire_ev, now_ns) {
                         self.events_sent = self.events_sent.saturating_add(1);
                     } else if kind == RESIZE
                         && let Some(hid) = host_id
@@ -715,10 +742,8 @@ impl WinAgentHost {
 
             if now_ns.saturating_sub(self.last_heartbeat_tx_ns) >= HEARTBEAT_INTERVAL_NS {
                 self.last_heartbeat_tx_ns = now_ns;
-                let hb = AgentFrame::Heartbeat {
-                    millis: now_ns / 1_000_000,
-                };
-                let _ = self.tcp.send_urgent(&hb.encode(), now_ns);
+                let hb = encode_heartbeat_frame(now_ns / 1_000_000);
+                let _ = self.tcp.send_urgent(&hb, now_ns);
             }
         }
 
@@ -791,6 +816,8 @@ impl WinAgentHost {
         self.active_negotiated_caps = 0;
         self.look = 0;
         self.pending_agent_key_releases.clear();
+        self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
+        clear_with_bounded_retention(&mut self.tx_scratch, 4096);
         self.ctrl.on_agent_disconnected();
     }
 
@@ -800,13 +827,13 @@ impl WinAgentHost {
             return;
         };
         for link in core::mem::take(&mut self.local_to_host) {
-            let unmap = build_unmap_meta(link.local_win_id, link.host_token);
+            let unmap = build_unmap_meta_v2(link.local_win_id, link.host_token);
             let _ = live_window::handle_meta_v2_result(b, &unmap);
             self.ctrl.unmap_window(link.host_id);
         }
     }
 
-    fn handle_frame(&mut self, frame: AgentFrame, binding: Option<Binding>, now_ns: u64) {
+    fn handle_frame(&mut self, frame: &AgentFrame, binding: Option<Binding>, now_ns: u64) {
         match frame {
             AgentFrame::Hello {
                 proto_ver,
@@ -817,6 +844,8 @@ impl WinAgentHost {
                 completed_receipts,
                 ..
             } => {
+                let (proto_ver, caps, win_session_id, user_sid_hash) =
+                    (*proto_ver, *caps, *win_session_id, *user_sid_hash);
                 if proto_ver != AGENT_PROTO_VERSION {
                     kprintln!("[win-agent] unsupported protocol version {proto_ver} — resetting");
                     self.tcp.force_reset();
@@ -846,11 +875,11 @@ impl WinAgentHost {
 
                 if self.ever_connected {
                     let proofs: Vec<(RunId, WindowContinuityProof)> = live_windows
-                        .into_iter()
-                        .map(|(rid, p)| (RunId(rid), p))
+                        .iter()
+                        .map(|&(rid, p)| (RunId(rid), p))
                         .collect();
                     let receipts: Vec<RequestId> =
-                        completed_receipts.into_iter().map(RequestId).collect();
+                        completed_receipts.iter().copied().map(RequestId).collect();
                     let summary = self
                         .ctrl
                         .on_agent_reconnected(sgen, agen, &proofs, &receipts);
@@ -860,7 +889,7 @@ impl WinAgentHost {
                                 self.local_to_host.iter().position(|l| l.host_id == *retired)
                             {
                                 let link = self.local_to_host.swap_remove(pos);
-                                let unmap = build_unmap_meta(link.local_win_id, link.host_token);
+                                let unmap = build_unmap_meta_v2(link.local_win_id, link.host_token);
                                 let _ = live_window::handle_meta_v2_result(b, &unmap);
                             }
                         }
@@ -878,13 +907,13 @@ impl WinAgentHost {
                             }
                             let min_commit_seq = binding
                                 .map_or(0, |b| live_window::v2_newest_commit_seq(b, link.host_id));
-                            let mapped = AgentFrame::WinMapped {
-                                local_win_id: link.local_win_id,
-                                host_id: link.host_id.0,
-                                host_token: link.host_token,
+                            let mapped = encode_win_mapped_frame(
+                                link.local_win_id,
+                                link.host_id.0,
+                                link.host_token,
                                 min_commit_seq,
-                            };
-                            let _ = self.tcp.send_urgent(&mapped.encode(), now_ns);
+                            );
+                            let _ = self.tcp.send_urgent(&mapped, now_ns);
                         }
                     }
                     kprintln!(
@@ -907,11 +936,8 @@ impl WinAgentHost {
                         negotiated_caps
                     );
                 }
-                let ack = AgentFrame::HelloAck {
-                    agent_gen: agen.0,
-                    caps: negotiated_caps,
-                };
-                let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
+                let ack = encode_hello_ack_frame(agen.0, negotiated_caps);
+                let _ = self.tcp.send_urgent(&ack, now_ns);
             }
             AgentFrame::SessionState {
                 state,
@@ -922,7 +948,7 @@ impl WinAgentHost {
                 else {
                     return;
                 };
-                if self.last_win_session != Some((win_session_id, user_sid_hash)) {
+                if self.last_win_session != Some((*win_session_id, *user_sid_hash)) {
                     self.ctrl.on_session_locked();
                     self.retire_all_open_resizes(binding);
                     return;
@@ -951,7 +977,7 @@ impl WinAgentHost {
                 let (Some(b), Some(sgen)) = (binding, self.active_session_gen) else {
                     return;
                 };
-                match live_window::handle_meta_v2_result(b, &meta) {
+                match live_window::handle_meta_v2_result(b, meta) {
                     MetaResultV2::Mapped {
                         host_id,
                         host_token,
@@ -965,7 +991,7 @@ impl WinAgentHost {
                             host_id,
                             RunId(u64::from(meta.launch_id)),
                             sgen,
-                            proof,
+                            *proof,
                         );
                         self.local_to_host
                             .retain(|l| l.local_win_id != meta.local_win_id);
@@ -974,13 +1000,8 @@ impl WinAgentHost {
                             host_id,
                             host_token,
                         });
-                        let reply = AgentFrame::WinMapped {
-                            local_win_id: meta.local_win_id,
-                            host_id: host_id.0,
-                            host_token,
-                            min_commit_seq: 0,
-                        };
-                        let _ = self.tcp.send_urgent(&reply.encode(), now_ns);
+                        let reply = encode_win_mapped_frame(meta.local_win_id, host_id.0, host_token, 0);
+                        let _ = self.tcp.send_urgent(&reply, now_ns);
                         kprintln!(
                             "[win-agent] mapped local={} host={} launch={} kind={} modal={} title='{}'",
                             meta.local_win_id,
@@ -1026,7 +1047,16 @@ impl WinAgentHost {
                 let Some(b) = binding else {
                     return;
                 };
-                let Some(rgba) = decode_frame_to_rgba8(width, height, encoding, &data) else {
+                let (local_win_id, host_token, commit_seq, width, height, encoding, request) = (
+                    *local_win_id,
+                    *host_token,
+                    *commit_seq,
+                    *width,
+                    *height,
+                    *encoding,
+                    *request,
+                );
+                let Some(rgba) = decode_frame_to_rgba8(width, height, encoding, data) else {
                     return;
                 };
                 let request = if (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0 {
@@ -1062,6 +1092,7 @@ impl WinAgentHost {
                 run_id,
                 outcome,
             } => {
+                let (req_id, run_id) = (*req_id, *run_id);
                 let failed = matches!(outcome, LaunchOutcome::Failed { .. });
                 if !QUEUE
                     .lock()
@@ -1083,7 +1114,7 @@ impl WinAgentHost {
                     }
                     LaunchOutcome::Failed { code, message } => {
                         self.launches_failed = self.launches_failed.saturating_add(1);
-                        self.last_launch_error = format!("code={code}: {message}");
+                        write_launch_error_into(&mut self.last_launch_error, *code, message);
                         kprintln!(
                             "[win-agent] launch req={req_id} run={run_id} failed code={code}: {message}"
                         );
@@ -1095,12 +1126,13 @@ impl WinAgentHost {
             }
             // The agent tells the clock of Windows when it opens a program.
             AgentFrame::Heartbeat { millis } => {
+                let millis = *millis;
                 self.clock_off_ms = match crate::local_time::guest_ns() / 1_000_000 {
                     0 => None,
                     right => Some(millis as i64 - right as i64),
                 };
-                let ack = AgentFrame::HeartbeatAck { millis };
-                let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
+                let ack = encode_heartbeat_ack_frame(millis);
+                let _ = self.tcp.send_urgent(&ack, now_ns);
             }
             AgentFrame::HelloAck { .. }
             | AgentFrame::WinMapped { .. }
@@ -1115,31 +1147,5 @@ impl WinAgentHost {
 impl Drop for WinAgentHost {
     fn drop(&mut self) {
         self.shutdown_cleanup();
-    }
-}
-
-fn build_unmap_meta(local_win_id: u32, host_token: u64) -> WindowMetaV2 {
-    WindowMetaV2 {
-        version: WM_V2_VERSION,
-        op: MetaOpV2::Unmap as u32,
-        local_win_id,
-        parent_local_id: 0,
-        launch_id: 0,
-        kind: 0,
-        modal_scope: 0,
-        flags: 0,
-        min_w: 0,
-        min_h: 0,
-        max_w: 0,
-        max_h: 0,
-        anchor_x: 0,
-        anchor_y: 0,
-        anchor_w: 0,
-        anchor_h: 0,
-        host_token,
-        configure_serial: 0,
-        title: [0u8; 64],
-        app_id: [0u8; 48],
-        reserved: [0u8; 8],
     }
 }

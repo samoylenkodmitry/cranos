@@ -78,37 +78,70 @@ impl From<Command> for MenuItem {
 
 const SEPARATOR_H: f32 = 11.0;
 const PAD: f32 = 5.0;
-/// Side of the check mark or the symbol.
+// Side of the check mark or the symbol.
 const MARK: f32 = 14.0;
-/// A menu does not grow wider than this for a note.
+// A menu does not grow wider than this for a note.
 const NOTE_W: f32 = 260.0;
 const NOTE_LINE_H: f32 = 16.0;
 
-/// Splits a note into the lines of a menu with this width.
+// Splits a note into the lines of a menu with this width.
 fn note_lines(note: &str, menu: f32) -> Vec<String> {
-    split_lines(note, menu - 2.0 * (PAD + space::S), |line| text_width(line, size::SMALL))
+    let mut out = Vec::new();
+    split_lines_into(note, menu - 2.0 * (PAD + space::S), |line| text_width(line, size::SMALL), &mut out);
+    out
 }
 
-fn split_lines(note: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
+/// Wraps `note` into `out` within `room` using `width`, avoiding per-word temporary allocations.
+pub fn split_lines_into(note: &str, room: f32, width: impl Fn(&str) -> f32, out: &mut Vec<String>) {
+    out.clear();
     for word in note.split_whitespace() {
-        if let Some(line) = lines.last_mut() {
-            let longer = format!("{line} {word}");
-            if width(&longer) <= room {
-                *line = longer;
+        if let Some(line) = out.last_mut() {
+            let prev_len = line.len();
+            line.push(' ');
+            line.push_str(word);
+            if width(line) <= room {
+                continue;
+            }
+            line.truncate(prev_len);
+        }
+        out.push(String::from(word));
+    }
+}
+
+/// Counts wrapped lines for `note` within `room` using reusable `scratch` with zero `Vec` allocations.
+pub fn split_lines_count(note: &str, room: f32, width: impl Fn(&str) -> f32, scratch: &mut String) -> usize {
+    scratch.clear();
+    let mut count = 0usize;
+    for word in note.split_whitespace() {
+        if count > 0 {
+            scratch.push(' ');
+            scratch.push_str(word);
+            if width(scratch) <= room {
                 continue;
             }
         }
-        lines.push(word.into());
+        scratch.clear();
+        scratch.push_str(word);
+        count += 1;
     }
-    lines
+    count
+}
+
+#[cfg(test)]
+fn split_lines(note: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut out = Vec::new();
+    split_lines_into(note, room, width, &mut out);
+    out
 }
 
 impl MenuItem {
-    fn height(&self, menu: f32) -> f32 {
+    fn height(&self, menu: f32, scratch: &mut String) -> f32 {
         match self {
             Self::Command(_) | Self::Title(_) => metric::CONTROL_H,
-            Self::Note(note) => note_lines(note, menu).len() as f32 * NOTE_LINE_H + 2.0 * space::XS,
+            Self::Note(note) => {
+                let count = split_lines_count(note, menu - 2.0 * (PAD + space::S), |line| text_width(line, size::SMALL), scratch);
+                count as f32 * NOTE_LINE_H + 2.0 * space::XS
+            }
             Self::Separator => SEPARATOR_H,
         }
     }
@@ -121,7 +154,8 @@ impl MenuItem {
 /// Height of a menu with these lines. The window of a menu needs it before the layout.
 pub fn menu_height(items: &[MenuItem]) -> f32 {
     let width = if items.iter().any(|item| matches!(item, MenuItem::Note(_))) { menu_width(items) } else { 0.0 };
-    items.iter().map(|item| item.height(width)).sum::<f32>() + 2.0 * PAD
+    let mut scratch = String::new();
+    items.iter().map(|item| item.height(width, &mut scratch)).sum::<f32>() + 2.0 * PAD
 }
 
 /// Width that shows each label and its hint in full, within limits.
@@ -145,7 +179,7 @@ pub fn Menu(items: Vec<MenuItem>) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
     // Check marks and symbols stand in one column, so all labels start at one line.
     let gutter = items.iter().any(MenuItem::marked);
-    let width = menu_width(&items);
+    let width = if items.iter().any(|item| matches!(item, MenuItem::Note(_))) { menu_width(&items) } else { 0.0 };
     Column(
         Modifier::empty().fill_max_size().padding(PAD).vertical_scroll(scroll, false),
         ColumnSpec::default(),
@@ -162,7 +196,7 @@ pub fn Menu(items: Vec<MenuItem>) {
     );
 }
 
-/// One command of a menu. The row under the pointer has the accent color.
+// One command of a menu. The row under the pointer has the accent color.
 #[composable]
 fn MenuRow(command: Command, gutter: bool) {
     let p = palette();
@@ -237,7 +271,7 @@ fn MenuNote(lines: Vec<String>) {
     );
 }
 
-/// Space and line between two blocks of a menu.
+// Space and line between two blocks of a menu.
 #[composable]
 fn MenuSeparator() {
     Box(

@@ -5,8 +5,8 @@
 
 use super::{
     AcquireGuard, ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE, VenusClientLease,
-    VenusGuestInfo, close_client_actions, lock_state, lock_state_ro, notify_service_tx_ready, pop_guest_completion,
-    release_client_ref,
+    VenusGuestInfo, close_client_actions, lock_state, lock_state_ro, notify_service_tx_ready,
+    pop_guest_completion_into, release_client_ref,
 };
 use crate::npt::NptTable;
 use alloc::string::String;
@@ -142,8 +142,8 @@ impl VenusClientLease {
         if !self.kept {
             return Ok(());
         }
-        while let Some(done) = pop_guest_completion(self.grant) {
-            if let Some(GuestNptAction::Map(map_spans)) = done.npt_action {
+        while let Some((_, _, action)) = pop_guest_completion_into(self.grant, &mut []) {
+            if let Some(GuestNptAction::Map(map_spans)) = action {
                 npt.apply_diff(&NptDiff { unmap_guest_ranges: Vec::new(), map_spans }, || {})?;
             }
         }

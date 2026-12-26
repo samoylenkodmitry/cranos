@@ -6,6 +6,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::net_iface::LinkKind;
+use cranos_runtime::net_irq::{ArmOutcome, IrqMode, NicIrqStats};
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
 use cranos_runtime::wifi::init::{FirmwareStep, WifiInitOps, WifiInitOutcome, WifiInitScheduler};
@@ -566,6 +567,49 @@ impl NetDevice for Ax200NetDevice {
             .map_or((0, 0), |svc| svc.ctrl.hw().counters())
     }
 
+    fn irq_stats(&self) -> NicIrqStats {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return NicIrqStats::default();
+        }
+        let guard = WIFI_STATE.lock();
+        guard
+            .as_ref()
+            .map_or_else(NicIrqStats::default, |svc| svc.ctrl.hw().irq_stats())
+    }
+
+    fn arm_rx_irq_for_idle(&mut self) -> ArmOutcome {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return ArmOutcome::NotCapable;
+        }
+        let Some(mut guard) = WIFI_STATE.try_lock() else {
+            return ArmOutcome::RxAlreadyPending;
+        };
+        let Some(svc) = guard.as_mut() else {
+            return ArmOutcome::NotCapable;
+        };
+        let sw_rx_pending = svc.ctrl.rx_queue_len() > 0;
+        svc.ctrl.hw_mut().arm_rx_irq_for_idle(sw_rx_pending)
+    }
+
+    fn disarm_rx_irq_on_wake(&mut self, irq_fired: bool) -> bool {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = WIFI_STATE.lock();
+        let Some(svc) = guard.as_mut() else {
+            return false;
+        };
+        svc.ctrl.hw_mut().disarm_rx_irq_on_wake(irq_fired)
+    }
+
+    fn suspend_rx_irq(&mut self) {
+        if let Some(mut guard) = WIFI_STATE.try_lock()
+            && let Some(svc) = guard.as_mut()
+        {
+            svc.ctrl.hw_mut().suspend_rx_irq();
+        }
+    }
+
     fn shutdown_dma(&self) {
         // Delegates to the single idempotent, non-blocking shutdown path shared with cpu::reboot().
         shutdown_for_reboot();
@@ -940,8 +984,24 @@ fn fmt_mac(mac: [u8; 6]) -> String {
     )
 }
 
+pub fn irq_stats() -> NicIrqStats {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return NicIrqStats::default();
+    }
+    let guard = WIFI_STATE.lock();
+    guard
+        .as_ref()
+        .map_or_else(NicIrqStats::default, |svc| svc.ctrl.hw().irq_stats())
+}
+
 pub fn status_json() -> String {
     let info = status_info();
+    let irq = irq_stats();
+    let rx_irqs = if irq.mode == IrqMode::Msi {
+        irq.wakes
+    } else {
+        0
+    };
     let scans = scan_results();
     let profiles = saved_profiles();
 
@@ -993,7 +1053,7 @@ pub fn status_json() -> String {
     prof_arr.push(']');
 
     format!(
-        "{{\"available\":{},\"airgap_blocked\":{},\"state\":\"{}\",\"data_port_open\":{},\"mac\":\"{}\",\"fw_version\":\"{}\",\"ssid\":{},\"bssid\":{},\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":{},\"link_mode\":\"{}\",\"channel_width_mhz\":{},\"link_speed_mbps\":{},\"retry_attempts\":{},\"last_error\":{},\"tx_packets\":{},\"rx_packets\":{},\"tx_errors\":{},\"rx_ccmp_errors\":{},\"rx_replays\":{},\"rx_duplicates\":{},\"rx_replays_ooo\":{},\"scan_results\":{},\"saved_profiles\":{}}}",
+        "{{\"available\":{},\"airgap_blocked\":{},\"state\":\"{}\",\"data_port_open\":{},\"mac\":\"{}\",\"fw_version\":\"{}\",\"ssid\":{},\"bssid\":{},\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":{},\"link_mode\":\"{}\",\"channel_width_mhz\":{},\"link_speed_mbps\":{},\"retry_attempts\":{},\"last_error\":{},\"tx_packets\":{},\"rx_packets\":{},\"tx_errors\":{},\"rx_ccmp_errors\":{},\"rx_replays\":{},\"rx_duplicates\":{},\"rx_replays_ooo\":{},\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"scan_results\":{},\"saved_profiles\":{}}}",
         info.available,
         info.airgap_blocked,
         info.state,
@@ -1018,6 +1078,12 @@ pub fn status_json() -> String {
         info.rx_replays,
         info.rx_duplicates,
         info.rx_replays_ooo,
+        irq.mode.as_str(),
+        irq.vector,
+        rx_irqs,
+        irq.arms,
+        irq.wakes,
+        irq.races_caught,
         scan_arr,
         prof_arr,
     )

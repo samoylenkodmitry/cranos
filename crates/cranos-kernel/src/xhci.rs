@@ -4,6 +4,11 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use cranos_runtime::driver_sdk::{
     UsbEndpointDesc, UsbInterfaceDesc, validate_usb_control_setup,
 };
+use cranos_runtime::hda_xhci_hotpath::{
+    XHCI_SLOT_ADB, XHCI_SLOT_GENERIC, XHCI_SLOT_HID, XHCI_SLOT_HUB, XHCI_SLOT_NCM, XhciEventKind,
+    XhciSlotDispatch, adb_rx_prepare_append, advance_event_ring, decode_hid_boot_keyboard,
+    decode_hid_button_changes, decode_xhci_event_trb, format_usb_port_into,
+};
 use cranos_runtime::hid_mouse::MouseReport;
 use cranos_runtime::usb_generic::{
     Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES,
@@ -125,7 +130,6 @@ const TRB_TYPE_STOP_EP: u32 = 15;
 const TRB_TYPE_SET_TR_DEQ: u32 = 16;
 const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_CMD_COMPLETION: u32 = 33;
-const TRB_TYPE_PORT_STATUS_CHANGE: u32 = 34;
 
 const MAX_PORTS_TRACKED: usize = 64;
 const MAX_HUB_DEPTH: u8 = 3;
@@ -238,13 +242,9 @@ impl Hub {
 }
 
 /// Formats a root hub port and optional xHCI 20-bit downstream hub route (for example `"1.2"`).
-pub fn format_port(port: u8, mut route: u32) -> String {
-    let mut out = alloc::format!("{port}");
-    while route != 0 {
-        out.push_str(&alloc::format!(".{}", route & 0xF));
-        route >>= 4;
-    }
-    out
+pub fn format_port(port: u8, route: u32) -> String {
+    let mut buf = [0u8; 24];
+    String::from(format_usb_port_into(port, route, &mut buf))
 }
 
 fn xhci_intr_interval(speed: u32, raw_interval: u8) -> u32 {
@@ -497,12 +497,12 @@ impl AdbDevice {
         if cc == 1 || cc == 13 {
             let got = (ADB_IN_XFER_BYTES as usize).saturating_sub(residual);
             if got > 0 {
-                if self.rx_pos > 0 && self.rx_pos == self.rx_buf.len() {
-                    self.rx_buf.clear();
-                    self.rx_pos = 0;
-                }
-                let room = ADB_MAX_BUFFERED_RX.saturating_sub(self.rx_buf.len());
-                let keep = got.min(room);
+                let keep = adb_rx_prepare_append(
+                    &mut self.rx_buf,
+                    &mut self.rx_pos,
+                    got,
+                    ADB_MAX_BUFFERED_RX,
+                );
                 if keep > 0 {
                     let src =
                         unsafe { core::slice::from_raw_parts(self.in_dma_phys as *const u8, keep) };
@@ -856,7 +856,8 @@ struct XhciController {
     port_probe_attempts: [u8; MAX_PORTS_TRACKED],
     port_next_retry_ns: [u64; MAX_PORTS_TRACKED],
     last_port_scan_ns: u64,
-    pending_hotplug: Vec<u8>,
+    pending_hotplug_mask: u64,
+    slot_dispatch: XhciSlotDispatch,
     raw_dev_ctx: u64,
     raw_in_ctx: u64,
     raw_ep0_phys: u64,
@@ -932,271 +933,329 @@ impl XhciController {
         );
     }
 
-    fn pop_event(&mut self) -> Option<Trb> {
+    fn rebuild_slot_dispatch(&mut self) {
+        self.slot_dispatch.clear();
+        for hub in &self.hubs {
+            self.slot_dispatch.mark(hub.slot_id, XHCI_SLOT_HUB);
+        }
+        for dev in &self.hid_devices {
+            self.slot_dispatch.mark(dev.slot_id, XHCI_SLOT_HID);
+        }
+        if let Some(ref ncm) = self.ncm_device {
+            self.slot_dispatch.mark(ncm.slot_id, XHCI_SLOT_NCM);
+        }
+        if let Some(ref adb) = self.adb_device {
+            self.slot_dispatch.mark(adb.slot_id, XHCI_SLOT_ADB);
+        }
+        for dev in self.generic_usb_devices.iter().flatten() {
+            self.slot_dispatch.mark(dev.slot_id, XHCI_SLOT_GENERIC);
+        }
+    }
+
+    #[inline]
+    fn commit_erdp(&self) {
+        let next_erdp = self.evt_ring_phys + (self.evt_deq as u64) * 16;
+        // Write ERDP with EHB (bit 3) cleared/acked
+        self.wr64(self.rt_base + 0x20 + 0x18, next_erdp | (1 << 3));
+    }
+
+    fn pop_event_no_erdp(&mut self) -> Option<Trb> {
         let ptr = unsafe { (self.evt_ring_phys as *const Trb).add(self.evt_deq) };
         let trb = Trb::read_event(self.evt_cycle, |word| unsafe {
             ptr.cast::<u32>().add(word).read_volatile()
         })?;
-        self.evt_deq += 1;
-        if self.evt_deq == EVENT_RING_LEN {
-            self.evt_deq = 0;
-            self.evt_cycle = !self.evt_cycle;
-        }
-        let next_erdp = self.evt_ring_phys + (self.evt_deq as u64) * 16;
-        // Write ERDP with EHB (bit 3) cleared/acked
-        self.wr64(self.rt_base + 0x20 + 0x18, next_erdp | (1 << 3));
+        (self.evt_deq, self.evt_cycle) =
+            advance_event_ring(self.evt_deq, self.evt_cycle, EVENT_RING_LEN);
         Some(trb)
     }
 
-    fn stash_hotplug_event(&mut self, ev: Trb) {
-        let port = ((ev.param >> 24) & 0xFF) as u8;
-        if port >= 1 && port <= self.max_ports && !self.pending_hotplug.contains(&port) {
-            self.pending_hotplug.push(port);
+    fn pop_event(&mut self) -> Option<Trb> {
+        let trb = self.pop_event_no_erdp()?;
+        self.commit_erdp();
+        Some(trb)
+    }
+
+    fn stash_hotplug_port(&mut self, port: u8) {
+        let max_p = self.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+        if port >= 1 && port <= max_p {
+            self.pending_hotplug_mask |= 1u64 << port;
         }
     }
 
     /// Gives an event to its device when nobody waits for it.
     fn pass_on(&mut self, ev: Trb) {
-        match (ev.control >> 10) & 0x3F {
-            TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
-            TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
-            TRB_TYPE_CMD_COMPLETION => self.take_stick_command(&ev),
-            _ => {}
+        match decode_xhci_event_trb(ev.param, ev.status, ev.control) {
+            XhciEventKind::Transfer { .. } => self.dispatch_transfer_event(ev),
+            XhciEventKind::PortStatusChange { port } => self.stash_hotplug_port(port),
+            XhciEventKind::CommandCompletion { .. } => self.take_stick_command(&ev),
+            XhciEventKind::Other(_) => {}
         }
     }
 
     fn dispatch_transfer_event(&mut self, ev: Trb) {
-        if self.take_stick_transfer(&ev) {
+        if !self.sticks.is_empty() && self.take_stick_transfer(&ev) {
             return;
         }
-        let slot_id = ((ev.control >> 24) & 0xFF) as u8;
-        let dci = ((ev.control >> 16) & 0x1F) as u8;
-        let cc = (ev.status >> 24) & 0xFF;
-        let residual = (ev.status & 0x00FF_FFFF) as usize;
+        let XhciEventKind::Transfer {
+            slot_id,
+            dci,
+            cc,
+            residual,
+            trb_addr,
+        } = decode_xhci_event_trb(ev.param, ev.status, ev.control)
+        else {
+            return;
+        };
+        let cc = u32::from(cc);
+        let slot_flags = self.slot_dispatch.flags(slot_id);
 
-        if dci == 1
-            && let Some(lights) = self.hid_devices.iter_mut().filter(|dev| dev.slot_id == slot_id).find_map(|dev| dev.lights.as_mut())
+        if (slot_flags & XHCI_SLOT_HID) != 0
+            && dci == 1
+            && let Some(lights) = self
+                .hid_devices
+                .iter_mut()
+                .filter(|dev| dev.slot_id == slot_id)
+                .find_map(|dev| dev.lights.as_mut())
         {
             match lights.sending {
-                Some((last, report)) if ev.param == last && matches!(cc, 1 | 13) => {
+                Some((last, report)) if trb_addr == last && matches!(cc, 1 | 13) => {
                     (lights.shown, lights.sending) = (Some(report), None);
                 }
                 _ => lights.refused |= !matches!(cc, 1 | 13 | 26..=28),
             }
             return;
         }
-        if self.hubs.iter_mut().any(|hub| hub.hear(slot_id, dci, cc, residual)) {
+        if (slot_flags & XHCI_SLOT_HUB) != 0
+            && self
+                .hubs
+                .iter_mut()
+                .any(|hub| hub.hear(slot_id, dci, cc, residual))
+        {
             return;
         }
-        let mut requeue: Option<(u8, u8)> = None;
-        for dev in &mut self.hid_devices {
-            if dev.slot_id != slot_id || dev.dci != dci {
-                continue;
-            }
-            if dev.halted {
-                return;
-            }
-            let cur_buf = dev.buf_phys + (dev.rx_head as u64) * 64;
-            dev.rx_head = (dev.rx_head + 1) % HID_IN_SLOTS;
-            if cc == 1 || cc == 13 {
-                dev.events = dev.events.saturating_add(1);
-                let got_len = (dev.report_len as usize).saturating_sub(residual);
-                let data = unsafe { core::slice::from_raw_parts(cur_buf as *const u8, got_len) };
-                match dev.kind {
-                    HidKind::Keyboard if data.len() >= 8 => {
-                        let mods = data[0];
-                        if mods != dev.prev_mods {
-                            dev.prev_mods = mods;
-                            input::push_modifiers(mods);
-                        }
-                        let keys = &data[2..8];
-                        for &old in &dev.prev_keys {
-                            if old >= 4 && !keys.contains(&old) {
-                                input::push_key(old, false);
+        if (slot_flags & XHCI_SLOT_HID) != 0 {
+            let mut requeue: Option<(u8, u8)> = None;
+            for dev in &mut self.hid_devices {
+                if dev.slot_id != slot_id || dev.dci != dci {
+                    continue;
+                }
+                if dev.halted {
+                    return;
+                }
+                let cur_buf = dev.buf_phys + (dev.rx_head as u64) * 64;
+                dev.rx_head = (dev.rx_head + 1) % HID_IN_SLOTS;
+                if cc == 1 || cc == 13 {
+                    dev.events = dev.events.saturating_add(1);
+                    let got_len = (dev.report_len as usize).saturating_sub(residual);
+                    let data =
+                        unsafe { core::slice::from_raw_parts(cur_buf as *const u8, got_len) };
+                    match dev.kind {
+                        HidKind::Keyboard => {
+                            if let Some(delta) =
+                                decode_hid_boot_keyboard(dev.prev_mods, &dev.prev_keys, data)
+                            {
+                                if let Some(mods) = delta.mod_changed {
+                                    input::push_modifiers(mods);
+                                }
+                                for &old in &delta.released[..delta.released_len] {
+                                    input::push_key(old, false);
+                                }
+                                for &key in &delta.pressed[..delta.pressed_len] {
+                                    input::push_key(key, true);
+                                }
+                                dev.prev_mods = delta.next_mods;
+                                dev.prev_keys = delta.next_keys;
                             }
                         }
-                        for &key in keys {
-                            if key >= 4 && !dev.prev_keys.contains(&key) {
-                                input::push_key(key, true);
+                        HidKind::Mouse | HidKind::Wheel(_) if data.len() >= 3 => {
+                            // A short packet cannot change either position or buttons.
+                            let (btns, dx, dy, wheel) = if let HidKind::Wheel(report) = dev.kind {
+                                match report.decode(data) {
+                                    Some((dx, dy, wheel)) => (data[0] & 7, dx, dy, wheel),
+                                    None => (dev.prev_mouse_btns, 0, 0, 0),
+                                }
+                            } else {
+                                (
+                                    data[0] & 7,
+                                    data[1] as i8 as i32,
+                                    data[2] as i8 as i32,
+                                    data.get(3).copied().unwrap_or(0) as i8,
+                                )
+                            };
+                            if dx != 0 || dy != 0 {
+                                input::push(InputEvent::MouseMove { dx, dy });
                             }
-                        }
-                        dev.prev_keys.copy_from_slice(keys);
-                    }
-                    HidKind::Mouse | HidKind::Wheel(_) if data.len() >= 3 => {
-                        // A short packet cannot change either position or buttons.
-                        let (btns, dx, dy, wheel) = if let HidKind::Wheel(report) = dev.kind {
-                            match report.decode(data) {
-                                Some((dx, dy, wheel)) => (data[0] & 7, dx, dy, wheel),
-                                None => (dev.prev_mouse_btns, 0, 0, 0),
+                            let btn_delta = decode_hid_button_changes(dev.prev_mouse_btns, btns);
+                            for bit in 0..3u8 {
+                                if let Some(pressed) = btn_delta.button_change(bit) {
+                                    input::push(InputEvent::MouseButton {
+                                        button: bit,
+                                        pressed,
+                                    });
+                                }
                             }
-                        } else {
-                            (data[0] & 7, data[1] as i8 as i32, data[2] as i8 as i32,
-                             data.get(3).copied().unwrap_or(0) as i8)
-                        };
-                        if dx != 0 || dy != 0 {
-                            input::push(InputEvent::MouseMove { dx, dy });
-                        }
-                        let changed = btns ^ dev.prev_mouse_btns;
-                        for bit in 0..3u8 {
-                            if (changed & (1 << bit)) != 0 {
-                                input::push(InputEvent::MouseButton {
-                                    button: bit,
-                                    pressed: (btns & (1 << bit)) != 0,
-                                });
-                            }
-                        }
-                        dev.prev_mouse_btns = btns;
-                        if wheel != 0 {
-                            input::push(InputEvent::MouseWheel { delta: wheel });
-                        }
-                    }
-                    HidKind::AbsMouse if data.len() >= 5 => {
-                        let btns = data[0] & 0x07;
-                        let x = u16::from_le_bytes([data[1], data[2]]).min(32767);
-                        let y = u16::from_le_bytes([data[3], data[4]]).min(32767);
-                        input::push(InputEvent::MouseAbs { x, y });
-                        let changed = btns ^ dev.prev_mouse_btns;
-                        for bit in 0..3u8 {
-                            if (changed & (1 << bit)) != 0 {
-                                input::push(InputEvent::MouseButton {
-                                    button: bit,
-                                    pressed: (btns & (1 << bit)) != 0,
-                                });
-                            }
-                        }
-                        dev.prev_mouse_btns = btns;
-                        if data.len() >= 6 {
-                            let wheel = data[5] as i8;
+                            dev.prev_mouse_btns = btn_delta.next_btns;
                             if wheel != 0 {
                                 input::push(InputEvent::MouseWheel { delta: wheel });
                             }
                         }
-                    }
-                    HidKind::Generic {
-                        vendor_id,
-                        product_id,
-                        interface,
-                    } if !data.is_empty() => {
-                        crate::driver_host::push_hid_report(
-                            cranos_runtime::driver_sdk::HidReport::new(
-                                vendor_id, product_id, interface, data,
-                            ),
-                        );
-                    }
-                    _ => {}
-                }
-            } else if !matches!(cc, 26..=28) {
-                if dev.kind == HidKind::Keyboard {
-                    input::keys_lost();
-                }
-                dev.errors = dev.errors.saturating_add(1);
-                if dev.errors <= 8 {
-                    kprintln!(
-                        "[xhci] HID port={} slot={} dci={} err cc={}",
-                        dev.port,
-                        dev.slot_id,
-                        dev.dci,
-                        cc
-                    );
-                }
-                if matches!(cc, 3 | 4 | 6) {
-                    dev.halted = true;
-                    return;
-                }
-            }
-
-            let next_buf = dev.buf_phys + (dev.rx_tail as u64) * 64;
-            dev.rx_tail = (dev.rx_tail + 1) % HID_IN_SLOTS;
-            dev.ring.push(
-                next_buf,
-                dev.report_len as u32,
-                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
-            );
-            requeue = Some((dev.slot_id, dev.dci));
-            break;
-        }
-        if let Some((s, d)) = requeue {
-            self.ring_doorbell(s, d as u32);
-            return;
-        }
-        let mut ncm_requeue: Option<(u8, u8)> = None;
-        if let Some(ncm) = self.ncm_device.as_mut()
-            && ncm.slot_id == slot_id
-        {
-            if dci == ncm.in_dci {
-                if ncm.in_halted {
-                    return;
-                }
-                let cur_buf = ncm.rx_buf_phys + (ncm.rx_head as u64) * NCM_SLOT_BYTES as u64;
-                ncm.rx_head = (ncm.rx_head + 1) % NCM_RX_SLOTS;
-                if cc == 1 || cc == 13 {
-                    let got_len = (ncm.in_ntb_size as usize).saturating_sub(residual);
-                    if got_len > 0 {
-                        let data =
-                            unsafe { core::slice::from_raw_parts(cur_buf as *const u8, got_len) };
-                        if cranos_runtime::usb_ncm::decode_ntb16(data, crate::net::usb::push_from_usb)
-                            .is_err()
-                        {
-                            crate::net::usb::note_rx_error();
+                        HidKind::AbsMouse if data.len() >= 5 => {
+                            let x = u16::from_le_bytes([data[1], data[2]]).min(32767);
+                            let y = u16::from_le_bytes([data[3], data[4]]).min(32767);
+                            input::push(InputEvent::MouseAbs { x, y });
+                            let btn_delta =
+                                decode_hid_button_changes(dev.prev_mouse_btns, data[0]);
+                            for bit in 0..3u8 {
+                                if let Some(pressed) = btn_delta.button_change(bit) {
+                                    input::push(InputEvent::MouseButton {
+                                        button: bit,
+                                        pressed,
+                                    });
+                                }
+                            }
+                            dev.prev_mouse_btns = btn_delta.next_btns;
+                            if data.len() >= 6 {
+                                let wheel = data[5] as i8;
+                                if wheel != 0 {
+                                    input::push(InputEvent::MouseWheel { delta: wheel });
+                                }
+                            }
                         }
+                        HidKind::Generic {
+                            vendor_id,
+                            product_id,
+                            interface,
+                        } if !data.is_empty() => {
+                            crate::driver_host::push_hid_report(
+                                cranos_runtime::driver_sdk::HidReport::new(
+                                    vendor_id, product_id, interface, data,
+                                ),
+                            );
+                        }
+                        _ => {}
                     }
                 } else if !matches!(cc, 26..=28) {
-                    ncm.rx_errors = ncm.rx_errors.saturating_add(1);
-                    if ncm.rx_errors <= 8 {
+                    if dev.kind == HidKind::Keyboard {
+                        input::keys_lost();
+                    }
+                    dev.errors = dev.errors.saturating_add(1);
+                    if dev.errors <= 8 {
                         kprintln!(
-                            "[xhci] NCM RX port={} slot={} dci={} err cc={}",
-                            ncm.port,
-                            ncm.slot_id,
-                            ncm.in_dci,
+                            "[xhci] HID port={} slot={} dci={} err cc={}",
+                            dev.port,
+                            dev.slot_id,
+                            dev.dci,
                             cc
                         );
                     }
                     if matches!(cc, 3 | 4 | 6) {
-                        ncm.in_halted = true;
+                        dev.halted = true;
                         return;
                     }
                 }
-                let next_buf = ncm.rx_buf_phys + (ncm.rx_tail as u64) * NCM_SLOT_BYTES as u64;
-                ncm.rx_tail = (ncm.rx_tail + 1) % NCM_RX_SLOTS;
-                ncm.in_ring.push(
+
+                let next_buf = dev.buf_phys + (dev.rx_tail as u64) * 64;
+                dev.rx_tail = (dev.rx_tail + 1) % HID_IN_SLOTS;
+                dev.ring.push(
                     next_buf,
-                    ncm.in_ntb_size,
+                    dev.report_len as u32,
                     (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
                 );
-                ncm_requeue = Some((ncm.slot_id, ncm.in_dci));
-            } else if dci == ncm.out_dci {
-                ncm.tx_in_flight = ncm.tx_in_flight.saturating_sub(1);
-                if cc != 1 && cc != 13 && !matches!(cc, 26..=28) {
-                    ncm.tx_errors = ncm.tx_errors.saturating_add(1);
-                    if ncm.tx_errors <= 8 {
-                        kprintln!(
-                            "[xhci] NCM TX port={} slot={} dci={} err cc={}",
-                            ncm.port,
-                            ncm.slot_id,
-                            ncm.out_dci,
-                            cc
-                        );
+                requeue = Some((dev.slot_id, dev.dci));
+                break;
+            }
+            if let Some((s, d)) = requeue {
+                self.ring_doorbell(s, d as u32);
+                return;
+            }
+        }
+        if (slot_flags & XHCI_SLOT_NCM) != 0 {
+            let mut ncm_requeue: Option<(u8, u8)> = None;
+            if let Some(ncm) = self.ncm_device.as_mut()
+                && ncm.slot_id == slot_id
+            {
+                if dci == ncm.in_dci {
+                    if ncm.in_halted {
+                        return;
                     }
-                    if matches!(cc, 3 | 4 | 6) {
-                        ncm.out_halted = true;
+                    let cur_buf = ncm.rx_buf_phys + (ncm.rx_head as u64) * NCM_SLOT_BYTES as u64;
+                    ncm.rx_head = (ncm.rx_head + 1) % NCM_RX_SLOTS;
+                    if cc == 1 || cc == 13 {
+                        let got_len = (ncm.in_ntb_size as usize).saturating_sub(residual);
+                        if got_len > 0 {
+                            let data = unsafe {
+                                core::slice::from_raw_parts(cur_buf as *const u8, got_len)
+                            };
+                            if cranos_runtime::usb_ncm::decode_ntb16(
+                                data,
+                                crate::net::usb::push_from_usb,
+                            )
+                            .is_err()
+                            {
+                                crate::net::usb::note_rx_error();
+                            }
+                        }
+                    } else if !matches!(cc, 26..=28) {
+                        ncm.rx_errors = ncm.rx_errors.saturating_add(1);
+                        if ncm.rx_errors <= 8 {
+                            kprintln!(
+                                "[xhci] NCM RX port={} slot={} dci={} err cc={}",
+                                ncm.port,
+                                ncm.slot_id,
+                                ncm.in_dci,
+                                cc
+                            );
+                        }
+                        if matches!(cc, 3 | 4 | 6) {
+                            ncm.in_halted = true;
+                            return;
+                        }
+                    }
+                    let next_buf = ncm.rx_buf_phys + (ncm.rx_tail as u64) * NCM_SLOT_BYTES as u64;
+                    ncm.rx_tail = (ncm.rx_tail + 1) % NCM_RX_SLOTS;
+                    ncm.in_ring.push(
+                        next_buf,
+                        ncm.in_ntb_size,
+                        (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                    );
+                    ncm_requeue = Some((ncm.slot_id, ncm.in_dci));
+                } else if dci == ncm.out_dci {
+                    ncm.tx_in_flight = ncm.tx_in_flight.saturating_sub(1);
+                    if cc != 1 && cc != 13 && !matches!(cc, 26..=28) {
+                        ncm.tx_errors = ncm.tx_errors.saturating_add(1);
+                        if ncm.tx_errors <= 8 {
+                            kprintln!(
+                                "[xhci] NCM TX port={} slot={} dci={} err cc={}",
+                                ncm.port,
+                                ncm.slot_id,
+                                ncm.out_dci,
+                                cc
+                            );
+                        }
+                        if matches!(cc, 3 | 4 | 6) {
+                            ncm.out_halted = true;
+                        }
                     }
                 }
             }
+            if let Some((s, d)) = ncm_requeue {
+                self.ring_doorbell(s, d as u32);
+                return;
+            }
         }
-        if let Some((s, d)) = ncm_requeue {
-            self.ring_doorbell(s, d as u32);
-            return;
-        }
-        if let Some(adb) = self.adb_device.as_mut()
+        if (slot_flags & XHCI_SLOT_ADB) != 0
+            && let Some(adb) = self.adb_device.as_mut()
             && adb.slot_id == slot_id
             && dci == adb.in_dci
         {
             adb.complete_in_event(ev);
             return;
         }
-        for dev in self.generic_usb_devices.iter_mut().flatten() {
-            if complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
-                return;
+        if (slot_flags & XHCI_SLOT_GENERIC) != 0 {
+            for dev in self.generic_usb_devices.iter_mut().flatten() {
+                if complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
+                    return;
+                }
             }
         }
     }
@@ -1235,14 +1294,18 @@ impl XhciController {
     }
 
     fn recover_halted_hid(&mut self) {
-        let targets: Vec<(usize, u8, u8)> = self
-            .hid_devices
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.halted)
-            .map(|(i, d)| (i, d.slot_id, d.dci))
-            .collect();
-        for (idx, slot_id, dci) in targets {
+        let mut targets = [(0usize, 0u8, 0u8); 16];
+        let mut target_count = 0usize;
+        for (i, d) in self.hid_devices.iter().enumerate() {
+            if d.halted && target_count < targets.len() {
+                targets[target_count] = (i, d.slot_id, d.dci);
+                target_count += 1;
+            }
+        }
+        if target_count == 0 {
+            return;
+        }
+        for &(idx, slot_id, dci) in &targets[..target_count] {
             let ep_ctrl = ((dci as u32) << 16) | ((slot_id as u32) << 24);
             if self.send_command(0, (TRB_TYPE_RESET_EP << 10) | ep_ctrl).is_none() {
                 continue;
@@ -1948,11 +2011,12 @@ impl XhciController {
                 in_halted: false,
                 in_last_err: 0,
                 in_zlp_seen: false,
-                rx_buf: Vec::new(),
+                rx_buf: Vec::with_capacity(8192),
                 rx_pos: 0,
                 composite_ncm: true,
             });
         }
+        self.rebuild_slot_dispatch();
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
     }
@@ -2056,10 +2120,11 @@ impl XhciController {
             in_halted: false,
             in_last_err: 0,
             in_zlp_seen: false,
-            rx_buf: Vec::new(),
+            rx_buf: Vec::with_capacity(8192),
             rx_pos: 0,
             composite_ncm: false,
         });
+        self.rebuild_slot_dispatch();
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
     }
@@ -2432,6 +2497,7 @@ impl XhciController {
             }
         }
         self.usb_devices.retain(|d| !holds(d.port, d.route));
+        self.rebuild_slot_dispatch();
         let child_slots: Vec<u8> =
             self.port_child_slots.extract_if(.., |(position, _)| gone.holds(*position)).map(|(_, slot)| slot).collect();
         let mut disabled_slots: Vec<(u8, bool)> = Vec::new();
@@ -2721,6 +2787,7 @@ impl XhciController {
             next_look: powered,
             faults: 0,
         });
+        self.rebuild_slot_dispatch();
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
     }
@@ -3467,13 +3534,14 @@ impl XhciController {
             });
         }
 
+        self.rebuild_slot_dispatch();
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
     }
 
-    fn scan_hotplug_ports(&mut self, now_ns: u64, force_ports: &[u8]) {
+    fn scan_hotplug_ports(&mut self, now_ns: u64, force_mask: u64) {
         let do_full_scan = now_ns.saturating_sub(self.last_port_scan_ns) >= 250_000_000;
-        if !do_full_scan && force_ports.is_empty() {
+        if !do_full_scan && force_mask == 0 {
             return;
         }
         if do_full_scan {
@@ -3481,7 +3549,7 @@ impl XhciController {
         }
         let max_p = self.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
         for port in 1..=max_p {
-            if !do_full_scan && !force_ports.contains(&port) {
+            if !do_full_scan && (force_mask & (1u64 << port)) == 0 {
                 continue;
             }
             let idx = port as usize;
@@ -3558,11 +3626,16 @@ impl XhciController {
     }
 
     fn poll_events_inner(&mut self, scan_hotplug: bool) {
+        let mut popped = 0usize;
         for _ in 0..64 {
-            let Some(ev) = self.pop_event() else {
+            let Some(ev) = self.pop_event_no_erdp() else {
                 break;
             };
+            popped += 1;
             self.pass_on(ev);
+        }
+        if popped > 0 {
+            self.commit_erdp();
         }
         self.pump_ncm_tx();
         self.pump_lights();
@@ -3570,8 +3643,8 @@ impl XhciController {
         if scan_hotplug {
             self.recover_halted_hid();
             self.recover_halted_ncm();
-            let hotplug_ports = core::mem::take(&mut self.pending_hotplug);
-            self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
+            let hotplug_mask = core::mem::take(&mut self.pending_hotplug_mask);
+            self.scan_hotplug_ports(cpu::now_nanos(), hotplug_mask);
             self.step_hubs(cpu::now_nanos());
         }
     }
@@ -3744,6 +3817,7 @@ impl XhciController {
         } else {
             self.generic_usb_devices.push(Some(dev));
         }
+        self.rebuild_slot_dispatch();
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
     }
@@ -3758,18 +3832,25 @@ impl XhciController {
         timeout_ms: u64,
     ) -> Result<usize, i64> {
         let device_iface_count = dev.total_alt0_ifaces;
-        let iface_eps: Vec<u8> = dev
+        let iface = dev
             .interfaces
             .iter()
             .find(|i| i.iface_num == iface_num)
-            .ok_or(ENOENT)?
-            .endpoints
-            .iter()
-            .flatten()
-            .map(|e| e.state.ep_addr)
-            .collect();
-        let validated =
-            validate_usb_control_setup(setup, iface_num, &iface_eps, device_iface_count)?;
+            .ok_or(ENOENT)?;
+        let mut iface_eps = [0u8; 32];
+        let mut ep_count = 0usize;
+        for ep in iface.endpoints.iter().flatten() {
+            if ep_count < iface_eps.len() {
+                iface_eps[ep_count] = ep.state.ep_addr;
+                ep_count += 1;
+            }
+        }
+        let validated = validate_usb_control_setup(
+            setup,
+            iface_num,
+            &iface_eps[..ep_count],
+            device_iface_count,
+        )?;
         if validated.dir_in {
             if data_in.len() < validated.w_length {
                 return Err(EINVAL);
@@ -4069,7 +4150,8 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
             port_probe_attempts: [0; MAX_PORTS_TRACKED],
             port_next_retry_ns: [0; MAX_PORTS_TRACKED],
             last_port_scan_ns: cpu::now_nanos(),
-            pending_hotplug: Vec::new(),
+            pending_hotplug_mask: 0,
+            slot_dispatch: XhciSlotDispatch::new(),
             raw_dev_ctx: 0,
             raw_in_ctx: 0,
             raw_ep0_phys: 0,
@@ -4571,20 +4653,26 @@ pub fn resolve_unique_generic_usb(
     pid: u16,
     iface_num: u8,
 ) -> Result<Option<u64>, alloc::string::String> {
-    let mut matches = Vec::new();
+    let mut matches = [0u64; 2];
+    let mut count = 0usize;
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        'outer: for ctrl in &*(&raw const XHCI_CONTROLLERS) {
             for dev in ctrl.generic_usb_devices.iter().flatten() {
                 if dev.vendor_id == vid
                     && dev.product_id == pid
                     && dev.interfaces.iter().any(|i| i.iface_num == iface_num)
                 {
-                    matches.push(dev.instance_id);
+                    matches[count] = dev.instance_id;
+                    count += 1;
+                    if count == matches.len() {
+                        break 'outer;
+                    }
                 }
             }
         }
     }
-    resolve_unique_usb_instance(matches).map_err(alloc::string::String::from)
+    resolve_unique_usb_instance(matches[..count].iter().copied())
+        .map_err(alloc::string::String::from)
 }
 
 /// Returns the mediated [`UsbInterfaceDesc`] for a pinned live `(instance_id, iface_num)`.

@@ -164,6 +164,18 @@ fn agent_rle_and_host_frame_decoder_handle_splits() {
             min_commit_seq: 42
         })
     );
+
+    // A message of a newer CranOS does not hold up the next one.
+    let mut unknown = Vec::new();
+    unknown.extend_from_slice(&0x7FFFu16.to_le_bytes());
+    unknown.extend_from_slice(&0u16.to_le_bytes());
+    unknown.extend_from_slice(&3u32.to_le_bytes());
+    unknown.extend_from_slice(&[1, 2, 3]);
+    dec.push(&unknown);
+    dec.push(&wm);
+    assert_eq!(dec.pop().unwrap(), Some(HostFrame::Unknown));
+    assert!(matches!(dec.pop().unwrap(), Some(HostFrame::WinMapped { host_id: 100, .. })));
+    assert_eq!(dec.pop().unwrap(), None);
 }
 
 #[test]

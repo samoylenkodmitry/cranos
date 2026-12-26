@@ -233,8 +233,100 @@ def run_test(
                     flush=True,
                 )
 
-            # Verify POST /vm/vtx_boot_linux handles both VT-x and non-VMX hosts cleanly.
-            linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=5000", {})
+            # Verify POST /vm/vtx_virtio_probe (modern virtio-mmio v2 blk + ring DMA + GSI 5 IRQ).
+            vio_code, raw_vio = client.post_json("/vm/vtx_virtio_probe", {})
+            vio_resp = json.loads(raw_vio)
+            print(
+                f"POST /vm/vtx_virtio_probe -> HTTP {vio_code}: {json.dumps(vio_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert vio_code == 200, (vio_code, vio_resp)
+                assert vio_resp["supported"] is True, vio_resp
+                assert vio_resp["ok"] is True, vio_resp
+                assert vio_resp["mmio_magic"] == 0x74726976, vio_resp
+                assert vio_resp["mmio_version"] == 2, vio_resp
+                assert vio_resp["mmio_device_id"] == 2, vio_resp
+                assert vio_resp["capacity_sectors"] == 16, vio_resp
+                assert vio_resp["write_status"] == 0, vio_resp
+                assert vio_resp["read_sec2_status"] == 0, vio_resp
+                assert vio_resp["read_sec0_status"] == 0, vio_resp
+                assert vio_resp["sector2_full_match"] is True, vio_resp
+                assert vio_resp["sector0_magic_match"] is True, vio_resp
+                assert vio_resp["used_idx"] == 3, vio_resp
+                assert vio_resp["guest_irq_count"] == 2, vio_resp
+                assert vio_resp["lapic_eois"] >= 2, vio_resp
+                assert vio_resp["sectors_written"] == 1, vio_resp
+                assert vio_resp["sectors_read"] == 2, vio_resp
+                assert vio_resp["dirty_sectors"] == [2], vio_resp
+                assert vio_resp["virtio_snapshot_crc_ok"] is True, vio_resp
+                assert vio_resp["halted"] is True, vio_resp
+                assert vio_resp["arena_bytes_after"] == 0, vio_resp
+                print(
+                    f"PASS Intel VT-x virtio-mmio v2 block probe: cap={vio_resp['capacity_sectors']}s "
+                    f"wr={vio_resp['sectors_written']} rd={vio_resp['sectors_read']} "
+                    f"used_idx={vio_resp['used_idx']} irqs={vio_resp['guest_irq_count']} "
+                    f"snap={vio_resp['virtio_snapshot_bytes']}B vpid={vio_resp['vpid']}",
+                    flush=True,
+                )
+            else:
+                assert vio_code == 501, (vio_code, vio_resp)
+                assert vio_resp["supported"] is False, vio_resp
+                assert vio_resp["ok"] is False, vio_resp
+                assert isinstance(vio_resp["error"], str) and vio_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), vio_resp
+                print(
+                    f"PASS Intel VT-x virtio probe non-VMX graceful fallback (HTTP 501): "
+                    f"{vio_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_smp_probe (2-vCPU shared-EPT INIT/SIPI + bidirectional IPI).
+            smp_code, raw_smp = client.post_json("/vm/vtx_smp_probe", {})
+            smp_resp = json.loads(raw_smp)
+            print(
+                f"POST /vm/vtx_smp_probe -> HTTP {smp_code}: {json.dumps(smp_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert smp_code == 200, (smp_code, smp_resp)
+                assert smp_resp["supported"] is True, smp_resp
+                assert smp_resp["ok"] is True, smp_resp
+                assert smp_resp["bsp_mailbox"] == 0xC4A00001, smp_resp
+                assert smp_resp["ap_echo"] == 0xC4A00001, smp_resp
+                assert smp_resp["ap_reply"] == 0xC4A0BEEF, smp_resp
+                assert smp_resp["bsp_ipi_count"] == 1, smp_resp
+                assert smp_resp["ap_sipi_vector"] == 0x08, smp_resp
+                assert smp_resp["ap_startup_gpa"] == 0x8000, smp_resp
+                assert smp_resp["bsp_eois"] >= 1, smp_resp
+                assert smp_resp["smp_snapshot_crc_ok"] is True, smp_resp
+                assert smp_resp["bsp_halted"] is True, smp_resp
+                assert smp_resp["ap_halted"] is True, smp_resp
+                assert smp_resp["arena_bytes_after"] == 0, smp_resp
+                print(
+                    f"PASS Intel VT-x 2-vCPU shared-EPT SMP INIT/SIPI + IPI: "
+                    f"vpids=({smp_resp['bsp_vpid']},{smp_resp['ap_vpid']}) "
+                    f"exits=({smp_resp['bsp_exits']},{smp_resp['ap_exits']}) "
+                    f"ap_reply=0x{smp_resp['ap_reply']:08x} ipis={smp_resp['bsp_ipi_count']} "
+                    f"snap={smp_resp['smp_snapshot_bytes']}B",
+                    flush=True,
+                )
+            else:
+                assert smp_code == 501, (smp_code, smp_resp)
+                assert smp_resp["supported"] is False, smp_resp
+                assert smp_resp["ok"] is False, smp_resp
+                assert isinstance(smp_resp["error"], str) and smp_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), smp_resp
+                print(
+                    f"PASS Intel VT-x SMP probe non-VMX graceful fallback (HTTP 501): "
+                    f"{smp_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_boot_linux boots through virtio-blk discovery & Ring-3 /init.
+            linux_code, raw_linux = client.post_json("/vm/vtx_boot_linux?max_exits=200000", {})
             linux_resp = json.loads(raw_linux)
             print(
                 f"POST /vm/vtx_boot_linux -> HTTP {linux_code}: {json.dumps(linux_resp)}",
@@ -247,13 +339,17 @@ def run_test(
                     assert linux_resp["ok"] is True, linux_resp
                     assert linux_resp["arena_bytes_after"] == 0, linux_resp
                     assert "Linux version" in linux_resp["serial"], linux_resp["serial"][:300]
+                    assert linux_resp.get("virtio_blk_detected") is True, linux_resp["serial"][-1500:]
+                    assert linux_resp.get("userspace_reached") is True, linux_resp["serial"][-1500:]
+                    assert linux_resp.get("halted") is True, linux_resp
                     if virt["vtx"]["vpid"]:
                         assert linux_resp["vpid"] >= 1, linux_resp
                     if linux_resp["ept_ad_enabled"]:
                         assert linux_resp["dirty_bytes"] > 0, linux_resp
                     print(
-                        f"PASS Intel VT-x Linux direct boot: exits={linux_resp['exits']} "
-                        f"intr_exits={linux_resp['intr_exits']} vpid={linux_resp['vpid']} "
+                        f"PASS Intel VT-x Linux userspace + virtio-blk boot: "
+                        f"exits={linux_resp['exits']} intr_exits={linux_resp['intr_exits']} "
+                        f"vpid={linux_resp['vpid']} virtio_reqs={linux_resp.get('virtio_requests_ok')} "
                         f"dirty_bytes={linux_resp['dirty_bytes']} "
                         f"serial_len={linux_resp['serial_len']}",
                         flush=True,
@@ -268,6 +364,389 @@ def run_test(
                 print(
                     f"PASS Intel VT-x Linux boot non-VMX graceful fallback (HTTP 501): "
                     f"{linux_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_zygote_probe (Ring-3 Linux checkpoint + dual-clone EPT CoW fork).
+            zyg_code, raw_zyg = client.post_json("/vm/vtx_zygote_probe", {})
+            zyg_resp = json.loads(raw_zyg)
+            print(
+                f"POST /vm/vtx_zygote_probe -> HTTP {zyg_code}: {json.dumps(zyg_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert zyg_resp["supported"] is True, zyg_resp
+                assert zyg_code in (200, 422), (zyg_code, zyg_resp)
+                if zyg_code == 200:
+                    assert zyg_resp["ok"] is True, zyg_resp
+                    assert zyg_resp["checkpoint_cpl"] == 3, zyg_resp
+                    assert zyg_resp["checkpoint_banner_seen"] is True, zyg_resp
+                    assert zyg_resp["snapshot_crc_ok"] is True, zyg_resp
+                    assert zyg_resp["clone_a_cpl"] == 3, zyg_resp
+                    assert zyg_resp["clone_b_cpl"] == 3, zyg_resp
+                    assert zyg_resp["clone_a_cow_pages"] >= 1, zyg_resp
+                    assert zyg_resp["clone_b_cow_pages"] >= 1, zyg_resp
+                    assert zyg_resp["clone_a_mutated"] == (0x5A594730 ^ 0x41414141), zyg_resp
+                    assert zyg_resp["clone_b_mutated"] == (0x5A594730 ^ 0x42424242), zyg_resp
+                    assert "CRANOS_VTX_CLONE_OK=41414141:1b180671" in zyg_resp["clone_a_serial"], zyg_resp
+                    assert "CRANOS_VTX_CLONE_OK=42424242:181b0572" in zyg_resp["clone_b_serial"], zyg_resp
+                    assert zyg_resp["base_sentinel_preserved"] is True, zyg_resp
+                    assert zyg_resp["clone_b_observed_base_sentinel"] is True, zyg_resp
+                    assert zyg_resp["clone_a_isolated_from_b"] is True, zyg_resp
+                    assert zyg_resp["distinct_vpids"] is True, zyg_resp
+                    assert zyg_resp["clone_a_resume_us"] < 50_000, zyg_resp
+                    assert zyg_resp["clone_b_resume_us"] < 50_000, zyg_resp
+                    assert zyg_resp["arena_bytes_after"] == 0, zyg_resp
+                    print(
+                        f"PASS Intel VT-x Ring-3 Linux zygote dual-clone CoW fork: "
+                        f"boot_us={zyg_resp['boot_to_checkpoint_us']} "
+                        f"clone_a=({zyg_resp['clone_a_resume_us']}us,{zyg_resp['clone_a_cow_pages']}p,vpid={zyg_resp['clone_a_vpid']}) "
+                        f"clone_b=({zyg_resp['clone_b_resume_us']}us,{zyg_resp['clone_b_cow_pages']}p,vpid={zyg_resp['clone_b_vpid']}) "
+                        f"snap={zyg_resp['snapshot_bytes']}B",
+                        flush=True,
+                    )
+            else:
+                assert zyg_code == 501, (zyg_code, zyg_resp)
+                assert zyg_resp["supported"] is False, zyg_resp
+                assert zyg_resp["ok"] is False, zyg_resp
+                assert isinstance(zyg_resp["error"], str) and zyg_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), zyg_resp
+                print(
+                    f"PASS Intel VT-x zygote probe non-VMX graceful fallback (HTTP 501): "
+                    f"{zyg_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_net_fb_probe (VirtIO-Net loopback + guest framebuffer present).
+            nf_code, raw_nf = client.post_json("/vm/vtx_net_fb_probe", {})
+            nf_resp = json.loads(raw_nf)
+            print(
+                f"POST /vm/vtx_net_fb_probe -> HTTP {nf_code}: {json.dumps(nf_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert nf_code == 200, (nf_code, nf_resp)
+                assert nf_resp["supported"] is True, nf_resp
+                assert nf_resp["ok"] is True, nf_resp
+                assert nf_resp["tx_frames"] == 1, nf_resp
+                assert nf_resp["rx_frames"] == 1, nf_resp
+                assert nf_resp["rx_payload_match"] is True, nf_resp
+                assert nf_resp["guest_rx_irqs"] == 1, nf_resp
+                assert nf_resp["fb_presents"] == 1, nf_resp
+                assert nf_resp["fb_crc32_match"] is True, nf_resp
+                assert nf_resp["fb_nonzero_pixels"] == 64 * 32, nf_resp
+                assert nf_resp["net_snapshot_crc_ok"] is True, nf_resp
+                assert nf_resp["halted"] is True, nf_resp
+                assert nf_resp["arena_bytes_after"] == 0, nf_resp
+                print(
+                    f"PASS Intel VT-x VirtIO-Net + Guest FB probe: "
+                    f"mac={nf_resp['guest_mac']} tx={nf_resp['tx_frames']} rx={nf_resp['rx_frames']} "
+                    f"irqs={nf_resp['guest_rx_irqs']} fb={nf_resp['fb_width']}x{nf_resp['fb_height']} "
+                    f"crc=0x{nf_resp['fb_crc32']:08x} snap={nf_resp['net_snapshot_bytes']}B "
+                    f"vpid={nf_resp['vpid']}",
+                    flush=True,
+                )
+            else:
+                assert nf_code == 501, (nf_code, nf_resp)
+                assert nf_resp["supported"] is False, nf_resp
+                assert nf_resp["ok"] is False, nf_resp
+                assert isinstance(nf_resp["error"], str) and nf_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), nf_resp
+                print(
+                    f"PASS Intel VT-x net+fb probe non-VMX graceful fallback (HTTP 501): "
+                    f"{nf_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_container_probe (live Linux 6.18.65 multi-plane container + CoW fork).
+            ctr_code, raw_ctr = client.post_json("/vm/vtx_container_probe", {})
+            ctr_resp = json.loads(raw_ctr)
+            print(
+                f"POST /vm/vtx_container_probe -> HTTP {ctr_code}: {json.dumps(ctr_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert ctr_resp["supported"] is True, ctr_resp
+                assert ctr_code in (200, 422), (ctr_code, ctr_resp)
+                if ctr_code == 200:
+                    assert ctr_resp["ok"] is True, ctr_resp
+                    assert ctr_resp["checkpoint_cpl"] == 3, ctr_resp
+                    assert ctr_resp["clone_cpl"] == 3, ctr_resp
+                    assert ctr_resp["ready_banner_seen"] is True, ctr_resp
+                    assert ctr_resp["virtio_blk_requests_ok"] >= 1, ctr_resp
+                    assert ctr_resp["block_magic"] == 0x4B53494454524956, ctr_resp
+                    assert ctr_resp["virtio_net_mmio_probed"] is True, ctr_resp
+                    assert ctr_resp["virtio_input_mmio_probed"] is True, ctr_resp
+                    assert ctr_resp["udp_tx_count"] >= 1, ctr_resp
+                    assert ctr_resp["udp_rx_count"] >= 1, ctr_resp
+                    assert ctr_resp["udp_ack_match"] is True, ctr_resp
+                    assert ctr_resp["base_fb_presents"] >= 1, ctr_resp
+                    assert ctr_resp["base_fb_nonzero"] == 64 * 32, ctr_resp
+                    assert ctr_resp["clone_fb_presents"] >= 1, ctr_resp
+                    assert ctr_resp["clone_fb_crc32"] != ctr_resp["base_fb_crc32"], ctr_resp
+                    assert ctr_resp["zygote_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["input_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["net_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["distinct_vpids"] is True, ctr_resp
+                    assert ctr_resp["clone_cow_pages"] >= 3, ctr_resp
+                    assert ctr_resp["base_sentinel_preserved"] is True, ctr_resp
+                    assert "CRANOS_VTX_CONTAINER_CLONE_OK" in ctr_resp["clone_serial"], ctr_resp
+                    assert ctr_resp["clone_resume_us"] < 50_000, ctr_resp
+                    assert ctr_resp["arena_bytes_after"] == 0, ctr_resp
+                    print(
+                        f"PASS Intel VT-x live Linux 6.18.65 5-plane container + CoW fork: "
+                        f"boot_us={ctr_resp['boot_to_checkpoint_us']} "
+                        f"clone_resume_us={ctr_resp['clone_resume_us']} "
+                        f"cow_pages={ctr_resp['clone_cow_pages']} "
+                        f"blk_reqs={ctr_resp['virtio_blk_requests_ok']} "
+                        f"udp=(tx={ctr_resp['udp_tx_count']},rx={ctr_resp['udp_rx_count']}) "
+                        f"fb=(0x{ctr_resp['base_fb_crc32']:08x}->0x{ctr_resp['clone_fb_crc32']:08x}) "
+                        f"vpids=({ctr_resp['base_vpid']},{ctr_resp['clone_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert ctr_code == 501, (ctr_code, ctr_resp)
+                assert ctr_resp["supported"] is False, ctr_resp
+                assert ctr_resp["ok"] is False, ctr_resp
+                assert isinstance(ctr_resp["error"], str) and ctr_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), ctr_resp
+                print(
+                    f"PASS Intel VT-x container probe non-VMX graceful fallback (HTTP 501): "
+                    f"{ctr_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_pool_probe (concurrent dual-container CoW pool + VirtIO-FS + NAT).
+            pool_code, raw_pool = client.post_json("/vm/vtx_pool_probe", {})
+            pool_resp = json.loads(raw_pool)
+            print(
+                f"POST /vm/vtx_pool_probe -> HTTP {pool_code}: {json.dumps(pool_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert pool_resp["supported"] is True, pool_resp
+                assert pool_code in (200, 422), (pool_code, pool_resp)
+                if pool_code == 200:
+                    assert pool_resp["ok"] is True, pool_resp
+                    assert pool_resp["checkpoint_cpl"] == 3, pool_resp
+                    assert pool_resp["a_cpl"] == 3 and pool_resp["b_cpl"] == 3, pool_resp
+                    assert pool_resp["virtio_fs_mmio_probed"] is True, pool_resp
+                    assert pool_resp["a_quanta"] >= 3 and pool_resp["b_quanta"] >= 5, pool_resp
+                    assert pool_resp["a_destroyed_while_b_active"] is True, pool_resp
+                    assert pool_resp["b_quanta_after_a_destroyed"] >= 1, pool_resp
+                    assert pool_resp["b_post_teardown_fs_ok"] is True, pool_resp
+                    assert pool_resp["a_secret"] == int.from_bytes(b"SECRET_A", "little"), pool_resp
+                    assert pool_resp["b_secret"] == int.from_bytes(b"SECRET_B", "little"), pool_resp
+                    assert pool_resp["a_sibling_status"] == 13, pool_resp
+                    assert pool_resp["a_traversal_status"] == 13, pool_resp
+                    assert pool_resp["b_sibling_status"] == 13, pool_resp
+                    assert pool_resp["b_traversal_status"] == 13, pool_resp
+                    assert pool_resp["a_udp_ack"] == int.from_bytes(b"ACK_A\x00\x00\x00", "little"), pool_resp
+                    assert pool_resp["b_udp_ack"] == int.from_bytes(b"ACK_B\x00\x00\x00", "little"), pool_resp
+                    assert pool_resp["nat_tx_routed"] == 2 and pool_resp["nat_rx_delivered"] == 2, pool_resp
+                    assert pool_resp["a_fb_crc32"] != pool_resp["b_fb_crc32"], pool_resp
+                    assert pool_resp["a_cow_pages"] >= 3 and pool_resp["b_cow_pages"] >= 3, pool_resp
+                    assert pool_resp["fs_a_snapshot_crc_ok"] is True, pool_resp
+                    assert pool_resp["fs_b_snapshot_crc_ok"] is True, pool_resp
+                    assert pool_resp["base_sentinel_preserved"] is True, pool_resp
+                    assert "CRANOS_VTX_POOL_DUAL_OK" in pool_resp["b_serial"], pool_resp
+                    assert pool_resp["active_slots_after"] == 0, pool_resp
+                    assert pool_resp["arena_bytes_after"] == 0, pool_resp
+                    assert pool_resp["a_fork_us"] < 50_000 and pool_resp["b_fork_us"] < 50_000, pool_resp
+                    print(
+                        f"PASS Intel VT-x live dual-container CoW pool + VirtIO-FS + NAT: "
+                        f"boot_us={pool_resp['boot_to_checkpoint_us']} "
+                        f"fork_us=(A:{pool_resp['a_fork_us']},B:{pool_resp['b_fork_us']}) "
+                        f"quanta=(A:{pool_resp['a_quanta']},B:{pool_resp['b_quanta']},B_after_A:{pool_resp['b_quanta_after_a_destroyed']}) "
+                        f"fb=(A:0x{pool_resp['a_fb_crc32']:08x},B:0x{pool_resp['b_fb_crc32']:08x}) "
+                        f"vpids=(base:{pool_resp['base_vpid']},A:{pool_resp['a_vpid']},B:{pool_resp['b_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert pool_code == 501, (pool_code, pool_resp)
+                assert pool_resp["supported"] is False, pool_resp
+                assert pool_resp["ok"] is False, pool_resp
+                assert isinstance(pool_resp["error"], str) and pool_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), pool_resp
+                print(
+                    f"PASS Intel VT-x pool probe non-VMX graceful fallback (HTTP 501): "
+                    f"{pool_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_mp_snd_probe (simultaneous dual-core AP VMX + VirtIO-Snd + Mixer).
+            mp_code, raw_mp = client.post_json("/vm/vtx_mp_snd_probe", {})
+            mp_resp = json.loads(raw_mp)
+            print(
+                f"POST /vm/vtx_mp_snd_probe -> HTTP {mp_code}: {json.dumps(mp_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert mp_resp["supported"] is True, mp_resp
+                assert mp_code in (200, 422), (mp_code, mp_resp)
+                if mp_code == 200:
+                    assert mp_resp["ok"] is True, mp_resp
+                    assert mp_resp["checkpoint_cpl"] == 3, mp_resp
+                    assert mp_resp["a_cpl"] == 3 and mp_resp["b_cpl"] == 3, mp_resp
+                    assert mp_resp["lapic_id_a"] != mp_resp["lapic_id_b"], mp_resp
+                    assert mp_resp["both_in_vmx_simultaneously"] is True, mp_resp
+                    assert mp_resp["virtio_snd_mmio_probed"] is True, mp_resp
+                    assert mp_resp["a_snd_status"] == 0x8000, mp_resp
+                    assert mp_resp["b_snd_status"] == 0x8000, mp_resp
+                    assert mp_resp["a_pcm_crc32"] != mp_resp["b_pcm_crc32"], mp_resp
+                    assert mp_resp["snd_a_snapshot_crc_ok"] is True, mp_resp
+                    assert mp_resp["snd_b_snapshot_crc_ok"] is True, mp_resp
+                    assert mp_resp["mixed_peak"] == 19000, mp_resp
+                    assert mp_resp["mixed_crc32"] != mp_resp["a_pcm_crc32"], mp_resp
+                    assert mp_resp["mixed_crc32"] != mp_resp["b_pcm_crc32"], mp_resp
+                    assert mp_resp["mixer_underruns"] == 0, mp_resp
+                    assert mp_resp["a_cow_pages"] >= 2 and mp_resp["b_cow_pages"] >= 2, mp_resp
+                    assert "CRANOS_VTX_MP_A_OK" in mp_resp["a_serial"], mp_resp
+                    assert "CRANOS_VTX_MP_B_OK" in mp_resp["b_serial"], mp_resp
+                    assert mp_resp["base_sentinel_preserved"] is True, mp_resp
+                    assert mp_resp["arena_bytes_after"] == 0, mp_resp
+                    print(
+                        f"PASS Intel VT-x live multi-core parallel VMX + VirtIO-Snd + Mixer: "
+                        f"dual_ap={mp_resp['dual_ap_mode']} cores=(apic {mp_resp['lapic_id_a']} || apic {mp_resp['lapic_id_b']}) "
+                        f"fork_us=(A:{mp_resp['a_fork_us']},B:{mp_resp['b_fork_us']}) "
+                        f"exec_us=(A:{mp_resp['a_exec_us']},B:{mp_resp['b_exec_us']}) "
+                        f"pcm_crc=(A:0x{mp_resp['a_pcm_crc32']:08x},B:0x{mp_resp['b_pcm_crc32']:08x},mix:0x{mp_resp['mixed_crc32']:08x}) "
+                        f"peak={mp_resp['mixed_peak']} underruns={mp_resp['mixer_underruns']} "
+                        f"vpids=(base:{mp_resp['base_vpid']},A:{mp_resp['a_vpid']},B:{mp_resp['b_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert mp_code == 501, (mp_code, mp_resp)
+                assert mp_resp["supported"] is False, mp_resp
+                assert mp_resp["ok"] is False, mp_resp
+                assert isinstance(mp_resp["error"], str) and mp_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), mp_resp
+                print(
+                    f"PASS Intel VT-x MP audio probe non-VMX graceful fallback (HTTP 501): "
+                    f"{mp_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_gpu_snap_probe (VirtIO-GPU 2D/Capset + CRNVTXP1 cold-reload).
+            gs_code, raw_gs = client.post_json("/vm/vtx_gpu_snap_probe", {})
+            gs_resp = json.loads(raw_gs)
+            print(
+                f"POST /vm/vtx_gpu_snap_probe -> HTTP {gs_code}: {json.dumps(gs_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert gs_resp["supported"] is True, gs_resp
+                assert gs_code in (200, 422), (gs_code, gs_resp)
+                if gs_code == 200:
+                    assert gs_resp["ok"] is True, gs_resp
+                    assert gs_resp["checkpoint_cpl"] == 3, gs_resp
+                    assert gs_resp["reload_cpl"] == 3, gs_resp
+                    assert gs_resp["base_banner_seen"] is True, gs_resp
+                    assert gs_resp["virtio_gpu_mmio_probed"] is True, gs_resp
+                    assert gs_resp["capsets_verified"] is True, gs_resp
+                    assert gs_resp["crc_base"] != 0, gs_resp
+                    assert gs_resp["crc_reloaded"] != 0, gs_resp
+                    assert gs_resp["crc_reloaded"] != gs_resp["crc_base"], gs_resp
+                    assert gs_resp["gpu_flush_count"] >= 2, gs_resp
+                    assert gs_resp["gpu_snapshot_crc_ok"] is True, gs_resp
+                    assert gs_resp["persisted_bytes"] > 0, gs_resp
+                    assert gs_resp["zero_pages_elided"] > 0, gs_resp
+                    assert gs_resp["lz4_pages"] > 0, gs_resp
+                    assert gs_resp["arena_bytes_mid"] == 0, gs_resp
+                    assert gs_resp["reload_cow_pages"] >= 3, gs_resp
+                    assert "CRANOS_VTX_GPU_RELOAD_OK" in gs_resp["reload_serial"], gs_resp
+                    assert gs_resp["reload_sentinel_preserved"] is True, gs_resp
+                    assert gs_resp["arena_bytes_after"] == 0, gs_resp
+                    print(
+                        f"PASS Intel VT-x live VirtIO-GPU + CRNVTXP1 cold-reload Zygote: "
+                        f"boot_us={gs_resp['boot_to_checkpoint_us']} persist_us={gs_resp['persist_us']} "
+                        f"reload_ram_us={gs_resp['cold_reload_ram_us']} fork_us={gs_resp['reload_fork_us']} "
+                        f"exec_us={gs_resp['reload_exec_us']} persisted={gs_resp['persisted_bytes']}B "
+                        f"zero_elided={gs_resp['zero_pages_elided']}/{gs_resp['total_pages']} "
+                        f"lz4_pages={gs_resp['lz4_pages']} drm_init={gs_resp['linux_drm_initialized']} "
+                        f"crc=(base:0x{gs_resp['crc_base']:08x},reload:0x{gs_resp['crc_reloaded']:08x}) "
+                        f"arena_mid={gs_resp['arena_bytes_mid']} arena_after={gs_resp['arena_bytes_after']}",
+                        flush=True,
+                    )
+            else:
+                assert gs_code == 501, (gs_code, gs_resp)
+                assert gs_resp["supported"] is False, gs_resp
+                assert gs_resp["ok"] is False, gs_resp
+                assert isinstance(gs_resp["error"], str) and gs_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), gs_resp
+                print(
+                    f"PASS Intel VT-x GPU cold-reload probe non-VMX graceful fallback (HTTP 501): "
+                    f"{gs_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_smp_huge_probe (simultaneous dual-core shared-EPT SMP + 2 MiB EPT hugepage lazy CoW).
+            sh_code, raw_sh = client.post_json("/vm/vtx_smp_huge_probe", {})
+            sh_resp = json.loads(raw_sh)
+            print(
+                f"POST /vm/vtx_smp_huge_probe -> HTTP {sh_code}: {json.dumps(sh_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert sh_resp["supported"] is True, sh_resp
+                assert sh_code in (200, 422), (sh_code, sh_resp)
+                if sh_code == 200:
+                    assert sh_resp["ok"] is True, sh_resp
+                    assert sh_resp["vcpu0_host_apic"] != sh_resp["vcpu1_host_apic"], sh_resp
+                    assert sh_resp["both_in_vmx_simultaneously"] is True, sh_resp
+                    assert sh_resp["init_sipi_booted"] is True, sh_resp
+                    assert sh_resp["sipi_ignored_count"] >= 1, sh_resp
+                    assert sh_resp["ap_realmode_magic"] == 0x534D5031, sh_resp
+                    assert sh_resp["shared_atomic_counter"] == 2000, sh_resp
+                    assert sh_resp["ipi_0_to_1"] == 4 and sh_resp["ipi_1_to_0"] == 4, sh_resp
+                    assert sh_resp["smp_snapshot_crc_ok"] is True, sh_resp
+                    assert sh_resp["huge_2m_pages_base"] == 64, sh_resp
+                    assert sh_resp["ept_table_pages_base"] == 3, sh_resp
+                    assert sh_resp["leaf_reduction_factor"] == 512, sh_resp
+                    assert sh_resp["huge_2m_pages_before_cow"] == 64, sh_resp
+                    assert sh_resp["clone_a_lazy_splits_2m_to_4k"] > 0, sh_resp
+                    assert (
+                        sh_resp["clone_a_cow_4k_pages"]
+                        > sh_resp["clone_a_lazy_splits_2m_to_4k"]
+                    ), sh_resp
+                    assert sh_resp["clone_a_huge_2m_preserved"] > 0, sh_resp
+                    assert (
+                        sh_resp["clone_a_huge_2m_preserved"]
+                        + sh_resp["clone_a_lazy_splits_2m_to_4k"]
+                        == 64
+                    ), sh_resp
+                    assert sh_resp["clone_b_lazy_splits_2m_to_4k"] > 0, sh_resp
+                    assert sh_resp["clone_b_huge_2m_preserved"] > 0, sh_resp
+                    assert sh_resp["clones_isolated"] is True, sh_resp
+                    assert sh_resp["arena_bytes_after"] == 0, sh_resp
+                    print(
+                        f"PASS Intel VT-x live simultaneous dual-AP SMP + 2 MiB EPT hugepage lazy CoW: "
+                        f"cores=(apic {sh_resp['vcpu0_host_apic']} || apic {sh_resp['vcpu1_host_apic']}) "
+                        f"smp_us={sh_resp['smp_wall_us']} lock_xadd={sh_resp['shared_atomic_counter']} "
+                        f"ipis=(0->1:{sh_resp['ipi_0_to_1']},1->0:{sh_resp['ipi_1_to_0']}) "
+                        f"sipi_ignored={sh_resp['sipi_ignored_count']} "
+                        f"huge2m=(base:{sh_resp['huge_2m_pages_base']},tables:{sh_resp['ept_table_pages_base']},512x) "
+                        f"clone_a=(splits:{sh_resp['clone_a_lazy_splits_2m_to_4k']},cow4k:{sh_resp['clone_a_cow_4k_pages']},kept2m:{sh_resp['clone_a_huge_2m_preserved']},us:{sh_resp['clone_a_resume_us']}) "
+                        f"clone_b=(splits:{sh_resp['clone_b_lazy_splits_2m_to_4k']},cow4k:{sh_resp['clone_b_cow_4k_pages']},kept2m:{sh_resp['clone_b_huge_2m_preserved']},us:{sh_resp['clone_b_resume_us']}) "
+                        f"arena_after={sh_resp['arena_bytes_after']}",
+                        flush=True,
+                    )
+            else:
+                assert sh_code == 501, (sh_code, sh_resp)
+                assert sh_resp["supported"] is False, sh_resp
+                assert sh_resp["ok"] is False, sh_resp
+                assert isinstance(sh_resp["error"], str) and sh_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), sh_resp
+                print(
+                    f"PASS Intel VT-x SMP+Hugepage probe non-VMX graceful fallback (HTTP 501): "
+                    f"{sh_resp['error']}",
                     flush=True,
                 )
 
@@ -294,7 +773,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
-    parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
+    parser.add_argument("--cpus", type=int, default=4, help="Guest vCPU count")
     parser.add_argument("--memory-mib", type=int, default=4096, help="Guest RAM in MiB")
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
     parser.add_argument(

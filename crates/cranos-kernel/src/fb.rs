@@ -8,9 +8,10 @@ use core::arch::x86_64::{
     _mm256_stream_si256,
 };
 #[cfg(feature = "avx2")]
-use self::blend::{blend_solid_row_avx2, composite_rgba_row_transparent_avx2};
+use self::blend::{blend_solid_row_avx2, composite_rgba_row_transparent_avx2, pack_rgba_px};
 use self::blend::{
-    blend_solid_row_scalar, composite_rgba_row_transparent_scalar, pack_rgba_px, unpack_rgb_px,
+    blend_solid_row_scalar, composite_rgba_row_opaque_scalar,
+    composite_rgba_row_transparent_scalar, unpack_rgb_px,
 };
 use core::ops::Range;
 #[cfg(feature = "avx2")]
@@ -875,12 +876,15 @@ pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFo
     if fb.width == 0 || fb.height == 0 || fb.shadow.is_empty() {
         return None;
     }
+    let px_count = (fb.width as usize)
+        .saturating_mul(fb.height as usize)
+        .min(fb.shadow.len());
     let stride_bytes = (fb.width as usize).saturating_mul(4);
-    let total_bytes = stride_bytes.saturating_mul(fb.height as usize);
+    let total_bytes = px_count.saturating_mul(4);
+    // SAFETY: `fb.shadow` is a live `Vec<u32>` on x86_64 little-endian holding packed XRGB8888 pixels.
+    let bytes = unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
     let mut out = Vec::with_capacity(total_bytes);
-    for &px in fb.shadow.iter().take((fb.width as usize).saturating_mul(fb.height as usize)) {
-        out.extend_from_slice(&px.to_le_bytes());
-    }
+    out.extend_from_slice(bytes);
     let fmt = if fb.format == PixelFormat::Bgrx8 {
         DesktopPixelFormat::Bgrx8
     } else {
@@ -889,9 +893,30 @@ pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFo
     Some((fb.width, fb.height, stride_bytes, fmt, out))
 }
 
-pub(crate) fn write_shadow_pixels(src: &[u32]) {
-    write_shadow_pixels_no_seq(src);
+pub(crate) fn write_shadow_pixels_strided(
+    src: &[u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> bool {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    let fb = unsafe { &mut *ptr };
+    if cranos_runtime::vram_layout::copy_strided_pixels_into(
+        &mut fb.shadow,
+        src,
+        width,
+        height,
+        stride_px,
+    )
+    .is_none()
+    {
+        return false;
+    }
     mark_live_content_completed();
+    true
 }
 
 pub(crate) fn write_shadow_pixels_no_seq(src: &[u32]) {
@@ -2007,11 +2032,6 @@ pub struct Framebuffer {
     ptr: *mut u32,
     shadow: Vec<u32>,
     publish_staging: Vec<u32>,
-    blur_a: Vec<u32>,
-    blur_b: Vec<u32>,
-    blur_col_r: Vec<u32>,
-    blur_col_g: Vec<u32>,
-    blur_col_b: Vec<u32>,
     frame_seq: u64,
     pub width: u32,
     pub height: u32,
@@ -2030,11 +2050,6 @@ impl Framebuffer {
             ptr: info.phys_addr as *mut u32,
             shadow: alloc::vec![0u32; px_count],
             publish_staging: Vec::new(),
-            blur_a: Vec::new(),
-            blur_b: Vec::new(),
-            blur_col_r: Vec::new(),
-            blur_col_g: Vec::new(),
-            blur_col_b: Vec::new(),
             frame_seq: 1,
             width: info.width,
             height: info.height,
@@ -2434,10 +2449,11 @@ impl Framebuffer {
                     }
                     continue;
                 }
-                let src_row = &rgba[src_off..src_off + copy_w * 4];
-                for col in 0..copy_w {
-                    self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
-                }
+                composite_rgba_row_opaque_scalar(
+                    &rgba[src_off..src_off + copy_w * 4],
+                    &mut self.shadow[sh_off..sh_off + copy_w],
+                    bgrx,
+                );
             } else {
                 #[cfg(feature = "avx2")]
                 if avx2 {
@@ -2552,18 +2568,24 @@ pub fn encode_topdown_bmp(width: u32, height: u32, pixels: &[u8], is_bgra: bool)
     let src_row = w * 4;
     for y in 0..h {
         let s = y * src_row;
+        if s >= pixels.len() {
+            break;
+        }
+        let avail_px = ((pixels.len() - s) / 4).min(w);
         let d = 54 + y * row_stride;
-        for x in 0..w {
-            let sp = s + x * 4;
-            let dp = d + x * 3;
-            if sp + 3 <= pixels.len() {
-                if is_bgra {
-                    bmp[dp..dp + 3].copy_from_slice(&pixels[sp..sp + 3]);
-                } else {
-                    bmp[dp] = pixels[sp + 2];
-                    bmp[dp + 1] = pixels[sp + 1];
-                    bmp[dp + 2] = pixels[sp];
-                }
+        let (src_px, _) = pixels[s..s + avail_px * 4].as_chunks::<4>();
+        let (dst_px, _) = bmp[d..d + avail_px * 3].as_chunks_mut::<3>();
+        if is_bgra {
+            for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+            }
+        } else {
+            for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
             }
         }
     }
@@ -2719,35 +2741,91 @@ pub fn encode_rect_rfb(
     let y1 = (y as usize + h as usize).min(fh);
 
     // Fast path: 32bpp little-endian BGRX (r=16, g=8, b=0, max=255)
-    let fast_bgrx = bpp == 32 && !big_endian && r_max == 255 && g_max == 255 && b_max == 255 && r_shift == 16 && g_shift == 8 && b_shift == 0;
+    let fast_bgrx = bpp == 32
+        && !big_endian
+        && r_max == 255
+        && g_max == 255
+        && b_max == 255
+        && r_shift == 16
+        && g_shift == 8
+        && b_shift == 0;
+    let rect_w = x1 - x0;
+    let rect_h = y1 - y0;
+    if rect_w == 0 || rect_h == 0 {
+        return;
+    }
     let bytes_per_px = (bpp as usize / 8).max(1);
-    out.reserve((x1 - x0) * (y1 - y0) * bytes_per_px);
+    out.reserve(rect_w * rect_h * bytes_per_px);
+
+    if fast_bgrx {
+        let old_len = out.len();
+        out.resize(old_len + rect_w * rect_h * 4, 0);
+        let (dst_chunks, _) = out[old_len..].as_chunks_mut::<4>();
+        let is_bgrx = fb.format == PixelFormat::Bgrx8;
+        let cx = fb.cursor_x as usize;
+        let cy = fb.cursor_y as usize;
+        let cursor_in_x = fb.cursor_drawn && cx < x1 && cx + CURSOR_W > x0;
+        for row_i in 0..rect_h {
+            let py = y0 + row_i;
+            let dst_row = &mut dst_chunks[row_i * rect_w..(row_i + 1) * rect_w];
+            let src_row = &fb.shadow[py * fw + x0..py * fw + x1];
+            if is_bgrx {
+                for (&px, dst) in src_row.iter().zip(dst_row.iter_mut()) {
+                    *dst = (px & 0x00FF_FFFF).to_le_bytes();
+                }
+            } else {
+                for (&px, dst) in src_row.iter().zip(dst_row.iter_mut()) {
+                    *dst = [
+                        ((px >> 16) & 0xFF) as u8,
+                        ((px >> 8) & 0xFF) as u8,
+                        (px & 0xFF) as u8,
+                        0,
+                    ];
+                }
+            }
+            if cursor_in_x && py >= cy && py < cy + CURSOR_H {
+                let ry = py - cy;
+                let rx_start = x0.saturating_sub(cx);
+                let rx_end = (x1 - cx).min(CURSOR_W);
+                for rx in rx_start..rx_end {
+                    let m = CURSOR_MASK[ry][rx];
+                    if m == 1 {
+                        dst_row[cx + rx - x0] = [20, 12, 8, 0];
+                    } else if m == 2 {
+                        dst_row[cx + rx - x0] = [252, 250, 248, 0];
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for py in y0..y1 {
         for px in x0..x1 {
             let (r, g, b) = fb.sample_with_cursor(px, py);
-            if fast_bgrx {
-                out.push(b);
-                out.push(g);
-                out.push(r);
-                out.push(0);
-            } else {
-                let rv = ((r as u32 * r_max as u32 + 127) / 255) << (r_shift & 31);
-                let gv = ((g as u32 * g_max as u32 + 127) / 255) << (g_shift & 31);
-                let bv = ((b as u32 * b_max as u32 + 127) / 255) << (b_shift & 31);
-                let val = rv | gv | bv;
-                match bpp {
-                    32 => {
-                        let bs = if big_endian { val.to_be_bytes() } else { val.to_le_bytes() };
-                        out.extend_from_slice(&bs);
-                    }
-                    16 => {
-                        let v16 = val as u16;
-                        let bs = if big_endian { v16.to_be_bytes() } else { v16.to_le_bytes() };
-                        out.extend_from_slice(&bs);
-                    }
-                    _ => out.push(val as u8),
+            let rv = ((r as u32 * r_max as u32 + 127) / 255) << (r_shift & 31);
+            let gv = ((g as u32 * g_max as u32 + 127) / 255) << (g_shift & 31);
+            let bv = ((b as u32 * b_max as u32 + 127) / 255) << (b_shift & 31);
+            let val = rv | gv | bv;
+            match bpp {
+                32 => {
+                    let bs = if big_endian {
+                        val.to_be_bytes()
+                    } else {
+                        val.to_le_bytes()
+                    };
+                    out.extend_from_slice(&bs);
                 }
+                16 => {
+                    let v16 = val as u16;
+                    let bs = if big_endian {
+                        v16.to_be_bytes()
+                    } else {
+                        v16.to_le_bytes()
+                    };
+                    out.extend_from_slice(&bs);
+                }
+                _ => out.push(val as u8),
             }
         }
     }

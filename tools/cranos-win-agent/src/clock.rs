@@ -73,6 +73,8 @@ mod win32 {
         fn SetEvent(event: Handle) -> i32;
         fn WaitForSingleObject(object: Handle, millis: u32) -> u32;
         fn CloseHandle(object: Handle) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn SetPriorityClass(process: Handle, class: u32) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
@@ -196,8 +198,10 @@ mod win32 {
         }
     }
 
-    /// Runs as the service of Windows until Windows stops it.
+    /// Runs as the service of Windows until Windows stops it. A program that computes must not hold up the clock.
     pub fn serve() {
+        const HIGH_PRIORITY_CLASS: u32 = 0x80;
+        unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
         let name = wide(SERVICE);
         let table = [
             ServiceEntry { name: name.as_ptr(), main: Some(service_main) },

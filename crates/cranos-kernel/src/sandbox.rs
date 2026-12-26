@@ -425,7 +425,6 @@ fn check_exchange() -> bool {
         code_segs: Vec::new(),
         data_segs: Vec::new(),
         total_code_bytes: 0,
-        total_data_bytes: 0,
     };
     let denied = matches!(
         exec_with_exchange(&[], &plan, [0; 4], &mut bytes, 50),

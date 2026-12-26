@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bare-metal VR presentation tuning, latency telemetry, and late pose prediction.
 //!
 //! All types operate with fixed-capacity inline storage (zero hot-path heap allocations) so
@@ -357,6 +358,7 @@ struct QueuedEye<T> {
 pub struct EyeFrameQueue<T> {
     cap: usize,
     items: VecDeque<QueuedEye<T>>,
+    queued_keys: usize,
     overflows: u64,
     coalesced_with_keyframe: u64,
 }
@@ -367,14 +369,35 @@ impl<T> EyeFrameQueue<T> {
         Self {
             cap: if cap == 0 { 1 } else { cap },
             items: VecDeque::new(),
+            queued_keys: 0,
             overflows: 0,
             coalesced_with_keyframe: 0,
         }
     }
 
+    /// Creates a bounded eye-frame queue with its internal ring pre-allocated to `cap.max(1)`
+    /// so subsequent 120 Hz pushes perform zero heap allocations.
+    pub fn with_preallocated_capacity(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            items: VecDeque::with_capacity(cap),
+            queued_keys: 0,
+            overflows: 0,
+            coalesced_with_keyframe: 0,
+        }
+    }
+
+    /// Pre-reserves storage for up to `cap` queued eye frames to prevent hot-path reallocations.
+    pub fn reserve(&mut self) {
+        self.items
+            .reserve(self.cap.saturating_sub(self.items.len()));
+    }
+
     /// Clears all queued frames without altering overflow counters.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.queued_keys = 0;
     }
 
     /// Returns the number of currently buffered frames.
@@ -387,6 +410,15 @@ impl<T> EyeFrameQueue<T> {
         self.items.is_empty()
     }
 
+    /// Pops the oldest queued frame in FIFO order without allocating.
+    pub fn pop_front(&mut self) -> Option<T> {
+        let entry = self.items.pop_front()?;
+        if entry.is_key {
+            self.queued_keys = self.queued_keys.saturating_sub(1);
+        }
+        Some(entry.payload)
+    }
+
     /// Enqueues an encoded eye frame. Returns `true` when an overflow forced a recovery IDR.
     pub fn push(&mut self, is_key: bool, payload: T, now_ns: u64, gate: &mut IdrGate) -> bool {
         let mut forced_recovery = false;
@@ -394,24 +426,36 @@ impl<T> EyeFrameQueue<T> {
             gate.note_keyframe_queued();
             if self.items.len() >= self.cap {
                 self.items.clear();
+                self.queued_keys = 0;
                 self.overflows = self.overflows.saturating_add(1);
                 self.coalesced_with_keyframe = self.coalesced_with_keyframe.saturating_add(1);
             }
+            self.queued_keys += 1;
         } else if self.items.len() >= self.cap {
             self.overflows = self.overflows.saturating_add(1);
-            let later_key = self
-                .items
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find(|(_, item)| item.is_key)
-                .map(|(idx, _)| idx);
-            if let Some(key_idx) = later_key {
+            let front_is_key = self.items.front().is_some_and(|item| item.is_key);
+            let has_later_key = self.queued_keys > usize::from(front_is_key);
+            if has_later_key
+                && let Some(key_idx) = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, item)| item.is_key)
+                    .map(|(idx, _)| idx)
+            {
+                if front_is_key {
+                    self.queued_keys = self.queued_keys.saturating_sub(1);
+                }
                 self.items.drain(..key_idx);
                 gate.note_keyframe_queued();
                 self.coalesced_with_keyframe = self.coalesced_with_keyframe.saturating_add(1);
             } else {
-                self.items.pop_front();
+                if let Some(evicted) = self.items.pop_front()
+                    && evicted.is_key
+                {
+                    self.queued_keys = self.queued_keys.saturating_sub(1);
+                }
                 forced_recovery = gate.request_recovery(now_ns, None);
             }
         }
@@ -421,6 +465,7 @@ impl<T> EyeFrameQueue<T> {
 
     /// Drains all queued frames in FIFO order.
     pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.queued_keys = 0;
         self.items.drain(..).map(|entry| entry.payload)
     }
 
@@ -441,6 +486,9 @@ pub struct FrameTimingStats {
     decode_us: [u32; TIMING_WINDOW],
     pose_to_decode_us: [u32; TIMING_WINDOW],
     pose_to_display_us: [u32; TIMING_WINDOW],
+    sum_decode_us: u64,
+    sum_pose_to_decode_us: u64,
+    sum_pose_to_display_us: u64,
     write_idx: usize,
     filled: usize,
     samples: u64,
@@ -464,6 +512,9 @@ impl FrameTimingStats {
             decode_us: [0; TIMING_WINDOW],
             pose_to_decode_us: [0; TIMING_WINDOW],
             pose_to_display_us: [0; TIMING_WINDOW],
+            sum_decode_us: 0,
+            sum_pose_to_decode_us: 0,
+            sum_pose_to_display_us: 0,
             write_idx: 0,
             filled: 0,
             samples: 0,
@@ -502,19 +553,25 @@ impl FrameTimingStats {
         if pose_to_display_ns > MAX_TIMING_POSE_TO_DISPLAY_NS {
             return;
         }
-        let decode_us = ((decode_end_ns - received_ns) / 1000).min(u64::from(u32::MAX)) as u32;
-        let pose_to_decode_us =
-            ((decode_end_ns - tracking_sample_ns) / 1000).min(u64::from(u32::MAX)) as u32;
-        let pose_to_display_us = (pose_to_display_ns / 1000).min(u64::from(u32::MAX)) as u32;
+        let decode_us = ((decode_end_ns - received_ns) / 1000) as u32;
+        let pose_to_decode_us = ((decode_end_ns - tracking_sample_ns) / 1000) as u32;
+        let pose_to_display_us = (pose_to_display_ns / 1000) as u32;
 
         let idx = self.write_idx;
+        if self.filled == TIMING_WINDOW {
+            self.sum_decode_us -= u64::from(self.decode_us[idx]);
+            self.sum_pose_to_decode_us -= u64::from(self.pose_to_decode_us[idx]);
+            self.sum_pose_to_display_us -= u64::from(self.pose_to_display_us[idx]);
+        } else {
+            self.filled += 1;
+        }
         self.decode_us[idx] = decode_us;
         self.pose_to_decode_us[idx] = pose_to_decode_us;
         self.pose_to_display_us[idx] = pose_to_display_us;
-        self.write_idx = (idx + 1) % TIMING_WINDOW;
-        if self.filled < TIMING_WINDOW {
-            self.filled += 1;
-        }
+        self.sum_decode_us += u64::from(decode_us);
+        self.sum_pose_to_decode_us += u64::from(pose_to_decode_us);
+        self.sum_pose_to_display_us += u64::from(pose_to_display_us);
+        self.write_idx = (idx + 1) & (TIMING_WINDOW - 1);
         self.samples = self.samples.saturating_add(1);
         self.last_decode_us = decode_us;
         self.last_pose_to_decode_us = pose_to_decode_us;
@@ -533,18 +590,21 @@ impl FrameTimingStats {
     }
 
     /// Rolling mean decode duration in milliseconds (`decode_end - received`).
+    #[inline]
     pub fn mean_decode_ms(&self) -> Option<f32> {
-        mean_ms(&self.decode_us[..self.filled])
+        mean_from_sum_ms(self.sum_decode_us, self.filled)
     }
 
     /// Rolling mean pose-to-decode latency in milliseconds (`decode_end - tracking_sample`).
+    #[inline]
     pub fn mean_pose_to_decode_ms(&self) -> Option<f32> {
-        mean_ms(&self.pose_to_decode_us[..self.filled])
+        mean_from_sum_ms(self.sum_pose_to_decode_us, self.filled)
     }
 
     /// Rolling mean pose-to-display latency in milliseconds (`display_time - tracking_sample`).
+    #[inline]
     pub fn mean_pose_to_display_ms(&self) -> Option<f32> {
-        mean_ms(&self.pose_to_display_us[..self.filled])
+        mean_from_sum_ms(self.sum_pose_to_display_us, self.filled)
     }
 
     /// Most recent pose-to-display latency in milliseconds.
@@ -563,27 +623,28 @@ impl FrameTimingStats {
     }
 }
 
-fn mean_ms(window: &[u32]) -> Option<f32> {
-    if window.is_empty() {
+#[inline]
+fn mean_from_sum_ms(sum_us: u64, count: usize) -> Option<f32> {
+    if count == 0 {
         return None;
     }
-    let mut sum = 0u64;
-    for &us in window {
-        sum += u64::from(us);
-    }
-    Some((sum as f64 / window.len() as f64 / 1000.0) as f32)
+    Some((sum_us as f64 / count as f64 / 1000.0) as f32)
 }
 
 /// Measures the exact gap between a tracking sample's `display_time` and when the VR game frame
 /// rendered from that sample appeared on the headset display, on the headset's own clock.
 #[derive(Clone, Debug)]
 pub struct GameHorizon {
-    sample_display_times: [(u64, u64); SAMPLE_MAP_CAP],
+    sample_ids: [u64; SAMPLE_MAP_CAP],
+    sample_dts: [u64; SAMPLE_MAP_CAP],
     sample_write: usize,
-    in_flight: [(u64, u64); IN_FLIGHT_CAP],
+    sample_filled: usize,
+    in_flight_ids: [u64; IN_FLIGHT_CAP],
+    in_flight_dts: [u64; IN_FLIGHT_CAP],
     in_flight_head: usize,
     in_flight_len: usize,
     samples_ns: [u64; HORIZON_WINDOW],
+    sorted_ns: [u64; HORIZON_WINDOW],
     samples_write: usize,
     samples_len: usize,
 }
@@ -598,12 +659,16 @@ impl GameHorizon {
     /// Creates an empty game-horizon estimator.
     pub const fn new() -> Self {
         Self {
-            sample_display_times: [(0, 0); SAMPLE_MAP_CAP],
+            sample_ids: [0; SAMPLE_MAP_CAP],
+            sample_dts: [0; SAMPLE_MAP_CAP],
             sample_write: 0,
-            in_flight: [(0, 0); IN_FLIGHT_CAP],
+            sample_filled: 0,
+            in_flight_ids: [0; IN_FLIGHT_CAP],
+            in_flight_dts: [0; IN_FLIGHT_CAP],
             in_flight_head: 0,
             in_flight_len: 0,
             samples_ns: [0; HORIZON_WINDOW],
+            sorted_ns: [0; HORIZON_WINDOW],
             samples_write: 0,
             samples_len: 0,
         }
@@ -614,24 +679,31 @@ impl GameHorizon {
         if sample_time == 0 || display_time == 0 {
             return;
         }
-        self.sample_display_times[self.sample_write] = (sample_time, display_time);
-        self.sample_write = (self.sample_write + 1) % SAMPLE_MAP_CAP;
+        self.sample_ids[self.sample_write] = sample_time;
+        self.sample_dts[self.sample_write] = display_time;
+        self.sample_write = (self.sample_write + 1) & (SAMPLE_MAP_CAP - 1);
+        if self.sample_filled < SAMPLE_MAP_CAP {
+            self.sample_filled += 1;
+        }
     }
 
     /// Notes an eye frame sent for `sample_id` by looking up its recorded `display_time`.
     pub fn note_eye_frame_sent(&mut self, sample_id: u64) {
-        if sample_id == 0 {
+        if sample_id == 0 || self.sample_filled == 0 {
             return;
         }
-        let mut found = 0u64;
-        for &(sid, dt) in &self.sample_display_times {
-            if sid == sample_id && dt != 0 {
-                found = dt;
-                break;
+        // Most sent frames match one of the most recently recorded tracking samples, so scanning
+        // backward from `sample_write - 1` hits in 1-3 steps on the hot L1 cache line.
+        let mut idx = self.sample_write;
+        for _ in 0..self.sample_filled {
+            idx = idx.wrapping_sub(1) & (SAMPLE_MAP_CAP - 1);
+            if self.sample_ids[idx] == sample_id {
+                let dt = self.sample_dts[idx];
+                if dt != 0 {
+                    self.note_sent(sample_id, dt);
+                }
+                return;
             }
-        }
-        if found != 0 {
-            self.note_sent(sample_id, found);
         }
     }
 
@@ -641,11 +713,12 @@ impl GameHorizon {
             return;
         }
         if self.in_flight_len == IN_FLIGHT_CAP {
-            self.in_flight_head = (self.in_flight_head + 1) % IN_FLIGHT_CAP;
+            self.in_flight_head = (self.in_flight_head + 1) & (IN_FLIGHT_CAP - 1);
             self.in_flight_len -= 1;
         }
-        let tail = (self.in_flight_head + self.in_flight_len) % IN_FLIGHT_CAP;
-        self.in_flight[tail] = (sample_id, sample_display_time);
+        let tail = (self.in_flight_head + self.in_flight_len) & (IN_FLIGHT_CAP - 1);
+        self.in_flight_ids[tail] = sample_id;
+        self.in_flight_dts[tail] = sample_display_time;
         self.in_flight_len += 1;
     }
 
@@ -657,11 +730,10 @@ impl GameHorizon {
         let mut matched_offset = None;
         let mut sample_display_time = 0u64;
         for offset in 0..self.in_flight_len {
-            let idx = (self.in_flight_head + offset) % IN_FLIGHT_CAP;
-            let (id, dt) = self.in_flight[idx];
-            if id == sample_id {
+            let idx = (self.in_flight_head + offset) & (IN_FLIGHT_CAP - 1);
+            if self.in_flight_ids[idx] == sample_id {
                 matched_offset = Some(offset);
-                sample_display_time = dt;
+                sample_display_time = self.in_flight_dts[idx];
                 break;
             }
         }
@@ -669,7 +741,7 @@ impl GameHorizon {
             return;
         };
         let advance = offset + 1;
-        self.in_flight_head = (self.in_flight_head + advance) % IN_FLIGHT_CAP;
+        self.in_flight_head = (self.in_flight_head + advance) & (IN_FLIGHT_CAP - 1);
         self.in_flight_len -= advance;
         if shown_display_time < sample_display_time {
             return;
@@ -678,11 +750,38 @@ impl GameHorizon {
         if horizon > MAX_MEASURED_HORIZON_NS {
             return;
         }
-        self.samples_ns[self.samples_write] = horizon;
-        self.samples_write = (self.samples_write + 1) % HORIZON_WINDOW;
+        let write = self.samples_write;
         if self.samples_len < HORIZON_WINDOW {
-            self.samples_len += 1;
+            let n = self.samples_len;
+            self.samples_ns[write] = horizon;
+            let ins = self.sorted_ns[..n].partition_point(|&v| v < horizon);
+            if ins < n {
+                self.sorted_ns.copy_within(ins..n, ins + 1);
+            }
+            self.sorted_ns[ins] = horizon;
+            self.samples_len = n + 1;
+        } else {
+            let old = self.samples_ns[write];
+            self.samples_ns[write] = horizon;
+            if old != horizon {
+                let old_pos = self.sorted_ns.partition_point(|&v| v < old);
+                if horizon > old {
+                    let new_pos =
+                        self.sorted_ns[old_pos + 1..].partition_point(|&v| v < horizon) + old_pos;
+                    if new_pos > old_pos {
+                        self.sorted_ns.copy_within(old_pos + 1..=new_pos, old_pos);
+                    }
+                    self.sorted_ns[new_pos] = horizon;
+                } else {
+                    let new_pos = self.sorted_ns[..old_pos].partition_point(|&v| v < horizon);
+                    if new_pos < old_pos {
+                        self.sorted_ns.copy_within(new_pos..old_pos, new_pos + 1);
+                    }
+                    self.sorted_ns[new_pos] = horizon;
+                }
+            }
         }
+        self.samples_write = (write + 1) & (HORIZON_WINDOW - 1);
     }
 
     /// Clears pending mappings and measured horizons (on game attach/detach or disconnect).
@@ -700,15 +799,12 @@ impl GameHorizon {
     }
 
     /// Returns the median measured game horizon in seconds, or `None` before any frame reports back.
+    #[inline]
     pub fn median_seconds(&self) -> Option<f32> {
         if self.samples_len == 0 {
             return None;
         }
-        let mut buf = [0u64; HORIZON_WINDOW];
-        let n = self.samples_len.min(HORIZON_WINDOW);
-        buf[..n].copy_from_slice(&self.samples_ns[..n]);
-        buf[..n].sort_unstable();
-        Some((buf[n / 2] as f64 / 1e9) as f32)
+        Some((self.sorted_ns[self.samples_len / 2] as f64 / 1e9) as f32)
     }
 }
 
@@ -900,6 +996,8 @@ struct HandHistory {
     angular_velocity: Vec3,
     linear_accel: Option<Vec3>,
     angular_accel: Option<Vec3>,
+    last_gap_ns: u64,
+    last_alpha: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1027,13 +1125,16 @@ impl GamePredictor {
                 angular_velocity: ang_v,
                 linear_accel: None,
                 angular_accel: None,
+                last_gap_ns: 0,
+                last_alpha: 0.0,
             });
             return None;
         };
         if display_time <= prev.display_time {
             return None;
         }
-        let gap_s = (display_time - prev.display_time) as f64 / 1e9;
+        let gap_ns = display_time - prev.display_time;
+        let gap_s = gap_ns as f64 / 1e9;
         if !(f64::from(MIN_SAMPLE_GAP_S)..=f64::from(MAX_SAMPLE_GAP_S)).contains(&gap_s) {
             *slot = Some(HandHistory {
                 display_time,
@@ -1041,13 +1142,20 @@ impl GamePredictor {
                 angular_velocity: ang_v,
                 linear_accel: None,
                 angular_accel: None,
+                last_gap_ns: 0,
+                last_alpha: 0.0,
             });
             return None;
         }
         let gap = gap_s as f32;
-        let raw_lin = lin_v.sub(prev.linear_velocity).scale(1.0 / gap);
-        let raw_ang = ang_v.sub(prev.angular_velocity).scale(1.0 / gap);
-        let alpha = 1.0 - libm::expf(-gap / ACCEL_TAU_S);
+        let inv_gap = 1.0 / gap;
+        let raw_lin = lin_v.sub(prev.linear_velocity).scale(inv_gap);
+        let raw_ang = ang_v.sub(prev.angular_velocity).scale(inv_gap);
+        let alpha = if gap_ns == prev.last_gap_ns {
+            prev.last_alpha
+        } else {
+            1.0 - libm::expf(-gap / ACCEL_TAU_S)
+        };
         let smooth_lin = prev
             .linear_accel
             .map_or(raw_lin, |a| a.lerp(raw_lin, alpha));
@@ -1060,6 +1168,8 @@ impl GamePredictor {
             angular_velocity: ang_v,
             linear_accel: Some(smooth_lin),
             angular_accel: Some(smooth_ang),
+            last_gap_ns: gap_ns,
+            last_alpha: alpha,
         });
         Some(HandAccel {
             raw_lin,
@@ -1070,13 +1180,16 @@ impl GamePredictor {
     }
 }
 
-fn damped_horizon(dt: f32, v: Vec3, raw_a: Vec3, smooth_a: Vec3, min_speed: f32) -> f32 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    let speed = v.length();
-    if speed < min_speed {
-        return dt;
+fn damped_horizon_with_speed(
+    dt: f32,
+    v: Vec3,
+    speed: f32,
+    raw_a: Vec3,
+    smooth_a: Vec3,
+    min_speed: f32,
+) -> f32 {
+    if dt <= 0.0 || speed < min_speed {
+        return dt.max(0.0);
     }
     let decel = (-raw_a.dot(v) / speed).max(-smooth_a.dot(v) / speed);
     if decel <= 0.0 {
@@ -1087,9 +1200,15 @@ fn damped_horizon(dt: f32, v: Vec3, raw_a: Vec3, smooth_a: Vec3, min_speed: f32)
     t * (1.0 - 0.5 * t / t_stop)
 }
 
-fn curved_displacement(linear: Vec3, angular: Vec3, smooth_lin: Vec3, t: f32) -> Vec3 {
-    let omega = angular.length();
-    if omega <= MIN_ANGULAR_SPEED || linear.length() <= MIN_LINEAR_SPEED {
+fn curved_displacement_with_speeds(
+    linear: Vec3,
+    lin_speed: f32,
+    angular: Vec3,
+    omega: f32,
+    smooth_lin: Vec3,
+    t: f32,
+) -> Vec3 {
+    if omega <= MIN_ANGULAR_SPEED || lin_speed <= MIN_LINEAR_SPEED {
         return linear.scale(t);
     }
     let centripetal = angular.cross(linear);
@@ -1112,14 +1231,6 @@ fn curved_displacement(linear: Vec3, angular: Vec3, smooth_lin: Vec3, t: f32) ->
         .add(axis.cross(perp).scale((1.0 - libm::cosf(theta)) / rate))
 }
 
-fn deadband_scale(len: f32, deadband: f32) -> f32 {
-    if len <= deadband {
-        0.0
-    } else {
-        (len - deadband) / len
-    }
-}
-
 fn extrapolate_controller(
     q: Quat,
     p: Vec3,
@@ -1131,62 +1242,97 @@ fn extrapolate_controller(
     let Some(a) = accel else {
         return extrapolate_pose(q, p, linear, angular, dt, dt);
     };
-    let t_lin = damped_horizon(dt, linear, a.raw_lin, a.smooth_lin, MIN_LINEAR_SPEED);
-    let mut disp = curved_displacement(linear, angular, a.smooth_lin, t_lin);
-    let lin_len = a.smooth_lin.length();
-    let lin_scale = deadband_scale(lin_len, LIN_ACCEL_DEADBAND);
-    if lin_scale > 0.0 {
-        let half_dt2 = 0.5 * dt * dt * lin_scale * LIN_ACCEL_GAIN;
-        let speed = linear.length();
-        if speed >= MIN_LINEAR_SPEED {
-            let along = a.smooth_lin.dot(linear) / speed;
-            if along > 0.0 && a.raw_lin.dot(linear) >= 0.0 {
-                disp = disp.add(linear.scale((along * half_dt2).min(MAX_LIN_ACCEL_STEP_M) / speed));
-            }
-        } else {
-            disp = disp.add(
-                a.smooth_lin
-                    .scale((lin_len * half_dt2).min(MAX_LIN_REST_STEP_M) / lin_len),
-            );
-        }
-    }
+    let lin_speed = linear.length();
+    let ang_speed = angular.length();
 
-    let t_rot = damped_horizon(dt, angular, a.raw_ang, a.smooth_ang, MIN_ANGULAR_SPEED);
-    let mut rot = angular.scale(t_rot);
-    let ang_len = a.smooth_ang.length();
-    let ang_scale = deadband_scale(ang_len, ANG_ACCEL_DEADBAND);
-    if ang_scale > 0.0 {
-        let speed = angular.length();
-        let non_braking = if speed >= MIN_ANGULAR_SPEED {
-            let axis = angular.scale(1.0 / speed);
-            let along = a.smooth_ang.dot(axis);
-            let perp = a.smooth_ang.sub(axis.scale(along));
-            let fwd = if a.raw_ang.dot(axis) >= 0.0 {
-                along.max(0.0)
+    let t_lin = damped_horizon_with_speed(
+        dt,
+        linear,
+        lin_speed,
+        a.raw_lin,
+        a.smooth_lin,
+        MIN_LINEAR_SPEED,
+    );
+    let mut disp =
+        curved_displacement_with_speeds(linear, lin_speed, angular, ang_speed, a.smooth_lin, t_lin);
+    let lin_accel_sq = a.smooth_lin.length_squared();
+    if lin_accel_sq > LIN_ACCEL_DEADBAND * LIN_ACCEL_DEADBAND {
+        let lin_len = libm::sqrtf(lin_accel_sq);
+        let lin_scale = (lin_len - LIN_ACCEL_DEADBAND) / lin_len;
+        if lin_scale > 0.0 {
+            let half_dt2 = 0.5 * dt * dt * lin_scale * LIN_ACCEL_GAIN;
+            if lin_speed >= MIN_LINEAR_SPEED {
+                let along = a.smooth_lin.dot(linear) / lin_speed;
+                if along > 0.0 && a.raw_lin.dot(linear) >= 0.0 {
+                    disp = disp.add(
+                        linear.scale((along * half_dt2).min(MAX_LIN_ACCEL_STEP_M) / lin_speed),
+                    );
+                }
             } else {
-                0.0
-            };
-            axis.scale(fwd).add(perp)
-        } else {
-            a.smooth_ang
-        };
-        let mut step = non_braking.scale(0.5 * dt * dt * ang_scale * ANG_ACCEL_GAIN);
-        let step_len = step.length();
-        if step_len > MAX_ANG_ACCEL_STEP_RAD {
-            step = step.scale(MAX_ANG_ACCEL_STEP_RAD / step_len);
+                disp = disp.add(
+                    a.smooth_lin
+                        .scale((lin_len * half_dt2).min(MAX_LIN_REST_STEP_M) / lin_len),
+                );
+            }
         }
-        rot = rot.add(step);
     }
 
-    let angle = rot.length();
-    let orientation = if angle < 1e-9 {
+    let t_rot = damped_horizon_with_speed(
+        dt,
+        angular,
+        ang_speed,
+        a.raw_ang,
+        a.smooth_ang,
+        MIN_ANGULAR_SPEED,
+    );
+    let mut rot = angular.scale(t_rot);
+    let ang_accel_sq = a.smooth_ang.length_squared();
+    if ang_accel_sq > ANG_ACCEL_DEADBAND * ANG_ACCEL_DEADBAND {
+        let ang_len = libm::sqrtf(ang_accel_sq);
+        let ang_scale = (ang_len - ANG_ACCEL_DEADBAND) / ang_len;
+        if ang_scale > 0.0 {
+            let non_braking = if ang_speed >= MIN_ANGULAR_SPEED {
+                let axis = angular.scale(1.0 / ang_speed);
+                let along = a.smooth_ang.dot(axis);
+                let perp = a.smooth_ang.sub(axis.scale(along));
+                let fwd = if a.raw_ang.dot(axis) >= 0.0 {
+                    along.max(0.0)
+                } else {
+                    0.0
+                };
+                axis.scale(fwd).add(perp)
+            } else {
+                a.smooth_ang
+            };
+            let mut step = non_braking.scale(0.5 * dt * dt * ang_scale * ANG_ACCEL_GAIN);
+            let step_len_sq = step.length_squared();
+            if step_len_sq > MAX_ANG_ACCEL_STEP_RAD * MAX_ANG_ACCEL_STEP_RAD {
+                let step_len = libm::sqrtf(step_len_sq);
+                if step_len > MAX_ANG_ACCEL_STEP_RAD {
+                    step = step.scale(MAX_ANG_ACCEL_STEP_RAD / step_len);
+                }
+            }
+            rot = rot.add(step);
+        }
+    }
+
+    let orientation = rotate_by_rotvec(q, rot);
+    (orientation, p.add(disp))
+}
+
+fn rotate_by_rotvec(q: Quat, rot: Vec3) -> Quat {
+    let angle_sq = rot.length_squared();
+    if angle_sq < 0.99e-18 {
+        return q;
+    }
+    let angle = libm::sqrtf(angle_sq);
+    if angle < 1e-9 {
         q
     } else {
         Quat::from_axis_angle(rot.scale(1.0 / angle), angle)
             .mul(q)
             .normalize()
-    };
-    (orientation, p.add(disp))
+    }
 }
 
 fn extrapolate_pose(
@@ -1199,13 +1345,6 @@ fn extrapolate_pose(
 ) -> (Quat, Vec3) {
     let position = p.add(linear.scale(t_lin));
     let rot = angular.scale(t_rot);
-    let angle = rot.length();
-    let orientation = if angle < 1e-9 {
-        q
-    } else {
-        Quat::from_axis_angle(rot.scale(1.0 / angle), angle)
-            .mul(q)
-            .normalize()
-    };
+    let orientation = rotate_by_rotvec(q, rot);
     (orientation, position)
 }

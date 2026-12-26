@@ -163,12 +163,32 @@ pub enum VtxDeviceSnapshotError {
 // Pure-Safe Virtual Device Bus (`VtxDeviceBus`)
 // ============================================================================
 
+/// Extended 8259A PIC vector/IRR/ISR and 16550A FIFO/THRI state preserved across Linux zygote
+/// checkpoint/restore alongside [`VtxDeviceBusSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VtxPicUartExtState {
+    pub master_icw_total: u8,
+    pub slave_icw_total: u8,
+    pub master_vec_base: u8,
+    pub slave_vec_base: u8,
+    pub pic_irr: u16,
+    pub pic_isr: u16,
+    pub uart_fifo_enabled: bool,
+    pub uart_thr_irq_pending: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PicStubState {
     master_imr: u8,
     slave_imr: u8,
     master_icw_rem: u8,
     slave_icw_rem: u8,
+    master_icw_total: u8,
+    slave_icw_total: u8,
+    master_vec_base: u8,
+    slave_vec_base: u8,
+    irr: u16,
+    isr: u16,
 }
 
 impl Default for PicStubState {
@@ -178,6 +198,12 @@ impl Default for PicStubState {
             slave_imr: 0xFF,
             master_icw_rem: 0,
             slave_icw_rem: 0,
+            master_icw_total: 0,
+            slave_icw_total: 0,
+            master_vec_base: 0x08,
+            slave_vec_base: 0x70,
+            irr: 0,
+            isr: 0,
         }
     }
 }
@@ -190,6 +216,8 @@ struct Com1UartState {
     scr: u8,
     dll: u8,
     dlm: u8,
+    fifo_enabled: bool,
+    thr_irq_pending: bool,
 }
 
 /// Pure-safe Intel VT-x virtual device bus wrapping CranOS's [`VirtualLapic`],
@@ -200,6 +228,7 @@ pub struct VtxDeviceBus {
     lapic: VirtualLapic,
     lapic_irr: [u64; 4],
     pending_nmi: bool,
+    last_icr_action: Option<IcrAction>,
     ioapic: VirtualIoapic,
     pit: PitTimer,
     pci: VirtualPciBus,
@@ -217,15 +246,21 @@ pub struct VtxDeviceBus {
 }
 
 impl VtxDeviceBus {
-    /// Creates a reset [`VtxDeviceBus`] clocked at `tsc_hz` (clamped to `>= 1 MHz`).
+    /// Creates a reset [`VtxDeviceBus`] for APIC ID `0` clocked at `tsc_hz` (clamped to `>= 1 MHz`).
     pub fn new(tsc_hz: u64) -> Self {
+        Self::new_with_apic_id(0, tsc_hz)
+    }
+
+    /// Creates a reset [`VtxDeviceBus`] for a specific vCPU `apic_id` clocked at `tsc_hz`.
+    pub fn new_with_apic_id(apic_id: u8, tsc_hz: u64) -> Self {
         let hz = tsc_hz.max(1_000_000);
         Self {
             tsc_hz: hz,
             clock_ns: 0,
-            lapic: VirtualLapic::new(0, hz),
+            lapic: VirtualLapic::new(apic_id, hz),
             lapic_irr: [0; 4],
             pending_nmi: false,
+            last_icr_action: None,
             ioapic: VirtualIoapic::new(0),
             pit: PitTimer::new(hz),
             pci: VirtualPciBus::new(),
@@ -246,10 +281,12 @@ impl VtxDeviceBus {
     /// Resets all virtual devices, queues, BAR registers, serial buffer, and counters cleanly.
     pub fn reset(&mut self) {
         let hz = self.tsc_hz;
+        let apic_id = self.lapic.apic_id();
         self.clock_ns = 0;
-        self.lapic = VirtualLapic::new(0, hz);
+        self.lapic = VirtualLapic::new(apic_id, hz);
         self.lapic_irr = [0; 4];
         self.pending_nmi = false;
+        self.last_icr_action = None;
         self.ioapic = VirtualIoapic::new(0);
         self.pit = PitTimer::new(hz);
         self.pci = VirtualPciBus::new();
@@ -647,14 +684,18 @@ impl VtxDeviceBus {
         }
 
         if self.pit.configured() && self.pit.due(now) {
-            // Standard ACPI Interrupt Source Override maps ISA IRQ 0 -> IOAPIC GSI 2;
-            // fall back to GSI 0 if a guest programmed identity mapping instead.
-            let delivery = self
-                .ioapic
-                .pulse_irq(2)
-                .or_else(|| self.ioapic.pulse_irq(0));
-            if let Some(d) = delivery {
-                self.deliver_ioapic(d);
+            if self.lapic.software_enabled() {
+                // Standard ACPI Interrupt Source Override maps ISA IRQ 0 -> IOAPIC GSI 2;
+                // fall back to GSI 0 if a guest programmed identity mapping instead.
+                let delivery = self
+                    .ioapic
+                    .pulse_irq(2)
+                    .or_else(|| self.ioapic.pulse_irq(0));
+                if let Some(d) = delivery {
+                    self.deliver_ioapic(d);
+                }
+            } else {
+                self.pic.irr |= 1u16 << 0;
             }
             self.pit.delivered(now);
             self.stats.pit_ticks = self.stats.pit_ticks.saturating_add(1);
@@ -670,12 +711,18 @@ impl VtxDeviceBus {
 
         // Only move one highest-priority deliverable vector into `VtxIrqInjector` at a time so
         // LAPIC `ISR` priority and pending `IRR` ordering remain exact across `IF=0` deferral.
-        if injector.raw_pending_irqs() == [0; 4]
-            && let Some(vec) = self.lapic.select_deliverable(&self.lapic_irr)
-        {
-            self.clear_lapic_vector(vec);
-            self.lapic.mark_in_service(vec);
-            if injector.enqueue_external_irq(vec).is_ok() {
+        if injector.raw_pending_irqs() == [0; 4] {
+            if let Some(vec) = self.lapic.select_deliverable(&self.lapic_irr) {
+                self.clear_lapic_vector(vec);
+                self.lapic.mark_in_service(vec);
+                if injector.enqueue_external_irq(vec).is_ok() {
+                    self.stats.irqs_dispatched = self.stats.irqs_dispatched.saturating_add(1);
+                    enqueued += 1;
+                }
+            } else if !self.lapic.software_enabled()
+                && let Some(vec) = self.pop_pic_deliverable_vector()
+                && injector.enqueue_external_irq(vec).is_ok()
+            {
                 self.stats.irqs_dispatched = self.stats.irqs_dispatched.saturating_add(1);
                 enqueued += 1;
             }
@@ -686,6 +733,65 @@ impl VtxDeviceBus {
     /// Returns `true` when any unmasked LAPIC or PIT timer is currently armed.
     pub fn has_armed_timer(&self) -> bool {
         self.lapic.next_timer_deadline().is_some() || self.pit.runs()
+    }
+
+    /// Drives an external virtual device's IOAPIC GSI line (`0..24`), latching any resulting
+    /// unmasked delivery into the virtual Local APIC IRR (or legacy 8259A PIC when LAPIC is
+    /// software-disabled for `noapic nolapic` Linux boots).
+    pub fn set_ioapic_irq(&mut self, gsi: u8, high: bool) {
+        if let Some(delivery) = self.ioapic.set_irq(gsi, high) {
+            self.deliver_ioapic(delivery);
+        }
+        if !self.lapic.software_enabled() && gsi < 16 {
+            let bit = 1u16 << gsi;
+            if high {
+                self.pic.irr |= bit;
+            } else {
+                self.pic.irr &= !bit;
+            }
+        }
+    }
+
+    /// Takes the most recent non-`None` [`IcrAction`] produced by a guest LAPIC ICR write.
+    pub fn take_last_icr_action(&mut self) -> Option<IcrAction> {
+        self.last_icr_action.take()
+    }
+
+    /// Latches an external interrupt vector directly into this vCPU's LAPIC IRR.
+    pub fn inject_lapic_vector(&mut self, vector: u8) {
+        self.latch_lapic_vector(vector);
+    }
+
+    /// Marks `vector` as in-service in this vCPU's virtual LAPIC `ISR` when an external SMP
+    /// coordinator injects an IPI directly via [`VtxIrqInjector`].
+    pub fn note_injected_vector(&mut self, vector: u8) {
+        self.lapic.mark_in_service(vector);
+    }
+
+    /// Captures the extended legacy 8259A PIC and 16550A FIFO/THRI state for Linux zygote resume.
+    pub fn pic_uart_extended_state(&self) -> VtxPicUartExtState {
+        VtxPicUartExtState {
+            master_icw_total: self.pic.master_icw_total,
+            slave_icw_total: self.pic.slave_icw_total,
+            master_vec_base: self.pic.master_vec_base,
+            slave_vec_base: self.pic.slave_vec_base,
+            pic_irr: self.pic.irr,
+            pic_isr: self.pic.isr,
+            uart_fifo_enabled: self.uart.fifo_enabled,
+            uart_thr_irq_pending: self.uart.thr_irq_pending,
+        }
+    }
+
+    /// Restores the extended legacy 8259A PIC and 16550A FIFO/THRI state after `restore_snapshot`.
+    pub fn restore_pic_uart_extended_state(&mut self, ext: VtxPicUartExtState) {
+        self.pic.master_icw_total = ext.master_icw_total;
+        self.pic.slave_icw_total = ext.slave_icw_total;
+        self.pic.master_vec_base = ext.master_vec_base;
+        self.pic.slave_vec_base = ext.slave_vec_base;
+        self.pic.irr = ext.pic_irr;
+        self.pic.isr = ext.pic_isr;
+        self.uart.fifo_enabled = ext.uart_fifo_enabled;
+        self.uart.thr_irq_pending = ext.uart_thr_irq_pending;
     }
 
     /// Captures a serializable [`VtxDeviceBusSnapshot`] of all virtual devices on this bus.
@@ -758,6 +864,7 @@ impl VtxDeviceBus {
             slave_imr: snap.pic_slave_imr,
             master_icw_rem: snap.pic_master_icw_rem,
             slave_icw_rem: snap.pic_slave_icw_rem,
+            ..PicStubState::default()
         };
         self.cmos_index = snap.cmos_index & 0x7F;
         self.port61_toggle = snap.port61_toggle;
@@ -769,6 +876,8 @@ impl VtxDeviceBus {
             scr: snap.uart_scr,
             dll: snap.uart_dll,
             dlm: snap.uart_dlm,
+            fifo_enabled: false,
+            thr_irq_pending: false,
         };
         self.reset_requested = false;
         self.stats = snap.stats;
@@ -826,6 +935,9 @@ impl VtxDeviceBus {
     }
 
     fn apply_icr_action(&mut self, action: IcrAction) {
+        if action != IcrAction::None {
+            self.last_icr_action = Some(action);
+        }
         match action {
             IcrAction::Fixed { dest, vector } => {
                 if self.lapic.matches_dest(dest, self.lapic.apic_id()) {
@@ -846,19 +958,47 @@ impl VtxDeviceBus {
             let icw_count = if (val & 0x01) != 0 { 3 } else { 2 };
             if master {
                 self.pic.master_icw_rem = icw_count;
+                self.pic.master_icw_total = icw_count;
+                self.pic.isr &= 0xFF00;
             } else {
                 self.pic.slave_icw_rem = icw_count;
+                self.pic.slave_icw_total = icw_count;
+                self.pic.isr &= 0x00FF;
             }
+        } else if val == 0x20 {
+            // Non-specific EOI: clear highest-priority (lowest-numbered) ISR bit on this PIC.
+            let mask = if master { 0x00FFu16 } else { 0xFF00u16 };
+            let active = self.pic.isr & mask;
+            if active != 0 {
+                let irq = active.trailing_zeros();
+                self.pic.isr &= !(1u16 << irq);
+            }
+        } else if (val & 0xE0) == 0x60 {
+            // Specific EOI for IRQ `val & 7`.
+            let irq = u32::from(val & 7) + if master { 0 } else { 8 };
+            self.pic.isr &= !(1u16 << irq);
         }
     }
 
     fn write_pic_data(&mut self, master: bool, val: u8) {
-        let rem = if master {
-            &mut self.pic.master_icw_rem
+        let (rem, total, vec_base) = if master {
+            (
+                &mut self.pic.master_icw_rem,
+                self.pic.master_icw_total,
+                &mut self.pic.master_vec_base,
+            )
         } else {
-            &mut self.pic.slave_icw_rem
+            (
+                &mut self.pic.slave_icw_rem,
+                self.pic.slave_icw_total,
+                &mut self.pic.slave_vec_base,
+            )
         };
         if *rem > 0 {
+            if *rem == total {
+                // ICW2 sets the base interrupt vector for this 8259A controller.
+                *vec_base = val & 0xF8;
+            }
             *rem -= 1;
             return;
         }
@@ -867,6 +1007,24 @@ impl VtxDeviceBus {
         } else {
             self.pic.slave_imr = val;
         }
+    }
+
+    fn pop_pic_deliverable_vector(&mut self) -> Option<u8> {
+        let mask = u16::from(self.pic.master_imr) | (u16::from(self.pic.slave_imr) << 8);
+        let unmasked = self.pic.irr & !mask & !self.pic.isr;
+        if unmasked == 0 {
+            return None;
+        }
+        let irq = unmasked.trailing_zeros() as u8;
+        let bit = 1u16 << irq;
+        self.pic.irr &= !bit;
+        self.pic.isr |= bit;
+        let vec = if irq < 8 {
+            self.pic.master_vec_base.wrapping_add(irq)
+        } else {
+            self.pic.slave_vec_base.wrapping_add(irq - 8)
+        };
+        (vec >= 0x10).then_some(vec)
     }
 
     fn read_cmos(&self, idx: u8) -> u8 {
@@ -887,7 +1045,15 @@ impl VtxDeviceBus {
         }
     }
 
-    fn read_com1(&self, off: u16) -> u8 {
+    fn update_com1_irq(&mut self) {
+        let high = (self.uart.ier & 0x02) != 0
+            && self.uart.thr_irq_pending
+            && (self.uart.mcr & 0x08) != 0
+            && (self.uart.mcr & 0x10) == 0;
+        self.set_ioapic_irq(4, high);
+    }
+
+    fn read_com1(&mut self, off: u16) -> u8 {
         let dlab = (self.uart.lcr & 0x80) != 0;
         match off {
             0 => {
@@ -904,11 +1070,20 @@ impl VtxDeviceBus {
                     self.uart.ier
                 }
             }
-            2 => 0x01, // No interrupt pending
+            2 => {
+                let fifo_bits = if self.uart.fifo_enabled { 0xC0 } else { 0x00 };
+                if (self.uart.ier & 0x02) != 0 && self.uart.thr_irq_pending {
+                    self.uart.thr_irq_pending = false;
+                    self.update_com1_irq();
+                    fifo_bits | 0x02 // THRI pending
+                } else {
+                    fifo_bits | 0x01 // No interrupt pending
+                }
+            }
             3 => self.uart.lcr,
             4 => self.uart.mcr,
             5 => 0x60, // LSR: THR empty + transmitter empty
-            6 => 0x30, // MSR: CTS + DSR
+            6 => 0xB0, // MSR: DCD + DSR + CTS
             7 => self.uart.scr,
             _ => 0xFF,
         }
@@ -920,19 +1095,34 @@ impl VtxDeviceBus {
             0 => {
                 if dlab {
                     self.uart.dll = val;
-                } else if self.serial_tx.len() < VTX_DEVICE_MAX_SERIAL_BYTES {
-                    self.serial_tx.push(val);
+                } else {
+                    if self.serial_tx.len() < VTX_DEVICE_MAX_SERIAL_BYTES {
+                        self.serial_tx.push(val);
+                    }
+                    self.uart.thr_irq_pending = true;
+                    self.update_com1_irq();
                 }
             }
             1 => {
                 if dlab {
                     self.uart.dlm = val;
                 } else {
+                    let was_thri = (self.uart.ier & 0x02) != 0;
                     self.uart.ier = val;
+                    if (val & 0x02) != 0 && !was_thri {
+                        self.uart.thr_irq_pending = true;
+                    } else if (val & 0x02) == 0 {
+                        self.uart.thr_irq_pending = false;
+                    }
+                    self.update_com1_irq();
                 }
             }
+            2 => self.uart.fifo_enabled = (val & 0x01) != 0,
             3 => self.uart.lcr = val,
-            4 => self.uart.mcr = val,
+            4 => {
+                self.uart.mcr = val;
+                self.update_com1_irq();
+            }
             7 => self.uart.scr = val,
             _ => {}
         }

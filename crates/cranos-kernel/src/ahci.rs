@@ -127,14 +127,20 @@ fn wait_mask(addr: u64, mask: u32, want: u32, timeout_ms: u64) -> bool {
 }
 
 fn ata_swap_string(words: &[u16]) -> String {
-    let mut bytes = Vec::with_capacity(words.len() * 2);
+    let mut out = String::with_capacity(words.len() * 2);
     for &w in words {
         let hi = (w >> 8) as u8;
         let lo = (w & 0xFF) as u8;
-        bytes.push(if (0x20..0x7F).contains(&hi) { hi } else { b' ' });
-        bytes.push(if (0x20..0x7F).contains(&lo) { lo } else { b' ' });
+        out.push(if (0x20..0x7F).contains(&hi) { hi as char } else { ' ' });
+        out.push(if (0x20..0x7F).contains(&lo) { lo as char } else { ' ' });
     }
-    String::from(core::str::from_utf8(&bytes).unwrap_or("").trim())
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let trimmed_start = out.len() - out.trim_start().len();
+    if trimmed_start > 0 {
+        out.drain(..trimmed_start);
+    }
+    out
 }
 
 fn issue_fis_read(
@@ -279,27 +285,8 @@ impl AhciPort {
         Ok(())
     }
 
-    fn read_bytes_phys(&self, byte_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
-        if len == 0 {
-            return Ok(());
-        }
+    fn read_bytes_bounce(&self, byte_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
         let ss = self.sector_size as u64;
-        let total_bytes = self.total_sectors.saturating_mul(ss);
-        if byte_off.saturating_add(len as u64) > total_bytes {
-            return Err("AHCI read past end of disk");
-        }
-        // Direct DMA path when offset, length, and identity-mapped physical target align safely.
-        let dst_end = dst_phys.saturating_add(len as u64);
-        let dma_reachable = dst_end < 0x80_0000_0000 && (self.s64a || dst_end <= 0x1_0000_0000);
-        if dma_reachable
-            && byte_off % ss == 0
-            && (len as u64) % ss == 0
-            && (dst_phys & 3) == 0
-        {
-            return self.read_sectors_phys(byte_off / ss, len / self.sector_size, dst_phys);
-        }
-
-        // Unaligned or high-address path through low 128 KiB aligned DMA bounce buffer.
         let bounce_secs = (BOUNCE_BYTES / self.sector_size).max(1);
         let mut done = 0usize;
         while done < len {
@@ -319,6 +306,47 @@ impl AhciPort {
                 );
             }
             done += take;
+        }
+        Ok(())
+    }
+
+    fn read_bytes_phys(&self, byte_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
+        if len == 0 {
+            return Ok(());
+        }
+        let ss = self.sector_size as u64;
+        let total_bytes = self.total_sectors.saturating_mul(ss);
+        if byte_off.saturating_add(len as u64) > total_bytes {
+            return Err("AHCI read past end of disk");
+        }
+        // Direct DMA for aligned interiors whenever identity-mapped target is reachable & 4B-aligned;
+        // only unaligned head/tail edge sectors bounce through the low 128 KiB DMA buffer.
+        let dst_end = dst_phys.saturating_add(len as u64);
+        let dma_reachable = dst_end < 0x80_0000_0000 && (self.s64a || dst_end <= 0x1_0000_0000);
+        let plan = cranos_runtime::fs_hotpath::plan_sector_dma_transfer(
+            byte_off,
+            len,
+            self.sector_size,
+            dst_phys,
+            dma_reachable,
+        );
+        if plan.head_bytes > 0 {
+            self.read_bytes_bounce(byte_off, dst_phys, plan.head_bytes)?;
+        }
+        if plan.aligned_sectors > 0 {
+            self.read_sectors_phys(
+                plan.aligned_lba,
+                plan.aligned_sectors,
+                dst_phys + plan.aligned_dst_off as u64,
+            )?;
+        }
+        if plan.tail_bytes > 0 {
+            let tail_off = plan.head_bytes + plan.aligned_sectors * self.sector_size;
+            self.read_bytes_bounce(
+                byte_off + tail_off as u64,
+                dst_phys + tail_off as u64,
+                plan.tail_bytes,
+            )?;
         }
         Ok(())
     }

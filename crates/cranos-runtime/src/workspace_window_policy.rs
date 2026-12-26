@@ -6,13 +6,15 @@
 //! Pure `no_std + alloc` with `#![forbid(unsafe_code)]` and zero heap allocation on the
 //! steady-state z-order evaluation hot path (`compute_z_order_into`).
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
+
+const _: () = assert!(MAX_WINDOWS <= 256);
+const _: () = assert!(MAX_MONITORS <= 8);
 
 /// Binary magic header for the CRC32-authenticated per-app workspace layout store.
 pub const WORKSPACE_LAYOUT_MAGIC: &[u8; 8] = b"CRNWSP01";
@@ -589,7 +591,7 @@ pub struct RememberedAppLayout {
 pub struct AppLayoutStore {
     generation: u64,
     next_seq: u64,
-    entries: BTreeMap<AppKeyHash, RememberedAppLayout>,
+    entries: Vec<RememberedAppLayout>,
 }
 
 impl Default for AppLayoutStore {
@@ -604,7 +606,7 @@ impl AppLayoutStore {
         Self {
             generation: 0,
             next_seq: 1,
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -625,7 +627,10 @@ impl AppLayoutStore {
 
     /// Looks up the remembered layout for `app_key_hash`.
     pub fn lookup(&self, app_key_hash: AppKeyHash) -> Option<RememberedAppLayout> {
-        self.entries.get(&app_key_hash).copied()
+        self.entries
+            .binary_search_by_key(&app_key_hash, |e| e.app_key_hash)
+            .ok()
+            .map(|idx| self.entries[idx])
     }
 
     /// Records or updates the remembered placement for an application, evicting the oldest entry
@@ -638,58 +643,78 @@ impl AppLayoutStore {
         snap_zone: SnapZone,
         floating_rect: LogicalRect,
     ) {
-        if !self.entries.contains_key(&app_key_hash)
-            && self.entries.len() >= MAX_REMEMBERED_APPS
-            && let Some(oldest_key) = self
-                .entries
-                .values()
-                .min_by_key(|e| e.last_updated_seq)
-                .map(|e| e.app_key_hash)
-        {
-            self.entries.remove(&oldest_key);
-        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.entries.insert(
+        let rec = RememberedAppLayout {
             app_key_hash,
-            RememberedAppLayout {
-                app_key_hash,
-                preferred_monitor_id,
-                workspace_id,
-                snap_zone,
-                floating_rect,
-                last_updated_seq: seq,
-            },
-        );
+            preferred_monitor_id,
+            workspace_id,
+            snap_zone,
+            floating_rect,
+            last_updated_seq: seq,
+        };
+        match self
+            .entries
+            .binary_search_by_key(&app_key_hash, |e| e.app_key_hash)
+        {
+            Ok(idx) => self.entries[idx] = rec,
+            Err(mut insert_idx) => {
+                if self.entries.len() >= MAX_REMEMBERED_APPS
+                    && let Some((oldest_idx, _)) = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_updated_seq)
+                {
+                    self.entries.remove(oldest_idx);
+                    if oldest_idx < insert_idx {
+                        insert_idx -= 1;
+                    }
+                }
+                self.entries.insert(insert_idx, rec);
+            }
+        }
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// Encodes the store into a CRC32-authenticated `CRNWSP01` binary blob.
-    pub fn encode(&self) -> Result<Vec<u8>, WorkspacePolicyError> {
-        const ENTRY_BYTES: usize = 8 + 4 + 1 + 1 + 4 + 4 + 4 + 4 + 8;
-        let mut out = Vec::with_capacity(28 + self.entries.len() * ENTRY_BYTES);
+    /// Zero-allocation steady-state encoder that writes a `CRNWSP01` binary blob directly into
+    /// caller-owned `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), WorkspacePolicyError> {
+        const ENTRY_BYTES: usize = 38;
+        out.clear();
+        out.reserve(28 + self.entries.len() * ENTRY_BYTES);
         out.extend_from_slice(WORKSPACE_LAYOUT_MAGIC);
         out.extend_from_slice(&WORKSPACE_LAYOUT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for entry in self.entries.values() {
-            out.extend_from_slice(&entry.app_key_hash.0.to_le_bytes());
-            out.extend_from_slice(&entry.preferred_monitor_id.0.to_le_bytes());
-            out.push(entry.workspace_id.index());
-            out.push(entry.snap_zone as u8);
-            out.extend_from_slice(&entry.floating_rect.x.to_le_bytes());
-            out.extend_from_slice(&entry.floating_rect.y.to_le_bytes());
-            out.extend_from_slice(&entry.floating_rect.width.to_le_bytes());
-            out.extend_from_slice(&entry.floating_rect.height.to_le_bytes());
-            out.extend_from_slice(&entry.last_updated_seq.to_le_bytes());
+        for entry in &self.entries {
+            let mut rec = [0u8; ENTRY_BYTES];
+            rec[0..8].copy_from_slice(&entry.app_key_hash.0.to_le_bytes());
+            rec[8..12].copy_from_slice(&entry.preferred_monitor_id.0.to_le_bytes());
+            rec[12] = entry.workspace_id.index();
+            rec[13] = entry.snap_zone as u8;
+            rec[14..18].copy_from_slice(&entry.floating_rect.x.to_le_bytes());
+            rec[18..22].copy_from_slice(&entry.floating_rect.y.to_le_bytes());
+            rec[22..26].copy_from_slice(&entry.floating_rect.width.to_le_bytes());
+            rec[26..30].copy_from_slice(&entry.floating_rect.height.to_le_bytes());
+            rec[30..38].copy_from_slice(&entry.last_updated_seq.to_le_bytes());
+            out.extend_from_slice(&rec);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
         if out.len() > MAX_LAYOUT_STORE_BYTES {
             return Err(WorkspacePolicyError::CorruptLayoutStore(
                 "encoded store exceeds MAX_LAYOUT_STORE_BYTES",
             ));
         }
+        Ok(())
+    }
+
+    /// Encodes the store into a CRC32-authenticated `CRNWSP01` binary blob.
+    pub fn encode(&self) -> Result<Vec<u8>, WorkspacePolicyError> {
+        const ENTRY_BYTES: usize = 38;
+        let mut out = Vec::with_capacity(28 + self.entries.len() * ENTRY_BYTES);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -739,7 +764,7 @@ impl AppLayoutStore {
             ));
         }
 
-        let mut entries = BTreeMap::new();
+        let mut entries: Vec<RememberedAppLayout> = Vec::with_capacity(count);
         let mut max_seq = 0u64;
         for idx in 0..count {
             let off = HEADER_BYTES + idx * ENTRY_BYTES;
@@ -765,17 +790,25 @@ impl AppLayoutStore {
             let last_updated_seq = read_u64_le(payload, off + 30)
                 .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated seq"))?;
             max_seq = max_seq.max(last_updated_seq);
-            entries.insert(
+            let rec = RememberedAppLayout {
                 app_key_hash,
-                RememberedAppLayout {
-                    app_key_hash,
-                    preferred_monitor_id,
-                    workspace_id,
-                    snap_zone,
-                    floating_rect: LogicalRect::new(x, y, width, height),
-                    last_updated_seq,
-                },
-            );
+                preferred_monitor_id,
+                workspace_id,
+                snap_zone,
+                floating_rect: LogicalRect::new(x, y, width, height),
+                last_updated_seq,
+            };
+            if entries
+                .last()
+                .is_none_or(|prev| prev.app_key_hash < app_key_hash)
+            {
+                entries.push(rec);
+            } else {
+                match entries.binary_search_by_key(&app_key_hash, |e| e.app_key_hash) {
+                    Ok(pos) => entries[pos] = rec,
+                    Err(pos) => entries.insert(pos, rec),
+                }
+            }
         }
 
         Ok(Self {
@@ -884,14 +917,11 @@ pub struct WorkspaceSelftestReport {
 }
 
 impl WorkspaceSelftestReport {
-    /// Renders this report as a compact JSON object (without trailing newline).
-    pub fn to_json_object(&self) -> String {
-        let err_json = match &self.error {
-            Some(e) => format!("\"{}\"", json_escape_simple(e)),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":{},\"checks_passed\":{},\"tiling_insets_verified\":{},\"z_order_security_verified\":{},\"hotplug_rescue_verified\":{},\"mru_focus_verified\":{},\"layout_codec_verified\":{},\"error\":{}}}",
+    /// Writes this report as a compact JSON object without trailing newline directly into `out`.
+    pub fn write_json_object(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"checks_passed\":{},\"tiling_insets_verified\":{},\"z_order_security_verified\":{},\"hotplug_rescue_verified\":{},\"mru_focus_verified\":{},\"layout_codec_verified\":{},\"error\":",
             self.ok,
             self.checks_passed,
             self.tiling_insets_verified,
@@ -899,8 +929,23 @@ impl WorkspaceSelftestReport {
             self.hotplug_rescue_verified,
             self.mru_focus_verified,
             self.layout_codec_verified,
-            err_json,
-        )
+        );
+        match &self.error {
+            Some(e) => {
+                out.push('"');
+                write_json_escaped(out, e);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    /// Renders this report as a compact JSON object (without trailing newline).
+    pub fn to_json_object(&self) -> String {
+        let mut out = String::with_capacity(192);
+        self.write_json_object(&mut out);
+        out
     }
 }
 
@@ -912,8 +957,8 @@ struct MonitorState {
 /// Deterministic multi-monitor workspace, tiling/snapping, security z-order, direct-scanout,
 /// hotplug-rescue, and persistent layout policy engine.
 pub struct WorkspaceWindowPolicy {
-    monitors: BTreeMap<MonitorId, MonitorState>,
-    windows: BTreeMap<WindowId, WindowPlacement>,
+    monitors: Vec<MonitorState>,
+    windows: Vec<WindowPlacement>,
     layout_store: AppLayoutStore,
     lock_screen_active: bool,
     next_focus_epoch: u64,
@@ -931,14 +976,37 @@ impl WorkspaceWindowPolicy {
     /// Creates an empty workspace & window policy engine.
     pub const fn new() -> Self {
         Self {
-            monitors: BTreeMap::new(),
-            windows: BTreeMap::new(),
+            monitors: Vec::new(),
+            windows: Vec::new(),
             layout_store: AppLayoutStore::new(),
             lock_screen_active: false,
             next_focus_epoch: 1,
             total_hotplug_rescues: 0,
             total_hotplug_restores: 0,
         }
+    }
+
+    fn monitor_idx(&self, monitor_id: MonitorId) -> Option<usize> {
+        self.monitors
+            .binary_search_by_key(&monitor_id, |m| m.area.id)
+            .ok()
+    }
+
+    fn find_monitor(&self, monitor_id: MonitorId) -> Option<&MonitorState> {
+        self.monitor_idx(monitor_id).map(|i| &self.monitors[i])
+    }
+
+    fn find_monitor_mut(&mut self, monitor_id: MonitorId) -> Option<&mut MonitorState> {
+        self.monitor_idx(monitor_id).map(|i| &mut self.monitors[i])
+    }
+
+    fn window_pos(&self, window_id: WindowId) -> Result<usize, usize> {
+        self.windows
+            .binary_search_by_key(&window_id, |w| w.window_id)
+    }
+
+    fn find_window(&self, window_id: WindowId) -> Option<&WindowPlacement> {
+        self.window_pos(window_id).ok().map(|i| &self.windows[i])
     }
 
     /// Loads a persisted `CRNWSP01` layout store (falling back cleanly to empty if corrupt).
@@ -966,15 +1034,15 @@ impl WorkspaceWindowPolicy {
     /// Returns the primary monitor identifier, if any monitor is attached.
     pub fn primary_monitor_id(&self) -> Option<MonitorId> {
         self.monitors
-            .values()
+            .iter()
             .find(|m| m.area.is_primary)
-            .or_else(|| self.monitors.values().next())
+            .or_else(|| self.monitors.first())
             .map(|m| m.area.id)
     }
 
     /// Returns the work-area metadata for `monitor_id`, if attached.
     pub fn monitor(&self, monitor_id: MonitorId) -> Option<MonitorWorkArea> {
-        self.monitors.get(&monitor_id).map(|m| m.area)
+        self.find_monitor(monitor_id).map(|m| m.area)
     }
 
     /// Returns the currently active virtual workspace on `monitor_id`.
@@ -982,8 +1050,7 @@ impl WorkspaceWindowPolicy {
         &self,
         monitor_id: MonitorId,
     ) -> Result<WorkspaceId, WorkspacePolicyError> {
-        self.monitors
-            .get(&monitor_id)
+        self.find_monitor(monitor_id)
             .map(|m| m.active_workspace)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))
     }
@@ -999,8 +1066,8 @@ impl WorkspaceWindowPolicy {
         }
         let _ = area.safe_work_area()?;
 
-        let updating = self.monitors.contains_key(&area.id);
-        if !updating && self.monitors.len() >= MAX_MONITORS {
+        let existing_pos = self.monitors.binary_search_by_key(&area.id, |m| m.area.id);
+        if existing_pos.is_err() && self.monitors.len() >= MAX_MONITORS {
             return Err(WorkspacePolicyError::MaxMonitorsReached {
                 limit: MAX_MONITORS,
             });
@@ -1008,27 +1075,30 @@ impl WorkspaceWindowPolicy {
         if self.monitors.is_empty() {
             area.is_primary = true;
         } else if area.is_primary {
-            for mon in self.monitors.values_mut() {
+            for mon in &mut self.monitors {
                 if mon.area.id != area.id {
                     mon.area.is_primary = false;
                 }
             }
         }
 
-        let active_workspace = self
-            .monitors
-            .get(&area.id)
-            .map_or(WorkspaceId::ONE, |m| m.active_workspace);
-        self.monitors.insert(
-            area.id,
-            MonitorState {
-                area,
-                active_workspace,
-            },
-        );
+        match existing_pos {
+            Ok(idx) => {
+                self.monitors[idx].area = area;
+            }
+            Err(idx) => {
+                self.monitors.insert(
+                    idx,
+                    MonitorState {
+                        area,
+                        active_workspace: WorkspaceId::ONE,
+                    },
+                );
+            }
+        }
 
         let mut restored_windows = 0usize;
-        for win in self.windows.values_mut() {
+        for win in &mut self.windows {
             if win.preferred_monitor_id == area.id && win.monitor_id != area.id {
                 win.monitor_id = area.id;
                 win.rect = compute_snap_rect(
@@ -1067,29 +1137,26 @@ impl WorkspaceWindowPolicy {
         &mut self,
         monitor_id: MonitorId,
     ) -> Result<HotplugMigrationReport, WorkspacePolicyError> {
-        if !self.monitors.contains_key(&monitor_id) {
-            return Err(WorkspacePolicyError::UnknownMonitor(monitor_id));
-        }
+        let rm_idx = self
+            .monitor_idx(monitor_id)
+            .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
         if self.monitors.len() <= 1 {
             return Err(WorkspacePolicyError::CannotRemoveLastMonitor);
         }
-        self.monitors.remove(&monitor_id);
+        self.monitors.remove(rm_idx);
 
         // Ensure a valid primary surviving monitor exists.
-        let survivor_id = self
+        let survivor_idx = self
             .monitors
-            .values()
-            .find(|m| m.area.is_primary)
-            .or_else(|| self.monitors.values().next())
-            .map(|m| m.area.id)
-            .ok_or(WorkspacePolicyError::CannotRemoveLastMonitor)?;
-        if let Some(mon) = self.monitors.get_mut(&survivor_id) {
-            mon.area.is_primary = true;
-        }
-        let survivor_area = self.monitors[&survivor_id].area;
+            .iter()
+            .position(|m| m.area.is_primary)
+            .unwrap_or(0);
+        self.monitors[survivor_idx].area.is_primary = true;
+        let survivor_area = self.monitors[survivor_idx].area;
+        let survivor_id = survivor_area.id;
 
         let mut rescued_windows = 0usize;
-        for win in self.windows.values_mut() {
+        for win in &mut self.windows {
             if win.monitor_id == monitor_id {
                 win.monitor_id = survivor_id;
                 win.rect = compute_snap_rect(
@@ -1125,9 +1192,9 @@ impl WorkspaceWindowPolicy {
         if spec.app_key_hash.0 == 0 {
             return Err(WorkspacePolicyError::InvalidIdentifier("app_key_hash"));
         }
-        if self.windows.contains_key(&spec.window_id) {
+        let Err(insert_pos) = self.window_pos(spec.window_id) else {
             return Err(WorkspacePolicyError::DuplicateWindow(spec.window_id));
-        }
+        };
         if self.windows.len() >= MAX_WINDOWS {
             return Err(WorkspacePolicyError::MaxWindowsReached { limit: MAX_WINDOWS });
         }
@@ -1147,10 +1214,10 @@ impl WorkspaceWindowPolicy {
             .map(|r| r.preferred_monitor_id)
             .or(spec.monitor_id)
             .unwrap_or(primary_id);
-        let monitor_id = if self.monitors.contains_key(&preferred_monitor_id) {
+        let monitor_id = if self.monitor_idx(preferred_monitor_id).is_some() {
             preferred_monitor_id
         } else if let Some(req_mon) = spec.monitor_id {
-            if self.monitors.contains_key(&req_mon) {
+            if self.monitor_idx(req_mon).is_some() {
                 req_mon
             } else {
                 primary_id
@@ -1160,8 +1227,7 @@ impl WorkspaceWindowPolicy {
         };
 
         let monitor_state = self
-            .monitors
-            .get(&monitor_id)
+            .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
         let area = monitor_state.area;
         let workspace_id = remembered
@@ -1216,7 +1282,7 @@ impl WorkspaceWindowPolicy {
             visible: true,
             focus_epoch,
         };
-        self.windows.insert(spec.window_id, placement);
+        self.windows.insert(insert_pos, placement);
 
         if spec.layer == WindowLayer::NormalWindow || spec.layer == WindowLayer::AlwaysOnTop {
             self.layout_store.remember(
@@ -1232,7 +1298,7 @@ impl WorkspaceWindowPolicy {
 
     /// Returns the live placement of `window_id`, if present.
     pub fn window(&self, window_id: WindowId) -> Option<WindowPlacement> {
-        self.windows.get(&window_id).copied()
+        self.find_window(window_id).copied()
     }
 
     /// Focuses and raises `window_id` within its security layer; rejects raising non-lock-screen
@@ -1241,19 +1307,15 @@ impl WorkspaceWindowPolicy {
         &mut self,
         window_id: WindowId,
     ) -> Result<WindowPlacement, WorkspacePolicyError> {
-        let layer = self
-            .windows
-            .get(&window_id)
-            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?
-            .layer;
+        let win_idx = self
+            .window_pos(window_id)
+            .map_err(|_| WorkspacePolicyError::UnknownWindow(window_id))?;
+        let layer = self.windows[win_idx].layer;
         if self.lock_screen_active && layer != WindowLayer::LockScreenCover {
             return Err(WorkspacePolicyError::BlockedByLockScreen);
         }
         let epoch = self.alloc_focus_epoch();
-        let win = self
-            .windows
-            .get_mut(&window_id)
-            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        let win = &mut self.windows[win_idx];
         win.minimized = false;
         win.visible = true;
         if win.focusable {
@@ -1269,13 +1331,14 @@ impl WorkspaceWindowPolicy {
         window_id: WindowId,
         minimized: bool,
     ) -> Result<Option<WindowId>, WorkspacePolicyError> {
-        let (monitor_id, workspace_id, layer) = {
-            let win = self
-                .windows
-                .get(&window_id)
-                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
-            (win.monitor_id, win.workspace_id, win.layer)
-        };
+        let win_idx = self
+            .window_pos(window_id)
+            .map_err(|_| WorkspacePolicyError::UnknownWindow(window_id))?;
+        let (monitor_id, workspace_id, layer) = (
+            self.windows[win_idx].monitor_id,
+            self.windows[win_idx].workspace_id,
+            self.windows[win_idx].layer,
+        );
         if !minimized && self.lock_screen_active && layer != WindowLayer::LockScreenCover {
             return Err(WorkspacePolicyError::BlockedByLockScreen);
         }
@@ -1284,13 +1347,12 @@ impl WorkspaceWindowPolicy {
         } else {
             Some(self.alloc_focus_epoch())
         };
-        if let Some(win) = self.windows.get_mut(&window_id) {
-            win.minimized = minimized;
-            if let Some(e) = epoch
-                && win.focusable
-            {
-                win.focus_epoch = e;
-            }
+        let win = &mut self.windows[win_idx];
+        win.minimized = minimized;
+        if let Some(e) = epoch
+            && win.focusable
+        {
+            win.focus_epoch = e;
         }
         Ok(self.focused_window_on(monitor_id, workspace_id))
     }
@@ -1301,10 +1363,10 @@ impl WorkspaceWindowPolicy {
         &mut self,
         window_id: WindowId,
     ) -> Result<Option<WindowId>, WorkspacePolicyError> {
-        let win = self
-            .windows
-            .remove(&window_id)
-            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        let win_idx = self
+            .window_pos(window_id)
+            .map_err(|_| WorkspacePolicyError::UnknownWindow(window_id))?;
+        let win = self.windows.remove(win_idx);
         if win.layer == WindowLayer::NormalWindow || win.layer == WindowLayer::AlwaysOnTop {
             self.layout_store.remember(
                 win.app_key_hash,
@@ -1325,21 +1387,17 @@ impl WorkspaceWindowPolicy {
         snap_zone: SnapZone,
         floating_override: Option<LogicalRect>,
     ) -> Result<WindowPlacement, WorkspacePolicyError> {
-        let (monitor_id, cur_floating, min_size, max_size) = {
-            let win = self
-                .windows
-                .get(&window_id)
-                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
-            (
-                win.monitor_id,
-                win.floating_rect,
-                win.min_size,
-                win.max_size,
-            )
-        };
+        let win_idx = self
+            .window_pos(window_id)
+            .map_err(|_| WorkspacePolicyError::UnknownWindow(window_id))?;
+        let (monitor_id, cur_floating, min_size, max_size) = (
+            self.windows[win_idx].monitor_id,
+            self.windows[win_idx].floating_rect,
+            self.windows[win_idx].min_size,
+            self.windows[win_idx].max_size,
+        );
         let area = self
-            .monitors
-            .get(&monitor_id)
+            .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?
             .area;
         let next_floating = floating_override.unwrap_or(cur_floating);
@@ -1350,10 +1408,7 @@ impl WorkspaceWindowPolicy {
             compute_snap_rect(&area, SnapZone::Floating, next_floating, min_size, max_size)?
         };
 
-        let win = self
-            .windows
-            .get_mut(&window_id)
-            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        let win = &mut self.windows[win_idx];
         win.snap_zone = snap_zone;
         win.rect = rect;
         win.floating_rect = clamped_floating;
@@ -1380,17 +1435,18 @@ impl WorkspaceWindowPolicy {
         target_workspace: WorkspaceId,
     ) -> Result<WindowPlacement, WorkspacePolicyError> {
         let area = self
-            .monitors
-            .get(&target_monitor)
+            .find_monitor(target_monitor)
             .ok_or(WorkspacePolicyError::UnknownMonitor(target_monitor))?
             .area;
-        let (snap_zone, floating_rect, min_size, max_size) = {
-            let win = self
-                .windows
-                .get(&window_id)
-                .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
-            (win.snap_zone, win.floating_rect, win.min_size, win.max_size)
-        };
+        let win_idx = self
+            .window_pos(window_id)
+            .map_err(|_| WorkspacePolicyError::UnknownWindow(window_id))?;
+        let (snap_zone, floating_rect, min_size, max_size) = (
+            self.windows[win_idx].snap_zone,
+            self.windows[win_idx].floating_rect,
+            self.windows[win_idx].min_size,
+            self.windows[win_idx].max_size,
+        );
         let rect = compute_snap_rect(&area, snap_zone, floating_rect, min_size, max_size)?;
         let clamped_floating = if snap_zone == SnapZone::Floating {
             rect
@@ -1398,10 +1454,7 @@ impl WorkspaceWindowPolicy {
             compute_snap_rect(&area, SnapZone::Floating, floating_rect, min_size, max_size)?
         };
         let epoch = self.alloc_focus_epoch();
-        let win = self
-            .windows
-            .get_mut(&window_id)
-            .ok_or(WorkspacePolicyError::UnknownWindow(window_id))?;
+        let win = &mut self.windows[win_idx];
         win.monitor_id = target_monitor;
         win.preferred_monitor_id = target_monitor;
         win.workspace_id = target_workspace;
@@ -1432,11 +1485,32 @@ impl WorkspaceWindowPolicy {
         workspace_id: WorkspaceId,
     ) -> Result<Option<WindowId>, WorkspacePolicyError> {
         let mon = self
-            .monitors
-            .get_mut(&monitor_id)
+            .find_monitor_mut(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
         mon.active_workspace = workspace_id;
         Ok(self.focused_window_on(monitor_id, workspace_id))
+    }
+
+    fn focused_candidate(
+        win: &WindowPlacement,
+        workspace_id: WorkspaceId,
+        lock_active: bool,
+    ) -> bool {
+        if !win.visible || win.minimized {
+            return false;
+        }
+        if lock_active {
+            return win.layer == WindowLayer::LockScreenCover;
+        }
+        win.focusable
+            && (win.workspace_id == workspace_id || win.layer.is_workspace_sticky())
+            && !matches!(
+                win.layer,
+                WindowLayer::Background
+                    | WindowLayer::BottomWidget
+                    | WindowLayer::SystemChrome
+                    | WindowLayer::LockScreenCover
+            )
     }
 
     /// Returns the MRU focused window on `(monitor_id, workspace_id)`.
@@ -1451,28 +1525,17 @@ impl WorkspaceWindowPolicy {
         if self.lock_screen_active {
             return self
                 .windows
-                .values()
+                .iter()
                 .filter(|w| {
-                    w.monitor_id == monitor_id
-                        && w.visible
-                        && !w.minimized
-                        && w.layer == WindowLayer::LockScreenCover
+                    w.monitor_id == monitor_id && Self::focused_candidate(w, workspace_id, true)
                 })
                 .max_by_key(|w| (w.focus_epoch, w.window_id))
                 .map(|w| w.window_id);
         }
         self.windows
-            .values()
+            .iter()
             .filter(|w| {
-                w.monitor_id == monitor_id
-                    && w.visible
-                    && !w.minimized
-                    && w.focusable
-                    && (w.workspace_id == workspace_id || w.layer.is_workspace_sticky())
-                    && w.layer != WindowLayer::Background
-                    && w.layer != WindowLayer::BottomWidget
-                    && w.layer != WindowLayer::SystemChrome
-                    && w.layer != WindowLayer::LockScreenCover
+                w.monitor_id == monitor_id && Self::focused_candidate(w, workspace_id, false)
             })
             .max_by_key(|w| (w.focus_epoch, w.layer, w.window_id))
             .map(|w| w.window_id)
@@ -1485,8 +1548,7 @@ impl WorkspaceWindowPolicy {
         monitor_id: MonitorId,
     ) -> Result<DirectScanoutDecision, WorkspacePolicyError> {
         let mon = self
-            .monitors
-            .get(&monitor_id)
+            .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
         if self.lock_screen_active {
             return Ok(DirectScanoutDecision::Denied(
@@ -1494,16 +1556,44 @@ impl WorkspaceWindowPolicy {
             ));
         }
 
-        let Some(focused_id) = self.focused_window_on(monitor_id, mon.active_workspace) else {
+        let mut best_win: Option<(u64, WindowLayer, WindowId, usize)> = None;
+        let mut max_occluder: Option<(WindowId, WindowLayer)> = None;
+        let mut sec_occluder: Option<(WindowId, WindowLayer)> = None;
+
+        for (idx, w) in self.windows.iter().enumerate() {
+            if w.monitor_id != monitor_id {
+                continue;
+            }
+            if Self::focused_candidate(w, mon.active_workspace, false) {
+                let key = (w.focus_epoch, w.layer, w.window_id);
+                if best_win.is_none_or(|b| key > (b.0, b.1, b.2)) {
+                    best_win = Some((w.focus_epoch, w.layer, w.window_id, idx));
+                }
+            }
+            if self.is_visible_on_monitor(w, monitor_id, mon.active_workspace)
+                && w.layer.occludes_direct_scanout()
+            {
+                let cand = (w.window_id, w.layer);
+                match max_occluder {
+                    None => max_occluder = Some(cand),
+                    Some(prev) if cand.1 >= prev.1 => {
+                        sec_occluder = Some(prev);
+                        max_occluder = Some(cand);
+                    }
+                    Some(_) if sec_occluder.is_none_or(|s| cand.1 >= s.1) => {
+                        sec_occluder = Some(cand);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        let Some((_, _, _, focused_idx)) = best_win else {
             return Ok(DirectScanoutDecision::Denied(
                 DirectScanoutDenied::NoFocusedFullscreenWindow,
             ));
         };
-        let Some(win) = self.windows.get(&focused_id) else {
-            return Ok(DirectScanoutDecision::Denied(
-                DirectScanoutDenied::NoFocusedFullscreenWindow,
-            ));
-        };
+        let win = &self.windows[focused_idx];
         if win.snap_zone != SnapZone::Fullscreen {
             return Ok(DirectScanoutDecision::Denied(
                 DirectScanoutDenied::NoFocusedFullscreenWindow,
@@ -1520,19 +1610,14 @@ impl WorkspaceWindowPolicy {
             ));
         }
 
-        // Deny direct scanout if any visible overlay surface sits above the fullscreen window.
-        if let Some(occluder) = self
-            .windows
-            .values()
-            .filter(|other| {
-                other.window_id != win.window_id
-                    && self.is_visible_on_monitor(other, monitor_id, mon.active_workspace)
-                    && other.layer.occludes_direct_scanout()
-            })
-            .max_by_key(|other| other.layer)
-        {
+        let active_occluder = match (max_occluder, sec_occluder) {
+            (Some((id, layer)), _) if id != win.window_id => Some(layer),
+            (Some(_), Some((_, layer))) => Some(layer),
+            _ => None,
+        };
+        if let Some(layer) = active_occluder {
             return Ok(DirectScanoutDecision::Denied(
-                DirectScanoutDenied::OccludedByLayer(occluder.layer),
+                DirectScanoutDenied::OccludedByLayer(layer),
             ));
         }
 
@@ -1551,34 +1636,52 @@ impl WorkspaceWindowPolicy {
         out: &mut [ZOrderEntry],
     ) -> Result<usize, WorkspacePolicyError> {
         let mon = self
-            .monitors
-            .get(&monitor_id)
+            .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
         let active_ws = mon.active_workspace;
-        let focused_id = self.focused_window_on(monitor_id, active_ws);
-        let scanout_win = match self.direct_scanout_decision(monitor_id)? {
-            DirectScanoutDecision::Eligible { window_id, .. } => Some(window_id),
-            DirectScanoutDecision::Denied(_) => None,
-        };
+        let lock_active = self.lock_screen_active;
 
+        let mut best_lock: Option<(u64, WindowId)> = None;
+        let mut best_normal: Option<(u64, WindowLayer, WindowId, usize)> = None;
+        let mut occluder_first: Option<WindowId> = None;
+        let mut occluder_count = 0usize;
+
+        let mut order = [(WindowLayer::Background, 0u64, WindowId(0), 0u16); MAX_WINDOWS];
         let mut needed = 0usize;
-        for win in self.windows.values() {
+
+        for (idx, win) in self.windows.iter().enumerate() {
+            if win.monitor_id != monitor_id {
+                continue;
+            }
+            if lock_active {
+                if Self::focused_candidate(win, active_ws, true) {
+                    let key = (win.focus_epoch, win.window_id);
+                    if best_lock.is_none_or(|b| key > b) {
+                        best_lock = Some(key);
+                    }
+                }
+            } else if Self::focused_candidate(win, active_ws, false) {
+                let key = (win.focus_epoch, win.layer, win.window_id);
+                if best_normal.is_none_or(|b| key > (b.0, b.1, b.2)) {
+                    best_normal = Some((win.focus_epoch, win.layer, win.window_id, idx));
+                }
+            }
+
             if !self.is_visible_on_monitor(win, monitor_id, active_ws) {
                 continue;
             }
-            if needed < out.len() {
-                out[needed] = ZOrderEntry {
-                    window_id: win.window_id,
-                    monitor_id: win.monitor_id,
-                    workspace_id: win.workspace_id,
-                    layer: win.layer,
-                    rect: win.rect,
-                    focused: focused_id == Some(win.window_id),
-                    direct_scanout: scanout_win == Some(win.window_id),
-                };
+            if !lock_active && win.layer.occludes_direct_scanout() {
+                if occluder_first.is_none() {
+                    occluder_first = Some(win.window_id);
+                }
+                occluder_count += 1;
+            }
+            if needed < order.len() {
+                order[needed] = (win.layer, win.focus_epoch, win.window_id, idx as u16);
             }
             needed += 1;
         }
+
         if needed > out.len() {
             return Err(WorkspacePolicyError::OutputBufferTooSmall {
                 needed,
@@ -1586,30 +1689,96 @@ impl WorkspaceWindowPolicy {
             });
         }
 
-        // Strict monotonic security-layer ordering (LockScreenCover always highest), breaking ties
-        // within a layer by MRU focus epoch and stable window_id. Uses allocation-free sort.
-        let slice = &mut out[..needed];
-        slice.sort_unstable_by_key(|entry| {
-            let epoch = self
-                .windows
-                .get(&entry.window_id)
-                .map_or(0, |w| w.focus_epoch);
-            (entry.layer, epoch, entry.window_id)
-        });
+        let focused_id = if lock_active {
+            best_lock.map(|(_, id)| id)
+        } else {
+            best_normal.map(|(_, _, id, _)| id)
+        };
+        let scanout_win = if lock_active {
+            None
+        } else if let Some((_, _, fid, fidx)) = best_normal {
+            let win = &self.windows[fidx];
+            let occluded =
+                occluder_count >= 2 || (occluder_count == 1 && occluder_first != Some(fid));
+            (win.snap_zone == SnapZone::Fullscreen
+                && win.opaque
+                && win.rect.covers(mon.area.bounds)
+                && !occluded)
+                .then_some(fid)
+        } else {
+            None
+        };
+
+        let active = &mut order[..needed];
+        active.sort_unstable_by_key(|&(layer, epoch, wid, _)| (layer, epoch, wid));
+        for (slot_out, &(_, _, _, w_idx)) in out[..needed].iter_mut().zip(active.iter()) {
+            let win = &self.windows[usize::from(w_idx)];
+            *slot_out = ZOrderEntry {
+                window_id: win.window_id,
+                monitor_id: win.monitor_id,
+                workspace_id: win.workspace_id,
+                layer: win.layer,
+                rect: win.rect,
+                focused: focused_id == Some(win.window_id),
+                direct_scanout: scanout_win == Some(win.window_id),
+            };
+        }
         Ok(needed)
+    }
+
+    fn collect_scanout_eligible_masks(&self) -> [bool; MAX_MONITORS] {
+        let mut eligible = [false; MAX_MONITORS];
+        if self.lock_screen_active || self.monitors.is_empty() {
+            return eligible;
+        }
+        let m_len = self.monitors.len();
+        let mut best_normal: [Option<(u64, WindowLayer, WindowId, usize)>; MAX_MONITORS] =
+            [None; MAX_MONITORS];
+        let mut occluder_first: [Option<WindowId>; MAX_MONITORS] = [None; MAX_MONITORS];
+        let mut occluder_count = [0usize; MAX_MONITORS];
+
+        for (w_idx, win) in self.windows.iter().enumerate() {
+            let Some(m_idx) = self.monitor_idx(win.monitor_id) else {
+                continue;
+            };
+            let active_ws = self.monitors[m_idx].active_workspace;
+            if Self::focused_candidate(win, active_ws, false) {
+                let key = (win.focus_epoch, win.layer, win.window_id);
+                if best_normal[m_idx].is_none_or(|b| key > (b.0, b.1, b.2)) {
+                    best_normal[m_idx] = Some((win.focus_epoch, win.layer, win.window_id, w_idx));
+                }
+            }
+            if self.is_visible_on_monitor(win, win.monitor_id, active_ws)
+                && win.layer.occludes_direct_scanout()
+            {
+                if occluder_first[m_idx].is_none() {
+                    occluder_first[m_idx] = Some(win.window_id);
+                }
+                occluder_count[m_idx] += 1;
+            }
+        }
+
+        for m_idx in 0..m_len {
+            if let Some((_, _, fid, fidx)) = best_normal[m_idx] {
+                let win = &self.windows[fidx];
+                let occluded = occluder_count[m_idx] >= 2
+                    || (occluder_count[m_idx] == 1 && occluder_first[m_idx] != Some(fid));
+                eligible[m_idx] = win.snap_zone == SnapZone::Fullscreen
+                    && win.opaque
+                    && win.rect.covers(self.monitors[m_idx].area.bounds)
+                    && !occluded;
+            }
+        }
+        eligible
     }
 
     /// Returns a read-only summary snapshot of monitors, windows, lock state, and scanout status.
     pub fn summary(&self) -> WorkspacePolicySummary {
-        let mut direct_scanout_monitors = 0usize;
-        for &mon_id in self.monitors.keys() {
-            if matches!(
-                self.direct_scanout_decision(mon_id),
-                Ok(DirectScanoutDecision::Eligible { .. })
-            ) {
-                direct_scanout_monitors += 1;
-            }
-        }
+        let scanout_masks = self.collect_scanout_eligible_masks();
+        let direct_scanout_monitors = scanout_masks[..self.monitors.len()]
+            .iter()
+            .filter(|&&e| e)
+            .count();
         WorkspacePolicySummary {
             monitor_count: self.monitors.len(),
             primary_monitor_id: self.primary_monitor_id(),
@@ -1622,43 +1791,49 @@ impl WorkspaceWindowPolicy {
         }
     }
 
-    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
-    pub fn status_json(
+    /// Zero-allocation steady-state variant of [`Self::status_json`] writing JSON directly into
+    /// caller-owned `out`.
+    pub fn status_json_into(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&WorkspaceSelftestReport>,
-    ) -> String {
-        let s = self.summary();
-        let primary_str = match s.primary_monitor_id {
-            Some(id) => format!("{}", id.0),
-            None => String::from("null"),
-        };
-        let selftest_json = match last_selftest {
-            Some(r) => r.to_json_object(),
-            None => String::from("null"),
-        };
-        let mut out = format!(
-            "{{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":{},\"monitor_count\":{},\"primary_monitor_id\":{},\"window_count\":{},\"lock_screen_active\":{},\"direct_scanout_monitors\":{},\"total_hotplug_rescues\":{},\"total_hotplug_restores\":{},\"remembered_app_layouts\":{},\"selftest_runs\":{},\"monitors\":[",
+        out: &mut String,
+    ) {
+        let scanout_masks = self.collect_scanout_eligible_masks();
+        let direct_scanout_monitors = scanout_masks[..self.monitors.len()]
+            .iter()
+            .filter(|&&e| e)
+            .count();
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":{},\"monitor_count\":{},\"primary_monitor_id\":",
             WORKSPACE_LAYOUT_VERSION,
-            s.monitor_count,
-            primary_str,
-            s.window_count,
-            s.lock_screen_active,
-            s.direct_scanout_monitors,
-            s.total_hotplug_rescues,
-            s.total_hotplug_restores,
-            s.remembered_app_layouts,
+            self.monitors.len(),
+        );
+        match self.primary_monitor_id() {
+            Some(id) => {
+                let _ = write!(out, "{}", id.0);
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"window_count\":{},\"lock_screen_active\":{},\"direct_scanout_monitors\":{},\"total_hotplug_rescues\":{},\"total_hotplug_restores\":{},\"remembered_app_layouts\":{},\"selftest_runs\":{},\"monitors\":[",
+            self.windows.len(),
+            self.lock_screen_active,
+            direct_scanout_monitors,
+            self.total_hotplug_rescues,
+            self.total_hotplug_restores,
+            self.layout_store.len(),
             selftest_runs,
         );
-        for (idx, mon) in self.monitors.values().enumerate() {
+        for (idx, mon) in self.monitors.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let scanout_eligible = matches!(
-                self.direct_scanout_decision(mon.area.id),
-                Ok(DirectScanoutDecision::Eligible { .. })
-            );
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{{\"monitor_id\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"scale_pct\":{},\"primary\":{},\"active_workspace\":{},\"direct_scanout_eligible\":{}}}",
                 mon.area.id.0,
                 mon.area.bounds.x,
@@ -1668,10 +1843,25 @@ impl WorkspaceWindowPolicy {
                 mon.area.scale_pct,
                 mon.area.is_primary,
                 mon.active_workspace.index(),
-                scanout_eligible,
-            ));
+                scanout_masks[idx],
+            );
         }
-        out.push_str(&format!("],\"last_selftest\":{}}}\n", selftest_json));
+        out.push_str("],\"last_selftest\":");
+        match last_selftest {
+            Some(r) => r.write_json_object(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
+    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
+    pub fn status_json(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&WorkspaceSelftestReport>,
+    ) -> String {
+        let mut out = String::with_capacity(512);
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
         out
     }
 
@@ -1974,8 +2164,7 @@ fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-fn json_escape_simple(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn write_json_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -1987,5 +2176,4 @@ fn json_escape_simple(input: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }

@@ -175,7 +175,8 @@ impl LocalTcpServer {
             } else {
                 (DEFAULT_MSS * 4) as u16
             };
-            if self.last_advertised_win < low_threshold && new_win >= low_threshold.saturating_mul(2)
+            if self.last_advertised_win < low_threshold
+                && new_win >= low_threshold.saturating_mul(2)
             {
                 let ack_pkt = self.build_segment(
                     self.peer_ip,
@@ -287,6 +288,11 @@ impl LocalTcpServer {
         Ok(tcp)
     }
 
+    /// The time at which [`Self::poll_timers`] has work.
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        (self.rto_deadline_ns != 0).then_some(self.rto_deadline_ns)
+    }
+
     /// Handles retransmit timer expiry. Returns `true` if the connection timed out and closed.
     pub fn poll_timers(&mut self, now_ns: u64) -> bool {
         if self.rto_deadline_ns == 0 || now_ns < self.rto_deadline_ns {
@@ -326,14 +332,20 @@ impl LocalTcpServer {
                 self.rto_retries += 1;
                 self.stats.retransmits = self.stats.retransmits.saturating_add(1);
                 let end = (self.tx_acked + self.peer_mss).min(self.tx_sent);
-                let payload = self.tx_buf[self.tx_acked..end].to_vec();
-                let pkt = self.build_segment(
+                let win = self.advertised_window();
+                self.last_advertised_win = win;
+                let pkt = build_segment_slice(
+                    self.local_ip,
+                    self.local_port,
+                    &mut self.ip_ident,
+                    self.use_wscale,
+                    win,
                     self.peer_ip,
                     self.peer_port,
                     self.snd_una,
                     self.rcv_nxt,
                     TCP_ACK | TCP_PSH,
-                    &payload,
+                    &self.tx_buf[self.tx_acked..end],
                     false,
                 );
                 self.enqueue_out(pkt);
@@ -464,7 +476,9 @@ impl LocalTcpServer {
         }
 
         // Update peer send window.
-        let scaled_win = u32::from(raw_win).checked_shl(u32::from(self.peer_wscale)).unwrap_or(u32::MAX);
+        let scaled_win = u32::from(raw_win)
+            .checked_shl(u32::from(self.peer_wscale))
+            .unwrap_or(u32::MAX);
         self.peer_window = scaled_win;
 
         let mut ev = TcpEvent::None;
@@ -494,7 +508,8 @@ impl LocalTcpServer {
             let unacked = self.snd_nxt.wrapping_sub(self.snd_una);
             let newly_acked = ack.wrapping_sub(self.snd_una);
             if newly_acked > 0 && newly_acked <= unacked {
-                let advance = (newly_acked as usize).min(self.tx_sent.saturating_sub(self.tx_acked));
+                let advance =
+                    (newly_acked as usize).min(self.tx_sent.saturating_sub(self.tx_acked));
                 self.tx_acked += advance;
                 self.snd_una = ack;
                 self.rto_retries = 0;
@@ -633,21 +648,29 @@ impl LocalTcpServer {
                 break;
             }
             let seq = self.snd_nxt;
-            let payload = self.tx_buf[self.tx_sent..self.tx_sent + seg_len].to_vec();
-            self.tx_sent += seg_len;
+            let start = self.tx_sent;
+            let end = start + seg_len;
+            self.tx_sent = end;
             self.snd_nxt = self.snd_nxt.wrapping_add(seg_len as u32);
             self.stats.tx_bytes = self.stats.tx_bytes.saturating_add(seg_len as u64);
-            let is_last = self.tx_sent == self.tx_buf.len()
+            let is_last = end == self.tx_buf.len()
                 && self.urgent_queue.is_empty()
                 && self.normal_queue.is_empty();
             let flags = TCP_ACK | if is_last { TCP_PSH } else { 0 };
-            let pkt = self.build_segment(
+            let win = self.advertised_window();
+            self.last_advertised_win = win;
+            let pkt = build_segment_slice(
+                self.local_ip,
+                self.local_port,
+                &mut self.ip_ident,
+                self.use_wscale,
+                win,
                 self.peer_ip,
                 self.peer_port,
                 seq,
                 self.rcv_nxt,
                 flags,
-                &payload,
+                &self.tx_buf[start..end],
                 false,
             );
             self.enqueue_out(pkt);
@@ -700,62 +723,93 @@ impl LocalTcpServer {
         payload: &[u8],
         syn_options: bool,
     ) -> Vec<u8> {
-        let opts_len = if syn_options {
-            if self.use_wscale { 8 } else { 4 }
-        } else {
-            0
-        };
-        let tcp_hdr_len = 20 + opts_len;
-        let total_len = 20 + tcp_hdr_len + payload.len();
-        let mut pkt = vec![0u8; total_len];
-
-        // IPv4 header
-        pkt[0] = 0x45;
-        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-        let id = self.ip_ident;
-        self.ip_ident = self.ip_ident.wrapping_add(1).max(1);
-        pkt[4..6].copy_from_slice(&id.to_be_bytes());
-        pkt[6] = 0x40; // Don't Fragment
-        pkt[8] = 64; // TTL
-        pkt[9] = IP_PROTO_TCP;
-        pkt[12..16].copy_from_slice(&self.local_ip);
-        pkt[16..20].copy_from_slice(&dst_ip);
-        let ip_csum = ipv4_checksum(&pkt[..20]);
-        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-
-        // TCP header
-        let tcp = &mut pkt[20..];
-        tcp[0..2].copy_from_slice(&self.local_port.to_be_bytes());
-        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
-        tcp[13] = flags;
         let win = if syn_options {
             65535u16
         } else {
             self.advertised_window()
         };
         self.last_advertised_win = win;
-        tcp[14..16].copy_from_slice(&win.to_be_bytes());
-        if syn_options {
-            // Option 2: MSS = 1460
-            tcp[20] = 2;
-            tcp[21] = 4;
-            tcp[22..24].copy_from_slice(&(DEFAULT_MSS as u16).to_be_bytes());
-            if self.use_wscale {
-                // NOP + Window Scale (kind=3, len=3, shift=LOCAL_WSCALE)
-                tcp[24] = 1;
-                tcp[25] = 3;
-                tcp[26] = 3;
-                tcp[27] = LOCAL_WSCALE;
-            }
-        }
-        tcp[tcp_hdr_len..].copy_from_slice(payload);
-        let tcp_csum = ipv4_transport_checksum(self.local_ip, dst_ip, IP_PROTO_TCP, tcp);
-        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
-        pkt
+        build_segment_slice(
+            self.local_ip,
+            self.local_port,
+            &mut self.ip_ident,
+            self.use_wscale,
+            win,
+            dst_ip,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            payload,
+            syn_options,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_segment_slice(
+    local_ip: [u8; 4],
+    local_port: u16,
+    ip_ident: &mut u16,
+    use_wscale: bool,
+    win: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    syn_options: bool,
+) -> Vec<u8> {
+    let opts_len = if syn_options {
+        if use_wscale { 8 } else { 4 }
+    } else {
+        0
+    };
+    let tcp_hdr_len = 20 + opts_len;
+    let total_len = 20 + tcp_hdr_len + payload.len();
+    let mut pkt = vec![0u8; total_len];
+
+    // IPv4 header
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    let id = *ip_ident;
+    *ip_ident = ip_ident.wrapping_add(1).max(1);
+    pkt[4..6].copy_from_slice(&id.to_be_bytes());
+    pkt[6] = 0x40; // Don't Fragment
+    pkt[8] = 64; // TTL
+    pkt[9] = IP_PROTO_TCP;
+    pkt[12..16].copy_from_slice(&local_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    let ip_csum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    // TCP header
+    let tcp = &mut pkt[20..];
+    tcp[0..2].copy_from_slice(&local_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
+    tcp[13] = flags;
+    tcp[14..16].copy_from_slice(&win.to_be_bytes());
+    if syn_options {
+        // Option 2: MSS = 1460
+        tcp[20] = 2;
+        tcp[21] = 4;
+        tcp[22..24].copy_from_slice(&(DEFAULT_MSS as u16).to_be_bytes());
+        if use_wscale {
+            // NOP + Window Scale (kind=3, len=3, shift=LOCAL_WSCALE)
+            tcp[24] = 1;
+            tcp[25] = 3;
+            tcp[26] = 3;
+            tcp[27] = LOCAL_WSCALE;
+        }
+    }
+    tcp[tcp_hdr_len..].copy_from_slice(payload);
+    let tcp_csum = ipv4_transport_checksum(local_ip, dst_ip, IP_PROTO_TCP, tcp);
+    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+    pkt
 }
 
 fn parse_tcp_options(opts: &[u8]) -> (usize, Option<u8>) {

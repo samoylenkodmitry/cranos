@@ -12,6 +12,8 @@
 //!    `COMPLETION_WAIT` fails, stop immediately, keep AMD-Vi confining the slot, keep the domain
 //!    lock poisoned, and quarantine the guest RAM span instead of returning it to the allocator.
 
+#![forbid(unsafe_code)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -385,9 +387,7 @@ impl PciDeviceTarget {
     }
 }
 
-/// Rejects boot-critical, infrastructure, or kernel-claimed PCI devices so isolated drivers cannot
-/// hijack bridges, IOMMUs, boot storage, host display/GPU, xHCI controllers, or active host NICs.
-pub fn validate_driver_pci_target(
+fn validate_pci_target_prefix(
     target: PciDeviceTarget,
     claimed_host_bdfs: &[(u8, u8, u8)],
 ) -> Result<(), String> {
@@ -397,7 +397,8 @@ pub fn validate_driver_pci_target(
             target.bus, target.dev, target.func
         ));
     }
-    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF {
+    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF
+    {
         return Err(format!(
             "no present PCI function at {:02x}:{:02x}.{}",
             target.bus, target.dev, target.func
@@ -409,6 +410,16 @@ pub fn validate_driver_pci_target(
             target.bus, target.dev, target.func
         ));
     }
+    Ok(())
+}
+
+/// Rejects boot-critical, infrastructure, or kernel-claimed PCI devices so isolated drivers cannot
+/// hijack bridges, IOMMUs, boot storage, host display/GPU, xHCI controllers, or active host NICs.
+pub fn validate_driver_pci_target(
+    target: PciDeviceTarget,
+    claimed_host_bdfs: &[(u8, u8, u8)],
+) -> Result<(), String> {
+    validate_pci_target_prefix(target, claimed_host_bdfs)?;
     if target.vendor == 0x8086 && target.device == 0x25AB {
         return Err(format!(
             "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): hardware watchdog controller",
@@ -474,25 +485,8 @@ pub fn validate_driver_pci_target_with_boot_display(
     if target.class_code != 0x03 {
         return validate_driver_pci_target(target, claimed_host_bdfs);
     }
-    if target.dev >= 32 || target.func >= 8 {
-        return Err(format!(
-            "invalid PCI BDF {:02x}:{:02x}.{}",
-            target.bus, target.dev, target.func
-        ));
-    }
-    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF {
-        return Err(format!(
-            "no present PCI function at {:02x}:{:02x}.{}",
-            target.bus, target.dev, target.func
-        ));
-    }
+    validate_pci_target_prefix(target, claimed_host_bdfs)?;
     let target_bdf = (target.bus, target.dev, target.func);
-    if claimed_host_bdfs.contains(&target_bdf) {
-        return Err(format!(
-            "PCI {:02x}:{:02x}.{} is already owned by a kernel driver",
-            target.bus, target.dev, target.func
-        ));
-    }
     const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
     const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
     if !(target.subclass == 0x80
@@ -520,32 +514,40 @@ pub fn validate_driver_pci_target_with_boot_display(
         return Err(String::from("UEFI GOP framebuffer physical span overflows u64"));
     };
 
-    // Locate the highest non-zero PCI MMIO BAR base <= gop_fb_phys across ALL PCI devices.
-    // Without a trustworthy verified BAR extent (`bar_size: Some(sz)`), require exact base match
-    // (`best_base == gop_fb_phys`) so a short lower BAR (e.g. 16 MiB at 0x8000_0000) can never be
-    // assumed to cover a distant framebuffer (e.g. 0x9f00_0000).
-    let best_base = pci_bars
-        .iter()
-        .filter(|b| b.bar_base != 0 && b.bar_base <= boot_display.gop_fb_phys)
-        .map(|b| b.bar_base)
-        .max();
-    let Some(best_base) = best_base else {
+    // Pass 1: locate best_base <= gop_fb_phys and detect any intervening BAR in (gop_fb_phys, fb_end).
+    let mut best_base: u64 = 0;
+    let mut min_above_gop: u64 = u64::MAX;
+    for b in pci_bars {
+        if b.bar_base == 0 {
+            continue;
+        }
+        if b.bar_base <= boot_display.gop_fb_phys {
+            if b.bar_base > best_base {
+                best_base = b.bar_base;
+            }
+        } else if b.bar_base < min_above_gop {
+            min_above_gop = b.bar_base;
+        }
+    }
+    if best_base == 0 {
         return Err(format!(
             "refusing secondary virtio-gpu {:02x}:{:02x}.{}: no active PCI display BAR found covering UEFI GOP framebuffer {:#x}",
             target.bus, target.dev, target.func, boot_display.gop_fb_phys
         ));
-    };
-    if pci_bars
-        .iter()
-        .any(|b| b.bar_base > best_base && b.bar_base < fb_end)
-    {
+    }
+    if min_above_gop < fb_end {
         return Err(format!(
             "refusing secondary virtio-gpu {:02x}:{:02x}.{}: intervening PCI BAR splits GOP framebuffer {:#x}..{:#x} from nearest lower BAR {:#x}",
             target.bus, target.dev, target.func, boot_display.gop_fb_phys, fb_end, best_base
         ));
     }
+
+    // Pass 2: validate only entries matching best_base.
     let mut distinct_display_owner = None;
-    for b in pci_bars.iter().filter(|b| b.bar_base == best_base) {
+    for b in pci_bars {
+        if b.bar_base != best_base {
+            continue;
+        }
         let owner_bdf = (b.bus, b.dev, b.func);
         if !b.is_display || !b.mem_enabled || owner_bdf == target_bdf {
             return Err(format!(
@@ -589,13 +591,18 @@ pub fn validate_driver_pci_target_with_boot_display(
     Ok(())
 }
 
+#[inline]
+const fn pack_bdf(bdf: (u8, u8, u8)) -> u32 {
+    ((bdf.0 as u32) << 16) | ((bdf.1 as u32) << 8) | (bdf.2 as u32)
+}
+
 /// Exclusive per-BDF ownership and permanent-quarantine registry shared by DMA drivers, MMIO-only
 /// drivers, and diagnostic probes so no caller can size BARs or write `PCI_COMMAND` on a function
 /// that is already in use or left quarantined.
 #[derive(Clone, Debug, Default)]
 pub struct PciFunctionReservationTable {
-    active: Vec<(u8, u8, u8)>,
-    quarantined: Vec<(u8, u8, u8)>,
+    active: Vec<u32>,
+    quarantined: Vec<u32>,
 }
 
 impl PciFunctionReservationTable {
@@ -606,44 +613,58 @@ impl PciFunctionReservationTable {
         }
     }
 
+    #[inline]
     pub fn try_reserve(
         &mut self,
         bdf: (u8, u8, u8),
         global_iommu_quarantined: bool,
     ) -> Result<(), String> {
-        if global_iommu_quarantined || self.quarantined.contains(&bdf) {
+        let key = pack_bdf(bdf);
+        if global_iommu_quarantined || self.quarantined.binary_search(&key).is_ok() {
             return Err(format!(
                 "PCI {:02x}:{:02x}.{} is quarantined after a prior IOMMU/DMA failure; reboot required",
                 bdf.0, bdf.1, bdf.2
             ));
         }
-        if self.active.contains(&bdf) {
-            return Err(format!(
+        match self.active.binary_search(&key) {
+            Ok(_) => Err(format!(
                 "PCI {:02x}:{:02x}.{} is already reserved by an active driver or IOMMU probe",
                 bdf.0, bdf.1, bdf.2
-            ));
+            )),
+            Err(pos) => {
+                self.active.insert(pos, key);
+                Ok(())
+            }
         }
-        self.active.push(bdf);
-        Ok(())
     }
 
+    #[inline]
     pub fn release(&mut self, bdf: (u8, u8, u8)) {
-        self.active.retain(|&entry| entry != bdf);
-    }
-
-    pub fn quarantine(&mut self, bdf: (u8, u8, u8)) {
-        self.active.retain(|&entry| entry != bdf);
-        if !self.quarantined.contains(&bdf) {
-            self.quarantined.push(bdf);
+        let key = pack_bdf(bdf);
+        if let Ok(pos) = self.active.binary_search(&key) {
+            self.active.remove(pos);
         }
     }
 
-    pub fn is_reserved(&self, bdf: (u8, u8, u8)) -> bool {
-        self.active.contains(&bdf)
+    #[inline]
+    pub fn quarantine(&mut self, bdf: (u8, u8, u8)) {
+        let key = pack_bdf(bdf);
+        if let Ok(pos) = self.active.binary_search(&key) {
+            self.active.remove(pos);
+        }
+        if let Err(pos) = self.quarantined.binary_search(&key) {
+            self.quarantined.insert(pos, key);
+        }
     }
 
+    #[inline]
+    pub fn is_reserved(&self, bdf: (u8, u8, u8)) -> bool {
+        self.active.binary_search(&pack_bdf(bdf)).is_ok()
+    }
+
+    #[inline]
     pub fn is_quarantined(&self, bdf: (u8, u8, u8)) -> bool {
-        self.quarantined.contains(&bdf)
+        self.quarantined.binary_search(&pack_bdf(bdf)).is_ok()
     }
 }
 
@@ -795,7 +816,7 @@ fn parse_pci_interrupt_capabilities(
         return Ok((None, None));
     }
     let mut ptr = cfg[0x34] & 0xFC;
-    let mut visited = [false; 64];
+    let mut visited = 0u64;
     let mut found_msi: Option<PciMsiCapability> = None;
     let mut found_msix: Option<PciMsixCapability> = None;
     let mut terminated = false;
@@ -809,11 +830,11 @@ fn parse_pci_interrupt_capabilities(
                 "invalid PCI capability pointer {ptr:#04x} inside standard config header"
             ));
         }
-        let slot = usize::from(ptr >> 2);
-        if visited[slot] {
+        let bit = 1u64 << usize::from(ptr >> 2);
+        if (visited & bit) != 0 {
             return Err(String::from("cycle detected in PCI capability list"));
         }
-        visited[slot] = true;
+        visited |= bit;
         let off = usize::from(ptr);
         if off + 4 > 256 {
             return Err(format!("truncated PCI capability header at +{ptr:#04x}"));
@@ -2472,7 +2493,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         let summary = IsolationSummary {
             domid: self.domid,
             mapped_mib: self.mapped_mib,
-            devids: self.devids.clone(),
+            devids: core::mem::take(&mut self.devids),
             attach_wait_ok: self.attach_wait_ok,
             detach_wait_ok: false,
             quiesce_ok,
@@ -2570,7 +2591,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         let summary = IsolationSummary {
             domid: self.domid,
             mapped_mib: self.mapped_mib,
-            devids: self.devids.clone(),
+            devids: core::mem::take(&mut self.devids),
             attach_wait_ok: self.attach_wait_ok,
             detach_wait_ok: true,
             quiesce_ok: true,

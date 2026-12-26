@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
 use crate::clipboard::ClipboardPolicy;
@@ -5,8 +6,11 @@ use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
 use crate::guest_request::Link;
 use crate::render::Backend;
-use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
+use crate::vfs_bridge::{
+    ContainerMount, MAX_CONTAINER_MOUNTS, MountMode, parse_host_path, valid_mount_alias,
+};
 use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
@@ -82,6 +86,240 @@ pub struct Entry {
     pub wine_launch: Option<WineLaunchSpec>,
 }
 
+// Structured single-pass arguments for constructing a validated `Entry`.
+pub(crate) struct EntryParts<'a> {
+    pub image: &'a str,
+    pub program: &'a str,
+    pub label: &'a str,
+    pub web: bool,
+    pub audio: bool,
+    pub vfs_ro: bool,
+    pub allow_grants: bool,
+    pub clipboard_policy: ClipboardPolicy,
+    pub mounts: Vec<ContainerMount>,
+    pub share_group: Option<String>,
+    pub home: Option<crate::block_volume::Id>,
+    pub home_dir: Option<String>,
+    pub render: Option<Backend>,
+    pub nvenc: bool,
+    pub vrbus: bool,
+    pub openvr: Option<OpenVrRuntime>,
+    pub extra: Option<Ports>,
+    pub vr_grant: Option<VrPeerGrant>,
+    pub memory_mib: usize,
+    pub vcpus: usize,
+    pub keep_memory: bool,
+}
+
+/// Zero-allocation borrowed mount specification parsed from a `LINUX.CFG` `+mount=` option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowedMount<'a> {
+    /// Mount alias inside `/host/<alias>`.
+    pub alias: &'a str,
+    /// Host VFS path backing the mount.
+    pub host_path: &'a str,
+    /// Container filesystem access mode.
+    pub mode: MountMode,
+}
+
+impl BorrowedMount<'_> {
+    fn validate(self, check_host_path: bool) -> Result<(), &'static str> {
+        if !valid_mount_alias(self.alias) {
+            return Err("invalid container mount alias");
+        }
+        if self.host_path.is_empty()
+            || self.host_path.len() > 256
+            || self
+                .host_path
+                .bytes()
+                .any(|b| b.is_ascii_control() || b == b' ' || b == b'+' || b == b':' || b == b'=')
+        {
+            return Err("invalid container mount host path");
+        }
+        if check_host_path {
+            let target =
+                parse_host_path(self.host_path).map_err(|_| "invalid container mount host path")?;
+            if matches!(target, crate::vfs_bridge::HostVfsTarget::VirtualRoot) {
+                return Err("container mount must select a specific host volume or directory");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation borrowed `LINUX.CFG` entry emitted by [`scan_catalog`] and [`parse_entry_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowedEntry<'a> {
+    /// Container image stem name.
+    pub image: &'a str,
+    /// Entry-point program name within the image.
+    pub program: &'a str,
+    /// Trimmed display label.
+    pub label: &'a str,
+    /// Whether network access (`+web`) is granted.
+    pub web: bool,
+    /// Whether audio forwarding (`+audio`) is granted.
+    pub audio: bool,
+    /// Whether shared read-only VFS (`+vfs=ro`) is enabled.
+    pub vfs_ro: bool,
+    /// Whether on-demand file grants (`+grants=off/on`) are permitted.
+    pub allow_grants: bool,
+    /// Host-to-container clipboard policy.
+    pub clipboard_policy: ClipboardPolicy,
+    /// Fixed-capacity array of parsed mounts (active entries occupy `..mount_count`).
+    pub mounts: [Option<BorrowedMount<'a>>; MAX_CONTAINER_MOUNTS],
+    /// Number of initialized mounts stored in `mounts`.
+    pub mount_count: usize,
+    /// Optional container share group name (`+share=...`).
+    pub share_group: Option<&'a str>,
+    /// Legacy persistent block volume ID (`+home=<hex>`).
+    pub home: Option<crate::block_volume::Id>,
+    /// Native host directory home (`+home=dir:<path>`).
+    pub home_dir: Option<&'a str>,
+    /// Configured GPU rendering backend.
+    pub render: Option<Backend>,
+    /// Whether NVENC hardware video encoding is enabled.
+    pub nvenc: bool,
+    /// Whether low-latency VR bus transport is enabled.
+    pub vrbus: bool,
+    /// Selected OpenVR guest runtime, if configured.
+    pub openvr: Option<OpenVrRuntime>,
+    /// Optional public port range (`+ports=...`).
+    pub extra: Option<Ports>,
+    /// Optional legacy VR peer firewall grant (`+vr=...`).
+    pub vr_grant: Option<VrPeerGrant>,
+    /// Guest RAM ceiling in MiB (`0` = automatic).
+    pub memory_mib: usize,
+    /// Guest vCPU count (`0` = automatic).
+    pub vcpus: usize,
+    /// Container persistence toggle for keeping programs after close.
+    pub keep_memory: bool,
+}
+
+impl<'a> BorrowedEntry<'a> {
+    /// Iterates the validated mounts configured on this borrowed entry.
+    pub fn mounts(&self) -> impl Iterator<Item = BorrowedMount<'a>> {
+        self.mounts[..self.mount_count].iter().flatten().copied()
+    }
+
+    /// Returns `true` when this container specifies either a directory home or a block-volume home.
+    pub const fn has_persistent_home(&self) -> bool {
+        self.home_dir.is_some() || self.home.is_some()
+    }
+
+    /// Copies this borrowed view into `dst`, reusing existing `String` and `Vec` capacities.
+    pub fn assign_to(&self, dst: &mut Entry) {
+        dst.image.clear();
+        dst.image.push_str(self.image);
+        dst.program.clear();
+        dst.program.push_str(self.program);
+        dst.label.clear();
+        dst.label.push_str(self.label);
+        dst.web = self.web;
+        dst.audio = self.audio;
+        dst.vfs_ro = self.vfs_ro;
+        dst.allow_grants = self.allow_grants;
+        dst.clipboard_policy = self.clipboard_policy;
+        let common = dst.mounts.len().min(self.mount_count);
+        for (slot, bm) in dst.mounts[..common]
+            .iter_mut()
+            .zip(self.mounts().take(common))
+        {
+            slot.alias.clear();
+            slot.alias.push_str(bm.alias);
+            slot.host_path.clear();
+            slot.host_path.push_str(bm.host_path);
+            slot.mode = bm.mode;
+        }
+        dst.mounts.truncate(common);
+        for bm in self.mounts().skip(common) {
+            dst.mounts.push(ContainerMount {
+                alias: String::from(bm.alias),
+                host_path: String::from(bm.host_path),
+                mode: bm.mode,
+            });
+        }
+        assign_opt_str(&mut dst.share_group, self.share_group);
+        dst.home = self.home;
+        assign_opt_str(&mut dst.home_dir, self.home_dir);
+        dst.render = self.render;
+        dst.nvenc = self.nvenc;
+        dst.vrbus = self.vrbus;
+        dst.openvr = self.openvr;
+        dst.extra = self.extra;
+        dst.vr_grant = self.vr_grant;
+        dst.memory_mib = self.memory_mib;
+        dst.vcpus = self.vcpus;
+        dst.keep_memory = self.keep_memory;
+        dst.wine_launch = None;
+    }
+
+    /// Converts this borrowed view into an owned [`Entry`].
+    pub fn to_owned_entry(&self) -> Entry {
+        let mut mounts = Vec::with_capacity(self.mount_count);
+        for m in self.mounts() {
+            mounts.push(ContainerMount {
+                alias: String::from(m.alias),
+                host_path: String::from(m.host_path),
+                mode: m.mode,
+            });
+        }
+        Entry {
+            image: String::from(self.image),
+            program: String::from(self.program),
+            label: String::from(self.label),
+            web: self.web,
+            audio: self.audio,
+            vfs_ro: self.vfs_ro,
+            allow_grants: self.allow_grants,
+            clipboard_policy: self.clipboard_policy,
+            mounts,
+            share_group: self.share_group.map(String::from),
+            home: self.home,
+            home_dir: self.home_dir.map(String::from),
+            render: self.render,
+            nvenc: self.nvenc,
+            vrbus: self.vrbus,
+            openvr: self.openvr,
+            extra: self.extra,
+            vr_grant: self.vr_grant,
+            memory_mib: self.memory_mib,
+            vcpus: self.vcpus,
+            keep_memory: self.keep_memory,
+            wine_launch: None,
+        }
+    }
+
+    fn eq_owned(&self, owned: &Entry) -> bool {
+        owned.wine_launch.is_none()
+            && self.image == owned.image
+            && self.program == owned.program
+            && self.label == owned.label
+            && self.web == owned.web
+            && self.audio == owned.audio
+            && self.vfs_ro == owned.vfs_ro
+            && self.allow_grants == owned.allow_grants
+            && self.clipboard_policy == owned.clipboard_policy
+            && self.mount_count == owned.mounts.len()
+            && self
+                .mounts()
+                .zip(owned.mounts.iter())
+                .all(|(b, o)| b.alias == o.alias && b.host_path == o.host_path && b.mode == o.mode)
+            && self.share_group == owned.share_group.as_deref()
+            && self.home == owned.home
+            && self.home_dir == owned.home_dir.as_deref()
+            && self.render == owned.render
+            && self.nvenc == owned.nvenc
+            && self.vrbus == owned.vrbus
+            && self.openvr == owned.openvr
+            && self.extra == owned.extra
+            && self.vr_grant == owned.vr_grant
+            && self.memory_mib == owned.memory_mib
+            && self.vcpus == owned.vcpus
+            && self.keep_memory == owned.keep_memory
+    }
+}
+
 /// The name of an image for the desktop. An image of the App Installer has this name too, but its
 /// file is in `cranos/images` on a volume. `GuestDiskFile` in the kernel finds both.
 pub fn image_disk(image: &str) -> String {
@@ -137,6 +375,35 @@ impl Entry {
         Ok(entry)
     }
 
+    pub(crate) fn from_parts(parts: EntryParts<'_>) -> Result<Self, &'static str> {
+        let entry = Self {
+            image: String::from(parts.image),
+            program: String::from(parts.program),
+            label: String::from(parts.label.trim()),
+            web: parts.web,
+            audio: parts.audio,
+            vfs_ro: parts.vfs_ro,
+            allow_grants: parts.allow_grants,
+            clipboard_policy: parts.clipboard_policy,
+            mounts: parts.mounts,
+            share_group: parts.share_group,
+            home: parts.home,
+            home_dir: parts.home_dir,
+            render: parts.render,
+            nvenc: parts.nvenc,
+            vrbus: parts.vrbus,
+            openvr: parts.openvr,
+            extra: parts.extra,
+            vr_grant: parts.vr_grant,
+            memory_mib: parts.memory_mib,
+            vcpus: parts.vcpus,
+            keep_memory: parts.keep_memory,
+            wine_launch: None,
+        };
+        validate_entry(&entry)?;
+        Ok(entry)
+    }
+
     /// Attaches an explicit validated Wine executable + workdir + args launch specification,
     /// kept completely separate from any document (`CRANOS_OPEN_FILE`).
     pub fn with_wine_launch(mut self, spec: WineLaunchSpec) -> Result<Self, &'static str> {
@@ -159,7 +426,8 @@ impl Entry {
 
     /// Returns true for two programs of one shared container.
     fn shares_container(&self, other: &Self) -> bool {
-        self.share_group.is_some() && (&self.image, &self.share_group) == (&other.image, &other.share_group)
+        self.share_group.is_some()
+            && (&self.image, &self.share_group) == (&other.image, &other.share_group)
     }
 
     /// Applies and validates per-container mount, on-demand grant, and sharing policy.
@@ -195,7 +463,11 @@ impl Entry {
 
     /// The program writes to a folder outside of its image, so its start waits for the storage service.
     pub fn writes_to_folders(&self) -> bool {
-        self.home_dir.is_some() || self.mounts.iter().any(|m| m.mode == crate::vfs_bridge::MountMode::ReadWrite)
+        self.home_dir.is_some()
+            || self
+                .mounts
+                .iter()
+                .any(|m| m.mode == crate::vfs_bridge::MountMode::ReadWrite)
     }
 
     /// Returns the entry of the guest that runs all applications of this share group.
@@ -226,116 +498,135 @@ impl Entry {
 
     /// `open_rel_path` is the first file of the program. It can also be a link.
     pub fn script_with_open_file(&self, open_rel_path: Option<&str>) -> String {
-        let grant = if self.web {
-            "export CRANOS_WEB=1\n"
-        } else {
-            ""
-        };
-        let audio = if self.audio {
-            "(test -f /mnt/etc/cran-audio-v1 || test -f /mnt/etc/cran-vr-audio) || exit 78\nexport CRANOS_AUDIO=1\n"
-        } else {
-            ""
-        };
-        let vfs_ro = if self.vfs_ro {
-            "test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\nexport CRANOS_VFS_RO=1\n"
-        } else {
-            ""
-        };
-        let grants = if !self.allow_grants {
-            "export CRANOS_GRANTS=0\n"
-        } else {
-            ""
-        };
-        let mounts = if self.mounts.is_empty() {
-            String::new()
-        } else {
-            let list: Vec<String> = self
-                .mounts
-                .iter()
-                .map(|m| format!("{}:{}", m.alias, m.mode.as_str()))
-                .collect();
-            format!("export CRANOS_MOUNTS={}\n", list.join(","))
-        };
-        let share = match self.share_group.as_deref() {
-            Some(group) if valid_share_group(group) => format!("export CRANOS_SHARE_GROUP={group}\n"),
-            _ => String::new(),
-        };
-        let home = if self.home_dir.is_some() {
-            "export CRANOS_DIR_HOME=1\n"
-        } else if self.home.is_some() {
-            "test -f /mnt/etc/cran-home-v1 || exit 70\nexport CRANOS_HOME=1\n"
-        } else {
-            ""
-        };
-        let render = match self.render {
-            Some(Backend::Venus) => {
-                "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nexport CRANOS_WL_DIRECT=1\nbash /render.sh || exit 1\n"
+        let mut out = String::with_capacity(512);
+        self.write_script_with_open_file_into(open_rel_path, &mut out);
+        out
+    }
+
+    /// Writes the launch shell script for this entry directly into `out`, avoiding temporary
+    /// intermediate string and mount list allocations.
+    pub fn write_script_with_open_file_into(&self, open_rel_path: Option<&str>, out: &mut String) {
+        out.push_str("#!/usr/bin/bash\nexport CRANOS_XRGB=1\n");
+        out.push_str(DEVPTS_SETUP);
+        if self.web {
+            out.push_str("export CRANOS_WEB=1\n");
+        }
+        if self.audio {
+            out.push_str(
+                "(test -f /mnt/etc/cran-audio-v1 || test -f /mnt/etc/cran-vr-audio) || exit 78\nexport CRANOS_AUDIO=1\n",
+            );
+        }
+        if self.vfs_ro {
+            out.push_str("test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\nexport CRANOS_VFS_RO=1\n");
+        }
+        if !self.allow_grants {
+            out.push_str("export CRANOS_GRANTS=0\n");
+        }
+        if !self.mounts.is_empty() {
+            out.push_str("export CRANOS_MOUNTS=");
+            for (idx, m) in self.mounts.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&m.alias);
+                out.push(':');
+                out.push_str(m.mode.as_str());
             }
-            Some(Backend::DirectGpu) => "export CRANOS_DIRECT_GPU=1\nexport CRANOS_WAYLAND=1\n",
-            Some(_) => "bash /render.sh || exit 1\n",
-            None => "",
-        };
-        let nvenc = if self.nvenc {
-            "export CRANOS_NVENC=1\n"
-        } else {
-            ""
-        };
-        let vrbus = if self.vrbus {
-            "export CRANOS_VR_BUS=1\n"
-        } else {
-            ""
-        };
-        let vr = match self.vr_grant {
-            Some(vr) => match vr.udp_ports {
-                Some(udp) => format!(
-                    "export CRANOS_VR_PORT={}\nexport CRANOS_VR_UDP_PORTS={}-{}\n",
-                    vr.tcp_port,
+            out.push('\n');
+        }
+        if let Some(group) = self.share_group.as_deref()
+            && valid_share_group(group)
+        {
+            out.push_str("export CRANOS_SHARE_GROUP=");
+            out.push_str(group);
+            out.push('\n');
+        }
+        if self.home_dir.is_some() {
+            out.push_str("export CRANOS_DIR_HOME=1\n");
+        } else if self.home.is_some() {
+            out.push_str("test -f /mnt/etc/cran-home-v1 || exit 70\nexport CRANOS_HOME=1\n");
+        }
+        match self.render {
+            Some(Backend::Venus) => out.push_str(
+                "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nexport CRANOS_WL_DIRECT=1\nbash /render.sh || exit 1\n",
+            ),
+            Some(Backend::DirectGpu) => {
+                out.push_str("export CRANOS_DIRECT_GPU=1\nexport CRANOS_WAYLAND=1\n");
+            }
+            Some(_) => out.push_str("bash /render.sh || exit 1\n"),
+            None => {}
+        }
+        if self.nvenc {
+            out.push_str("export CRANOS_NVENC=1\n");
+        }
+        if self.vrbus {
+            out.push_str("export CRANOS_VR_BUS=1\n");
+        }
+        if let Some(vr) = self.vr_grant {
+            let _ = writeln!(out, "export CRANOS_VR_PORT={}", vr.tcp_port);
+            if let Some(udp) = vr.udp_ports {
+                let _ = writeln!(
+                    out,
+                    "export CRANOS_VR_UDP_PORTS={}-{}",
                     udp.first(),
                     udp.last()
-                ),
-                None => format!("export CRANOS_VR_PORT={}\n", vr.tcp_port),
-            },
-            None => String::new(),
-        };
-        let openvr = match self.openvr {
-            Some(OpenVrRuntime::OpenComposite) => "export CRANVR_OPENVR=opencomposite\n",
-            Some(OpenVrRuntime::SteamVr) => "export CRANVR_OPENVR=steamvr\n",
-            None => "",
-        };
-        let wine_env = match self.wine_launch.as_ref() {
-            Some(spec) if spec.validate().is_ok() => {
-                let mut out = format!("export CRANOS_WINE_EXE={}\n", shell_single_quote(&spec.exe));
-                if let Some(ref wd) = spec.workdir {
-                    out.push_str(&format!("export CRANOS_WINE_WORKDIR={}\n", shell_single_quote(wd)));
-                }
-                if !spec.args.is_empty() {
-                    let joined = spec.args.join(" ");
-                    out.push_str(&format!("export CRANOS_WINE_ARGS={}\n", shell_single_quote(&joined)));
-                }
-                out
+                );
             }
-            _ => String::new(),
-        };
-        let open_file = match open_rel_path {
+        }
+        match self.openvr {
+            Some(OpenVrRuntime::OpenComposite) => {
+                out.push_str("export CRANVR_OPENVR=opencomposite\n")
+            }
+            Some(OpenVrRuntime::SteamVr) => out.push_str("export CRANVR_OPENVR=steamvr\n"),
+            None => {}
+        }
+        if let Some(spec) = self.wine_launch.as_ref()
+            && spec.validate().is_ok()
+        {
+            out.push_str("export CRANOS_WINE_EXE=");
+            write_shell_single_quote_into(&spec.exe, out);
+            out.push('\n');
+            if let Some(ref wd) = spec.workdir {
+                out.push_str("export CRANOS_WINE_WORKDIR=");
+                write_shell_single_quote_into(wd, out);
+                out.push('\n');
+            }
+            if !spec.args.is_empty() {
+                out.push_str("export CRANOS_WINE_ARGS='");
+                for (idx, arg) in spec.args.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(' ');
+                    }
+                    write_shell_single_quoted_body(arg, out);
+                }
+                out.push_str("'\n");
+            }
+        }
+        match open_rel_path {
             Some(path) if is_safe_grant_open_path(path) => {
-                format!("export CRANOS_OPEN_FILE='{path}'\n")
+                out.push_str("export CRANOS_OPEN_FILE='");
+                out.push_str(path);
+                out.push_str("'\n");
             }
-            Some(rel) if is_safe_open_rel(rel) => format!("export CRANOS_OPEN_FILE=/work/{rel}\n"),
+            Some(rel) if is_safe_open_rel(rel) => {
+                out.push_str("export CRANOS_OPEN_FILE=/work/");
+                out.push_str(rel);
+                out.push('\n');
+            }
             Some(text) if Link::parse(text).is_ok_and(|link| link.address == text) => {
-                format!("export CRANOS_OPEN_URL='{text}'\n")
+                out.push_str("export CRANOS_OPEN_URL='");
+                out.push_str(text);
+                out.push_str("'\n");
             }
-            _ => String::new(),
-        };
-        format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{wine_env}{open_file}exec bash /mnt/launch.sh {}\n",
-            self.program
-        )
+            _ => {}
+        }
+        out.push_str("exec bash /mnt/launch.sh ");
+        out.push_str(&self.program);
+        out.push('\n');
     }
 }
 
-fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
+fn write_shell_single_quoted_body(s: &str, out: &mut String) {
     for ch in s.chars() {
         if ch == '\'' {
             out.push_str("'\"'\"'");
@@ -343,8 +634,12 @@ fn shell_single_quote(s: &str) -> String {
             out.push(ch);
         }
     }
+}
+
+fn write_shell_single_quote_into(s: &str, out: &mut String) {
     out.push('\'');
-    out
+    write_shell_single_quoted_body(s, out);
+    out.push('\'');
 }
 
 pub fn is_safe_grant_open_path(path: &str) -> bool {
@@ -361,7 +656,9 @@ pub fn is_safe_grant_open_path(path: &str) -> bool {
         && name.len() <= 200
         && !name.contains('/')
         && !name.contains("..")
-        && !name.bytes().any(|b| b.is_ascii_control() || b == b'\'' || b == b'\\')
+        && !name
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'\'' || b == b'\\')
 }
 
 pub fn valid_share_group(group: &str) -> bool {
@@ -391,10 +688,13 @@ fn is_safe_open_rel(rel: &str) -> bool {
 /// same home volume).
 pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) -> bool {
     running == candidate
-        || entries.get(running).zip(entries.get(candidate)).is_some_and(|(a, b)| {
-            (a.home.is_some() && a.home == b.home)
-                || (a.home_dir.is_some() && a.home_dir == b.home_dir)
-        })
+        || entries
+            .get(running)
+            .zip(entries.get(candidate))
+            .is_some_and(|(a, b)| {
+                (a.home.is_some() && a.home == b.home)
+                    || (a.home_dir.is_some() && a.home_dir == b.home_dir)
+            })
 }
 
 /// The row after this line uses the saved home of its share group. A version of CranOS without shared
@@ -407,12 +707,17 @@ const NO_MEMORY_LINE: &str = "#keep-memory=off";
 
 /// Returns the saved home of the share group of `entry`.
 fn group_home<'a>(rows: &'a [Entry], entry: &Entry) -> Option<&'a String> {
-    rows.iter().filter(|row| entry.shares_container(row)).find_map(|row| row.home_dir.as_ref())
+    rows.iter()
+        .filter(|row| entry.shares_container(row))
+        .find_map(|row| row.home_dir.as_ref())
 }
 
 /// Adds a row. All programs of a container keep their memory, or none does.
 pub fn add_entry(entries: &mut Vec<Entry>, entry: Entry) {
-    let keeps = entry.keep_memory && entries.iter().all(|row| row.keep_memory || !entry.shares_container(row));
+    let keeps = entry.keep_memory
+        && entries
+            .iter()
+            .all(|row| row.keep_memory || !entry.shares_container(row));
     let index = entries.len();
     entries.push(entry);
     set_keep_memory(entries, index, keeps);
@@ -420,9 +725,16 @@ pub fn add_entry(entries: &mut Vec<Entry>, entry: Entry) {
 
 /// Changes the switch "Keep programs after a close" for the container of this row.
 fn set_keep_memory(entries: &mut [Entry], index: usize, keeps: bool) {
-    let entry = entries[index].clone();
-    entries.iter_mut().filter(|row| entry.shares_container(row)).for_each(|row| row.keep_memory = keeps);
-    entries[index].keep_memory = keeps;
+    let (head, rest) = entries.split_at_mut(index);
+    let (pivot, tail) = rest.split_first_mut().expect("valid entry index");
+    pivot.keep_memory = keeps;
+    if pivot.share_group.is_some() {
+        for row in head.iter_mut().chain(tail.iter_mut()) {
+            if pivot.shares_container(row) {
+                row.keep_memory = keeps;
+            }
+        }
+    }
 }
 
 /// Changes one row. The other rows with the saved home of its share group follow it. The switch "Keep
@@ -430,22 +742,34 @@ fn set_keep_memory(entries: &mut [Entry], index: usize, keeps: bool) {
 /// switch from there.
 pub fn replace_entry(entries: &mut [Entry], index: usize, entry: Entry) {
     let old = core::mem::replace(&mut entries[index], entry);
-    let new = entries[index].clone();
-    if old.share_group.is_some()
+    let new_keep_memory = entries[index].keep_memory;
+    let new_home = entries[index].home;
+    let same_group = old.share_group.is_some()
         && old.home_dir.is_some()
-        && (&old.image, &old.share_group) == (&new.image, &new.share_group)
-    {
-        for row in entries.iter_mut().filter(|e| {
-            (&e.image, &e.share_group, &e.home_dir) == (&old.image, &old.share_group, &old.home_dir)
-        }) {
-            row.home = new.home;
-            row.home_dir.clone_from(&new.home_dir);
+        && old.image == entries[index].image
+        && old.share_group == entries[index].share_group;
+    let (head, rest) = entries.split_at_mut(index);
+    let (pivot, tail) = rest.split_first_mut().expect("valid entry index");
+    if same_group {
+        for row in head.iter_mut().chain(tail.iter_mut()) {
+            if row.image == old.image
+                && row.share_group == old.share_group
+                && row.home_dir == old.home_dir
+            {
+                row.home = new_home;
+                row.home_dir.clone_from(&pivot.home_dir);
+            }
         }
     }
-    let mut rows = entries.iter().enumerate();
-    let of_container = rows.find(|(i, row)| *i != index && new.shares_container(row)).map(|(_, row)| row.keep_memory);
-    let is_new_choice = old.keep_memory != new.keep_memory;
-    let keeps = of_container.filter(|_| !is_new_choice).unwrap_or(new.keep_memory);
+    let of_container = head
+        .iter()
+        .chain(tail.iter())
+        .find(|row| pivot.shares_container(row))
+        .map(|row| row.keep_memory);
+    let is_new_choice = old.keep_memory != new_keep_memory;
+    let keeps = of_container
+        .filter(|_| !is_new_choice)
+        .unwrap_or(new_keep_memory);
     set_keep_memory(entries, index, keeps);
 }
 
@@ -453,13 +777,13 @@ pub fn replace_entry(entries: &mut [Entry], index: usize, entry: Entry) {
 pub fn validate_home_dir(path: &str) -> Result<(), &'static str> {
     if path.is_empty()
         || path.len() > 160
-        || path
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'+' || b == b'\'' || b == b'"')
+        || path.bytes().any(|b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || b == b'+' || b == b'\'' || b == b'"'
+        })
     {
         return Err("invalid native home directory path");
     }
-    let target = crate::vfs_bridge::parse_host_path(path).map_err(|_| "invalid native home directory path")?;
+    let target = parse_host_path(path).map_err(|_| "invalid native home directory path")?;
     let Some((_, rel)) = target.service_path() else {
         return Err("native home directory requires a writable physical filesystem");
     };
@@ -472,7 +796,7 @@ pub fn validate_home_dir(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn identifier(word: &str) -> bool {
+pub(crate) fn identifier(word: &str) -> bool {
     !word.is_empty()
         && word.len() <= 48
         && word.as_bytes()[0].is_ascii_alphanumeric()
@@ -481,43 +805,81 @@ fn identifier(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-/// Validates a single container catalog entry against every `LINUX.CFG` invariant.
-pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
-    if !identifier(&entry.image)
-        || !identifier(&entry.program)
-        || entry.label.is_empty()
-        || entry.label.chars().count() > MAX_LABEL_CHARS
-        || entry.label.chars().any(char::is_control)
-    {
+pub(crate) fn valid_entry_label(label: &str) -> bool {
+    if label.is_ascii() {
+        return !label.is_empty()
+            && label.len() <= MAX_LABEL_CHARS
+            && !label.bytes().any(|b| b.is_ascii_control());
+    }
+    !label.is_empty()
+        && label.chars().count() <= MAX_LABEL_CHARS
+        && !label.chars().any(char::is_control)
+}
+
+pub(crate) struct EntryScalars<'a> {
+    pub image: &'a str,
+    pub program: &'a str,
+    pub label: &'a str,
+    pub memory_mib: usize,
+    pub vcpus: usize,
+    pub web: bool,
+    pub render: Option<Backend>,
+    pub nvenc: bool,
+    pub vrbus: bool,
+    pub openvr: Option<OpenVrRuntime>,
+    pub extra: Option<Ports>,
+    pub vr_grant: Option<VrPeerGrant>,
+}
+
+pub(crate) fn validate_entry_scalars(s: &EntryScalars<'_>) -> Result<(), &'static str> {
+    if !identifier(s.image) || !identifier(s.program) || !valid_entry_label(s.label) {
         return Err("invalid Linux entry");
     }
-    if entry.memory_mib != 0
-        && (!(256..=MAX_GUEST_RAM_MIB).contains(&entry.memory_mib)
-            || !entry.memory_mib.is_multiple_of(2))
+    if s.memory_mib != 0
+        && (!(256..=MAX_GUEST_RAM_MIB).contains(&s.memory_mib) || !s.memory_mib.is_multiple_of(2))
     {
         return Err("invalid guest memory size");
     }
-    if entry.vcpus > crate::mp_table::MAX_VM_VCPUS {
+    if s.vcpus > crate::mp_table::MAX_VM_VCPUS {
         return Err("invalid guest vCPU count");
     }
-    if entry.extra.is_some() && !entry.web {
+    if s.extra.is_some() && !s.web {
         return Err("additional ports require a network grant");
     }
-    if entry.nvenc && entry.render != Some(Backend::Venus) {
+    if s.nvenc && s.render != Some(Backend::Venus) {
         return Err("nvenc requires render=venus");
     }
-    if entry.vrbus && (!entry.nvenc || entry.render != Some(Backend::Venus)) {
+    if s.vrbus && (!s.nvenc || s.render != Some(Backend::Venus)) {
         return Err("vrbus requires render=venus and nvenc");
     }
-    if entry.vrbus && entry.vr_grant.is_some() {
+    if s.vrbus && s.vr_grant.is_some() {
         return Err("vrbus cannot be combined with legacy vr peer grant");
     }
-    if entry.vr_grant.is_some() && !entry.nvenc && entry.render != Some(Backend::DirectGpu) {
+    if s.vr_grant.is_some() && !s.nvenc && s.render != Some(Backend::DirectGpu) {
         return Err("VR peer grant requires nvenc or render=direct");
     }
-    if entry.openvr.is_some() && !entry.vrbus && entry.vr_grant.is_none() {
+    if s.openvr.is_some() && !s.vrbus && s.vr_grant.is_none() {
         return Err("openvr requires vrbus or a VR peer grant");
     }
+    Ok(())
+}
+
+/// Validates a single container catalog entry against every `LINUX.CFG` invariant.
+pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
+    validate_entry_scalars(&EntryScalars {
+        image: &entry.image,
+        program: &entry.program,
+        label: &entry.label,
+        memory_mib: entry.memory_mib,
+        vcpus: entry.vcpus,
+        web: entry.web,
+        render: entry.render,
+        nvenc: entry.nvenc,
+        vrbus: entry.vrbus,
+        openvr: entry.openvr,
+        extra: entry.extra,
+        vr_grant: entry.vr_grant,
+    })?;
     if entry.mounts.len() > MAX_CONTAINER_MOUNTS {
         return Err("too many container mounts");
     }
@@ -541,118 +903,172 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Formats one catalog entry as a canonical `LINUX.CFG` line.
-pub fn format_entry(entry: &Entry) -> String {
-    let mut spec = String::from(entry.program.as_str());
+fn write_entry_into(entry: &Entry, omit_home_dir: bool, out: &mut String) {
+    out.push_str(&entry.image);
+    out.push(' ');
+    out.push_str(&entry.program);
     if entry.web {
-        spec.push_str("+web");
+        out.push_str("+web");
     }
     if entry.audio {
-        spec.push_str("+audio");
+        out.push_str("+audio");
     }
     if entry.vfs_ro {
-        spec.push_str("+vfs=ro");
+        out.push_str("+vfs=ro");
     }
     if !entry.allow_grants {
-        spec.push_str("+grants=off");
+        out.push_str("+grants=off");
     }
     if entry.clipboard_policy == ClipboardPolicy::Auto {
-        spec.push_str("+clip=auto");
+        out.push_str("+clip=auto");
     }
     for m in &entry.mounts {
-        spec.push_str(&format!("+mount={}={}:{}", m.alias, m.host_path, m.mode.as_str()));
+        out.push_str("+mount=");
+        out.push_str(&m.alias);
+        out.push('=');
+        out.push_str(&m.host_path);
+        out.push(':');
+        out.push_str(m.mode.as_str());
     }
     if let Some(ref group) = entry.share_group {
-        spec.push_str(&format!("+share={group}"));
+        out.push_str("+share=");
+        out.push_str(group);
     }
     if let Some(ports) = entry.extra {
-        spec.push_str(&format!("+ports={}-{}", ports.first(), ports.last()));
+        let _ = write!(out, "+ports={}-{}", ports.first(), ports.last());
     }
     if entry.memory_mib != 0 {
-        spec.push_str(&format!("+ram={}", entry.memory_mib));
+        let _ = write!(out, "+ram={}", entry.memory_mib);
     }
     if entry.vcpus != 0 {
-        spec.push_str(&format!("+vcpus={}", entry.vcpus));
+        let _ = write!(out, "+vcpus={}", entry.vcpus);
     }
     if let Some(render) = entry.render {
-        let mode = match render {
+        out.push_str("+render=");
+        out.push_str(match render {
             Backend::Hardware => "gpu",
             Backend::Reference => "cpu",
             Backend::Venus => "venus",
             Backend::DirectGpu => "direct",
-        };
-        spec.push_str(&format!("+render={mode}"));
+        });
     }
     if entry.nvenc {
-        spec.push_str("+nvenc");
+        out.push_str("+nvenc");
     }
     if entry.vrbus {
-        spec.push_str("+vrbus");
+        out.push_str("+vrbus");
     }
     if let Some(openvr) = entry.openvr {
-        let mode = match openvr {
+        out.push_str("+openvr=");
+        out.push_str(match openvr {
             OpenVrRuntime::OpenComposite => "opencomposite",
             OpenVrRuntime::SteamVr => "steamvr",
-        };
-        spec.push_str(&format!("+openvr={mode}"));
+        });
     }
-    if let Some(ref home_dir) = entry.home_dir {
-        spec.push_str(&format!("+home=dir:{home_dir}"));
+    if !omit_home_dir && let Some(ref home_dir) = entry.home_dir {
+        out.push_str("+home=dir:");
+        out.push_str(home_dir);
     } else if let Some(home) = entry.home {
-        spec.push_str(&format!("+home={}", home.to_hex()));
+        out.push_str("+home=");
+        write_block_volume_hex(home, out);
     }
     if let Some(vr) = entry.vr_grant {
         let ip = vr.peer;
-        match vr.udp_ports {
-            Some(udp) => spec.push_str(&format!(
-                "+vr={}.{}.{}.{}:{}:{}-{}",
-                ip[0],
-                ip[1],
-                ip[2],
-                ip[3],
-                vr.tcp_port,
-                udp.first(),
-                udp.last()
-            )),
-            None => spec.push_str(&format!(
-                "+vr={}.{}.{}.{}:{}",
-                ip[0], ip[1], ip[2], ip[3], vr.tcp_port
-            )),
+        let _ = write!(
+            out,
+            "+vr={}.{}.{}.{}:{}",
+            ip[0], ip[1], ip[2], ip[3], vr.tcp_port
+        );
+        if let Some(udp) = vr.udp_ports {
+            let _ = write!(out, ":{}-{}", udp.first(), udp.last());
         }
     }
-    format!("{} {} {}", entry.image, spec, entry.label.trim())
+    out.push(' ');
+    out.push_str(entry.label.trim());
 }
 
-/// Validates and serializes a complete `LINUX.CFG` catalog with self-checked round-trip parsing.
-pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
+#[inline(never)]
+fn block_volume_id_bytes(id: crate::block_volume::Id) -> [u8; 16] {
+    let header = id.header(0);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&header[8..24]);
+    bytes
+}
+
+pub(crate) fn write_block_volume_hex(id: crate::block_volume::Id, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0u8; 32];
+    for (idx, b) in block_volume_id_bytes(id).into_iter().enumerate() {
+        hex[idx * 2] = HEX[(b >> 4) as usize];
+        hex[idx * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&hex) {
+        out.push_str(s);
+    }
+}
+
+/// Formats one catalog entry cleanly into `out` without intermediate spec/mount allocations.
+pub fn format_entry_into(entry: &Entry, out: &mut String) {
+    write_entry_into(entry, false, out);
+}
+
+/// Formats one catalog entry as a canonical `LINUX.CFG` line.
+pub fn format_entry(entry: &Entry) -> String {
+    let mut out = String::with_capacity(96);
+    write_entry_into(entry, false, &mut out);
+    out
+}
+
+/// Validates and serializes a complete `LINUX.CFG` catalog directly into `out`, verifying
+/// exact round-trip parity without cloning entries or allocating temporary line buffers.
+pub fn format_catalog_into(entries: &[Entry], out: &mut String) -> Result<(), &'static str> {
+    out.clear();
     if entries.len() > MAX_ENTRIES {
         return Err("too many Linux entries");
     }
-    let mut out = String::new();
+    out.reserve((entries.len() * 96).min(MAX_BYTES));
     for (i, entry) in entries.iter().enumerate() {
         validate_entry(entry)?;
         if !entry.keep_memory {
             out.push_str(NO_MEMORY_LINE);
             out.push('\n');
         }
-        if entry.home_dir.is_some() && group_home(&entries[..i], entry) == entry.home_dir.as_ref() {
-            let mut row = entry.clone();
-            row.home_dir = None;
+        let omit_home_dir =
+            entry.home_dir.is_some() && group_home(&entries[..i], entry) == entry.home_dir.as_ref();
+        if omit_home_dir {
             out.push_str(GROUP_HOME_LINE);
             out.push('\n');
-            out.push_str(&format_entry(&row));
-        } else {
-            out.push_str(&format_entry(entry));
         }
+        write_entry_into(entry, omit_home_dir, out);
         out.push('\n');
     }
     if out.len() > MAX_BYTES {
+        out.clear();
         return Err("Linux catalog too large");
     }
-    let reparsed = parse(out.as_bytes())?;
-    if reparsed != entries {
+    let mut checked = 0usize;
+    let roundtrip = parse_catalog_core(out.as_bytes(), false, |parsed| {
+        if checked >= entries.len() || !parsed.eq_owned(&entries[checked]) {
+            return Err("Linux catalog round-trip mismatch");
+        }
+        checked += 1;
+        Ok(())
+    });
+    if let Err(err) = roundtrip {
+        out.clear();
+        return Err(err);
+    }
+    if checked != entries.len() {
+        out.clear();
         return Err("Linux catalog round-trip mismatch");
     }
+    Ok(())
+}
+
+/// Validates and serializes a complete `LINUX.CFG` catalog with self-checked round-trip parsing.
+pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
+    let mut out = String::with_capacity((entries.len() * 96).min(MAX_BYTES));
+    format_catalog_into(entries, &mut out)?;
     Ok(out)
 }
 
@@ -693,12 +1109,27 @@ pub fn package_app(package: &str, program: &str, label: &str) -> Result<(String,
     if !identifier(program) {
         return Err(String::from("the builder sent an invalid program name"));
     }
-    let clean = |text: &str| {
-        let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_LABEL_CHARS).collect();
-        String::from(text.trim())
+    let clean = |text: &str| -> String {
+        let mut s = String::with_capacity(text.len().min(MAX_LABEL_CHARS));
+        for ch in text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_LABEL_CHARS)
+        {
+            s.push(ch);
+        }
+        let trimmed = s.trim();
+        if trimmed.len() == s.len() {
+            s
+        } else {
+            String::from(trimmed)
+        }
     };
-    let label = Some(clean(label)).filter(|l| !l.is_empty()).unwrap_or_else(|| clean(package));
-    Ok((program.into(), label))
+    let mut cleaned_label = clean(label);
+    if cleaned_label.is_empty() {
+        cleaned_label = clean(package);
+    }
+    Ok((program.into(), cleaned_label))
 }
 
 /// The folder of one install. The builder guest writes only there.
@@ -723,7 +1154,11 @@ pub fn is_package_image(image: &str) -> bool {
 /// before a build replaces the installed file. `added` is the entry of an application that joins an
 /// existing container. An error means that the new image could not serve an entry, or that the
 /// catalog has no room for a new container.
-pub fn plan_install(entries: &[Entry], image: &str, added: Option<&Entry>) -> Result<ImageUse, String> {
+pub fn plan_install(
+    entries: &[Entry],
+    image: &str,
+    added: Option<&Entry>,
+) -> Result<ImageUse, String> {
     if !identifier(image) {
         return Err(format!("The image name '{image}' is too long"));
     }
@@ -775,32 +1210,359 @@ pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> Insta
     {
         return InstalledEntry::Kept(entry.label.clone());
     }
-    let taken = |label: &str| entries.iter().any(|e| e.label == label);
-    let base = installed.label.clone();
-    let mut n = 2;
-    while taken(&installed.label) {
-        let suffix = format!(" {n}");
-        let head: String = base.chars().take(MAX_LABEL_CHARS - suffix.len()).collect();
-        installed.label = format!("{}{suffix}", head.trim_end());
-        n += 1;
+    if entries.iter().any(|e| e.label == installed.label) {
+        let base = core::mem::take(&mut installed.label);
+        let mut candidate = String::with_capacity(MAX_LABEL_CHARS);
+        let mut n = 2u32;
+        loop {
+            let digits = decimal_len(n);
+            let head_limit = MAX_LABEL_CHARS.saturating_sub(1 + digits);
+            let cut = base
+                .char_indices()
+                .nth(head_limit)
+                .map_or(base.len(), |(idx, _)| idx);
+            candidate.clear();
+            candidate.push_str(base[..cut].trim_end());
+            let _ = write!(candidate, " {n}");
+            if !entries.iter().any(|e| e.label == candidate) {
+                installed.label = candidate;
+                break;
+            }
+            n += 1;
+        }
     }
     let label = installed.label.clone();
     add_entry(entries, installed);
     InstalledEntry::Added(label)
 }
 
-pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
+#[inline]
+const fn decimal_len(mut n: u32) -> usize {
+    let mut len = 1usize;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+#[derive(Clone, Copy)]
+struct EntryMeta<'a> {
+    image: &'a str,
+    program: &'a str,
+    label: &'a str,
+    share_group: Option<&'a str>,
+    home: Option<crate::block_volume::Id>,
+    home_dir: Option<&'a str>,
+    render: Option<Backend>,
+    vrbus: bool,
+    openvr: Option<OpenVrRuntime>,
+}
+
+impl<'a> EntryMeta<'a> {
+    const EMPTY: Self = Self {
+        image: "",
+        program: "",
+        label: "",
+        share_group: None,
+        home: None,
+        home_dir: None,
+        render: None,
+        vrbus: false,
+        openvr: None,
+    };
+}
+
+#[inline]
+fn assign_opt_str(dst: &mut Option<String>, src: Option<&str>) {
+    match src {
+        Some(s) => {
+            if let Some(existing) = dst {
+                existing.clear();
+                existing.push_str(s);
+            } else {
+                *dst = Some(String::from(s));
+            }
+        }
+        None => *dst = None,
+    }
+}
+
+#[inline]
+fn parse_u16_ascii(value: &str) -> Result<u16, &'static str> {
+    if value.is_empty() {
+        return Err("invalid application parameter");
+    }
+    let mut acc = 0u32;
+    for b in value.bytes() {
+        if !b.is_ascii_digit() {
+            return Err("invalid application parameter");
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+        if acc > u16::MAX as u32 {
+            return Err("invalid application parameter");
+        }
+    }
+    Ok(acc as u16)
+}
+
+fn parse_line_borrowed<'a>(
+    line: &'a str,
+    seen: &[EntryMeta<'a>],
+    uses_group_home: bool,
+    keep_memory: bool,
+    validate_host_paths: bool,
+) -> Result<BorrowedEntry<'a>, &'static str> {
+    let (image, rest) = line.split_once(' ').ok_or("missing Linux program")?;
+    let (program, label) = rest
+        .trim_start()
+        .split_once(' ')
+        .ok_or("missing Linux label")?;
+    let mut parameters = program.split('+');
+    let program = parameters.next().unwrap_or_default();
+    let mut web = false;
+    let mut audio = false;
+    let mut vfs_ro = false;
+    let mut allow_grants = true;
+    let mut saw_grants_opt = false;
+    let mut clipboard_policy = None;
+    let mut mounts: [Option<BorrowedMount<'a>>; MAX_CONTAINER_MOUNTS] =
+        [None; MAX_CONTAINER_MOUNTS];
+    let mut mount_count = 0usize;
+    let mut share_group: Option<&'a str> = None;
+    let mut home = None;
+    let mut home_dir: Option<&'a str> = None;
+    let mut extra = None;
+    let mut vr_grant = None;
+    let mut memory = None;
+    let mut vcpus = None;
+    let mut render = None;
+    let mut nvenc = false;
+    let mut vrbus = false;
+    let mut openvr = None;
+
+    for parameter in parameters {
+        match parameter.split_once('=') {
+            None if parameter == "audio" && !audio => audio = true,
+            None if parameter == "web" && !web => web = true,
+            Some(("vfs", "ro")) if !vfs_ro => vfs_ro = true,
+            Some(("grants", "off")) if !saw_grants_opt => {
+                allow_grants = false;
+                saw_grants_opt = true;
+            }
+            Some(("grants", "on")) if !saw_grants_opt => {
+                allow_grants = true;
+                saw_grants_opt = true;
+            }
+            Some(("clip", val)) if clipboard_policy.is_none() => {
+                clipboard_policy =
+                    Some(ClipboardPolicy::parse(val).ok_or("invalid clipboard policy")?);
+            }
+            Some(("mount", value)) => {
+                if mount_count >= MAX_CONTAINER_MOUNTS {
+                    return Err("too many container mounts");
+                }
+                let (alias, rhs) = value.split_once('=').ok_or("invalid container mount")?;
+                let (host_path, mode_s) =
+                    rhs.rsplit_once(':').ok_or("missing container mount mode")?;
+                let mode = MountMode::parse(mode_s).ok_or("invalid container mount mode")?;
+                let bm = BorrowedMount {
+                    alias,
+                    host_path,
+                    mode,
+                };
+                bm.validate(validate_host_paths)?;
+                if mounts[..mount_count]
+                    .iter()
+                    .flatten()
+                    .any(|prev| prev.alias == alias)
+                {
+                    return Err("duplicate container mount alias");
+                }
+                mounts[mount_count] = Some(bm);
+                mount_count += 1;
+            }
+            Some(("share", value)) if share_group.is_none() => {
+                if !valid_share_group(value) {
+                    return Err("invalid container share group");
+                }
+                share_group = Some(value);
+            }
+            None if parameter == "nvenc" && !nvenc => nvenc = true,
+            None if parameter == "vrbus" && !vrbus => vrbus = true,
+            Some(("home", value)) if home.is_none() && home_dir.is_none() => {
+                if let Some(dir) = value.strip_prefix("dir:") {
+                    if validate_host_paths {
+                        validate_home_dir(dir)?;
+                    }
+                    home_dir = Some(dir);
+                } else {
+                    let id =
+                        crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
+                    if seen.iter().any(|entry| {
+                        entry.home == Some(id) && (entry.image != image || entry.program != program)
+                    }) {
+                        return Err("home already belongs to another installation");
+                    }
+                    home = Some(id);
+                }
+            }
+            Some(("ports", value)) if extra.is_none() => {
+                let (first, last) = value.split_once('-').ok_or("missing port range")?;
+                extra = Some(
+                    Ports::new(parse_u16_ascii(first)?, parse_u16_ascii(last)?)
+                        .ok_or("invalid public port range")?,
+                );
+            }
+            Some(("vr", value)) if vr_grant.is_none() => {
+                let (ip_str, rest) = value.split_once(':').ok_or("invalid VR peer grant")?;
+                let peer = parse_ipv4(ip_str).ok_or("invalid VR peer IPv4")?;
+                let (tcp_str, udp_ports) = match rest.split_once(':') {
+                    Some((tcp_s, udp_s)) => {
+                        let (first, last) =
+                            udp_s.split_once('-').ok_or("invalid VR UDP port range")?;
+                        let ports = Ports::new(parse_u16_ascii(first)?, parse_u16_ascii(last)?)
+                            .ok_or("invalid VR UDP port range")?;
+                        (tcp_s, Some(ports))
+                    }
+                    None => (rest, None),
+                };
+                let tcp_port = parse_u16_ascii(tcp_str)?;
+                vr_grant = Some(
+                    VrPeerGrant::new(peer, tcp_port, udp_ports).ok_or("invalid VR peer grant")?,
+                );
+            }
+            Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
+            Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
+            Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
+            Some(("render", "direct")) if render.is_none() => render = Some(Backend::DirectGpu),
+            Some(("openvr", "opencomposite")) if openvr.is_none() => {
+                openvr = Some(OpenVrRuntime::OpenComposite);
+            }
+            Some(("openvr", "steamvr")) if openvr.is_none() => {
+                openvr = Some(OpenVrRuntime::SteamVr);
+            }
+            Some(("ram", "auto")) if memory.is_none() => {
+                memory = Some(0);
+            }
+            Some(("ram", value)) if memory.is_none() => {
+                let mib = parse_u16_ascii(value)? as usize;
+                // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
+                if !(256..=MAX_GUEST_RAM_MIB).contains(&mib) || !mib.is_multiple_of(2) {
+                    return Err("invalid guest memory size");
+                }
+                memory = Some(mib);
+            }
+            Some(("vcpus", "auto")) if vcpus.is_none() => {
+                vcpus = Some(0);
+            }
+            Some(("vcpus", value)) if vcpus.is_none() => {
+                let count = parse_u16_ascii(value)? as usize;
+                if !(1..=crate::mp_table::MAX_VM_VCPUS).contains(&count) {
+                    return Err("invalid guest vCPU count");
+                }
+                vcpus = Some(count);
+            }
+            _ => return Err("unknown or repeated Linux application option"),
+        }
+    }
+    let label = label.trim();
+    let memory_mib = memory.unwrap_or(0);
+    let vcpus_val = vcpus.unwrap_or(0);
+    validate_entry_scalars(&EntryScalars {
+        image,
+        program,
+        label,
+        memory_mib,
+        vcpus: vcpus_val,
+        web,
+        render,
+        nvenc,
+        vrbus,
+        openvr,
+        extra,
+        vr_grant,
+    })?;
+    if seen.len() == MAX_ENTRIES {
+        return Err("too many Linux entries");
+    }
+    if seen.iter().any(|e| {
+        e.label == label
+            || (e.image == image
+                && e.program == program
+                && e.render == render
+                && e.vrbus == vrbus
+                && e.openvr == openvr)
+    }) {
+        return Err("duplicate Linux entry");
+    }
+    if uses_group_home {
+        if home_dir.is_some() || home.is_some() {
+            return Err("a row after #group-home cannot have its own home");
+        }
+        let found_home = share_group.and_then(|group| {
+            seen.iter()
+                .filter(|row| row.share_group == Some(group) && row.image == image)
+                .find_map(|row| row.home_dir)
+        });
+        home_dir = Some(found_home.ok_or("no home before #group-home")?);
+    }
+    if let Some(dir) = home_dir
+        && seen.iter().any(|e| {
+            e.home_dir == Some(dir)
+                && (e.image != image
+                    || (e.program != program
+                        && (e.share_group.is_none() || e.share_group != share_group)))
+        })
+    {
+        return Err("home already belongs to another installation");
+    }
+    Ok(BorrowedEntry {
+        image,
+        program,
+        label,
+        web,
+        audio,
+        vfs_ro,
+        allow_grants,
+        clipboard_policy: clipboard_policy.unwrap_or(ClipboardPolicy::Manual),
+        mounts,
+        mount_count,
+        share_group,
+        home,
+        home_dir,
+        render,
+        nvenc,
+        vrbus,
+        openvr,
+        extra,
+        vr_grant,
+        memory_mib,
+        vcpus: vcpus_val,
+        keep_memory,
+    })
+}
+
+fn parse_catalog_core<'a, F>(
+    data: &'a [u8],
+    validate_host_paths: bool,
+    mut on_entry: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut(&BorrowedEntry<'a>) -> Result<(), &'static str>,
+{
     if data.len() > MAX_BYTES {
         return Err("Linux catalog too large");
     }
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: [EntryMeta<'a>; MAX_ENTRIES] = [EntryMeta::EMPTY; MAX_ENTRIES];
+    let mut seen_len = 0usize;
     let mut uses_group_home = false;
     let mut keep_memory = true;
-    for line in core::str::from_utf8(data)
+    for raw_line in core::str::from_utf8(data)
         .map_err(|_| "invalid Linux catalog encoding")?
         .lines()
     {
-        let line = line.trim();
+        let line = raw_line.trim();
         if line == GROUP_HOME_LINE {
             uses_group_home = true;
         }
@@ -810,242 +1572,74 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (image, rest) = line.split_once(' ').ok_or("missing Linux program")?;
-        let (program, label) = rest
-            .trim_start()
-            .split_once(' ')
-            .ok_or("missing Linux label")?;
-        let mut parameters = program.split('+');
-        let program = parameters.next().unwrap_or_default();
-        let mut web = false;
-        let mut audio = false;
-        let mut vfs_ro = false;
-        let mut allow_grants = true;
-        let mut saw_grants_opt = false;
-        let mut clipboard_policy = None;
-        let mut mounts: Vec<ContainerMount> = Vec::new();
-        let mut share_group: Option<String> = None;
-        let mut home = None;
-        let mut home_dir: Option<String> = None;
-        let mut extra = None;
-        let mut vr_grant = None;
-        let mut memory = None;
-        let mut vcpus = None;
-        let mut render = None;
-        let mut nvenc = false;
-        let mut vrbus = false;
-        let mut openvr = None;
-        for parameter in parameters {
-            let decimal = |value: &str| {
-                if !value.bytes().all(|c| c.is_ascii_digit()) {
-                    return Err("invalid application parameter");
-                }
-                value
-                    .parse::<u16>()
-                    .map_err(|_| "invalid application parameter")
-            };
-            match parameter.split_once('=') {
-                None if parameter == "audio" && !audio => audio = true,
-                None if parameter == "web" && !web => web = true,
-                Some(("vfs", "ro")) if !vfs_ro => vfs_ro = true,
-                Some(("grants", "off")) if !saw_grants_opt => {
-                    allow_grants = false;
-                    saw_grants_opt = true;
-                }
-                Some(("grants", "on")) if !saw_grants_opt => {
-                    allow_grants = true;
-                    saw_grants_opt = true;
-                }
-                Some(("clip", val)) if clipboard_policy.is_none() => {
-                    clipboard_policy =
-                        Some(ClipboardPolicy::parse(val).ok_or("invalid clipboard policy")?);
-                }
-                Some(("mount", value)) => {
-                    if mounts.len() >= MAX_CONTAINER_MOUNTS {
-                        return Err("too many container mounts");
-                    }
-                    let (alias, rhs) = value.split_once('=').ok_or("invalid container mount")?;
-                    let (host_path, mode_s) =
-                        rhs.rsplit_once(':').ok_or("missing container mount mode")?;
-                    let mode = MountMode::parse(mode_s).ok_or("invalid container mount mode")?;
-                    let cm = ContainerMount {
-                        alias: String::from(alias),
-                        host_path: String::from(host_path),
-                        mode,
-                    };
-                    cm.validate()?;
-                    if mounts.iter().any(|prev| prev.alias == cm.alias) {
-                        return Err("duplicate container mount alias");
-                    }
-                    mounts.push(cm);
-                }
-                Some(("share", value)) if share_group.is_none() => {
-                    if !valid_share_group(value) {
-                        return Err("invalid container share group");
-                    }
-                    share_group = Some(String::from(value));
-                }
-                None if parameter == "nvenc" && !nvenc => nvenc = true,
-                None if parameter == "vrbus" && !vrbus => vrbus = true,
-                Some(("home", value)) if home.is_none() && home_dir.is_none() => {
-                    if let Some(dir) = value.strip_prefix("dir:") {
-                        validate_home_dir(dir)?;
-                        home_dir = Some(String::from(dir));
-                    } else {
-                        let id =
-                            crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
-                        if entries.iter().any(|entry| {
-                            entry.home == Some(id)
-                                && (entry.image != image || entry.program != program)
-                        }) {
-                            return Err("home already belongs to another installation");
-                        }
-                        home = Some(id);
-                    }
-                }
-                Some(("ports", value)) if extra.is_none() => {
-                    let (first, last) = value.split_once('-').ok_or("missing port range")?;
-                    extra = Some(
-                        Ports::new(decimal(first)?, decimal(last)?)
-                            .ok_or("invalid public port range")?,
-                    );
-                }
-                Some(("vr", value)) if vr_grant.is_none() => {
-                    let (ip_str, rest) = value.split_once(':').ok_or("invalid VR peer grant")?;
-                    let peer = parse_ipv4(ip_str).ok_or("invalid VR peer IPv4")?;
-                    let (tcp_str, udp_ports) = match rest.split_once(':') {
-                        Some((tcp_s, udp_s)) => {
-                            let (first, last) =
-                                udp_s.split_once('-').ok_or("invalid VR UDP port range")?;
-                            let ports = Ports::new(decimal(first)?, decimal(last)?)
-                                .ok_or("invalid VR UDP port range")?;
-                            (tcp_s, Some(ports))
-                        }
-                        None => (rest, None),
-                    };
-                    let tcp_port = decimal(tcp_str)?;
-                    vr_grant = Some(
-                        VrPeerGrant::new(peer, tcp_port, udp_ports)
-                            .ok_or("invalid VR peer grant")?,
-                    );
-                }
-                Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
-                Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
-                Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
-                Some(("render", "direct")) if render.is_none() => render = Some(Backend::DirectGpu),
-                Some(("openvr", "opencomposite")) if openvr.is_none() => {
-                    openvr = Some(OpenVrRuntime::OpenComposite);
-                }
-                Some(("openvr", "steamvr")) if openvr.is_none() => {
-                    openvr = Some(OpenVrRuntime::SteamVr);
-                }
-                Some(("ram", "auto")) if memory.is_none() => {
-                    memory = Some(0);
-                }
-                Some(("ram", value)) if memory.is_none() => {
-                    let mib = decimal(value)? as usize;
-                    // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
-                    if !(256..=MAX_GUEST_RAM_MIB).contains(&mib) || !mib.is_multiple_of(2) {
-                        return Err("invalid guest memory size");
-                    }
-                    memory = Some(mib);
-                }
-                Some(("vcpus", "auto")) if vcpus.is_none() => {
-                    vcpus = Some(0);
-                }
-                Some(("vcpus", value)) if vcpus.is_none() => {
-                    let count = decimal(value)? as usize;
-                    if !(1..=crate::mp_table::MAX_VM_VCPUS).contains(&count) {
-                        return Err("invalid guest vCPU count");
-                    }
-                    vcpus = Some(count);
-                }
-                _ => return Err("unknown or repeated Linux application option"),
-            }
-        }
-        if extra.is_some() && !web {
-            return Err("additional ports require a network grant");
-        }
-        if nvenc && render != Some(Backend::Venus) {
-            return Err("nvenc requires render=venus");
-        }
-        if vrbus && (!nvenc || render != Some(Backend::Venus)) {
-            return Err("vrbus requires render=venus and nvenc");
-        }
-        if vrbus && vr_grant.is_some() {
-            return Err("vrbus cannot be combined with legacy vr peer grant");
-        }
-        if vr_grant.is_some() && !nvenc && render != Some(Backend::DirectGpu) {
-            return Err("VR peer grant requires nvenc or render=direct");
-        }
-        if openvr.is_some() && !vrbus && vr_grant.is_none() {
-            return Err("openvr requires vrbus or a VR peer grant");
-        }
-        let label = label.trim();
-        if !identifier(image)
-            || !identifier(program)
-            || label.is_empty()
-            || label.chars().count() > MAX_LABEL_CHARS
-            || label.chars().any(char::is_control)
-        {
-            return Err("invalid Linux entry");
-        }
-        if entries.len() == MAX_ENTRIES {
-            return Err("too many Linux entries");
-        }
-        if entries.iter().any(|e| {
-            e.label == label
-                || (e.image == image
-                    && e.program == program
-                    && e.render == render
-                    && e.vrbus == vrbus
-                    && e.openvr == openvr)
-        }) {
-            return Err("duplicate Linux entry");
-        }
-        let mut entry = Entry {
-            image: image.into(),
-            program: program.into(),
-            label: label.into(),
-            home,
-            home_dir,
-            web,
-            audio,
-            vfs_ro,
-            allow_grants,
-            clipboard_policy: clipboard_policy.unwrap_or(ClipboardPolicy::Manual),
-            mounts,
-            share_group,
-            render,
-            nvenc,
-            vrbus,
-            openvr,
-            extra,
-            vr_grant,
-            memory_mib: memory.unwrap_or(0),
-            vcpus: vcpus.unwrap_or(0),
-            keep_memory: core::mem::replace(&mut keep_memory, true),
-            wine_launch: None,
+        let group_home_flag = core::mem::take(&mut uses_group_home);
+        let mem_flag = core::mem::replace(&mut keep_memory, true);
+        let entry = parse_line_borrowed(
+            line,
+            &seen[..seen_len],
+            group_home_flag,
+            mem_flag,
+            validate_host_paths,
+        )?;
+        seen[seen_len] = EntryMeta {
+            image: entry.image,
+            program: entry.program,
+            label: entry.label,
+            share_group: entry.share_group,
+            home: entry.home,
+            home_dir: entry.home_dir,
+            render: entry.render,
+            vrbus: entry.vrbus,
+            openvr: entry.openvr,
         };
-        if core::mem::take(&mut uses_group_home) {
-            if entry.has_persistent_home() {
-                return Err("a row after #group-home cannot have its own home");
-            }
-            let home = group_home(&entries, &entry).ok_or("no home before #group-home")?;
-            entry.home_dir = Some(home.clone());
-        }
-        // The applications of a share group use one home. Each other home has one application.
-        if entries.iter().any(|e| {
-            entry.home_dir.is_some()
-                && e.home_dir == entry.home_dir
-                && (e.image != entry.image
-                    || (e.program != entry.program
-                        && (e.share_group.is_none() || e.share_group != entry.share_group)))
-        }) {
-            return Err("home already belongs to another installation");
-        }
-        entries.push(entry);
+        seen_len += 1;
+        on_entry(&entry)?;
     }
+    Ok(())
+}
+
+/// Validates and scans a single `LINUX.CFG` line into a zero-allocation [`BorrowedEntry`].
+pub fn parse_entry_line(line: &str) -> Result<BorrowedEntry<'_>, &'static str> {
+    parse_line_borrowed(line.trim(), &[], false, true, true)
+}
+
+/// Validates and streams every `LINUX.CFG` catalog entry into `on_entry` as a borrowed,
+/// zero-allocation [`BorrowedEntry`].
+pub fn scan_catalog<'a, F>(data: &'a [u8], mut on_entry: F) -> Result<(), &'static str>
+where
+    F: FnMut(BorrowedEntry<'a>) -> Result<(), &'static str>,
+{
+    parse_catalog_core(data, true, |entry| on_entry(*entry))
+}
+
+/// Parses a complete `LINUX.CFG` catalog directly into `out`, reusing existing vector and
+/// element string/mount capacities cleanly.
+pub fn parse_into(data: &[u8], out: &mut Vec<Entry>) -> Result<(), &'static str> {
+    let mut count = 0usize;
+    let res = parse_catalog_core(data, true, |entry| {
+        if let Some(slot) = out.get_mut(count) {
+            entry.assign_to(slot);
+        } else {
+            out.push(entry.to_owned_entry());
+        }
+        count += 1;
+        Ok(())
+    });
+    match res {
+        Ok(()) => {
+            out.truncate(count);
+            Ok(())
+        }
+        Err(err) => {
+            out.clear();
+            Err(err)
+        }
+    }
+}
+
+pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
+    let mut entries = Vec::with_capacity(8);
+    parse_into(data, &mut entries)?;
     Ok(entries)
 }
 
@@ -1063,706 +1657,5 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_is_opt_in_and_works_with_unified_headset_routing() {
-        let entries = parse(b"disk a+audio A\ndisk b+web B\ndisk c+audio+render=venus+nvenc+vrbus C").unwrap();
-        assert!(entries[0].audio && !entries[0].web);
-        assert!(entries[0].script().contains("(test -f /mnt/etc/cran-audio-v1 || test -f /mnt/etc/cran-vr-audio) || exit 78\nexport CRANOS_AUDIO=1"));
-        assert!(!entries[1].script().contains("CRANOS_AUDIO"));
-        assert!(entries[2].audio && entries[2].vrbus);
-        assert!(parse(b"disk a+audio+audio A").is_err());
-    }
-
-    #[test]
-    fn a_second_install_changes_no_entry_and_builds_the_support_in_use() {
-        for (catalog, web, audio, venus) in [
-            ("pkg_shop shop Mine", false, false, false),
-            (
-                "pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
-                true,
-                false,
-                false,
-            ),
-            ("pkg_shop shop+audio+vfs=ro+home=dir:/vol0/cranos/homes/pkg_shop Mine", false, true, false),
-            ("pkg_shop shop+home=00112233445566778899aabbccddeeff Mine", false, false, false),
-            ("pkg_shop shop CPU\npkg_shop shop+render=venus GPU", false, false, true),
-            // The needs of another image do not count.
-            ("pkg_shop shop Mine\nvr game+web+audio+render=venus+nvenc+vrbus Game", false, false, false),
-        ] {
-            let mut entries = parse(catalog.as_bytes()).unwrap();
-            let before = entries.clone();
-            let used = ImageUse { programs: alloc::vec!["shop".into()], web, audio, venus };
-            assert_eq!(plan_install(&entries, "pkg_shop", None), Ok(used), "{catalog}");
-            let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
-            assert_eq!(
-                register_install(&mut entries, new),
-                InstalledEntry::Kept(before[0].label.clone())
-            );
-            assert_eq!(entries, before, "an install must not add access: {catalog}");
-            assert!(format_catalog(&entries).is_ok());
-        }
-    }
-
-    #[test]
-    fn an_install_that_would_break_an_entry_stops_before_the_build() {
-        for catalog in [
-            "pkg_shop shop+render=venus+nvenc A",
-            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A",
-            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A\n\
-             pkg_shop shop+render=venus+nvenc+vrbus+openvr=opencomposite B",
-            "pkg_shop shop+web+render=venus+nvenc+vr=192.168.1.42:9950 A",
-            "pkg_shop shop+web+render=direct+vr=192.168.1.42:9950 A",
-            "pkg_shop shop+render=cpu A",
-        ] {
-            let entries = parse(catalog.as_bytes()).unwrap();
-            assert!(plan_install(&entries, "pkg_shop", None).is_err(), "{catalog}");
-            assert!(plan_install(&entries, "pkg_other", None).is_ok(), "{catalog}");
-            // An application that joins a container brings the settings of the container.
-            assert!(plan_install(&[], "pkg_shop", Some(&entries[0])).is_err(), "{catalog}");
-        }
-        let full: String = (0..MAX_ENTRIES).map(|n| format!("pkg_{n} app App {n}\n")).collect();
-        let entries = parse(full.as_bytes()).unwrap();
-        assert!(plan_install(&entries, "pkg_new", None).is_err());
-        assert!(plan_install(&entries, "pkg_0", None).is_ok());
-
-        // A repeated install finds its entry. A new application does not fit and must stop before the move.
-        assert!(plan_install(&entries, "pkg_0", Some(&entries[0])).is_ok());
-        let mut next = entries.clone();
-        assert_eq!(register_install(&mut next, entries[0].clone()), InstalledEntry::Kept("App 0".into()));
-        assert!(format_catalog(&next).is_ok());
-        let new = parse(b"pkg_0 other Other").unwrap().remove(0);
-        assert_eq!(register_install(&mut next, new), InstalledEntry::Added("Other".into()));
-        assert!(format_catalog(&next).is_err());
-    }
-
-    #[test]
-    fn an_image_keeps_every_program_and_the_support_that_each_one_needs() {
-        let entries = parse(b"pkg_shop shop A\npkg_shop editor+audio B\npkg_shop shop+render=venus C\nvr game D").unwrap();
-        let mut used = ImageUse {
-            programs: alloc::vec!["shop".into(), "editor".into()],
-            web: false,
-            audio: true,
-            venus: true,
-        };
-        assert_eq!(plan_install(&entries, "pkg_shop", None), Ok(used.clone()));
-        let added = parse(b"pkg_shop app+web New").unwrap().remove(0);
-        used.web = true;
-        assert_eq!(plan_install(&entries, "pkg_shop", Some(&added)), Ok(used));
-    }
-
-    #[test]
-    fn each_package_has_its_own_valid_image_name() {
-        assert_eq!(package_image("firefox"), "pkg_firefox");
-        assert_eq!(package_image("7zip-gui"), "pkg_7zip-gui");
-        assert_eq!(package_image("gtk+3.0@x_z"), "pkg2_gtk_p3_d0_ax__z");
-        // An older install of "pkg+lib" is pkg_pkg_lib. No package takes that image over.
-        assert_eq!(package_image("pkg+lib"), "pkg2_pkg_plib");
-        let packages = ["a_b", "a.b", "a+b", "a@b", "a-b", "ab", "a_.b", "a._b", "a_db", "a__b", "a_pb"];
-        for (n, package) in packages.iter().enumerate() {
-            assert!(plan_install(&[], &package_image(package), None).is_ok());
-            assert!(packages[..n].iter().all(|p| package_image(p) != package_image(package)));
-            assert!(is_package_image(&package_image(package)));
-        }
-        assert!(plan_install(&[], &package_image(&"x".repeat(44)), None).is_ok());
-        assert!(plan_install(&[], &package_image(&"x".repeat(45)), None).is_err());
-    }
-
-    #[test]
-    fn a_package_cannot_add_rights_through_its_names() {
-        for program in ["", "shop+vfs=ro", "shop Shop\nshop", "../shop", "shop\n"] {
-            assert!(package_app("shop", program, "Shop").is_err(), "{program:?}");
-        }
-        let label = |text: &str| package_app("shop", "shop-app", text).unwrap().1;
-        assert_eq!(label(" My Shop "), "My Shop");
-        assert_eq!(label("Shop\npkg_shop shop+vfs=ro Other"), "Shoppkg_shop shop+vfs=ro Other");
-        assert_eq!(label("\n\t "), "shop");
-        assert_eq!(label(&"x".repeat(500)).chars().count(), MAX_LABEL_CHARS);
-        let row = format!("pkg_shop shop-app {}", label("+vfs=ro +web"));
-        let entry = parse(row.as_bytes()).unwrap().remove(0);
-        assert_eq!((entry.program(), entry.vfs_ro, entry.web), ("shop-app", false, false));
-    }
-
-    #[test]
-    fn an_install_folder_is_known_by_its_name() {
-        for id in [0, 7, u64::MAX] {
-            assert!(is_install_folder(&install_folder(id)));
-        }
-        for name in ["job-", "job-1", "pkg_shop.img", "job-000000000000000g", "xjob-0000000000000000"] {
-            assert!(!is_install_folder(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_new_package_gets_a_free_label() {
-        let mut entries = parse(b"shared firefox+web Firefox\nother b Firefox 2").unwrap();
-        let new = parse(b"pkg_firefox firefox+web Firefox").unwrap().remove(0);
-        assert_eq!(register_install(&mut entries, new), InstalledEntry::Added("Firefox 3".into()));
-        assert_eq!(entries.len(), 3);
-        assert!(format_catalog(&entries).is_ok());
-
-        let long = "\u{e9}".repeat(MAX_LABEL_CHARS);
-        let row = |image: &str| parse(format!("{image} app {long}").as_bytes()).unwrap().remove(0);
-        let mut entries = alloc::vec![row("pkg_a")];
-        register_install(&mut entries, row("pkg_b"));
-        assert_eq!(entries[1].label.chars().count(), MAX_LABEL_CHARS);
-        assert!(entries[1].label.ends_with(" 2"));
-        assert!(format_catalog(&entries).is_ok());
-    }
-
-    #[test]
-    fn launch_selects_the_installed_image_without_importing_workspace_files() {
-        let entries =
-            parse(b"# two clients\r\ndesktop web+web Web browser\ndesktop reader Documents\n")
-                .unwrap();
-        assert!(entries[0].web);
-        assert!(!entries[1].web);
-        assert_eq!(entries[0].label, "Web browser");
-        assert_eq!(entries[0].disk(), "vol0:/cranos/desktop.img");
-        assert_eq!(entries[0].disk(), entries[1].disk());
-        assert_eq!(
-            entries[1].script(),
-            format!("#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}exec bash /mnt/launch.sh reader\n")
-        );
-        assert_ne!(entries[0].script(), entries[1].script());
-    }
-
-    #[test]
-    fn render_backend_requires_a_single_explicit_grant() {
-        let entries = parse(b"d a+render=gpu A\nd b+render=cpu B\nd c C\nd v+render=venus V").unwrap();
-        assert_eq!(entries[0].render, Some(Backend::Hardware));
-        assert_eq!(entries[1].render, Some(Backend::Reference));
-        assert!(entries[1].script().contains("/render.sh"));
-        assert!(!entries[1].script().contains("CRANOS_VENUS=1"));
-        assert_eq!(entries[2].render, None);
-        assert!(!entries[2].script().contains("/render.sh"));
-        assert_eq!(entries[3].render, Some(Backend::Venus));
-        assert!(entries[3].script().contains("CRANOS_VENUS=1"));
-        assert!(entries[3].script().contains("CRANOS_WAYLAND=1"));
-        assert!(entries[3].script().contains("/render.sh"));
-        assert!(parse(b"d a+render=cpu+render=gpu A").is_err());
-        assert!(parse(b"d a+render=venus+render=gpu A").is_err());
-        assert!(parse(b"d a+render=bad A").is_err());
-    }
-
-    #[test]
-    fn additional_ports_are_local_to_the_requested_client() {
-        let entries =
-            parse(b"disk shop+web+ports=27015-27050+ram=3072 Store\ndisk browser+web Web").unwrap();
-        assert_eq!(entries[0].extra, Ports::new(27015, 27050));
-        assert!(entries[0].web && entries[1].web);
-        assert!(entries[1].extra.is_none());
-        assert_eq!(entries[0].memory_mib, 3072);
-        assert_eq!(entries[1].memory_mib, 0);
-        assert_eq!(entries[1].vcpus, 0);
-        let offline = parse(b"disk calc+ram=512 Calculator").unwrap();
-        assert_eq!(offline[0].memory_mib, 512);
-        assert!(!offline[0].web);
-        assert!(!entries[0].script().contains("27015"));
-    }
-
-    #[test]
-    fn homes_are_optional_and_exclusive_to_an_installation() {
-        let id = "abcdef1234567890abcdef1234567890";
-        let rows = format!("disk a+home={id} A\ndisk b B");
-        let parsed = parse(rows.as_bytes()).unwrap();
-        assert!(parsed[0].script().contains("CRANOS_HOME=1"));
-        assert!(!parsed[1].script().contains("CRANOS_HOME"));
-        assert!(!parsed[0].script().contains(id));
-        assert!(parse(format!("{rows}\ndisk c+home={id} C").as_bytes()).is_err());
-        assert!(parse(format!("disk a+home={id}+home={id} A").as_bytes()).is_err());
-        assert!(parse(b"disk a+home=xxx A").is_err());
-    }
-
-    #[test]
-    fn bad_rows_reject_the_entire_catalog() {
-        for row in [
-            "../root a A",
-            "disk a;id A",
-            "disk a+unknown A",
-            "disk x+ram=8194 A",
-            "disk x+ram=255 A",
-            "disk x+ram=511 A",
-            "disk x+ram=512+ram=1024 A",
-            "disk x+ram= A",
-            "disk x++web A",
-            "disk x+ports=27015-27050 A",
-            "disk x+web+ports=1023-1024 A",
-            "disk x+web+ports=27050-27015 A",
-            "disk x+web+ports=1024-1088 A",
-            "disk x+web+ports=65535-65536 A",
-            "disk x+web+ports=9- A",
-            "disk x+web+ports=1024-1024+ports=1024-1024 A",
-            "disk a+web+web A",
-            "disk a+web Alias",
-            "disk -x A",
-            "disk a/A A",
-            "disk a",
-            "disk a Foo",
-            "disk z Original",
-            "x y A\tB",
-            "disk vr+nvenc VR",
-            "disk vr+render=venus+nvenc+nvenc VR",
-            "disk vr+render=venus+vr=192.168.1.42:9950 VR",
-            "disk vr+render=venus+nvenc+vr=192.168.1.42:5900 VR",
-            "disk vr+render=venus+nvenc+vr=8.8.8.8:9950 VR",
-        ] {
-            let text = format!("disk a Original\n{row}");
-            assert!(parse(text.as_bytes()).is_err(), "{row}");
-        }
-        assert!(parse(&[0xff]).is_err());
-        assert!(parse(&[b' '; MAX_BYTES]).is_ok());
-        assert!(parse(&[b' '; MAX_BYTES + 1]).is_err());
-        let max_rows: String = (0..MAX_ENTRIES)
-            .map(|i| format!("img{i} app{i} App {i}\n"))
-            .collect();
-        assert_eq!(parse(max_rows.as_bytes()).unwrap().len(), MAX_ENTRIES);
-        let mut exact_max = max_rows.into_bytes();
-        exact_max.resize(MAX_BYTES, b' ');
-        assert_eq!(parse(&exact_max).unwrap().len(), MAX_ENTRIES);
-        exact_max.push(b' ');
-        assert!(parse(&exact_max).is_err());
-        let over_rows: String = (0..=MAX_ENTRIES)
-            .map(|i| format!("img{i} app{i} App {i}\n"))
-            .collect();
-        assert!(parse(over_rows.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn nvenc_and_scoped_vr_grants_require_venus_and_never_leak_peer_ip_into_script() {
-        let entries = parse(
-            b"desktop steamvr+web+render=venus+nvenc+vr=192.168.1.42:9950:9951-9966 SteamVR\n\
-              desktop vr_tcp+render=venus+nvenc+vr=192.168.1.42:9950 Offline VR\n",
-        )
-        .unwrap();
-        assert!(entries[0].nvenc && entries[0].web);
-        assert_eq!(
-            entries[0].vr_grant,
-            VrPeerGrant::new([192, 168, 1, 42], 9950, Ports::new(9951, 9966))
-        );
-        assert!(entries[0].script().contains("CRANOS_NVENC=1"));
-        assert!(entries[0].script().contains("CRANOS_VR_PORT=9950"));
-        assert!(entries[0].script().contains("CRANOS_VR_UDP_PORTS=9951-9966"));
-        assert!(!entries[0].script().contains("192.168.1.42"));
-
-        assert!(entries[1].nvenc && !entries[1].web);
-        assert_eq!(
-            entries[1].vr_grant,
-            VrPeerGrant::new([192, 168, 1, 42], 9950, None)
-        );
-        assert!(entries[1].script().contains("CRANOS_VR_PORT=9950"));
-        assert!(!entries[1].script().contains("CRANOS_VR_UDP_PORTS"));
-    }
-
-    #[test]
-    fn direct_gpu_and_vcpus_grants_validate_bounds_and_export_env() {
-        let home = "abcdef1234567890abcdef1234567890";
-        let cfg = format!(
-            "vrbs steam+web+ports=27015-27050+ram=6144+vcpus=6+render=direct+home={home}+vr=192.168.1.42:9950:50000-50063 Beat Saber Direct\n\
-             vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vr=192.168.1.42:9950 Beat Saber Venus\n"
-        );
-        let entries = parse(cfg.as_bytes()).unwrap();
-        assert_eq!(entries[0].render, Some(Backend::DirectGpu));
-        assert_eq!(entries[0].vcpus, 6);
-        assert_eq!(entries[0].home, entries[1].home);
-        assert!(!entries[0].nvenc);
-        assert!(entries[0].script().contains("CRANOS_DIRECT_GPU=1"));
-        assert!(entries[0].script().contains("CRANOS_HOME=1"));
-        assert!(entries[0].script().contains("CRANOS_VR_PORT=9950"));
-        assert!(entries[0].script().contains("CRANOS_VR_UDP_PORTS=50000-50063"));
-        assert!(!entries[0].script().contains("192.168.1.42"));
-        assert!(!entries[0].script().contains("CRANOS_VENUS=1"));
-
-        assert_eq!(entries[1].render, Some(Backend::Venus));
-        assert_eq!(entries[1].vcpus, 6);
-        assert!(entries[1].script().contains("CRANOS_VENUS=1"));
-        assert!(entries[1].script().contains("CRANOS_WL_DIRECT=1"));
-        assert!(entries[1].script().contains("mount -n -t devpts"));
-        assert!(entries[1].script().contains("CRANOS_HOME=1"));
-        assert!(!entries[1].script().contains("CRANOS_DIRECT_GPU=1"));
-
-        // Duplicate same image+program+render must still be rejected, and another installation cannot share home.
-        assert!(
-            parse(
-                b"vrbs steam+render=direct Direct A\nvrbs steam+render=direct Direct B\n"
-            )
-            .is_err()
-        );
-        assert!(
-            parse(
-                format!(
-                    "vrbs steam+render=direct+home={home} Steam Direct\n\
-                     vrbs other+render=venus+home={home} Other Venus\n"
-                )
-                .as_bytes()
-            )
-            .is_err()
-        );
-
-        // Same-index and sibling-renderer saved-home conflict detection (Temporary skips this check).
-        let other_home = "11111111111111111111111111111111";
-        let mixed = parse(
-            format!(
-                "vrbs steam+render=direct+home={home} Steam Direct\n\
-                 vrbs steam+render=venus+nvenc+home={home} Steam Venus\n\
-                 desktop chrome+home={other_home} Chrome\n\
-                 desktop calc Calc\n"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        assert!(saved_home_conflict(&mixed, 0, 0));
-        assert!(saved_home_conflict(&mixed, 0, 1));
-        assert!(saved_home_conflict(&mixed, 1, 0));
-        assert!(!saved_home_conflict(&mixed, 0, 2));
-        assert!(!saved_home_conflict(&mixed, 0, 3));
-        assert!(saved_home_conflict(&mixed, 3, 3));
-        assert!(saved_home_conflict(&[], 0, 0));
-
-        for bad in [
-            "disk a+vcpus=0 A",
-            "disk a+vcpus=9 A",
-            "disk a+vcpus=2+vcpus=4 A",
-            "disk a+vcpus=abc A",
-            "disk a+render=direct+nvenc A",
-            "disk a+render=direct+render=venus A",
-            "disk a+vrbus A",
-            "disk a+render=venus+vrbus A",
-            "disk a+render=venus+nvenc+vrbus+vrbus A",
-            "disk a+render=venus+nvenc+vrbus+vr=192.168.1.42:9950 A",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn vrbus_exports_env_without_guest_network_or_legacy_vr_port() {
-        let entries =
-            parse(b"vrbs steam+render=venus+nvenc+vrbus+ram=6144+vcpus=6 Beat Saber Bare-Metal\n")
-                .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].nvenc);
-        assert!(entries[0].vrbus);
-        assert!(!entries[0].web);
-        assert!(entries[0].vr_grant.is_none());
-        let script = entries[0].script();
-        assert!(script.contains("CRANOS_VENUS=1"));
-        assert!(script.contains("CRANOS_NVENC=1"));
-        assert!(script.contains("CRANOS_VR_BUS=1"));
-        assert!(!script.contains("CRANOS_WEB=1"));
-        assert!(!script.contains("CRANOS_VR_PORT="));
-    }
-
-    #[test]
-    fn clipboard_policy_grant_round_trips_and_rejects_duplicates() {
-        use crate::clipboard::ClipboardPolicy;
-        let entries = parse(
-            b"venus chrome+web+clip=auto Chrome Auto\n\
-              venus calc+clip=manual Calc Manual\n\
-              venus notes Notes Default\n",
-        )
-        .unwrap();
-        assert_eq!(entries[0].clipboard_policy, ClipboardPolicy::Auto);
-        assert_eq!(entries[1].clipboard_policy, ClipboardPolicy::Manual);
-        assert_eq!(entries[2].clipboard_policy, ClipboardPolicy::Manual);
-
-        let updated = entries[2].clone().with_clipboard_policy(ClipboardPolicy::Auto);
-        assert_eq!(updated.clipboard_policy, ClipboardPolicy::Auto);
-        let serialized = format_catalog(&[entries[0].clone(), entries[1].clone(), updated]).unwrap();
-        let reparsed = parse(serialized.as_bytes()).unwrap();
-        assert_eq!(reparsed[0].clipboard_policy, ClipboardPolicy::Auto);
-        assert_eq!(reparsed[1].clipboard_policy, ClipboardPolicy::Manual);
-        assert_eq!(reparsed[2].clipboard_policy, ClipboardPolicy::Auto);
-
-        for bad in [
-            "venus a+clip=invalid A",
-            "venus a+clip=auto+clip=manual A",
-            "venus a+clip= A",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn vrbus_and_legacy_vr_coexist_on_one_image_with_shared_home_mutex() {
-        let home = "abcdef1234567890abcdef1234567890";
-        let cfg = format!(
-            "vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vr=192.168.1.42:9950 Beat Saber Legacy\n\
-             vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vrbus Beat Saber Bare-Metal\n"
-        );
-        let entries = parse(cfg.as_bytes()).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(!entries[0].vrbus && entries[0].vr_grant.is_some());
-        assert!(entries[1].vrbus && entries[1].vr_grant.is_none());
-        assert!(saved_home_conflict(&entries, 0, 1));
-        assert!(
-            parse(
-                b"vrbs steam+render=venus+nvenc+vrbus First\n\
-                  vrbs steam+render=venus+nvenc+vrbus Second\n"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn openvr_variants_share_home_with_mutex_and_export_runtime() {
-        let home = "abcdef1234567890abcdef1234567890";
-        let cfg = format!(
-            "vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=opencomposite+home={home} Steam VR (OpenXR)\n\
-             vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=steamvr+home={home} Steam VR (SteamVR)\n"
-        );
-        let entries = parse(cfg.as_bytes()).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].openvr, Some(OpenVrRuntime::OpenComposite));
-        assert_eq!(entries[1].openvr, Some(OpenVrRuntime::SteamVr));
-        assert!(entries[0].script().contains("export CRANVR_OPENVR=opencomposite\n"));
-        assert!(entries[1].script().contains("export CRANVR_OPENVR=steamvr\n"));
-        assert!(saved_home_conflict(&entries, 0, 1));
-        for bad in [
-            "vrsteam steam+openvr=steamvr NoVr",
-            "vrsteam steam+render=venus+nvenc+openvr=steamvr NoTransport",
-            "vrsteam steam+render=venus+nvenc+vrbus+openvr=bogus Bad",
-            "vrsteam steam+render=venus+nvenc+vrbus+openvr=opencomposite+openvr=steamvr Dup",
-            "vrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr A\nvrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr B\n",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn vfs_ro_is_opt_in_and_rejects_write_or_duplicate_grants() {
-        let entries = parse(b"fm ranger+vfs=ro Ranger\nplain calc Calc\n").unwrap();
-        assert!(entries[0].vfs_ro);
-        assert!(!entries[1].vfs_ro);
-        assert!(entries[0].script().contains("test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\n"));
-        assert!(entries[0].script().contains("export CRANOS_VFS_RO=1\n"));
-        assert!(!entries[1].script().contains("CRANOS_VFS_RO"));
-        for bad in [
-            "fm ranger+vfs=rw Ranger",
-            "fm ranger+vfs=ro+vfs=ro Ranger",
-            "fm ranger+vfs Ranger",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn format_catalog_round_trips_all_capabilities_and_rejects_invalid_entries() {
-        let home_a = crate::block_volume::Id::parse("abcdef1234567890abcdef1234567890").unwrap();
-        let home_b = crate::block_volume::Id::parse("11223344556677889900aabbccddeeff").unwrap();
-        let raw = format!(
-            "venus chrome+web+audio+vfs=ro+ram=2048+vcpus=4+render=venus+home={h_a} Chrome\n\
-             vrsteam steam+web+ports=27015-27050+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=opencomposite+home={h_b} Beat Saber VR\n\
-             vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=steamvr+home={h_b} SteamVR\n\
-             tools calc+ram=512 Calculator\n",
-            h_a = home_a.to_hex(),
-            h_b = home_b.to_hex(),
-        );
-        let parsed = parse(raw.as_bytes()).unwrap();
-        let formatted = format_catalog(&parsed).unwrap();
-        assert_eq!(parse(formatted.as_bytes()).unwrap(), parsed);
-
-        // Constructing an invalid entry (vrbus without nvenc) fails closed.
-        assert!(
-            Entry::new(
-                "vr".into(),
-                "steam".into(),
-                "Bad VR".into(),
-                true,
-                false,
-                false,
-                None,
-                Some(Backend::Venus),
-                false,
-                true,
-                Some(OpenVrRuntime::OpenComposite),
-                None,
-                None,
-                4096,
-                4,
-            )
-            .is_err()
-        );
-        // Duplicate home across distinct installations fails in format_catalog.
-        let mut conflict = parsed.clone();
-        conflict[3].home = Some(home_a);
-        assert!(format_catalog(&conflict).is_err());
-    }
-
-    #[test]
-    fn a_share_group_writes_its_home_in_one_row() {
-        let rows = "a one+share=work+home=dir:/vol0/homes/a A\n#group-home\na two+share=work B\nb two+share=work C\na three D\n";
-        let mut entries = parse(rows.as_bytes()).unwrap();
-        let homes = |entries: &[Entry]| entries.iter().map(|e| e.home_dir.clone()).collect::<Vec<_>>();
-        let a = Some(String::from("/vol0/homes/a"));
-        assert_eq!(homes(&entries), [a.clone(), a.clone(), None, None]);
-        assert_eq!(format_catalog(&entries).unwrap(), rows);
-        // A row without the line keeps its temporary home, as in the file of an older version.
-        let old = rows.replace("#group-home\n", "");
-        let entries_of_old = parse(old.as_bytes()).unwrap();
-        assert_eq!(homes(&entries_of_old), [a.clone(), None, None, None]);
-        assert_eq!(format_catalog(&entries_of_old).unwrap(), old);
-
-        // Each row can change the home of its group.
-        for (index, home) in [(1, Some("/vol0/homes/new")), (0, None), (0, Some("/vol0/homes/a"))] {
-            let changed = entries[index].clone().with_home_dir(home.map(String::from)).unwrap();
-            replace_entry(&mut entries, index, changed);
-            let home = home.map(String::from);
-            // The group has no common home after the second change.
-            let other = if index == 0 && home.is_some() { None } else { home.clone() };
-            assert_eq!(homes(&entries), [home, other, None, None]);
-            assert_eq!(parse(format_catalog(&entries).unwrap().as_bytes()).unwrap(), entries);
-        }
-        let mut entries = parse(rows.as_bytes()).unwrap();
-        // The other rows keep the home when the first row goes away.
-        let mut rest = entries.clone();
-        rest.remove(0);
-        assert_eq!(homes(&parse(format_catalog(&rest).unwrap().as_bytes()).unwrap()), [a, None, None]);
-        // An application that leaves the group cannot take the home with it.
-        let alone = entries[1].clone().with_policy(true, Vec::new(), None).unwrap();
-        replace_entry(&mut entries, 1, alone);
-        assert!(format_catalog(&entries).is_err());
-
-        for conflict in [
-            "#group-home\na two+share=work B\n",
-            "a one+share=work+home=dir:/h/a A\n#group-home\na two+share=play B\n",
-            "a one+share=work+home=dir:/h/a A\n#group-home\na two+share=work+home=dir:/h/b B\n",
-            "a one+home=dir:/h/a A\na two+home=dir:/h/a B\n",
-            "a one+share=work+home=dir:/h/a A\na two+share=play+home=dir:/h/a B\n",
-            "a one+share=work+home=dir:/h/a A\nb one+share=work+home=dir:/h/a B\n",
-            "a one+home=dir:/h/a A\na two+share=work+home=dir:/h/a B\n",
-        ] {
-            assert!(parse(conflict.as_bytes()).is_err(), "{conflict}");
-        }
-        // A row with another home keeps it.
-        let own = parse(b"a one+share=work+home=dir:/vol0/homes/a A\na two+share=work+home=dir:/vol0/homes/b B\n").unwrap();
-        assert_eq!(own[1].home_dir.as_deref(), Some("/vol0/homes/b"));
-        assert_eq!(parse(format_catalog(&own).unwrap().as_bytes()).unwrap(), own);
-    }
-
-    #[test]
-    fn the_switch_for_the_memory_is_a_line_that_an_older_version_skips() {
-        let rows = "pkg_notes notes Notes\n#keep-memory=off\npkg_mail mail+share=work+home=dir:/vol0/homes/a Mail\n\
-                    #keep-memory=off\n#group-home\npkg_mail news+share=work News\npkg_gimp gimp GIMP\n";
-        let entries = parse(rows.as_bytes()).unwrap();
-        assert_eq!(keeps(&entries), [true, false, false, true]);
-        assert_eq!(entries[2].home_dir, entries[1].home_dir);
-        assert_eq!(format_catalog(&entries).unwrap(), rows);
-
-        // An older version reads each row without an option that it does not know.
-        let old: String = rows.lines().filter(|l| !l.starts_with("#keep")).map(|l| format!("{l}\n")).collect();
-        assert_eq!(keeps(&parse(old.as_bytes()).unwrap()), [true; 4]);
-        assert!(!format_entry(&entries[1]).contains("memory"));
-    }
-
-    fn keeps(entries: &[Entry]) -> Vec<bool> {
-        entries.iter().map(|e| e.keep_memory).collect()
-    }
-
-    #[test]
-    fn the_switch_for_the_memory_belongs_to_the_container() {
-        let rows = "a one+share=work One\na two+share=work Two\na three Three\nb one+share=work Other image\n";
-        let mut entries = parse(rows.as_bytes()).unwrap();
-        let mut change = |index: usize, group: Option<&str>, keep: bool| {
-            let row = entries[index].clone().with_policy(true, Vec::new(), group.map(String::from)).unwrap();
-            replace_entry(&mut entries, index, row.with_keep_memory(keep));
-            assert_eq!(parse(format_catalog(&entries).unwrap().as_bytes()).unwrap(), entries);
-            keeps(&entries)
-        };
-        assert_eq!(change(1, Some("work"), false), [false, false, true, true]);
-        // A program that comes into the container takes its switch. One that leaves it keeps its own.
-        assert_eq!(change(2, Some("work"), true), [false, false, false, true]);
-        assert_eq!(change(2, None, true), [false, false, true, true]);
-        assert_eq!(change(0, Some("work"), true), [true, true, true, true]);
-        assert_eq!(change(2, None, false), [true, true, false, true]);
-
-        // The same holds for a new program.
-        let new = |keep: bool| parse(b"a four+share=work Four\n").unwrap().remove(0).with_keep_memory(keep);
-        let mut on = entries.clone();
-        register_install(&mut on, new(true));
-        assert_eq!(keeps(&on), [true, true, false, true, true]);
-        add_entry(&mut entries, new(false));
-        assert_eq!(keeps(&entries), [false, false, false, true, false]);
-        entries.pop();
-        add_entry(&mut entries, new(true));
-        assert_eq!(keeps(&entries), [false, false, false, true, false]);
-    }
-
-    #[test]
-    fn container_mounts_grants_and_share_policy_round_trip_and_validate() {
-        let raw = b"vrsteam steam+web+mount=steamwin=/ntfs2/steamwin:cow+mount=media=/ntfs2/Media:ro+share=desktop+grants=off+ram=6144+vcpus=6 Steam VR\n";
-        let entries = parse(raw).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].allow_grants);
-        assert_eq!(entries[0].share_group.as_deref(), Some("desktop"));
-        assert_eq!(entries[0].mounts.len(), 2);
-        assert_eq!(entries[0].mounts[0].alias, "steamwin");
-        assert_eq!(entries[0].mounts[0].host_path, "/ntfs2/steamwin");
-        assert_eq!(entries[0].mounts[0].mode, MountMode::CopyOnWrite);
-        let script = entries[0].script_with_open_file(Some("/grants/7/Big Movie.mp4"));
-        assert!(script.contains("export CRANOS_GRANTS=0\n"));
-        assert!(script.contains("export CRANOS_MOUNTS=steamwin:cow,media:ro\n"));
-        assert!(script.contains("export CRANOS_SHARE_GROUP=desktop\n"));
-        assert!(script.contains("export CRANOS_OPEN_FILE='/grants/7/Big Movie.mp4'\n"));
-        let formatted = format_catalog(&entries).unwrap();
-        assert_eq!(parse(formatted.as_bytes()).unwrap(), entries);
-
-        for bad in [
-            "a b+mount=bad=/esp0/WIFI.DAT:ro Secret",
-            "a b+mount=dup=/ntfs2/a:ro+mount=dup=/ntfs2/b:ro Dup",
-            "a b+mount=../esc=/ntfs2/a:ro BadAlias",
-            "a b+mount=ok=/ntfs2/../Windows:ro Traversal",
-            "a b+share=BAD_UPPER BadShare",
-            "a b+grants=bogus BadGrant",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-
-        // Dynamic auto RAM and vCPU sizing is the default and round-trips cleanly.
-        let auto_raw = b"venus chrome+web+render=venus+ram=auto+vcpus=auto Chrome Auto\n";
-        let auto_entries = parse(auto_raw).unwrap();
-        assert_eq!(auto_entries[0].memory_mib, 0);
-        assert_eq!(auto_entries[0].vcpus, 0);
-        let auto_fmt = format_catalog(&auto_entries).unwrap();
-        assert!(!auto_fmt.contains("+ram="));
-        assert!(!auto_fmt.contains("+vcpus="));
-        assert_eq!(parse(auto_fmt.as_bytes()).unwrap(), auto_entries);
-    }
-
-    #[test]
-    fn native_directory_home_round_trips_and_enforces_exclusivity() {
-        let raw = b"venus chrome+web+render=venus+home=dir:/vol0/cranos/homes/chrome+mount=steamwin=/ntfs2/steamwin:rw Chrome Dir\n\
-                    venus chrome+web+render=cpu+home=dir:/vol0/cranos/homes/chrome Chrome Dir CPU\n\
-                    venus calc+home=dir:/ntfs2/cranos/homes/calc Calc Dir\n";
-        let entries = parse(raw).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].home, None);
-        assert_eq!(entries[0].home_dir.as_deref(), Some("/vol0/cranos/homes/chrome"));
-        assert!(entries[0].has_persistent_home());
-        assert_eq!(entries[0].mounts[0].mode, MountMode::ReadWrite);
-        assert!(entries.iter().all(Entry::writes_to_folders));
-        let inside = parse(b"venus a A\nvenus b+mount=steam=/ntfs2/steam:ro B\nvenus c+mount=steam=/ntfs2/steam:rw C\n").unwrap();
-        assert_eq!(inside.iter().map(Entry::writes_to_folders).collect::<Vec<_>>(), [false, false, true]);
-        let script = entries[0].script();
-        assert!(script.contains("export CRANOS_DIR_HOME=1\n"));
-        assert!(!script.contains("export CRANOS_HOME=1\n"));
-        assert!(script.contains("export CRANOS_MOUNTS=steamwin:rw\n"));
-        assert!(saved_home_conflict(&entries, 0, 1));
-        assert!(!saved_home_conflict(&entries, 0, 2));
-        let formatted = format_catalog(&entries).unwrap();
-        assert!(formatted.contains("+home=dir:/vol0/cranos/homes/chrome"));
-        assert_eq!(parse(formatted.as_bytes()).unwrap(), entries);
-
-        for bad in [
-            "a b+home=dir:/vol0 RootDir",
-            "a b+home=dir:/esp0/homes/a EspDir",
-            "a b+home=dir:/ram/tmp RamDir",
-            "a b+home=dir:/vol0/../etc TraversalDir",
-            "a b+home=dir:/vol0/h/a+home=0123456789abcdef0123456789abcdef BothHomes",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-}
+#[path = "tests/linux_app_tests.rs"]
+mod tests;

@@ -26,7 +26,8 @@ use cranos_runtime::gpu_vas::{
     encode_tlb_invalidate_pdb,
 };
 use cranos_runtime::vram_layout::{
-    DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest, responsive_ui_vram_budget,
+    C5B5_MAX_COPY_CHUNK, DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest,
+    encode_turing_pte_run, push_c5b5_copy_cmd, push_c5b5_sem_release, responsive_ui_vram_budget,
 };
 
 /// Computes one non-overlapping physical VRAM layout from live UEFI GOP geometry and
@@ -119,7 +120,6 @@ const NVC5B5_SET_REMAP_CONST_A: u32 = 0x0700;
 const NVC5B5_SET_SEMAPHORE_A: u32 = 0x0240;
 const NVC5B5_LAUNCH_DMA: u32 = 0x0300;
 const NVC5B5_OFFSET_IN_UPPER: u32 = 0x0400;
-const NVC5B5_LINE_LENGTH_IN: u32 = 0x0418;
 const NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE: u32 = 1 << 9;
 
 const NVC5C0_SET_OBJECT: u32 = 0x0000;
@@ -212,6 +212,8 @@ struct GpuMmu {
     // Page tables (pt_vram_cur) and virtual addresses (va_cur, 448 GiB window) stay monotonic so
     // bench/model resets can never overwrite live page tables or mix 2 MiB and 4 KiB PDE entries.
     model_vram_mark: u64,
+    // Reusable 4 KiB staging buffer for PRAMIN PTE/PDE batch writes (eliminates per-map vec! allocs).
+    pte_batch: [u8; 4096],
 }
 
 impl GpuMmu {
@@ -224,6 +226,7 @@ impl GpuMmu {
             va_cur: GPU_VA_ALLOC_BASE,
             root: PtNode::new(0),
             model_vram_mark: 0,
+            pte_batch: [0u8; 4096],
         };
         let root_pa = mmu.alloc_pt_page()?;
         mmu.root.vram_paddr = root_pa;
@@ -459,37 +462,29 @@ impl GpuMmu {
                 let l3_pa = self.ensure_pd0(va)?;
                 let i3_start = ((va >> 21) & 0xFF) as usize;
                 let max_run = (256 - i3_start).min((rem / HUGE_2M) as usize);
-                let mut batch = vec![0u8; max_run * 16];
-                for k in 0..max_run {
-                    let pte = Self::make_pte_kind(
-                        pa + (k as u64) * HUGE_2M,
-                        sysmem,
-                        uncached,
-                        priv_bit,
-                        ro_bit,
-                        kind,
-                    );
-                    batch[k * 16..k * 16 + 8].copy_from_slice(&pte.to_le_bytes());
-                }
-                pramin_write(self.bar0, l3_pa + (i3_start as u64) * 16, &batch);
+                let base_pte = Self::make_pte_kind(pa, sysmem, uncached, priv_bit, ro_bit, kind);
+                let batch_len =
+                    encode_turing_pte_run(&mut self.pte_batch, base_pte, max_run, HUGE_2M, 16)
+                        .ok_or_else(|| String::from("2 MiB Turing PTE batch overflow"))?;
+                pramin_write(
+                    self.bar0,
+                    l3_pa + (i3_start as u64) * 16,
+                    &self.pte_batch[..batch_len],
+                );
                 off += (max_run as u64) * HUGE_2M;
             } else {
                 let spt_pa = self.ensure_spt(va)?;
                 let i4_start = ((va >> 12) & 0x1FF) as usize;
                 let max_run = (512 - i4_start).min((rem / 0x1000) as usize).max(1);
-                let mut batch = vec![0u8; max_run * 8];
-                for k in 0..max_run {
-                    let pte = Self::make_pte_kind(
-                        pa + (k as u64) * 0x1000,
-                        sysmem,
-                        uncached,
-                        priv_bit,
-                        ro_bit,
-                        kind,
-                    );
-                    batch[k * 8..k * 8 + 8].copy_from_slice(&pte.to_le_bytes());
-                }
-                pramin_write(self.bar0, spt_pa + (i4_start as u64) * 8, &batch);
+                let base_pte = Self::make_pte_kind(pa, sysmem, uncached, priv_bit, ro_bit, kind);
+                let batch_len =
+                    encode_turing_pte_run(&mut self.pte_batch, base_pte, max_run, 0x1000, 8)
+                        .ok_or_else(|| String::from("4 KiB Turing PTE batch overflow"))?;
+                pramin_write(
+                    self.bar0,
+                    spt_pa + (i4_start as u64) * 8,
+                    &self.pte_batch[..batch_len],
+                );
                 off += (max_run as u64) * 0x1000;
             }
         }
@@ -968,6 +963,8 @@ struct NativeComputeState {
     boost_refresh_ns: u64,
     // Isolated per-client VAS tracker registration for this bare-metal Turing PDB.
     vas_id: Option<GpuVasId>,
+    // Reusable pushbuffer scratch for `dma_copy_batch_async` (eliminates per-submit heap allocs).
+    copy_pb_scratch: Vec<u32>,
 }
 
 enum ComputeBackend {
@@ -1680,79 +1677,76 @@ impl ComputeState {
         n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
         let target = n.copy_ch.sem_seq;
         let sem_va = n.copy_ch.sem_va;
-        let mut pb = Vec::with_capacity(24);
+        let mut pb = [0u32; 64];
+        let mut pb_len = 0usize;
+        let mut chunk_copies = 0usize;
         let mut off = 0usize;
         while off < len {
-            let chunk = (len - off).min(1 << 30);
-            let s = src_va + off as u64;
-            let d = dst_va + off as u64;
-            pb.push(nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 4));
-            pb.push((s >> 32) as u32);
-            pb.push(s as u32);
-            pb.push((d >> 32) as u32);
-            pb.push(d as u32);
-            pb.push(nvm_hdr(4, NVC5B5_LINE_LENGTH_IN, 1));
-            pb.push(chunk as u32);
-            pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
-            // NON_PIPELINED(2) | FLUSH_ENABLE(1<<2) | SRC_PITCH(1<<7) | DST_PITCH(1<<8)
-            pb.push(2 | (1 << 2) | (1 << 7) | (1 << 8));
+            let chunk = (len - off).min(C5B5_MAX_COPY_CHUNK);
+            let pushed = push_c5b5_copy_cmd(
+                &mut pb,
+                &mut pb_len,
+                dst_va + off as u64,
+                src_va + off as u64,
+                chunk as u32,
+            );
+            debug_assert!(pushed);
+            chunk_copies += 1;
             off += chunk;
+            if chunk_copies == 6 && off < len {
+                n.copy_ch.submit(n.bar0, &pb[..pb_len]);
+                pb_len = 0;
+                chunk_copies = 0;
+            }
         }
-        pb.push(nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3));
-        pb.push((sem_va >> 32) as u32);
-        pb.push(sem_va as u32);
-        pb.push(target);
-        pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
-        // FLUSH_ENABLE(1<<2) | RELEASE_ONE_WORD_SEMAPHORE(1<<3)
-        pb.push((1 << 2) | (1 << 3));
+        let sem_ok = push_c5b5_sem_release(&mut pb, &mut pb_len, sem_va, target);
+        debug_assert!(sem_ok);
 
-        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.submit(n.bar0, &pb[..pb_len]);
         n.copy_ch.wait_sem(n.bar0, target, 4000, "dma_copy")
     }
 
     /// Queues one or more `(dst_va, src_va, len)` copies on `TURING_DMA_COPY_A (0xC5B5)`
-    /// asynchronously (auto-chunked to fit pushbuffer slots) and returns the release semaphore.
+    /// asynchronously (auto-chunked to fit pushbuffer slots) with zero steady-state allocations.
     pub fn dma_copy_batch_async(&mut self, copies: &[(u64, u64, usize)]) -> Result<u32, String> {
         let n = match &mut self.backend {
             ComputeBackend::Shared(s) => return s.dma_copy_batch_async(copies),
             ComputeBackend::Native(n) => n,
         };
         const MAX_PER_SUB: usize = 100; // 100 * 9 + 6 = 906 <= 1024 dwords
+        const PB_CAP: usize = MAX_PER_SUB * 9 + 6;
         n.copy_ch.sem_seq = n.copy_ch.sem_seq.wrapping_add(1);
         let target = n.copy_ch.sem_seq;
         let sem_va = n.copy_ch.sem_va;
-        let mut pb = Vec::with_capacity(MAX_PER_SUB * 9 + 8);
-        let chunks = if copies.is_empty() { 1 } else { copies.len().div_ceil(MAX_PER_SUB) };
-        for ci in 0..chunks {
-            pb.clear();
-            let start = ci * MAX_PER_SUB;
-            let end = ((ci + 1) * MAX_PER_SUB).min(copies.len());
-            for &(dst_va, src_va, len) in &copies[start..end] {
-                if len == 0 {
-                    continue;
+        if n.copy_pb_scratch.len() < PB_CAP {
+            n.copy_pb_scratch.resize(PB_CAP, 0);
+        }
+        let mut pb_len = 0usize;
+        let mut batch_copies = 0usize;
+        for &(dst_va, src_va, len) in copies {
+            let mut off = 0usize;
+            while off < len {
+                if batch_copies == MAX_PER_SUB {
+                    n.copy_ch.submit(n.bar0, &n.copy_pb_scratch[..pb_len]);
+                    pb_len = 0;
+                    batch_copies = 0;
                 }
-                pb.push(nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 4));
-                pb.push((src_va >> 32) as u32);
-                pb.push(src_va as u32);
-                pb.push((dst_va >> 32) as u32);
-                pb.push(dst_va as u32);
-                pb.push(nvm_hdr(4, NVC5B5_LINE_LENGTH_IN, 1));
-                pb.push(len as u32);
-                pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
-                pb.push(2 | (1 << 2) | (1 << 7) | (1 << 8));
-            }
-            if ci + 1 == chunks {
-                pb.push(nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3));
-                pb.push((sem_va >> 32) as u32);
-                pb.push(sem_va as u32);
-                pb.push(target);
-                pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
-                pb.push((1 << 2) | (1 << 3));
-            }
-            if !pb.is_empty() {
-                n.copy_ch.submit(n.bar0, &pb);
+                let chunk = (len - off).min(C5B5_MAX_COPY_CHUNK);
+                let pushed = push_c5b5_copy_cmd(
+                    &mut n.copy_pb_scratch,
+                    &mut pb_len,
+                    dst_va + off as u64,
+                    src_va + off as u64,
+                    chunk as u32,
+                );
+                debug_assert!(pushed);
+                batch_copies += 1;
+                off += chunk;
             }
         }
+        let sem_ok = push_c5b5_sem_release(&mut n.copy_pb_scratch, &mut pb_len, sem_va, target);
+        debug_assert!(sem_ok);
+        n.copy_ch.submit(n.bar0, &n.copy_pb_scratch[..pb_len]);
         Ok(target)
     }
 
@@ -1979,8 +1973,13 @@ impl ComputeState {
         } else {
             (SET_SRC_BLOCK_SIZE, bl_row_stride_bytes, pitch_bytes, 1 << 8, "dma_copy_bl_to_pitch")
         };
-        let mut pb = Vec::with_capacity(28);
-        pb.extend_from_slice(&[
+        let mut pb = [0u32; 28];
+        let mut pb_len = 0usize;
+        let mut push_slice = |words: &[u32]| {
+            pb[pb_len..pb_len + words.len()].copy_from_slice(words);
+            pb_len += words.len();
+        };
+        push_slice(&[
             nvm_hdr(4, blk_mthd, 5),
             1 << 12, // ONE_GOB W/H/D | GOB_HEIGHT_FERMI_8
             bl_row_stride_bytes,
@@ -1989,11 +1988,11 @@ impl ComputeState {
             0, // layer
         ]);
         if to_bl {
-            pb.extend_from_slice(&[nvm_hdr(4, SET_DST_ORIGIN, 1), 0]);
+            push_slice(&[nvm_hdr(4, SET_DST_ORIGIN, 1), 0]);
         } else {
-            pb.extend_from_slice(&[nvm_hdr(4, SRC_ORIGIN_X, 2), 0, 0]);
+            push_slice(&[nvm_hdr(4, SRC_ORIGIN_X, 2), 0, 0]);
         }
-        pb.extend_from_slice(&[
+        push_slice(&[
             nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
             (src_va >> 32) as u32,
             src_va as u32,
@@ -2012,7 +2011,7 @@ impl ComputeState {
             nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
             (1 << 2) | (1 << 3),
         ]);
-        n.copy_ch.submit(n.bar0, &pb);
+        n.copy_ch.submit(n.bar0, &pb[..pb_len]);
         n.copy_ch.wait_sem(n.bar0, target, 2000, tag)
     }
 
@@ -2318,7 +2317,7 @@ fn promote_ctx(
     // - golden=true initializes all buffers; bufferId 10 (PRIV_ACCESS_MAP) has bNonmapped=1.
     // - golden=false allocates fresh MAIN(0) and PATCH(2), skips 11 (UNRESTRICTED_PRIV_ACCESS_MAP),
     //   and promotes the already-mapped global VAs (3,4,5,6,9,10) with bInitialize=0.
-    let mut params = vec![0u8; 560]; // NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS
+    let mut params = [0u8; 560]; // NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS
     wr32_le(&mut params, 0, 1); // engineType = GRAPHICS
     wr32_le(&mut params, 12, client); // hChanClient
     wr32_le(&mut params, 16, ch_obj); // hObject
@@ -2947,6 +2946,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 boost_active: false,
                 boost_refresh_ns: 0,
                 vas_id: native_vas_id,
+                copy_pb_scratch: Vec::with_capacity(100 * 9 + 6),
             })),
             kernels,
             stage_bytes,

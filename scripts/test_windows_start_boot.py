@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -526,7 +527,7 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
         assert time.monotonic() - begin < seconds, "Windows was not ready"
         state = guest.call("/vm/uefi/status")
         if len(times) < 8 and prepares(state):
-            assert state["own_core"], "Windows takes the time of the desktop"
+            assert state["in_pool"], "Windows takes the time of the desktop"
             times.append(open_linux())
             say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
         time.sleep(8)
@@ -634,11 +635,14 @@ def run(args: argparse.Namespace) -> None:
                 (tmp / "store.img").unlink(missing_ok=True)
             for again in (False, True)[:1 + args.power_off]:
                 qmp = tmp / f"keys-{again}.qmp"
+                # Windows then does the work of the hours that it missed (point 102 of #415).
+                clock = datetime.now(timezone.utc) + timedelta(hours=args.hours_later * again)
                 probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus or (8 if args.linux else 4), keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp, qmp, again),
                       extra_devices=[*dump_device(tmp / "heads.pcap"), "-qmp", f"unix:{qmp},server=on,wait=off",
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
-                                     "-device", "nvme,drive=windows,serial=WINDOWS"])
+                                     "-device", "nvme,drive=windows,serial=WINDOWS",
+                                     "-rtc", f"base={clock:%Y-%m-%dT%H:%M:%S}"])
                 for line in (tmp / "serial.log").read_text(errors="replace").splitlines():
                     # These lines have numbers and no text of the guest.
                     if line.startswith(("[vm-snapshot-store]", "[store-key]")):
@@ -666,10 +670,11 @@ def main() -> None:
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
     args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
+    args.add_argument("--hours-later", type=float, default=0, help="with --power-off: the time between the power-off and the next start")
     args.add_argument("--password", action="store_true", help="with --power-off: set a password, so the next start is locked")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
-    args.add_argument("--cpus", type=int, help="the cores of the emulator. Windows gets a core of its own from the fifth core on")
+    args.add_argument("--cpus", type=int, help="the cores of the emulator. With one core the desktop core runs Windows")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()

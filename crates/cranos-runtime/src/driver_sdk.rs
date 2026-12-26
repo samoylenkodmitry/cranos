@@ -6,8 +6,10 @@
 //! a revocable kernel-issued [`GrantHandle`] validated against declared [`DriverCapability`] bounds.
 //! Any PCI DMA capability strictly requires active IOMMU isolation.
 
+#![forbid(unsafe_code)]
+
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     format,
     string::String,
     vec::Vec,
@@ -76,25 +78,40 @@ pub const MAX_RECEIPT_ACTION_BYTES: usize = 64;
 pub const MAX_RECEIPT_DETAIL_BYTES: usize = 512;
 pub const MAX_RECEIPT_HISTORY_BYTES: usize = 64 * 1024;
 
-/// Truncates `s` to at most `max_bytes` bytes without splitting a multibyte UTF-8 scalar.
-pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+fn utf8_prefix_len(s: &str, max_bytes: usize) -> usize {
     if s.len() <= max_bytes {
-        return String::from(s);
+        return s.len();
     }
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
+    end
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    let end = utf8_prefix_len(s, max_bytes);
+    s.truncate(end);
+}
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a multibyte UTF-8 scalar.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let end = utf8_prefix_len(s, max_bytes);
     String::from(&s[..end])
 }
 
 /// Returns a strict FAT32 8.3 filename (`<8HEX>.DRV`) derived from `elf_sha256`.
 /// Callers always verify the full 256-bit digest after reading the file back.
 pub fn driver_elf_filename(elf_sha256: &[u8; 32]) -> String {
-    format!(
-        "{:02X}{:02X}{:02X}{:02X}.DRV",
-        elf_sha256[0], elf_sha256[1], elf_sha256[2], elf_sha256[3]
-    )
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = [0u8; 12];
+    for (i, &byte) in elf_sha256[..4].iter().enumerate() {
+        buf[i * 2] = HEX[usize::from(byte >> 4)];
+        buf[i * 2 + 1] = HEX[usize::from(byte & 0x0F)];
+    }
+    buf[8..12].copy_from_slice(b".DRV");
+    // All bytes are ASCII hex digits plus ".DRV".
+    String::from(core::str::from_utf8(&buf).unwrap_or("00000000.DRV"))
 }
 
 /// Fixed 24-byte wire descriptor of one active capability grant returned by `DRV_OP_INFO`.
@@ -204,6 +221,7 @@ impl GrantInfoEntry {
         }
     }
 
+    #[inline]
     pub fn encode(self) -> [u8; GRANT_INFO_WIRE_LEN] {
         let mut out = [0u8; GRANT_INFO_WIRE_LEN];
         out[0..8].copy_from_slice(&self.handle.0.to_le_bytes());
@@ -215,17 +233,20 @@ impl GrantInfoEntry {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < GRANT_INFO_WIRE_LEN {
-            return None;
-        }
+        let raw = raw.first_chunk::<GRANT_INFO_WIRE_LEN>()?;
         Some(Self {
-            handle: GrantHandle(u64::from_le_bytes(raw[0..8].try_into().ok()?)),
+            handle: GrantHandle(u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ])),
             kind: raw[8],
             flags: raw[9],
-            param0: u16::from_le_bytes(raw[10..12].try_into().ok()?),
-            param1: u16::from_le_bytes(raw[12..14].try_into().ok()?),
-            param2: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+            param0: u16::from_le_bytes([raw[10], raw[11]]),
+            param1: u16::from_le_bytes([raw[12], raw[13]]),
+            param2: u64::from_le_bytes([
+                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+            ]),
         })
     }
 }
@@ -798,6 +819,15 @@ pub struct HidReport {
 }
 
 impl HidReport {
+    const EMPTY: Self = Self {
+        vendor_id: 0,
+        product_id: 0,
+        interface: 0,
+        len: 0,
+        bytes: [0u8; 16],
+    };
+
+    #[inline]
     pub fn new(vendor_id: u16, product_id: u16, interface: u8, payload: &[u8]) -> Self {
         let mut bytes = [0u8; 16];
         let n = payload.len().min(bytes.len());
@@ -812,6 +842,7 @@ impl HidReport {
     }
 
     /// Serializes into a compact 22-byte little-endian wire packet for `DRV_OP_HID_POLL`.
+    #[inline]
     pub fn encode(&self) -> [u8; HID_REPORT_WIRE_LEN] {
         let mut out = [0u8; HID_REPORT_WIRE_LEN];
         out[0..2].copy_from_slice(&self.vendor_id.to_le_bytes());
@@ -823,10 +854,9 @@ impl HidReport {
     }
 
     /// Decodes a 22-byte little-endian wire packet produced by [`Self::encode`].
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < HID_REPORT_WIRE_LEN {
-            return None;
-        }
+        let raw = raw.first_chunk::<HID_REPORT_WIRE_LEN>()?;
         let len = raw[5];
         if usize::from(len) > 16 {
             return None;
@@ -843,69 +873,113 @@ impl HidReport {
     }
 }
 
-/// Bounded ring of mediated USB HID reports buffered by the kernel xHCI driver.
-#[derive(Clone, Debug, Default)]
+#[inline]
+const fn hid_report_matches(
+    r: &HidReport,
+    vendor_id: u16,
+    product_id: u16,
+    interface: u8,
+) -> bool {
+    (vendor_id == 0 || r.vendor_id == vendor_id)
+        && (product_id == 0 || r.product_id == product_id)
+        && r.interface == interface
+}
+
+/// Bounded inline ring of mediated USB HID reports buffered by the kernel xHCI driver.
+#[derive(Clone, Debug)]
 pub struct HidQueue {
-    reports: VecDeque<HidReport>,
+    reports: [HidReport; MAX_HID_QUEUE],
+    head: usize,
+    len: usize,
     pub dropped: u64,
+}
+
+impl Default for HidQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HidQueue {
     pub const fn new() -> Self {
         Self {
-            reports: VecDeque::new(),
+            reports: [HidReport::EMPTY; MAX_HID_QUEUE],
+            head: 0,
+            len: 0,
             dropped: 0,
         }
     }
 
+    #[inline]
     pub fn push(&mut self, report: HidReport) {
-        if self.reports.len() >= MAX_HID_QUEUE {
-            self.reports.pop_front();
+        if self.len >= MAX_HID_QUEUE {
+            self.head = (self.head + 1) & (MAX_HID_QUEUE - 1);
+            self.len -= 1;
             self.dropped += 1;
         }
-        self.reports.push_back(report);
+        let tail = (self.head + self.len) & (MAX_HID_QUEUE - 1);
+        self.reports[tail] = report;
+        self.len += 1;
     }
 
     /// Peeks the oldest report matching the granted `(vendor_id, product_id, interface)` without
     /// removing it from the queue.
+    #[inline]
     pub fn peek_matching(
         &self,
         vendor_id: u16,
         product_id: u16,
         interface: u8,
     ) -> Option<HidReport> {
-        self.reports
-            .iter()
-            .find(|r| {
-                (vendor_id == 0 || r.vendor_id == vendor_id)
-                    && (product_id == 0 || r.product_id == product_id)
-                    && r.interface == interface
-            })
-            .copied()
+        for i in 0..self.len {
+            let r = &self.reports[(self.head + i) & (MAX_HID_QUEUE - 1)];
+            if hid_report_matches(r, vendor_id, product_id, interface) {
+                return Some(*r);
+            }
+        }
+        None
     }
 
     /// Pops the oldest report matching the granted `(vendor_id, product_id, interface)`.
     /// `0` in `vendor_id` or `product_id` acts as a wildcard only when explicitly granted.
+    #[inline]
     pub fn pop_matching(
         &mut self,
         vendor_id: u16,
         product_id: u16,
         interface: u8,
     ) -> Option<HidReport> {
-        let pos = self.reports.iter().position(|r| {
-            (vendor_id == 0 || r.vendor_id == vendor_id)
-                && (product_id == 0 || r.product_id == product_id)
-                && r.interface == interface
-        })?;
-        self.reports.remove(pos)
+        let mut found = None;
+        for i in 0..self.len {
+            let idx = (self.head + i) & (MAX_HID_QUEUE - 1);
+            if hid_report_matches(&self.reports[idx], vendor_id, product_id, interface) {
+                found = Some(i);
+                break;
+            }
+        }
+        let pos = found?;
+        let out = self.reports[(self.head + pos) & (MAX_HID_QUEUE - 1)];
+        if pos == 0 {
+            self.head = (self.head + 1) & (MAX_HID_QUEUE - 1);
+        } else {
+            for j in pos..(self.len - 1) {
+                let dst = (self.head + j) & (MAX_HID_QUEUE - 1);
+                let src = (self.head + j + 1) & (MAX_HID_QUEUE - 1);
+                self.reports[dst] = self.reports[src];
+            }
+        }
+        self.len -= 1;
+        Some(out)
     }
 
-    pub fn len(&self) -> usize {
-        self.reports.len()
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.reports.is_empty()
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -928,6 +1002,7 @@ impl UsbEndpointDesc {
         (self.ep_addr & 0x80) != 0
     }
 
+    #[inline]
     pub fn encode(self) -> [u8; USB_EP_DESC_WIRE_LEN] {
         let mut out = [0u8; USB_EP_DESC_WIRE_LEN];
         out[0] = self.ep_addr;
@@ -938,10 +1013,9 @@ impl UsbEndpointDesc {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < USB_EP_DESC_WIRE_LEN {
-            return None;
-        }
+        let raw = raw.first_chunk::<USB_EP_DESC_WIRE_LEN>()?;
         Some(Self {
             ep_addr: raw[0],
             attrs: raw[1],
@@ -968,25 +1042,38 @@ pub struct UsbInterfaceDesc {
 }
 
 impl UsbInterfaceDesc {
+    /// Encodes the interface descriptor directly into caller scratch slice `out` without allocating.
+    #[inline]
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let ep_count = self.endpoints.len().min(USB_MAX_IFACE_EPS);
+        let needed = USB_IFACE_DESC_HDR_LEN + ep_count * USB_EP_DESC_WIRE_LEN;
+        let dst = out.get_mut(..needed)?;
+        dst[0..2].copy_from_slice(&self.vendor_id.to_le_bytes());
+        dst[2..4].copy_from_slice(&self.product_id.to_le_bytes());
+        dst[4] = self.interface;
+        dst[5] = self.class;
+        dst[6] = self.subclass;
+        dst[7] = self.protocol;
+        dst[8] = self.speed;
+        dst[9] = self.device_interface_count;
+        dst[10] = ep_count as u8;
+        dst[11] = 0;
+        let (chunks, _) = dst[USB_IFACE_DESC_HDR_LEN..].as_chunks_mut::<USB_EP_DESC_WIRE_LEN>();
+        for (ep, chunk) in self.endpoints[..ep_count].iter().zip(chunks.iter_mut()) {
+            *chunk = ep.encode();
+        }
+        Some(needed)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let ep_count = self.endpoints.len().min(USB_MAX_IFACE_EPS);
-        let mut out = Vec::with_capacity(USB_IFACE_DESC_HDR_LEN + ep_count * USB_EP_DESC_WIRE_LEN);
-        out.extend_from_slice(&self.vendor_id.to_le_bytes());
-        out.extend_from_slice(&self.product_id.to_le_bytes());
-        out.push(self.interface);
-        out.push(self.class);
-        out.push(self.subclass);
-        out.push(self.protocol);
-        out.push(self.speed);
-        out.push(self.device_interface_count);
-        out.push(ep_count as u8);
-        out.push(0);
-        for ep in &self.endpoints[..ep_count] {
-            out.extend_from_slice(&ep.encode());
-        }
+        let total = USB_IFACE_DESC_HDR_LEN + ep_count * USB_EP_DESC_WIRE_LEN;
+        let mut out = alloc::vec![0u8; total];
+        let _ = self.encode_into(&mut out);
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
         if raw.len() < USB_IFACE_DESC_HDR_LEN || raw[11] != 0 {
             return None;
@@ -1059,6 +1146,7 @@ impl UsbControlReqHeader {
         u16::from_le_bytes([self.setup[6], self.setup[7]])
     }
 
+    #[inline]
     pub fn encode(self) -> [u8; USB_CONTROL_HDR_LEN] {
         let mut out = [0u8; USB_CONTROL_HDR_LEN];
         out[0..8].copy_from_slice(&self.setup);
@@ -1066,8 +1154,10 @@ impl UsbControlReqHeader {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < USB_CONTROL_HDR_LEN || raw[12..16] != [0, 0, 0, 0] {
+        let raw = raw.first_chunk::<USB_CONTROL_HDR_LEN>()?;
+        if raw[12..16] != [0, 0, 0, 0] {
             return None;
         }
         let mut setup = [0u8; 8];
@@ -1085,6 +1175,7 @@ pub struct UsbBulkReqHeader {
 }
 
 impl UsbBulkReqHeader {
+    #[inline]
     pub fn encode(self) -> [u8; USB_BULK_HDR_LEN] {
         let mut out = [0u8; USB_BULK_HDR_LEN];
         out[0] = self.ep_addr;
@@ -1092,8 +1183,10 @@ impl UsbBulkReqHeader {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < USB_BULK_HDR_LEN || raw[1..4] != [0, 0, 0] {
+        let raw = raw.first_chunk::<USB_BULK_HDR_LEN>()?;
+        if raw[1..4] != [0, 0, 0] {
             return None;
         }
         let timeout_ms = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
@@ -1193,6 +1286,7 @@ impl PciMmioReq {
         }
     }
 
+    #[inline]
     pub fn encode(self) -> [u8; PCI_MMIO_REQ_WIRE_LEN] {
         let mut out = [0u8; PCI_MMIO_REQ_WIRE_LEN];
         out[0..4].copy_from_slice(&self.offset.to_le_bytes());
@@ -1201,14 +1295,18 @@ impl PciMmioReq {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < PCI_MMIO_REQ_WIRE_LEN || raw[5..8] != [0, 0, 0] {
+        let raw = raw.first_chunk::<PCI_MMIO_REQ_WIRE_LEN>()?;
+        if raw[5..8] != [0, 0, 0] {
             return None;
         }
         Some(Self {
             offset: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
             width: raw[4],
-            value: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            value: u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
         })
     }
 }
@@ -1224,6 +1322,7 @@ pub struct PciDmaInfo {
 }
 
 impl PciDmaInfo {
+    #[inline]
     pub fn encode(self) -> [u8; PCI_DMA_INFO_WIRE_LEN] {
         let mut out = [0u8; PCI_DMA_INFO_WIRE_LEN];
         out[0..8].copy_from_slice(&self.iova_base.to_le_bytes());
@@ -1233,13 +1332,19 @@ impl PciDmaInfo {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < PCI_DMA_INFO_WIRE_LEN || raw[20..24] != [0, 0, 0, 0] {
+        let raw = raw.first_chunk::<PCI_DMA_INFO_WIRE_LEN>()?;
+        if raw[20..24] != [0, 0, 0, 0] {
             return None;
         }
         Some(Self {
-            iova_base: u64::from_le_bytes(raw[0..8].try_into().ok()?),
-            mapped_bytes: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            iova_base: u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]),
+            mapped_bytes: u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
             bdf_devid: u16::from_le_bytes([raw[16], raw[17]]),
             flags: u16::from_le_bytes([raw[18], raw[19]]),
         })
@@ -1254,6 +1359,7 @@ pub struct PciDmaBufHeader {
 }
 
 impl PciDmaBufHeader {
+    #[inline]
     pub fn encode(self) -> [u8; PCI_DMA_BUF_HDR_LEN] {
         let mut out = [0u8; PCI_DMA_BUF_HDR_LEN];
         out[0..4].copy_from_slice(&self.offset.to_le_bytes());
@@ -1261,10 +1367,9 @@ impl PciDmaBufHeader {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < PCI_DMA_BUF_HDR_LEN {
-            return None;
-        }
+        let raw = raw.first_chunk::<PCI_DMA_BUF_HDR_LEN>()?;
         Some(Self {
             offset: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
             len: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
@@ -1302,6 +1407,7 @@ struct GrantEntry {
 #[derive(Clone, Debug)]
 pub struct GrantTable {
     slots: [Option<GrantEntry>; MAX_DRIVER_GRANTS],
+    active_mask: u16,
     next_gen: u32,
     pub unauthorized_attempts: u64,
     pub granted_ops: u64,
@@ -1312,6 +1418,7 @@ impl Default for GrantTable {
     fn default() -> Self {
         Self {
             slots: [None; MAX_DRIVER_GRANTS],
+            active_mask: 0,
             next_gen: 1,
             unauthorized_attempts: 0,
             granted_ops: 0,
@@ -1369,8 +1476,12 @@ impl GrantTable {
     /// Returns every distinct pinned live USB `(instance_id, interface)` owned by this grant table.
     pub fn pinned_usb_interfaces(&self) -> Vec<(u64, u8)> {
         let mut out = Vec::new();
-        for entry in self.slots.iter().flatten() {
-            if !entry.revoked
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.slots[slot]
+                && !entry.revoked
                 && let DriverCapability::UsbInterface { interface, .. } = entry.cap
                 && let Some(id) = entry.usb_instance
                 && !out.contains(&(id, interface))
@@ -1389,53 +1500,74 @@ impl GrantTable {
         self.granted_ops += 1;
     }
 
-    /// Encodes all active (non-revoked) capability grants into packed [`GrantInfoEntry`] records
-    /// returned by `DRV_OP_INFO`.
-    pub fn encode_active_grants(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (slot, entry) in self.slots.iter().enumerate() {
-            if let Some(entry) = entry
+    /// Encodes all active (non-revoked) capability grants directly into caller scratch `out` without
+    /// allocating, returning the total byte length written or `None` if `out` is too small.
+    #[inline]
+    pub fn encode_active_grants_into(&self, out: &mut [u8]) -> Option<usize> {
+        let count = self.active_count();
+        let needed = count * GRANT_INFO_WIRE_LEN;
+        let dst = out.get_mut(..needed)?;
+        let mut mask = self.active_mask;
+        let mut off = 0usize;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.slots[slot]
                 && !entry.revoked
             {
                 let handle = GrantHandle::new(slot as u16, entry.generation);
-                out.extend_from_slice(&GrantInfoEntry::from_capability(handle, entry.cap).encode());
+                dst[off..off + GRANT_INFO_WIRE_LEN]
+                    .copy_from_slice(&GrantInfoEntry::from_capability(handle, entry.cap).encode());
+                off += GRANT_INFO_WIRE_LEN;
             }
         }
+        Some(off)
+    }
+
+    /// Encodes all active (non-revoked) capability grants into packed [`GrantInfoEntry`] records
+    /// returned by `DRV_OP_INFO`.
+    pub fn encode_active_grants(&self) -> Vec<u8> {
+        let needed = self.active_count() * GRANT_INFO_WIRE_LEN;
+        let mut out = alloc::vec![0u8; needed];
+        let written = self.encode_active_grants_into(&mut out).unwrap_or(0);
+        out.truncate(written);
         out
     }
 
+    #[inline]
     pub fn grant(&mut self, cap: DriverCapability) -> Result<GrantHandle, i64> {
         self.grant_with_instance(cap, None)
     }
 
+    #[inline]
     pub fn grant_with_instance(
         &mut self,
         cap: DriverCapability,
         usb_instance: Option<u64>,
     ) -> Result<GrantHandle, i64> {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.is_none() || slot.is_some_and(|e| e.revoked) {
-                let generation = self.next_gen;
-                self.next_gen = self.next_gen.wrapping_add(1).max(1);
-                *slot = Some(GrantEntry {
-                    generation,
-                    cap,
-                    usb_instance,
-                    revoked: false,
-                });
-                return Ok(GrantHandle::new(i as u16, generation));
-            }
+        let free_mask = !self.active_mask;
+        if free_mask == 0 {
+            return Err(ENOSPC);
         }
-        Err(ENOSPC)
+        let slot = free_mask.trailing_zeros() as usize;
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.slots[slot] = Some(GrantEntry {
+            generation,
+            cap,
+            usb_instance,
+            revoked: false,
+        });
+        self.active_mask |= 1u16 << slot;
+        Ok(GrantHandle::new(slot as u16, generation))
     }
 
-    pub fn active_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.is_some_and(|e| !e.revoked))
-            .count()
+    #[inline]
+    pub const fn active_count(&self) -> usize {
+        self.active_mask.count_ones() as usize
     }
 
+    #[inline]
     fn lookup_entry(&mut self, handle: GrantHandle) -> Result<GrantEntry, i64> {
         let slot = handle.slot();
         let generation = handle.generation();
@@ -1452,10 +1584,12 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     fn lookup(&mut self, handle: GrantHandle) -> Result<DriverCapability, i64> {
         Ok(self.lookup_entry(handle)?.cap)
     }
 
+    #[inline]
     pub fn revoke(&mut self, handle: GrantHandle) -> bool {
         let slot = handle.slot();
         let generation = handle.generation();
@@ -1465,16 +1599,24 @@ impl GrantTable {
             && entry.generation == generation
         {
             entry.revoked = true;
+            self.active_mask &= !(1u16 << slot);
             self.total_revoked += 1;
             return true;
         }
         false
     }
 
+    #[inline]
     pub fn revoke_all(&mut self) -> usize {
+        let mut mask = self.active_mask;
+        if mask == 0 {
+            return 0;
+        }
         let mut count = 0usize;
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.as_mut()
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.slots[slot].as_mut()
                 && !entry.revoked
             {
                 entry.revoked = true;
@@ -1482,9 +1624,11 @@ impl GrantTable {
                 count += 1;
             }
         }
+        self.active_mask = 0;
         count
     }
 
+    #[inline]
     pub fn authorize_sim_read(&mut self, handle: GrantHandle, reg: u16) -> Result<u32, i64> {
         match self.lookup(handle)? {
             DriverCapability::SimDevice {
@@ -1519,6 +1663,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn authorize_irq_poll(&mut self, handle: GrantHandle) -> Result<u32, i64> {
         match self.lookup(handle)? {
             DriverCapability::IrqNotify { device_id }
@@ -1535,6 +1680,7 @@ impl GrantTable {
 
     /// Authorizes `DRV_OP_IRQ_POLL` for either a simulated interrupt grant (`IrqNotify`/`SimDevice`)
     /// or a real PCI MSI interrupt grant (`PciIrq`), rejecting MMIO/DMA/USB/revoked handles.
+    #[inline]
     pub fn authorize_irq_target(&mut self, handle: GrantHandle) -> Result<IrqGrantTarget, i64> {
         match self.lookup(handle)? {
             DriverCapability::IrqNotify { device_id }
@@ -1553,6 +1699,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn authorize_hid_poll(&mut self, handle: GrantHandle) -> Result<(u16, u16, u8), i64> {
         match self.lookup(handle)? {
             DriverCapability::UsbHid {
@@ -1570,6 +1717,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_usb_desc(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
         let entry = self.lookup_entry(handle)?;
         match entry.cap {
@@ -1586,6 +1734,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_usb_control(
         &mut self,
         handle: GrantHandle,
@@ -1606,6 +1755,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_usb_bulk(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
         let entry = self.lookup_entry(handle)?;
         match entry.cap {
@@ -1629,7 +1779,13 @@ impl GrantTable {
         let mut mmio_bars = Vec::new();
         let mut dma_bytes = None;
         let mut irq = false;
-        for entry in self.slots.iter().flatten() {
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(entry) = self.slots[slot] else {
+                continue;
+            };
             if entry.revoked {
                 continue;
             }
@@ -1675,6 +1831,7 @@ impl GrantTable {
 
     /// DMA access requires BOTH a matching `PciDma` grant with `iommu_required == true` AND an
     /// active hardware IOMMU isolation domain (`iommu_isolated == true`).
+    #[inline]
     pub fn authorize_dma(
         &mut self,
         handle: GrantHandle,
@@ -1703,6 +1860,7 @@ impl GrantTable {
 
     /// Authorizes `DRV_OP_DMA_REQUEST` ONLY when the active per-driver IOMMU domain is bound to
     /// the exact `(bus, dev, func)` of this grant.
+    #[inline]
     pub fn authorize_dma_for_bdf(
         &mut self,
         handle: GrantHandle,
@@ -1731,6 +1889,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_pci_cfg_read(
         &mut self,
         handle: GrantHandle,
@@ -1754,6 +1913,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_pci_mmio_read(
         &mut self,
         handle: GrantHandle,
@@ -1775,6 +1935,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_pci_mmio_write(
         &mut self,
         handle: GrantHandle,
@@ -1796,6 +1957,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_pci_dma_info(
         &mut self,
         handle: GrantHandle,
@@ -1816,6 +1978,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn check_pci_dma_copy(
         &mut self,
         handle: GrantHandle,
@@ -1872,6 +2035,7 @@ pub struct DriverRegistry {
     installed: BTreeMap<String, InstalledDriver>,
     trial_passed: BTreeMap<String, DriverManifest>,
     receipts: Vec<DriverReceipt>,
+    receipts_encoded_bytes: usize,
 }
 
 fn receipt_encoded_len(r: &DriverReceipt) -> usize {
@@ -1893,6 +2057,7 @@ impl DriverRegistry {
             installed: BTreeMap::new(),
             trial_passed: BTreeMap::new(),
             receipts: Vec::new(),
+            receipts_encoded_bytes: 0,
         }
     }
 
@@ -1905,15 +2070,19 @@ impl DriverRegistry {
     }
 
     fn push_receipt(&mut self, mut receipt: DriverReceipt) {
-        receipt.action = truncate_utf8_bytes(&receipt.action, MAX_RECEIPT_ACTION_BYTES);
-        receipt.detail = truncate_utf8_bytes(&receipt.detail, MAX_RECEIPT_DETAIL_BYTES);
+        truncate_utf8_in_place(&mut receipt.action, MAX_RECEIPT_ACTION_BYTES);
+        truncate_utf8_in_place(&mut receipt.detail, MAX_RECEIPT_DETAIL_BYTES);
+        let added_bytes = receipt_encoded_len(&receipt);
         self.receipts.push(receipt);
-        let mut total_bytes: usize = self.receipts.iter().map(receipt_encoded_len).sum();
+        self.receipts_encoded_bytes = self.receipts_encoded_bytes.saturating_add(added_bytes);
         while self.receipts.len() > MAX_DRIVER_RECEIPTS
-            || (self.receipts.len() > 1 && total_bytes > MAX_RECEIPT_HISTORY_BYTES)
+            || (self.receipts.len() > 1
+                && self.receipts_encoded_bytes > MAX_RECEIPT_HISTORY_BYTES)
         {
             let removed = self.receipts.remove(0);
-            total_bytes = total_bytes.saturating_sub(receipt_encoded_len(&removed));
+            self.receipts_encoded_bytes = self
+                .receipts_encoded_bytes
+                .saturating_sub(receipt_encoded_len(&removed));
         }
     }
 
@@ -2083,48 +2252,97 @@ impl DriverRegistry {
         &self.receipts
     }
 
-    /// Serializes installed drivers (with rollback revision), generation number, and bounded
-    /// durable receipts into a versioned CRC32-protected binary blob.
-    /// Unpromoted trial authorizations are intentionally NOT persisted across reboots.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        let mut payload = Vec::with_capacity(1024);
-        payload.extend_from_slice(&self.generation.to_le_bytes());
-        payload.extend_from_slice(&(self.installed.len() as u32).to_le_bytes());
+    fn encoded_payload_len(&self) -> Result<usize, &'static str> {
+        let mut len = 8usize + 4 + 4;
         for entry in self.installed.values() {
-            encode_manifest(&mut payload, &entry.current)?;
-            match &entry.previous {
-                Some(prev) => {
-                    payload.push(1);
-                    encode_manifest(&mut payload, prev)?;
-                }
-                None => payload.push(0),
+            len = len
+                .checked_add(manifest_encoded_len(&entry.current)?)
+                .and_then(|n| n.checked_add(1))
+                .ok_or("driver registry exceeds 256 KiB store limit")?;
+            if let Some(prev) = &entry.previous {
+                len = len
+                    .checked_add(manifest_encoded_len(prev)?)
+                    .ok_or("driver registry exceeds 256 KiB store limit")?;
             }
         }
-        payload.extend_from_slice(&(self.receipts.len() as u32).to_le_bytes());
         for r in &self.receipts {
-            push_str(&mut payload, &r.action)?;
-            push_str(&mut payload, &r.driver)?;
-            payload.extend_from_slice(&r.revision.to_le_bytes());
-            payload.extend_from_slice(&r.elf_sha256);
-            payload.push(u8::from(r.ok));
-            match r.fault_vector {
-                Some(v) => {
-                    payload.push(1);
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-                None => payload.push(0),
+            if u16::try_from(r.action.len()).is_err()
+                || u16::try_from(r.driver.len()).is_err()
+                || u16::try_from(r.detail.len()).is_err()
+            {
+                return Err("driver store string too long");
             }
-            push_str(&mut payload, &r.detail)?;
         }
-        if 12 + payload.len() > MAX_DRIVER_STORE_BYTES {
+        len = len
+            .checked_add(self.receipts_encoded_bytes)
+            .ok_or("driver registry exceeds 256 KiB store limit")?;
+        if 12 + len > MAX_DRIVER_STORE_BYTES {
             return Err("driver registry exceeds 256 KiB store limit");
         }
-        let crc = crc32_ieee(&payload);
-        let mut out = Vec::with_capacity(12 + payload.len());
+        Ok(len)
+    }
+
+    /// Serializes installed drivers (with rollback revision), generation number, and bounded
+    /// durable receipts directly into caller scratch `out` without allocating.
+    pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, &'static str> {
+        let payload_len = self.encoded_payload_len()?;
+        let total_len = 12 + payload_len;
+        let dst = out
+            .get_mut(..total_len)
+            .ok_or("driver store output buffer too small")?;
+        let mut cur = SliceSink::new(&mut dst[12..total_len]);
+        self.write_payload_to(&mut cur)?;
+        let crc = crc32_ieee(&dst[12..total_len]);
+        dst[0..8].copy_from_slice(DRIVER_STORE_MAGIC);
+        dst[8..12].copy_from_slice(&crc.to_le_bytes());
+        Ok(total_len)
+    }
+
+    /// Serializes installed drivers (with rollback revision), generation number, and bounded
+    /// durable receipts into a versioned CRC32-protected binary blob with a single exact allocation.
+    /// Unpromoted trial authorizations are intentionally NOT persisted across reboots.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let payload_len = self.encoded_payload_len()?;
+        let mut out = Vec::with_capacity(12 + payload_len);
         out.extend_from_slice(DRIVER_STORE_MAGIC);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(&[0u8; 4]);
+        let mut sink = VecSink(&mut out);
+        self.write_payload_to(&mut sink)?;
+        let crc = crc32_ieee(&out[12..]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
         Ok(out)
+    }
+
+    fn write_payload_to<S: StoreSink>(&self, sink: &mut S) -> Result<(), &'static str> {
+        sink.write_u64(self.generation)?;
+        sink.write_u32(self.installed.len() as u32)?;
+        for entry in self.installed.values() {
+            encode_manifest_to(sink, &entry.current)?;
+            match &entry.previous {
+                Some(prev) => {
+                    sink.write_u8(1)?;
+                    encode_manifest_to(sink, prev)?;
+                }
+                None => sink.write_u8(0)?,
+            }
+        }
+        sink.write_u32(self.receipts.len() as u32)?;
+        for r in &self.receipts {
+            sink.write_str(&r.action)?;
+            sink.write_str(&r.driver)?;
+            sink.write_u32(r.revision)?;
+            sink.write_bytes(&r.elf_sha256)?;
+            sink.write_u8(u8::from(r.ok))?;
+            match r.fault_vector {
+                Some(v) => {
+                    sink.write_u8(1)?;
+                    sink.write_u64(v)?;
+                }
+                None => sink.write_u8(0)?,
+            }
+            sink.write_str(&r.detail)?;
+        }
+        Ok(())
     }
 
     /// Decodes and validates a persisted driver registry blob.
@@ -2178,6 +2396,7 @@ impl DriverRegistry {
             return Err("too many receipts in driver store");
         }
         let mut receipts = Vec::with_capacity(receipt_count);
+        let mut receipts_encoded_bytes = 0usize;
         for _ in 0..receipt_count {
             let action = read_str(payload, &mut pos)?;
             let driver = read_str(payload, &mut pos)?;
@@ -2197,7 +2416,7 @@ impl DriverRegistry {
             if action.len() > MAX_RECEIPT_ACTION_BYTES || detail.len() > MAX_RECEIPT_DETAIL_BYTES {
                 return Err("oversized receipt string in driver store");
             }
-            receipts.push(DriverReceipt {
+            let r = DriverReceipt {
                 action,
                 driver,
                 revision,
@@ -2205,7 +2424,9 @@ impl DriverRegistry {
                 ok,
                 fault_vector,
                 detail,
-            });
+            };
+            receipts_encoded_bytes = receipts_encoded_bytes.saturating_add(receipt_encoded_len(&r));
+            receipts.push(r);
         }
         if pos != payload.len() {
             return Err("trailing bytes in driver store");
@@ -2215,6 +2436,7 @@ impl DriverRegistry {
             installed,
             trial_passed: BTreeMap::new(),
             receipts,
+            receipts_encoded_bytes,
         })
     }
 }
@@ -2325,14 +2547,105 @@ pub fn persist_registry_to(
     Ok(target_bank)
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), &'static str> {
-    let len = u16::try_from(s.len()).map_err(|_| "driver store string too long")?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-    if out.len() > MAX_DRIVER_STORE_BYTES {
-        return Err("driver registry exceeds 256 KiB store limit");
+trait StoreSink {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str>;
+
+    #[inline]
+    fn write_u8(&mut self, v: u8) -> Result<(), &'static str> {
+        self.write_bytes(&[v])
     }
-    Ok(())
+
+    #[inline]
+    fn write_u16(&mut self, v: u16) -> Result<(), &'static str> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) -> Result<(), &'static str> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) -> Result<(), &'static str> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) -> Result<(), &'static str> {
+        let len = u16::try_from(s.len()).map_err(|_| "driver store string too long")?;
+        self.write_u16(len)?;
+        self.write_bytes(s.as_bytes())
+    }
+}
+
+struct VecSink<'a>(&'a mut Vec<u8>);
+
+impl StoreSink for VecSink<'_> {
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+struct SliceSink<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceSink<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+}
+
+impl StoreSink for SliceSink<'_> {
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or("driver store buffer overflow")?;
+        let dst = self
+            .buf
+            .get_mut(self.pos..end)
+            .ok_or("driver store output buffer too small")?;
+        dst.copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+fn manifest_encoded_len(m: &DriverManifest) -> Result<usize, &'static str> {
+    if u16::try_from(m.name.len()).is_err() {
+        return Err("driver store string too long");
+    }
+    if m.capabilities.len() > usize::from(u8::MAX) {
+        return Err("too many capabilities");
+    }
+    let mut n = 2usize + m.name.len() + 8 + 4;
+    n += if m.rollback_revision.is_some() { 5 } else { 1 };
+    n += if m.source_sha256.is_some() { 33 } else { 1 };
+    n += 32;
+    n += match m.device {
+        DeviceMatch::Sim { .. } | DeviceMatch::Pci { .. } => 5,
+        DeviceMatch::UsbHid { .. } | DeviceMatch::UsbInterface { .. } => 6,
+    };
+    n += 8 + 1;
+    for cap in &m.capabilities {
+        n += match *cap {
+            DriverCapability::SimDevice { .. } => 8,
+            DriverCapability::UsbHid { .. } => 6,
+            DriverCapability::PciDma { .. } => 13,
+            DriverCapability::IrqNotify { .. } => 5,
+            DriverCapability::UsbInterface { .. } => 8,
+            DriverCapability::PciMmio { .. } => 14,
+            DriverCapability::PciIrq { .. } => 4,
+        };
+    }
+    n += 1;
+    Ok(n)
 }
 
 fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, &'static str> {
@@ -2385,62 +2698,65 @@ fn read_str(data: &[u8], pos: &mut usize) -> Result<String, &'static str> {
         .map_err(|_| "invalid UTF-8 in driver store")
 }
 
-fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static str> {
-    push_str(out, &m.name)?;
-    out.extend_from_slice(&m.abi_version.to_le_bytes());
-    out.extend_from_slice(&m.revision.to_le_bytes());
+fn encode_manifest_to<S: StoreSink>(
+    cur: &mut S,
+    m: &DriverManifest,
+) -> Result<(), &'static str> {
+    cur.write_str(&m.name)?;
+    cur.write_u64(m.abi_version)?;
+    cur.write_u32(m.revision)?;
     match m.rollback_revision {
         Some(r) => {
-            out.push(1);
-            out.extend_from_slice(&r.to_le_bytes());
+            cur.write_u8(1)?;
+            cur.write_u32(r)?;
         }
-        None => out.push(0),
+        None => cur.write_u8(0)?,
     }
     match m.source_sha256 {
         Some(hash) => {
-            out.push(1);
-            out.extend_from_slice(&hash);
+            cur.write_u8(1)?;
+            cur.write_bytes(&hash)?;
         }
-        None => out.push(0),
+        None => cur.write_u8(0)?,
     }
-    out.extend_from_slice(&m.elf_sha256);
+    cur.write_bytes(&m.elf_sha256)?;
     match m.device {
         DeviceMatch::Sim { device_id } => {
-            out.push(1);
-            out.extend_from_slice(&device_id.to_le_bytes());
+            cur.write_u8(1)?;
+            cur.write_u32(device_id)?;
         }
         DeviceMatch::UsbHid {
             vendor_id,
             product_id,
             interface,
         } => {
-            out.push(2);
-            out.extend_from_slice(&vendor_id.to_le_bytes());
-            out.extend_from_slice(&product_id.to_le_bytes());
-            out.push(interface);
+            cur.write_u8(2)?;
+            cur.write_u16(vendor_id)?;
+            cur.write_u16(product_id)?;
+            cur.write_u8(interface)?;
         }
         DeviceMatch::Pci {
             vendor_id,
             device_id,
         } => {
-            out.push(3);
-            out.extend_from_slice(&vendor_id.to_le_bytes());
-            out.extend_from_slice(&device_id.to_le_bytes());
+            cur.write_u8(3)?;
+            cur.write_u16(vendor_id)?;
+            cur.write_u16(device_id)?;
         }
         DeviceMatch::UsbInterface {
             vendor_id,
             product_id,
             interface,
         } => {
-            out.push(4);
-            out.extend_from_slice(&vendor_id.to_le_bytes());
-            out.extend_from_slice(&product_id.to_le_bytes());
-            out.push(interface);
+            cur.write_u8(4)?;
+            cur.write_u16(vendor_id)?;
+            cur.write_u16(product_id)?;
+            cur.write_u8(interface)?;
         }
     }
-    out.extend_from_slice(&(m.dma_budget_bytes as u64).to_le_bytes());
+    cur.write_u64(m.dma_budget_bytes as u64)?;
     let cap_count = u8::try_from(m.capabilities.len()).map_err(|_| "too many capabilities")?;
-    out.push(cap_count);
+    cur.write_u8(cap_count)?;
     for cap in &m.capabilities {
         match *cap {
             DriverCapability::SimDevice {
@@ -2448,20 +2764,20 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 max_regs,
                 allow_write,
             } => {
-                out.push(GRANT_KIND_SIM);
-                out.extend_from_slice(&device_id.to_le_bytes());
-                out.extend_from_slice(&max_regs.to_le_bytes());
-                out.push(u8::from(allow_write));
+                cur.write_u8(GRANT_KIND_SIM)?;
+                cur.write_u32(device_id)?;
+                cur.write_u16(max_regs)?;
+                cur.write_u8(u8::from(allow_write))?;
             }
             DriverCapability::UsbHid {
                 vendor_id,
                 product_id,
                 interface,
             } => {
-                out.push(GRANT_KIND_USB_HID);
-                out.extend_from_slice(&vendor_id.to_le_bytes());
-                out.extend_from_slice(&product_id.to_le_bytes());
-                out.push(interface);
+                cur.write_u8(GRANT_KIND_USB_HID)?;
+                cur.write_u16(vendor_id)?;
+                cur.write_u16(product_id)?;
+                cur.write_u8(interface)?;
             }
             DriverCapability::PciDma {
                 bus,
@@ -2470,16 +2786,16 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 max_dma_bytes,
                 iommu_required,
             } => {
-                out.push(GRANT_KIND_PCI_DMA);
-                out.push(bus);
-                out.push(dev);
-                out.push(func);
-                out.extend_from_slice(&(max_dma_bytes as u64).to_le_bytes());
-                out.push(u8::from(iommu_required));
+                cur.write_u8(GRANT_KIND_PCI_DMA)?;
+                cur.write_u8(bus)?;
+                cur.write_u8(dev)?;
+                cur.write_u8(func)?;
+                cur.write_u64(max_dma_bytes as u64)?;
+                cur.write_u8(u8::from(iommu_required))?;
             }
             DriverCapability::IrqNotify { device_id } => {
-                out.push(GRANT_KIND_IRQ);
-                out.extend_from_slice(&device_id.to_le_bytes());
+                cur.write_u8(GRANT_KIND_IRQ)?;
+                cur.write_u32(device_id)?;
             }
             DriverCapability::UsbInterface {
                 vendor_id,
@@ -2488,12 +2804,12 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 allow_control,
                 allow_bulk,
             } => {
-                out.push(GRANT_KIND_USB_INTERFACE);
-                out.extend_from_slice(&vendor_id.to_le_bytes());
-                out.extend_from_slice(&product_id.to_le_bytes());
-                out.push(interface);
-                out.push(u8::from(allow_control));
-                out.push(u8::from(allow_bulk));
+                cur.write_u8(GRANT_KIND_USB_INTERFACE)?;
+                cur.write_u16(vendor_id)?;
+                cur.write_u16(product_id)?;
+                cur.write_u8(interface)?;
+                cur.write_u8(u8::from(allow_control))?;
+                cur.write_u8(u8::from(allow_bulk))?;
             }
             DriverCapability::PciMmio {
                 bus,
@@ -2503,26 +2819,26 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 max_bytes,
                 allow_write,
             } => {
-                out.push(GRANT_KIND_PCI_MMIO);
-                out.push(bus);
-                out.push(dev);
-                out.push(func);
-                out.push(bar_index);
-                out.extend_from_slice(&(max_bytes as u64).to_le_bytes());
-                out.push(u8::from(allow_write));
+                cur.write_u8(GRANT_KIND_PCI_MMIO)?;
+                cur.write_u8(bus)?;
+                cur.write_u8(dev)?;
+                cur.write_u8(func)?;
+                cur.write_u8(bar_index)?;
+                cur.write_u64(max_bytes as u64)?;
+                cur.write_u8(u8::from(allow_write))?;
             }
             DriverCapability::PciIrq { bus, dev, func } => {
-                out.push(GRANT_KIND_PCI_IRQ);
-                out.push(bus);
-                out.push(dev);
-                out.push(func);
+                cur.write_u8(GRANT_KIND_PCI_IRQ)?;
+                cur.write_u8(bus)?;
+                cur.write_u8(dev)?;
+                cur.write_u8(func)?;
             }
         }
     }
-    out.push(match m.launch_mode {
+    cur.write_u8(match m.launch_mode {
         DriverLaunchMode::OneShot => 0,
         DriverLaunchMode::Service => 1,
-    });
+    })?;
     Ok(())
 }
 

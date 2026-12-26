@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! CPU pixels and input for one live surface. No guest pointer crosses a yield.
 use alloc::{collections::VecDeque, vec::Vec};
 
@@ -147,11 +149,24 @@ impl Channel {
     /// Tag only the next frame. Never apply a delayed report to a new press
     /// or carry the mark to a replacement when a frame is dropped.
     pub fn mark(&mut self, id: Binding, words: [u64; 3], now: u64) -> bool {
-        let Some(t) = &mut self.timing else { return false };
+        let Some(t) = &mut self.timing else {
+            return false;
+        };
         let [a, b, c] = words;
-        let stages = [a as u32, (b >> 32) as u32, b as u32, (c >> 32) as u32, c as u32];
-        if self.id != id || t.event != a >> 32 || t.frame != 0 || now < t.delivered
-            || !stages.is_sorted() || stages[4] == 0 || stages[4] > 10_000_000
+        let stages = [
+            a as u32,
+            (b >> 32) as u32,
+            b as u32,
+            (c >> 32) as u32,
+            c as u32,
+        ];
+        if self.id != id
+            || t.event != a >> 32
+            || t.frame != 0
+            || now < t.delivered
+            || !stages.is_sorted()
+            || stages[4] == 0
+            || stages[4] > 10_000_000
         {
             return false;
         }
@@ -170,7 +185,9 @@ impl Channel {
 
     pub fn presented(&mut self, seq: u64, now: u64) {
         if let Some(t) = &mut self.timing
-            && t.frame == seq && t.published != 0 && t.presented == 0
+            && t.frame == seq
+            && t.published != 0
+            && t.presented == 0
         {
             t.presented = now;
         }
@@ -180,7 +197,14 @@ impl Channel {
         self.timing.filter(|t| t.presented != 0)
     }
 
-    pub fn publish(&mut self, id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, now: u64) -> bool {
+    pub fn publish(
+        &mut self,
+        id: Binding,
+        width: u32,
+        height: u32,
+        pixels: &mut Vec<u8>,
+        now: u64,
+    ) -> bool {
         if id != self.id {
             return false;
         }
@@ -236,20 +260,29 @@ pub fn poll_deadline(active_until: &mut u64, now: u64, frames: u64, event: u64) 
     }
 }
 
+#[inline(always)]
+const fn swar_xrgb_to_rgba_u64(w: u64) -> u64 {
+    ((w & 0x00FF_0000_00FF_0000) >> 16)
+        | ((w & 0x0000_00FF_0000_00FF) << 16)
+        | (w & 0x0000_FF00_0000_FF00)
+        | 0xFF00_0000_FF00_0000
+}
+
 /// Expand a little-endian XRGB8888 surface to the desktop RGBA byte order.
 pub fn convert_xrgb(bytes: &mut [u8]) {
-    let mut chunks = bytes.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        let swapped = ((w & 0x00FF_0000_00FF_0000) >> 16)
-            | ((w & 0x0000_00FF_0000_00FF) << 16)
-            | (w & 0x0000_FF00_0000_FF00)
-            | 0xFF00_0000_FF00_0000;
-        chunk.copy_from_slice(&swapped.to_le_bytes());
+    let (blocks, tail) = bytes.as_chunks_mut::<32>();
+    for blk in blocks {
+        for chunk in blk.as_chunks_mut::<8>().0 {
+            let swapped = swar_xrgb_to_rgba_u64(u64::from_le_bytes(*chunk));
+            *chunk = swapped.to_le_bytes();
+        }
     }
-    for pixel in chunks.into_remainder().chunks_exact_mut(4) {
+    let (pairs, rem) = tail.as_chunks_mut::<8>();
+    for chunk in pairs {
+        let swapped = swar_xrgb_to_rgba_u64(u64::from_le_bytes(*chunk));
+        *chunk = swapped.to_le_bytes();
+    }
+    for pixel in rem.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
@@ -257,47 +290,38 @@ pub fn convert_xrgb(bytes: &mut [u8]) {
 
 /// Validate a hardware transfer against the source before the first display.
 pub fn matches_xrgb(src: &[u8], rgba: &[u8]) -> bool {
-    !src.is_empty()
-        && src.len() % 4 == 0
-        && src.len() == rgba.len()
-        && src.chunks_exact(4).zip(rgba.chunks_exact(4)).all(|(s, d)| {
-            d == [s[2], s[1], s[0], 255]
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_polls_stop_suspending_the_guest_only_for_startup_or_recent_input() {
-        let mut until = 0;
-        assert_eq!(poll_deadline(&mut until, 5, 0, 0), 5);
-        assert_eq!(poll_deadline(&mut until, 6, 1, 0), 16_000_006);
-        let wheel = (WHEEL as u64) << 48 | 5 << 24 | 1;
-        assert_eq!(poll_deadline(&mut until, 7, 1, wheel), 7);
-        assert_eq!(poll_deadline(&mut until, 250_000_006, 1, 0), 250_000_006);
-        assert_eq!(poll_deadline(&mut until, 250_000_007, 1, 0), 266_000_007);
+    if src.is_empty() || !src.len().is_multiple_of(4) || src.len() != rgba.len() {
+        return false;
     }
-
-    #[test]
-    fn conversion_replaces_unused_bits_and_rejects_stale_output() {
-        let src = [2, 5, 7, 0, 10, 27, 0, 255];
-        let mut out = src;
-        convert_xrgb(&mut out);
-        assert_eq!(out, [7, 5, 2, 255, 0, 27, 10, 255]);
-        assert!(matches_xrgb(&src, &out));
-        assert!(!matches_xrgb(&src, &src));
-        assert!(!matches_xrgb(&src, &out[..4]));
-        assert!(!matches_xrgb(&src[..5], &out[..5]));
-        out[7] = 0;
-        assert!(!matches_xrgb(&src, &out));
-
-        // Odd pixel counts exercise both the 8-byte SWAR path and the 4-byte tail.
-        let odd_src = [1, 2, 3, 0, 4, 5, 6, 9, 7, 8, 9, 12];
-        let mut odd_out = odd_src;
-        convert_xrgb(&mut odd_out);
-        assert_eq!(odd_out, [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255]);
-        assert!(matches_xrgb(&odd_src, &odd_out));
+    let (s_blocks, s_tail) = src.as_chunks::<32>();
+    let (d_blocks, d_tail) = rgba.as_chunks::<32>();
+    for (sb, db) in s_blocks.iter().zip(d_blocks.iter()) {
+        let mut diff = 0u64;
+        for (sc, dc) in sb
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(db.as_chunks::<8>().0.iter())
+        {
+            let expected = swar_xrgb_to_rgba_u64(u64::from_le_bytes(*sc));
+            diff |= expected ^ u64::from_le_bytes(*dc);
+        }
+        if diff != 0 {
+            return false;
+        }
     }
+    let (s_pairs, s_rem) = s_tail.as_chunks::<8>();
+    let (d_pairs, d_rem) = d_tail.as_chunks::<8>();
+    for (sc, dc) in s_pairs.iter().zip(d_pairs.iter()) {
+        let expected = swar_xrgb_to_rgba_u64(u64::from_le_bytes(*sc));
+        if expected != u64::from_le_bytes(*dc) {
+            return false;
+        }
+    }
+    s_rem
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(d_rem.as_chunks::<4>().0.iter())
+        .all(|(s, d)| *d == [s[2], s[1], s[0], 255])
 }

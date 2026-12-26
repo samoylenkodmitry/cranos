@@ -250,7 +250,21 @@ pub struct Clock {
     pub hz: u64,
 }
 
+/// One reading of the TSC with its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    pub tsc: u64,
+    pub ns: u64,
+}
+
 impl Clock {
+    /// Reads the TSC once. A guest that goes on from a copy compares a clock of each kind, so both must begin at
+    /// the same moment.
+    pub fn moment(&self, read_tsc: impl FnOnce() -> u64) -> Moment {
+        let tsc = read_tsc();
+        Moment { tsc, ns: self.now(tsc) }
+    }
+
     #[inline]
     pub fn now(&self, tsc: u64) -> u64 {
         let cycles = tsc.saturating_sub(self.tsc) as u128;

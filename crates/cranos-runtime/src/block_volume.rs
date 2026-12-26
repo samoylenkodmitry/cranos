@@ -434,29 +434,67 @@ fn le64(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+const CRC32_SLICE8: [[u32; 256]; 8] = make_crc32_tables();
+
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0xEDB8_8320u32 & mask);
+            bit += 1;
         }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1usize;
+    while k < 8 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[k - 1][idx];
+            tables[k][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+/// Incrementally updates a finalized IEEE 802.3 CRC32 checksum across `data` using
+/// pure-safe Slicing-by-8 lookup tables (`0` allocations).
+pub fn crc32_ieee_update(prev_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !prev_crc;
+    let t = &CRC32_SLICE8;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][chunk[4] as usize]
+            ^ t[2][chunk[5] as usize]
+            ^ t[1][chunk[6] as usize]
+            ^ t[0][chunk[7] as usize];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ t[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
 
+/// Computes the IEEE 802.3 CRC32 checksum of `data` using pure-safe Slicing-by-8 tables.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_ieee_update(0, data)
+}
+
 fn header_crc32(sector: &[u8], header_size: usize) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for (idx, &byte) in sector[..header_size].iter().enumerate() {
-        let b = if (16..20).contains(&idx) { 0 } else { byte };
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
+    let crc = crc32_ieee_update(0, &sector[..16]);
+    let crc = crc32_ieee_update(crc, &[0u8; 4]);
+    crc32_ieee_update(crc, &sector[20..header_size])
 }
 
 /// Checks for a strict UEFI protective MBR at LBA 0: exactly one non-empty
@@ -805,467 +843,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LINUX_FS_GUID: [u8; 16] = [
-        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47,
-        0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
-    ];
-
-    fn build_gpt_fixture(
-        sector_size: usize,
-        total_sectors: u64,
-        parts: &[([u8; 16], u64, u64)],
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let num_entries = 128usize;
-        let entry_size = 128usize;
-        let table_bytes = num_entries * entry_size;
-        let table_sectors = table_bytes.div_ceil(sector_size) as u64;
-        let first_usable = 2 + table_sectors;
-        let last_usable = total_sectors - 1 - table_sectors - 1;
-        let disk_guid = [0x42u8; 16];
-
-        let mut mbr = vec![0u8; sector_size];
-        mbr[446 + 4] = 0xEE;
-        mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
-        let mbr_secs = (total_sectors - 1).min(u32::MAX as u64) as u32;
-        mbr[446 + 12..446 + 16].copy_from_slice(&mbr_secs.to_le_bytes());
-        mbr[510] = 0x55;
-        mbr[511] = 0xAA;
-
-        let mut entries = vec![0u8; table_bytes];
-        for (i, &(type_guid, first_lba, last_lba)) in parts.iter().enumerate() {
-            let off = i * entry_size;
-            entries[off..off + 16].copy_from_slice(&type_guid);
-            entries[off + 16..off + 32].copy_from_slice(&[(i + 1) as u8; 16]);
-            entries[off + 32..off + 40].copy_from_slice(&first_lba.to_le_bytes());
-            entries[off + 40..off + 48].copy_from_slice(&last_lba.to_le_bytes());
-        }
-        let entries_crc = crc32_ieee(&entries);
-
-        let make_hdr = |my_lba: u64, alt_lba: u64, ent_lba: u64| -> Vec<u8> {
-            let mut h = vec![0u8; sector_size];
-            h[0..8].copy_from_slice(b"EFI PART");
-            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-            h[12..16].copy_from_slice(&92u32.to_le_bytes());
-            h[24..32].copy_from_slice(&my_lba.to_le_bytes());
-            h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
-            h[40..48].copy_from_slice(&first_usable.to_le_bytes());
-            h[48..56].copy_from_slice(&last_usable.to_le_bytes());
-            h[56..72].copy_from_slice(&disk_guid);
-            h[72..80].copy_from_slice(&ent_lba.to_le_bytes());
-            h[80..84].copy_from_slice(&(num_entries as u32).to_le_bytes());
-            h[84..88].copy_from_slice(&(entry_size as u32).to_le_bytes());
-            h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-            let crc = header_crc32(&h, 92);
-            h[16..20].copy_from_slice(&crc.to_le_bytes());
-            h
-        };
-
-        let pri_hdr = make_hdr(1, total_sectors - 1, 2);
-        let bak_hdr = make_hdr(total_sectors - 1, 1, total_sectors - 1 - table_sectors);
-        (mbr, pri_hdr, entries.clone(), bak_hdr, entries)
-    }
-
-    #[test]
-    fn only_a_provisioned_disk_matches() {
-        let id = Id::parse("00112233445566778899aabbccddeeff").unwrap();
-        let header = id.header(64 * MIB);
-        assert_eq!(capacity(id, &header, 64 * MIB + 4096), Some(64 * MIB));
-        assert_eq!(capacity(id, &header, 1_000_000_000_000), Some(64 * MIB));
-        assert_eq!(capacity(id, &header, 64 * MIB), None);
-        assert_eq!(capacity(id, &header, 512), None);
-        for len in [0, 63 * MIB, 64 * MIB + 512, 65537 * MIB, u64::MAX] {
-            assert_eq!(capacity(id, &id.header(len), u64::MAX), None);
-        }
-        let mut other = header;
-        other[12] ^= 1;
-        assert_eq!(capacity(id, &other, 128 * MIB), None);
-        other = header;
-        other[32] = 1;
-        assert_eq!(capacity(id, &other, 128 * MIB), None);
-        assert_ne!(id.header(MIB), id.header(2 * MIB));
-        assert_eq!(id.header(64 * MIB)[8..11], [0, 17, 34]);
-        assert!(Id::parse("00000000000000000000000000000000").is_none());
-        assert!(Id::parse("00112233445566778899aabbccddeezz").is_none());
-    }
-
-    #[test]
-    fn first_last_unaligned_and_wrapped_requests() {
-        assert_eq!(translate(MIB, 0, 512), Some(4096));
-        assert_eq!(translate(MIB, MIB - 512, 512), Some(MIB + 3584));
-        assert_eq!(translate(MIB, MIB, 512), None);
-        assert_eq!(translate(MIB, 3, 512), None);
-        assert_eq!(translate(MIB, 0, 42), None);
-        assert_eq!(translate(u64::MAX, u64::MAX - 511, 512), None);
-    }
-
-    #[test]
-    fn gpt_accepts_aligned_cranvol_partitions_on_512_and_4096_sector_disks() {
-        for ss in [512usize, 4096usize] {
-            let spm = (MIB / ss as u64) as u64; // sectors per MiB
-            let total_sectors = 256 * spm;
-            let p1_start = 1 * spm;
-            let p1_end = p1_start + 16 * spm - 1; // Linux neighbor
-            let p2_start = 20 * spm;
-            let p2_end = p2_start + 65 * spm - 1; // CranOS vol A
-            let p3_start = 90 * spm;
-            let p3_end = p3_start + 65 * spm - 1; // CranOS vol B
-            let (mbr, pri_h, pri_e, bak_h, bak_e) = build_gpt_fixture(
-                ss,
-                total_sectors,
-                &[
-                    (LINUX_FS_GUID, p1_start, p1_end),
-                    (GPT_VOLUME_TYPE_GUID, p2_start, p2_end),
-                    (GPT_VOLUME_TYPE_GUID, p3_start, p3_end),
-                ],
-            );
-            assert!(has_protective_mbr(&mbr, total_sectors));
-            // Hybrid MBR (extra 0x83 entry) and truncated 0xEE entry (size 1) must be rejected.
-            let mut hybrid_mbr = mbr.clone();
-            hybrid_mbr[446 + 16 + 4] = 0x83;
-            hybrid_mbr[446 + 16 + 8..446 + 16 + 12].copy_from_slice(&2048u32.to_le_bytes());
-            hybrid_mbr[446 + 16 + 12..446 + 16 + 16].copy_from_slice(&4096u32.to_le_bytes());
-            assert!(!has_protective_mbr(&hybrid_mbr, total_sectors));
-            let mut short_mbr = mbr.clone();
-            short_mbr[446 + 12..446 + 16].copy_from_slice(&1u32.to_le_bytes());
-            assert!(!has_protective_mbr(&short_mbr, total_sectors));
-            let ph = parse_gpt_header(&pri_h, 1, total_sectors - 1, ss, total_sectors).unwrap();
-            let bh = parse_gpt_header(&bak_h, total_sectors - 1, 1, ss, total_sectors).unwrap();
-            let vols = verify_gpt_volume_partitions(&ph, &bh, &pri_e, &bak_e, ss, total_sectors)
-                .unwrap();
-            assert_eq!(
-                vols,
-                vec![
-                    GptPartition {
-                        part_num: 2,
-                        byte_start: p2_start * ss as u64,
-                        byte_len: 65 * MIB,
-                    },
-                    GptPartition {
-                        part_num: 3,
-                        byte_start: p3_start * ss as u64,
-                        byte_len: 65 * MIB,
-                    },
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn gpt_rejects_backup_mismatch_bad_crc_overlap_table_collision_and_unaligned_volume() {
-        let ss = 512usize;
-        let spm = (MIB / ss as u64) as u64;
-        let total_sectors = 256 * spm;
-        let p1 = (LINUX_FS_GUID, 1 * spm, 16 * spm - 1);
-        let p2 = (GPT_VOLUME_TYPE_GUID, 20 * spm, 85 * spm - 1);
-        let (_, pri_h, pri_e, bak_h, bak_e) =
-            build_gpt_fixture(ss, total_sectors, &[p1, p2]);
-        let ph = parse_gpt_header(&pri_h, 1, total_sectors - 1, ss, total_sectors).unwrap();
-        let bh = parse_gpt_header(&bak_h, total_sectors - 1, 1, ss, total_sectors).unwrap();
-
-        // Corrupt primary header CRC.
-        let mut bad_h = pri_h.clone();
-        bad_h[56] ^= 1;
-        assert!(parse_gpt_header(&bad_h, 1, total_sectors - 1, ss, total_sectors).is_none());
-
-        // Primary vs backup table byte disagreement.
-        let mut bad_bak_e = bak_e.clone();
-        bad_bak_e[128 * 3] ^= 1;
-        assert!(
-            verify_gpt_volume_partitions(&ph, &bh, &pri_e, &bad_bak_e, ss, total_sectors).is_none()
-        );
-
-        // Primary vs backup header disagreement (different disk_guid with valid CRCs).
-        let mut diff_bh = bh;
-        diff_bh.disk_guid[0] ^= 1;
-        assert!(
-            verify_gpt_volume_partitions(&ph, &diff_bh, &pri_e, &bak_e, ss, total_sectors)
-                .is_none()
-        );
-
-        // Overlapping partitions (even involving a non-CranOS neighbor) invalidate the whole table.
-        let (_, ov_ph, ov_pe, ov_bh, ov_be) = build_gpt_fixture(
-            ss,
-            total_sectors,
-            &[
-                (LINUX_FS_GUID, 1 * spm, 25 * spm),
-                (GPT_VOLUME_TYPE_GUID, 20 * spm, 85 * spm - 1),
-            ],
-        );
-        let oph = parse_gpt_header(&ov_ph, 1, total_sectors - 1, ss, total_sectors).unwrap();
-        let obh = parse_gpt_header(&ov_bh, total_sectors - 1, 1, ss, total_sectors).unwrap();
-        assert!(
-            verify_gpt_volume_partitions(&oph, &obh, &ov_pe, &ov_be, ss, total_sectors).is_none()
-        );
-
-        // Partition overlapping primary GPT table (< first_usable_lba) is rejected.
-        let (_, tbl_ph, tbl_pe, tbl_bh, tbl_be) = build_gpt_fixture(
-            ss,
-            total_sectors,
-            &[(GPT_VOLUME_TYPE_GUID, 10, 65 * spm)],
-        );
-        let tph = parse_gpt_header(&tbl_ph, 1, total_sectors - 1, ss, total_sectors).unwrap();
-        let tbh = parse_gpt_header(&tbl_bh, total_sectors - 1, 1, ss, total_sectors).unwrap();
-        assert!(
-            verify_gpt_volume_partitions(&tph, &tbh, &tbl_pe, &tbl_be, ss, total_sectors).is_none()
-        );
-
-        // Unaligned 512-byte start (not 4096-byte aligned) is excluded from writable volumes.
-        let (_, ua_ph, ua_pe, ua_bh, ua_be) = build_gpt_fixture(
-            ss,
-            total_sectors,
-            &[(GPT_VOLUME_TYPE_GUID, 20 * spm + 1, 86 * spm)],
-        );
-        let uph = parse_gpt_header(&ua_ph, 1, total_sectors - 1, ss, total_sectors).unwrap();
-        let ubh = parse_gpt_header(&ua_bh, total_sectors - 1, 1, ss, total_sectors).unwrap();
-        assert!(
-            verify_gpt_volume_partitions(&uph, &ubh, &ua_pe, &ua_be, ss, total_sectors)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn reservations_allow_two_partitions_on_one_disk_and_release_after_drop() {
-        let mut res = Reservations::new();
-        let part_a = VolumeRange::new(0, 20 * MIB, 65 * MIB, 64 * MIB, 512).unwrap();
-        let part_b = VolumeRange::new(0, 90 * MIB, 65 * MIB, 64 * MIB, 512).unwrap();
-        let overlap = VolumeRange::new(0, 80 * MIB, 65 * MIB, 64 * MIB, 512).unwrap();
-
-        // Translations strictly protect the 4096-byte header page and end boundary.
-        assert_eq!(part_a.translate(0, 512), Some(20 * MIB + 4096));
-        assert_eq!(
-            part_a.translate(64 * MIB - 512, 512),
-            Some(20 * MIB + 4096 + 64 * MIB - 512)
-        );
-        assert_eq!(part_a.translate(64 * MIB, 512), None);
-        assert_eq!(part_a.translate(1, 512), None);
-
-        // Two distinct partitions on disk 0 open concurrently.
-        assert!(res.acquire(part_a).is_ok());
-        assert!(res.acquire(part_b).is_ok());
-        // Duplicate and overlapping opens fail closed without corrupting state.
-        assert!(res.acquire(part_a).is_err());
-        assert!(res.acquire(overlap).is_err());
-        // Release frees only the released span; re-acquiring succeeds.
-        res.release(part_a);
-        assert!(res.acquire(part_b).is_err());
-        assert!(res.acquire(part_a).is_ok());
-    }
-
-    #[test]
-    fn discover_unique_volume_checks_duplicates_across_raw_and_gpt_and_isolates_writers() {
-        let ss = 512usize;
-        let spm = MIB / ss as u64;
-        // Build a compact virtual multi-disk shim backed by sparse sector maps so we don't allocate 256 MiB.
-        let total_sectors = 256 * spm;
-        let p_neighbor = (LINUX_FS_GUID, 1 * spm, 16 * spm - 1);
-        let p_a = (GPT_VOLUME_TYPE_GUID, 20 * spm, 85 * spm - 1);
-        let p_b = (GPT_VOLUME_TYPE_GUID, 90 * spm, 155 * spm - 1);
-        let (mbr, pri_h, pri_e, bak_h, bak_e) =
-            build_gpt_fixture(ss, total_sectors, &[p_neighbor, p_a, p_b]);
-        let id_a = Id::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let id_b = Id::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
-        let id_c = Id::parse("cccccccccccccccccccccccccccccccc").unwrap();
-        let hdr_a = id_a.header(64 * MIB);
-        let hdr_b = id_b.header(64 * MIB);
-        let hdr_c = id_c.header(64 * MIB);
-        let bak_ent_off = (total_sectors - 1 - (pri_e.len() / ss) as u64) * ss as u64;
-        let bak_hdr_off = (total_sectors - 1) * ss as u64;
-
-        let read_gpt_disk = |off: u64, dst: &mut [u8], hdr_p2: &[u8; HEADER], hdr_p3: &[u8; HEADER]| {
-            dst.fill(0);
-            let chunks: &[(u64, &[u8])] = &[
-                (0, &mbr),
-                (ss as u64, &pri_h),
-                ((2 * ss) as u64, &pri_e),
-                (p_a.1 * ss as u64, hdr_p2),
-                (p_b.1 * ss as u64, hdr_p3),
-                (bak_ent_off, &bak_e),
-                (bak_hdr_off, &bak_h),
-            ];
-            let end = off + dst.len() as u64;
-            for &(c_off, c_bytes) in chunks {
-                let c_end = c_off + c_bytes.len() as u64;
-                let ov_s = off.max(c_off);
-                let ov_e = end.min(c_end);
-                if ov_s < ov_e {
-                    let src_s = (ov_s - c_off) as usize;
-                    let dst_s = (ov_s - off) as usize;
-                    let n = (ov_e - ov_s) as usize;
-                    dst[dst_s..dst_s + n].copy_from_slice(&c_bytes[src_s..src_s + n]);
-                }
-            }
-            Ok(())
-        };
-
-        // 1. Disk 0 has two GPT volumes (A and B); Disk 1 has raw volume C. All three discover uniquely.
-        let disks = [(ss, total_sectors), (ss, 65 * spm)];
-        let reader = |disk: usize, off: u64, dst: &mut [u8]| -> Result<(), &'static str> {
-            match disk {
-                0 => read_gpt_disk(off, dst, &hdr_a, &hdr_b),
-                1 => {
-                    dst.fill(0);
-                    if off == 0 && dst.len() == HEADER {
-                        dst.copy_from_slice(&hdr_c);
-                    }
-                    Ok(())
-                }
-                _ => Err("bad disk"),
-            }
-        };
-        let ra = discover_unique_volume(id_a, &disks, reader).unwrap();
-        let rb = discover_unique_volume(id_b, &disks, reader).unwrap();
-        let rc = discover_unique_volume(id_c, &disks, reader).unwrap();
-        assert_eq!(ra, VolumeRange { disk: 0, base_byte: 20 * MIB, len: 64 * MIB });
-        assert_eq!(rb, VolumeRange { disk: 0, base_byte: 90 * MIB, len: 64 * MIB });
-        assert_eq!(rc, VolumeRange { disk: 1, base_byte: 0, len: 64 * MIB });
-
-        // Both GPT partitions on disk 0 reserve concurrently without conflict.
-        let mut res = Reservations::new();
-        assert!(res.acquire(ra).is_ok());
-        assert!(res.acquire(rb).is_ok());
-        assert!(res.acquire(rc).is_ok());
-        res.release(ra);
-        res.release(rb);
-        res.release(rc);
-
-        // 2. Duplicate ID across GPT (disk 0) and raw namespace (disk 1) fails closed.
-        let dup_raw_gpt = |disk: usize, off: u64, dst: &mut [u8]| -> Result<(), &'static str> {
-            match disk {
-                0 => read_gpt_disk(off, dst, &hdr_a, &hdr_b),
-                1 => {
-                    dst.fill(0);
-                    if off == 0 && dst.len() == HEADER {
-                        dst.copy_from_slice(&hdr_a);
-                    }
-                    Ok(())
-                }
-                _ => Err("bad disk"),
-            }
-        };
-        assert_eq!(
-            discover_unique_volume(id_a, &disks, dup_raw_gpt),
-            Err("duplicate Linux home volume")
-        );
-
-        // 3. Duplicate ID across two GPT partitions on the same disk fails closed.
-        let dup_two_gpt = |disk: usize, off: u64, dst: &mut [u8]| -> Result<(), &'static str> {
-            match disk {
-                0 => read_gpt_disk(off, dst, &hdr_a, &hdr_a),
-                _ => {
-                    dst.fill(0);
-                    Ok(())
-                }
-            }
-        };
-        assert_eq!(
-            discover_unique_volume(id_a, &disks, dup_two_gpt),
-            Err("duplicate Linux home volume")
-        );
-
-        // 4. I/O error reading a verified GPT_VOLUME_TYPE_GUID partition OR a GPT header/table fails closed.
-        let io_err_gpt = |disk: usize, off: u64, dst: &mut [u8]| -> Result<(), &'static str> {
-            if disk == 0 && off == p_b.1 * ss as u64 {
-                return Err("nvme read failed");
-            }
-            reader(disk, off, dst)
-        };
-        assert_eq!(
-            discover_unique_volume(id_a, &disks, io_err_gpt),
-            Err("nvme read failed")
-        );
-
-        // Raw disk 0 has id_a and GPT disk 1 clones id_a; LBA 1 read failure on disk 1 must NOT silently grant disk 0.
-        let disks_raw_then_gpt = [(ss, 65 * spm), (ss, total_sectors)];
-        let io_err_lba1 = |disk: usize, off: u64, dst: &mut [u8]| -> Result<(), &'static str> {
-            match disk {
-                0 => {
-                    dst.fill(0);
-                    if off == 0 && dst.len() == HEADER {
-                        dst.copy_from_slice(&hdr_a);
-                    }
-                    Ok(())
-                }
-                1 => {
-                    if off == ss as u64 {
-                        return Err("lba1 read error");
-                    }
-                    read_gpt_disk(off, dst, &hdr_a, &hdr_b)
-                }
-                _ => Err("bad disk"),
-            }
-        };
-        assert_eq!(
-            discover_unique_volume(id_a, &disks_raw_then_gpt, io_err_lba1),
-            Err("lba1 read error")
-        );
-    }
-
-    #[test]
-    fn extent_map_validates_coverage_translates_across_extents_and_blocks_overlap() {
-        let id = Id::parse("abcdef1234567890abcdef1234567890").unwrap();
-        let cap = 64 * MIB;
-        let file_size = HEADER as u64 + cap;
-        let hdr = id.header(cap);
-
-        // Split across two non-adjacent physical extents (first covers HEADER + 32 MiB, second 32 MiB).
-        let ext1 = PhysicalExtent {
-            log_start: 0,
-            phys_start: 100 * MIB,
-            len: HEADER as u64 + 32 * MIB,
-        };
-        let ext2 = PhysicalExtent {
-            log_start: HEADER as u64 + 32 * MIB,
-            phys_start: 300 * MIB,
-            len: 32 * MIB,
-        };
-        let (parsed_id, map) = ExtentMap::new(0, &hdr, file_size, 512, &[ext1, ext2]).unwrap();
-        assert_eq!(parsed_id, id);
-        assert_eq!(map.len, cap);
-
-        // Read straddling the extent boundary at guest offset 32 MiB - 2048 for 4096 bytes.
-        let slices = map.translate_slices(32 * MIB - 2048, 4096).unwrap();
-        assert_eq!(
-            slices,
-            vec![
-                (100 * MIB + HEADER as u64 + 32 * MIB - 2048, 2048),
-                (300 * MIB, 2048),
-            ]
-        );
-        // Out-of-bounds or unaligned requests fail closed.
-        assert!(map.translate_slices(cap, 512).is_none());
-        assert!(map.translate_slices(3, 512).is_none());
-        assert!(map.translate_slices(0, 100).is_none());
-
-        // Sparse hole between ext1 and ext2 must be rejected.
-        let hole_ext2 = PhysicalExtent {
-            log_start: ext2.log_start + 4096,
-            phys_start: ext2.phys_start,
-            len: ext2.len - 4096,
-        };
-        assert!(ExtentMap::new(0, &hdr, file_size, 512, &[ext1, hole_ext2]).is_none());
-
-        // Physically overlapping extents must be rejected.
-        let overlap_ext2 = PhysicalExtent {
-            log_start: ext2.log_start,
-            phys_start: 100 * MIB + 16 * MIB,
-            len: ext2.len,
-        };
-        assert!(ExtentMap::new(0, &hdr, file_size, 512, &[ext1, overlap_ext2]).is_none());
-
-        // Reservations prevent concurrent open of the same extent map or an overlapping range.
-        let mut res = Reservations::new();
-        let backing = VolumeBacking::Extents(map.clone());
-        res.acquire_backing(backing.clone()).unwrap();
-        assert!(res.acquire_backing(backing.clone()).is_err());
-        let overlapping_range = VolumeRange::new(0, 100 * MIB, 128 * MIB, 64 * MIB, 512).unwrap();
-        assert!(res.acquire(overlapping_range).is_err());
-        let disjoint_range = VolumeRange::new(0, 500 * MIB, 128 * MIB, 64 * MIB, 512).unwrap();
-        res.acquire(disjoint_range).unwrap();
-        res.release_backing(&backing);
-        res.acquire_backing(backing).unwrap();
-    }
-}
+#[path = "tests/block_volume_tests.rs"]
+mod tests;

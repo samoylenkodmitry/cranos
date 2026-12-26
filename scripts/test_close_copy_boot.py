@@ -18,6 +18,7 @@ copy stays until the second program needs the memory. Then the desktop names the
 The host needs KVM with nested AMD SVM, the libX11 headers and the two guest kernels.
 """
 import argparse
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
@@ -269,11 +270,18 @@ def first_boot(session, limit, store):
     session.ask_restart()
     session.desktop.press(tag="restart:confirm")
     wait_for("copy after the click", lambda: session.desktop.get("/reboot")["active"] and session.saving(), 5)
-    time.sleep(1)
-    pause = session.longest_ms()
-    print(f"  the restart waits for the copy, longest pause {pause:.1f} ms", flush=True)
+    # A fast disk ends the copy in less than a second. So look until CranOS is gone.
+    pauses, end = [], time.monotonic() + 60
+    while time.monotonic() < end:
+        try:
+            pauses.append(session.longest_ms())
+        except (OSError, HTTPException):
+            break
+        time.sleep(0.05)
+    wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 5)
+    pause = max(pauses)
+    print(f"  the restart waits for the copy, longest pause {pause:.1f} ms in {len(pauses)} looks", flush=True)
     assert pause < limit, f"the desktop stood still for {pause:.0f} ms"
-    wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 60)
     print(f"  a restart with {left} MiB on the disk", flush=True)
     return report
 
@@ -341,7 +349,7 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
-    parser.add_argument("--memory", type=int, default=1536, help="MiB that the program uses")
+    parser.add_argument("--memory", type=int, default=1280, help="MiB that the program uses")
     # A new copy can be larger than the place of the old one. Three copies fit, so none leaves the disk.
     parser.add_argument("--store", type=int, default=6144, help="MiB for the memory of closed programs on the disk")
     # A quiet computer stays below 40 ms. Other work on it adds up to 100 ms, also without a close.

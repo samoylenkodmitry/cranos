@@ -23,7 +23,6 @@ pub struct LoadedElfPlan {
     pub code_segs: Vec<(usize, usize, usize, usize)>, // (file_off, file_sz, dst_off, mem_sz)
     pub data_segs: Vec<(usize, usize, usize, usize)>,
     pub total_code_bytes: usize,
-    pub total_data_bytes: usize,
 }
 
 /// Parses and validates an ELF64 `x86_64` image without touching Ring-3 backing memory.
@@ -33,7 +32,6 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
     let mut code_segs = Vec::new();
     let mut data_segs = Vec::new();
     let mut total_code_bytes = 0usize;
-    let mut total_data_bytes = 0usize;
     let mut entry_va: Option<u64> = None;
     let pie_code_base = SANDBOX_CODE_ENTRY_VA;
     let code_limit = SANDBOX_EXIT_STUB_VA + (SANDBOX_CODE_SIZE as u64);
@@ -81,7 +79,6 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
             }
             let dst_off = (mapped_va - SANDBOX_DATA_VA) as usize;
             data_segs.push((p_offset, p_filesz, dst_off, p_memsz));
-            total_data_bytes = total_data_bytes.saturating_add(p_memsz);
         }
     }
 
@@ -96,7 +93,6 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
         code_segs,
         data_segs,
         total_code_bytes,
-        total_data_bytes,
     })
 }
 

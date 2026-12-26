@@ -33,6 +33,8 @@ pub(super) struct VenusDevice {
     shm_sel: u32,
     config: VirtioGpuConfig,
     pending: Vec<PendingResponse>,
+    req_scratch: Vec<u8>,
+    reply_scratch: Vec<u8>,
     local_only: bool,
 }
 
@@ -45,6 +47,8 @@ impl VenusDevice {
             shm_sel: 0,
             config: VirtioGpuConfig::for_venus_client(local_only, cfg!(feature = "venus-output")),
             pending: Vec::new(),
+            req_scratch: Vec::new(),
+            reply_scratch: Vec::new(),
             local_only,
         }
     }
@@ -104,8 +108,8 @@ impl VenusDevice {
             let Some(head) = (unsafe { self.dev.queues[0].pop_avail(mem) }) else {
                 break;
             };
-            let Some((req_bytes, resp_descs, resp_cap)) =
-                (unsafe { read_venus_chain(&self.dev.queues[0], head, mem) })
+            let Some((resp_descs, resp_cap)) =
+                (unsafe { read_venus_chain(&self.dev.queues[0], head, mem, &mut self.req_scratch) })
             else {
                 crate::kprintln!("[venus-gpu] rejected descriptor chain head={head}");
                 if unsafe { self.dev.queues[0].push_used(mem, head, 0) } {
@@ -113,7 +117,7 @@ impl VenusDevice {
                 }
                 continue;
             };
-            match submit(self.grant, head, &req_bytes, resp_cap) {
+            match submit(self.grant, head, &self.req_scratch, resp_cap) {
                 Ok(()) => {
                     self.pending.push(PendingResponse {
                         head,
@@ -123,7 +127,7 @@ impl VenusDevice {
                 Err(err) => {
                     crate::kprintln!(
                         "[venus-gpu] submit_guest_cmd err (req={} resp_cap={}): {err}",
-                        req_bytes.len(),
+                        self.req_scratch.len(),
                         resp_cap
                     );
                     if unsafe { self.dev.queues[0].push_used(mem, head, 0) } {
@@ -154,15 +158,18 @@ impl VenusDevice {
                 let Some(bridge) = local_bridge.as_deref_mut() else {
                     break;
                 };
-                bridge.pop_guest_completion(self.grant)
+                bridge.pop_guest_completion_vec(self.grant, &mut self.reply_scratch)
             } else {
-                crate::gpu_bridge::pop_guest_completion(self.grant)
+                crate::gpu_bridge::pop_guest_completion_into_vec(
+                    self.grant,
+                    &mut self.reply_scratch,
+                )
             };
-            let Some(done) = done else {
+            let Some((token, npt_action)) = done else {
                 break;
             };
             let mut npt_ok = true;
-            if let Some(action) = done.npt_action {
+            if let Some(action) = npt_action {
                 match action {
                     GuestNptAction::Map(spans) => {
                         let diff = NptDiff {
@@ -199,26 +206,21 @@ impl VenusDevice {
                     }
                 }
             }
-            if done.token == u16::MAX {
+            if token == u16::MAX {
                 // Control-plane forced unmap after worker crash (no guest descriptor to complete).
                 progressed = true;
                 continue;
             }
-            let Some(pos) = self.pending.iter().position(|p| p.head == done.token) else {
+            let Some(pos) = self.pending.iter().position(|p| p.head == token) else {
                 continue;
             };
             let pending = self.pending.remove(pos);
-            let reply_bytes = if npt_ok {
-                done.reply
-            } else {
+            if !npt_ok && self.reply_scratch.len() >= 4 {
                 // Replace response opcode with VIRTIO_GPU_RESP_ERR_UNSPEC if NPT map failed.
-                let mut err_reply = done.reply;
-                if err_reply.len() >= 4 {
-                    err_reply[0..4]
-                        .copy_from_slice(&cranos_runtime::venus_bridge::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
-                }
-                err_reply
-            };
+                self.reply_scratch[0..4].copy_from_slice(
+                    &cranos_runtime::venus_bridge::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes(),
+                );
+            }
             for &(addr, len) in &pending.descs {
                 let _ = npt.ensure_ram_range_writable_with(
                     addr,
@@ -236,7 +238,7 @@ impl VenusDevice {
                     &mut flush_tlb,
                 );
             }
-            let written = unsafe { write_reply_descs(&pending.descs, &reply_bytes, mem) };
+            let written = unsafe { write_reply_descs(&pending.descs, &self.reply_scratch, mem) };
             if unsafe { self.dev.queues[0].push_used(mem, pending.head, written) } {
                 self.dev.irq_status |= 1;
                 progressed = true;
@@ -250,9 +252,10 @@ unsafe fn read_venus_chain(
     q: &SplitQueue,
     head: u16,
     mem: &GuestMemTable,
-) -> Option<(Vec<u8>, Vec<(u64, usize)>, usize)> {
+    req: &mut Vec<u8>,
+) -> Option<(Vec<(u64, usize)>, usize)> {
     let layout = mem.layout();
-    let mut req = Vec::new();
+    req.clear();
     let mut resp_descs = Vec::new();
     let mut resp_cap = 0usize;
     let mut seen_write = false;
@@ -287,7 +290,7 @@ unsafe fn read_venus_chain(
     if req.len() < CTRL_HDR_BYTES || resp_cap < CTRL_HDR_BYTES {
         return None;
     }
-    Some((req, resp_descs, resp_cap))
+    Some((resp_descs, resp_cap))
 }
 
 unsafe fn write_reply_descs(descs: &[(u64, usize)], reply: &[u8], mem: &GuestMemTable) -> u32 {

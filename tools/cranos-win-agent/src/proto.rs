@@ -712,6 +712,8 @@ pub fn encode_changed_frame(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostFrame {
+    /// A message that this agent does not know.
+    Unknown,
     HelloAck {
         agent_gen: u64,
         caps: u32,
@@ -813,6 +815,8 @@ impl HostFrameDecoder {
         self.buf.extend_from_slice(chunk);
     }
 
+    /// The next message, or `None` until the rest of it is there. A message of an unknown type is
+    /// [`HostFrame::Unknown`], because a newer CranOS can send one to an older agent.
     pub fn pop(&mut self) -> Result<Option<HostFrame>, &'static str> {
         let avail = self.buf.len().saturating_sub(self.read_off);
         if avail < FRAME_HDR_BYTES {
@@ -914,7 +918,7 @@ impl HostFrameDecoder {
                 let dark = c.take(1).ok_or("bad look")?[0] == 1;
                 HostFrame::Look { dark }
             }
-            _ => return Err("unknown host message type"),
+            _ => HostFrame::Unknown,
         };
         self.read_off += total;
         if self.read_off == self.buf.len() {

@@ -2,7 +2,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use cranos_runtime::clock_rate::{self, Check, Clock, First, Rate, Reading};
+use cranos_runtime::clock_rate::{self, Check, Clock, First, Moment, Rate, Reading};
 use cranos_runtime::session_end::Goal;
 
 use crate::kprintln;
@@ -23,9 +23,7 @@ pub struct CpuFeatures {
     pub fma: bool,
     pub f16c: bool,
     pub avx_vnni: bool,
-    pub x2apic: bool,
     pub pat: bool,
-    pub pdpe1gb: bool,
 }
 
 impl CpuFeatures {
@@ -60,16 +58,6 @@ pub fn detect_features() -> CpuFeatures {
         }
     };
     let max_ext = __cpuid(0x8000_0000).eax;
-    let ext1 = if max_ext >= 0x8000_0001 {
-        __cpuid(0x8000_0001)
-    } else {
-        core::arch::x86_64::CpuidResult {
-            eax: 0,
-            ebx: 0,
-            ecx: 0,
-            edx: 0,
-        }
-    };
 
     let mut brand = [0u8; 48];
     let mut brand_len = 0usize;
@@ -105,9 +93,7 @@ pub fn detect_features() -> CpuFeatures {
         fma: xcr0_avx && ((leaf1.ecx & (1 << 12)) != 0),
         f16c: xcr0_avx && ((leaf1.ecx & (1 << 29)) != 0),
         avx_vnni: xcr0_avx && ((leaf7_1.eax & (1 << 4)) != 0),
-        x2apic: (leaf1.ecx & (1 << 21)) != 0,
         pat: (leaf1.edx & (1 << 16)) != 0,
-        pdpe1gb: (ext1.edx & (1 << 26)) != 0,
     }
 }
 
@@ -707,6 +693,11 @@ pub fn clock_json() -> alloc::string::String {
 #[inline]
 pub fn now_nanos() -> u64 {
     clock().now(unsafe { _rdtsc() })
+}
+
+/// The TSC and its time from one reading.
+pub fn moment() -> Moment {
+    clock().moment(|| unsafe { _rdtsc() })
 }
 
 /// Re-anchors the monotonic TSC clock after ACPI S3 resume so `now_nanos()` stays monotonic

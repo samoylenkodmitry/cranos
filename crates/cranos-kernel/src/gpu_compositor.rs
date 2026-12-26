@@ -34,8 +34,8 @@ use cranos_runtime::backdrop_effect::{
     DEFAULT_GLOBAL_SCRATCH_CAP_BYTES, MAX_CUMULATIVE_MARGIN_PX, ValidatedBackdropEffect,
 };
 use cranos_runtime::compositor::{
-    CompositorBackendKind, CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS,
-    WindowMapSpec, WindowProvider,
+    CompositorBackendKind, CompositorScene, FrameSubmission, PixelRect, PlannedLayer,
+    SWAPCHAIN_SLOTS, WindowMapSpec, WindowProvider,
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::vram_layout::TextureFootprint;
@@ -130,9 +130,10 @@ impl FrameTimingRing {
         if self.count == 0 {
             return 0;
         }
-        let mut vals: Vec<u64> = self.samples[..self.count].to_vec();
-        vals.sort_unstable();
-        let idx = ((vals.len() * 99) / 100).min(vals.len() - 1);
+        let mut vals = [0u64; 128];
+        vals[..self.count].copy_from_slice(&self.samples[..self.count]);
+        vals[..self.count].sort_unstable();
+        let idx = ((self.count * 99) / 100).min(self.count - 1);
         vals[idx]
     }
 }
@@ -199,6 +200,10 @@ struct GpuCompositorState {
     backdrop_denied_requests: u64,
     protected_substitutions: u64,
     backdrop_client_reclaims: u64,
+    planned_scratch: Vec<PlannedLayer>,
+    ordered_ids_scratch: Vec<HostWindowId>,
+    stale_ids_scratch: Vec<HostWindowId>,
+    upload_stage_scratch: Vec<u8>,
 }
 
 impl GpuCompositorState {
@@ -232,6 +237,10 @@ impl GpuCompositorState {
             backdrop_denied_requests: 0,
             protected_substitutions: 0,
             backdrop_client_reclaims: 0,
+            planned_scratch: Vec::new(),
+            ordered_ids_scratch: Vec::new(),
+            stale_ids_scratch: Vec::new(),
+            upload_stage_scratch: Vec::new(),
         }
     }
 
@@ -285,6 +294,14 @@ impl GpuCompositorState {
         for mut dead in self.retired_scenes.drain(..) {
             dead.retire_all_into_pool();
         }
+        self.planned_scratch.clear();
+        self.planned_scratch.shrink_to_fit();
+        self.ordered_ids_scratch.clear();
+        self.ordered_ids_scratch.shrink_to_fit();
+        self.stale_ids_scratch.clear();
+        self.stale_ids_scratch.shrink_to_fit();
+        self.upload_stage_scratch.clear();
+        self.upload_stage_scratch.shrink_to_fit();
         self.active_scene_gen = self.active_scene_gen.wrapping_add(1);
     }
 
@@ -564,13 +581,16 @@ fn abort_to_cpu_fallback(
     GpuComposeOutcome::UseCpuFallback
 }
 
-/// Uploads tightly packed RGBA8/BGRA8 rows into a Turing 256-byte-pitched VRAM texture.
+// Uploads tightly packed RGBA8/BGRA8 rows into a Turing 256-byte-pitched VRAM texture,
+// reusing `stage_scratch` when row pitch padding is required so steady-state uploads allocate
+// zero kernel heap buffers.
 fn upload_rgba_pitched(
     dst_va: u64,
     pitch_bytes: u32,
     width: u32,
     height: u32,
     rgba: &[u8],
+    stage_scratch: &mut Vec<u8>,
 ) -> Result<u64, String> {
     let row_bytes = (width as usize).saturating_mul(4);
     let pitch = pitch_bytes as usize;
@@ -582,14 +602,21 @@ fn upload_rgba_pitched(
         nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, &rgba[..total_src]))?;
         return Ok(total_src as u64);
     }
-    let mut staged = vec![0u8; pitch.saturating_mul(height as usize)];
+    let staged_len = pitch.saturating_mul(height as usize);
+    if stage_scratch.len() < staged_len {
+        stage_scratch.resize(staged_len, 0);
+    }
+    let staged = &mut stage_scratch[..staged_len];
     for y in 0..height as usize {
         let s = y * row_bytes;
         let d = y * pitch;
         staged[d..d + row_bytes].copy_from_slice(&rgba[s..s + row_bytes]);
+        if pitch > row_bytes {
+            staged[d + row_bytes..d + pitch].fill(0);
+        }
     }
-    nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, &staged))?;
-    Ok(staged.len() as u64)
+    nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, staged))?;
+    Ok(staged_len as u64)
 }
 
 /// Executes one incremental daily-desktop frame on the RTX 2070 GPU compositor.
@@ -705,6 +732,7 @@ pub fn compose_and_present(
             layer.width,
             layer.height,
             layer.rgba,
+            &mut st.upload_stage_scratch,
         ) {
             Ok(bytes) => {
                 prepared_backings.push(PreparedLayerBacking {
@@ -734,17 +762,18 @@ pub fn compose_and_present(
     // 1b. Commit authoritative window list, geometry, and content revisions into CompositorScene.
     let mut frame_uploads = 0u64;
     let mut retire_slices: Vec<(UiVramSlice, u64)> = Vec::new();
-    let ordered_ids: Vec<HostWindowId> = layers.iter().map(|l| l.host_id).collect();
+    st.ordered_ids_scratch.clear();
+    st.ordered_ids_scratch.extend(layers.iter().map(|l| l.host_id));
     {
         let scene = st.scene.as_mut().unwrap();
         // Unmap windows no longer present.
-        let stale_ids: Vec<HostWindowId> = scene
-            .windows()
-            .iter()
-            .filter(|w| !ordered_ids.contains(&w.id))
-            .map(|w| w.id)
-            .collect();
-        for sid in stale_ids {
+        st.stale_ids_scratch.clear();
+        for w in scene.windows() {
+            if !st.ordered_ids_scratch.contains(&w.id) {
+                st.stale_ids_scratch.push(w.id);
+            }
+        }
+        for &sid in &st.stale_ids_scratch {
             let rf = scene.active_retire_fence();
             scene.unmap_window(sid);
             for wt in &st.window_textures {
@@ -868,7 +897,7 @@ pub fn compose_and_present(
                 }
             }
         }
-        scene.sync_z_order(&ordered_ids, focused_host_id);
+        scene.sync_z_order(&st.ordered_ids_scratch, focused_host_id);
         for &pid in &st.protected_windows {
             let _ = scene.set_window_protected(pid, true);
         }
@@ -890,10 +919,15 @@ pub fn compose_and_present(
         vram_arbiter::retire_persistent_ui(slice, rf, None);
     }
 
-    // 2. Plan frame via shared CompositorScene.
+    // 2. Plan frame via shared CompositorScene into reusable scratch (zero steady-state allocs).
     // Distinguish back-pressure (unpresented damage waiting for capture-pinned or busy slots)
     // from genuinely idle so pending updates always present once a capture drops!
-    let Some((mut sub, mut planned)) = st.scene.as_mut().unwrap().begin_frame() else {
+    let Some(mut sub) = st
+        .scene
+        .as_mut()
+        .unwrap()
+        .begin_frame_into(&mut st.planned_scratch)
+    else {
         if st.scene.as_ref().unwrap().has_unpresented_damage() {
             st.has_pending_retry = true;
             return GpuComposeOutcome::Presented { skipped_busy: true };
@@ -917,7 +951,7 @@ pub fn compose_and_present(
         && let Some((full_sub, full_planned)) = st.scene.as_mut().unwrap().replan_full_screen(sub)
     {
         sub = full_sub;
-        planned = full_planned;
+        st.planned_scratch = full_planned;
     }
 
     // 3. Upload ONLY changed textures (primary if dirty + existing layers with `needs_upload`).
@@ -930,6 +964,7 @@ pub fn compose_and_present(
             ptex.width,
             ptex.height,
             primary_rgba,
+            &mut st.upload_stage_scratch,
         ) {
             Ok(bytes) => {
                 ptex.uploaded_rev = primary_content_rev;
@@ -941,7 +976,8 @@ pub fn compose_and_present(
         }
     }
 
-    for pl in &planned {
+    for i in 0..st.planned_scratch.len() {
+        let pl = st.planned_scratch[i];
         if !pl.needs_upload {
             continue;
         }
@@ -959,6 +995,7 @@ pub fn compose_and_present(
                 wt.width,
                 wt.height,
                 input.rgba,
+                &mut st.upload_stage_scratch,
             ) {
                 Ok(bytes) => {
                     wt.last_seen_content_rev = input.content_rev;
@@ -1024,7 +1061,8 @@ pub fn compose_and_present(
         return abort_to_cpu_fallback(st, sub);
     }
 
-    for pl in &planned {
+    for i in 0..st.planned_scratch.len() {
+        let pl = st.planned_scratch[i];
         let Some(wt) = st
             .window_textures
             .iter()
@@ -1260,11 +1298,13 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
     let dl_ok = nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(slot_va, &mut raw)).is_ok();
     let packed = if dl_ok {
         let mut pbuf = vec![0u32; w.saturating_mul(h)];
+        let row_bytes = w * 4;
         for y in 0..h {
             let row_off = y * pitch;
-            for x in 0..w {
-                let p = row_off + x * 4;
-                pbuf[y * w + x] = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+            let src_px = raw[row_off..row_off + row_bytes].as_chunks::<4>().0;
+            let dst_row = &mut pbuf[y * w..(y + 1) * w];
+            for (s, d) in src_px.iter().zip(dst_row.iter_mut()) {
+                *d = u32::from_le_bytes(*s);
             }
         }
         Some(pbuf)

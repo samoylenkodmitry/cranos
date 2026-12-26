@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Cleanly separated Apps vs. Containers configuration model (`#3`, `#4`, `#14`).
 //!
 //! - A [`ContainerProfile`] defines an execution sandbox (image, shared vs. isolated,
@@ -10,10 +11,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::block_volume;
 use crate::clipboard::ClipboardPolicy;
-use crate::linux_app::{Entry, OpenVrRuntime, WineLaunchSpec};
+use crate::linux_app::{Entry, EntryParts, OpenVrRuntime, WineLaunchSpec};
 use crate::render::Backend;
 use crate::system_config::LaunchPersistence;
 use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
@@ -104,17 +106,28 @@ pub enum ContainerTarget {
 }
 
 impl ContainerTarget {
-    pub fn encode(&self) -> Result<String, &'static str> {
+    /// Writes the encoded target string directly into `out` without allocating an intermediate `String`.
+    pub fn write_encoded(&self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
         match self {
             Self::Assigned(id) => {
                 if !valid_id(id) {
                     return Err("invalid assigned container profile id");
                 }
-                Ok(format!("assigned:{id}"))
+                out.write_str("assigned:").map_err(|_| "format failed")?;
+                out.write_str(id).map_err(|_| "format failed")
             }
-            Self::AnyShared => Ok(String::from("any_shared")),
-            Self::Dedicated => Ok(String::from("dedicated")),
+            Self::AnyShared => out.write_str("any_shared").map_err(|_| "format failed"),
+            Self::Dedicated => out.write_str("dedicated").map_err(|_| "format failed"),
         }
+    }
+
+    pub fn encode(&self) -> Result<String, &'static str> {
+        let mut out = String::with_capacity(match self {
+            Self::Assigned(id) => 9 + id.len(),
+            Self::AnyShared | Self::Dedicated => 10,
+        });
+        self.write_encoded(&mut out)?;
+        Ok(out)
     }
 
     pub fn parse(s: &str) -> Result<Self, &'static str> {
@@ -134,12 +147,24 @@ impl ContainerTarget {
         }
     }
 
+    /// Writes the human-readable target label into `out` without allocating.
+    pub fn write_label(&self, out: &mut impl core::fmt::Write) {
+        let _ = match self {
+            Self::Assigned(id) => out
+                .write_str("Container: ")
+                .and_then(|()| out.write_str(id)),
+            Self::AnyShared => out.write_str("Any Shared Container"),
+            Self::Dedicated => out.write_str("Dedicated Container"),
+        };
+    }
+
     pub fn label(&self) -> String {
-        match self {
-            Self::Assigned(id) => format!("Container: {id}"),
-            Self::AnyShared => String::from("Any Shared Container"),
-            Self::Dedicated => String::from("Dedicated Container"),
-        }
+        let mut out = String::with_capacity(match self {
+            Self::Assigned(id) => 11 + id.len(),
+            Self::AnyShared | Self::Dedicated => 20,
+        });
+        self.write_label(&mut out);
+        out
     }
 }
 
@@ -171,6 +196,17 @@ pub struct ContainerProfile {
     pub keep_memory: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LaunchEntrySpec<'a> {
+    program: &'a str,
+    app_label: &'a str,
+    shared: bool,
+    share_group: Option<&'a str>,
+    include_home: bool,
+    include_mounts: bool,
+    keep_memory: bool,
+}
+
 impl ContainerProfile {
     pub fn new_default(id: String, label: String, image: String) -> Self {
         Self {
@@ -198,49 +234,87 @@ impl ContainerProfile {
         }
     }
 
+    fn build_launch_entry(&self, spec: LaunchEntrySpec<'_>) -> Result<Entry, &'static str> {
+        let resolved_group = if spec.shared {
+            Some(String::from(spec.share_group.unwrap_or(self.id.as_str())))
+        } else {
+            None
+        };
+        if self.home.is_some() && self.home_dir.is_some() {
+            return Err("choose either CRANVOL1 home or native directory home");
+        }
+        let (home, home_dir) = if spec.include_home {
+            if let Some(ref hd) = self.home_dir {
+                (None, Some(hd.clone()))
+            } else {
+                (self.home, None)
+            }
+        } else {
+            if let Some(ref hd) = self.home_dir {
+                crate::linux_app::validate_home_dir(hd)?;
+            }
+            (None, None)
+        };
+        let mounts = if spec.include_mounts {
+            self.mounts.clone()
+        } else {
+            for (idx, m) in self.mounts.iter().enumerate() {
+                m.validate()?;
+                if self.mounts[..idx].iter().any(|prev| prev.alias == m.alias) {
+                    return Err("duplicate container mount alias");
+                }
+            }
+            Vec::new()
+        };
+        Entry::from_parts(EntryParts {
+            image: &self.image,
+            program: spec.program,
+            label: spec.app_label,
+            web: self.web,
+            audio: self.audio,
+            vfs_ro: self.vfs_ro,
+            allow_grants: self.allow_grants,
+            clipboard_policy: self.clipboard_policy,
+            mounts,
+            share_group: resolved_group,
+            home,
+            home_dir,
+            render: self.render,
+            nvenc: self.nvenc,
+            vrbus: self.vrbus,
+            openvr: self.openvr,
+            extra: None,
+            vr_grant: None,
+            memory_mib: self.memory_mib,
+            vcpus: self.vcpus,
+            keep_memory: spec.keep_memory,
+        })
+    }
+
     /// Converts this profile + a concrete program into an executable [`Entry`].
     pub fn to_launch_entry(&self, program: &str, app_label: &str) -> Result<Entry, &'static str> {
-        let mut entry = Entry::new(
-            self.image.clone(),
-            String::from(program),
-            String::from(app_label),
-            self.web,
-            self.audio,
-            self.vfs_ro,
-            self.home,
-            self.render,
-            self.nvenc,
-            self.vrbus,
-            self.openvr,
-            None,
-            None,
-            self.memory_mib,
-            self.vcpus,
-        )?;
-        entry = entry.with_clipboard_policy(self.clipboard_policy);
-        entry = entry.with_policy(
-            self.allow_grants,
-            self.mounts.clone(),
-            if self.shared {
-                self.share_group.clone().or_else(|| Some(self.id.clone()))
-            } else {
-                None
-            },
-        )?;
-        if let Some(ref hd) = self.home_dir {
-            entry = entry.with_home_dir(Some(hd.clone()))?;
-        }
-        Ok(entry.with_keep_memory(self.keep_memory))
+        self.build_launch_entry(LaunchEntrySpec {
+            program,
+            app_label,
+            shared: self.shared,
+            share_group: self.share_group.as_deref(),
+            include_home: true,
+            include_mounts: true,
+            keep_memory: self.keep_memory,
+        })
     }
 
     /// Returns the catalog entry of an application in this container.
     pub fn app_entry(&self, program: &str, app_label: &str) -> Result<Entry, &'static str> {
-        let mut entry = self.to_launch_entry(program, app_label)?;
-        if self.persistence == LaunchPersistence::Temporary {
-            entry.home = None;
-            entry.home_dir = None;
-        }
-        Ok(entry)
+        self.build_launch_entry(LaunchEntrySpec {
+            program,
+            app_label,
+            shared: self.shared,
+            share_group: self.share_group.as_deref(),
+            include_home: self.persistence != LaunchPersistence::Temporary,
+            include_mounts: true,
+            keep_memory: self.keep_memory,
+        })
     }
 
     /// Checks whether this container can accept another application sharing its session and home.
@@ -267,18 +341,21 @@ impl ContainerProfile {
     /// applications of one container share one session and one folder home.
     pub fn added_entry(&self, program: &str, app_label: &str) -> Result<Entry, String> {
         self.check_can_add_app()?;
-        let mut shared_profile = self.clone();
-        shared_profile.shared = true;
-        if !shared_profile
+        let group = self
             .share_group
             .as_deref()
-            .is_some_and(crate::linux_app::valid_share_group)
-        {
-            shared_profile.share_group = Some(String::from("desktop"));
-        }
-        shared_profile
-            .app_entry(program, app_label)
-            .map_err(String::from)
+            .filter(|g| crate::linux_app::valid_share_group(g))
+            .unwrap_or("desktop");
+        self.build_launch_entry(LaunchEntrySpec {
+            program,
+            app_label,
+            shared: true,
+            share_group: Some(group),
+            include_home: self.persistence != LaunchPersistence::Temporary,
+            include_mounts: true,
+            keep_memory: self.keep_memory,
+        })
+        .map_err(String::from)
     }
 }
 
@@ -325,6 +402,12 @@ fn target_member_indices(
     members
 }
 
+fn share_group_taken(entries: &[Entry], image: &str, members: &[usize], candidate: &str) -> bool {
+    entries.iter().enumerate().any(|(idx, e)| {
+        e.image() == image && !members.contains(&idx) && e.share_group.as_deref() == Some(candidate)
+    })
+}
+
 fn pick_container_share_group(
     entries: &[Entry],
     target: &ContainerProfile,
@@ -340,27 +423,23 @@ fn pick_container_share_group(
             return target.id.clone();
         }
     }
-    let taken: Vec<&str> = entries
-        .iter()
-        .enumerate()
-        .filter(|(idx, e)| e.image() == target.image && !members.contains(idx))
-        .filter_map(|(_, e)| e.share_group.as_deref())
-        .collect();
     if let Some(&first_idx) = members.first() {
         let prog = entries[first_idx].program();
         if members.iter().all(|&i| entries[i].program() == prog)
             && crate::linux_app::valid_share_group(prog)
-            && !taken.contains(&prog)
+            && !share_group_taken(entries, &target.image, members, prog)
         {
             return String::from(prog);
         }
     }
-    if !taken.contains(&"desktop") {
+    if !share_group_taken(entries, &target.image, members, "desktop") {
         return String::from("desktop");
     }
+    let mut candidate = String::with_capacity(8);
     for n in 2..=64u32 {
-        let candidate = format!("group{n}");
-        if !taken.contains(&candidate.as_str()) {
+        candidate.clear();
+        let _ = write!(candidate, "group{n}");
+        if !share_group_taken(entries, &target.image, members, &candidate) {
             return candidate;
         }
     }
@@ -399,8 +478,12 @@ pub fn add_app_to_container(
     shared_target.shared = true;
     shared_target.share_group = Some(group.clone());
     // The row in the catalog decides, see [`entry_matches_profile_boundary`].
-    shared_target.keep_memory = members.first().map_or(target.keep_memory, |&index| entries[index].keep_memory);
-    let added = shared_target.app_entry(program, app_label).map_err(String::from)?;
+    shared_target.keep_memory = members
+        .first()
+        .map_or(target.keep_memory, |&index| entries[index].keep_memory);
+    let added = shared_target
+        .app_entry(program, app_label)
+        .map_err(String::from)?;
 
     let mut promoted = !target.shared;
     for &idx in &members {
@@ -408,7 +491,10 @@ pub fn add_app_to_container(
             entries[idx].share_group = Some(group.clone());
             promoted = true;
         }
-        if entries[idx].home_dir.is_none() && entries[idx].home.is_none() && added.home_dir.is_some() {
+        if entries[idx].home_dir.is_none()
+            && entries[idx].home.is_none()
+            && added.home_dir.is_some()
+        {
             entries[idx].home_dir.clone_from(&added.home_dir);
         }
     }
@@ -477,7 +563,9 @@ pub fn install_target<'a>(
         || {
             let mut same_image = profiles.iter().filter(|p| p.image == wanted);
             match (same_image.next(), same_image.next()) {
-                (Some(_), Some(_)) => Err(format!("More than one container uses {wanted}.img. Choose one of them.")),
+                (Some(_), Some(_)) => Err(format!(
+                    "More than one container uses {wanted}.img. Choose one of them."
+                )),
                 (Some(only), None) => Ok(only),
                 (None, _) => Err(format!("There is no container '{wanted}'")),
             }
@@ -485,7 +573,9 @@ pub fn install_target<'a>(
         Ok,
     )?;
     if found.image == "pkgbuilder" {
-        return Err(String::from("The package builder cannot take an application"));
+        return Err(String::from(
+            "The package builder cannot take an application",
+        ));
     }
     Ok(found)
 }
@@ -530,7 +620,10 @@ pub fn valid_id(s: &str) -> bool {
 /// Identifies legacy demo entries, `"x+y"` combo entries, and internal tooling helpers
 /// that must never clutter the user app list.
 pub fn is_demo_or_combo_program(prog: &str) -> bool {
-    matches!(prog, "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder")
+    matches!(
+        prog,
+        "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder"
+    )
 }
 
 /// Running-session persistence mode that a launch trigger is allowed to focus instead of
@@ -591,18 +684,51 @@ pub fn is_ephemeral_session(entry: &Entry, temporary: bool) -> bool {
     temporary && entry.has_persistent_home()
 }
 
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, lower_needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if lower_needle.is_empty() {
+        return true;
+    }
+    let Some(first) = lower_needle.first().copied() else {
+        return true;
+    };
+    let n = lower_needle.len();
+    if hb.len() < n {
+        return false;
+    }
+    let limit = hb.len() - n;
+    for i in 0..=limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + n].eq_ignore_ascii_case(lower_needle) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn ends_with_ascii_ignore_case(haystack: &[u8], lower_suffix: &[u8]) -> bool {
+    haystack.len() >= lower_suffix.len()
+        && haystack[haystack.len() - lower_suffix.len()..].eq_ignore_ascii_case(lower_suffix)
+}
+
+#[inline]
+fn starts_with_ascii_ignore_case(haystack: &[u8], lower_prefix: &[u8]) -> bool {
+    haystack.len() >= lower_prefix.len()
+        && haystack[..lower_prefix.len()].eq_ignore_ascii_case(lower_prefix)
+}
+
 pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
     let prog = entry.program();
     if is_demo_or_combo_program(prog) {
         return true;
     }
-    let lower = entry.label.to_ascii_lowercase();
-    lower.contains(" + ")
-        || lower.contains("chrome,calc")
-        || lower.contains("gpu check")
-        || lower.contains("venus check")
-        || lower.contains("nvenc probe")
-        || lower.contains("demo")
+    entry.label.contains(" + ")
+        || contains_ascii_ignore_case(&entry.label, b"demo")
+        || contains_ascii_ignore_case(&entry.label, b"gpu check")
+        || contains_ascii_ignore_case(&entry.label, b"venus check")
+        || contains_ascii_ignore_case(&entry.label, b"nvenc probe")
+        || contains_ascii_ignore_case(&entry.label, b"chrome,calc")
 }
 
 /// Assign Linux IDs once per discovery pass. The saved settings can still
@@ -616,84 +742,175 @@ pub struct LinuxIds<'a> {
 
 impl<'a> LinuxIds<'a> {
     pub fn new(saved: &'a crate::system_config::SystemConfig) -> Self {
-        Self { saved, app_prefixes: Vec::new(), profile_prefixes: Vec::new() }
+        Self {
+            saved,
+            app_prefixes: Vec::new(),
+            profile_prefixes: Vec::new(),
+        }
     }
 
     pub fn app_id(&mut self, image: &str, program: &str) -> String {
         use crate::hotkeys::HotkeyAction;
         use crate::system_config::BootApp;
 
-        let raw = format!("linux_{image}_{program}");
-        linux_id(&raw, image, &mut self.app_prefixes, |old| {
+        let parts = ["linux_", image, "_", program];
+        let raw_len = 6 + image.len() + 1 + program.len();
+        linux_id_parts(&parts, raw_len, image, &mut self.app_prefixes, |old| {
             // A saved command identifies the original app even after a reorder.
             if let Some(app) = self.saved.apps.iter().find(|a| a.id == old) {
                 return app.source == AppSource::Linux && app.command == program;
             }
-            raw.len() == 64
-                || self.saved.boot_apps.iter().any(|b| matches!(b, BootApp::App(id) if id == old))
-                || self.saved.hotkeys.iter().any(|h| {
-                    matches!(&h.action, HotkeyAction::LaunchApp(id) if id == old)
-                })
+            raw_len == 64
+                || self
+                    .saved
+                    .boot_apps
+                    .iter()
+                    .any(|b| matches!(b, BootApp::App(id) if id == old))
+                || self
+                    .saved
+                    .hotkeys
+                    .iter()
+                    .any(|h| matches!(&h.action, HotkeyAction::LaunchApp(id) if id == old))
         })
     }
 
     fn profile_id(&mut self, entry: &Entry) -> String {
-        let name = entry.share_group.as_deref().unwrap_or_else(|| {
-            if entry.vrbus { "vr" } else { entry.program() }
-        });
-        let raw = format!("{}_{name}", entry.image());
-        linux_id(&raw, entry.image(), &mut self.profile_prefixes, |old| {
-            let assigned = |a: &AppRecord| {
-                matches!(&a.container_target, ContainerTarget::Assigned(id) if id == old)
-            };
+        let name = entry
+            .share_group
+            .as_deref()
+            .unwrap_or_else(|| if entry.vrbus { "vr" } else { entry.program() });
+        let img = entry.image();
+        let parts = [img, "_", name];
+        let raw_len = img.len() + 1 + name.len();
+        linux_id_parts(&parts, raw_len, img, &mut self.profile_prefixes, |old| {
+            let assigned = |a: &AppRecord| matches!(&a.container_target, ContainerTarget::Assigned(id) if id == old);
             // A dedicated profile belongs to one program. Keep its home with that
             // program even when another row now precedes it in the catalog.
-            if entry.share_group.is_none() && !entry.vrbus
+            if entry.share_group.is_none()
+                && !entry.vrbus
                 && let Some(owner) = self.saved.apps.iter().find(|a| {
-                    assigned(a) && a.source == AppSource::Linux
-                        && sanitize_id(&format!("{}_{}", entry.image(), a.command)) == old
+                    assigned(a)
+                        && a.source == AppSource::Linux
+                        && sanitized_parts_eq(&[img, "_", &a.command], old)
                 })
             {
                 return owner.command == entry.program();
             }
-            raw.len() == 64
-                || self.saved.profiles.iter().any(|p| p.id == old && p.image == entry.image())
+            raw_len == 64
+                || self
+                    .saved
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == old && p.image == img)
                 || self.saved.apps.iter().any(assigned)
         })
     }
 }
 
-fn linux_id(
-    raw: &str,
+fn sanitize_parts(parts: &[&str], out_len_hint: usize) -> String {
+    let mut out = String::with_capacity(out_len_hint.min(64));
+    for part in parts {
+        for b in part.bytes() {
+            if out.len() >= 64 {
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                out.push(b.to_ascii_lowercase() as char);
+            } else {
+                out.push('_');
+            }
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("item");
+    }
+    out
+}
+
+#[inline]
+fn sanitize_byte(b: u8) -> u8 {
+    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+        b.to_ascii_lowercase()
+    } else {
+        b'_'
+    }
+}
+
+fn sanitize_parts_to_stack(parts: &[&str], buf: &mut [u8; 64]) -> usize {
+    let mut len = 0usize;
+    for part in parts {
+        for b in part.bytes() {
+            if len >= 64 {
+                return len;
+            }
+            buf[len] = sanitize_byte(b);
+            len += 1;
+        }
+    }
+    if len == 0 {
+        buf[..4].copy_from_slice(b"item");
+        return 4;
+    }
+    len
+}
+
+fn sanitized_parts_eq(parts: &[&str], target: &str) -> bool {
+    let mut buf = [0u8; 64];
+    let len = sanitize_parts_to_stack(parts, &mut buf);
+    target.as_bytes() == &buf[..len]
+}
+
+fn compact_linux_id_to_stack(parts: &[&str], image: &str, buf: &mut [u8; 61]) -> usize {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new().chain_update(image).chain_update([0]);
+    for part in parts {
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let suffix = u64::from_be_bytes(digest[..8].try_into().unwrap());
+
+    let mut san = [0u8; 64];
+    let san_len = sanitize_parts_to_stack(parts, &mut san);
+    let prefix_len = san_len.min(44);
+    buf[..prefix_len].copy_from_slice(&san[..prefix_len]);
+    buf[prefix_len] = b'.';
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in 0..16 {
+        let shift = (15 - i) * 4;
+        buf[prefix_len + 1 + i] = HEX[((suffix >> shift) & 0xF) as usize];
+    }
+    prefix_len + 17
+}
+
+fn linux_id_parts(
+    parts: &[&str],
+    raw_len: usize,
     image: &str,
     prefixes: &mut Vec<(String, String)>,
     referenced: impl FnOnce(&str) -> bool,
 ) -> String {
-    let id = sanitize_id(raw);
-    if raw.len() < 64 {
+    let id = sanitize_parts(parts, raw_len);
+    if raw_len < 64 {
         return id;
     }
-    let compact = compact_linux_id(raw, image);
+    let mut compact_buf = [0u8; 61];
+    let compact_len = compact_linux_id_to_stack(parts, image, &mut compact_buf);
+    let compact = core::str::from_utf8(&compact_buf[..compact_len]).unwrap();
     if let Some((_, owner)) = prefixes.iter().find(|(key, _)| *key == id) {
-        if *owner == compact {
+        if owner == compact {
             return id;
         }
     } else if referenced(&id) {
-        prefixes.push((id.clone(), compact));
+        let owned_compact = String::from(compact);
+        prefixes.push((id.clone(), owned_compact));
         return id;
     }
 
-    compact
-}
-
-fn compact_linux_id(raw: &str, image: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    // Include the image boundary because both components can contain underscores.
-    let digest = Sha256::new().chain_update(image).chain_update([0]).chain_update(raw).finalize();
-    let suffix = u64::from_be_bytes(digest[..8].try_into().unwrap());
-    // Linux names exclude dots. Keep three bytes free for the "hk_" prefix.
-    format!("{:.44}.{suffix:016x}", sanitize_id(raw))
+    String::from(compact)
 }
 
 /// The installer can encounter either a retained ID or the new form.
@@ -701,16 +918,22 @@ pub fn matches_linux_install(app: &AppRecord, image: &str, program: &str) -> boo
     if app.source != AppSource::Linux || app.command != program {
         return false;
     }
-    let raw = format!("linux_{image}_{program}");
-    let old = sanitize_id(&raw);
-    app.id == old || (raw.len() >= 64 && app.id == compact_linux_id(&raw, image))
+    let parts = ["linux_", image, "_", program];
+    let raw_len = 6 + image.len() + 1 + program.len();
+    if sanitized_parts_eq(&parts, &app.id) {
+        return true;
+    }
+    if raw_len >= 64 {
+        let mut compact_buf = [0u8; 61];
+        let compact_len = compact_linux_id_to_stack(&parts, image, &mut compact_buf);
+        return app.id.as_bytes() == &compact_buf[..compact_len];
+    }
+    false
 }
 
 /// Synthesizes clean separated [`ContainerProfile`] and [`AppRecord`] lists from legacy `LINUX.CFG`
 /// entries, filtering out all dev demos and `"x+y"` combo entries.
-pub fn synthesize_from_linux_entries(
-    entries: &[Entry],
-) -> (Vec<ContainerProfile>, Vec<AppRecord>) {
+pub fn synthesize_from_linux_entries(entries: &[Entry]) -> (Vec<ContainerProfile>, Vec<AppRecord>) {
     let saved = crate::system_config::SystemConfig::default();
     synthesize_linux_catalog(entries, &mut LinuxIds::new(&saved))
 }
@@ -719,8 +942,9 @@ pub fn synthesize_linux_catalog(
     entries: &[Entry],
     ids: &mut LinuxIds<'_>,
 ) -> (Vec<ContainerProfile>, Vec<AppRecord>) {
-    let mut profiles: Vec<ContainerProfile> = Vec::new();
-    let mut apps: Vec<AppRecord> = Vec::new();
+    let cap = entries.len();
+    let mut profiles: Vec<ContainerProfile> = Vec::with_capacity(cap.min(MAX_CONTAINER_PROFILES));
+    let mut apps: Vec<AppRecord> = Vec::with_capacity(cap.min(MAX_APP_RECORDS));
 
     for entry in entries {
         if !is_catalog_user_entry(entry) {
@@ -787,22 +1011,7 @@ pub fn synthesize_linux_catalog(
 }
 
 pub fn sanitize_id(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
-    for b in raw.bytes() {
-        if out.len() >= 64 {
-            break;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-            out.push(b.to_ascii_lowercase() as char);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        String::from("item")
-    } else {
-        out
-    }
+    sanitize_parts(&[raw], raw.len())
 }
 
 fn sanitize_single_line(s: &str) -> Result<&str, &'static str> {
@@ -812,10 +1021,14 @@ fn sanitize_single_line(s: &str) -> Result<&str, &'static str> {
     Ok(s)
 }
 
-pub fn encode_profiles(profiles: &[ContainerProfile], out: &mut String) -> Result<(), &'static str> {
+pub fn encode_profiles(
+    profiles: &[ContainerProfile],
+    out: &mut String,
+) -> Result<(), &'static str> {
     if profiles.len() > MAX_CONTAINER_PROFILES {
         return Err("too many container profiles");
     }
+    out.reserve(profiles.len() * 192);
     for (i, p) in profiles.iter().enumerate() {
         if !valid_id(&p.id) || !valid_id(&p.image) {
             return Err("invalid container profile id or image");
@@ -824,44 +1037,71 @@ pub fn encode_profiles(profiles: &[ContainerProfile], out: &mut String) -> Resul
             return Err("duplicate container profile id");
         }
         let label = sanitize_single_line(&p.label)?;
-        out.push_str(&format!("profile.{}.label={}\n", p.id, label));
-        out.push_str(&format!("profile.{}.image={}\n", p.id, p.image));
-        out.push_str(&format!(
-            "profile.{}.shared={}\n",
+        let _ = writeln!(out, "profile.{}.label={}", p.id, label);
+        let _ = writeln!(out, "profile.{}.image={}", p.id, p.image);
+        let _ = writeln!(
+            out,
+            "profile.{}.shared={}",
             p.id,
             if p.shared { "on" } else { "off" }
-        ));
+        );
         if let Some(ref sg) = p.share_group {
-            out.push_str(&format!("profile.{}.share_group={}\n", p.id, sanitize_single_line(sg)?));
+            let _ = writeln!(
+                out,
+                "profile.{}.share_group={}",
+                p.id,
+                sanitize_single_line(sg)?
+            );
         }
-        out.push_str(&format!(
-            "profile.{}.persistence={}\n",
+        let _ = writeln!(
+            out,
+            "profile.{}.persistence={}",
             p.id,
             p.persistence.as_str()
-        ));
+        );
         if let Some(ref hd) = p.home_dir {
-            out.push_str(&format!("profile.{}.home_dir={}\n", p.id, sanitize_single_line(hd)?));
+            let _ = writeln!(
+                out,
+                "profile.{}.home_dir={}",
+                p.id,
+                sanitize_single_line(hd)?
+            );
         }
         if let Some(id) = p.home {
-            out.push_str(&format!("profile.{}.home={}\n", p.id, id.to_hex()));
+            let _ = write!(out, "profile.{}.home=", p.id);
+            crate::linux_app::write_block_volume_hex(id, out);
+            out.push('\n');
         }
         if !p.mounts.is_empty() {
-            let list: Vec<String> = p
-                .mounts
-                .iter()
-                .map(|m| format!("{}={}:{}", m.alias, m.host_path, m.mode.as_str()))
-                .collect();
-            out.push_str(&format!("profile.{}.mounts={}\n", p.id, list.join(",")));
+            let _ = write!(out, "profile.{}.mounts=", p.id);
+            for (idx, m) in p.mounts.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}={}:{}", m.alias, m.host_path, m.mode.as_str());
+            }
+            out.push('\n');
         }
-        let mut caps: Vec<&str> = Vec::new();
-        if p.web { caps.push("web"); }
-        if p.audio { caps.push("audio"); }
-        if p.vfs_ro { caps.push("vfs_ro"); }
-        if p.allow_grants { caps.push("grants"); }
-        if p.clipboard_policy == ClipboardPolicy::Auto { caps.push("clip_auto"); }
-        if p.nvenc { caps.push("nvenc"); }
-        if p.vrbus { caps.push("vrbus"); }
-        out.push_str(&format!("profile.{}.caps={}\n", p.id, caps.join(",")));
+        let _ = write!(out, "profile.{}.caps=", p.id);
+        let mut first_cap = true;
+        for (enabled, tok) in [
+            (p.web, "web"),
+            (p.audio, "audio"),
+            (p.vfs_ro, "vfs_ro"),
+            (p.allow_grants, "grants"),
+            (p.clipboard_policy == ClipboardPolicy::Auto, "clip_auto"),
+            (p.nvenc, "nvenc"),
+            (p.vrbus, "vrbus"),
+        ] {
+            if enabled {
+                if !first_cap {
+                    out.push(',');
+                }
+                out.push_str(tok);
+                first_cap = false;
+            }
+        }
+        out.push('\n');
         if let Some(r) = p.render {
             let rs = match r {
                 Backend::Venus => "venus",
@@ -869,26 +1109,41 @@ pub fn encode_profiles(profiles: &[ContainerProfile], out: &mut String) -> Resul
                 Backend::Hardware => "hardware",
                 Backend::Reference => "reference",
             };
-            out.push_str(&format!("profile.{}.render={rs}\n", p.id));
+            let _ = writeln!(out, "profile.{}.render={rs}", p.id);
         }
         if let Some(ovr) = p.openvr {
             let os = match ovr {
                 OpenVrRuntime::OpenComposite => "opencomposite",
                 OpenVrRuntime::SteamVr => "steamvr",
             };
-            out.push_str(&format!("profile.{}.openvr={os}\n", p.id));
+            let _ = writeln!(out, "profile.{}.openvr={os}", p.id);
         }
         if p.memory_mib > 0 {
-            out.push_str(&format!("profile.{}.ram={}\n", p.id, p.memory_mib));
+            let _ = writeln!(out, "profile.{}.ram={}", p.id, p.memory_mib);
         }
         if p.vcpus > 0 {
-            out.push_str(&format!("profile.{}.vcpus={}\n", p.id, p.vcpus));
+            let _ = writeln!(out, "profile.{}.vcpus={}", p.id, p.vcpus);
         }
         if !p.keep_memory {
-            out.push_str(&format!("profile.{}.keep_memory=off\n", p.id));
+            let _ = writeln!(out, "profile.{}.keep_memory=off", p.id);
         }
     }
     Ok(())
+}
+
+fn assign_str(dst: &mut String, value: &str) {
+    dst.clear();
+    dst.push_str(value);
+}
+
+fn assign_opt_str(dst: &mut Option<String>, value: &str) {
+    if value.is_empty() {
+        *dst = None;
+    } else if let Some(existing) = dst {
+        assign_str(existing, value);
+    } else {
+        *dst = Some(String::from(value));
+    }
 }
 
 /// Returns `false` for a field that this version does not know.
@@ -911,12 +1166,12 @@ pub fn decode_profile_field(
         )),
     };
     match field {
-        "label" => p.label = String::from(value),
+        "label" => assign_str(&mut p.label, value),
         "image" => {
             if !valid_id(value) {
                 return Err("invalid profile image");
             }
-            p.image = String::from(value);
+            assign_str(&mut p.image, value);
         }
         "shared" => {
             p.shared = match value {
@@ -925,11 +1180,11 @@ pub fn decode_profile_field(
                 _ => return Err("invalid profile shared flag"),
             };
         }
-        "share_group" => p.share_group = if value.is_empty() { None } else { Some(String::from(value)) },
+        "share_group" => assign_opt_str(&mut p.share_group, value),
         "persistence" => {
             p.persistence = LaunchPersistence::parse(value).ok_or("invalid profile persistence")?;
         }
-        "home_dir" => p.home_dir = if value.is_empty() { None } else { Some(String::from(value)) },
+        "home_dir" => assign_opt_str(&mut p.home_dir, value),
         "home" => {
             p.home = if value.is_empty() {
                 None
@@ -945,7 +1200,8 @@ pub fn decode_profile_field(
                         return Err("too many profile mounts");
                     }
                     let (alias, rhs) = spec.split_once('=').ok_or("malformed profile mount")?;
-                    let (host_path, mode_s) = rhs.rsplit_once(':').ok_or("malformed profile mount mode")?;
+                    let (host_path, mode_s) =
+                        rhs.rsplit_once(':').ok_or("malformed profile mount mode")?;
                     let mode = MountMode::parse(mode_s).ok_or("invalid profile mount mode")?;
                     p.mounts.push(ContainerMount {
                         alias: String::from(alias),
@@ -1018,6 +1274,7 @@ pub fn encode_apps(apps: &[AppRecord], out: &mut String) -> Result<(), &'static 
     if apps.len() > MAX_APP_RECORDS {
         return Err("too many app records");
     }
+    out.reserve(apps.len() * 160);
     for (i, a) in apps.iter().enumerate() {
         if !valid_id(&a.id) {
             return Err("invalid app id");
@@ -1025,16 +1282,33 @@ pub fn encode_apps(apps: &[AppRecord], out: &mut String) -> Result<(), &'static 
         if apps[..i].iter().any(|prev| prev.id == a.id) {
             return Err("duplicate app id");
         }
-        out.push_str(&format!("app.{}.label={}\n", a.id, sanitize_single_line(&a.label)?));
-        out.push_str(&format!("app.{}.source={}\n", a.id, a.source.as_str()));
-        out.push_str(&format!("app.{}.backend={}\n", a.id, a.backend.as_str()));
-        out.push_str(&format!("app.{}.target={}\n", a.id, a.container_target.encode()?));
-        out.push_str(&format!("app.{}.cmd={}\n", a.id, sanitize_single_line(&a.command)?));
+        let _ = writeln!(
+            out,
+            "app.{}.label={}",
+            a.id,
+            sanitize_single_line(&a.label)?
+        );
+        let _ = writeln!(out, "app.{}.source={}", a.id, a.source.as_str());
+        let _ = writeln!(out, "app.{}.backend={}", a.id, a.backend.as_str());
+        let _ = write!(out, "app.{}.target=", a.id);
+        a.container_target.write_encoded(out)?;
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "app.{}.cmd={}",
+            a.id,
+            sanitize_single_line(&a.command)?
+        );
         if let Some(ref sid) = a.steam_app_id {
-            out.push_str(&format!("app.{}.steam_appid={}\n", a.id, sanitize_single_line(sid)?));
+            let _ = writeln!(
+                out,
+                "app.{}.steam_appid={}",
+                a.id,
+                sanitize_single_line(sid)?
+            );
         }
         if let Some(ref root) = a.library_root {
-            out.push_str(&format!("app.{}.lib_root={}\n", a.id, sanitize_single_line(root)?));
+            let _ = writeln!(out, "app.{}.lib_root={}", a.id, sanitize_single_line(root)?);
         }
     }
     Ok(())
@@ -1065,17 +1339,13 @@ pub fn decode_app_field(
         }),
     };
     match field {
-        "label" => a.label = String::from(value),
+        "label" => assign_str(&mut a.label, value),
         "source" => a.source = AppSource::parse(value).ok_or("invalid app source")?,
         "backend" => a.backend = AppBackend::parse(value).ok_or("invalid app backend")?,
         "target" => a.container_target = ContainerTarget::parse(value)?,
-        "cmd" => a.command = String::from(value),
-        "steam_appid" => {
-            a.steam_app_id = if value.is_empty() { None } else { Some(String::from(value)) };
-        }
-        "lib_root" => {
-            a.library_root = if value.is_empty() { None } else { Some(String::from(value)) };
-        }
+        "cmd" => assign_str(&mut a.command, value),
+        "steam_appid" => assign_opt_str(&mut a.steam_app_id, value),
+        "lib_root" => assign_opt_str(&mut a.library_root, value),
         _ => return Ok(false),
     }
     if let Some(app) = added {
@@ -1118,33 +1388,33 @@ pub fn is_windows_vm_profile(profile: &ContainerProfile) -> bool {
     if raw.is_empty() || raw.contains(',') || profile.vrbus || profile.openvr.is_some() {
         return false;
     }
-    let lower = raw.to_ascii_lowercase();
-    if lower == "auto" || lower.starts_with("disk:") || lower.starts_with("nvme") {
+    let b = raw.as_bytes();
+    if b.eq_ignore_ascii_case(b"auto")
+        || starts_with_ascii_ignore_case(b, b"disk:")
+        || starts_with_ascii_ignore_case(b, b"nvme")
+    {
         return false;
     }
-    if !lower.ends_with(".img") {
+    if !ends_with_ascii_ignore_case(b, b".img") {
         return false;
     }
-    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-    let stem = file_name.strip_suffix(".img").unwrap_or(file_name);
-    stem == "win11"
-        || stem.starts_with("win11_")
-        || stem.starts_with("win11-")
-        || stem == "windows"
-        || stem.starts_with("windows_")
-        || stem.starts_with("windows-")
-        || stem.starts_with("windows11")
+    let file_name = raw.rsplit('/').next().unwrap_or(raw).as_bytes();
+    let stem_len = file_name.len().saturating_sub(4);
+    let stem = if ends_with_ascii_ignore_case(file_name, b".img") {
+        &file_name[..stem_len]
+    } else {
+        file_name
+    };
+    stem.eq_ignore_ascii_case(b"win11")
+        || starts_with_ascii_ignore_case(stem, b"win11_")
+        || starts_with_ascii_ignore_case(stem, b"win11-")
+        || stem.eq_ignore_ascii_case(b"windows")
+        || starts_with_ascii_ignore_case(stem, b"windows_")
+        || starts_with_ascii_ignore_case(stem, b"windows-")
+        || starts_with_ascii_ignore_case(stem, b"windows11")
 }
 
-/// Resolves the exact managed Windows 11 VM placement for `app`:
-/// - `Assigned(pid)` MUST resolve an existing, Windows-compatible profile and preserves `profile.shared`.
-/// - `AnyShared` selects the first shared managed Windows profile (never a Linux/Wine profile),
-///   falling back to the explicit default shared `vol0:/cranos/win11.img` when none is configured.
-/// - `Dedicated` always yields `shared: false` with an app-scoped profile & overlay ID.
-pub fn resolve_windows_placement(
-    app: &AppRecord,
-    profiles: &[ContainerProfile],
-) -> Result<ResolvedWindowsPlacement, String> {
+fn validate_windows_app_command(app: &AppRecord) -> Result<&str, String> {
     if app.backend != AppBackend::Windows11Vm {
         return Err(format!(
             "Application '{}' is not configured for the Windows 11 VM backend.",
@@ -1165,7 +1435,19 @@ pub fn resolve_windows_placement(
             AppBackend::LinuxWine.label()
         ));
     }
-    let exe_path = String::from(app.command.trim());
+    Ok(app.command.trim())
+}
+
+/// Resolves the exact managed Windows 11 VM placement for `app`:
+/// - `Assigned(pid)` MUST resolve an existing, Windows-compatible profile and preserves `profile.shared`.
+/// - `AnyShared` selects the first shared managed Windows profile (never a Linux/Wine profile),
+///   falling back to the explicit default shared `vol0:/cranos/win11.img` when none is configured.
+/// - `Dedicated` always yields `shared: false` with an app-scoped profile & overlay ID.
+pub fn resolve_windows_placement(
+    app: &AppRecord,
+    profiles: &[ContainerProfile],
+) -> Result<ResolvedWindowsPlacement, String> {
+    let exe_path = String::from(validate_windows_app_command(app)?);
     match &app.container_target {
         ContainerTarget::Assigned(pid) => {
             let Some(prof) = profiles.iter().find(|p| p.id == *pid) else {
@@ -1301,9 +1583,7 @@ fn image_supports_wine(
 fn has_unsafe_path_segments(path: &str) -> bool {
     path.is_empty()
         || path.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
-        || path
-            .split(['/', '\\'])
-            .any(|seg| seg == "..")
+        || path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// Resolves a non-Steam Windows [`AppRecord`]'s executable strictly inside its granted
@@ -1319,14 +1599,18 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
         if !clean_root.starts_with('/') || has_unsafe_path_segments(clean_root) {
             return Err("invalid Wine library root");
         }
-        let prefix = format!("{clean_root}/");
-        let Some(rel) = cmd.strip_prefix(&prefix) else {
+        let Some(rel) = cmd
+            .strip_prefix(clean_root)
+            .and_then(|rest| rest.strip_prefix('/'))
+        else {
             return Err("Wine executable escapes its granted library root");
         };
         if rel.is_empty() || has_unsafe_path_segments(rel) {
             return Err("invalid relative Wine executable path");
         }
-        let guest_exe = format!("/host/winapp/{rel}");
+        let mut guest_exe = String::with_capacity(13 + rel.len());
+        guest_exe.push_str("/host/winapp/");
+        guest_exe.push_str(rel);
         let guest_workdir = guest_exe
             .rfind('/')
             .filter(|&pos| pos > 0)
@@ -1361,28 +1645,91 @@ pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'
     }
 }
 
-/// The switch "Keep programs after a close" limits nothing that the program may do. The row in the catalog
-/// decides it, so a profile with another switch still finds its row.
-fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bool {
+fn entry_matches_profile_fields(
+    catalog_entry: &Entry,
+    prof: &ContainerProfile,
+    program: &str,
+    dedicated: bool,
+) -> bool {
+    let temporary = prof.persistence == LaunchPersistence::Temporary;
+    let include_home = !temporary && !(dedicated && prof.shared);
+    let expected_group = if dedicated || !prof.shared {
+        None
+    } else {
+        Some(prof.share_group.as_deref().unwrap_or(prof.id.as_str()))
+    };
+    let expected_home_dir = if include_home {
+        prof.home_dir.as_deref()
+    } else {
+        None
+    };
+    let expected_home = if include_home && expected_home_dir.is_none() {
+        prof.home
+    } else {
+        None
+    };
+    let expected_mounts = if dedicated && prof.shared {
+        &[][..]
+    } else {
+        prof.mounts.as_slice()
+    };
+
     !is_demo_or_combo_entry(catalog_entry)
-        && catalog_entry.program() == expected.program()
-        && catalog_entry.image() == expected.image()
-        && catalog_entry.share_group == expected.share_group
-        && catalog_entry.home == expected.home
-        && catalog_entry.home_dir == expected.home_dir
-        && catalog_entry.mounts == expected.mounts
-        && catalog_entry.web == expected.web
-        && catalog_entry.audio == expected.audio
-        && catalog_entry.vfs_ro == expected.vfs_ro
-        && catalog_entry.allow_grants == expected.allow_grants
-        && catalog_entry.clipboard_policy == expected.clipboard_policy
-        && catalog_entry.render == expected.render
-        && catalog_entry.nvenc == expected.nvenc
-        && catalog_entry.vrbus == expected.vrbus
-        && catalog_entry.openvr == expected.openvr
-        && catalog_entry.memory_mib == expected.memory_mib
-        && catalog_entry.vcpus == expected.vcpus
-        && catalog_entry.wine_launch == expected.wine_launch
+        && catalog_entry.program() == program
+        && catalog_entry.image() == prof.image
+        && catalog_entry.share_group.as_deref() == expected_group
+        && catalog_entry.home == expected_home
+        && catalog_entry.home_dir.as_deref() == expected_home_dir
+        && catalog_entry.mounts.as_slice() == expected_mounts
+        && catalog_entry.web == prof.web
+        && catalog_entry.audio == prof.audio
+        && catalog_entry.vfs_ro == prof.vfs_ro
+        && catalog_entry.allow_grants == prof.allow_grants
+        && catalog_entry.clipboard_policy == prof.clipboard_policy
+        && catalog_entry.render == prof.render
+        && catalog_entry.nvenc == prof.nvenc
+        && catalog_entry.vrbus == prof.vrbus
+        && catalog_entry.openvr == prof.openvr
+        && catalog_entry.memory_mib == prof.memory_mib
+        && catalog_entry.vcpus == prof.vcpus
+        && catalog_entry.wine_launch.is_none()
+}
+
+fn validate_linux_app_scalars(
+    prof: &ContainerProfile,
+    program: &str,
+    app_label: &str,
+    dedicated: bool,
+) -> Result<(), &'static str> {
+    crate::linux_app::validate_entry_scalars(&crate::linux_app::EntryScalars {
+        image: &prof.image,
+        program,
+        label: app_label.trim(),
+        memory_mib: prof.memory_mib,
+        vcpus: prof.vcpus,
+        web: prof.web,
+        render: prof.render,
+        nvenc: prof.nvenc,
+        vrbus: prof.vrbus,
+        openvr: prof.openvr,
+        extra: None,
+        vr_grant: None,
+    })?;
+    if prof.mounts.len() > MAX_CONTAINER_MOUNTS {
+        return Err("too many container mounts");
+    }
+    if !dedicated && prof.shared {
+        let group = prof.share_group.as_deref().unwrap_or(prof.id.as_str());
+        if !crate::linux_app::valid_share_group(group) {
+            return Err("invalid container share group");
+        }
+    }
+    if prof.persistence == LaunchPersistence::Temporary
+        && let Some(ref hd) = prof.home_dir
+    {
+        crate::linux_app::validate_home_dir(hd)?;
+    }
+    Ok(())
 }
 
 /// Returns `true` when another application uses the saved home of `entry`. Only one guest can open a
@@ -1425,6 +1772,95 @@ pub fn can_dispatch_to_warm_zygote(
         && host_caps.matches_entry(entry)
 }
 
+fn select_linux_profile<'a>(
+    app: &AppRecord,
+    profiles: &'a [ContainerProfile],
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> Result<&'a ContainerProfile, String> {
+    match &app.container_target {
+        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
+            format!(
+                "Assigned container profile '{pid}' not found for {}",
+                app.label
+            )
+        }),
+        ContainerTarget::AnyShared => profiles
+            .iter()
+            .find(|p| {
+                p.shared
+                    && image_supports_program(
+                        &p.image,
+                        &app.command,
+                        catalog,
+                        discovered_image_programs,
+                    )
+            })
+            .or_else(|| profiles.iter().find(|p| p.shared))
+            .ok_or_else(|| {
+                format!(
+                    "No compatible shared container profile found for {}",
+                    app.label
+                )
+            }),
+        ContainerTarget::Dedicated => profiles
+            .iter()
+            .find(|p| {
+                image_supports_program(&p.image, &app.command, catalog, discovered_image_programs)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "No compatible container image/profile found for {}",
+                    app.label
+                )
+            }),
+    }
+}
+
+/// Zero-allocation lookup helper resolving an existing matching catalog index and profile reference
+/// for a [`AppBackend::LinuxContainer`] app (`None` if synthesis would be required).
+pub fn resolve_linux_catalog_entry<'a>(
+    app: &AppRecord,
+    profiles: &'a [ContainerProfile],
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> Result<Option<(usize, &'a ContainerProfile)>, String> {
+    let prof = select_linux_profile(app, profiles, catalog, discovered_image_programs)?;
+    let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
+    validate_linux_app_scalars(prof, &app.command, &app.label, is_dedicated)
+        .map_err(String::from)?;
+    if is_dedicated && prof.shared {
+        return Ok(None);
+    }
+    Ok(catalog
+        .iter()
+        .position(|e| entry_matches_profile_fields(e, prof, &app.command, is_dedicated))
+        .map(|idx| (idx, prof)))
+}
+
+fn build_placement_entry(
+    prof: &ContainerProfile,
+    program: &str,
+    app_label: &str,
+    is_dedicated: bool,
+) -> Result<(Entry, bool), String> {
+    let temporary = prof.persistence == LaunchPersistence::Temporary;
+    let include_home = !temporary && !(is_dedicated && prof.shared);
+    let shared = !is_dedicated && prof.shared;
+    let entry = prof
+        .build_launch_entry(LaunchEntrySpec {
+            program,
+            app_label,
+            shared,
+            share_group: prof.share_group.as_deref(),
+            include_home,
+            include_mounts: !(is_dedicated && prof.shared),
+            keep_memory: prof.keep_memory,
+        })
+        .map_err(String::from)?;
+    Ok((entry, temporary))
+}
+
 /// Resolves container placement for a [`AppBackend::LinuxContainer`] app BEFORE any direct
 /// catalog lookup:
 /// - Missing/deleted `Assigned(pid)` fails closed immediately (never falls back to row 0).
@@ -1436,49 +1872,35 @@ pub fn resolve_linux_placement(
     catalog: &[Entry],
     discovered_image_programs: &[(String, Vec<String>)],
 ) -> Result<ResolvedLinuxPlacement, String> {
-    let prof = match &app.container_target {
-        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
-            format!("Assigned container profile '{pid}' not found for {}", app.label)
-        })?,
-        ContainerTarget::AnyShared => profiles
-            .iter()
-            .find(|p| p.shared && image_supports_program(&p.image, &app.command, catalog, discovered_image_programs))
-            .or_else(|| profiles.iter().find(|p| p.shared))
-            .ok_or_else(|| format!("No compatible shared container profile found for {}", app.label))?,
-        ContainerTarget::Dedicated => profiles
-            .iter()
-            .find(|p| image_supports_program(&p.image, &app.command, catalog, discovered_image_programs))
-            .ok_or_else(|| format!("No compatible container image/profile found for {}", app.label))?,
-    };
-
-    let mut expected = prof
-        .app_entry(&app.command, &app.label)
+    let prof = select_linux_profile(app, profiles, catalog, discovered_image_programs)?;
+    let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
+    validate_linux_app_scalars(prof, &app.command, &app.label, is_dedicated)
         .map_err(String::from)?;
-    let temporary = prof.persistence == LaunchPersistence::Temporary;
-    if matches!(app.container_target, ContainerTarget::Dedicated) {
-        expected.share_group = None;
-        if prof.shared {
-            expected.home = None;
-            expected.home_dir = None;
-            expected.mounts.clear();
-        }
-    }
 
-    let allow_catalog = !matches!(app.container_target, ContainerTarget::Dedicated) || !prof.shared;
+    let allow_catalog = !is_dedicated || !prof.shared;
     if allow_catalog
         && let Some(idx) = catalog
             .iter()
-            .position(|e| entry_matches_profile_boundary(e, &expected))
+            .position(|e| entry_matches_profile_fields(e, prof, &app.command, is_dedicated))
     {
+        let share_group = if is_dedicated || !prof.shared {
+            None
+        } else {
+            Some(String::from(
+                prof.share_group.as_deref().unwrap_or(prof.id.as_str()),
+            ))
+        };
         return Ok(ResolvedLinuxPlacement::CatalogEntry {
             catalog_index: idx,
             profile_id: prof.id.clone(),
             profile_label: prof.label.clone(),
-            share_group: expected.share_group,
+            share_group,
             image: prof.image.clone(),
         });
     }
 
+    let (expected, temporary) =
+        build_placement_entry(prof, &app.command, &app.label, is_dedicated)?;
     Ok(ResolvedLinuxPlacement::Synthesized {
         entry: expected,
         profile_id: prof.id.clone(),
@@ -1527,22 +1949,8 @@ pub fn resolve_wine_placement(
     } else {
         "wine"
     };
-    let mut expected = prof
-        .to_launch_entry(program, &app.label)
-        .map_err(String::from)?;
-    let temporary = prof.persistence == LaunchPersistence::Temporary;
-    if matches!(app.container_target, ContainerTarget::Dedicated) {
-        expected.share_group = None;
-        if prof.shared {
-            expected.home = None;
-            expected.home_dir = None;
-            expected.mounts.clear();
-        }
-    }
-    if temporary {
-        expected.home = None;
-        expected.home_dir = None;
-    }
+    let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
+    let (mut expected, temporary) = build_placement_entry(prof, program, &app.label, is_dedicated)?;
 
     if program == "wine" && app.command != "wine" && !app.command.is_empty() {
         let mut resolved = resolve_wine_app_launch(app).map_err(String::from)?;
@@ -1554,7 +1962,10 @@ pub fn resolve_wine_placement(
                 {
                     return Err(format!(
                         "Container profile '{}' mount alias '{}' ({}:{:?}) conflicts with required Wine root '{req_path}'",
-                        prof.id, existing_alias.alias, existing_alias.host_path, existing_alias.mode
+                        prof.id,
+                        existing_alias.alias,
+                        existing_alias.host_path,
+                        existing_alias.mode
                     ));
                 }
             } else if let Some(existing_path) = expected
@@ -1562,16 +1973,17 @@ pub fn resolve_wine_placement(
                 .iter()
                 .find(|e| e.host_path.trim_end_matches('/') == req_path && e.mode == m.mode)
             {
-                let old_prefix = format!("/host/{}/", m.alias);
-                let new_prefix = format!("/host/{}/", existing_path.alias);
-                if let Some(rel) = resolved.spec.exe.strip_prefix(&old_prefix) {
-                    resolved.spec.exe = format!("{new_prefix}{rel}");
-                    resolved.spec.workdir = resolved
-                        .spec
-                        .exe
+                if let Some(rel) = resolved.spec.exe.strip_prefix("/host/winapp/") {
+                    let mut exe = String::with_capacity(7 + existing_path.alias.len() + rel.len());
+                    exe.push_str("/host/");
+                    exe.push_str(&existing_path.alias);
+                    exe.push('/');
+                    exe.push_str(rel);
+                    resolved.spec.workdir = exe
                         .rfind('/')
                         .filter(|&p| p > 0)
-                        .map(|p| String::from(&resolved.spec.exe[..p]));
+                        .map(|p| String::from(&exe[..p]));
+                    resolved.spec.exe = exe;
                 }
             } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
                 return Err(format!(
@@ -1630,8 +2042,67 @@ pub fn resolve_wine_placement(
 ///
 /// A new entry always gets it. An existing entry keeps the choice of the user. Without a saved choice
 /// an earlier install stopped before it could save the container, so the next one does it.
-pub fn joins_container(saved: &[AppRecord], app: &AppRecord, container: &ContainerTarget, added: bool) -> bool {
+pub fn joins_container(
+    saved: &[AppRecord],
+    app: &AppRecord,
+    container: &ContainerTarget,
+    added: bool,
+) -> bool {
     app.container_target != *container && (added || !saved.iter().any(|a| a.id == app.id))
+}
+
+#[inline]
+fn apply_override_fields(existing: &mut AppRecord, saved: AppRecord) {
+    if saved.source != existing.source {
+        return;
+    }
+    match existing.source {
+        AppSource::Native => {}
+        AppSource::Linux => {
+            if matches!(
+                saved.backend,
+                AppBackend::LinuxContainer | AppBackend::LinuxWine
+            ) {
+                existing.backend = saved.backend;
+            }
+            existing.container_target = saved.container_target;
+        }
+        AppSource::Windows => {
+            if matches!(
+                saved.backend,
+                AppBackend::LinuxWine | AppBackend::Windows11Vm
+            ) {
+                existing.backend = saved.backend;
+            }
+            existing.container_target = saved.container_target;
+        }
+    }
+}
+
+#[inline]
+fn index_and_apply_saved(
+    discovered: &mut Vec<AppRecord>,
+    saved_apps: Vec<AppRecord>,
+    table: &mut [HashSlot],
+) {
+    let mask = table.len() - 1;
+    for (idx, app) in discovered.iter().enumerate() {
+        let h = fnv1a_32(&[app.id.as_bytes()]);
+        insert_first_slot(table, mask, h, idx, |existing_idx| {
+            discovered[existing_idx].id == app.id
+        });
+    }
+    for saved in saved_apps {
+        let h = fnv1a_32(&[saved.id.as_bytes()]);
+        if let Some(existing_idx) = find_slot(table, mask, h, |idx| discovered[idx].id == saved.id)
+        {
+            apply_override_fields(&mut discovered[existing_idx], saved);
+        } else if saved.source != AppSource::Native {
+            let new_idx = discovered.len();
+            discovered.push(saved);
+            insert_first_slot(table, mask, h, new_idx, |_| false);
+        }
+    }
 }
 
 /// Overlays persisted `CRANCFG.DAT` [`AppRecord`] overrides onto freshly discovered apps.
@@ -1644,287 +2115,472 @@ pub fn joins_container(saved: &[AppRecord], app: &AppRecord, container: &Contain
 /// Non-native saved apps that were not discovered (such as custom entries or apps on a
 /// temporarily unmounted drive) are appended unchanged.
 pub fn apply_saved_app_overrides(discovered: &mut Vec<AppRecord>, saved_apps: Vec<AppRecord>) {
-    for saved in saved_apps {
-        if let Some(existing) = discovered.iter_mut().find(|a| a.id == saved.id) {
-            if saved.source != existing.source {
+    if discovered.len().saturating_mul(saved_apps.len()) <= 2_048 {
+        for saved in saved_apps {
+            if let Some(existing) = discovered.iter_mut().find(|a| a.id == saved.id) {
+                apply_override_fields(existing, saved);
+            } else if saved.source != AppSource::Native {
+                discovered.push(saved);
+            }
+        }
+        return;
+    }
+
+    let cap = (discovered.len() + saved_apps.len())
+        .saturating_mul(2)
+        .next_power_of_two()
+        .max(64);
+    if cap <= 512 {
+        let mut stack_table = [HashSlot::EMPTY; 512];
+        index_and_apply_saved(discovered, saved_apps, &mut stack_table[..cap]);
+    } else {
+        let mut table = alloc::vec![HashSlot::EMPTY; cap];
+        index_and_apply_saved(discovered, saved_apps, &mut table);
+    }
+}
+
+/// Zero-allocation borrowed resolution summary for a Windows 11 VM placement lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsTargetRef<'a> {
+    /// Trimmed executable path configured for the guest.
+    pub exe_path: &'a str,
+    /// Matched managed Windows 11 profile, when assigned or resolved to a shared profile.
+    pub profile: Option<&'a ContainerProfile>,
+    /// Whether this target uses a shared guest session.
+    pub shared: bool,
+    /// Whether the target profile launches ephemerally.
+    pub temporary: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HashSlot {
+    hash: u32,
+    index_plus_1: u32,
+}
+
+impl HashSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        index_plus_1: 0,
+    };
+}
+
+#[inline]
+fn fnv1a_32(parts: &[&[u8]]) -> u32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in parts {
+        for &b in *part {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+#[inline]
+fn insert_first_slot(
+    table: &mut [HashSlot],
+    mask: usize,
+    hash: u32,
+    index: usize,
+    mut matches: impl FnMut(usize) -> bool,
+) {
+    let mut pos = (hash as usize) & mask;
+    loop {
+        let slot = table[pos];
+        if slot.index_plus_1 == 0 {
+            table[pos] = HashSlot {
+                hash,
+                index_plus_1: (index + 1) as u32,
+            };
+            return;
+        }
+        if slot.hash == hash && matches((slot.index_plus_1 - 1) as usize) {
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+#[inline]
+fn find_slot(
+    table: &[HashSlot],
+    mask: usize,
+    hash: u32,
+    mut matches: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut pos = (hash as usize) & mask;
+    loop {
+        let slot = table[pos];
+        if slot.index_plus_1 == 0 {
+            return None;
+        }
+        let idx = (slot.index_plus_1 - 1) as usize;
+        if slot.hash == hash && matches(idx) {
+            return Some(idx);
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+#[inline]
+fn reset_slot_table(table: &mut Vec<HashSlot>, item_count: usize) -> usize {
+    let cap = (item_count.max(1) * 2).next_power_of_two().max(16);
+    table.clear();
+    table.resize(cap, HashSlot::EMPTY);
+    cap - 1
+}
+
+/// Flat open-addressed O(1) index accelerating profile/app/catalog lookups and zero-allocation
+/// launcher queries across 100–500-app catalogs.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogIndex {
+    profile_slots: Vec<HashSlot>,
+    app_slots: Vec<HashSlot>,
+    steam_slots: Vec<HashSlot>,
+    catalog_heads: Vec<u32>,
+    catalog_next: Vec<u32>,
+}
+
+impl CatalogIndex {
+    /// Creates an empty index whose backing vectors can be populated via [`Self::rebuild`].
+    pub const fn new() -> Self {
+        Self {
+            profile_slots: Vec::new(),
+            app_slots: Vec::new(),
+            steam_slots: Vec::new(),
+            catalog_heads: Vec::new(),
+            catalog_next: Vec::new(),
+        }
+    }
+
+    /// Builds a new index over `profiles`, `apps`, and `catalog`.
+    pub fn build(profiles: &[ContainerProfile], apps: &[AppRecord], catalog: &[Entry]) -> Self {
+        let mut idx = Self::new();
+        idx.rebuild(profiles, apps, catalog);
+        idx
+    }
+
+    /// Rebuilds the index in-place over updated slices, reusing existing vector capacities.
+    pub fn rebuild(
+        &mut self,
+        profiles: &[ContainerProfile],
+        apps: &[AppRecord],
+        catalog: &[Entry],
+    ) {
+        let prof_mask = reset_slot_table(&mut self.profile_slots, profiles.len());
+        for (i, p) in profiles.iter().enumerate() {
+            let h = fnv1a_32(&[p.id.as_bytes()]);
+            insert_first_slot(&mut self.profile_slots, prof_mask, h, i, |k| {
+                profiles[k].id == p.id
+            });
+        }
+
+        let app_mask = reset_slot_table(&mut self.app_slots, apps.len());
+        let steam_count = apps.iter().filter(|a| a.steam_app_id.is_some()).count();
+        let steam_mask = reset_slot_table(&mut self.steam_slots, steam_count);
+        for (i, a) in apps.iter().enumerate() {
+            let h = fnv1a_32(&[a.id.as_bytes()]);
+            insert_first_slot(&mut self.app_slots, app_mask, h, i, |k| apps[k].id == a.id);
+            if let Some(ref sid) = a.steam_app_id {
+                let sh = fnv1a_32(&[sid.as_bytes()]);
+                insert_first_slot(&mut self.steam_slots, steam_mask, sh, i, |k| {
+                    apps[k].steam_app_id.as_deref() == Some(sid.as_str())
+                });
+            }
+        }
+
+        let cat_cap = (catalog.len().max(1) * 2).next_power_of_two().max(16);
+        let cat_mask = cat_cap - 1;
+        self.catalog_heads.clear();
+        self.catalog_heads.resize(cat_cap, 0);
+        self.catalog_next.clear();
+        self.catalog_next.resize(catalog.len(), 0);
+        // Walk backwards so linked lists preserve ascending catalog index order.
+        for (i, entry) in catalog.iter().enumerate().rev() {
+            let bucket = (fnv1a_32(&[entry.image().as_bytes(), b"\0", entry.program().as_bytes()])
+                as usize)
+                & cat_mask;
+            self.catalog_next[i] = self.catalog_heads[bucket];
+            self.catalog_heads[bucket] = (i + 1) as u32;
+        }
+    }
+
+    /// Looks up a container profile by exact ID in O(1) average time with zero allocations.
+    pub fn find_profile<'a>(
+        &self,
+        profiles: &'a [ContainerProfile],
+        id: &str,
+    ) -> Option<&'a ContainerProfile> {
+        let mask = self.profile_slots.len().checked_sub(1)?;
+        let h = fnv1a_32(&[id.as_bytes()]);
+        find_slot(&self.profile_slots, mask, h, |idx| {
+            profiles.get(idx).is_some_and(|p| p.id == id)
+        })
+        .and_then(|idx| profiles.get(idx))
+    }
+
+    /// Looks up an application record by exact ID in O(1) average time with zero allocations.
+    pub fn find_app<'a>(&self, apps: &'a [AppRecord], id: &str) -> Option<&'a AppRecord> {
+        let mask = self.app_slots.len().checked_sub(1)?;
+        let h = fnv1a_32(&[id.as_bytes()]);
+        find_slot(&self.app_slots, mask, h, |idx| {
+            apps.get(idx).is_some_and(|a| a.id == id)
+        })
+        .and_then(|idx| apps.get(idx))
+    }
+
+    /// Looks up an application record by `steam_app_id` in O(1) average time with zero allocations.
+    pub fn find_app_by_steam_id<'a>(
+        &self,
+        apps: &'a [AppRecord],
+        steam_app_id: &str,
+    ) -> Option<&'a AppRecord> {
+        let mask = self.steam_slots.len().checked_sub(1)?;
+        let h = fnv1a_32(&[steam_app_id.as_bytes()]);
+        find_slot(&self.steam_slots, mask, h, |idx| {
+            apps.get(idx)
+                .is_some_and(|a| a.steam_app_id.as_deref() == Some(steam_app_id))
+        })
+        .and_then(|idx| apps.get(idx))
+    }
+
+    /// Looks up a synthesized/migrated Linux app for `(image, program)` matching
+    /// [`matches_linux_install`] in O(1) time with zero heap allocations.
+    pub fn find_linux_app<'a>(
+        &self,
+        apps: &'a [AppRecord],
+        image: &str,
+        program: &str,
+    ) -> Option<&'a AppRecord> {
+        let mask = self.app_slots.len().checked_sub(1)?;
+        let parts = ["linux_", image, "_", program];
+        let mut buf = [0u8; 64];
+        let san_len = sanitize_parts_to_stack(&parts, &mut buf);
+        let h1 = fnv1a_32(&[&buf[..san_len]]);
+        if let Some(idx) = find_slot(&self.app_slots, mask, h1, |idx| {
+            apps.get(idx)
+                .is_some_and(|a| matches_linux_install(a, image, program))
+        }) {
+            return apps.get(idx);
+        }
+        let raw_len = 6 + image.len() + 1 + program.len();
+        if raw_len >= 64 {
+            let mut cbuf = [0u8; 61];
+            let clen = compact_linux_id_to_stack(&parts, image, &mut cbuf);
+            let h2 = fnv1a_32(&[&cbuf[..clen]]);
+            if let Some(idx) = find_slot(&self.app_slots, mask, h2, |idx| {
+                apps.get(idx)
+                    .is_some_and(|a| matches_linux_install(a, image, program))
+            }) {
+                return apps.get(idx);
+            }
+        }
+        None
+    }
+
+    /// Appends matching app indices into `out` filtering by optional backend, source, and
+    /// case-insensitive ASCII substring query across label/command/id with zero heap allocations.
+    pub fn filter_apps_into(
+        &self,
+        apps: &[AppRecord],
+        backend: Option<AppBackend>,
+        source: Option<AppSource>,
+        query: &str,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let trimmed = query.trim();
+        let mut lower_query = [0u8; 64];
+        let qlen = trimmed.len().min(lower_query.len());
+        let qbytes = trimmed.as_bytes();
+        for i in 0..qlen {
+            lower_query[i] = qbytes[i].to_ascii_lowercase();
+        }
+        let needle = &lower_query[..qlen];
+        for (idx, app) in apps.iter().enumerate() {
+            if let Some(b) = backend
+                && app.backend != b
+            {
                 continue;
             }
-            match existing.source {
-                AppSource::Native => {}
-                AppSource::Linux => {
-                    if matches!(saved.backend, AppBackend::LinuxContainer | AppBackend::LinuxWine) {
-                        existing.backend = saved.backend;
-                    }
-                    existing.container_target = saved.container_target;
+            if let Some(s) = source
+                && app.source != s
+            {
+                continue;
+            }
+            if !needle.is_empty()
+                && !contains_ascii_ignore_case(&app.label, needle)
+                && !contains_ascii_ignore_case(&app.command, needle)
+                && !contains_ascii_ignore_case(&app.id, needle)
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+    }
+
+    fn image_supports_program_indexed(
+        &self,
+        image: &str,
+        program: &str,
+        catalog: &[Entry],
+        discovered_image_programs: &[(String, Vec<String>)],
+    ) -> bool {
+        if let Some(mask) = self.catalog_heads.len().checked_sub(1) {
+            let bucket = (fnv1a_32(&[image.as_bytes(), b"\0", program.as_bytes()]) as usize) & mask;
+            let mut head = self.catalog_heads[bucket];
+            while head != 0 {
+                let idx = (head - 1) as usize;
+                let entry = &catalog[idx];
+                if !is_demo_or_combo_entry(entry)
+                    && entry.image() == image
+                    && entry.program() == program
+                {
+                    return true;
                 }
-                AppSource::Windows => {
-                    if matches!(saved.backend, AppBackend::LinuxWine | AppBackend::Windows11Vm) {
-                        existing.backend = saved.backend;
-                    }
-                    existing.container_target = saved.container_target;
+                head = self.catalog_next[idx];
+            }
+        }
+        discovered_image_programs
+            .iter()
+            .any(|(img, progs)| img == image && progs.iter().any(|p| p == program))
+    }
+
+    /// Resolves an existing catalog index + borrowed profile reference using the O(1) index
+    /// (`0` heap allocations on hit).
+    pub fn resolve_linux_catalog_entry<'a>(
+        &self,
+        app: &AppRecord,
+        profiles: &'a [ContainerProfile],
+        catalog: &[Entry],
+        discovered_image_programs: &[(String, Vec<String>)],
+    ) -> Result<Option<(usize, &'a ContainerProfile)>, String> {
+        let prof = match &app.container_target {
+            ContainerTarget::Assigned(pid) => {
+                self.find_profile(profiles, pid).ok_or_else(|| {
+                    format!(
+                        "Assigned container profile '{pid}' not found for {}",
+                        app.label
+                    )
+                })?
+            }
+            ContainerTarget::AnyShared => profiles
+                .iter()
+                .find(|p| {
+                    p.shared
+                        && self.image_supports_program_indexed(
+                            &p.image,
+                            &app.command,
+                            catalog,
+                            discovered_image_programs,
+                        )
+                })
+                .or_else(|| profiles.iter().find(|p| p.shared))
+                .ok_or_else(|| {
+                    format!(
+                        "No compatible shared container profile found for {}",
+                        app.label
+                    )
+                })?,
+            ContainerTarget::Dedicated => profiles
+                .iter()
+                .find(|p| {
+                    self.image_supports_program_indexed(
+                        &p.image,
+                        &app.command,
+                        catalog,
+                        discovered_image_programs,
+                    )
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "No compatible container image/profile found for {}",
+                        app.label
+                    )
+                })?,
+        };
+        let is_dedicated = matches!(app.container_target, ContainerTarget::Dedicated);
+        validate_linux_app_scalars(prof, &app.command, &app.label, is_dedicated)
+            .map_err(String::from)?;
+        if is_dedicated && prof.shared {
+            return Ok(None);
+        }
+        if let Some(mask) = self.catalog_heads.len().checked_sub(1) {
+            let bucket =
+                (fnv1a_32(&[prof.image.as_bytes(), b"\0", app.command.as_bytes()]) as usize) & mask;
+            let mut head = self.catalog_heads[bucket];
+            while head != 0 {
+                let idx = (head - 1) as usize;
+                if entry_matches_profile_fields(&catalog[idx], prof, &app.command, is_dedicated) {
+                    return Ok(Some((idx, prof)));
+                }
+                head = self.catalog_next[idx];
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a borrowed Windows 11 VM placement target in O(1) time with zero heap allocations.
+    pub fn resolve_windows_target_ref<'a>(
+        &self,
+        app: &'a AppRecord,
+        profiles: &'a [ContainerProfile],
+    ) -> Result<WindowsTargetRef<'a>, String> {
+        let exe_path = validate_windows_app_command(app)?;
+        match &app.container_target {
+            ContainerTarget::Assigned(pid) => {
+                let Some(prof) = self.find_profile(profiles, pid) else {
+                    return Err(format!(
+                        "Assigned Windows container profile '{pid}' does not exist."
+                    ));
+                };
+                if !is_windows_vm_profile(prof) {
+                    return Err(format!(
+                        "Assigned profile '{pid}' ('{}') is not a compatible managed Windows 11 image.",
+                        prof.image
+                    ));
+                }
+                Ok(WindowsTargetRef {
+                    exe_path,
+                    profile: Some(prof),
+                    shared: prof.shared,
+                    temporary: prof.persistence == LaunchPersistence::Temporary,
+                })
+            }
+            ContainerTarget::AnyShared => {
+                if let Some(prof) = profiles
+                    .iter()
+                    .find(|p| p.shared && is_windows_vm_profile(p))
+                {
+                    Ok(WindowsTargetRef {
+                        exe_path,
+                        profile: Some(prof),
+                        shared: true,
+                        temporary: prof.persistence == LaunchPersistence::Temporary,
+                    })
+                } else {
+                    Ok(WindowsTargetRef {
+                        exe_path,
+                        profile: None,
+                        shared: true,
+                        temporary: false,
+                    })
                 }
             }
-        } else if saved.source != AppSource::Native {
-            discovered.push(saved);
+            ContainerTarget::Dedicated => Ok(WindowsTargetRef {
+                exe_path,
+                profile: None,
+                shared: false,
+                temporary: false,
+            }),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_new_package_finds_its_container_by_id_or_by_a_unique_image() {
-        let entries = crate::linux_app::parse(
-            b"pkg_a one A\npkg_a two B\npkg_b app C\npkg_c app+share=work D\npkg_c other+share=work E",
-        )
-        .unwrap();
-        let (mut profiles, _) = synthesize_from_linux_entries(&entries);
-        let id = |wanted: &str| install_target(&profiles, wanted).map(|p| p.id.as_str());
-        assert_eq!(id("pkg_a_two"), Ok("pkg_a_two"));
-        assert_eq!(id("pkg_b"), Ok("pkg_b_app"));
-        assert_eq!(id("pkg_c"), Ok("pkg_c_work"));
-        assert!(id("pkg_a").unwrap_err().contains("More than one container"));
-        assert!(id("pkg_").is_err() && id("").is_err());
-        // A container can have the image name of another one as its ID.
-        profiles[2].id = String::from("pkg_c");
-        assert_eq!(install_target(&profiles, "pkg_c").unwrap().image, "pkg_b");
-        profiles[2].image = String::from("pkgbuilder");
-        assert!(install_target(&profiles, "pkg_c").is_err());
-    }
-
-    #[test]
-    fn an_added_application_starts_with_the_settings_of_its_container() {
-        for (row, expected_group, home) in [
-            (
-                "pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A",
-                "work",
-                None,
-            ),
-            (
-                "pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A",
-                "one",
-                Some("/vol0/homes/pkg_a"),
-            ),
-            (
-                "pkg_a one+web+audio+render=venus A",
-                "one",
-                None,
-            ),
-            (
-                "pkg_a one+share=work+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A",
-                "work",
-                Some("/vol0/homes/pkg_a"),
-            ),
-        ] {
-            let mut entries = crate::linux_app::parse(row.as_bytes()).unwrap();
-            let before = entries[0].clone();
-            let saved_cfg = crate::system_config::SystemConfig::default();
-            let (profiles, _) = synthesize_from_linux_entries(&entries);
-            let target = install_target(&profiles, "pkg_a").unwrap();
-            assert!(target.added_entry("two", "B").is_ok());
-            let added = add_app_to_container(&mut entries, &saved_cfg, target, "two", "B").unwrap();
-            assert_eq!(added.installed, crate::linux_app::InstalledEntry::Added(String::from("B")));
-            assert!(added.catalog_changed);
-            assert_eq!(added.share_group.as_deref(), Some(expected_group));
-            assert_eq!(added.promoted, before.share_group.is_none());
-
-            let saved = crate::linux_app::format_catalog(&entries).unwrap();
-            if home.is_some() {
-                assert!(saved.contains("#group-home\n"), "expected #group-home in:\n{saved}");
-            }
-            assert_eq!(crate::linux_app::parse(saved.as_bytes()).unwrap(), entries);
-            assert_eq!(entries[0].share_group.as_deref(), Some(expected_group));
-            assert_eq!(entries[1].share_group.as_deref(), Some(expected_group));
-            assert_eq!((entries[0].home, entries[0].home_dir.as_deref()), (None, home));
-            assert_eq!((entries[1].home, entries[1].home_dir.as_deref()), (None, home));
-            let settings = |e: &Entry| (e.web, e.audio, e.vfs_ro, e.allow_grants, e.render, e.memory_mib, e.vcpus);
-            assert_eq!(settings(&entries[1]), settings(&before));
-            assert_eq!(entries[1].mounts, before.mounts);
-            assert_eq!(entries[1].clipboard_policy, before.clipboard_policy);
-
-            // Both applications share one container profile, and one guest when they have a folder home.
-            let (after, apps) = synthesize_from_linux_entries(&entries);
-            assert_eq!(after.len(), 1);
-            assert!(after[0].shared);
-            assert_eq!(after[0].id, added.profile_id);
-            let placed = resolve_linux_placement(&apps[1], &after, &entries, &[]).unwrap();
-            let ResolvedLinuxPlacement::CatalogEntry { catalog_index, profile_id, .. } = placed else {
-                panic!("no catalog entry: {placed:?}");
-            };
-            assert_eq!(catalog_index, 1);
-            assert_eq!(profile_id, after[0].id);
-            for entry in &entries {
-                assert_eq!(shares_home(entry, &after, &apps), home.is_some());
-            }
-        }
-
-        // Switching a saved profile to Temporary clears home_dir on the added entry.
-        let entries = crate::linux_app::parse(b"pkg_a one+share=work+home=dir:/vol0/homes/pkg_a A").unwrap();
-        let (mut profiles, _) = synthesize_from_linux_entries(&entries);
-        profiles[0].persistence = LaunchPersistence::Temporary;
-        assert_eq!(profiles[0].added_entry("two", "B").unwrap().home_dir, None);
-
-        // Containers with a legacy CRANVOL1 home volume or a mount without a folder home are rejected.
-        for row in [
-            "pkg_a one+share=work+mount=docs=/vol0/docs:ro A",
-            "pkg_a one+mount=docs=/vol0/docs:ro A",
-            "pkg_a one+share=work+home=00112233445566778899aabbccddeeff A",
-            "pkg_a one+home=00112233445566778899aabbccddeeff A",
-        ] {
-            let entries = crate::linux_app::parse(row.as_bytes()).unwrap();
-            let (profiles, _) = synthesize_from_linux_entries(&entries);
-            assert!(profiles[0].added_entry("two", "B").is_err(), "{row}");
-        }
-    }
-
-    #[test]
-    fn a_repeated_install_saves_a_container_that_the_first_one_did_not_save() {
-        let entries = crate::linux_app::parse(b"pkg_a one+share=work A\npkg_a two+share=work B").unwrap();
-        let (_, mut apps) = synthesize_from_linux_entries(&entries);
-        let mine = ContainerTarget::Assigned(String::from("mine"));
-        assert!(joins_container(&[], &apps[1], &mine, true));
-        assert!(joins_container(&[], &apps[1], &mine, false));
-
-        // The user moved the application to another container after the first install.
-        apps[1].container_target = ContainerTarget::Dedicated;
-        let saved = [apps[1].clone()];
-        assert!(!joins_container(&saved, &apps[1], &mine, false));
-        assert!(joins_container(&saved, &apps[1], &mine, true));
-        apps[1].container_target = mine.clone();
-        assert!(!joins_container(&saved, &apps[1], &mine, true));
-    }
-
-    #[test]
-    fn only_applications_with_one_home_need_one_guest() {
-        let place = |rows: &str| {
-            let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
-            let (profiles, apps) = synthesize_from_linux_entries(&entries);
-            // The launcher gives an application the home of its container.
-            apps.iter()
-                .map(|app| match resolve_linux_placement(app, &profiles, &entries, &[]).unwrap() {
-                    ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } => {
-                        shares_home(&entries[catalog_index], &profiles, &apps)
-                    }
-                    ResolvedLinuxPlacement::Synthesized { entry, .. } => shares_home(&entry, &profiles, &apps),
-                })
-                .collect::<Vec<_>>()
-        };
-        const HOME: &str = "home=dir:/vol0/homes/a";
-        for line in ["", "#group-home\n"] {
-            assert_eq!(place(&format!("a one+share=work+{HOME} A\n{line}a two+share=work B\n")), [true, true]);
-        }
-        // One application, another image, another group or no home.
-        assert_eq!(place(&format!("a one+share=work+{HOME} A\n")), [false]);
-        assert_eq!(place(&format!("a one+share=work+{HOME} A\nb two+share=work B\n")), [false, false]);
-        assert_eq!(place(&format!("a one+share=work+{HOME} A\na two+share=play B\n")), [false, false]);
-        assert_eq!(place("a one+share=work A\na two+share=work B\n"), [false, false]);
-        assert_eq!(place(&format!("a one+{HOME} A\na two+share=work B\n")), [false, false]);
-        // Wine keeps its own guest, so it does not change the other application.
-        assert_eq!(place(&format!("a one+share=work+{HOME} A\na steam+share=work B\n")), [false, false]);
-
-        // A dedicated launch and a temporary launch do not use the home of the group.
-        let rows = format!("a one+share=work+{HOME} A\na two+share=work B\n");
-        let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
-        let (profiles, mut apps) = synthesize_from_linux_entries(&entries);
-        apps[1].container_target = ContainerTarget::Dedicated;
-        let placed = resolve_linux_placement(&apps[1], &profiles, &entries, &[]).unwrap();
-        let ResolvedLinuxPlacement::Synthesized { entry, .. } = placed else { panic!("{placed:?}") };
-        assert_eq!((entry.home_dir.as_deref(), entry.share_group.as_deref()), (None, None));
-        assert!(!shares_home(&entry, &profiles, &apps));
-        assert!(!shares_home(&entries[0], &profiles, &apps));
-    }
-
-    #[test]
-    fn filters_combos_and_demos_cleanly() {
-        let demo = Entry::new(
-            "venus".into(),
-            "venuscheck".into(),
-            "Venus GPU Check".into(),
-            false, false, false, None, Some(Backend::Venus), false, false, None, None, None, 0, 0,
-        ).unwrap();
-        let combo = Entry::new(
-            "shared_chrome_keepassxc".into(),
-            "shared".into(),
-            "Chrome + KeePassXC".into(),
-            true, true, false, None, Some(Backend::Venus), false, false, None, None, None, 0, 0,
-        ).unwrap();
-        let chrome = Entry::new(
-            "chrome".into(),
-            "chrome".into(),
-            "Google Chrome".into(),
-            true, true, false, None, Some(Backend::Venus), false, false, None, None, None, 0, 0,
-        ).unwrap();
-        assert!(is_demo_or_combo_entry(&demo));
-        assert!(is_demo_or_combo_entry(&combo));
-        assert!(!is_demo_or_combo_entry(&chrome));
-
-        let (profs, apps) = synthesize_from_linux_entries(&[demo, combo, chrome]);
-        assert_eq!(profs.len(), 1);
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].label, "Google Chrome");
-    }
-
-    #[test]
-    fn focus_rule_distinguishes_saved_and_temporary_across_launch_triggers() {
-        // App Open (System Settings -> Apps -> Open):
-        // Temporary never focuses a running Saved (or Temporary) session; Saved focuses only Saved.
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: false }, true),
-            FocusRunningSession::Never
-        );
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: false }, false),
-            FocusRunningSession::MatchingMode { saved: true }
-        );
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::AppOpen { has_open_file: true }, false),
-            FocusRunningSession::Never
-        );
-
-        // Explicit StartGuest (All Containers / context menu / VR):
-        // Temporary always starts fresh; Saved focuses only a running Saved session (never Temporary).
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::ExplicitGuestStart, true),
-            FocusRunningSession::Never
-        );
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::ExplicitGuestStart, false),
-            FocusRunningSession::MatchingMode { saved: true }
-        );
-
-        // Launcher / Dock icon (OpenOrResumeContainer):
-        // Only focuses a running session matching the configured mode; switching Saved <-> Temporary
-        // never raises the opposite mode.
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::ContainerIcon, true),
-            FocusRunningSession::MatchingMode { saved: false }
-        );
-        assert_eq!(
-            focus_rule_for_launch(LaunchTrigger::ContainerIcon, false),
-            FocusRunningSession::MatchingMode { saved: true }
-        );
-    }
-
-    #[test]
-    fn ephemeral_session_applies_only_to_temporary_override_of_persistent_home() {
-        let entries = crate::linux_app::parse(
-            b"desktop note_dir+home=dir:/vol0/homes/note NoteDir\n\
-              desktop note_vol+home=00112233445566778899aabbccddeeff NoteVol\n\
-              desktop calc Calc\n",
-        )
-        .unwrap();
-        let (persistent_dir, persistent_vol, stateless) = (&entries[0], &entries[1], &entries[2]);
-        assert!(persistent_dir.has_persistent_home());
-        assert!(persistent_vol.has_persistent_home());
-        assert!(!stateless.has_persistent_home());
-
-        assert!(is_ephemeral_session(persistent_dir, true));
-        assert!(!is_ephemeral_session(persistent_dir, false));
-        assert!(is_ephemeral_session(persistent_vol, true));
-        assert!(!is_ephemeral_session(persistent_vol, false));
-        assert!(!is_ephemeral_session(stateless, true));
-        assert!(!is_ephemeral_session(stateless, false));
-    }
-}
+#[path = "tests/app_model_tests.rs"]
+mod tests;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure preemptive multi-VM AP vCPU runqueue and ASID allocator for AMD `SVM`.
 //!
 //! Multiplexes up to [`MAX_POOL_SLOTS`] concurrent multi-vCPU Linux containers (each up to
@@ -17,12 +19,21 @@ use alloc::vec::Vec;
 use crate::guest_memory::SLOTS;
 use crate::mp_table::MAX_VM_VCPUS;
 
-/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS`).
-pub const MAX_POOL_SLOTS: usize = SLOTS - 2;
+/// Maximum concurrent Linux application VMs multiplexed on the shared AP vCPU pool.
+pub const MAX_APP_SLOTS: usize = SLOTS - 2;
+/// The slot after them belongs to the guest with the firmware of a computer. Only one runs at a time.
+pub const UEFI_SLOT: usize = MAX_APP_SLOTS;
+/// Maximum concurrent guests on the shared AP vCPU pool.
+pub const MAX_POOL_SLOTS: usize = UEFI_SLOT + 1;
+const _: () = assert!(MAX_POOL_SLOTS <= u64::BITS as usize, "one bit for each guest");
 /// Maximum physical AP worker threads managed by the shared pool.
 pub const MAX_POOL_APS: usize = 32;
 /// Default preemptive time-slice duration in microseconds when another vCPU is runnable.
 pub const DEFAULT_SLICE_US: u64 = 2_000;
+/// Default sliding-window duration in TSC ticks for recent guest active-demand hysteresis.
+pub const DEFAULT_DEMAND_WINDOW_TSC: u64 = 500_000_000;
+/// Default minimum warm worker floor kept while multiple pooled VMs share cores with compute bursts.
+pub const DEFAULT_COMPUTE_POOL_FLOOR: usize = 2;
 
 const SLICE_UNITS: i64 = 10_000;
 const MAX_WAKE_LAG: i64 = SLICE_UNITS;
@@ -97,14 +108,32 @@ pub enum PickDecision {
 /// Snapshot of pool scheduler telemetry for diagnostics and `/vm/status`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
+    /// Active non-draining pool AP workers.
     pub active_workers: usize,
+    /// Pool AP workers currently executing a guest vCPU slice (`current.is_some()`).
+    pub busy_workers: usize,
+    /// Active non-draining pool AP workers not currently running a guest vCPU (`current.is_none()`).
+    pub idle_workers: usize,
+    /// Currently registered pooled VMs.
     pub pooled_vms: usize,
+    /// Guest vCPUs waiting in the runnable queue (excludes vCPUs currently running inside workers).
     pub runnable_vcpus: usize,
+    /// Total preemptive slice yields recorded.
     pub preemptions: u64,
+    /// Total vCPU wakeup events processed.
     pub wakeups: u64,
+    /// Total cross-AP vCPU migrations.
     pub migrations: u64,
     /// How often a worker found nothing to do and went to sleep.
     pub sleeps: u64,
+}
+
+/// How long the sleeping vCPUs of a guest waited for a core after a timer or another event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreWaits {
+    pub count: u64,
+    pub sum_tsc: u64,
+    pub longest_tsc: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +196,8 @@ struct VcpuSlot {
     last_ap_idx: u8,
     vruntime: u64,
     halted_at_turn: u64,
+    /// An event ended the sleep at this time. The vCPU has no core yet.
+    woken_tsc: Option<u64>,
 }
 
 impl VcpuSlot {
@@ -180,6 +211,7 @@ impl VcpuSlot {
             last_ap_idx: u8::MAX,
             vruntime: 0,
             halted_at_turn: 0,
+            woken_tsc: None,
         }
     }
 }
@@ -194,12 +226,18 @@ pub struct PoolScheduler {
     /// The processors of these guests run only when no other one waits.
     vm_background: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
+    vm_waits: [CoreWaits; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     /// The queue head that already waited for a vCPU with a warm cache.
     passed_over: Option<VcpuKey>,
     /// No halted vCPU has an earlier deadline. A wakeup can leave the value too early.
     next_deadline: Option<u64>,
     dedicated_demand: usize,
+    compute_demand: usize,
+    demand_window_tsc: u64,
+    demand_bucket_start_tsc: u64,
+    demand_bucket_peak: usize,
+    demand_prev_peak: usize,
     max_asid: u32,
     next_asid: u32,
     asid_epoch: u64,
@@ -227,10 +265,16 @@ impl PoolScheduler {
             vm_frozen: [false; MAX_POOL_SLOTS],
             vm_background: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
+            vm_waits: [CoreWaits::default(); MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
             next_deadline: None,
             dedicated_demand: 0,
+            compute_demand: 0,
+            demand_window_tsc: DEFAULT_DEMAND_WINDOW_TSC,
+            demand_bucket_start_tsc: 0,
+            demand_bucket_peak: 0,
+            demand_prev_peak: 0,
             max_asid,
             next_asid: if max_asid >= 2 { 2 } else { 1 },
             asid_epoch: 1,
@@ -320,9 +364,152 @@ impl PoolScheduler {
         out
     }
 
+    /// Requests up to `count` currently idle (`current.is_none()`) non-draining workers to exit
+    /// gracefully, preferring idle workers without a timer alarm first so timer handoffs stay
+    /// minimal. Never preempts a worker currently running a guest vCPU.
+    pub fn request_drain_idle_workers(&mut self, count: usize) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        if count == 0 {
+            return out;
+        }
+        for no_alarm_first in [true, false] {
+            for idx in (0..MAX_POOL_APS).rev() {
+                if out.len() >= count {
+                    return out;
+                }
+                let w = &mut self.workers[idx];
+                if w.active
+                    && !w.draining
+                    && w.current.is_none()
+                    && (!no_alarm_first || w.alarm.is_none())
+                {
+                    w.draining = true;
+                    out.push((idx, w.apic_id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Configures the sliding demand-window bucket duration in TSC ticks for hysteresis.
+    pub fn set_demand_window_tsc(&mut self, window_tsc: u64) {
+        self.demand_window_tsc = window_tsc.max(1);
+    }
+
     /// Number of currently active (non-draining) pool AP workers.
     pub fn active_worker_count(&self) -> usize {
         self.workers.iter().filter(|w| w.active && !w.draining).count()
+    }
+
+    /// Number of active pool AP workers currently executing a guest vCPU (`current.is_some()`).
+    pub fn busy_worker_count(&self) -> usize {
+        self.workers.iter().filter(|w| w.active && w.current.is_some()).count()
+    }
+
+    /// Number of non-draining pool AP workers currently idle (`current.is_none()`).
+    pub fn idle_worker_count(&self) -> usize {
+        self.workers
+            .iter()
+            .filter(|w| w.active && !w.draining && w.current.is_none())
+            .count()
+    }
+
+    /// Instantaneous guest demand across the pool: currently running vCPUs inside pool workers
+    /// plus runnable vCPUs waiting in `runq` (`busy_workers + runq.len()`).
+    pub fn active_demand(&self) -> usize {
+        self.busy_worker_count().saturating_add(self.runq.len())
+    }
+
+    fn record_current_demand(&mut self) {
+        let d = self.active_demand();
+        if d > self.demand_bucket_peak {
+            self.demand_bucket_peak = d;
+        }
+    }
+
+    /// Samples current `active_demand` into the 2-bucket sliding peak window at `now_tsc` and
+    /// returns the resulting [`Self::recent_peak_demand`].
+    pub fn observe_demand(&mut self, now_tsc: u64) -> usize {
+        let d = self.active_demand();
+        if self.demand_bucket_start_tsc == 0 || now_tsc < self.demand_bucket_start_tsc {
+            self.demand_bucket_start_tsc = now_tsc;
+            self.demand_bucket_peak = self.demand_bucket_peak.max(d);
+        } else {
+            let elapsed = now_tsc.saturating_sub(self.demand_bucket_start_tsc);
+            let win = self.demand_window_tsc.max(1);
+            if elapsed >= win.saturating_mul(2) {
+                self.demand_prev_peak = 0;
+                self.demand_bucket_peak = d;
+                self.demand_bucket_start_tsc = now_tsc;
+            } else if elapsed >= win {
+                self.demand_prev_peak = self.demand_bucket_peak;
+                self.demand_bucket_peak = d;
+                self.demand_bucket_start_tsc = now_tsc;
+            } else if d > self.demand_bucket_peak {
+                self.demand_bucket_peak = d;
+            }
+        }
+        self.recent_peak_demand()
+    }
+
+    /// Recent high-water mark of `busy_workers + runq.len()` across the active hysteresis window.
+    pub fn recent_peak_demand(&self) -> usize {
+        self.active_demand()
+            .max(self.demand_bucket_peak)
+            .max(self.demand_prev_peak)
+    }
+
+    /// Reserves `count` free APs for an active parallel compute consumer (e.g. hybrid/CPU LLM
+    /// `parallel_run`), causing excess idle pool workers to yield while preserving live/recent
+    /// guest demand.
+    pub fn reserve_compute_demand(&mut self, count: usize) {
+        self.compute_demand = self.compute_demand.saturating_add(count);
+    }
+
+    /// Releases `count` APs from the active parallel compute reservation.
+    pub fn release_compute_demand(&mut self, count: usize) {
+        self.compute_demand = self.compute_demand.saturating_sub(count);
+    }
+
+    /// Number of APs currently requested by active parallel compute consumers.
+    pub fn pending_compute_demand(&self) -> usize {
+        self.compute_demand
+    }
+
+    /// Minimum pool workers to preserve while parallel compute demand is active so live and
+    /// recently active guest vCPUs (e.g. moving windows + `storage-service`) never starve.
+    pub fn min_workers_for_compute(
+        &self,
+        desired_vcpus: usize,
+        min_moving_floor: usize,
+    ) -> usize {
+        if self.active_vm_count() == 0 || desired_vcpus == 0 {
+            return 0;
+        }
+        let floor = min_moving_floor.clamp(1, self.active_vm_count());
+        self.recent_peak_demand()
+            .max(floor)
+            .min(desired_vcpus)
+            .min(MAX_POOL_APS)
+    }
+
+    /// Computes how many additional **idle** pool workers may be drained non-blockingly for
+    /// pending parallel compute demand without dropping below `min_workers_for_compute` or
+    /// preempting any currently running guest vCPU.
+    pub fn additional_idle_drain_for_compute(
+        &self,
+        desired_vcpus: usize,
+        avail_aps: usize,
+        min_moving_floor: usize,
+    ) -> usize {
+        let total_needed = self.dedicated_demand.saturating_add(self.compute_demand);
+        let shortfall = total_needed.saturating_sub(avail_aps);
+        let active = self.active_worker_count();
+        let already_draining = self.total_worker_count().saturating_sub(active);
+        let additional = shortfall.saturating_sub(already_draining);
+        let min_keep = self.min_workers_for_compute(desired_vcpus, min_moving_floor);
+        let reducible = active.saturating_sub(min_keep);
+        additional.min(reducible).min(self.idle_worker_count())
     }
 
     /// Reserves `count` APs for an in-flight dedicated reclamation so normal pool growth cannot
@@ -354,12 +541,27 @@ impl PoolScheduler {
     }
 
     /// Computes how many new pool workers may be spawned right now given `desired_vcpus` and
-    /// `avail_aps`, withholding any APs currently reserved for pending dedicated reclamations.
+    /// `avail_aps`, withholding APs reserved for pending dedicated reclamations and keeping
+    /// idle excess workers yielded during parallel compute bursts while still growing cleanly
+    /// whenever live/recent guest demand rises above `active_worker_count()`.
     pub fn pool_grow_count(&self, desired_vcpus: usize, avail_aps: usize) -> usize {
         let current_workers = self.active_worker_count();
         let pool_avail = avail_aps.saturating_sub(self.dedicated_demand);
-        let want_total = desired_vcpus
+        if self.compute_demand == 0 {
+            let want_total = desired_vcpus
+                .min(current_workers.saturating_add(pool_avail))
+                .min(MAX_POOL_APS);
+            return want_total.saturating_sub(current_workers);
+        }
+        let demand_target = self.min_workers_for_compute(desired_vcpus, DEFAULT_COMPUTE_POOL_FLOOR);
+        let surplus_avail = pool_avail.saturating_sub(self.compute_demand);
+        let surplus_target = desired_vcpus
+            .min(current_workers.saturating_add(surplus_avail))
+            .min(MAX_POOL_APS);
+        let want_total = demand_target
+            .max(surplus_target)
             .min(current_workers.saturating_add(pool_avail))
+            .min(desired_vcpus)
             .min(MAX_POOL_APS);
         want_total.saturating_sub(current_workers)
     }
@@ -415,6 +617,8 @@ impl PoolScheduler {
     pub fn stats(&self) -> PoolStats {
         PoolStats {
             active_workers: self.active_worker_count(),
+            busy_workers: self.busy_worker_count(),
+            idle_workers: self.idle_worker_count(),
             pooled_vms: self.active_vm_count(),
             runnable_vcpus: self.runq.len(),
             preemptions: self.preemptions,
@@ -465,6 +669,7 @@ impl PoolScheduler {
         self.vm_frozen[slot] = false;
         self.vm_background[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        self.vm_waits[slot] = CoreWaits::default();
         let mut first_asid = 1u32;
         let mut runnable_added = 0usize;
         for v in 0..MAX_VM_VCPUS {
@@ -491,11 +696,13 @@ impl PoolScheduler {
                     last_ap_idx: u8::MAX,
                     vruntime: self.fair_vtime,
                     halted_at_turn: self.fg_turns,
+                    woken_tsc: None,
                 }
             } else {
                 VcpuSlot::empty()
             };
         }
+        self.record_current_demand();
         let wakes = self.wake_idle_workers(runnable_added, &[]);
         Some((first_asid, wakes))
     }
@@ -536,6 +743,7 @@ impl PoolScheduler {
                 }
             }
         }
+        self.record_current_demand();
         let mut wakes = self.wake_idle_workers(prefs.len(), &prefs);
         if wakes.is_empty() {
             // The workers went to sleep without the timers of this guest.
@@ -558,6 +766,7 @@ impl PoolScheduler {
         self.vm_frozen[slot] = false;
         self.vm_background[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        self.vm_waits[slot] = CoreWaits::default();
         let mut first_asid = 1u32;
         for v in 0..MAX_VM_VCPUS {
             self.vcpus[slot][v] = if v < vcpu_count {
@@ -580,12 +789,14 @@ impl PoolScheduler {
                     last_ap_idx: u8::MAX,
                     vruntime: self.fair_vtime,
                     halted_at_turn: self.fg_turns,
+                    woken_tsc: None,
                 }
             } else {
                 VcpuSlot::empty()
             };
         }
         self.runq.push_back(VcpuKey::new(slot, 0));
+        self.record_current_demand();
         let wake = self.wake_sleeping_worker(u8::MAX, true);
         Some((first_asid, wake))
     }
@@ -613,6 +824,7 @@ impl PoolScheduler {
         vc.vruntime = self.fair_vtime;
         vc.halted_at_turn = self.fg_turns;
         self.runq.push_back(VcpuKey::new(slot, vcpu_id));
+        self.record_current_demand();
         self.wakeups = self.wakeups.saturating_add(1);
         self.wake_sleeping_worker(u8::MAX, true)
     }
@@ -640,6 +852,7 @@ impl PoolScheduler {
             VcpuRunState::Halted { .. } => {
                 let pref = self.vcpus[slot][vcpu_id].last_ap_idx;
                 self.promote_halted_to_runnable(slot, vcpu_id);
+                self.record_current_demand();
                 self.wakeups = self.wakeups.saturating_add(1);
                 self.wake_sleeping_worker(pref, true)
             }
@@ -651,6 +864,33 @@ impl PoolScheduler {
             }
             VcpuRunState::Empty | VcpuRunState::WaitingSipi | VcpuRunState::Exited => None,
         }
+    }
+
+    /// [`Self::wake_vcpu`] at a known time, so [`Self::core_waits`] counts the way to the core.
+    pub fn wake_vcpu_at(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        let sleeps = |sched: &Self| {
+            let vcpu = sched.vcpus.get(slot).and_then(|vcpus| vcpus.get(vcpu_id));
+            vcpu.is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Halted { .. }))
+        };
+        let slept = sleeps(self);
+        let wake = self.wake_vcpu(slot, vcpu_id);
+        if slept && !sleeps(self) {
+            self.vcpus[slot][vcpu_id].woken_tsc = Some(now_tsc);
+        }
+        wake
+    }
+
+    /// [`Self::wake_vcpu_at`] for a vCPU that looks for its events between two steps. One that runs needs no
+    /// interrupt for an event, and it does not sleep before it looked again.
+    pub fn wake_sleeper(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        let vcpu = self.vcpus.get(slot).and_then(|vcpus| vcpus.get(vcpu_id));
+        let runs = vcpu.is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Running { .. }));
+        self.wake_vcpu_at(slot, vcpu_id, now_tsc).filter(|_| !runs)
+    }
+
+    /// The waits of a guest since its start. A vCPU that lost its core to another one does not count.
+    pub fn core_waits(&self, slot: usize) -> CoreWaits {
+        self.vm_waits.get(slot).copied().unwrap_or_default()
     }
 
     /// Collects physical APIC IDs currently running vCPUs of `slot` (excluding `except_vcpu`)
@@ -732,6 +972,11 @@ impl PoolScheduler {
         self.vm_background[slot] = false;
         self.vm_vcpu_counts[slot] = 0;
         self.vcpus[slot].fill(VcpuSlot::empty());
+        if self.active_vm_count() == 0 {
+            self.demand_bucket_start_tsc = 0;
+            self.demand_bucket_peak = 0;
+            self.demand_prev_peak = 0;
+        }
         true
     }
 
@@ -769,6 +1014,7 @@ impl PoolScheduler {
                     let due = vc.wake_pending || deadline_tsc.is_some_and(|d| now_tsc >= d);
                     if due {
                         self.promote_halted_to_runnable(slot, v);
+                        self.vcpus[slot][v].woken_tsc = deadline_tsc.filter(|&deadline| now_tsc >= deadline);
                     } else {
                         earliest_deadline = earlier(earliest_deadline, deadline_tsc);
                         if vc.last_ap_idx as usize == ap_idx {
@@ -800,6 +1046,13 @@ impl PoolScheduler {
             };
             vc.wake_pending = false;
             vc.boosted = false;
+            if let Some(since) = vc.woken_tsc.take() {
+                let wait = now_tsc.saturating_sub(since);
+                let waits = &mut self.vm_waits[key.slot as usize];
+                waits.count += 1;
+                waits.sum_tsc = waits.sum_tsc.saturating_add(wait);
+                waits.longest_tsc = waits.longest_tsc.max(wait);
+            }
             let asid = vc.asid;
             let w = &mut self.workers[ap_idx];
             w.sleeping = false;
@@ -809,6 +1062,7 @@ impl PoolScheduler {
             w.started_contended = started_contended;
             let force_tlb_flush = w.asid_epoch != self.asid_epoch || self.max_asid < 2;
             w.asid_epoch = self.asid_epoch;
+            let _ = self.observe_demand(now_tsc);
             PickDecision::Run {
                 key,
                 asid,
@@ -831,6 +1085,7 @@ impl PoolScheduler {
             w.wake_sent = false;
             w.alarm = alarm;
             w.current = None;
+            let _ = self.observe_demand(now_tsc);
             PickDecision::Sleep { alarm }
         }
     }

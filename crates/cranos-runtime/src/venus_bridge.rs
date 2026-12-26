@@ -25,7 +25,6 @@
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -33,9 +32,12 @@ use crate::gpu_protocol::displays::{self, DisplayInventory};
 use crate::gpu_protocol::{
     AllocHostSlotResp, CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY,
     CLIENT_FLAG_RENDERER_DRAIN, CLIENT_FLAG_SUBMIT_FENCED, ClientOpenResp, CreateBlobReq,
-    FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
-    MAX_FENCED_COMMAND, MAX_PAYLOAD, HelloResp, MapBlobResp, Opcode, ServiceBackingRegions,
-    WireStatus, validate_host_slot_pfn_runs,
+    FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, FrameRef, GrantedBlobPageTable,
+    HelloResp, MAX_FENCED_COMMAND, MAX_PAYLOAD, MapBlobResp, Opcode, ServiceBackingRegions,
+    WireStatus, pack_confirm_revocation, pack_create_blob, pack_ctx_create_hdr, pack_display_copy,
+    pack_fence_prefix, pack_map_blob, pack_pair_u32, pack_submit_cmd_hdr,
+    validate_host_slot_pfn_runs, validate_submit_fenced, validate_user_client_gen,
+    write_frame_chunks_vec,
 };
 use crate::gpu_service::{
     BLOB_PAGE_SIZE, ClientGrant, HOST_CARD_GEN, MAX_BLOBS_PER_CLIENT,
@@ -185,17 +187,78 @@ impl CtrlHdr {
         })
     }
 
-    fn reply_bytes(self, resp_type: u32, extra: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(CTRL_HDR_BYTES + extra.len());
-        out.extend_from_slice(&resp_type.to_le_bytes());
-        out.extend_from_slice(&(self.flags & (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX)).to_le_bytes());
-        out.extend_from_slice(&self.fence_id.to_le_bytes());
-        out.extend_from_slice(&self.ctx_id.to_le_bytes());
-        out.push(self.ring_idx);
-        out.extend_from_slice(&[0u8; 3]);
-        out.extend_from_slice(extra);
-        out
+    fn write_reply_header(self, resp_type: u32, dst: &mut [u8]) {
+        dst[0..4].copy_from_slice(&resp_type.to_le_bytes());
+        dst[4..8].copy_from_slice(
+            &(self.flags & (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX))
+                .to_le_bytes(),
+        );
+        dst[8..16].copy_from_slice(&self.fence_id.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.ctx_id.to_le_bytes());
+        dst[20] = self.ring_idx;
+        dst[21..24].fill(0);
     }
+
+    fn into_inline_reply(self, resp_type: u32, extra: &[u8], cap: usize) -> InlineReply {
+        let total = (CTRL_HDR_BYTES + extra.len()).min(cap);
+        let mut hdr_buf = [0u8; CTRL_HDR_BYTES];
+        self.write_reply_header(resp_type, &mut hdr_buf);
+        if total <= 32 {
+            let mut bytes = [0u8; 32];
+            let hdr_take = total.min(CTRL_HDR_BYTES);
+            bytes[..hdr_take].copy_from_slice(&hdr_buf[..hdr_take]);
+            if total > CTRL_HDR_BYTES {
+                let extra_take = total - CTRL_HDR_BYTES;
+                bytes[CTRL_HDR_BYTES..total].copy_from_slice(&extra[..extra_take]);
+            }
+            InlineReply::Inline {
+                len: total as u8,
+                bytes,
+            }
+        } else {
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&hdr_buf);
+            let extra_take = total - CTRL_HDR_BYTES;
+            out.extend_from_slice(&extra[..extra_take]);
+            InlineReply::Heap(out)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum InlineReply {
+    Inline { len: u8, bytes: [u8; 32] },
+    Heap(Vec<u8>),
+}
+
+impl InlineReply {
+    const fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            bytes: [0u8; 32],
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { len, bytes } => bytes[..usize::from(len)].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReadyEntry {
+    token: u16,
+    reply: InlineReply,
+    npt_action: Option<GuestNptAction>,
 }
 
 /// Generic live backing-blob identity exposed for sibling services (such as hardware video
@@ -352,9 +415,37 @@ impl PendingUnmapNotify {
 }
 
 #[derive(Clone, Debug)]
+enum QueuedCmdBytes {
+    Inline { len: u8, bytes: [u8; 64] },
+    Heap(Vec<u8>),
+}
+
+impl QueuedCmdBytes {
+    fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= 64 {
+            let mut bytes = [0u8; 64];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct QueuedGuestCmd {
     token: u16,
-    req_bytes: Vec<u8>,
+    req_bytes: QueuedCmdBytes,
     resp_cap: usize,
 }
 
@@ -417,12 +508,24 @@ struct ClientState {
     place: parking::Place,
     pending_count: usize,
     queued_cmds: VecDeque<QueuedGuestCmd>,
-    ready: VecDeque<(GuestCompletion, Option<u64>)>,
+    ready: VecDeque<(ReadyEntry, Option<u64>)>,
 }
 
 impl ClientState {
-    fn complete(&mut self, completion: GuestCompletion) {
-        self.ready.push_back((completion, None));
+    fn complete_entry(
+        &mut self,
+        token: u16,
+        reply: InlineReply,
+        npt_action: Option<GuestNptAction>,
+    ) {
+        self.ready.push_back((
+            ReadyEntry {
+                token,
+                reply,
+                npt_action,
+            },
+            None,
+        ));
     }
 }
 
@@ -440,6 +543,82 @@ pub enum RendererDrain {
 
 /// Bound a missing reply, including time spent on any late MAP response.
 pub const RENDERER_DRAIN_TIMEOUT_NS: u64 = 1_000_000_000;
+
+struct TxStream {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl TxStream {
+    const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.head)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head >= self.buf.len()
+    }
+
+    fn write_frame(
+        &mut self,
+        opcode: Opcode,
+        status_or_flags: u32,
+        client_generation: u32,
+        seq: u64,
+        chunks: &[&[u8]],
+    ) -> Result<(), String> {
+        if self.head > 0 {
+            let unread = self.buf.len() - self.head;
+            if unread == 0 {
+                self.buf.clear();
+                self.head = 0;
+            } else if self.head >= unread || self.buf.len() >= 65_536 {
+                self.buf.copy_within(self.head.., 0);
+                self.buf.truncate(unread);
+                self.head = 0;
+            }
+        }
+        write_frame_chunks_vec(
+            &mut self.buf,
+            opcode,
+            status_or_flags,
+            client_generation,
+            seq,
+            chunks,
+        )
+    }
+
+    fn write_request(
+        &mut self,
+        opcode: Opcode,
+        client_generation: u32,
+        seq: u64,
+        chunks: &[&[u8]],
+    ) -> Result<(), String> {
+        self.write_frame(opcode, 0, client_generation, seq, chunks)
+    }
+
+    fn drain_into(&mut self, dst: &mut [u8]) -> usize {
+        let avail = &self.buf[self.head..];
+        let take = avail.len().min(dst.len());
+        if take == 0 {
+            return 0;
+        }
+        dst[..take].copy_from_slice(&avail[..take]);
+        self.head += take;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        }
+        take
+    }
+}
 
 /// Cooperative multi-client VirtIO-GPU Venus bridge orchestrating `N` app guests over one
 /// framed GPU-service micro-VM byte stream.
@@ -474,7 +653,7 @@ pub struct VenusBridge {
     waiting_fences: Vec<WaitingFenceCompletion>,
     pending_unmaps: Vec<PendingUnmapNotify>,
     invalidated_resources: Vec<(ClientGrant, u32)>,
-    tx_queue: VecDeque<u8>,
+    tx_queue: TxStream,
     rx_decoder: FrameDecoder,
     last_error: Option<String>,
 }
@@ -516,13 +695,13 @@ impl VenusBridge {
             waiting_fences: Vec::new(),
             pending_unmaps: Vec::new(),
             invalidated_resources: Vec::new(),
-            tx_queue: VecDeque::new(),
+            tx_queue: TxStream::new(),
             rx_decoder: FrameDecoder::new(),
             last_error: None,
         };
         let seq = bridge.alloc_seq();
         bridge.display_query = Some(seq);
-        bridge.enqueue_frame(&Frame::new_request(Opcode::Hello, 0, seq, displays::QUERY.to_vec())?)?;
+        bridge.tx_queue.write_request(Opcode::Hello, 0, seq, &[displays::QUERY])?;
         Ok(bridge)
     }
 
@@ -553,6 +732,12 @@ impl VenusBridge {
         core::mem::take(&mut self.invalidated_resources)
     }
 
+    /// Drains invalidated `(grant, resource_id)` pairs into `dst` while retaining internal buffer
+    /// capacity for zero-allocation steady-state `RESOURCE_UNREF` cycles.
+    pub fn drain_invalidated_resources_into(&mut self, dst: &mut Vec<(ClientGrant, u32)>) {
+        dst.append(&mut self.invalidated_resources);
+    }
+
     /// The service may start before it answers the optional inventory query.
     pub fn displays(&self) -> Option<&DisplayInventory> {
         self.displays.as_ref()
@@ -570,11 +755,12 @@ impl VenusBridge {
         }
         let seq = self.alloc_seq();
         self.display_query = Some(seq);
-        self.enqueue_frame(&Frame::new_request(Opcode::Hello, 0, seq, displays::QUERY.to_vec())?)?;
+        self.tx_queue.write_request(Opcode::Hello, 0, seq, &[displays::QUERY])?;
         Ok(true)
     }
 
     /// Requests a persistent DRM/KMS mode change on a physical connector owned by the GPU service.
+    #[expect(clippy::too_many_arguments)]
     pub fn request_display_set_mode(
         &mut self,
         connector_type: u32,
@@ -585,18 +771,18 @@ impl VenusBridge {
         enable: bool,
         layout_bits: u32,
     ) -> Result<u64, String> {
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(&connector_type.to_le_bytes());
-        payload.extend_from_slice(&connector_index.to_le_bytes());
-        payload.extend_from_slice(&width.to_le_bytes());
-        payload.extend_from_slice(&height.to_le_bytes());
-        payload.extend_from_slice(&millihz.to_le_bytes());
+        let mut payload = [0u8; 24];
+        payload[0..4].copy_from_slice(&connector_type.to_le_bytes());
+        payload[4..8].copy_from_slice(&connector_index.to_le_bytes());
+        payload[8..12].copy_from_slice(&width.to_le_bytes());
+        payload[12..16].copy_from_slice(&height.to_le_bytes());
+        payload[16..20].copy_from_slice(&millihz.to_le_bytes());
         let flags = u32::from(enable) | ((layout_bits & 3) << 1);
-        payload.extend_from_slice(&flags.to_le_bytes());
+        payload[20..24].copy_from_slice(&flags.to_le_bytes());
         let seq = self.alloc_seq();
         self.display_modeset_seq = Some(seq);
         self.display_modeset_result = None;
-        self.enqueue_frame(&Frame::new_request(Opcode::DisplaySetMode, 0, seq, payload)?)?;
+        self.tx_queue.write_request(Opcode::DisplaySetMode, 0, seq, &[&payload])?;
         Ok(seq)
     }
 
@@ -618,18 +804,17 @@ impl VenusBridge {
         }
         let raw_bytes = u64::from(pitch).saturating_mul(u64::from(height));
         let expected_bytes = (raw_bytes + 4095) & !4095u64;
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&width.to_le_bytes());
-        payload.extend_from_slice(&height.to_le_bytes());
-        payload.extend_from_slice(&pitch.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut payload = [0u8; 16];
+        payload[0..4].copy_from_slice(&width.to_le_bytes());
+        payload[4..8].copy_from_slice(&height.to_le_bytes());
+        payload[8..12].copy_from_slice(&pitch.to_le_bytes());
         let seq = self.alloc_seq();
         self.display_scanout_setup_seq = Some(seq);
         self.display_scanout_expected_bytes = expected_bytes;
         self.display_scanout_dims = (width, height, pitch);
         self.display_scanout_ranges = None;
         self.display_scanout_blit_seq = None;
-        self.enqueue_frame(&Frame::new_request(Opcode::DisplayScanoutSetup, 0, seq, payload)?)?;
+        self.tx_queue.write_request(Opcode::DisplayScanoutSetup, 0, seq, &[&payload])?;
         Ok(seq)
     }
 
@@ -654,7 +839,7 @@ impl VenusBridge {
         }
         let seq = self.alloc_seq();
         self.display_scanout_blit_seq = Some(seq);
-        self.enqueue_frame(&Frame::new_request(Opcode::DisplayScanoutBlit, 0, seq, Vec::new())?)?;
+        self.tx_queue.write_request(Opcode::DisplayScanoutBlit, 0, seq, &[])?;
         Ok(seq)
     }
 
@@ -816,12 +1001,14 @@ impl VenusBridge {
         now_ns: u64,
         min_interval_ns: u64,
     ) -> Result<usize, String> {
-        let mut to_poll: Vec<(usize, u32)> = Vec::new();
-        for (idx, client) in self.clients.iter_mut().enumerate() {
+        let mut polled = 0usize;
+        for idx in 0..self.clients.len() {
+            let client = &mut self.clients[idx];
             if client.dead || !client.opened {
                 continue;
             }
-            let has_waiting = self.waiting_fences.iter().any(|wf| wf.grant == client.grant);
+            let grant = client.grant;
+            let has_waiting = self.waiting_fences.iter().any(|wf| wf.grant == grant);
             if !has_waiting {
                 client.last_fence_poll_ns = None;
                 continue;
@@ -839,17 +1026,16 @@ impl VenusBridge {
             {
                 continue;
             }
-            to_poll.push((idx, client.grant.client_generation as u32));
-        }
-        for &(idx, client_gen) in &to_poll {
+            let client_gen = grant.client_generation as u32;
             let seq = self.alloc_seq();
-            let frame = Frame::poll_fences(client_gen, seq)?;
-            self.enqueue_frame(&frame)?;
-            self.clients[idx].poll_fences_inflight = Some(seq);
-            self.clients[idx].fence_stats.polls += 1;
-            self.clients[idx].last_fence_poll_ns = Some(now_ns);
+            self.tx_queue.write_request(Opcode::PollFences, client_gen, seq, &[])?;
+            let client = &mut self.clients[idx];
+            client.poll_fences_inflight = Some(seq);
+            client.fence_stats.polls += 1;
+            client.last_fence_poll_ns = Some(now_ns);
+            polled += 1;
         }
-        Ok(to_poll.len())
+        Ok(polled)
     }
 
     /// Run only after the last lease has closed and its NPT actions have finished.
@@ -887,11 +1073,10 @@ impl VenusBridge {
             return;
         }
         let seq = self.alloc_seq();
-        let request = Frame::new_request(Opcode::RendererDrain, 0, seq, Vec::new());
         self.renderer_drain = if self.pending_unmaps.is_empty()
             && self.pending_unmap_span_count() == 0
             && self.active_page_span_count() == 0
-            && request.and_then(|frame| self.enqueue_frame(&frame)).is_ok()
+            && self.tx_queue.write_request(Opcode::RendererDrain, 0, seq, &[]).is_ok()
         {
             RendererDrain::Waiting { start_ns, seq: Some(seq) }
         } else {
@@ -934,19 +1119,7 @@ impl VenusBridge {
 
     /// Copies up to `dst.len()` queued request bytes directly into `dst` without allocating.
     pub fn drain_service_tx_into(&mut self, dst: &mut [u8]) -> usize {
-        let take = self.tx_queue.len().min(dst.len());
-        if take == 0 {
-            return 0;
-        }
-        let (front, back) = self.tx_queue.as_slices();
-        let take1 = front.len().min(take);
-        dst[..take1].copy_from_slice(&front[..take1]);
-        let take2 = take - take1;
-        if take2 > 0 {
-            dst[take1..take].copy_from_slice(&back[..take2]);
-        }
-        self.tx_queue.drain(..take);
-        take
+        self.tx_queue.drain_into(dst)
     }
 
     /// Opens a new isolated app-guest client grant and enqueues `OP_CLIENT_OPEN` to the GPU service.
@@ -972,6 +1145,7 @@ impl VenusBridge {
                 "client_generation reached the reserved range of the host",
             ));
         }
+        validate_user_client_gen(client_gen)?;
         self.next_client_generation = self
             .next_client_generation
             .checked_add(1)
@@ -981,8 +1155,14 @@ impl VenusBridge {
             client_generation: client_gen as u64,
         };
         let seq = self.alloc_seq();
-        let frame = Frame::client_open(client_gen, seq)?;
-        self.enqueue_frame(&frame)?;
+        let open_flags = CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
+        self.tx_queue.write_frame(
+            Opcode::ClientOpen,
+            open_flags,
+            client_gen,
+            seq,
+            &[],
+        )?;
         self.clients.push(ClientState {
             grant,
             shm,
@@ -1137,7 +1317,7 @@ impl VenusBridge {
         {
             self.clients[client_idx].queued_cmds.push_back(QueuedGuestCmd {
                 token,
-                req_bytes: req_bytes.to_vec(),
+                req_bytes: QueuedCmdBytes::from_slice(req_bytes),
                 resp_cap,
             });
             return Ok(());
@@ -1179,7 +1359,7 @@ impl VenusBridge {
             let Some(next_teardown) = self.clients[client_idx]
                 .queued_cmds
                 .front()
-                .and_then(|cmd| CtrlHdr::parse(&cmd.req_bytes))
+                .and_then(|cmd| CtrlHdr::parse(cmd.req_bytes.as_slice()))
                 .map(|hdr| is_teardown_cmd(hdr.cmd_type))
             else {
                 break;
@@ -1190,10 +1370,11 @@ impl VenusBridge {
             let Some(cmd) = self.clients[client_idx].queued_cmds.pop_front() else {
                 break;
             };
-            let Some(hdr) = CtrlHdr::parse(&cmd.req_bytes) else {
+            let req_slice = cmd.req_bytes.as_slice();
+            let Some(hdr) = CtrlHdr::parse(req_slice) else {
                 continue;
             };
-            self.dispatch_guest_cmd(client_idx, grant, cmd.token, hdr, &cmd.req_bytes, cmd.resp_cap)?;
+            self.dispatch_guest_cmd(client_idx, grant, cmd.token, hdr, req_slice, cmd.resp_cap)?;
         }
         Ok(())
     }
@@ -1213,16 +1394,12 @@ impl VenusBridge {
                 let w = self.clients[client_idx].scanout_w;
                 let h = self.clients[client_idx].scanout_h;
                 // 16 pmodes x 24 bytes = 384 bytes; pmode[0] = (rect{0,0,w,h}, enabled=1, flags=0).
-                let mut extra = vec![0u8; 16 * 24];
+                let mut extra = [0u8; 16 * 24];
                 extra[8..12].copy_from_slice(&w.to_le_bytes());
                 extra[12..16].copy_from_slice(&h.to_le_bytes());
                 extra[16..20].copy_from_slice(&1u32.to_le_bytes());
-                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_DISPLAY_INFO, &extra), resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_DISPLAY_INFO, &extra, resp_cap);
+                self.clients[client_idx].complete_entry(token, reply, None);
                 Ok(())
             }
             VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
@@ -1243,12 +1420,8 @@ impl VenusBridge {
                 extra[0..4].copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
                 extra[4..8].copy_from_slice(&hello.venus_capset_max_ver.to_le_bytes());
                 extra[8..12].copy_from_slice(&hello.venus_capset_max_size.to_le_bytes());
-                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_CAPSET_INFO, &extra), resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_CAPSET_INFO, &extra, resp_cap);
+                self.clients[client_idx].complete_entry(token, reply, None);
                 Ok(())
             }
             VIRTIO_GPU_CMD_GET_CAPSET => {
@@ -1263,8 +1436,18 @@ impl VenusBridge {
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
-                let frame = Frame::get_capset(grant.client_generation as u32, seq, capset_id, capset_ver)?;
-                self.enqueue_service_op(client_idx, seq, token, hdr, resp_cap, PendingKind::GetCapset, &frame)
+                let payload = pack_pair_u32(capset_id, capset_ver);
+                self.enqueue_service_op_chunks(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::GetCapset,
+                    Opcode::GetCapset,
+                    grant.client_generation as u32,
+                    &[&payload],
+                )
             }
             VIRTIO_GPU_CMD_CTX_CREATE => {
                 if req_bytes.len() < 96 || !self.clients[client_idx].opened {
@@ -1300,15 +1483,17 @@ impl VenusBridge {
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
-                let frame = Frame::ctx_create(grant.client_generation as u32, seq, ctx_id, ctx_init, name)?;
-                self.enqueue_service_op(
+                let chdr = pack_ctx_create_hdr(ctx_id, ctx_init, name)?;
+                self.enqueue_service_op_chunks(
                     client_idx,
                     seq,
                     token,
                     hdr,
                     resp_cap,
                     PendingKind::CtxCreate { ctx_id },
-                    &frame,
+                    Opcode::CtxCreate,
+                    grant.client_generation as u32,
+                    &[&chdr, name.as_bytes()],
                 )
             }
             VIRTIO_GPU_CMD_CTX_DESTROY => {
@@ -1318,27 +1503,31 @@ impl VenusBridge {
                     return Ok(());
                 }
                 self.fences.destroy_context(grant, ctx_id);
-                let mut rem_wf = Vec::with_capacity(self.waiting_fences.len());
-                for wf in core::mem::take(&mut self.waiting_fences) {
-                    if wf.grant == grant && wf.ctx_id == ctx_id {
+                let mut wf_idx = 0usize;
+                while wf_idx < self.waiting_fences.len() {
+                    if self.waiting_fences[wf_idx].grant == grant
+                        && self.waiting_fences[wf_idx].ctx_id == ctx_id
+                    {
+                        let wf = self.waiting_fences.remove(wf_idx);
                         self.clients[client_idx].pending_count =
                             self.clients[client_idx].pending_count.saturating_sub(1);
                         self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
                     } else {
-                        rem_wf.push(wf);
+                        wf_idx += 1;
                     }
                 }
-                self.waiting_fences = rem_wf;
                 let seq = self.alloc_seq();
-                let frame = Frame::ctx_destroy(grant.client_generation as u32, seq, ctx_id)?;
-                self.enqueue_service_op(
+                let payload = ctx_id.to_le_bytes();
+                self.enqueue_service_op_chunks(
                     client_idx,
                     seq,
                     token,
                     hdr,
                     resp_cap,
                     PendingKind::CtxDestroy { ctx_id },
-                    &frame,
+                    Opcode::CtxDestroy,
+                    grant.client_generation as u32,
+                    &[&payload],
                 )
             }
             VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE => {
@@ -1355,19 +1544,22 @@ impl VenusBridge {
                 }
                 let attach = hdr.cmd_type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
                 let seq = self.alloc_seq();
-                let frame = if attach {
-                    Frame::ctx_attach_resource(grant.client_generation as u32, seq, hdr.ctx_id, res_id)?
+                let opcode = if attach {
+                    Opcode::CtxAttachResource
                 } else {
-                    Frame::ctx_detach_resource(grant.client_generation as u32, seq, hdr.ctx_id, res_id)?
+                    Opcode::CtxDetachResource
                 };
-                self.enqueue_service_op(
+                let payload = pack_pair_u32(hdr.ctx_id, res_id);
+                self.enqueue_service_op_chunks(
                     client_idx,
                     seq,
                     token,
                     hdr,
                     resp_cap,
                     PendingKind::CtxResource { attach },
-                    &frame,
+                    opcode,
+                    grant.client_generation as u32,
+                    &[&payload],
                 )
             }
             VIRTIO_GPU_CMD_SUBMIT_3D => {
@@ -1405,14 +1597,18 @@ impl VenusBridge {
                 {
                     let fseq = self.alloc_seq();
                     let generation = grant.client_generation as u32;
-                    let fframe = if cmd_len == 0 {
+                    let opcode = if cmd_len == 0 {
                         self.clients[client_idx].fence_stats.empty += 1;
-                        Frame::create_fence(generation, fseq, ctx_id, 0, ring_idx, service_fence_id)?
+                        let prefix = pack_fence_prefix(ctx_id, 0, ring_idx, service_fence_id);
+                        self.tx_queue.write_request(Opcode::CreateFence, generation, fseq, &[&prefix])?;
+                        Opcode::CreateFence
                     } else {
+                        validate_submit_fenced(ctx_id, service_fence_id, cmd_slice)?;
                         self.clients[client_idx].fence_stats.fused += 1;
-                        Frame::submit_fenced(generation, fseq, ctx_id, ring_idx, service_fence_id, cmd_slice)?
+                        let prefix = pack_fence_prefix(ctx_id, 0, ring_idx, service_fence_id);
+                        self.tx_queue.write_request(Opcode::SubmitFenced, generation, fseq, &[&prefix, cmd_slice])?;
+                        Opcode::SubmitFenced
                     };
-                    self.enqueue_frame(&fframe)?;
                     self.clients[client_idx].pending_count += 1;
                     if !self.waiting_fences.iter().any(|wf| wf.grant == grant) {
                         self.clients[client_idx].last_fence_poll_ns = None;
@@ -1423,7 +1619,7 @@ impl VenusBridge {
                         ring_idx,
                         service_fence_id,
                         create_fence_seq: fseq,
-                        opcode: fframe.header.opcode,
+                        opcode,
                         started_ns,
                         acknowledged: false,
                         token,
@@ -1436,18 +1632,20 @@ impl VenusBridge {
                 if fence.is_some() {
                     self.clients[client_idx].fence_stats.split += 1;
                 }
-                let Ok(frame) = Frame::submit_cmd(grant.client_generation as u32, seq, hdr.ctx_id, cmd_slice) else {
+                let Ok(submit_hdr) = pack_submit_cmd_hdr(hdr.ctx_id, cmd_slice) else {
                     self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 };
-                self.enqueue_service_op(
+                self.enqueue_service_op_chunks(
                     client_idx,
                     seq,
                     token,
                     hdr,
                     resp_cap,
                     PendingKind::Submit3d { fence, started_ns },
-                    &frame,
+                    Opcode::SubmitCmd,
+                    grant.client_generation as u32,
+                    &[&submit_hdr, cmd_slice],
                 )
             }
             VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
@@ -1488,19 +1686,15 @@ impl VenusBridge {
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
-                let frame = Frame::create_blob(
-                    grant.client_generation as u32,
-                    seq,
-                    CreateBlobReq {
-                        res_handle: res_id,
-                        ctx_id: hdr.ctx_id,
-                        blob_mem,
-                        blob_flags,
-                        blob_id,
-                        size,
-                    },
-                )?;
-                self.enqueue_service_op(
+                let payload = pack_create_blob(CreateBlobReq {
+                    res_handle: res_id,
+                    ctx_id: hdr.ctx_id,
+                    blob_mem,
+                    blob_flags,
+                    blob_id,
+                    size,
+                })?;
+                self.enqueue_service_op_chunks(
                     client_idx,
                     seq,
                     token,
@@ -1511,7 +1705,9 @@ impl VenusBridge {
                         resource_id: res_id,
                         size,
                     },
-                    &frame,
+                    Opcode::CreateBlob,
+                    grant.client_generation as u32,
+                    &[&payload],
                 )
             }
             VIRTIO_GPU_CMD_SET_SCANOUT => {
@@ -1544,10 +1740,18 @@ impl VenusBridge {
                     return Ok(());
                 };
                 let seq = self.alloc_seq();
-                let frame = Frame::display_copy(
-                    grant.client_generation as u32, seq, b.resource_id, b.width, b.height, b.pitch, b.create_seq,
-                )?;
-                self.enqueue_service_op(client_idx, seq, token, hdr, resp_cap, PendingKind::DisplayCopy, &frame)
+                let payload = pack_display_copy(b.resource_id, b.width, b.height, b.pitch, b.create_seq);
+                self.enqueue_service_op_chunks(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::DisplayCopy,
+                    Opcode::DisplayCopy,
+                    grant.client_generation as u32,
+                    &[&payload],
+                )
             }
             VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
                 if req_bytes.len() < 40 {
@@ -1628,12 +1832,8 @@ impl VenusBridge {
                         return Ok(());
                     }
                 }
-                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token,
-                    reply,
-                    npt_action: Some(action),
-                });
+                let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], resp_cap);
+                self.clients[client_idx].complete_entry(token, reply, Some(action));
                 Ok(())
             }
             VIRTIO_GPU_CMD_RESOURCE_UNREF => {
@@ -1660,12 +1860,8 @@ impl VenusBridge {
                 if let Some(mapped) = res.mapped {
                     // Hold GPU-service UNMAP+UNREF until hypervisor confirms NPT unmap + TLB flush!
                     let action = self.begin_blob_unmap(grant, res_id, mapped, res.size, true);
-                    let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
-                    self.clients[client_idx].complete(GuestCompletion {
-                        token,
-                        reply,
-                        npt_action: Some(action),
-                    });
+                    let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], resp_cap);
+                    self.clients[client_idx].complete_entry(token, reply, Some(action));
                     Ok(())
                 } else if let Some(pending) = self
                     .pending_unmaps
@@ -1674,24 +1870,22 @@ impl VenusBridge {
                 {
                     // UNMAP_BLOB already emitted NPT revocation; chain UNREF behind it.
                     pending.unref_after = true;
-                    let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
-                    self.clients[client_idx].complete(GuestCompletion {
-                        token,
-                        reply,
-                        npt_action: None,
-                    });
+                    let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], resp_cap);
+                    self.clients[client_idx].complete_entry(token, reply, None);
                     Ok(())
                 } else {
                     let seq = self.alloc_seq();
-                    let frame = Frame::unref_resource(grant.client_generation as u32, seq, res_id)?;
-                    self.enqueue_service_op(
+                    let payload = res_id.to_le_bytes();
+                    self.enqueue_service_op_chunks(
                         client_idx,
                         seq,
                         token,
                         hdr,
                         resp_cap,
                         PendingKind::UnrefResource,
-                        &frame,
+                        Opcode::UnrefResource,
+                        grant.client_generation as u32,
+                        &[&payload],
                     )
                 }
             }
@@ -1703,13 +1897,16 @@ impl VenusBridge {
     }
 
     /// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) and processes all
-    /// complete decoded frames.
+    /// complete decoded frames with zero intermediate payload heap allocations.
     pub fn push_service_rx(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.rx_decoder.push_bytes(bytes)?;
-        while let Some(frame) = self.rx_decoder.next_frame()? {
-            self.handle_service_frame(frame)?;
-        }
-        Ok(())
+        let mut dec = core::mem::take(&mut self.rx_decoder);
+        let res = (|| -> Result<(), String> {
+            dec.push_bytes(bytes)?;
+            while let Some(()) = dec.try_next_frame(|frame| self.handle_service_frame_ref(frame))? {}
+            Ok(())
+        })();
+        self.rx_decoder = dec;
+        res
     }
 
     /// Updates the GPU-service VM's BAR1 `(guest_gpa_range, host_hpa)` mapping after PCI BAR
@@ -1718,10 +1915,9 @@ impl VenusBridge {
         self.backing_regions.gpu_bar1 = gpu_bar1;
     }
 
-    /// Pops the next completed VirtIO-GPU response (and optional NPT action) ready for `grant`.
-    pub fn pop_guest_completion(&mut self, grant: ClientGrant) -> Option<GuestCompletion> {
+    fn pop_ready_entry(&mut self, grant: ClientGrant) -> Option<ReadyEntry> {
         let client = self.clients.iter_mut().find(|c| c.grant == grant)?;
-        let (completion, retired) = client.ready.pop_front()?;
+        let (entry, retired) = client.ready.pop_front()?;
         if let Some(ready_ns) = retired {
             let ns = (self.fence_clock)().saturating_sub(ready_ns);
             let stats = &mut client.fence_stats;
@@ -1729,7 +1925,45 @@ impl VenusBridge {
             stats.dequeue_ns = stats.dequeue_ns.saturating_add(ns);
             stats.max_dequeue_ns = stats.max_dequeue_ns.max(ns);
         }
-        Some(completion)
+        Some(entry)
+    }
+
+    /// Pops the next completed VirtIO-GPU response (and optional NPT action) ready for `grant`.
+    pub fn pop_guest_completion(&mut self, grant: ClientGrant) -> Option<GuestCompletion> {
+        let entry = self.pop_ready_entry(grant)?;
+        Some(GuestCompletion {
+            token: entry.token,
+            reply: entry.reply.into_vec(),
+            npt_action: entry.npt_action,
+        })
+    }
+
+    /// Pops the next completed VirtIO-GPU response directly into caller buffer `dst` with zero
+    /// heap allocation for standard replies, returning `(token, reply_len, npt_action)`.
+    pub fn pop_guest_completion_into(
+        &mut self,
+        grant: ClientGrant,
+        dst: &mut [u8],
+    ) -> Option<(u16, usize, Option<GuestNptAction>)> {
+        let entry = self.pop_ready_entry(grant)?;
+        let src = entry.reply.as_slice();
+        let take = src.len().min(dst.len());
+        dst[..take].copy_from_slice(&src[..take]);
+        Some((entry.token, take, entry.npt_action))
+    }
+
+    /// Pops the next completed VirtIO-GPU response into caller-owned `dst` (retaining `dst`'s
+    /// capacity for zero steady-state allocations without truncating oversized replies), returning
+    /// `(token, npt_action)`.
+    pub fn pop_guest_completion_vec(
+        &mut self,
+        grant: ClientGrant,
+        dst: &mut Vec<u8>,
+    ) -> Option<(u16, Option<GuestNptAction>)> {
+        let entry = self.pop_ready_entry(grant)?;
+        dst.clear();
+        dst.extend_from_slice(entry.reply.as_slice());
+        Some((entry.token, entry.npt_action))
     }
 
     // The pending record owns the range until confirmation or quarantine. A guest
@@ -1760,8 +1994,14 @@ impl VenusBridge {
     }
 
     fn release_pin(&mut self, grant: ClientGrant, pin_id: u64) -> Result<(), String> {
-        let frame = Frame::confirm_revocation(grant.client_generation as u32, self.alloc_seq(), pin_id)?;
-        self.enqueue_frame(&frame)
+        let payload = pack_confirm_revocation(pin_id)?;
+        let seq = self.alloc_seq();
+        self.tx_queue.write_request(
+            Opcode::ConfirmRevocation,
+            grant.client_generation as u32,
+            seq,
+            &[&payload],
+        )
     }
 
     /// Confirms that the hypervisor unmapped `revocation_id`'s guest range from the app guest's
@@ -1785,14 +2025,18 @@ impl VenusBridge {
         if self.is_client_dead(note.grant) {
             return Ok(());
         }
+        let cgen = note.grant.client_generation as u32;
+        let res_bytes = note.resource_id.to_le_bytes();
         let seq = self.alloc_seq();
-        let unmap = Frame::unmap_blob(note.grant.client_generation as u32, seq, note.resource_id)?;
-        self.enqueue_frame(&unmap)?;
+        self.tx_queue.write_request(Opcode::UnmapBlob, cgen, seq, &[&res_bytes])?;
         if note.unref_after {
             let seq2 = self.alloc_seq();
-            let unref =
-                Frame::unref_resource(note.grant.client_generation as u32, seq2, note.resource_id)?;
-            self.enqueue_frame(&unref)?;
+            self.tx_queue.write_request(
+                Opcode::UnrefResource,
+                cgen,
+                seq2,
+                &[&res_bytes],
+            )?;
         }
         self.drain_client_queue(note.grant)?;
         Ok(())
@@ -1842,8 +2086,9 @@ impl VenusBridge {
             }
         }
         let seq = self.alloc_seq();
-        let close_frame = Frame::client_close(grant.client_generation as u32, seq)?;
-        self.enqueue_frame(&close_frame)?;
+        let cgen = grant.client_generation as u32;
+        validate_user_client_gen(cgen)?;
+        self.tx_queue.write_request(Opcode::ClientClose, cgen, seq, &[])?;
         Ok(unmaps)
     }
 
@@ -1951,14 +2196,8 @@ impl VenusBridge {
         id
     }
 
-    fn enqueue_frame(&mut self, frame: &Frame) -> Result<(), String> {
-        let encoded = frame.encode()?;
-        self.tx_queue.extend(encoded);
-        Ok(())
-    }
-
     #[expect(clippy::too_many_arguments)]
-    fn enqueue_service_op(
+    fn enqueue_service_op_chunks(
         &mut self,
         client_idx: usize,
         seq: u64,
@@ -1966,9 +2205,11 @@ impl VenusBridge {
         hdr: CtrlHdr,
         resp_cap: usize,
         kind: PendingKind,
-        frame: &Frame,
+        opcode: Opcode,
+        client_generation: u32,
+        chunks: &[&[u8]],
     ) -> Result<(), String> {
-        self.enqueue_frame(frame)?;
+        self.tx_queue.write_request(opcode, client_generation, seq, chunks)?;
         let grant = self.clients[client_idx].grant;
         self.clients[client_idx].pending_count += 1;
         self.inflight_ops.push(PendingServiceOp {
@@ -2003,8 +2244,8 @@ impl VenusBridge {
         let trusted_backing_bounds = self.backing_regions.service_ram_hpa
             ..(self.backing_regions.service_ram_hpa + self.backing_regions.service_ram_bytes);
         let seq = self.alloc_seq();
-        let frame = Frame::map_blob(generation, seq, resource_id, mapping_generation)?;
-        self.enqueue_service_op(
+        let payload = pack_map_blob(resource_id, mapping_generation)?;
+        self.enqueue_service_op_chunks(
             client_idx,
             seq,
             token,
@@ -2018,7 +2259,9 @@ impl VenusBridge {
                 mapping_generation,
                 trusted_backing_bounds,
             },
-            &frame,
+            Opcode::MapBlob,
+            generation,
+            &[&payload],
         )
     }
 
@@ -2030,17 +2273,22 @@ impl VenusBridge {
         resp_code: u32,
         resp_cap: usize,
     ) {
-        let reply = truncate_reply(hdr.reply_bytes(resp_code, &[]), resp_cap);
-        self.clients[client_idx].complete(GuestCompletion {
-            token,
-            reply,
-            npt_action: None,
-        });
+        let reply = hdr.into_inline_reply(resp_code, &[], resp_cap);
+        self.clients[client_idx].complete_entry(token, reply, None);
     }
 
     /// Processes a single already-decoded wire [`Frame`] received from the GPU-service VM
     /// without re-serializing or re-decoding it.
     pub fn handle_service_frame(&mut self, frame: Frame) -> Result<(), String> {
+        self.handle_service_frame_ref(FrameRef {
+            header: frame.header,
+            payload: &frame.payload,
+        })
+    }
+
+    /// Processes one already-decoded borrowed wire frame received from the GPU-service VM
+    /// without allocating a `Frame` payload vector.
+    pub fn handle_service_frame_ref(&mut self, frame: FrameRef<'_>) -> Result<(), String> {
         let completed_grant = self.handle_service_frame_inner(frame)?;
         if let Some(grant) = completed_grant {
             self.drain_client_queue(grant)?;
@@ -2049,7 +2297,7 @@ impl VenusBridge {
         Ok(())
     }
 
-    fn handle_service_frame_inner(&mut self, frame: Frame) -> Result<Option<ClientGrant>, String> {
+    fn handle_service_frame_inner(&mut self, frame: FrameRef<'_>) -> Result<Option<ClientGrant>, String> {
         let status = WireStatus::from_u32(frame.header.status_or_flags).unwrap_or(WireStatus::Renderer);
 
         match frame.header.opcode {
@@ -2068,7 +2316,7 @@ impl VenusBridge {
                         self.hello = Some(HelloResp::decode(base)?);
                         self.displays = Some(inventory);
                     } else {
-                        self.hello = Some(HelloResp::decode(&frame.payload)?);
+                        self.hello = Some(HelloResp::decode(frame.payload)?);
                     }
                 }
                 return Ok(None);
@@ -2081,7 +2329,7 @@ impl VenusBridge {
                 {
                     if status == WireStatus::Ok {
                         c.opened = true;
-                        if let Ok(resp) = ClientOpenResp::decode(&frame.payload) {
+                        if let Ok(resp) = ClientOpenResp::decode(frame.payload) {
                             c.fence_ready = resp.flags & CLIENT_FLAG_FENCE_READY != 0;
                             c.submit_fenced = resp.flags & CLIENT_FLAG_SUBMIT_FENCED != 0;
                             c.event_first = c.fence_ready && resp.flags & CLIENT_FLAG_EVENT_FIRST != 0;
@@ -2115,7 +2363,7 @@ impl VenusBridge {
                     self.display_modeset_seq = None;
                     if status == WireStatus::Ok {
                         if !frame.payload.is_empty() {
-                            match DisplayInventory::decode(&frame.payload) {
+                            match DisplayInventory::decode(frame.payload) {
                                 Ok(inv) => {
                                     self.displays = Some(inv.clone());
                                     self.display_modeset_result = Some(Ok(Some(inv)));
@@ -2141,7 +2389,7 @@ impl VenusBridge {
                 {
                     self.display_scanout_setup_seq = None;
                     if status == WireStatus::Ok
-                        && let Ok(resp) = AllocHostSlotResp::decode(&frame.payload)
+                        && let Ok(resp) = AllocHostSlotResp::decode(frame.payload)
                     {
                         let ram_only = ServiceBackingRegions {
                             service_ram_hpa: self.backing_regions.service_ram_hpa,
@@ -2183,13 +2431,13 @@ impl VenusBridge {
                     return Ok(None);
                 };
                 let grant = client.grant;
-                let Ok(events) = FenceEvent::decode_list(&frame.payload) else {
+                let Ok(chunks) = FenceEvent::validate_chunks(frame.payload) else {
                     return Ok(None);
                 };
                 client.fence_stats.notifications += 1;
                 self.fence_notifications = self.fence_notifications.saturating_add(1);
-                for event in events {
-                    self.retire_fence_event(grant, event);
+                for chunk in chunks {
+                    self.retire_fence_event(grant, FenceEvent::from_chunk(chunk));
                 }
                 return Ok(Some(grant));
             }
@@ -2219,7 +2467,7 @@ impl VenusBridge {
                 if status == WireStatus::WorkerDead {
                     self.mark_client_dead(grant);
                 } else if status == WireStatus::Ok {
-                    let events = FenceEvent::decode_list(&frame.payload)?;
+                    let chunks = FenceEvent::validate_chunks(frame.payload)?;
                     if let Some(pos) = pending {
                         let wf = &mut self.waiting_fences[pos];
                         wf.acknowledged = true;
@@ -2228,8 +2476,8 @@ impl VenusBridge {
                         let ns = (self.fence_clock)().saturating_sub(wf.started_ns);
                         stats.ack_ns = stats.ack_ns.saturating_add(ns);
                     }
-                    for ev in events {
-                        self.retire_fence_event(grant, ev);
+                    for chunk in chunks {
+                        self.retire_fence_event(grant, FenceEvent::from_chunk(chunk));
                     }
                 } else if let Some(pos) = pending {
                     // A failed submit or fence cannot retire earlier work.
@@ -2337,54 +2585,33 @@ impl VenusBridge {
 
         match op.kind {
             PendingKind::GetCapset => {
-                let reply = truncate_reply(
-                    op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_CAPSET, &frame.payload),
-                    op.resp_cap,
-                );
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_CAPSET, frame.payload, op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
             PendingKind::CtxCreate { ctx_id } => {
                 self.clients[client_idx].contexts.push(ctx_id);
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
             PendingKind::CtxDestroy { ctx_id } => {
                 self.clients[client_idx].contexts.retain(|&c| c != ctx_id);
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
             PendingKind::CtxResource { .. } => {
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
             PendingKind::Submit3d { fence, started_ns } => {
                 if let Some((ctx_id, ring_idx, service_fence_id)) = fence {
                     let fseq = self.alloc_seq();
-                    let fframe = Frame::create_fence(
+                    let prefix = pack_fence_prefix(ctx_id, 0, ring_idx, service_fence_id);
+                    self.tx_queue.write_request(
+                        Opcode::CreateFence,
                         op.grant.client_generation as u32,
                         fseq,
-                        ctx_id,
-                        0,
-                        ring_idx,
-                        service_fence_id,
+                        &[&prefix],
                     )?;
-                    self.enqueue_frame(&fframe)?;
                     if !self.waiting_fences.iter().any(|wf| wf.grant == op.grant) {
                         self.clients[client_idx].last_fence_poll_ns = None;
                     }
@@ -2394,7 +2621,7 @@ impl VenusBridge {
                         ring_idx,
                         service_fence_id,
                         create_fence_seq: fseq,
-                        opcode: fframe.header.opcode,
+                        opcode: Opcode::CreateFence,
                         started_ns,
                         acknowledged: false,
                         token: op.token,
@@ -2402,12 +2629,8 @@ impl VenusBridge {
                         resp_cap: op.resp_cap,
                     });
                 } else {
-                    let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                    self.clients[client_idx].complete(GuestCompletion {
-                        token: op.token,
-                        reply,
-                        npt_action: None,
-                    });
+                    let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                    self.clients[client_idx].complete_entry(op.token, reply, None);
                 }
             }
             PendingKind::DisplayCopy => {
@@ -2438,12 +2661,8 @@ impl VenusBridge {
                     size,
                     mapped: None,
                 });
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
             PendingKind::MapBlob {
                 resource_id,
@@ -2469,7 +2688,7 @@ impl VenusBridge {
                     );
                     return Ok(Some(op.grant));
                 }
-                let parsed = match MapBlobResp::decode(&frame.payload) {
+                let parsed = match MapBlobResp::decode(frame.payload) {
                     Ok(m) if m.mapped_size == size && !m.pfn_runs.is_empty() => m,
                     other => {
                         self.last_error = Some(format!(
@@ -2537,20 +2756,16 @@ impl VenusBridge {
                 }
                 let mut extra = [0u8; 8];
                 extra[0..4].copy_from_slice(&(parsed.cache_mode as u32).to_le_bytes());
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_MAP_INFO, &extra), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_MAP_INFO, &extra, op.resp_cap);
+                self.clients[client_idx].complete_entry(
+                    op.token,
                     reply,
-                    npt_action: Some(GuestNptAction::Map(spans)),
-                });
+                    Some(GuestNptAction::Map(spans)),
+                );
             }
             PendingKind::UnrefResource => {
-                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
-                self.clients[client_idx].complete(GuestCompletion {
-                    token: op.token,
-                    reply,
-                    npt_action: None,
-                });
+                let reply = op.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], op.resp_cap);
+                self.clients[client_idx].complete_entry(op.token, reply, None);
             }
         }
         Ok(Some(op.grant))
@@ -2567,13 +2782,14 @@ impl VenusBridge {
             return;
         };
         let observed = (self.fence_clock)();
-        let mut remaining = Vec::with_capacity(self.waiting_fences.len());
-        for wf in core::mem::take(&mut self.waiting_fences) {
-            if wf.grant == grant
-                && wf.ctx_id == ev.ctx_id
-                && wf.ring_idx == ev.ring_idx
-                && wf.service_fence_id <= ev.fence_id
-            {
+        let mut idx = 0usize;
+        while idx < self.waiting_fences.len() {
+            let matches = self.waiting_fences[idx].grant == grant
+                && self.waiting_fences[idx].ctx_id == ev.ctx_id
+                && self.waiting_fences[idx].ring_idx == ev.ring_idx
+                && self.waiting_fences[idx].service_fence_id <= ev.fence_id;
+            if matches {
+                let wf = self.waiting_fences.remove(idx);
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
                 let stats = &mut self.clients[client_idx].fence_stats;
@@ -2581,17 +2797,19 @@ impl VenusBridge {
                 stats.retired += 1;
                 stats.retire_ns = stats.retire_ns.saturating_add(ns);
                 stats.max_retire_ns = stats.max_retire_ns.max(ns);
-                let reply = truncate_reply(wf.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), wf.resp_cap);
-                self.clients[client_idx].ready.push_back((GuestCompletion {
-                    token: wf.token,
-                    reply,
-                    npt_action: None,
-                }, Some(observed)));
+                let reply = wf.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], wf.resp_cap);
+                self.clients[client_idx].ready.push_back((
+                    ReadyEntry {
+                        token: wf.token,
+                        reply,
+                        npt_action: None,
+                    },
+                    Some(observed),
+                ));
             } else {
-                remaining.push(wf);
+                idx += 1;
             }
         }
-        self.waiting_fences = remaining;
     }
 
     fn mark_client_dead(&mut self, grant: ClientGrant) {
@@ -2605,58 +2823,69 @@ impl VenusBridge {
         self.fences.revoke_grant(grant);
 
         // Fail all remaining queued, in-flight ops and waiting fences for ONLY this crashed client.
-        let queued = core::mem::take(&mut self.clients[client_idx].queued_cmds);
-        for cmd in queued {
-            if let Some(hdr) = CtrlHdr::parse(&cmd.req_bytes) {
+        while let Some(cmd) = self.clients[client_idx].queued_cmds.pop_front() {
+            if let Some(hdr) = CtrlHdr::parse(cmd.req_bytes.as_slice()) {
                 self.push_immediate_reply(client_idx, cmd.token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, cmd.resp_cap);
             }
         }
-        let mut rem_ops = Vec::with_capacity(self.inflight_ops.len());
-        for op in core::mem::take(&mut self.inflight_ops) {
-            if op.grant == grant {
+        let mut op_idx = 0usize;
+        while op_idx < self.inflight_ops.len() {
+            if self.inflight_ops[op_idx].grant == grant {
+                let (token, hdr, resp_cap, keep_map) = {
+                    let op = &self.inflight_ops[op_idx];
+                    (
+                        op.token,
+                        op.hdr,
+                        op.resp_cap,
+                        matches!(op.kind, PendingKind::MapBlob { .. }),
+                    )
+                };
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
-                self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
-                if !matches!(op.kind, PendingKind::MapBlob { .. }) {
+                self.push_immediate_reply(
+                    client_idx,
+                    token,
+                    hdr,
+                    VIRTIO_GPU_RESP_ERR_UNSPEC,
+                    resp_cap,
+                );
+                if !keep_map {
+                    self.inflight_ops.remove(op_idx);
                     continue;
                 }
             }
-            rem_ops.push(op);
+            op_idx += 1;
         }
-        self.inflight_ops = rem_ops;
 
-        let mut rem_wf = Vec::with_capacity(self.waiting_fences.len());
-        for wf in core::mem::take(&mut self.waiting_fences) {
-            if wf.grant == grant {
+        let mut wf_idx = 0usize;
+        while wf_idx < self.waiting_fences.len() {
+            if self.waiting_fences[wf_idx].grant == grant {
+                let wf = self.waiting_fences.remove(wf_idx);
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
                 self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
             } else {
-                rem_wf.push(wf);
+                wf_idx += 1;
             }
         }
-        self.waiting_fences = rem_wf;
 
         // Emit two-phase NPT unmap actions for all mapped blobs of this crashed client and
         // invalidate all of its live resources for sibling consumers.
-        let mut to_unmap = Vec::new();
-        let mut dead_res_ids = Vec::new();
-        for res in &mut self.clients[client_idx].resources {
-            dead_res_ids.push(res.resource_id);
-            if let Some(mapped) = res.mapped.take() {
-                to_unmap.push((res.resource_id, mapped, res.size));
-            }
-        }
-        for res_id in dead_res_ids {
+        let res_count = self.clients[client_idx].resources.len();
+        for res_idx in 0..res_count {
+            let (res_id, mapped, size) = {
+                let res = &mut self.clients[client_idx].resources[res_idx];
+                (res.resource_id, res.mapped.take(), res.size)
+            };
             self.invalidated_resources.push((grant, res_id));
-        }
-        for (res_id, mapped, size) in to_unmap {
-            let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
-            self.clients[client_idx].complete(GuestCompletion {
-                token: NO_DESCRIPTOR,
-                reply: Vec::new(),
-                npt_action: Some(action),
-            });
+            if let Some(mapped) = mapped {
+                let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
+                self.clients[client_idx].complete_entry(
+                    NO_DESCRIPTOR,
+                    InlineReply::empty(),
+                    Some(action),
+                );
+            }
         }
     }
 }
@@ -2666,13 +2895,6 @@ fn is_teardown_cmd(cmd_type: u32) -> bool {
         cmd_type,
         VIRTIO_GPU_CMD_CTX_DESTROY | VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB | VIRTIO_GPU_CMD_RESOURCE_UNREF
     )
-}
-
-fn truncate_reply(mut reply: Vec<u8>, cap: usize) -> Vec<u8> {
-    if reply.len() > cap {
-        reply.truncate(cap);
-    }
-    reply
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32 {

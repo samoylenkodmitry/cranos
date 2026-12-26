@@ -5,20 +5,21 @@
 //! The service holds the shared pages, also when the worker ends. It gives them back after a request of CranOS, and
 //! CranOS sends this request after its last use. Each answer is checked. After a wrong one the link is lost.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::mem::take;
 
 use crate::card_queue::{QUEUE_BYTES, SharedMemory, is_token};
 use crate::gpu_protocol::{
-    AllocHostSlotResp, Frame, FrameHeader, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
-    validate_host_slot_pfn_runs,
+    AllocHostSlotResp, Frame, FrameHeader, FrameRef, InlineWireFrame, MapBlobResp, Opcode,
+    ServiceBackingRegions, WireStatus, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::HOST_CARD_GEN;
 use crate::iommu_domain::{MAX_READ_WINDOW_PD_PAGES, PAGE_SIZE_2M};
+use crate::vulkan::FlatHandleMap;
 
 const PAGE: u64 = 4096;
 /// Two queues, then one page for each queue where the driver writes why it stopped.
@@ -34,7 +35,6 @@ pub const MOST_WINDOW: u64 = (MAX_READ_WINDOW_PD_PAGES as u64) << 30;
 /// Chunk size used by the GPU service when mapping a host [`crate::iommu_domain::ReadWindow`] (256 MiB).
 pub const WINDOW_CHUNK_BYTES: u64 = 256 << 20;
 const MOST_ADDRESS: u64 = 1 << 40;
-/// The id of the memory with the queues.
 const QUEUES: u32 = 0;
 
 /// Host wait budget in milliseconds for `CardTake(MemoryKind::Window, bytes)`, scaled by 256 MiB
@@ -127,9 +127,7 @@ pub enum PageOp<'a> {
 enum State {
     Closed,
     Open,
-    /// The service still holds the pages until the close.
     Lost,
-    /// The service has gone with all pages.
     Dead,
 }
 
@@ -144,14 +142,16 @@ enum Want {
 pub struct CardLink {
     regions: Option<ServiceBackingRegions>,
     state: State,
-    /// The user has gone. The close follows by itself.
     leaves: bool,
     seq: u64,
-    tx: Option<Frame>,
+    tx: Option<InlineWireFrame>,
     pending: Option<Want>,
     interrupted: Option<(u64, Opcode)>,
     answer: Option<Result<CardAnswer, CardError>>,
-    memory: Vec<(u32, Option<Arc<SharedMemory>>)>,
+    memory_ids: Vec<u32>,
+    memory_index: FlatHandleMap<u64, usize>,
+    shared: Vec<(u32, Arc<SharedMemory>)>,
+    shared_index: FlatHandleMap<u64, usize>,
 }
 
 impl Default for CardLink {
@@ -171,7 +171,10 @@ impl CardLink {
             pending: None,
             interrupted: None,
             answer: None,
-            memory: Vec::new(),
+            memory_ids: Vec::new(),
+            memory_index: FlatHandleMap::new(),
+            shared: Vec::new(),
+            shared_index: FlatHandleMap::new(),
         }
     }
 
@@ -201,7 +204,7 @@ impl CardLink {
     pub fn open(&mut self) -> Result<(), CardError> {
         match self.state {
             State::Closed if self.pending.is_none() && !self.leaves => {
-                self.send(Want::Open, Opcode::CardOpen, Vec::new());
+                self.send(Want::Open, Opcode::CardOpen, &[]);
                 Ok(())
             }
             State::Dead => Err(CardError::Lost),
@@ -232,23 +235,29 @@ impl CardLink {
                 (2u64, bytes)
             }
         };
-        let mut payload = Vec::from(wire_kind.to_le_bytes());
-        payload.extend(bytes.to_le_bytes());
-        self.send(Want::Take(kind, bytes), Opcode::CardTake, payload);
+        let mut payload = [0u8; 16];
+        payload[0..8].copy_from_slice(&wire_kind.to_le_bytes());
+        payload[8..16].copy_from_slice(&bytes.to_le_bytes());
+        self.send(Want::Take(kind, bytes), Opcode::CardTake, &payload);
         Ok(())
     }
 
     /// The card must have ended all work with this memory.
     pub fn give(&mut self, id: u32) -> Result<(), CardError> {
         self.may_send()?;
-        let held = self.memory.iter().find(|(held, _)| *held == id && id != QUEUES).ok_or(CardError::Lost)?;
-        if let Some(shared) = &held.1 {
+        let key = u64::from(id);
+        if id == QUEUES || !self.memory_index.contains_key(&key) {
+            return Err(CardError::Lost);
+        }
+        if let Some(&s_idx) = self.shared_index.get(&key) {
+            let shared = &self.shared[s_idx].1;
             shared.end();
             if !shared.is_free() {
                 return Err(CardError::Busy);
             }
         }
-        self.send(Want::Give(id), Opcode::CardGive, Vec::from(u64::from(id).to_le_bytes()));
+        let payload = key.to_le_bytes();
+        self.send(Want::Give(id), Opcode::CardGive, &payload);
         Ok(())
     }
 
@@ -266,7 +275,31 @@ impl CardLink {
     /// The next message for the service.
     pub fn message(&mut self) -> Option<Frame> {
         self.close_when_free();
-        self.tx.take()
+        self.tx.take().map(InlineWireFrame::into_frame)
+    }
+
+    /// Encodes the next outgoing wire message directly into `dst` without heap allocation,
+    /// returning the number of wire bytes written, or `None` if no message is queued or `dst` is
+    /// smaller than the encoded frame.
+    pub fn encode_message_into(&mut self, dst: &mut [u8]) -> Option<usize> {
+        self.close_when_free();
+        let need = self.tx.as_ref()?.wire_len();
+        if dst.len() < need {
+            return None;
+        }
+        let frame = self.tx.take()?;
+        Some(frame.write_to_slice(&mut dst[..need]))
+    }
+
+    /// Appends the next outgoing wire message directly into `dst` without intermediate payload
+    /// allocation, returning `true` when a frame was written.
+    pub fn write_message_to_deque(&mut self, dst: &mut VecDeque<u8>) -> bool {
+        self.close_when_free();
+        let Some(frame) = self.tx.take() else {
+            return false;
+        };
+        frame.write_to_deque(dst);
+        true
     }
 
     pub fn has_message(&mut self) -> bool {
@@ -297,17 +330,44 @@ impl CardLink {
 
     /// The service has gone. The caller must wait until each memory is free. Then the pages can go to others.
     pub fn service_dead(&mut self) -> Vec<Arc<SharedMemory>> {
+        let mut out = Vec::with_capacity(self.shared.len());
+        self.service_dead_into(&mut out);
+        out
+    }
+
+    /// Marks the service dead and drains all live shared-memory handles into `out` without extra
+    /// allocation when `out` has capacity.
+    pub fn service_dead_into(&mut self, out: &mut Vec<Arc<SharedMemory>>) {
+        out.clear();
         self.end_memory();
         self.fail(State::Dead);
         self.tx = None;
         self.leaves = false;
-        take(&mut self.memory).into_iter().filter_map(|(_, shared)| shared).collect()
+        self.memory_ids.clear();
+        self.memory_index.clear();
+        self.shared_index.clear();
+        out.extend(self.shared.drain(..).map(|(_, shared)| shared));
     }
 
     /// A message with [`Self::is_card_frame`]. An error says what was wrong with it. The link is lost then.
     pub fn handle(
         &mut self,
         frame: Frame,
+        pages: impl FnMut(PageOp) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.handle_ref(
+            FrameRef {
+                header: frame.header,
+                payload: &frame.payload,
+            },
+            pages,
+        )
+    }
+
+    /// Handles a borrowed [`FrameRef`] directly without copying its payload onto the heap.
+    pub fn handle_ref(
+        &mut self,
+        frame: FrameRef<'_>,
         mut pages: impl FnMut(PageOp) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.state == State::Dead {
@@ -322,7 +382,11 @@ impl CardLink {
         result
     }
 
-    fn read(&mut self, frame: Frame, pages: &mut impl FnMut(PageOp) -> Result<(), String>) -> Result<(), String> {
+    fn read(
+        &mut self,
+        frame: FrameRef<'_>,
+        pages: &mut impl FnMut(PageOp) -> Result<(), String>,
+    ) -> Result<(), String> {
         let header = frame.header;
         if header.opcode == Opcode::CardLost && header.seq == 0 && frame.payload.is_empty() {
             // It can come after the answer to the close.
@@ -337,36 +401,65 @@ impl CardLink {
             self.interrupted = None;
             return Ok(());
         }
-        let want = self.pending.take().filter(|want| header.seq == self.seq && header.opcode == opcode(*want));
-        let want = want.ok_or_else(|| format!("the card worker answers {:?} without a request", header.opcode))?;
+        let want = self
+            .pending
+            .take()
+            .filter(|want| header.seq == self.seq && header.opcode == opcode(*want));
+        let want = want.ok_or_else(|| {
+            format!(
+                "the card worker answers {:?} without a request",
+                header.opcode
+            )
+        })?;
         let status = WireStatus::from_u32(header.status_or_flags).unwrap_or(WireStatus::Invalid);
         if status != WireStatus::Ok {
             if !frame.payload.is_empty() || matches!(want, Want::Give(_) | Want::Close) {
-                return Err(format!("the card worker answers {:?} with {status:?}", header.opcode));
+                return Err(format!(
+                    "the card worker answers {:?} with {status:?}",
+                    header.opcode
+                ));
             }
             self.answer = Some(Err(match status {
                 WireStatus::Capacity => CardError::NoMemory,
-                WireStatus::Unsupported | WireStatus::Invalid | WireStatus::UnknownClient => CardError::Unsupported,
+                WireStatus::Unsupported | WireStatus::Invalid | WireStatus::UnknownClient => {
+                    CardError::Unsupported
+                }
                 _ => CardError::Lost,
             }));
             return Ok(());
         }
         match want {
             Want::Open => {
-                let (head, map) = frame.payload.split_at_checked(24).ok_or("the answer is too short")?;
-                let tokens = [number(head, 0) as u32, (number(head, 0) >> 32) as u32];
+                let (head, map) = frame
+                    .payload
+                    .split_at_checked(24)
+                    .ok_or("the answer is too short")?;
+                let tok_word = number(head, 0);
+                let tokens = [tok_word as u32, (tok_word >> 32) as u32];
                 let (address, flags) = (number(head, 8), number(head, 16));
                 if !tokens.iter().all(|t| is_token(*t)) || tokens[0] == tokens[1] || flags > 1 {
-                    return Err(format!("the queues have the tokens {tokens:x?} and the flags {flags:#x}"));
+                    return Err(format!(
+                        "the queues have the tokens {tokens:x?} and the flags {flags:#x}"
+                    ));
                 }
                 self.state = State::Open;
                 let memory = self.share(QUEUES, address, OPEN_BYTES, map, pages)?;
-                self.answer = Some(Ok(CardAnswer::Open(OpenCard { memory, address, tokens, software: flags == 1 })));
+                self.answer = Some(Ok(CardAnswer::Open(OpenCard {
+                    memory,
+                    address,
+                    tokens,
+                    software: flags == 1,
+                })));
             }
             Want::Take(kind, bytes) => {
-                let (head, map) = frame.payload.split_at_checked(16).ok_or("the answer is too short")?;
+                let (head, map) = frame
+                    .payload
+                    .split_at_checked(16)
+                    .ok_or("the answer is too short")?;
                 let (id, address) = (number(head, 0), number(head, 8));
-                let id = u32::try_from(id).ok().filter(|id| self.memory.iter().all(|(held, _)| held != id));
+                let id = u32::try_from(id)
+                    .ok()
+                    .filter(|id| !self.memory_index.contains_key(&u64::from(*id)));
                 let id = id.ok_or("the memory has a number that other memory has")?;
                 let shared = if kind == MemoryKind::Shared {
                     Some(self.share(id, address, bytes, map, pages)?)
@@ -375,18 +468,26 @@ impl CardLink {
                     if !map.is_empty() {
                         return Err(String::from("the answer is too long"));
                     }
-                    self.memory.push((id, None));
+                    self.record_memory_id(id);
                     None
                 };
-                self.answer = Some(Ok(CardAnswer::Taken(CardMemory { id, address, bytes, shared })));
+                self.answer = Some(Ok(CardAnswer::Taken(CardMemory {
+                    id,
+                    address,
+                    bytes,
+                    shared,
+                })));
             }
             Want::Give(id) => {
-                self.memory.retain(|(held, _)| *held != id);
+                self.remove_memory(id);
                 pages(PageOp::Release(id))?;
                 self.answer = Some(Ok(CardAnswer::Given));
             }
             Want::Close => {
-                for (id, _) in take(&mut self.memory) {
+                self.memory_index.clear();
+                self.shared_index.clear();
+                self.shared.clear();
+                for id in self.memory_ids.drain(..) {
                     pages(PageOp::Release(id))?;
                 }
                 self.interrupted = None;
@@ -397,7 +498,32 @@ impl CardLink {
         Ok(())
     }
 
-    /// Checks the pages and keeps them.
+    #[inline]
+    fn record_memory_id(&mut self, id: u32) {
+        let idx = self.memory_ids.len();
+        self.memory_ids.push(id);
+        self.memory_index.insert(u64::from(id), idx);
+    }
+
+    #[inline]
+    fn remove_memory(&mut self, id: u32) {
+        let key = u64::from(id);
+        if let Some(pos) = self.memory_index.remove(&key) {
+            self.memory_ids.swap_remove(pos);
+            if pos < self.memory_ids.len() {
+                let moved = self.memory_ids[pos];
+                self.memory_index.insert(u64::from(moved), pos);
+            }
+        }
+        if let Some(s_pos) = self.shared_index.remove(&key) {
+            self.shared.swap_remove(s_pos);
+            if s_pos < self.shared.len() {
+                let moved = self.shared[s_pos].0;
+                self.shared_index.insert(u64::from(moved), s_pos);
+            }
+        }
+    }
+
     fn share(
         &mut self,
         id: u32,
@@ -408,13 +534,20 @@ impl CardLink {
     ) -> Result<Arc<SharedMemory>, String> {
         check_address(address, bytes)?;
         let regions = self.regions.as_ref().ok_or("the service has no memory")?;
-        let answer = AllocHostSlotResp { slot_generation: 1, map: MapBlobResp::decode(map)? };
+        let answer = AllocHostSlotResp {
+            slot_generation: 1,
+            map: MapBlobResp::decode(map)?,
+        };
         let ranges = validate_host_slot_pfn_runs(regions, bytes, &answer)?;
         pages(PageOp::Reserve(id, &ranges))?;
         // SAFETY: the pages lie in the memory of the service. It keeps them until the close or until its end, and
         // both wait for the last use.
-        let shared = Arc::new(unsafe { SharedMemory::new(&ranges) }.ok_or("the memory has no whole pages")?);
-        self.memory.push((id, Some(shared.clone())));
+        let shared =
+            Arc::new(unsafe { SharedMemory::new(&ranges) }.ok_or("the memory has no whole pages")?);
+        self.record_memory_id(id);
+        let s_idx = self.shared.len();
+        self.shared.push((id, shared.clone()));
+        self.shared_index.insert(u64::from(id), s_idx);
         Ok(shared)
     }
 
@@ -426,15 +559,15 @@ impl CardLink {
         }
     }
 
-    fn send(&mut self, want: Want, opcode: Opcode, payload: Vec<u8>) {
+    fn send(&mut self, want: Want, opcode: Opcode, payload: &[u8]) {
         self.seq += 1;
         self.answer = None;
         self.pending = Some(want);
-        self.tx = Frame::new_request(opcode, HOST_CARD_GEN, self.seq, payload).ok();
+        self.tx = InlineWireFrame::new(opcode, HOST_CARD_GEN, self.seq, payload).ok();
     }
 
     fn end_memory(&self) {
-        for shared in self.memory.iter().filter_map(|(_, shared)| shared.as_ref()) {
+        for (_, shared) in &self.shared {
             shared.end();
         }
     }
@@ -461,8 +594,8 @@ impl CardLink {
         if !matches!(self.state, State::Open | State::Lost) {
             // An open that failed has nothing to close.
             self.leaves = false;
-        } else if self.memory.iter().filter_map(|(_, shared)| shared.as_ref()).all(|shared| shared.is_free()) {
-            self.send(Want::Close, Opcode::CardClose, Vec::new());
+        } else if self.shared.iter().all(|(_, shared)| shared.is_free()) {
+            self.send(Want::Close, Opcode::CardClose, &[]);
         }
     }
 }
@@ -476,14 +609,28 @@ const fn opcode(want: Want) -> Opcode {
     }
 }
 
+#[inline]
 fn number(bytes: &[u8], at: usize) -> u64 {
-    bytes[at..at + 8].iter().rev().fold(0, |number, byte| number << 8 | u64::from(*byte))
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
 }
 
 fn check_address(address: u64, bytes: u64) -> Result<(), String> {
-    let end = address.checked_add(bytes).filter(|end| *end <= MOST_ADDRESS);
+    let end = address
+        .checked_add(bytes)
+        .filter(|end| *end <= MOST_ADDRESS);
     if address == 0 || !address.is_multiple_of(PAGE) || end.is_none() {
-        return Err(format!("the card cannot have {bytes:#x} bytes at {address:#x}"));
+        return Err(format!(
+            "the card cannot have {bytes:#x} bytes at {address:#x}"
+        ));
     }
     Ok(())
 }

@@ -65,21 +65,6 @@ pub struct AudioUiSnapshot {
     pub active_streams: Vec<AudioStreamInfo>,
 }
 
-impl AudioUiSnapshot {
-    pub fn top_bar_label(&self) -> String {
-        if self.cfg.muted || self.cfg.volume_pct == 0 {
-            return String::from("Audio: Muted");
-        }
-        let route = match (self.speakers_active, self.headset_active) {
-            (true, true) => "Spk+VR",
-            (false, true) => "VR",
-            (true, false) => "Spk",
-            (false, false) => self.cfg.output_sink.short_label(),
-        };
-        format!("Vol {}% · {}", self.cfg.volume_pct, route)
-    }
-}
-
 pub fn config() -> AudioConfig {
     AUDIO.lock().cfg
 }

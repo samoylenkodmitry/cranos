@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Result contract shared by Rust, application, and shader builds. No device or UI dependencies.
 use alloc::{format, string::String, vec::Vec};
 use sha2::{Digest, Sha256};
@@ -25,12 +26,17 @@ impl BuildBackend {
 
     /// Parses an explicit backend selector string.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "linux" | "linux_guest" => Ok(Self::LinuxGuest),
-            "native" | "native_process" => Ok(Self::NativeProcess),
-            other => Err(format!(
-                "unknown build backend '{other}' (expected linux_guest or native_process)"
-            )),
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("linux") || trimmed.eq_ignore_ascii_case("linux_guest") {
+            Ok(Self::LinuxGuest)
+        } else if trimmed.eq_ignore_ascii_case("native")
+            || trimmed.eq_ignore_ascii_case("native_process")
+        {
+            Ok(Self::NativeProcess)
+        } else {
+            Err(format!(
+                "unknown build backend '{trimmed}' (expected linux_guest or native_process)"
+            ))
         }
     }
 
@@ -114,12 +120,15 @@ pub struct NativeBuildSpec {
 }
 
 fn parse_positive_build_id(flag: &str, next: Option<&str>) -> Result<u64, String> {
-    let id_raw = next.ok_or_else(|| format!("native_process: {flag} requires a positive build_id"))?;
+    let id_raw =
+        next.ok_or_else(|| format!("native_process: {flag} requires a positive build_id"))?;
     id_raw
         .parse::<u64>()
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| format!("native_process: invalid {flag} '{id_raw}' (expected positive integer)"))
+        .ok_or_else(|| {
+            format!("native_process: invalid {flag} '{id_raw}' (expected positive integer)")
+        })
 }
 
 impl NativeBuildSpec {
@@ -161,54 +170,42 @@ impl NativeBuildSpec {
     /// - Any form may append `--compiler-build ID` and/or `--linker-build ID` to compile or link
     ///   with a pinned native build's `app.elf`.
     pub fn parse_command(raw: &str) -> Result<Self, String> {
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
-        if tokens.first().copied() != Some("build") {
-            return Err(format!(
+        let mut tokens = raw.split_whitespace();
+        let unsupported = || {
+            format!(
                 "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
                 raw.trim()
-            ));
+            )
+        };
+        if tokens.next() != Some("build") {
+            return Err(unsupported());
         }
         let mut layout: Option<NativeLayout> = None;
         let mut exec = false;
         let mut frozen: Option<crate::toolchain::Id> = None;
         let mut compiler_build: Option<u64> = None;
         let mut linker_build: Option<u64> = None;
-        let mut i = 1usize;
-        while i < tokens.len() {
-            match tokens[i] {
+        while let Some(tok) = tokens.next() {
+            match tok {
                 "--standalone" if layout.is_none() => layout = Some(NativeLayout::Standalone),
                 "--sandbox" if layout.is_none() => layout = Some(NativeLayout::Sandbox),
                 "--kernel" if layout.is_none() => layout = Some(NativeLayout::Kernel),
                 "--exec" if !exec => exec = true,
                 "--frozen" if frozen.is_none() => {
-                    i += 1;
-                    let pin = tokens.get(i).ok_or_else(|| {
+                    let pin = tokens.next().ok_or_else(|| {
                         String::from("native_process: --frozen requires a SHA-256 pin")
                     })?;
                     frozen = Some(crate::toolchain::digest(pin).map_err(String::from)?);
                 }
                 "--compiler-build" if compiler_build.is_none() => {
-                    i += 1;
-                    compiler_build = Some(parse_positive_build_id(
-                        "--compiler-build",
-                        tokens.get(i).copied(),
-                    )?);
+                    compiler_build =
+                        Some(parse_positive_build_id("--compiler-build", tokens.next())?);
                 }
                 "--linker-build" if linker_build.is_none() => {
-                    i += 1;
-                    linker_build = Some(parse_positive_build_id(
-                        "--linker-build",
-                        tokens.get(i).copied(),
-                    )?);
+                    linker_build = Some(parse_positive_build_id("--linker-build", tokens.next())?);
                 }
-                _ => {
-                    return Err(format!(
-                        "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
-                        raw.trim()
-                    ));
-                }
+                _ => return Err(unsupported()),
             }
-            i += 1;
         }
         let layout = layout.unwrap_or(NativeLayout::Standalone);
         if frozen.is_some() && layout == NativeLayout::Sandbox {
@@ -292,12 +289,18 @@ pub fn format_backends_report(
     linux_status: BackendStatus,
     native_status: BackendStatus,
 ) -> String {
-    format!(
-        "default={} backends=linux_guest({}),native_process({})",
-        default.as_str(),
-        linux_status.as_str(),
-        native_status.as_str(),
-    )
+    let def_s = default.as_str();
+    let lin_s = linux_status.as_str();
+    let nat_s = native_status.as_str();
+    let mut out = String::with_capacity(42 + def_s.len() + lin_s.len() + nat_s.len());
+    out.push_str("default=");
+    out.push_str(def_s);
+    out.push_str(" backends=linux_guest(");
+    out.push_str(lin_s);
+    out.push_str("),native_process(");
+    out.push_str(nat_s);
+    out.push(')');
+    out
 }
 
 /// Backend-independent execution result returned by any build backend runner.
@@ -313,7 +316,7 @@ pub struct BuildExecution {
 }
 
 /// Backend-independent output summary prepared before publishing artifacts or writing `/ram/out`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreparedOutputs {
     pub exit_status: String,
     pub log_tail: Option<String>,
@@ -321,56 +324,136 @@ pub struct PreparedOutputs {
     pub pending_ram_writes: Vec<(String, String)>,
 }
 
-/// Classifies outputs, computes SHA-256 digests, collects `/ram/out` text writes, and extracts
-/// status/log control metadata identically across all build backends.
-pub fn prepare_build_outputs(files: &[File], kernel_output: Option<&str>) -> PreparedOutputs {
-    let mut artifact_lines = Vec::new();
-    let mut pending_ram_writes = Vec::new();
-    let mut log_tail = None;
-    let mut exit_status = None;
+fn write_hex32(bytes: &[u8; 32], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+fn push_usize(dst: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        dst.push_str(s);
+    }
+}
+
+/// Classifies outputs, computes SHA-256 digests, and collects `/ram/out` writes into `out`,
+/// reusing existing buffer capacities across calls.
+pub fn prepare_build_outputs_into(
+    files: &[File],
+    kernel_output: Option<&str>,
+    out: &mut PreparedOutputs,
+) {
+    out.exit_status.clear();
+    let mut reusable_log = out.log_tail.take();
+    let mut saw_log = false;
+    let mut line_idx = 0usize;
+    let mut ram_idx = 0usize;
+    let mut saw_status = false;
 
     for (rel, data) in files {
         if rel == ".vm_log.txt" {
-            let text = String::from_utf8_lossy(data);
-            let clipped = if text.len() > 6000 {
+            saw_log = true;
+            let tail = reusable_log.get_or_insert_with(String::new);
+            let text = alloc::string::String::from_utf8_lossy(data);
+            tail.clear();
+            if text.len() > 6000 {
                 let mut start = text.len() - 6000;
                 while !text.is_char_boundary(start) {
                     start += 1;
                 }
-                format!("...{}", &text[start..])
+                tail.push_str("...");
+                tail.push_str(&text[start..]);
             } else {
-                text.into_owned()
-            };
-            log_tail = Some(clipped);
+                tail.push_str(&text);
+            }
             continue;
         }
         if rel == ".vm_status.txt" {
-            exit_status = Some(String::from_utf8_lossy(data).trim().into());
+            saw_status = true;
+            out.exit_status.clear();
+            match core::str::from_utf8(data) {
+                Ok(s) => out.exit_status.push_str(s.trim()),
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(data);
+                    out.exit_status.push_str(lossy.trim());
+                }
+            }
             continue;
         }
         let kind = classify_output(rel, data, kernel_output);
         let ram_note = if kind == OutputKind::Text
             && let Ok(txt) = core::str::from_utf8(data)
         {
-            pending_ram_writes.push((format!("/ram/out/{rel}"), String::from(txt)));
+            if let Some((path_dst, body_dst)) = out.pending_ram_writes.get_mut(ram_idx) {
+                path_dst.clear();
+                path_dst.push_str("/ram/out/");
+                path_dst.push_str(rel);
+                body_dst.clear();
+                body_dst.push_str(txt);
+            } else {
+                let mut p = String::with_capacity(9 + rel.len());
+                p.push_str("/ram/out/");
+                p.push_str(rel);
+                out.pending_ram_writes.push((p, String::from(txt)));
+            }
+            ram_idx += 1;
             " -> /ram/out"
         } else {
             ""
         };
-        let digest = Sha256::digest(data);
-        artifact_lines.push(format!(
-            "  {rel} ({} bytes, kind={}{ram_note}) sha256={digest:x}",
-            data.len(),
-            kind.as_str(),
-        ));
+        let digest: [u8; 32] = Sha256::digest(data).into();
+        let line = if let Some(existing) = out.artifact_lines.get_mut(line_idx) {
+            existing.clear();
+            existing
+        } else {
+            out.artifact_lines
+                .push(String::with_capacity(112 + rel.len()));
+            &mut out.artifact_lines[line_idx]
+        };
+        line.push_str("  ");
+        line.push_str(rel);
+        line.push_str(" (");
+        push_usize(line, data.len());
+        line.push_str(" bytes, kind=");
+        line.push_str(kind.as_str());
+        line.push_str(ram_note);
+        line.push_str(") sha256=");
+        write_hex32(&digest, line);
+        line_idx += 1;
     }
 
-    PreparedOutputs {
-        exit_status: exit_status.unwrap_or_else(|| String::from("?")),
-        log_tail,
-        artifact_lines,
-        pending_ram_writes,
+    if saw_log {
+        out.log_tail = reusable_log;
     }
+    if !saw_status {
+        out.exit_status.push('?');
+    }
+    out.artifact_lines.truncate(line_idx);
+    out.pending_ram_writes.truncate(ram_idx);
+}
+
+/// Classifies outputs, computes SHA-256 digests, collects `/ram/out` text writes, and extracts
+/// status/log control metadata identically across all build backends.
+pub fn prepare_build_outputs(files: &[File], kernel_output: Option<&str>) -> PreparedOutputs {
+    let mut out = PreparedOutputs::default();
+    prepare_build_outputs_into(files, kernel_output, &mut out);
+    out
 }
 
 /// Maximum number of deliberately pinned known-good builds retained alongside the current build.
@@ -414,12 +497,21 @@ pub fn is_control_output(name: &str) -> bool {
     matches!(name, ".vm_log.txt" | ".vm_status.txt")
 }
 
-/// Returns `true` when two relative paths are identical or one is an ancestor directory of the
-/// other (so they cannot coexist in the same filesystem tree).
+// Returns `true` when two relative paths are identical or one is an ancestor directory of the
+// other (so they cannot coexist in the same filesystem tree).
 fn paths_collide(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[inline]
+fn is_control_free_path(path: &str) -> bool {
+    if path.is_ascii() {
+        !path.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f)
+    } else {
+        !path.chars().any(char::is_control)
+    }
 }
 
 /// Classifies one returned builder file by content and declared `kernel_output`.
@@ -442,10 +534,330 @@ pub fn classify_output(name: &str, data: &[u8], declared_kernel: Option<&str>) -
 pub fn is_safe_workspace_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 240
-        && !path.chars().any(char::is_control)
+        && is_control_free_path(path)
         && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
         && !paths_collide(path, ".cmd.sh")
         && !paths_collide(path, "out")
+}
+
+#[derive(Clone, Copy)]
+struct StrHashSlot {
+    hash: u32,
+    index_plus_1: u32,
+}
+
+impl StrHashSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        index_plus_1: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct ColSlot {
+    hash: u32,
+    idx: u32,
+    kind_and_prefix: u32,
+}
+
+impl ColSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        idx: 0,
+        kind_and_prefix: 0,
+    };
+
+    #[inline]
+    const fn kind(self) -> u8 {
+        (self.kind_and_prefix >> 24) as u8
+    }
+
+    #[inline]
+    const fn prefix_len(self) -> usize {
+        (self.kind_and_prefix & 0x00FF_FFFF) as usize
+    }
+
+    #[inline]
+    fn key<'a>(self, out: &[(&'a str, &'a [u8])]) -> &'a str {
+        let s = out[self.idx as usize].0;
+        if self.kind() == 1 {
+            s
+        } else {
+            &s[..self.prefix_len()]
+        }
+    }
+}
+
+#[inline]
+fn fnv1a_32_str(s: &str) -> u32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+struct CollisionSlots<'s> {
+    stack: &'s mut [ColSlot],
+    heap: Vec<ColSlot>,
+    occupied: usize,
+}
+
+impl<'s> CollisionSlots<'s> {
+    fn new(stack: &'s mut [ColSlot]) -> Self {
+        Self {
+            stack,
+            heap: Vec::new(),
+            occupied: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[ColSlot] {
+        if self.heap.is_empty() {
+            self.stack
+        } else {
+            &self.heap
+        }
+    }
+
+    #[inline]
+    fn contains_with_hash(&self, out: &[(&str, &[u8])], key: &str, h: u32, want_kind: u8) -> bool {
+        let slots = self.as_slice();
+        let mask = slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = slots[pos];
+            let k = slot.kind();
+            if k == 0 {
+                return false;
+            }
+            if k == want_kind && slot.hash == h && slot.key(out) == key {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn classify_collision(&self, out: &[(&str, &[u8])], key: &str) -> (u8, u32) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for (i, &b) in key.as_bytes().iter().enumerate() {
+            if b == b'/' {
+                let prefix_h = ((h >> 32) as u32) ^ (h as u32);
+                if self.contains_with_hash(out, &key[..i], prefix_h, 1) {
+                    return (2, 0);
+                }
+            }
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let full_h = ((h >> 32) as u32) ^ (h as u32);
+        let slots = self.as_slice();
+        let mask = slots.len() - 1;
+        let mut pos = (full_h as usize) & mask;
+        loop {
+            let slot = slots[pos];
+            let k = slot.kind();
+            if k == 0 {
+                break;
+            }
+            if slot.hash == full_h && slot.key(out) == key {
+                return (k, full_h);
+            }
+            pos = (pos + 1) & mask;
+        }
+        (0, full_h)
+    }
+
+    fn insert_entry_hashed(
+        &mut self,
+        out: &[(&str, &[u8])],
+        key: &str,
+        h: u32,
+        idx: usize,
+        kind: u8,
+        prefix_len: usize,
+    ) {
+        let entry = ColSlot {
+            hash: h,
+            idx: idx as u32,
+            kind_and_prefix: (u32::from(kind) << 24) | (prefix_len as u32),
+        };
+        let cap = self.as_slice().len();
+        if (self.occupied + 1) * 2 > cap {
+            let new_cap = cap * 2;
+            let mut next = alloc::vec![ColSlot::EMPTY; new_cap];
+            let mask = new_cap - 1;
+            let mut new_occ = 0usize;
+            for &slot in self.as_slice() {
+                if slot.kind() != 0 {
+                    let mut pos = (slot.hash as usize) & mask;
+                    while next[pos].kind() != 0 {
+                        pos = (pos + 1) & mask;
+                    }
+                    next[pos] = slot;
+                    new_occ += 1;
+                }
+            }
+            self.heap = next;
+            self.occupied = new_occ;
+        }
+
+        let slots = if self.heap.is_empty() {
+            &mut *self.stack
+        } else {
+            &mut self.heap
+        };
+        let mask = slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = slots[pos];
+            if slot.kind() == 0 {
+                slots[pos] = entry;
+                self.occupied += 1;
+                return;
+            }
+            if slot.kind() == kind && slot.hash == h && slot.key(out) == key {
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insert_path_hashed(
+        &mut self,
+        out: &[(&str, &[u8])],
+        key: &str,
+        full_h: u32,
+        out_idx: usize,
+    ) {
+        self.insert_entry_hashed(out, key, full_h, out_idx, 1, 0);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for (i, &b) in key.as_bytes().iter().enumerate() {
+            if b == b'/' {
+                let prefix_h = ((h >> 32) as u32) ^ (h as u32);
+                self.insert_entry_hashed(out, &key[..i], prefix_h, out_idx, 2, i);
+            }
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// Zero-allocation borrowed variant of [`select_workspace_inputs`], appending selected `(rel, bytes)`
+/// slices directly into `out`.
+pub fn select_workspace_inputs_ref<'a>(
+    snap: &'a [(String, String)],
+    declared: Option<&str>,
+    interactive: bool,
+    reserved: &[&str],
+    out: &mut Vec<(&'a str, &'a [u8])>,
+) -> Result<(), String> {
+    out.clear();
+    let mut stack_cols = [ColSlot::EMPTY; 512];
+    if let Some(raw) = declared {
+        let mut inline_slots = [StrHashSlot::EMPTY; 256];
+        let mut heap_slots: Vec<StrHashSlot> = Vec::new();
+        let snap_slots: &mut [StrHashSlot] = if snap.len() <= 128 {
+            &mut inline_slots
+        } else {
+            heap_slots.resize(
+                (snap.len().max(4) * 2).next_power_of_two(),
+                StrHashSlot::EMPTY,
+            );
+            &mut heap_slots
+        };
+        let smask = snap_slots.len() - 1;
+        for (idx, (path, _)) in snap.iter().enumerate() {
+            let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
+            let h = fnv1a_32_str(rel);
+            let mut pos = (h as usize) & smask;
+            let mut dup = false;
+            while snap_slots[pos].index_plus_1 != 0 {
+                let prev_idx = (snap_slots[pos].index_plus_1 - 1) as usize;
+                let prev_rel = snap[prev_idx]
+                    .0
+                    .strip_prefix("/ram/")
+                    .unwrap_or(snap[prev_idx].0.as_str());
+                if snap_slots[pos].hash == h && prev_rel == rel {
+                    dup = true;
+                    break;
+                }
+                pos = (pos + 1) & smask;
+            }
+            if !dup {
+                snap_slots[pos] = StrHashSlot {
+                    hash: h,
+                    index_plus_1: (idx + 1) as u32,
+                };
+            }
+        }
+
+        let mut seen = CollisionSlots::new(&mut stack_cols);
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rel = trimmed.strip_prefix("/ram/").unwrap_or(trimmed);
+            if !is_safe_workspace_path(rel) {
+                return Err(format!("invalid declared input path: {rel}"));
+            }
+            if reserved.iter().any(|r| paths_collide(rel, r)) {
+                return Err(format!("reserved workspace path cannot be declared: {rel}"));
+            }
+            let (status, full_h) = seen.classify_collision(out, rel);
+            if status == 1 {
+                continue;
+            }
+            if status != 0 {
+                return Err(format!("conflicting declared input path: {rel}"));
+            }
+            let mut pos = (full_h as usize) & smask;
+            let mut found = None;
+            while snap_slots[pos].index_plus_1 != 0 {
+                let idx = (snap_slots[pos].index_plus_1 - 1) as usize;
+                let (path, body) = &snap[idx];
+                let srel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
+                if snap_slots[pos].hash == full_h && srel == rel {
+                    found = Some((srel, body.as_bytes()));
+                    break;
+                }
+                pos = (pos + 1) & smask;
+            }
+            let Some((srel, bytes)) = found else {
+                return Err(format!("declared input not found in /ram: {rel}"));
+            };
+            let out_idx = out.len();
+            out.push((srel, bytes));
+            seen.insert_path_hashed(out, srel, full_h, out_idx);
+        }
+        return Ok(());
+    }
+
+    if interactive {
+        return Ok(());
+    }
+
+    let mut seen = CollisionSlots::new(&mut stack_cols);
+    for (path, body) in snap {
+        let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
+        if !is_safe_workspace_path(rel)
+            || paths_collide(rel, "apps")
+            || reserved.iter().any(|r| paths_collide(rel, r))
+        {
+            continue;
+        }
+        let (status, full_h) = seen.classify_collision(out, rel);
+        if status != 0 {
+            continue;
+        }
+        let out_idx = out.len();
+        out.push((rel, body.as_bytes()));
+        seen.insert_path_hashed(out, rel, full_h, out_idx);
+    }
+    Ok(())
 }
 
 /// Scopes `/ram` snapshot entries into the input workspace for a builder invocation.
@@ -463,67 +875,166 @@ pub fn select_workspace_inputs(
     interactive: bool,
     reserved: &[&str],
 ) -> Result<Vec<File>, String> {
-    if let Some(raw) = declared {
-        let mut selected = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let rel = trimmed.strip_prefix("/ram/").unwrap_or(trimmed);
-            if !is_safe_workspace_path(rel) {
-                return Err(format!("invalid declared input path: {rel}"));
-            }
-            if reserved.iter().any(|r| paths_collide(rel, r)) {
-                return Err(format!("reserved workspace path cannot be declared: {rel}"));
-            }
-            if seen.contains(&rel) {
-                continue;
-            }
-            if seen.iter().any(|existing| paths_collide(rel, existing)) {
-                return Err(format!("conflicting declared input path: {rel}"));
-            }
-            let Some((_, body)) = snap
-                .iter()
-                .find(|(path, _)| path.strip_prefix("/ram/").unwrap_or(path.as_str()) == rel)
-            else {
-                return Err(format!("declared input not found in /ram: {rel}"));
-            };
-            seen.push(rel);
-            selected.push((String::from(rel), body.as_bytes().to_vec()));
-        }
-        return Ok(selected);
-    }
-
-    if interactive {
-        return Ok(Vec::new());
-    }
-
-    let mut out: Vec<File> = Vec::new();
-    for (path, body) in snap {
-        let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
-        if !is_safe_workspace_path(rel)
-            || paths_collide(rel, "apps")
-            || reserved.iter().any(|r| paths_collide(rel, r))
-            || out.iter().any(|(existing, _)| paths_collide(rel, existing))
-        {
-            continue;
-        }
-        out.push((String::from(rel), body.as_bytes().to_vec()));
+    let mut borrowed = Vec::with_capacity(if interactive && declared.is_none() {
+        0
+    } else {
+        snap.len().min(32)
+    });
+    select_workspace_inputs_ref(snap, declared, interactive, reserved, &mut borrowed)?;
+    let mut out = Vec::with_capacity(borrowed.len());
+    for (rel, bytes) in borrowed {
+        out.push((String::from(rel), bytes.to_vec()));
     }
     Ok(out)
 }
 
-/// Normalizes a `/ram/...` virtual filesystem path matching `cranscript::norm_ram_path`.
-pub fn normalize_ram_path(raw: &str) -> String {
+#[inline]
+fn normalize_ram_stripped(raw: &str) -> &str {
     let t = raw.trim();
-    let stripped = t
-        .strip_prefix("/ram/")
+    t.strip_prefix("/ram/")
         .or_else(|| t.strip_prefix("ram/"))
         .or_else(|| t.strip_prefix('/'))
-        .unwrap_or(t);
-    format!("/ram/{stripped}")
+        .unwrap_or(t)
+}
+
+/// Normalizes a `/ram/...` virtual filesystem path matching `cranscript::norm_ram_path`.
+pub fn normalize_ram_path(raw: &str) -> String {
+    let stripped = normalize_ram_stripped(raw);
+    let mut out = String::with_capacity(5 + stripped.len());
+    out.push_str("/ram/");
+    out.push_str(stripped);
+    out
+}
+
+/// Reusable-buffer variant of [`preflight_ram_writes`] updating `out` in place.
+pub fn preflight_ram_writes_into(
+    existing_paths: &[String],
+    writes: &[(String, String)],
+    out: &mut Vec<(String, String)>,
+) -> Result<(), &'static str> {
+    if writes.is_empty() {
+        out.clear();
+        return Ok(());
+    }
+
+    let mut inline_existing = [StrHashSlot::EMPTY; 256];
+    let mut heap_existing: Vec<StrHashSlot> = Vec::new();
+    let ex_slots: &mut [StrHashSlot] = if existing_paths.len() <= 128 {
+        &mut inline_existing
+    } else {
+        heap_existing.resize(
+            (existing_paths.len() * 2).next_power_of_two(),
+            StrHashSlot::EMPTY,
+        );
+        &mut heap_existing
+    };
+    let ex_mask = ex_slots.len() - 1;
+    for (idx, full) in existing_paths.iter().enumerate() {
+        if let Some(rel) = full.strip_prefix("/ram/") {
+            let h = fnv1a_32_str(rel);
+            let mut pos = (h as usize) & ex_mask;
+            let mut dup = false;
+            while ex_slots[pos].index_plus_1 != 0 {
+                let prev = (ex_slots[pos].index_plus_1 - 1) as usize;
+                if ex_slots[pos].hash == h
+                    && existing_paths[prev].strip_prefix("/ram/") == Some(rel)
+                {
+                    dup = true;
+                    break;
+                }
+                pos = (pos + 1) & ex_mask;
+            }
+            if !dup {
+                ex_slots[pos] = StrHashSlot {
+                    hash: h,
+                    index_plus_1: (idx + 1) as u32,
+                };
+            }
+        }
+    }
+
+    let mut inline_planned = [StrHashSlot::EMPTY; 256];
+    let mut heap_planned: Vec<StrHashSlot> = Vec::new();
+    let pl_slots: &mut [StrHashSlot] = if writes.len() <= 128 {
+        &mut inline_planned
+    } else {
+        heap_planned.resize((writes.len() * 2).next_power_of_two(), StrHashSlot::EMPTY);
+        &mut heap_planned
+    };
+    let pl_mask = pl_slots.len() - 1;
+
+    let mut planned_len = 0usize;
+    let mut new_files = 0usize;
+
+    for (raw_path, body) in writes {
+        let stripped = normalize_ram_stripped(raw_path);
+        if stripped.is_empty() {
+            out.clear();
+            return Err("filename cannot be empty");
+        }
+        if body.len() > RAM_MAX_FILE_BYTES {
+            out.clear();
+            return Err("file exceeds 256 KiB /ram limit");
+        }
+
+        let h = fnv1a_32_str(stripped);
+        let mut ppos = (h as usize) & pl_mask;
+        let mut existing_planned = None;
+        while pl_slots[ppos].index_plus_1 != 0 {
+            let pidx = (pl_slots[ppos].index_plus_1 - 1) as usize;
+            if pl_slots[ppos].hash == h && out[pidx].0.strip_prefix("/ram/") == Some(stripped) {
+                existing_planned = Some(pidx);
+                break;
+            }
+            ppos = (ppos + 1) & pl_mask;
+        }
+        if let Some(pidx) = existing_planned {
+            out[pidx].1.clear();
+            out[pidx].1.push_str(body);
+            continue;
+        }
+
+        let mut epos = (h as usize) & ex_mask;
+        let mut in_existing = false;
+        while ex_slots[epos].index_plus_1 != 0 {
+            let eidx = (ex_slots[epos].index_plus_1 - 1) as usize;
+            if ex_slots[epos].hash == h
+                && existing_paths[eidx].strip_prefix("/ram/") == Some(stripped)
+            {
+                in_existing = true;
+                break;
+            }
+            epos = (epos + 1) & ex_mask;
+        }
+        if !in_existing {
+            new_files += 1;
+            if existing_paths.len().saturating_add(new_files) > RAM_MAX_FILES {
+                out.clear();
+                return Err("/ram directory full (max 128 files)");
+            }
+        }
+
+        if let Some((path_dst, body_dst)) = out.get_mut(planned_len) {
+            path_dst.clear();
+            path_dst.push_str("/ram/");
+            path_dst.push_str(stripped);
+            body_dst.clear();
+            body_dst.push_str(body);
+        } else {
+            let mut norm = String::with_capacity(5 + stripped.len());
+            norm.push_str("/ram/");
+            norm.push_str(stripped);
+            out.push((norm, body.clone()));
+        }
+        pl_slots[ppos] = StrHashSlot {
+            hash: h,
+            index_plus_1: (planned_len + 1) as u32,
+        };
+        planned_len += 1;
+    }
+
+    out.truncate(planned_len);
+    Ok(())
 }
 
 /// Preflights a batch of `/ram` writes against existing normalized paths, the `256 KiB` file cap,
@@ -532,28 +1043,8 @@ pub fn preflight_ram_writes(
     existing_paths: &[String],
     writes: &[(String, String)],
 ) -> Result<Vec<(String, String)>, &'static str> {
-    let mut planned: Vec<(String, String)> = Vec::with_capacity(writes.len());
-    let mut new_files = 0usize;
-    for (raw_path, body) in writes {
-        let norm = normalize_ram_path(raw_path);
-        if norm == "/ram/" {
-            return Err("filename cannot be empty");
-        }
-        if body.len() > RAM_MAX_FILE_BYTES {
-            return Err("file exceeds 256 KiB /ram limit");
-        }
-        if let Some((_, prev)) = planned.iter_mut().find(|(p, _)| *p == norm) {
-            *prev = body.clone();
-            continue;
-        }
-        if !existing_paths.iter().any(|p| p == &norm) {
-            new_files += 1;
-            if existing_paths.len().saturating_add(new_files) > RAM_MAX_FILES {
-                return Err("/ram directory full (max 128 files)");
-            }
-        }
-        planned.push((norm, body.clone()));
-    }
+    let mut planned: Vec<(String, String)> = Vec::with_capacity(writes.len().min(RAM_MAX_FILES));
+    preflight_ram_writes_into(existing_paths, writes, &mut planned)?;
     Ok(planned)
 }
 
@@ -569,11 +1060,17 @@ pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8]
         .ok_or("declared builder output missing")
 }
 
-fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
+/// Validates and streams all `(path, data)` files from a `CRWS0001` workspace buffer without
+/// allocating `Vec<File>` or copying entry payloads.
+pub fn scan_workspace_entries<'a, F>(disk: &'a [u8], mut on_file: F) -> Result<(), &'static str>
+where
+    F: FnMut(usize, &'a str, &'a [u8]),
+{
     if disk.get(..8) != Some(b"CRWS0001") {
         return Err("missing workspace header");
     }
     let mut bytes = &disk[8..];
+    #[inline]
     fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
         let (v, rest) = bytes
             .split_at_checked(n)
@@ -581,6 +1078,7 @@ fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
         *bytes = rest;
         Ok(v)
     }
+    #[inline]
     fn word(bytes: &mut &[u8]) -> Result<usize, &'static str> {
         let raw = take(bytes, 4)?;
         Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
@@ -589,21 +1087,48 @@ fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
     if count > 128 {
         return Err("invalid workspace count");
     }
-    let mut files: Vec<File> = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut seen_paths = [""; 128];
+    let mut seen_slots = [StrHashSlot::EMPTY; 256];
+    let mask = seen_slots.len() - 1;
+    for idx in 0..count {
         let len = word(&mut bytes)?;
         let size = word(&mut bytes)?;
         let path =
             core::str::from_utf8(take(&mut bytes, len)?).map_err(|_| "invalid workspace path")?;
         if len > 240
-            || path.chars().any(char::is_control)
+            || !is_control_free_path(path)
             || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || files.iter().any(|(p, _)| p == path)
         {
             return Err("invalid or duplicate workspace path");
         }
-        files.push((path.into(), take(&mut bytes, size)?.to_vec()));
+        let h = fnv1a_32_str(path);
+        let mut pos = (h as usize) & mask;
+        while seen_slots[pos].index_plus_1 != 0 {
+            let pidx = (seen_slots[pos].index_plus_1 - 1) as usize;
+            if seen_slots[pos].hash == h && seen_paths[pidx] == path {
+                return Err("invalid or duplicate workspace path");
+            }
+            pos = (pos + 1) & mask;
+        }
+        seen_paths[idx] = path;
+        seen_slots[pos] = StrHashSlot {
+            hash: h,
+            index_plus_1: (idx + 1) as u32,
+        };
+        let payload = take(&mut bytes, size)?;
+        on_file(count, path, payload);
     }
+    Ok(())
+}
+
+fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
+    let mut files: Vec<File> = Vec::new();
+    scan_workspace_entries(disk, |count, path, payload| {
+        if files.is_empty() && count > 0 {
+            files.reserve_exact(count);
+        }
+        files.push((String::from(path), payload.to_vec()));
+    })?;
     Ok(files)
 }
 
@@ -630,16 +1155,16 @@ fn with_diag(reason: impl core::fmt::Display, diag: Option<String>) -> String {
     }
 }
 
-/// Reads the files, the command status and the shutdown code of a guest that shut down.
+// Reads the files, the command status and the shutdown code of a guest that shut down.
 fn guest_output(disk: &[u8], shutdown: Option<u64>) -> Result<(Vec<File>, u8, u64), String> {
     let parsed = parse_workspace_entries(disk);
-    let diag = parsed.as_ref().ok().and_then(|files| log_tail(files));
     let Some(code) = shutdown else {
+        let diag = parsed.as_ref().ok().and_then(|files| log_tail(files));
         return Err(with_diag("guest interrupted before shutdown", diag));
     };
     let files = match parsed {
         Ok(files) => files,
-        Err(err) => return Err(format!("{err}")),
+        Err(err) => return Err(String::from(err)),
     };
     let status = files
         .iter()
@@ -648,7 +1173,10 @@ fn guest_output(disk: &[u8], shutdown: Option<u64>) -> Result<(Vec<File>, u8, u6
         .and_then(|s| s.trim().parse::<u8>().ok());
     match status {
         Some(status) => Ok((files, status, code)),
-        None => Err(with_diag("missing or invalid guest status", diag)),
+        None => Err(with_diag(
+            "missing or invalid guest status",
+            log_tail(&files),
+        )),
     }
 }
 
@@ -660,7 +1188,10 @@ pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, St
     let (files, status, code) = guest_output(disk, shutdown)?;
     if status != 0 || code != 0 {
         let diag = log_tail(&files);
-        return Err(with_diag(format!("exit_status={status} shutdown={code}"), diag));
+        return Err(with_diag(
+            format!("exit_status={status} shutdown={code}"),
+            diag,
+        ));
     }
     Ok(files)
 }
@@ -675,23 +1206,57 @@ pub fn decode_application(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File
         return Ok(files);
     }
     let diag = log_tail(&files);
-    Err(with_diag(format!("exit_status={status} shutdown={code}"), diag))
+    Err(with_diag(
+        format!("exit_status={status} shutdown={code}"),
+        diag,
+    ))
 }
 
 /// Names the status of a failed application and the last line of its log. The
 /// desktop shows this line. A session that ended by SIGINT or SIGTERM did not fail.
 pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
-    let (_, status) = files.iter().find(|(path, _)| path == ".vm_status.txt")?;
-    let status = String::from_utf8_lossy(status.trim_ascii());
-    if matches!(&*status, "0" | "130" | "143") {
+    let (_, raw_status) = files.iter().find(|(path, _)| path == ".vm_status.txt")?;
+    let trimmed = raw_status.trim_ascii();
+    if matches!(trimmed, b"0" | b"130" | b"143") {
         return None;
     }
-    let log = log_tail(files).unwrap_or_default();
-    let reason = format!("Linux container '{label}' exited with status {status}");
-    Some(match log.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-        Some(line) => format!("{reason}: {line}"),
-        None => reason,
-    })
+    let status = String::from_utf8_lossy(trimmed);
+    let log_owned: String;
+    let last_line = match files
+        .iter()
+        .find(|(p, _)| p == ".vm_log.txt")
+        .map(|(_, data)| data.as_slice())
+    {
+        Some(raw) if !raw.is_empty() => {
+            let mut start = raw.len().saturating_sub(6000);
+            while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            match core::str::from_utf8(&raw[start..]) {
+                Ok(s) => s.lines().rev().map(str::trim).find(|l| !l.is_empty()),
+                Err(_) => {
+                    log_owned = String::from_utf8_lossy(&raw[start..]).into_owned();
+                    log_owned
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                }
+            }
+        }
+        _ => None,
+    };
+    let extra = last_line.map_or(0, |l| 2 + l.len());
+    let mut out = String::with_capacity(38 + label.len() + status.len() + extra);
+    out.push_str("Linux container '");
+    out.push_str(label);
+    out.push_str("' exited with status ");
+    out.push_str(&status);
+    if let Some(line) = last_line {
+        out.push_str(": ");
+        out.push_str(line);
+    }
+    Some(out)
 }
 
 struct PinnedBuild {
@@ -874,7 +1439,9 @@ impl Builds {
         };
         if pinned.backend != BuildBackend::NativeProcess {
             return Err(match role {
-                NativeToolRole::Compiler => "compiler build_id must come from native_process backend",
+                NativeToolRole::Compiler => {
+                    "compiler build_id must come from native_process backend"
+                }
                 NativeToolRole::Linker => "linker build_id must come from native_process backend",
             });
         }

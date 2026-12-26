@@ -14,7 +14,7 @@ use crate::block_volume::crc32_ieee;
 use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, KeyboardSwitch, MAX_HOTKEY_BINDINGS, default_hotkeys,
 };
-use crate::keyboard::Layout;
+use crate::keyboard::{Layout, MAX_LAYOUTS};
 use crate::idle::IdleConfig;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
@@ -25,6 +25,115 @@ use crate::vr_presentation::{
     BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
 };
 use alloc::{format, string::String, vec::Vec};
+
+trait ConfigSink {
+    fn push_byte(&mut self, b: u8);
+    fn push_str(&mut self, s: &str);
+    fn push_u32(&mut self, v: u32) {
+        let mut buf = [0u8; 10];
+        let mut n = v;
+        let mut idx = buf.len();
+        loop {
+            idx -= 1;
+            buf[idx] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if let Ok(s) = core::str::from_utf8(&buf[idx..]) {
+            self.push_str(s);
+        }
+    }
+    fn push_i16(&mut self, v: i16) {
+        if v < 0 {
+            self.push_byte(b'-');
+        }
+        self.push_u32(v.unsigned_abs() as u32);
+    }
+    fn push_bool_on_off(&mut self, v: bool) {
+        self.push_str(if v { "on" } else { "off" });
+    }
+}
+
+impl ConfigSink for Vec<u8> {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.extend_from_slice(s.as_bytes());
+    }
+}
+
+impl ConfigSink for String {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b as char);
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+}
+
+fn push_kv_str<S: ConfigSink>(s: &mut S, k: &str, v: &str) {
+    s.push_str(k);
+    s.push_byte(b'=');
+    s.push_str(v);
+    s.push_byte(b'\n');
+}
+
+fn push_kv_u32<S: ConfigSink>(s: &mut S, k: &str, v: u32) {
+    s.push_str(k);
+    s.push_byte(b'=');
+    s.push_u32(v);
+    s.push_byte(b'\n');
+}
+
+fn push_kv_on_off<S: ConfigSink>(s: &mut S, k: &str, v: bool) {
+    s.push_str(k);
+    s.push_byte(b'=');
+    s.push_bool_on_off(v);
+    s.push_byte(b'\n');
+}
+
+fn assign_str_in_place(dst: &mut String, src: &str) {
+    dst.clear();
+    dst.push_str(src);
+}
+
+fn push_reused_string(vec: &mut Vec<String>, len: &mut usize, value: &str) {
+    if *len < vec.len() {
+        assign_str_in_place(&mut vec[*len], value);
+    } else {
+        vec.push(String::from(value));
+    }
+    *len += 1;
+}
+
+fn starts_with_notices_key(line: &str, key: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("notices.")
+        .and_then(|rest| rest.strip_prefix(key))
+        .is_some_and(|rest| rest.starts_with('='))
+}
+
+fn compact_unknown_notices(unknown: &mut [String], n_unknown: &mut usize, key: &str) {
+    let mut write_idx = 0usize;
+    for read_idx in 0..*n_unknown {
+        if !starts_with_notices_key(&unknown[read_idx], key) {
+            if write_idx != read_idx {
+                unknown.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    *n_unknown = write_idx;
+}
 
 /// Result of applying a live VR stream change alongside attempting ESP persistence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,22 +308,34 @@ pub enum BootApp {
 }
 
 impl BootApp {
-    pub fn encode(&self) -> Result<String, &'static str> {
+    /// Writes the canonical `"<kind>:<id>"` boot app token directly into `out` without allocating.
+    pub fn write_encoded(&self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
         match self {
-            Self::Builtin(app) => Ok(format!("builtin:{}", app.id())),
+            Self::Builtin(app) => write!(out, "builtin:{}", app.id()).map_err(|_| "format error"),
             Self::Container(key) => {
                 if !valid_container_key(key) {
                     return Err("invalid boot app container key");
                 }
-                Ok(format!("container:{key}"))
+                write!(out, "container:{key}").map_err(|_| "format error")
             }
             Self::App(id) => {
                 if !valid_id(id) {
                     return Err("invalid boot app id");
                 }
-                Ok(format!("app:{id}"))
+                write!(out, "app:{id}").map_err(|_| "format error")
             }
         }
+    }
+
+    pub fn encode(&self) -> Result<String, &'static str> {
+        let cap = match self {
+            Self::Builtin(app) => 8 + app.id().len(),
+            Self::Container(key) => 10 + key.len(),
+            Self::App(id) => 4 + id.len(),
+        };
+        let mut out = String::with_capacity(cap);
+        self.write_encoded(&mut out)?;
+        Ok(out)
     }
 
     pub fn parse(s: &str) -> Result<Self, &'static str> {
@@ -375,24 +496,72 @@ pub struct SystemConfig {
     pub unknown: Vec<String>,
 }
 
-/// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
-pub fn container_key(entry: &Entry) -> String {
-    let mut key = format!("{}/{}", entry.image(), entry.program());
+/// Writes the canonical container identity key for `entry` into `out` without allocating.
+pub fn write_container_key(entry: &Entry, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str(entry.image())?;
+    out.write_char('/')?;
+    out.write_str(entry.program())?;
     match entry.render {
-        Some(Backend::Venus) => key.push_str("+venus"),
-        Some(Backend::DirectGpu) => key.push_str("+direct"),
-        Some(Backend::Hardware) => key.push_str("+hardware"),
-        Some(Backend::Reference) => key.push_str("+reference"),
+        Some(Backend::Venus) => out.write_str("+venus")?,
+        Some(Backend::DirectGpu) => out.write_str("+direct")?,
+        Some(Backend::Hardware) => out.write_str("+hardware")?,
+        Some(Backend::Reference) => out.write_str("+reference")?,
         None => {}
     }
     if entry.vrbus {
-        key.push_str("+vrbus");
+        out.write_str("+vrbus")?;
     }
     match entry.openvr {
-        Some(OpenVrRuntime::OpenComposite) => key.push_str("+opencomposite"),
-        Some(OpenVrRuntime::SteamVr) => key.push_str("+steamvr"),
+        Some(OpenVrRuntime::OpenComposite) => out.write_str("+opencomposite")?,
+        Some(OpenVrRuntime::SteamVr) => out.write_str("+steamvr")?,
         None => {}
     }
+    Ok(())
+}
+
+/// Returns `true` when `key` equals the canonical container identity key of `entry`, without allocating.
+pub fn container_key_eq(entry: &Entry, key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(entry.image()) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let Some(mut rest) = rest.strip_prefix(entry.program()) else {
+        return false;
+    };
+    let render_suffix = match entry.render {
+        Some(Backend::Venus) => "+venus",
+        Some(Backend::DirectGpu) => "+direct",
+        Some(Backend::Hardware) => "+hardware",
+        Some(Backend::Reference) => "+reference",
+        None => "",
+    };
+    let Some(after_render) = rest.strip_prefix(render_suffix) else {
+        return false;
+    };
+    rest = after_render;
+    if entry.vrbus {
+        let Some(after_vrbus) = rest.strip_prefix("+vrbus") else {
+            return false;
+        };
+        rest = after_vrbus;
+    }
+    let openvr_suffix = match entry.openvr {
+        Some(OpenVrRuntime::OpenComposite) => "+opencomposite",
+        Some(OpenVrRuntime::SteamVr) => "+steamvr",
+        None => "",
+    };
+    rest == openvr_suffix
+}
+
+/// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
+pub fn container_key(entry: &Entry) -> String {
+    let extra = entry.render.map_or(0, |_| 10)
+        + if entry.vrbus { 6 } else { 0 }
+        + entry.openvr.map_or(0, |_| 14);
+    let mut key = String::with_capacity(entry.image().len() + 1 + entry.program().len() + extra);
+    let _ = write_container_key(entry, &mut key);
     key
 }
 
@@ -430,11 +599,10 @@ impl SystemConfig {
         if !entry.has_persistent_home() {
             return true;
         }
-        let key = container_key(entry);
-        matches!(
-            self.container_persistence(&key),
-            Some(LaunchPersistence::Temporary)
-        )
+        self.containers
+            .iter()
+            .find(|c| container_key_eq(entry, &c.key))
+            .is_some_and(|c| c.persistence == LaunchPersistence::Temporary)
     }
 
     pub fn container_persistence(&self, key: &str) -> Option<LaunchPersistence> {
@@ -486,8 +654,7 @@ impl SystemConfig {
             return Err("invalid container config key");
         }
         self.muted.retain(|k| k != key);
-        let line_start = format!("notices.{key}=");
-        self.unknown.retain(|line| !line.trim_start().starts_with(&line_start));
+        self.unknown.retain(|line| !starts_with_notices_key(line, key));
         if muted {
             if self.muted.len() >= MAX_CONTAINER_PREFS {
                 return Err("too many container preferences");
@@ -542,8 +709,9 @@ impl SystemConfig {
     }
 
     pub fn container_boot_on_start(&self, entry: &Entry) -> bool {
-        let key = container_key(entry);
-        self.boot_on_start(&BootApp::Container(key))
+        self.boot_apps.iter().any(|existing| {
+            matches!(existing, BootApp::Container(key) if container_key_eq(entry, key))
+        })
     }
 
     /// The shortcuts in the order of their rank. The first one with the pressed keys runs, so the
@@ -775,7 +943,226 @@ impl SystemConfig {
         Ok(())
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+    fn write_preamble_and_settings<S: ConfigSink>(
+        &self,
+        w: &mut S,
+    ) -> Result<(), &'static str> {
+        push_kv_str(w, "vr.runtime", self.vr.runtime.as_str());
+        push_kv_u32(w, "vr.scale_pct", u32::from(self.vr.stream.scale_pct));
+        push_kv_u32(w, "vr.fps", self.vr.stream.refresh_hz);
+        w.push_str("vr.bitrate_mbps=");
+        match self.vr.stream.bitrate_mbps {
+            Some(mbps) => w.push_u32(mbps),
+            None => w.push_str("auto"),
+        }
+        w.push_byte(b'\n');
+        push_kv_str(w, "vr.codec", codec_as_str(self.vr.stream.preferred_codec));
+        push_kv_on_off(w, "vr.predict_poses", self.vr.stream.predict_poses);
+        w.push_str("vr.floor_offset_mm=");
+        w.push_i16(self.vr.floor_offset_mm);
+        w.push_byte(b'\n');
+        push_kv_u32(w, "audio.volume_pct", u32::from(self.audio.volume_pct));
+        push_kv_on_off(w, "audio.muted", self.audio.muted);
+        push_kv_str(w, "audio.output_sink", self.audio.output_sink.as_str());
+        push_kv_on_off(w, "audio.mic_enabled", self.audio.mic_enabled);
+        push_kv_str(w, "audio.mic_source", self.audio.mic_source.as_str());
+
+        let default_audio = AudioConfig::default_const();
+        if self.audio.speakers_volume_pct != default_audio.speakers_volume_pct {
+            push_kv_u32(
+                w,
+                "audio.speakers_volume_pct",
+                u32::from(self.audio.speakers_volume_pct),
+            );
+        }
+        if self.audio.speakers_muted != default_audio.speakers_muted {
+            push_kv_on_off(w, "audio.speakers_muted", self.audio.speakers_muted);
+        }
+        if self.audio.headset_volume_pct != default_audio.headset_volume_pct {
+            push_kv_u32(
+                w,
+                "audio.headset_volume_pct",
+                u32::from(self.audio.headset_volume_pct),
+            );
+        }
+        if self.audio.headset_muted != default_audio.headset_muted {
+            push_kv_on_off(w, "audio.headset_muted", self.audio.headset_muted);
+        }
+        // A system from before the look rejects a file with a key that it does not know, so the
+        // file names the look only after a change.
+        let usual = DesktopLook::default();
+        if self.look.appearance != usual.appearance {
+            push_kv_str(w, "desktop.appearance", self.look.appearance.as_str());
+        }
+        if self.look.accent != usual.accent {
+            push_kv_str(w, "desktop.accent", self.look.accent.as_str());
+        }
+        if let Some(items) = self.dock.encode() {
+            push_kv_str(w, "dock.items", &items);
+        }
+        if let Some(zone) = self.time.zone {
+            push_kv_str(w, "time.zone", zone.name());
+        }
+        if self.time.clock != ClockStyle::default() {
+            push_kv_str(w, "time.clock", self.time.clock.as_str());
+        }
+        if !self.time.network {
+            w.push_str("time.network=off\n");
+        }
+        if !self.keyboard_layouts.is_empty() {
+            w.push_str("keyboard.layouts=");
+            for (idx, layout) in self.keyboard_layouts.iter().enumerate() {
+                if idx > 0 {
+                    w.push_byte(b',');
+                }
+                w.push_str(layout.id());
+            }
+            w.push_byte(b'\n');
+        }
+        match &self.keyboard_switch {
+            KeyboardSwitch::Standard => {}
+            KeyboardSwitch::Off => w.push_str("keyboard.switch=off\n"),
+            KeyboardSwitch::Keys(binding) => {
+                let encoded = binding.encode_value()?;
+                push_kv_str(w, "keyboard.switch", &encoded);
+            }
+        }
+        if let Some(minutes) = self.idle.display_minutes {
+            push_kv_u32(w, "idle.display_min", u32::from(minutes));
+        }
+        if !self.idle.lock {
+            w.push_str("idle.lock=off\n");
+        }
+        if self.gpu_mode != GpuModePreference::Auto {
+            push_kv_str(w, "gpu.mode", self.gpu_mode.as_str());
+        }
+        for (i, pref) in self.containers.iter().enumerate() {
+            if !valid_container_key(&pref.key) {
+                return Err("invalid container config key");
+            }
+            if self.containers[..i].iter().any(|prev| prev.key == pref.key) {
+                return Err("duplicate container config key");
+            }
+            w.push_str("container.");
+            w.push_str(&pref.key);
+            w.push_byte(b'=');
+            w.push_str(pref.persistence.as_str());
+            w.push_byte(b'\n');
+        }
+        for key in &self.muted {
+            w.push_str("notices.");
+            w.push_str(key);
+            w.push_str("=off\n");
+        }
+        for (i, binding) in self.intents.iter().enumerate() {
+            if self.intents[..i]
+                .iter()
+                .any(|prev| prev.media == binding.media && prev.verb == binding.verb)
+            {
+                return Err("duplicate intent binding");
+            }
+            w.push_str("intent.");
+            w.push_str(binding.media.mime());
+            w.push_byte(b'.');
+            w.push_str(binding.verb.as_str());
+            w.push_byte(b'=');
+            match &binding.target {
+                IntentTarget::Native(h) => {
+                    w.push_str("native:");
+                    w.push_str(h.id());
+                }
+                IntentTarget::Container { key } => {
+                    if !valid_container_key(key) {
+                        return Err("invalid intent container key");
+                    }
+                    w.push_str("container:");
+                    w.push_str(key);
+                }
+            }
+            w.push_byte(b'\n');
+        }
+        for (i, app) in self.boot_apps.iter().enumerate() {
+            if self.boot_apps[..i].iter().any(|prev| prev == app) {
+                return Err("duplicate boot-on-start app");
+            }
+            match app {
+                BootApp::Builtin(b) => {
+                    w.push_str("boot_app.builtin.");
+                    w.push_str(b.id());
+                    w.push_str("=on\n");
+                }
+                BootApp::Container(key) => {
+                    if !valid_container_key(key) {
+                        return Err("invalid boot app container key");
+                    }
+                    w.push_str("boot_app.container.");
+                    w.push_str(key);
+                    w.push_str("=on\n");
+                }
+                BootApp::App(id) => {
+                    if !valid_id(id) {
+                        return Err("invalid boot app id");
+                    }
+                    w.push_str("boot_app.app.");
+                    w.push_str(id);
+                    w.push_str("=on\n");
+                }
+            }
+        }
+        for (i, disp) in self.displays.iter().enumerate() {
+            if crate::gpu_protocol::displays::parse_connector_name(&disp.name).is_none() {
+                return Err("invalid display connector name");
+            }
+            if self.displays[..i].iter().any(|prev| prev.name == disp.name) {
+                return Err("duplicate display preference");
+            }
+            w.push_str("display.");
+            w.push_str(&disp.name);
+            w.push_byte(b'=');
+            w.push_bool_on_off(disp.enabled);
+            w.push_byte(b',');
+            w.push_u32(disp.width);
+            w.push_byte(b'x');
+            w.push_u32(disp.height);
+            w.push_byte(b'@');
+            w.push_u32(disp.millihz);
+            w.push_byte(b',');
+            w.push_str(disp.layout.as_str());
+            w.push_byte(b'\n');
+        }
+        if self.hotkeys_custom {
+            w.push_str("hotkeys.custom=on\n");
+            if self.hotkeys.len() > MAX_HOTKEY_BINDINGS {
+                return Err("too many hotkey bindings");
+            }
+            for (i, hk) in self.hotkeys.iter().enumerate() {
+                if self.hotkeys[..i].iter().any(|prev| prev.id == hk.id) {
+                    return Err("duplicate hotkey binding id");
+                }
+                let list = if hk.action == HotkeyAction::LockScreen {
+                    NEW_HOTKEY
+                } else {
+                    "hotkey."
+                };
+                let encoded = hk.encode_value()?;
+                w.push_str(list);
+                w.push_str(&hk.id);
+                w.push_byte(b'=');
+                w.push_str(&encoded);
+                w.push_byte(b'\n');
+            }
+        }
+        Ok(())
+    }
+
+    fn write_unknown_lines<S: ConfigSink>(&self, w: &mut S) {
+        for line in &self.unknown {
+            w.push_str(line);
+            w.push_byte(b'\n');
+        }
+    }
+
+    fn validate_for_encode(&self) -> Result<(), &'static str> {
         self.vr.validate()?;
         self.audio.validate()?;
         if self.containers.len() > MAX_CONTAINER_PREFS {
@@ -787,189 +1174,89 @@ impl SystemConfig {
         if self.boot_apps.len() > MAX_BOOT_APPS {
             return Err("too many boot-on-start apps");
         }
-        let bitrate = match self.vr.stream.bitrate_mbps {
-            Some(mbps) => format!("{mbps}"),
-            None => String::from("auto"),
-        };
-        let mut body = format!(
-            "vr.runtime={}\nvr.scale_pct={}\nvr.fps={}\nvr.bitrate_mbps={}\nvr.codec={}\nvr.predict_poses={}\nvr.floor_offset_mm={}\naudio.volume_pct={}\naudio.muted={}\naudio.output_sink={}\naudio.mic_enabled={}\naudio.mic_source={}\n",
-            self.vr.runtime.as_str(),
-            self.vr.stream.scale_pct,
-            self.vr.stream.refresh_hz,
-            bitrate,
-            codec_as_str(self.vr.stream.preferred_codec),
-            if self.vr.stream.predict_poses { "on" } else { "off" },
-            self.vr.floor_offset_mm,
-            self.audio.volume_pct,
-            if self.audio.muted { "on" } else { "off" },
-            self.audio.output_sink.as_str(),
-            if self.audio.mic_enabled { "on" } else { "off" },
-            self.audio.mic_source.as_str(),
-        );
-        let default_audio = AudioConfig::default_const();
-        if self.audio.speakers_volume_pct != default_audio.speakers_volume_pct {
-            body.push_str(&format!("audio.speakers_volume_pct={}\n", self.audio.speakers_volume_pct));
-        }
-        if self.audio.speakers_muted != default_audio.speakers_muted {
-            body.push_str(&format!(
-                "audio.speakers_muted={}\n",
-                if self.audio.speakers_muted { "on" } else { "off" }
-            ));
-        }
-        if self.audio.headset_volume_pct != default_audio.headset_volume_pct {
-            body.push_str(&format!("audio.headset_volume_pct={}\n", self.audio.headset_volume_pct));
-        }
-        if self.audio.headset_muted != default_audio.headset_muted {
-            body.push_str(&format!(
-                "audio.headset_muted={}\n",
-                if self.audio.headset_muted { "on" } else { "off" }
-            ));
-        }
-        // A system from before the look rejects a file with a key that it does not know, so the
-        // file names the look only after a change.
-        let usual = DesktopLook::default();
-        if self.look.appearance != usual.appearance {
-            body.push_str(&format!("desktop.appearance={}\n", self.look.appearance.as_str()));
-        }
-        if self.look.accent != usual.accent {
-            body.push_str(&format!("desktop.accent={}\n", self.look.accent.as_str()));
-        }
-        if let Some(items) = self.dock.encode() {
-            body.push_str(&format!("dock.items={items}\n"));
-        }
-        if let Some(zone) = self.time.zone {
-            body.push_str(&format!("time.zone={}\n", zone.name()));
-        }
-        if self.time.clock != ClockStyle::default() {
-            body.push_str(&format!("time.clock={}\n", self.time.clock.as_str()));
-        }
-        if !self.time.network {
-            body.push_str("time.network=off\n");
-        }
-        if !self.keyboard_layouts.is_empty() {
-            let ids: Vec<_> = self.keyboard_layouts.iter().map(|layout| layout.id()).collect();
-            body.push_str(&format!("keyboard.layouts={}\n", ids.join(",")));
-        }
-        match &self.keyboard_switch {
-            KeyboardSwitch::Standard => {}
-            KeyboardSwitch::Off => body.push_str("keyboard.switch=off\n"),
-            KeyboardSwitch::Keys(binding) => {
-                body.push_str(&format!("keyboard.switch={}\n", binding.encode_value()?));
-            }
-        }
-        if let Some(minutes) = self.idle.display_minutes {
-            body.push_str(&format!("idle.display_min={minutes}\n"));
-        }
-        if !self.idle.lock {
-            body.push_str("idle.lock=off\n");
-        }
-        if self.gpu_mode != GpuModePreference::Auto {
-            body.push_str(&format!("gpu.mode={}\n", self.gpu_mode.as_str()));
-        }
-        for (i, pref) in self.containers.iter().enumerate() {
-            if !valid_container_key(&pref.key) {
-                return Err("invalid container config key");
-            }
-            if self.containers[..i].iter().any(|prev| prev.key == pref.key) {
-                return Err("duplicate container config key");
-            }
-            body.push_str(&format!(
-                "container.{}={}\n",
-                pref.key,
-                pref.persistence.as_str()
-            ));
-        }
-        for key in &self.muted {
-            body.push_str(&format!("notices.{key}=off\n"));
-        }
-        for (i, binding) in self.intents.iter().enumerate() {
-            if self.intents[..i]
-                .iter()
-                .any(|prev| prev.media == binding.media && prev.verb == binding.verb)
-            {
-                return Err("duplicate intent binding");
-            }
-            let encoded = binding.target.encode()?;
-            body.push_str(&format!(
-                "intent.{}.{}={}\n",
-                binding.media.mime(),
-                binding.verb.as_str(),
-                encoded
-            ));
-        }
-        for (i, app) in self.boot_apps.iter().enumerate() {
-            if self.boot_apps[..i].iter().any(|prev| prev == app) {
-                return Err("duplicate boot-on-start app");
-            }
-            match app {
-                BootApp::Builtin(b) => {
-                    body.push_str(&format!("boot_app.builtin.{}=on\n", b.id()));
-                }
-                BootApp::Container(key) => {
-                    if !valid_container_key(key) {
-                        return Err("invalid boot app container key");
-                    }
-                    body.push_str(&format!("boot_app.container.{key}=on\n"));
-                }
-                BootApp::App(id) => {
-                    if !valid_id(id) {
-                        return Err("invalid boot app id");
-                    }
-                    body.push_str(&format!("boot_app.app.{id}=on\n"));
-                }
-            }
-        }
-        for (i, disp) in self.displays.iter().enumerate() {
-            if crate::gpu_protocol::displays::parse_connector_name(&disp.name).is_none() {
-                return Err("invalid display connector name");
-            }
-            if self.displays[..i].iter().any(|prev| prev.name == disp.name) {
-                return Err("duplicate display preference");
-            }
-            body.push_str(&format!(
-                "display.{}={},{}x{}@{},{}\n",
-                disp.name,
-                if disp.enabled { "on" } else { "off" },
-                disp.width,
-                disp.height,
-                disp.millihz,
-                disp.layout.as_str(),
-            ));
-        }
-        if self.hotkeys_custom {
-            body.push_str("hotkeys.custom=on\n");
-            if self.hotkeys.len() > MAX_HOTKEY_BINDINGS {
-                return Err("too many hotkey bindings");
-            }
-            for (i, hk) in self.hotkeys.iter().enumerate() {
-                if self.hotkeys[..i].iter().any(|prev| prev.id == hk.id) {
-                    return Err("duplicate hotkey binding id");
-                }
-                let list = if hk.action == HotkeyAction::LockScreen { NEW_HOTKEY } else { "hotkey." };
-                body.push_str(&format!("{list}{}={}\n", hk.id, hk.encode_value()?));
-            }
-        }
-        encode_profiles(&self.profiles, &mut body)?;
-        encode_apps(&self.apps, &mut body)?;
-        for line in &self.unknown {
-            body.push_str(line);
-            body.push('\n');
-        }
-        let payload = body.as_bytes();
-        if 12 + payload.len() > MAX_BYTES {
+        Ok(())
+    }
+
+    fn finish_encoded_vec(out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if out.len() > MAX_BYTES {
+            out.clear();
             return Err("the settings file is full");
         }
-        let crc = crc32_ieee(payload);
-        let mut out = Vec::with_capacity(12 + payload.len());
+        let crc = crc32_ieee(&out[12..]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encodes the UTF-8 configuration body (without header/CRC32) into `out`.
+    pub fn encode_body_into(&self, out: &mut String) -> Result<(), &'static str> {
+        self.validate_for_encode()?;
+        out.clear();
+        self.write_preamble_and_settings(out)?;
+        encode_profiles(&self.profiles, out)?;
+        encode_apps(&self.apps, out)?;
+        self.write_unknown_lines(out);
+        if 12 + out.len() > MAX_BYTES {
+            return Err("the settings file is full");
+        }
+        Ok(())
+    }
+
+    /// Encodes the complete `CRNCFG01` file into `out`, reusing both `scratch_body` and `out`
+    /// capacities across calls.
+    pub fn encode_with_scratch_into(
+        &self,
+        scratch_body: &mut String,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        self.encode_body_into(scratch_body)?;
+        let payload = scratch_body.as_bytes();
+        let total = 12 + payload.len();
+        out.clear();
+        out.reserve(total);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
         out.extend_from_slice(payload);
+        Ok(())
+    }
+
+    /// Encodes the complete `CRNCFG01` file directly into `out` without temporary per-line
+    /// `String` allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        self.validate_for_encode()?;
+        out.clear();
+        if out.capacity() < 512 {
+            out.reserve(512);
+        }
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[0u8; 4]);
+        if let Err(err) = self.write_preamble_and_settings(out) {
+            out.clear();
+            return Err(err);
+        }
+        if !self.profiles.is_empty() || !self.apps.is_empty() {
+            let mut tail =
+                String::with_capacity(self.profiles.len() * 192 + self.apps.len() * 160);
+            if let Err(err) = encode_profiles(&self.profiles, &mut tail)
+                .and_then(|()| encode_apps(&self.apps, &mut tail))
+            {
+                out.clear();
+                return Err(err);
+            }
+            out.extend_from_slice(tail.as_bytes());
+        }
+        self.write_unknown_lines(out);
+        Self::finish_encoded_vec(out)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// Reads the file. An unknown key keeps its line in [`Self::unknown`]. A known key with a bad
-    /// value is an error.
-    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+    /// Validates `CRNCFG01` size, magic, CRC32, and UTF-8, returning the borrowed payload slice
+    /// without heap allocations.
+    pub fn verify_and_payload(raw: &[u8]) -> Result<&str, &'static str> {
         if raw.len() < 12 || raw.len() > MAX_BYTES {
             return Err("system config size out of bounds");
         }
@@ -981,8 +1268,87 @@ impl SystemConfig {
         if crc32_ieee(payload) != expected_crc {
             return Err("system config CRC32 mismatch");
         }
-        let text = core::str::from_utf8(payload).map_err(|_| "system config invalid UTF-8")?;
-        let mut cfg = Self { dock: DockItems::earlier(), ..Self::default() };
+        core::str::from_utf8(payload).map_err(|_| "system config invalid UTF-8")
+    }
+
+    /// Authenticates `raw` and returns the borrowed value for `target_key` (last matching key wins)
+    /// without constructing a [`SystemConfig`] or allocating on the heap.
+    pub fn lookup_encoded_value<'a>(
+        raw: &'a [u8],
+        target_key: &str,
+    ) -> Result<Option<&'a str>, &'static str> {
+        let text = Self::verify_and_payload(raw)?;
+        let mut found = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (key, value) = line.split_once('=').ok_or("malformed system config line")?;
+            if key == target_key {
+                found = Some(value);
+            }
+        }
+        Ok(found)
+    }
+
+    fn reset_for_decode(&mut self) {
+        self.vr = VrConfig::default();
+        self.audio = AudioConfig::default();
+        self.look = DesktopLook::default();
+        self.dock = DockItems::earlier();
+        self.time = TimeConfig::default();
+        self.keyboard_layouts.clear();
+        self.keyboard_switch = KeyboardSwitch::Standard;
+        self.idle = IdleConfig::default();
+        self.gpu_mode = GpuModePreference::Auto;
+        self.containers.clear();
+        self.muted.clear();
+        self.intents.clear();
+        self.boot_apps.clear();
+        self.displays.clear();
+        self.hotkeys.clear();
+        self.hotkeys_custom = false;
+        self.profiles.clear();
+        self.apps.clear();
+        self.unknown.clear();
+    }
+
+    /// Reads the file directly into `self`, reusing `Vec` and inner `String` capacities across
+    /// repeated reloads. On CRC32/header failure `self` is unchanged; on parse error `self` is
+    /// reset cleanly to defaults without partial settings.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), &'static str> {
+        let text = Self::verify_and_payload(raw)?;
+        if let Err(err) = self.decode_payload_into(text) {
+            self.reset_for_decode();
+            self.dock = DockItems::first();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn decode_payload_into(&mut self, text: &str) -> Result<(), &'static str> {
+        self.vr = VrConfig::default();
+        self.audio = AudioConfig::default();
+        self.look = DesktopLook::default();
+        self.dock = DockItems::earlier();
+        self.time = TimeConfig::default();
+        self.keyboard_layouts.clear();
+        self.keyboard_switch = KeyboardSwitch::Standard;
+        self.idle = IdleConfig::default();
+        self.gpu_mode = GpuModePreference::Auto;
+        self.hotkeys_custom = false;
+        self.profiles.clear();
+        self.apps.clear();
+
+        let mut n_containers = 0usize;
+        let mut n_muted = 0usize;
+        let mut n_intents = 0usize;
+        let mut n_boot_apps = 0usize;
+        let mut n_displays = 0usize;
+        let mut n_hotkeys = 0usize;
+        let mut n_unknown = 0usize;
+
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
@@ -991,124 +1357,148 @@ impl SystemConfig {
             let (key, value) = line.split_once('=').ok_or("malformed system config line")?;
             match key {
                 "vr.runtime" => {
-                    cfg.vr.runtime = VrRuntimePref::parse(value).ok_or("invalid vr.runtime")?;
+                    self.vr.runtime = VrRuntimePref::parse(value).ok_or("invalid vr.runtime")?;
                 }
                 "vr.scale_pct" => {
-                    cfg.vr.stream.scale_pct =
+                    self.vr.stream.scale_pct =
                         value.parse().map_err(|_| "invalid vr.scale_pct")?;
                 }
                 "vr.fps" => {
-                    cfg.vr.stream.refresh_hz = value.parse().map_err(|_| "invalid vr.fps")?;
+                    self.vr.stream.refresh_hz = value.parse().map_err(|_| "invalid vr.fps")?;
                 }
                 "vr.bitrate_mbps" => {
-                    cfg.vr.stream.bitrate_mbps = if value == "auto" {
+                    self.vr.stream.bitrate_mbps = if value == "auto" {
                         None
                     } else {
                         Some(value.parse().map_err(|_| "invalid vr.bitrate_mbps")?)
                     };
                 }
                 "vr.codec" => {
-                    cfg.vr.stream.preferred_codec =
+                    self.vr.stream.preferred_codec =
                         parse_codec(value).ok_or("invalid vr.codec")?;
                 }
                 "vr.predict_poses" => {
-                    cfg.vr.stream.predict_poses = match value {
+                    self.vr.stream.predict_poses = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid vr.predict_poses"),
                     };
                 }
                 "vr.floor_offset_mm" => {
-                    cfg.vr.floor_offset_mm =
+                    self.vr.floor_offset_mm =
                         value.parse().map_err(|_| "invalid vr.floor_offset_mm")?;
                 }
                 "desktop.appearance" => {
-                    cfg.look.appearance = Appearance::parse(value).ok_or("invalid desktop.appearance")?;
+                    self.look.appearance =
+                        Appearance::parse(value).ok_or("invalid desktop.appearance")?;
                 }
                 "desktop.accent" => {
-                    cfg.look.accent = Accent::parse(value).ok_or("invalid desktop.accent")?;
+                    self.look.accent = Accent::parse(value).ok_or("invalid desktop.accent")?;
                 }
-                "dock.items" => cfg.dock = DockItems::parse(value),
+                "dock.items" => self.dock = DockItems::parse(value),
                 // The list of zones changes with each release. A zone from another release must not
                 // cost the other settings.
                 "time.zone" => match Zone::find(value) {
-                    Some(zone) => cfg.time.zone = Some(zone),
-                    None => cfg.unknown.push(String::from(raw_line)),
+                    Some(zone) => self.time.zone = Some(zone),
+                    None => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "time.clock" => match ClockStyle::parse(value) {
-                    Some(clock) => cfg.time.clock = clock,
-                    None => cfg.unknown.push(String::from(raw_line)),
+                    Some(clock) => self.time.clock = clock,
+                    None => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "time.network" => match value {
-                    "on" | "off" => cfg.time.network = value == "on",
-                    _ => cfg.unknown.push(String::from(raw_line)),
+                    "on" | "off" => self.time.network = value == "on",
+                    _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
-                "keyboard.layouts" => match Layout::parse_list(value) {
-                    Some(layouts) => cfg.keyboard_layouts = layouts,
-                    None => cfg.unknown.push(String::from(raw_line)),
-                },
-                "keyboard.switch" if value == "off" => cfg.keyboard_switch = KeyboardSwitch::Off,
+                "keyboard.layouts" => {
+                    let mut parsed = [Layout::us(); MAX_LAYOUTS];
+                    let mut count = 0usize;
+                    let mut ok = !value.is_empty();
+                    for token in value.split(',') {
+                        if count >= MAX_LAYOUTS {
+                            ok = false;
+                            break;
+                        }
+                        let Some(layout) = Layout::find(token.trim()) else {
+                            ok = false;
+                            break;
+                        };
+                        if parsed[..count].contains(&layout) {
+                            ok = false;
+                            break;
+                        }
+                        parsed[count] = layout;
+                        count += 1;
+                    }
+                    if ok && count > 0 {
+                        self.keyboard_layouts.clear();
+                        self.keyboard_layouts.extend_from_slice(&parsed[..count]);
+                    } else {
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
+                    }
+                }
+                "keyboard.switch" if value == "off" => self.keyboard_switch = KeyboardSwitch::Off,
                 "keyboard.switch" => match HotkeyBinding::decode_entry(KEYBOARD_SWITCH, value) {
                     Ok(binding) if binding.action == HotkeyAction::SwitchKeyboard => {
-                        cfg.keyboard_switch = KeyboardSwitch::Keys(binding);
+                        self.keyboard_switch = KeyboardSwitch::Keys(binding);
                     }
-                    _ => cfg.unknown.push(String::from(raw_line)),
+                    _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "idle.display_min" => match value.parse() {
-                    Ok(minutes @ 1..) => cfg.idle.display_minutes = Some(minutes),
-                    _ => cfg.unknown.push(String::from(raw_line)),
+                    Ok(minutes @ 1..) => self.idle.display_minutes = Some(minutes),
+                    _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "idle.lock" => match value {
-                    "on" | "off" => cfg.idle.lock = value == "on",
-                    _ => cfg.unknown.push(String::from(raw_line)),
+                    "on" | "off" => self.idle.lock = value == "on",
+                    _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "gpu.mode" => match GpuModePreference::parse(value) {
-                    Some(mode) => cfg.gpu_mode = mode,
-                    None => cfg.unknown.push(String::from(raw_line)),
+                    Some(mode) => self.gpu_mode = mode,
+                    None => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
                 },
                 "audio.volume_pct" => {
-                    cfg.audio.volume_pct =
+                    self.audio.volume_pct =
                         value.parse().map_err(|_| "invalid audio.volume_pct")?;
                 }
                 "audio.muted" => {
-                    cfg.audio.muted = match value {
+                    self.audio.muted = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid audio.muted"),
                     };
                 }
                 "audio.output_sink" => {
-                    cfg.audio.output_sink =
+                    self.audio.output_sink =
                         OutputSink::parse(value).ok_or("invalid audio.output_sink")?;
                 }
                 "audio.mic_enabled" => {
-                    cfg.audio.mic_enabled = match value {
+                    self.audio.mic_enabled = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid audio.mic_enabled"),
                     };
                 }
                 "audio.mic_source" => {
-                    cfg.audio.mic_source =
+                    self.audio.mic_source =
                         MicSource::parse(value).ok_or("invalid audio.mic_source")?;
                 }
                 "audio.speakers_volume_pct" => {
-                    cfg.audio.speakers_volume_pct =
+                    self.audio.speakers_volume_pct =
                         value.parse().map_err(|_| "invalid audio.speakers_volume_pct")?;
                 }
                 "audio.speakers_muted" => {
-                    cfg.audio.speakers_muted = match value {
+                    self.audio.speakers_muted = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid audio.speakers_muted"),
                     };
                 }
                 "audio.headset_volume_pct" => {
-                    cfg.audio.headset_volume_pct =
+                    self.audio.headset_volume_pct =
                         value.parse().map_err(|_| "invalid audio.headset_volume_pct")?;
                 }
                 "audio.headset_muted" => {
-                    cfg.audio.headset_muted = match value {
+                    self.audio.headset_muted = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid audio.headset_muted"),
@@ -1121,21 +1511,37 @@ impl SystemConfig {
                     if !valid_container_key(ckey) {
                         return Err("invalid container config key");
                     }
-                    if cfg.containers.iter().any(|c| c.key == ckey) {
+                    if self.containers[..n_containers].iter().any(|c| c.key == ckey) {
                         return Err("duplicate container config key");
                     }
-                    if cfg.containers.len() >= MAX_CONTAINER_PREFS {
+                    if n_containers >= MAX_CONTAINER_PREFS {
                         return Err("too many container preferences");
                     }
-                    cfg.containers.push(ContainerPref {
-                        key: String::from(ckey),
-                        persistence: mode,
-                    });
+                    if n_containers < self.containers.len() {
+                        let slot = &mut self.containers[n_containers];
+                        assign_str_in_place(&mut slot.key, ckey);
+                        slot.persistence = mode;
+                    } else {
+                        self.containers.push(ContainerPref {
+                            key: String::from(ckey),
+                            persistence: mode,
+                        });
+                    }
+                    n_containers += 1;
                 }
                 _ if key.starts_with("notices.") => {
                     let ckey = &key["notices.".len()..];
-                    if value != "off" || cfg.set_muted(ckey, true).is_err() {
-                        cfg.unknown.push(String::from(raw_line));
+                    if value == "off" && valid_container_key(ckey) {
+                        compact_unknown_notices(&mut self.unknown, &mut n_unknown, ckey);
+                        if !self.muted[..n_muted].iter().any(|k| k == ckey) {
+                            if n_muted < MAX_CONTAINER_PREFS {
+                                push_reused_string(&mut self.muted, &mut n_muted, ckey);
+                            } else {
+                                push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
+                            }
+                        }
+                    } else {
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                     }
                 }
                 _ if key.starts_with("intent.") => {
@@ -1143,55 +1549,130 @@ impl SystemConfig {
                     let Some((media, verb)) = rest.rsplit_once('.').and_then(|(mime, verb)| {
                         Some((MediaType::parse_mime(mime)?, IntentVerb::parse(verb)?))
                     }) else {
-                        cfg.unknown.push(String::from(raw_line));
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                         continue;
                     };
-                    let target = IntentTarget::parse(value)?;
-                    if cfg
-                        .intents
+                    if self.intents[..n_intents]
                         .iter()
                         .any(|b| b.media == media && b.verb == verb)
                     {
                         return Err("duplicate intent binding");
                     }
-                    if cfg.intents.len() >= MAX_INTENT_BINDINGS {
+                    let mut check_only = false;
+                    if n_intents >= MAX_INTENT_BINDINGS {
+                        let _ = IntentTarget::parse(value)?;
                         return Err("too many intent bindings");
                     }
-                    cfg.intents.push(IntentBinding {
-                        media,
-                        verb,
-                        target,
-                    });
+                    if let Some(id) = value.strip_prefix("native:") {
+                        let h = crate::intent::NativeHandler::parse(id)
+                            .ok_or("unknown native intent handler")?;
+                        if n_intents < self.intents.len() {
+                            let slot = &mut self.intents[n_intents];
+                            slot.media = media;
+                            slot.verb = verb;
+                            slot.target = IntentTarget::Native(h);
+                        } else {
+                            self.intents.push(IntentBinding {
+                                media,
+                                verb,
+                                target: IntentTarget::Native(h),
+                            });
+                        }
+                        check_only = true;
+                    } else if let Some(ckey) = value.strip_prefix("container:") {
+                        if !valid_container_key(ckey) {
+                            return Err("invalid intent container key");
+                        }
+                        if n_intents < self.intents.len() {
+                            let slot = &mut self.intents[n_intents];
+                            slot.media = media;
+                            slot.verb = verb;
+                            match &mut slot.target {
+                                IntentTarget::Container { key: dst } => {
+                                    assign_str_in_place(dst, ckey);
+                                }
+                                target => {
+                                    *target = IntentTarget::Container {
+                                        key: String::from(ckey),
+                                    };
+                                }
+                            }
+                        } else {
+                            self.intents.push(IntentBinding {
+                                media,
+                                verb,
+                                target: IntentTarget::Container {
+                                    key: String::from(ckey),
+                                },
+                            });
+                        }
+                        check_only = true;
+                    }
+                    if !check_only {
+                        return Err("invalid intent target");
+                    }
+                    n_intents += 1;
                 }
                 _ if key.starts_with("boot_app.") => {
                     let rest = &key["boot_app.".len()..];
-                    let builtin = rest.strip_prefix("builtin.").and_then(BuiltinBootApp::parse);
-                    let app = if let Some(app) = builtin {
-                        BootApp::Builtin(app)
+                    enum BootKind<'a> {
+                        Builtin(BuiltinBootApp),
+                        Container(&'a str),
+                        App(&'a str),
+                    }
+                    let parsed = if let Some(app) =
+                        rest.strip_prefix("builtin.").and_then(BuiltinBootApp::parse)
+                    {
+                        BootKind::Builtin(app)
                     } else if let Some(ckey) = rest.strip_prefix("container.") {
                         if !valid_container_key(ckey) {
                             return Err("invalid boot app container key");
                         }
-                        BootApp::Container(String::from(ckey))
+                        BootKind::Container(ckey)
                     } else if let Some(aid) = rest.strip_prefix("app.") {
                         if !valid_id(aid) {
                             return Err("invalid boot app id");
                         }
-                        BootApp::App(String::from(aid))
+                        BootKind::App(aid)
                     } else {
-                        cfg.unknown.push(String::from(raw_line));
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                         continue;
                     };
                     if value != "on" {
                         return Err("invalid boot_app value");
                     }
-                    if cfg.boot_apps.iter().any(|existing| existing == &app) {
+                    let dup = self.boot_apps[..n_boot_apps].iter().any(|existing| match (existing, &parsed) {
+                        (BootApp::Builtin(a), BootKind::Builtin(b)) => a == b,
+                        (BootApp::Container(a), BootKind::Container(b)) => a == b,
+                        (BootApp::App(a), BootKind::App(b)) => a == b,
+                        _ => false,
+                    });
+                    if dup {
                         return Err("duplicate boot-on-start app");
                     }
-                    if cfg.boot_apps.len() >= MAX_BOOT_APPS {
+                    if n_boot_apps >= MAX_BOOT_APPS {
                         return Err("too many boot-on-start apps");
                     }
-                    cfg.boot_apps.push(app);
+                    if n_boot_apps < self.boot_apps.len() {
+                        match (&mut self.boot_apps[n_boot_apps], parsed) {
+                            (BootApp::Container(dst), BootKind::Container(src))
+                            | (BootApp::App(dst), BootKind::App(src)) => {
+                                assign_str_in_place(dst, src);
+                            }
+                            (slot, BootKind::Builtin(b)) => *slot = BootApp::Builtin(b),
+                            (slot, BootKind::Container(c)) => {
+                                *slot = BootApp::Container(String::from(c));
+                            }
+                            (slot, BootKind::App(a)) => *slot = BootApp::App(String::from(a)),
+                        }
+                    } else {
+                        self.boot_apps.push(match parsed {
+                            BootKind::Builtin(b) => BootApp::Builtin(b),
+                            BootKind::Container(c) => BootApp::Container(String::from(c)),
+                            BootKind::App(a) => BootApp::App(String::from(a)),
+                        });
+                    }
+                    n_boot_apps += 1;
                 }
                 _ if key.starts_with("display.") => {
                     let name = &key["display.".len()..];
@@ -1215,17 +1696,42 @@ impl SystemConfig {
                         return Err("extra display config fields");
                     }
                     let layout = DisplayLayout::parse(layout_str).ok_or("invalid display layout")?;
-                    cfg.set_display_pref(DisplayOutputPref {
-                        name: String::from(name),
-                        enabled,
-                        width,
-                        height,
-                        millihz,
-                        layout,
-                    })?;
+                    if enabled && (width == 0 || height == 0 || width > 16384 || height > 16384) {
+                        return Err("invalid display mode dimensions");
+                    }
+                    if let Some(existing) = self.displays[..n_displays].iter_mut().find(|d| d.name == name) {
+                        existing.enabled = enabled;
+                        existing.width = width;
+                        existing.height = height;
+                        existing.millihz = millihz;
+                        existing.layout = layout;
+                    } else {
+                        if n_displays >= MAX_DISPLAY_PREFS {
+                            return Err("too many display preferences");
+                        }
+                        if n_displays < self.displays.len() {
+                            let slot = &mut self.displays[n_displays];
+                            assign_str_in_place(&mut slot.name, name);
+                            slot.enabled = enabled;
+                            slot.width = width;
+                            slot.height = height;
+                            slot.millihz = millihz;
+                            slot.layout = layout;
+                        } else {
+                            self.displays.push(DisplayOutputPref {
+                                name: String::from(name),
+                                enabled,
+                                width,
+                                height,
+                                millihz,
+                                layout,
+                            });
+                        }
+                        n_displays += 1;
+                    }
                 }
                 "hotkeys.custom" => {
-                    cfg.hotkeys_custom = match value {
+                    self.hotkeys_custom = match value {
                         "on" | "true" | "1" => true,
                         "off" | "false" | "0" => false,
                         _ => return Err("invalid hotkeys.custom"),
@@ -1237,36 +1743,56 @@ impl SystemConfig {
                         Some(id) => match HotkeyBinding::decode_entry(id, value) {
                             Ok(binding) => binding,
                             Err(_) => {
-                                cfg.unknown.push(String::from(raw_line));
+                                push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                                 continue;
                             }
                         },
                     };
-                    if cfg.hotkeys.iter().any(|b| b.id == binding.id) {
+                    if self.hotkeys[..n_hotkeys].iter().any(|b| b.id == binding.id) {
                         return Err("duplicate hotkey binding id");
                     }
-                    if cfg.hotkeys.len() >= MAX_HOTKEY_BINDINGS {
+                    if n_hotkeys >= MAX_HOTKEY_BINDINGS {
                         return Err("too many hotkey bindings");
                     }
-                    cfg.hotkeys_custom = true;
-                    cfg.hotkeys.push(binding);
+                    self.hotkeys_custom = true;
+                    if n_hotkeys < self.hotkeys.len() {
+                        self.hotkeys[n_hotkeys] = binding;
+                    } else {
+                        self.hotkeys.push(binding);
+                    }
+                    n_hotkeys += 1;
                 }
                 _ if key.starts_with("profile.") => {
                     let field = &key["profile.".len()..];
-                    if !decode_profile_field(&mut cfg.profiles, field, value)? {
-                        cfg.unknown.push(String::from(raw_line));
+                    if !decode_profile_field(&mut self.profiles, field, value)? {
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                     }
                 }
                 _ if key.starts_with("app.") => {
-                    if !decode_app_field(&mut cfg.apps, &key["app.".len()..], value)? {
-                        cfg.unknown.push(String::from(raw_line));
+                    if !decode_app_field(&mut self.apps, &key["app.".len()..], value)? {
+                        push_reused_string(&mut self.unknown, &mut n_unknown, raw_line);
                     }
                 }
-                _ => cfg.unknown.push(String::from(raw_line)),
+                _ => push_reused_string(&mut self.unknown, &mut n_unknown, raw_line),
             }
         }
-        cfg.vr.validate()?;
-        cfg.audio.validate()?;
+        self.containers.truncate(n_containers);
+        self.muted.truncate(n_muted);
+        self.intents.truncate(n_intents);
+        self.boot_apps.truncate(n_boot_apps);
+        self.displays.truncate(n_displays);
+        self.hotkeys.truncate(n_hotkeys);
+        self.unknown.truncate(n_unknown);
+        self.vr.validate()?;
+        self.audio.validate()?;
+        Ok(())
+    }
+
+    /// Reads the file. An unknown key keeps its line in [`Self::unknown`]. A known key with a bad
+    /// value is an error.
+    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+        let mut cfg = Self::default();
+        cfg.decode_into(raw)?;
         Ok(cfg)
     }
 }

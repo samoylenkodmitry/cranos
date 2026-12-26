@@ -5,6 +5,9 @@
 //! - O(1) Two-Zone 3-gram suffix index (Hot Zone <= 16K + Cold Zone)
 //! - Stockfish-PVS Zobrist transposition tables (`tt6`/`tt5`/`tt4`/`tt3`) with history gravity
 //! - Marginal expected `tokens/ms` horizon selector (up to 5 draft tokens per verification pass)
+//! - Zero-allocation single-pass top-k MoE expert selector (`select_top_k_indices`)
+
+#![allow(clippy::excessive_precision)]
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -66,19 +69,55 @@ const _: () = assert!(core::mem::size_of::<Rc2L1ArbiterWeights>() == 832);
 /// Profile 2 from `rc_arbiter_l1.h`: Medium/Fast Non-MTP MoE (26B–30B, e.g., Inkling-2-Mini).
 pub const RC2_DRAFTLESS_ARBITER: Rc2L1ArbiterWeights = Rc2L1ArbiterWeights {
     w1_col: [
-        [2.693240, 0.350000, 0.850000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, -0.250000, 0.000000, 0.000000, 0.500000, -0.950000, -2.400000],
-        [0.250000, 1.350000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.900000, -2.200000, 2.105263, 1.550000, 0.950000, 1.850000, -0.850000, 0.000000, -0.300000, 0.000000, 1.450000, 0.500000, -1.600000, -2.800000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.300000, 0.350000, 1.350000, 0.300000, -0.900000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.650000, 0.000000, -0.800000, 0.000000, 0.200000, 0.000000, 0.550000, 0.350000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.850000, -1.500000, 0.000000, 0.000000, 0.000000, 0.000000, -0.800000, 1.400000, 0.000000, 0.650000, 0.000000, 0.400000, -1.200000, -2.200000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.950000, -2.200000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 1.600000, -0.200000, -0.250000, 0.000000, 0.000000, 1.300000, 0.000000, 0.000000, 0.000000, 0.750000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 1.350000, -1.450000, 0.000000],
-        [0.000000, 0.000000, 0.650000, 0.000000, 0.000000, 0.000000, 0.250000, 0.000000, 0.000000, 0.000000, 0.000000, 0.950000, 0.350000, 0.000000, 0.000000, -0.900000],
+        [
+            2.693240, 0.350000, 0.850000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, -0.250000, 0.000000, 0.000000, 0.500000, -0.950000, -2.400000,
+        ],
+        [
+            0.250000, 1.350000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.900000, -2.200000, 2.105263, 1.550000, 0.950000, 1.850000,
+            -0.850000, 0.000000, -0.300000, 0.000000, 1.450000, 0.500000, -1.600000, -2.800000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.300000, 0.350000, 1.350000, 0.300000,
+            -0.900000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.650000, 0.000000, -0.800000,
+            0.000000, 0.200000, 0.000000, 0.550000, 0.350000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.850000, -1.500000, 0.000000, 0.000000, 0.000000, 0.000000,
+            -0.800000, 1.400000, 0.000000, 0.650000, 0.000000, 0.400000, -1.200000, -2.200000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.950000, -2.200000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 1.600000, -0.200000, -0.250000, 0.000000, 0.000000,
+            1.300000, 0.000000, 0.000000, 0.000000, 0.750000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 1.350000, -1.450000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.650000, 0.000000, 0.000000, 0.000000, 0.250000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.950000, 0.350000, 0.000000, 0.000000, -0.900000,
+        ],
     ],
-    b1: [-1.693240, -0.180000, -0.950000, -0.420000, -1.105263, -1.020000, -0.820000, -0.880000, -0.220000, -0.620000, -0.080000, -0.850000, -0.880000, -1.100000, 1.050000, 0.920000],
-    w2: [2.191400, 1.187900, 1.525700, -2.312700, 3.102300, 2.042000, 1.510700, 1.522000, -1.056300, 2.150000, -4.665400, 0.962100, 1.956500, 0.615700, -2.661800, -3.851400],
+    b1: [
+        -1.693240, -0.180000, -0.950000, -0.420000, -1.105263, -1.020000, -0.820000, -0.880000,
+        -0.220000, -0.620000, -0.080000, -0.850000, -0.880000, -1.100000, 1.050000, 0.920000,
+    ],
+    w2: [
+        2.191400, 1.187900, 1.525700, -2.312700, 3.102300, 2.042000, 1.510700, 1.522000, -1.056300,
+        2.150000, -4.665400, 0.962100, 1.956500, 0.615700, -2.661800, -3.851400,
+    ],
     b2: -1.109000,
     cost_conservatism: 1.05200,
     mtp_pass_cost: 0.00000,
@@ -91,19 +130,55 @@ pub const RC2_DRAFTLESS_ARBITER: Rc2L1ArbiterWeights = Rc2L1ArbiterWeights {
 /// Profile 3 from `rc_arbiter_l1.h`: Bandwidth-bound ultra-large MoE (> 35 GiB).
 pub const RC2_HEAVY_MOE_DRAFTLESS_ARBITER: Rc2L1ArbiterWeights = Rc2L1ArbiterWeights {
     w1_col: [
-        [2.898551, 0.350000, 0.850000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, -0.250000, 0.000000, 0.000000, 0.500000, -0.950000, -2.400000],
-        [0.250000, 1.350000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.900000, -2.200000, 2.399232, 1.550000, 0.950000, 1.850000, -0.850000, 0.000000, -0.300000, 0.000000, 1.450000, 0.500000, -1.600000, -2.800000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.300000, 0.350000, 1.350000, 0.300000, -0.900000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.650000, 0.000000, -0.800000, 0.000000, 0.200000, 0.000000, 0.550000, 0.350000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.850000, -1.500000, 0.000000, 0.000000, 0.000000, 0.000000, -0.800000, 1.400000, 0.000000, 0.650000, 0.000000, 0.400000, -1.200000, -2.200000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.950000, -2.200000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 1.600000, -0.200000, -0.250000, 0.000000, 0.000000, 1.300000, 0.000000, 0.000000, 0.000000, 0.750000, 0.000000, 0.000000, 0.000000],
-        [0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 1.350000, -1.450000, 0.000000],
-        [0.000000, 0.000000, 0.650000, 0.000000, 0.000000, 0.000000, 0.250000, 0.000000, 0.000000, 0.000000, 0.000000, 0.950000, 0.350000, 0.000000, 0.000000, -0.900000],
+        [
+            2.898551, 0.350000, 0.850000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, -0.250000, 0.000000, 0.000000, 0.500000, -0.950000, -2.400000,
+        ],
+        [
+            0.250000, 1.350000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.900000, -2.200000, 2.399232, 1.550000, 0.950000, 1.850000,
+            -0.850000, 0.000000, -0.300000, 0.000000, 1.450000, 0.500000, -1.600000, -2.800000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.300000, 0.350000, 1.350000, 0.300000,
+            -0.900000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.650000, 0.000000, -0.800000,
+            0.000000, 0.200000, 0.000000, 0.550000, 0.350000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.850000, -1.500000, 0.000000, 0.000000, 0.000000, 0.000000,
+            -0.800000, 1.400000, 0.000000, 0.650000, 0.000000, 0.400000, -1.200000, -2.200000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.950000, -2.200000, 0.450000, 0.000000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 1.600000, -0.200000, -0.250000, 0.000000, 0.000000,
+            1.300000, 0.000000, 0.000000, 0.000000, 0.750000, 0.000000, 0.000000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 1.350000, -1.450000, 0.000000,
+        ],
+        [
+            0.000000, 0.000000, 0.650000, 0.000000, 0.000000, 0.000000, 0.250000, 0.000000,
+            0.000000, 0.000000, 0.000000, 0.950000, 0.350000, 0.000000, 0.000000, -0.900000,
+        ],
     ],
-    b1: [-1.898551, -0.180000, -0.950000, -0.420000, -1.399232, -1.020000, -0.820000, -0.880000, -0.220000, -0.620000, -0.080000, -0.850000, -0.880000, -1.100000, 1.050000, 0.920000],
-    w2: [1.625200, 1.460000, 1.951400, -1.981800, 2.974600, 1.273200, 1.579900, 1.490200, -1.651900, 2.250000, -4.753300, 1.610000, 1.915700, 0.635500, -2.750300, -4.283000],
+    b1: [
+        -1.898551, -0.180000, -0.950000, -0.420000, -1.399232, -1.020000, -0.820000, -0.880000,
+        -0.220000, -0.620000, -0.080000, -0.850000, -0.880000, -1.100000, 1.050000, 0.920000,
+    ],
+    w2: [
+        1.625200, 1.460000, 1.951400, -1.981800, 2.974600, 1.273200, 1.579900, 1.490200, -1.651900,
+        2.250000, -4.753300, 1.610000, 1.915700, 0.635500, -2.750300, -4.283000,
+    ],
     b2: -1.180000,
     cost_conservatism: 1.08440,
     mtp_pass_cost: 0.00000,
@@ -113,6 +188,54 @@ pub const RC2_HEAVY_MOE_DRAFTLESS_ARBITER: Rc2L1ArbiterWeights = Rc2L1ArbiterWei
     target_batch_cost: [1.000000, 1.395000, 1.785000, 2.170000, 2.550000, 2.925000],
 };
 
+/// Selects up to `k` highest-scoring indices from `scores` in a single O(N) zero-allocation pass.
+/// Results are sorted descending by score with deterministic lower-index tie-breaking.
+/// Non-NaN entries always outrank `NaN`; returns the number of selected slots (`<= k.min(scores.len())`).
+#[inline]
+pub fn select_top_k_indices(
+    scores: &[f32],
+    k: usize,
+    out_idx: &mut [usize],
+    out_val: &mut [f32],
+) -> usize {
+    let cap = k.min(scores.len()).min(out_idx.len()).min(out_val.len());
+    if cap == 0 {
+        return 0;
+    }
+    let mut filled = 0usize;
+    let mut thresh = f32::NEG_INFINITY;
+    for (idx, &val) in scores.iter().enumerate() {
+        if val.is_nan() {
+            continue;
+        }
+        if filled < cap {
+            let mut ins = filled;
+            while ins > 0 && val > out_val[ins - 1] {
+                out_val[ins] = out_val[ins - 1];
+                out_idx[ins] = out_idx[ins - 1];
+                ins -= 1;
+            }
+            out_val[ins] = val;
+            out_idx[ins] = idx;
+            filled += 1;
+            if filled == cap {
+                thresh = out_val[cap - 1];
+            }
+        } else if val > thresh {
+            let mut ins = cap - 1;
+            while ins > 0 && val > out_val[ins - 1] {
+                out_val[ins] = out_val[ins - 1];
+                out_idx[ins] = out_idx[ins - 1];
+                ins -= 1;
+            }
+            out_val[ins] = val;
+            out_idx[ins] = idx;
+            thresh = out_val[cap - 1];
+        }
+    }
+    filled
+}
+
 #[inline]
 fn sanitize_feature(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
@@ -120,30 +243,75 @@ fn sanitize_feature(v: f32) -> f32 {
 
 #[inline]
 fn fast_sigmoid(z: f32) -> f32 {
-    if !(z > -12.0) {
+    if z.is_nan() || z <= -12.0 {
         return 0.000006;
     }
     if z >= 12.0 {
         return 0.999994;
     }
-    let x = -z * 1.4426950408889634f32;
-    let xi = if x >= 0.0 {
-        x as i32
-    } else {
-        let t = x as i32;
-        if (t as f32) > x { t - 1 } else { t }
-    };
+    let x = -z * core::f32::consts::LOG2_E;
+    let t = x as i32;
+    let xi = t - i32::from((t as f32) > x);
     let f = x - (xi as f32);
     let p = 1.0
         + f * (0.69315309
-            + f * (0.24015362
-                + f * (0.05582825 + f * (0.00898898 + f * 0.00187682))));
+            + f * (0.24015362 + f * (0.05582825 + f * (0.00898898 + f * 0.00187682))));
     let bits = ((xi + 127) as u32) << 23;
     let scale = f32::from_bits(bits);
     1.0 / (1.0 + p * scale)
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn arbiter_logit_avx2(x: &[f32; 10], w: &Rc2L1ArbiterWeights) -> f32 {
+    use core::arch::x86_64::*;
+
+    let mut h0 = unsafe { _mm256_load_ps(w.b1.as_ptr()) };
+    let mut h1 = unsafe { _mm256_load_ps(w.b1.as_ptr().add(8)) };
+    for j in 0..10 {
+        let vx = _mm256_set1_ps(x[j]);
+        let col = w.w1_col[j].as_ptr();
+        let c0 = unsafe { _mm256_load_ps(col) };
+        let c1 = unsafe { _mm256_load_ps(col.add(8)) };
+        h0 = _mm256_fmadd_ps(vx, c0, h0);
+        h1 = _mm256_fmadd_ps(vx, c1, h1);
+    }
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    h0 = _mm256_min_ps(_mm256_max_ps(h0, zero), one);
+    h1 = _mm256_min_ps(_mm256_max_ps(h1, zero), one);
+
+    let p0 = _mm256_mul_ps(h0, unsafe { _mm256_load_ps(w.w2.as_ptr()) });
+    let p1 = _mm256_mul_ps(h1, unsafe { _mm256_load_ps(w.w2.as_ptr().add(8)) });
+    let s8 = _mm256_add_ps(p0, p1);
+    let hi = _mm256_extractf128_ps::<1>(s8);
+    let lo = _mm256_castps256_ps128(s8);
+    let s4 = _mm_add_ps(lo, hi);
+    let sh = _mm_movehl_ps(s4, s4);
+    let s2 = _mm_add_ps(s4, sh);
+    let sh2 = _mm_shuffle_ps::<1>(s2, s2);
+    w.b2 + _mm_cvtss_f32(_mm_add_ss(s2, sh2))
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+#[inline]
+fn has_avx2_fma() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let caps = crate::quant::SimdCaps::detect();
+            let ok = caps.avx2 && caps.fma;
+            STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 /// Evaluates the 832 B `10 -> 16 -> 1` ClippedReLU L1 micro-arbiter.
+#[inline]
 pub fn predict_accept_prob(f: &Rc2StepFeatures, w: &Rc2L1ArbiterWeights) -> f32 {
     let x = [
         sanitize_feature(f.mtp_p1),
@@ -158,6 +326,12 @@ pub fn predict_accept_prob(f: &Rc2StepFeatures, w: &Rc2L1ArbiterWeights) -> f32 
         sanitize_feature(f.is_structural_tok),
     ];
 
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if has_avx2_fma() {
+        let z = unsafe { arbiter_logit_avx2(&x, w) };
+        return fast_sigmoid(z);
+    }
+
     let mut h = w.b1;
     for j in 0..10 {
         let xj = x[j];
@@ -170,14 +344,10 @@ pub fn predict_accept_prob(f: &Rc2StepFeatures, w: &Rc2L1ArbiterWeights) -> f32 
     }
     let mut prod = [0.0f32; 16];
     for i in 0..16 {
-        let hi = if !(h[i] > 0.0) {
-            0.0
-        } else if h[i] >= 1.0 {
-            1.0
-        } else {
-            h[i]
-        };
-        prod[i] = hi * w.w2[i];
+        // IEEE maxNum/minNum maps NaN -> 0.0 (unlike `f32::clamp`, which propagates NaN).
+        #[expect(clippy::manual_clamp)]
+        let act = h[i].max(0.0).min(1.0);
+        prod[i] = act * w.w2[i];
     }
     let mut s8 = [0.0f32; 8];
     for i in 0..8 {
@@ -193,7 +363,12 @@ pub fn predict_accept_prob(f: &Rc2StepFeatures, w: &Rc2L1ArbiterWeights) -> f32 
 }
 
 #[inline]
-fn expected_cycle_cost(k: usize, n_mtp_passes: usize, p_all_accepted: f32, w: &Rc2L1ArbiterWeights) -> f32 {
+fn expected_cycle_cost(
+    k: usize,
+    n_mtp_passes: usize,
+    p_all_accepted: f32,
+    w: &Rc2L1ArbiterWeights,
+) -> f32 {
     let kc = k.min(5);
     let rb = if kc > 0 {
         w.rollback_cost * (1.0 - p_all_accepted)
@@ -281,11 +456,9 @@ pub struct RouteCrackStats {
 
 impl RouteCrackStats {
     pub fn accept_pct(&self) -> u32 {
-        if self.total_drafted == 0 {
-            0
-        } else {
-            ((self.total_accepted * 100) / self.total_drafted) as u32
-        }
+        (self.total_accepted * 100)
+            .checked_div(self.total_drafted)
+            .unwrap_or(0) as u32
     }
 }
 
@@ -322,13 +495,9 @@ impl RouteCrackEngine {
 
     pub fn clear(&mut self) {
         self.history.clear();
-        for b in &mut self.suffix_table {
-            *b = SuffixBucket::default();
-        }
+        self.suffix_table.fill(SuffixBucket::default());
         for tbl in &mut self.tt {
-            for e in tbl.iter_mut() {
-                *e = TtEntry::default();
-            }
+            tbl.fill(TtEntry::default());
         }
         self.recent_accept_ema = 0.72;
         self.stats = RouteCrackStats::default();
@@ -336,6 +505,7 @@ impl RouteCrackEngine {
 
     /// Indexes a slice of committed tokens (prompt or verified output).
     pub fn observe_tokens(&mut self, tokens: &[u32]) {
+        self.history.reserve(tokens.len());
         for &tok in tokens {
             self.push_token(tok, false);
         }
@@ -344,11 +514,15 @@ impl RouteCrackEngine {
     fn push_token(&mut self, tok: u32, reinforce_tt: bool) {
         let n = self.history.len();
         if n >= 3 {
-            let bucket = hash_3gram(self.history[n - 3], self.history[n - 2], self.history[n - 1]);
+            let bucket = hash_3gram(
+                self.history[n - 3],
+                self.history[n - 2],
+                self.history[n - 1],
+            );
             let slot = &mut self.suffix_table[bucket];
-            let c = (slot.cursor as usize) % SUFFIX_SLOTS;
+            let c = (slot.cursor as usize) & (SUFFIX_SLOTS - 1);
             slot.pos[c] = n as u32;
-            slot.cursor = ((c + 1) % SUFFIX_SLOTS) as u8;
+            slot.cursor = ((c + 1) & (SUFFIX_SLOTS - 1)) as u8;
             if (slot.len as usize) < SUFFIX_SLOTS {
                 slot.len += 1;
             }
@@ -373,22 +547,17 @@ impl RouteCrackEngine {
         self.history.push(tok);
     }
 
-    /// Queries the Two-Zone 3-gram suffix index for a virtual sequence `[history..., draft...]`.
-    fn query_suffix(&self, draft: &[u32]) -> Option<(u32, usize, usize, bool)> {
-        let total = self.history.len() + draft.len();
-        if total < 3 {
+    // Queries the Two-Zone 3-gram suffix index against a materialized trailing window `tail`
+    // (the last `tail.len() >= 3` tokens of `[history..., draft...]`, where `total = history.len() + draft.len()`).
+    fn query_suffix_tail(&self, tail: &[u32], total: usize) -> Option<(u32, usize, usize, bool)> {
+        let tlen = tail.len();
+        if tlen < 3 {
             return None;
         }
-        let get_tok = |idx: usize| -> u32 {
-            if idx < self.history.len() {
-                self.history[idx]
-            } else {
-                draft[idx - self.history.len()]
-            }
-        };
-        let a = get_tok(total - 3);
-        let b = get_tok(total - 2);
-        let c = get_tok(total - 1);
+        let hlen = self.history.len();
+        let a = tail[tlen - 3];
+        let b = tail[tlen - 2];
+        let c = tail[tlen - 1];
         let bucket = &self.suffix_table[hash_3gram(a, b, c)];
         let cnt = bucket.len as usize;
         if cnt == 0 {
@@ -401,21 +570,18 @@ impl RouteCrackEngine {
         let mut cands = [(0u32, 0usize); SUFFIX_SLOTS];
         let mut n_cands = 0usize;
 
-        for s in 0..cnt {
-            let p = bucket.pos[s] as usize;
-            if p < 3 || p >= self.history.len() {
+        for &pos_u32 in &bucket.pos[..cnt] {
+            let p = pos_u32 as usize;
+            if p < 3 || p >= hlen {
                 continue;
             }
             if self.history[p - 3] != a || self.history[p - 2] != b || self.history[p - 1] != c {
                 continue;
             }
+            let max_mlen = 10.min(p).min(tlen);
             let mut mlen = 3usize;
-            while mlen < 10 && p >= mlen + 1 && total >= mlen + 1 {
-                if self.history[p - mlen - 1] == get_tok(total - mlen - 1) {
-                    mlen += 1;
-                } else {
-                    break;
-                }
+            while mlen < max_mlen && self.history[p - mlen - 1] == tail[tlen - mlen - 1] {
+                mlen += 1;
             }
             let next_tok = self.history[p];
             cands[n_cands] = (next_tok, mlen);
@@ -439,23 +605,14 @@ impl RouteCrackEngine {
         Some((best_tok, best_len, hits, is_hot))
     }
 
-    /// Queries Stockfish Zobrist TT (`tt6` -> `tt5` -> `tt4` -> `tt3`).
-    fn query_tt(&self, draft: &[u32]) -> Option<(u32, u16, i16, usize)> {
-        let total = self.history.len() + draft.len();
-        let mut window = [0u32; 6];
+    // Queries Stockfish Zobrist TT (`tt6` -> `tt5` -> `tt4` -> `tt3`) directly over `tail`.
+    fn query_tt_tail(&self, tail: &[u32]) -> Option<(u32, u16, i16, usize)> {
+        let tlen = tail.len();
         for order in (3..=6usize).rev() {
-            if total < order {
+            if tlen < order {
                 continue;
             }
-            for i in 0..order {
-                let idx = total - order + i;
-                window[i] = if idx < self.history.len() {
-                    self.history[idx]
-                } else {
-                    draft[idx - self.history.len()]
-                };
-            }
-            let (idx, tag) = zobrist_ngram(&window[..order]);
+            let (idx, tag) = zobrist_ngram(&tail[tlen - order..tlen]);
             let e = self.tt[order - 3][idx];
             if e.tag == tag && e.wins > 0 {
                 return Some((e.next_tok, e.wins, e.history, order));
@@ -467,28 +624,40 @@ impl RouteCrackEngine {
     /// Proposes 0..=5 lossless speculative draft tokens gated by the 832 B L1 micro-arbiter.
     pub fn propose_draft(&self, out_draft: &mut Vec<u32>) {
         out_draft.clear();
-        if self.history.len() < 3 {
+        let hlen = self.history.len();
+        if hlen < 3 {
             return;
         }
+        // Materialize at most the last 10 history tokens + up to 5 draft tokens on the stack
+        // so both suffix matching and Zobrist TT lookup operate on one contiguous slice.
+        let mut tail = [0u32; 16];
+        let base = hlen.min(10);
+        tail[..base].copy_from_slice(&self.history[hlen - base..hlen]);
+        let mut tlen = base;
+
         let mut e_tok = 1.0f32;
         let mut p_surv = 1.0f32;
 
         for d in 0..RC2_MAX_DRAFT {
-            let suf = self.query_suffix(out_draft);
-            let tt = self.query_tt(out_draft);
+            let window = &tail[..tlen];
+            let suf = self.query_suffix_tail(window, hlen + d);
+            let tt = self.query_tt_tail(window);
 
             let (cand_tok, feat) = match (suf, tt) {
                 (None, None) => break,
                 (Some((st, mlen, hits, is_hot)), Some((tt_tok, wins, hist, order))) => {
                     let agree = st == tt_tok;
                     let (tok, cert, margin) = if agree {
-                        let c = (0.55 + 0.04 * (mlen as f32) + 0.05 * (wins.min(4) as f32)).min(0.98);
+                        let c =
+                            (0.55 + 0.04 * (mlen as f32) + 0.05 * (wins.min(4) as f32)).min(0.98);
                         (st, c, (0.50 + 0.08 * (hits.min(4) as f32)).min(0.95))
                     } else if mlen >= order {
-                        let c = (0.45 + 0.05 * (mlen as f32) + 0.04 * (hits.min(4) as f32)).min(0.92);
+                        let c =
+                            (0.45 + 0.05 * (mlen as f32) + 0.04 * (hits.min(4) as f32)).min(0.92);
                         (st, c, 0.35)
                     } else {
-                        let c = (0.45 + 0.07 * (wins.min(4) as f32) + 0.03 * (order as f32)).min(0.92);
+                        let c =
+                            (0.45 + 0.07 * (wins.min(4) as f32) + 0.03 * (order as f32)).min(0.92);
                         (tt_tok, c, 0.35)
                     };
                     (
@@ -508,7 +677,8 @@ impl RouteCrackEngine {
                     )
                 }
                 (Some((st, mlen, hits, is_hot)), None) => {
-                    let cert = (0.42 + 0.055 * (mlen as f32) + 0.05 * (hits.min(4) as f32)).min(0.94);
+                    let cert =
+                        (0.42 + 0.055 * (mlen as f32) + 0.05 * (hits.min(4) as f32)).min(0.94);
                     let margin = (0.25 + 0.12 * (hits.min(4) as f32)).min(0.85);
                     (
                         st,
@@ -527,7 +697,8 @@ impl RouteCrackEngine {
                     )
                 }
                 (None, Some((tt_tok, wins, hist, order))) => {
-                    let cert = (0.45 + 0.08 * (wins.min(4) as f32) + 0.03 * (order as f32)).min(0.92);
+                    let cert =
+                        (0.45 + 0.08 * (wins.min(4) as f32) + 0.03 * (order as f32)).min(0.92);
                     let margin = (0.30 + 0.10 * (wins.min(4) as f32)).min(0.85);
                     (
                         tt_tok,
@@ -550,6 +721,8 @@ impl RouteCrackEngine {
             let q_d = predict_accept_prob(&feat, &self.arbiter);
             if should_append_token(d, q_d, &mut e_tok, &mut p_surv, &self.arbiter) {
                 out_draft.push(cand_tok);
+                tail[tlen] = cand_tok;
+                tlen += 1;
             } else {
                 break;
             }
@@ -569,25 +742,24 @@ impl RouteCrackEngine {
             let ratio = (accepted as f32) / (proposed.len() as f32);
             self.recent_accept_ema = 0.85 * self.recent_accept_ema + 0.15 * ratio;
 
-            // Penalize Stockfish Zobrist TT on the first rejected draft token.
+            // Penalize Stockfish Zobrist TT on the first rejected draft token (stack-allocated context).
             if accepted < proposed.len() {
                 let rej_tok = proposed[accepted];
-                let mut ctx = Vec::with_capacity(6);
-                let total_before_rej = self.history.len() + accepted;
-                for order in 3..=6usize {
-                    if total_before_rej < order {
-                        continue;
-                    }
-                    ctx.clear();
-                    for i in 0..order {
-                        let idx = total_before_rej - order + i;
-                        ctx.push(if idx < self.history.len() {
-                            self.history[idx]
-                        } else {
-                            proposed[idx - self.history.len()]
-                        });
-                    }
-                    let (idx, tag) = zobrist_ngram(&ctx);
+                let hlen = self.history.len();
+                let total_before_rej = hlen + accepted;
+                let clen = total_before_rej.min(6);
+                let mut ctx = [0u32; 6];
+                let start = total_before_rej - clen;
+                for (i, slot) in ctx.iter_mut().enumerate().take(clen) {
+                    let idx = start + i;
+                    *slot = if idx < hlen {
+                        self.history[idx]
+                    } else {
+                        proposed[idx - hlen]
+                    };
+                }
+                for order in 3..=clen {
+                    let (idx, tag) = zobrist_ngram(&ctx[clen - order..clen]);
                     let e = &mut self.tt[order - 3][idx];
                     if e.tag == tag && e.next_tok == rej_tok {
                         e.wins = e.wins.saturating_sub(1);

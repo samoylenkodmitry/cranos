@@ -25,7 +25,8 @@ use cranos_runtime::card_link::{
     PageOp as CardPageOp,
 };
 use cranos_runtime::gpu_protocol::{
-    Frame, FrameDecoder, GpuTelemetry, NvencInitReq, Opcode, ServiceBackingRegions, WireStatus,
+    Frame, FrameDecoder, FrameRef, GpuTelemetry, NvencInitReq, Opcode, ServiceBackingRegions,
+    WireStatus,
 };
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::host_nvenc::{
@@ -173,14 +174,14 @@ impl TelemetryState {
         true
     }
 
-    fn handle_reply(&mut self, frame: &Frame, now_ns: u64) -> Result<(), String> {
+    fn handle_reply_ref(&mut self, frame: FrameRef<'_>, now_ns: u64) -> Result<(), String> {
         if frame.header.seq == 0 || frame.header.seq != self.pending_seq {
             return Ok(());
         }
         self.pending_seq = 0;
         match WireStatus::from_u32(frame.header.status_or_flags) {
             Some(WireStatus::Ok) => {
-                let sample = GpuTelemetry::decode(&frame.payload)?;
+                let sample = GpuTelemetry::decode(frame.payload)?;
                 self.last_sample = Some((sample, now_ns));
             }
             Some(WireStatus::Unsupported) => {
@@ -262,6 +263,7 @@ struct ActiveService {
     last_display_cancel: Option<DisplayCancel>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
+    invalidated_scratch: Vec<(ClientGrant, u32)>,
     venus_tx_mid_frame: bool,
     service_tx_epoch: u64,
     guest_reply_epoch: u64,
@@ -297,6 +299,7 @@ impl ActiveService {
             last_display_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
+            invalidated_scratch: Vec::new(),
             venus_tx_mid_frame: false,
             service_tx_epoch: 0,
             guest_reply_epoch: 0,
@@ -334,9 +337,11 @@ fn drain_venus_invalidations(svc: &mut ActiveService) {
     let Some(bridge) = svc.bridge.as_mut() else {
         return;
     };
-    for (grant, resource_id) in bridge.drain_invalidated_resources() {
+    bridge.drain_invalidated_resources_into(&mut svc.invalidated_scratch);
+    for &(grant, resource_id) in &svc.invalidated_scratch {
         svc.nvenc.invalidate_resource(grant, resource_id);
     }
+    svc.invalidated_scratch.clear();
 }
 
 fn refill_service_tx_buf(svc: &mut ActiveService) {
@@ -346,28 +351,34 @@ fn refill_service_tx_buf(svc: &mut ActiveService) {
     // Drain already-queued whole host/guest NVENC and card-link frames ahead of queued Venus
     // frames so all channels share 0xD000_5000 without mid-frame interleaving.
     if let Some(frame) = svc.card_link.message()
-        && let Ok(encoded) = frame.encode()
+        && frame.encode_into(&mut svc.service_tx_buf).is_ok()
     {
-        svc.service_tx_buf.extend(encoded);
         return;
     }
-    if let Some(frame) = svc.host_nvenc.pop_service_tx_frame()
-        && let Ok(encoded) = frame.encode()
-    {
-        svc.service_tx_buf.extend(encoded);
+    if svc.host_nvenc.write_next_service_tx_to_deque(&mut svc.service_tx_buf) {
         return;
     }
-    if let Some(frame) = svc.nvenc.pop_service_tx_frame()
-        && let Ok(encoded) = frame.encode()
-    {
-        svc.service_tx_buf.extend(encoded);
+    if svc.nvenc.write_next_service_tx_to_deque(&mut svc.service_tx_buf) {
         return;
     }
-    if let Some(frame) = svc.telemetry.tx_frame.take()
-        && let Ok(encoded) = frame.encode()
-    {
-        svc.service_tx_buf.extend(encoded);
+    if let Some(frame) = svc.telemetry.tx_frame.take() {
+        let _ = frame.encode_into(&mut svc.service_tx_buf);
     }
+}
+
+fn maybe_begin_renderer_drain(svc: &mut ActiveService) -> bool {
+    if svc.stopping
+        && svc.service_vm_alive
+        && !svc.host_nvenc.has_any_live_state()
+        && svc.card_link.is_closed()
+        && let Some(bridge) = svc.bridge.as_mut()
+        && bridge.renderer_drain() == RendererDrain::Available
+    {
+        bridge.begin_renderer_drain(crate::cpu::now_nanos());
+        svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+        return true;
+    }
+    false
 }
 
 enum ServiceState {
@@ -1709,6 +1720,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                 }
                 svc.client_bindings.clear();
                 svc.service_tx_buf.clear();
+                svc.invalidated_scratch.clear();
                 svc.refcount == 0
             }
             ServiceState::Idle => false,
@@ -2137,148 +2149,148 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
         .map_or(0, VenusBridge::ready_completion_count);
     let before_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
     let before_host_events = svc.host_nvenc.event_count();
-    for &(host, len) in segs {
-        if len > 0 {
-            let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, len) };
-            svc.service_rx_decoder.push_bytes(bytes)?;
-        }
-    }
     let mut first_err: Option<String> = None;
     let mut verify_bar1_after_unlock: Option<Option<(Range<u64>, u64)>> = None;
     let mut wake_service_after_rx = false;
     let mut woke_card = false;
-    while let Some(frame) = svc.service_rx_decoder.next_frame()? {
-        if CardLink::is_card_frame(&frame.header) {
-            let had_msg = svc.card_link.pending_message();
-            let ActiveService {
-                bridge, card_link, ..
-            } = &mut **svc;
-            let res = card_link.handle(frame, |op| match op {
-                CardPageOp::Reserve(id, ranges) => match bridge.as_mut() {
-                    Some(b) => b.card_spans(id, Some(ranges)),
-                    None => Err(String::from("GPU-service bridge missing for card pin")),
-                },
-                CardPageOp::Release(id) => {
-                    if let Some(b) = bridge.as_mut() {
-                        let _ = b.card_spans(id, None);
+    let mut dec = core::mem::take(&mut svc.service_rx_decoder);
+    let rx_res = (|| -> Result<(), String> {
+        for &(host, len) in segs {
+            if len > 0 {
+                let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, len) };
+                dec.push_bytes(bytes)?;
+            }
+        }
+        while let Some(()) = dec.try_next_frame(|frame| {
+            if CardLink::is_card_frame(&frame.header) {
+                let had_msg = svc.card_link.pending_message();
+                let ActiveService {
+                    bridge, card_link, ..
+                } = &mut **svc;
+                let res = card_link.handle(frame.to_owned(), |op| match op {
+                    CardPageOp::Reserve(id, ranges) => match bridge.as_mut() {
+                        Some(b) => b.card_spans(id, Some(ranges)),
+                        None => Err(String::from("GPU-service bridge missing for card pin")),
+                    },
+                    CardPageOp::Release(id) => {
+                        if let Some(b) = bridge.as_mut() {
+                            let _ = b.card_spans(id, None);
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                });
+                woke_card = true;
+                if let Err(err) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
-            });
-            woke_card = true;
-            if let Err(err) = res
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+                if !had_msg && svc.card_link.has_message() {
+                    wake_service_after_rx = true;
+                }
+                if maybe_begin_renderer_drain(svc) {
+                    wake_service_after_rx = true;
+                }
+                return Ok(());
             }
-            if !had_msg && svc.card_link.has_message() {
-                wake_service_after_rx = true;
-            }
-            if svc.stopping
-                && svc.service_vm_alive
-                && !svc.host_nvenc.has_any_live_state()
-                && svc.card_link.is_closed()
-                && let Some(bridge) = svc.bridge.as_mut()
-                && bridge.renderer_drain() == RendererDrain::Available
-            {
-                bridge.begin_renderer_drain(crate::cpu::now_nanos());
-                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                wake_service_after_rx = true;
-            }
-            continue;
-        }
-        if HostNvencPool::is_host_nvenc_frame(&frame.header) {
-            let before_tx = svc.host_nvenc.service_tx_count();
-            let ActiveService {
-                bridge, host_nvenc, ..
-            } = &mut **svc;
-            let res = host_nvenc.handle_service_frame(frame, |op| match op {
-                HostPageOp::Reserve {
-                    channel,
-                    slot_id,
-                    slot_generation,
-                    host_ranges,
-                } => match bridge.as_mut() {
-                    Some(b) => b.reserve_host_slot_spans(channel, slot_id, slot_generation, host_ranges),
-                    None => Err(String::from("GPU-service bridge missing for host slot pin")),
-                },
-                HostPageOp::Release {
-                    channel,
-                    slot_id,
-                    slot_generation,
-                } => {
-                    if let Some(b) = bridge.as_mut() {
-                        b.release_host_slot_spans(channel, slot_id, slot_generation);
+            if HostNvencPool::is_host_nvenc_frame(&frame.header) {
+                let before_tx = svc.host_nvenc.service_tx_count();
+                let ActiveService {
+                    bridge, host_nvenc, ..
+                } = &mut **svc;
+                let res = host_nvenc.handle_service_frame_ref(frame, |op| match op {
+                    HostPageOp::Reserve {
+                        channel,
+                        slot_id,
+                        slot_generation,
+                        host_ranges,
+                    } => match bridge.as_mut() {
+                        Some(b) => {
+                            b.reserve_host_slot_spans(channel, slot_id, slot_generation, host_ranges)
+                        }
+                        None => Err(String::from("GPU-service bridge missing for host slot pin")),
+                    },
+                    HostPageOp::Release {
+                        channel,
+                        slot_id,
+                        slot_generation,
+                    } => {
+                        if let Some(b) = bridge.as_mut() {
+                            b.release_host_slot_spans(channel, slot_id, slot_generation);
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                });
+                if let Err(err) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
-            });
-            if let Err(err) = res
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+                if svc.host_nvenc.service_tx_count() > before_tx {
+                    wake_service_after_rx = true;
+                }
+                if maybe_begin_renderer_drain(svc) {
+                    wake_service_after_rx = true;
+                }
+                return Ok(());
             }
-            if svc.host_nvenc.service_tx_count() > before_tx {
-                wake_service_after_rx = true;
+            if NvencBridge::is_nvenc_service_frame(frame.header.opcode, frame.header.seq) {
+                let bridge_ref = svc.bridge.as_ref();
+                if let Err(err) = svc
+                    .nvenc
+                    .handle_service_frame_ref(frame, |g, rh| live_nvenc_resource(bridge_ref, g, rh))
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                return Ok(());
             }
-            if svc.stopping
-                && svc.service_vm_alive
-                && !svc.host_nvenc.has_any_live_state()
-                && svc.card_link.is_closed()
-                && let Some(bridge) = svc.bridge.as_mut()
-                && bridge.renderer_drain() == RendererDrain::Available
-            {
-                bridge.begin_renderer_drain(crate::cpu::now_nanos());
-                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                wake_service_after_rx = true;
+            if frame.header.opcode == Opcode::GpuTelemetry && frame.header.client_generation == 0 {
+                if let Err(err) = svc.telemetry.handle_reply_ref(frame, crate::cpu::now_nanos())
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                return Ok(());
             }
-            continue;
-        }
-        if NvencBridge::is_nvenc_service_frame(frame.header.opcode, frame.header.seq) {
-            let bridge_ref = svc.bridge.as_ref();
-            if let Err(err) = svc
-                .nvenc
-                .handle_service_frame(frame, |g, rh| live_nvenc_resource(bridge_ref, g, rh))
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            continue;
-        }
-        if frame.header.opcode == Opcode::GpuTelemetry && frame.header.client_generation == 0 {
-            if let Err(err) = svc.telemetry.handle_reply(&frame, crate::cpu::now_nanos())
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            continue;
-        }
-        let is_hello = frame.header.opcode == Opcode::Hello;
-        let is_drain = frame.header.opcode == Opcode::RendererDrain;
-        if let Some(bridge) = svc.bridge.as_mut() {
-            let was_ready = bridge.is_service_ready();
-            let had_display_query = is_hello && bridge.has_pending_display_query();
-            if is_drain {
-                bridge.waiting_for_renderers(crate::cpu::now_nanos());
-            }
-            if let Err(err) = bridge.handle_service_frame(frame)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            if had_display_query && !bridge.has_pending_display_query() && bridge.displays().is_some() {
-                DISPLAY_INVENTORY_EPOCH.fetch_add(1, Ordering::Release);
-            }
-            if is_hello && let Some(hello) = bridge.hello() {
-                svc.nvenc.set_nvenc_available(hello.nvenc_available);
-                svc.host_nvenc.set_nvenc_available(hello.nvenc_available);
-                if !was_ready && bridge.is_service_ready() && !svc.stopping && svc.service_vm_alive {
-                    verify_bar1_after_unlock = Some(svc.raw_bar1.clone());
+            let is_hello = frame.header.opcode == Opcode::Hello;
+            let is_drain = frame.header.opcode == Opcode::RendererDrain;
+            if let Some(bridge) = svc.bridge.as_mut() {
+                let was_ready = bridge.is_service_ready();
+                let had_display_query = is_hello && bridge.has_pending_display_query();
+                if is_drain {
+                    bridge.waiting_for_renderers(crate::cpu::now_nanos());
+                }
+                if let Err(err) = bridge.handle_service_frame_ref(frame)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if had_display_query
+                    && !bridge.has_pending_display_query()
+                    && bridge.displays().is_some()
+                {
+                    DISPLAY_INVENTORY_EPOCH.fetch_add(1, Ordering::Release);
+                }
+                if is_hello && let Some(hello) = bridge.hello() {
+                    svc.nvenc.set_nvenc_available(hello.nvenc_available);
+                    svc.host_nvenc.set_nvenc_available(hello.nvenc_available);
+                    if !was_ready
+                        && bridge.is_service_ready()
+                        && !svc.stopping
+                        && svc.service_vm_alive
+                    {
+                        verify_bar1_after_unlock = Some(svc.raw_bar1.clone());
+                    }
                 }
             }
-        }
-        drain_venus_invalidations(svc);
-    }
+            drain_venus_invalidations(svc);
+            Ok(())
+        })? {}
+        Ok(())
+    })();
+    svc.service_rx_decoder = dec;
+    rx_res?;
     let after_ready = svc
         .bridge
         .as_ref()
@@ -2991,9 +3003,36 @@ pub fn take_last_error() -> Option<String> {
 }
 
 /// Pops the next completed VirtIO-GPU response or forced NPT unmap action for `grant`.
+#[expect(dead_code)]
 pub fn pop_guest_completion(grant: ClientGrant) -> Option<GuestCompletion> {
     match &mut *lock_state() {
         ServiceState::Active(svc) => svc.bridge.as_mut()?.pop_guest_completion(grant),
+        ServiceState::Idle => None,
+    }
+}
+
+/// Pops the next completed VirtIO-GPU response into caller buffer `dst` without allocating.
+pub fn pop_guest_completion_into(
+    grant: ClientGrant,
+    dst: &mut [u8],
+) -> Option<(u16, usize, Option<GuestNptAction>)> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc.bridge.as_mut()?.pop_guest_completion_into(grant, dst),
+        ServiceState::Idle => None,
+    }
+}
+
+/// Pops the next completed VirtIO-GPU response into caller-owned `reply_dst` (reusing its
+/// buffer capacity for zero steady-state allocations), returning `(token, npt_action)`.
+pub fn pop_guest_completion_into_vec(
+    grant: ClientGrant,
+    reply_dst: &mut Vec<u8>,
+) -> Option<(u16, Option<GuestNptAction>)> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc
+            .bridge
+            .as_mut()?
+            .pop_guest_completion_vec(grant, reply_dst),
         ServiceState::Idle => None,
     }
 }

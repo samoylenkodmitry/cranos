@@ -19,10 +19,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
-use cranos_llm::quant::{SimdCaps, dequantize_row, f32_to_f16_slice};
+use cranos_llm::quant::{
+    SimdCaps, dequantize_row, f32_slice_to_bf16_le, quantize_f32_row_to_raw_q8_0,
+};
 use cranos_llm::{
-    GgmlType, ParallelRunner, Qwen4ExpModel, Qwen4ExpState, Qwen4GroupedMoeScratch, Qwen4Mat,
-    Qwen4Mixer, Qwen4MoeScratch,
+    GgmlType, MoeDispatchScratch, ParallelRunner, Qwen4ExpModel, Qwen4ExpState,
+    Qwen4GroupedMoeScratch, Qwen4Mat, Qwen4Mixer, Qwen4MoeScratch,
 };
 use cranos_runtime::vram_layout::{
     CacheLimit, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase, GpuStateResetState,
@@ -105,14 +107,17 @@ static CFG_CPU_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static CFG_QMD_PROF: AtomicBool = AtomicBool::new(false);
 static CFG_CACHE_MIB: AtomicUsize = AtomicUsize::new(0);
 
-fn eff_cpu_runner() -> crate::llm_session::SmpRunner {
+pub fn desired_cpu_workers() -> usize {
     let cfg = CFG_CPU_WORKERS.load(Ordering::Relaxed);
-    let n = if cfg == 0 {
+    if cfg == 0 {
         crate::smp::physical_cores().min(crate::smp::online_cores()).max(1)
     } else {
         cfg.min(crate::smp::physical_cores()).max(1)
-    };
-    crate::llm_session::SmpRunner::new(n)
+    }
+}
+
+fn eff_cpu_runner() -> crate::llm_session::SmpRunner {
+    crate::llm_session::SmpRunner::new(desired_cpu_workers())
 }
 
 pub struct Qwen4ConfigSnapshot {
@@ -556,26 +561,6 @@ pub(crate) fn wrf32(buf: &mut [u8], off: usize, v: f32) {
     wr32(buf, off, v.to_bits());
 }
 
-#[inline]
-fn round_f32_to_i8(v: f32) -> i8 {
-    let r = if v >= 0.0 {
-        (v + 0.5) as i32
-    } else {
-        (v - 0.5) as i32
-    };
-    r.clamp(-127, 127) as i8
-}
-
-#[inline]
-fn f32_to_bf16_rne(v: f32) -> u16 {
-    let bits = v.to_bits();
-    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-        return ((bits >> 16) as u16) | 0x0040;
-    }
-    let lsb = (bits >> 16) & 1;
-    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
-}
-
 fn upload_raw(st: &mut ComputeState, slab: &mut VramSlab, data: &[u8]) -> Result<u64, String> {
     let va = slab.alloc(data.len() as u64, 256)?;
     st.upload_bytes_to_vram(va, data)?;
@@ -595,24 +580,30 @@ fn upload_as_bf16(
     st: &mut ComputeState,
     slab: &mut VramSlab,
     mat: Qwen4Mat<'_>,
-    row_f32: &mut Vec<f32>,
+    stg: &mut UploadStage,
 ) -> Result<u64, String> {
     if mat.ty == GgmlType::Bf16 {
         return upload_raw(st, slab, mat.data);
     }
     let total = mat.rows * mat.cols;
-    let va = slab.alloc((total as u64) * 2, 256)?;
+    let total_bytes = total * 2;
+    let va = slab.alloc(total_bytes as u64, 256)?;
     let row_bytes = mat.data.len() / mat.rows.max(1);
-    row_f32.resize(mat.cols, 0.0);
-    let mut tmp = vec![0u8; total * 2];
-    for r in 0..mat.rows {
-        dequantize_row(mat.ty, &mat.data[r * row_bytes..(r + 1) * row_bytes], row_f32);
-        let dst = &mut tmp[r * mat.cols * 2..(r + 1) * mat.cols * 2];
-        for (c, &v) in row_f32.iter().enumerate() {
-            dst[c * 2..c * 2 + 2].copy_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
-        }
+    stg.row_f32.resize(mat.cols, 0.0);
+    if stg.bf16_buf.len() < total_bytes {
+        stg.bf16_buf.resize(total_bytes, 0);
     }
-    st.upload_bytes_to_vram(va, &tmp)?;
+    let caps = stg.caps;
+    for r in 0..mat.rows {
+        dequantize_row(
+            mat.ty,
+            &mat.data[r * row_bytes..(r + 1) * row_bytes],
+            &mut stg.row_f32,
+        );
+        let dst = &mut stg.bf16_buf[r * mat.cols * 2..(r + 1) * mat.cols * 2];
+        f32_slice_to_bf16_le(&stg.row_f32, dst, caps);
+    }
+    st.upload_bytes_to_vram(va, &stg.bf16_buf[..total_bytes])?;
     Ok(va)
 }
 
@@ -620,13 +611,15 @@ fn upload_f32_as_bf16(
     st: &mut ComputeState,
     slab: &mut VramSlab,
     data: &[f32],
+    stg: &mut UploadStage,
 ) -> Result<u64, String> {
-    let va = slab.alloc((data.len() as u64) * 2, 256)?;
-    let mut tmp = vec![0u8; data.len() * 2];
-    for (i, &v) in data.iter().enumerate() {
-        tmp[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+    let total_bytes = data.len() * 2;
+    let va = slab.alloc(total_bytes as u64, 256)?;
+    if stg.bf16_buf.len() < total_bytes {
+        stg.bf16_buf.resize(total_bytes, 0);
     }
-    st.upload_bytes_to_vram(va, &tmp)?;
+    f32_slice_to_bf16_le(data, &mut stg.bf16_buf[..total_bytes], stg.caps);
+    st.upload_bytes_to_vram(va, &stg.bf16_buf[..total_bytes])?;
     Ok(va)
 }
 
@@ -639,7 +632,11 @@ pub(crate) struct UploadStage {
     arena_pa: u64,
     arena_cap: u64,
     arena_gpu_va: u64,
+    caps: SimdCaps,
     row_f32: Vec<f32>,
+    bf16_buf: Vec<u8>,
+    d_vals: Vec<f32>,
+    d_f16: Vec<u16>,
     q8_buf: Vec<u8>,
 }
 
@@ -755,13 +752,18 @@ fn upload_dense_mat_slice(
     let row_bytes = mat.data.len() / mat.rows.max(1);
     stg.row_f32.resize(mat.cols, 0.0);
     let rows_per_chunk = (chunk_cap / blks_per_row).max(1).min(r_take);
-    let need_buf = rows_per_chunk * blks_per_row * 34;
+    let row_q8_bytes = blks_per_row * 34;
+    let need_buf = rows_per_chunk * row_q8_bytes;
     if stg.q8_buf.len() < need_buf {
         stg.q8_buf.resize(need_buf, 0);
     }
-    let caps = SimdCaps::detect();
-    let mut d_vals = vec![0.0f32; blks_per_row];
-    let mut d_f16 = vec![0u16; blks_per_row];
+    if stg.d_vals.len() < blks_per_row {
+        stg.d_vals.resize(blks_per_row, 0.0);
+    }
+    if stg.d_f16.len() < blks_per_row {
+        stg.d_f16.resize(blks_per_row, 0);
+    }
+    let caps = stg.caps;
     let mut cur = row_start;
     while cur < row_end {
         let take_rows = (row_end - cur).min(rows_per_chunk);
@@ -772,29 +774,16 @@ fn upload_dense_mat_slice(
                 &mat.data[r * row_bytes..(r + 1) * row_bytes],
                 &mut stg.row_f32,
             );
-            for b in 0..blks_per_row {
-                let s = &stg.row_f32[b * 32..b * 32 + 32];
-                let mut amax = 0.0f32;
-                for &v in s {
-                    let a = v.abs();
-                    if a > amax {
-                        amax = a;
-                    }
-                }
-                d_vals[b] = amax / 127.0;
-            }
-            f32_to_f16_slice(&d_vals, &mut d_f16, caps);
-            for b in 0..blks_per_row {
-                let off = (ri * blks_per_row + b) * 34;
-                stg.q8_buf[off..off + 2].copy_from_slice(&d_f16[b].to_le_bytes());
-                let inv = if d_vals[b] > 0.0 { 1.0 / d_vals[b] } else { 0.0 };
-                let s = &stg.row_f32[b * 32..b * 32 + 32];
-                for i in 0..32 {
-                    stg.q8_buf[off + 2 + i] = round_f32_to_i8(s[i] * inv) as u8;
-                }
-            }
+            let dst_off = ri * row_q8_bytes;
+            quantize_f32_row_to_raw_q8_0(
+                &stg.row_f32,
+                &mut stg.q8_buf[dst_off..dst_off + row_q8_bytes],
+                &mut stg.d_vals[..blks_per_row],
+                &mut stg.d_f16[..blks_per_row],
+                caps,
+            );
         }
-        let chunk_bytes = take_rows * blks_per_row * 34;
+        let chunk_bytes = take_rows * row_q8_bytes;
         repack_raw_q8_chunk(
             st,
             stg,
@@ -1002,7 +991,9 @@ impl ChainBuilder {
 
 #[inline]
 fn set_slot_grid_x(buf: &GpuSysBuf, off: usize, gx: u32) -> Result<(), String> {
-    buf.patch_qmd(off, |q| q.set_grid_x(gx))?;
+    // `CTA_RASTER_WIDTH` occupies exact 32-bit aligned word MW(415:384) at `QMD_GRID_X_OFF` (48).
+    // Callers flush the patched words via `record_patch` or a single segment `flush`.
+    buf.write_u32(off + QMD_GRID_X_OFF, gx)?;
     buf.write_u32(off + CBUF_GRID_X_OFF, gx)
 }
 
@@ -1397,6 +1388,7 @@ struct NvGpuQwen4 {
     exp_desc_sys: GpuSysBuf,
     // Reusable CPU scratch (zero per-token alloc!).
     patch_copies: Vec<(u64, u64, usize)>,
+    moe_dispatch: Box<MoeDispatchScratch>,
     moe_scratch: Qwen4MoeScratch,
     grouped_scratch: Qwen4GroupedMoeScratch,
     cur_host: Vec<f32>,
@@ -3023,9 +3015,9 @@ impl Qwen4UploadJob {
                         slabs.a.rope_sin = upload_f32(st, &mut slabs.w_slab, &m.rope_sin)?;
                         slabs.a.out_hc_norm = upload_f32(st, &mut slabs.w_slab, &m.output_hc.norm)?;
                         slabs.a.out_hc_down =
-                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.down.unwrap(), &mut stg.row_f32)?;
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.down.unwrap(), stg)?;
                         slabs.a.out_hc_up =
-                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.up, &mut stg.row_f32)?;
+                            upload_as_bf16(st, &mut slabs.w_slab, m.output_hc.up, stg)?;
                         slabs.a.lm_head = alloc_dense_mat(&mut slabs.w_slab, m.output, self.cfg.dense_q4)?;
                         self.stage = Q4UploadStage::UploadLmHead { r_done: 0 };
                     }
@@ -3140,7 +3132,7 @@ impl Qwen4UploadJob {
                                                 st,
                                                 &mut slabs.w_slab,
                                                 d.beta_alpha.unwrap(),
-                                                &mut stg.row_f32,
+                                                stg,
                                             )?,
                                             conv: upload_f32(st, &mut slabs.w_slab, &d.conv1d)?,
                                             dt: upload_f32(st, &mut slabs.w_slab, &d.dt_bias)?,
@@ -3178,13 +3170,13 @@ impl Qwen4UploadJob {
                                                     st,
                                                     &mut slabs.w_slab,
                                                     q.idx_k_proj.unwrap(),
-                                                    &mut stg.row_f32,
+                                                    stg,
                                                 )?,
                                                 iq_proj: upload_as_bf16(
                                                     st,
                                                     &mut slabs.w_slab,
                                                     q.idx_q_proj.unwrap(),
-                                                    &mut stg.row_f32,
+                                                    stg,
                                                 )?,
                                                 iq_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_q_norm)?,
                                                 ik_norm: upload_f32(st, &mut slabs.w_slab, &q.idx_k_norm)?,
@@ -3202,11 +3194,12 @@ impl Qwen4UploadJob {
                                 }
                                 _ => {
                                     let router =
-                                        upload_as_bf16(st, &mut slabs.w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
+                                        upload_as_bf16(st, &mut slabs.w_slab, l.ffn_gate_inp, stg)?;
                                     let shexp_inp = upload_f32_as_bf16(
                                         st,
                                         &mut slabs.w_slab,
                                         l.ffn_gate_inp_shexp.as_ref().unwrap(),
+                                        stg,
                                     )?;
                                     let shexp_gu = upload_dense_group(
                                         st,
@@ -3803,7 +3796,11 @@ impl Qwen4UploadJob {
             arena_pa: self.arena_pa,
             arena_cap: self.arena_cap as u64,
             arena_gpu_va: a.arena_gpu_va,
+            caps: SimdCaps::detect(),
             row_f32: Vec::with_capacity(hc_dim),
+            bf16_buf: Vec::new(),
+            d_vals: Vec::with_capacity(hc_dim / 32),
+            d_f16: Vec::with_capacity(hc_dim / 32),
             q8_buf: Vec::new(),
         };
 
@@ -3972,6 +3969,7 @@ impl Qwen4UploadJob {
             argmax_sys: slabs.argmax_sys,
             exp_desc_sys: slabs.exp_desc_sys,
             patch_copies: Vec::with_capacity(224),
+            moe_dispatch: Box::new(MoeDispatchScratch::new()),
             moe_scratch: Qwen4MoeScratch::new(dim, c.ff_exp, c.n_experts_used),
             grouped_scratch: Qwen4GroupedMoeScratch::new(dim, c.ff_exp, crate::smp::online_cores().max(1)),
             cur_host: vec![0.0; MAX_BATCH * dim],
@@ -4609,8 +4607,8 @@ pub fn step_forward_batch(
         }
 
         let gv = job.gv;
-        let gsys = job.gsys.as_ref().expect("q4 batch gsys missing").clone();
-        let msys = job.msys.as_ref().expect("q4 batch msys missing").clone();
+        let gsys = job.gsys.as_ref().expect("q4 batch gsys missing");
+        let msys = job.msys.as_ref().expect("q4 batch msys missing");
         let n_handoffs = job.n_handoffs;
         let layer_pump_interval_ns = crate::vram_arbiter::chunk_deadline_us().saturating_mul(1_000);
         let mut last_pump_ns = cpu::now_nanos();
@@ -4638,14 +4636,14 @@ pub fn step_forward_batch(
                 pre_targets[i - lo] = pt;
                 let poff = h.pre_last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
                 gsys.write_u32(poff, pt)?;
-                record_patch(&mut g.patch_copies, gv, &gsys, poff, 4);
+                record_patch(&mut g.patch_copies, gv, gsys, poff, 4);
 
                 let (_, shtt) = st.next_compute_sem();
                 sh_targets[i - lo] = shtt;
                 if !h.has_gpu_cache {
                     let soff = h.shexp_last_nocache * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
                     gsys.write_u32(soff, shtt)?;
-                    record_patch(&mut g.patch_copies, gv, &gsys, soff, 4);
+                    record_patch(&mut g.patch_copies, gv, gsys, soff, 4);
                 }
             }
             if !g.patch_copies.is_empty() {
@@ -4695,14 +4693,6 @@ pub fn step_forward_batch(
                 let t1 = cpu::now_nanos();
                 g.prof.gpu_pre_ns += t1.saturating_sub(t0);
 
-                let mut eid_to_u = [-1i8; 256];
-                let mut u_eid = [0usize; MAX_UNIQ_EXP];
-                let mut u_mask = [0u32; MAX_UNIQ_EXP];
-                let mut u_w = [[0.0f32; MAX_BATCH]; MAX_UNIQ_EXP];
-                let mut u_wsum = [0.0f32; MAX_UNIQ_EXP];
-                let mut u_hit: [Option<(u64, u64, u64)>; MAX_UNIQ_EXP] = [None; MAX_UNIQ_EXP];
-                let mut n_uniq = 0usize;
-
                 let mut top_idx_buf = [0u32; MAX_BATCH * 8];
                 let mut top_w_buf = [0.0f32; MAX_BATCH * 8];
                 let idx_bytes = unsafe {
@@ -4713,164 +4703,54 @@ pub fn step_forward_batch(
                 };
                 g.top_idx_sys.read_bytes(0, idx_bytes)?;
                 g.top_w_sys.read_f32_slice(0, &mut top_w_buf[..b_tok * 8])?;
-                for t in 0..b_tok {
-                    let row = t * 8;
-                    for s in 0..8 {
-                        let eid = (top_idx_buf[row + s] as usize).min(255);
-                        let w = top_w_buf[row + s];
-                        let slot = eid_to_u[eid];
-                        let u = if slot >= 0 {
-                            slot as usize
+
+                let cache = &mut g.cache;
+                let plan = g.moe_dispatch.plan_layer(
+                    b_tok,
+                    &top_idx_buf[..b_tok * 8],
+                    &top_w_buf[..b_tok * 8],
+                    job.spec_budget,
+                    h_has_gpu_cache,
+                    h_merged_gu,
+                    |eid, weight| {
+                        if h_has_gpu_cache {
+                            cache.lookup(st, h_layer_idx, eid, weight)
                         } else {
-                            let nu = n_uniq;
-                            eid_to_u[eid] = nu as i8;
-                            u_eid[nu] = eid;
-                            n_uniq += 1;
-                            nu
-                        };
-                        u_mask[u] |= 1u32 << t;
-                        u_w[u][t] = w;
-                        u_wsum[u] += w;
-                    }
-                }
+                            cache.stats.misses += 1;
+                            None
+                        }
+                    },
+                );
+                let hit_cnt = plan.hit_cnt;
+                let miss_cnt = plan.miss_cnt;
 
-                for u in 0..n_uniq {
-                    if h_has_gpu_cache {
-                        u_hit[u] = g.cache.lookup(
-                            st,
-                            h_layer_idx,
-                            u_eid[u],
-                            u_mask[u].count_ones() as u16,
-                        );
-                    } else {
-                        g.cache.stats.misses += 1;
-                    }
-                }
-
-                // Optional MoE-Spec approximate verification budget (OFF by default: spec_budget == 0).
-                // Always pins every expert of token t=0 so rejected anchor tokens remain 100% exact!
-                let mut keep = [true; MAX_UNIQ_EXP];
-                if job.spec_budget > 0 && n_uniq > job.spec_budget {
-                    let mut pinned = 0usize;
-                    let mut cand = [0usize; MAX_UNIQ_EXP];
-                    let mut nc = 0usize;
-                    for u in 0..n_uniq {
-                        if (u_mask[u] & 1) != 0 {
-                            pinned += 1;
-                        } else {
-                            cand[nc] = u;
-                            nc += 1;
-                            keep[u] = false;
-                        }
-                    }
-                    let extra = job.spec_budget.saturating_sub(pinned);
-                    for a_i in 0..extra.min(nc) {
-                        let mut best = a_i;
-                        for b_i in (a_i + 1)..nc {
-                            let ub = cand[b_i];
-                            let ubest = cand[best];
-                            let better = u_wsum[ub] > u_wsum[ubest]
-                                || (u_wsum[ub] == u_wsum[ubest]
-                                    && u_hit[ub].is_some()
-                                    && u_hit[ubest].is_none());
-                            if better {
-                                best = b_i;
-                            }
-                        }
-                        cand.swap(a_i, best);
-                        keep[cand[a_i]] = true;
-                    }
-                    for t in 1..b_tok {
-                        let mut sw = 0.0f32;
-                        for u in 0..n_uniq {
-                            if keep[u] && ((u_mask[u] >> t) & 1) != 0 {
-                                sw += u_w[u][t];
-                            }
-                        }
-                        if sw > 0.0 && (sw - 1.0).abs() > 1e-5 {
-                            let inv = 1.0 / sw;
-                            for u in 0..n_uniq {
-                                if keep[u] && ((u_mask[u] >> t) & 1) != 0 {
-                                    u_w[u][t] *= inv;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut hit_cnt = 0usize;
-                let mut uva_tmp = [0u64; MAX_UNIQ_EXP];
-                let mut msk_tmp = [0u32; MAX_UNIQ_EXP];
-                let mut miss_eids = [0usize; MAX_UNIQ_EXP];
-                let mut miss_masks = [0u32; MAX_UNIQ_EXP];
-                let mut miss_w = [[0.0f32; MAX_BATCH]; MAX_UNIQ_EXP];
-                let mut miss_cnt = 0usize;
-
-                let mut exp_desc_stage = [0u8; 4096];
-                for u in 0..n_uniq {
-                    if !keep[u] {
-                        continue;
-                    }
-                    if let Some((gva, uva, dva)) = u_hit[u] {
-                        wr64(&mut exp_desc_stage, hit_cnt * 8, gva);
-                        if h_merged_gu {
-                            uva_tmp[hit_cnt] = uva;
-                            msk_tmp[hit_cnt] = u_mask[u];
-                        } else {
-                            wr64(&mut exp_desc_stage, 512 + hit_cnt * 8, uva);
-                        }
-                        wr64(&mut exp_desc_stage, 1024 + hit_cnt * 8, dva);
-                        wr32(&mut exp_desc_stage, 1536 + hit_cnt * 4, u_mask[u]);
-                        let tw_base = 2048 + hit_cnt * MAX_BATCH * 4;
-                        for t in 0..b_tok {
-                            wrf32(&mut exp_desc_stage, tw_base + t * 4, u_w[u][t]);
-                        }
-                        hit_cnt += 1;
-                    } else {
-                        miss_eids[miss_cnt] = u_eid[u];
-                        miss_masks[miss_cnt] = u_mask[u];
-                        miss_w[miss_cnt] = u_w[u];
-                        miss_cnt += 1;
-                    }
-                }
                 if h_has_gpu_cache {
+                    let desc = g.moe_dispatch.exp_desc();
+                    for &(off, len) in &plan.write_ranges[..plan.write_range_cnt] {
+                        g.exp_desc_sys.write_bytes(off, &desc[off..off + len])?;
+                    }
+                    g.exp_desc_sys.flush(plan.flush_off, plan.flush_len);
                     let launch_e = (hit_cnt.max(1)) as u32;
                     let moff = h_layer_idx * 4 * SLOT_STRIDE;
                     if h_merged_gu {
-                        if hit_cnt == 0 {
-                            wr32(&mut exp_desc_stage, 1536, 0u32);
-                            wr32(&mut exp_desc_stage, 1540, 0u32);
-                        } else {
-                            for k in 0..hit_cnt {
-                                wr64(&mut exp_desc_stage, (hit_cnt + k) * 8, uva_tmp[k]);
-                                wr32(&mut exp_desc_stage, 1536 + (hit_cnt + k) * 4, msk_tmp[k]);
-                            }
-                        }
-                        g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
-                        g.exp_desc_sys.flush(0, 4096);
-                        set_slot_grid_x(&msys, moff, h_g_cta * launch_e * 2)?;
+                        set_slot_grid_x(msys, moff, h_g_cta * launch_e * 2)?;
                         let silu_off = moff + SLOT_STRIDE;
-                        set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                        set_slot_grid_x(msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
                         let up_va = g.a.moe_gate + (launch_e as u64) * (bt_u as u64) * 512 * 4;
                         msys.write_u64(silu_off + 256 + 0x160 + 8, up_va)?;
                         msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
                         let dn_off = moff + 2 * SLOT_STRIDE;
-                        set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                        set_slot_grid_x(msys, dn_off, h_d_cta * launch_e)?;
                         msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i - lo])?;
                         msys.flush(moff, 3 * SLOT_STRIDE);
                     } else {
-                        if hit_cnt == 0 {
-                            wr32(&mut exp_desc_stage, 1536, 0u32);
-                        }
-                        g.exp_desc_sys.write_bytes(0, &exp_desc_stage)?;
-                        g.exp_desc_sys.flush(0, 4096);
-                        set_slot_grid_x(&msys, moff, h_g_cta * launch_e)?;
-                        set_slot_grid_x(&msys, moff + SLOT_STRIDE, h_u_cta * launch_e)?;
+                        set_slot_grid_x(msys, moff, h_g_cta * launch_e)?;
+                        set_slot_grid_x(msys, moff + SLOT_STRIDE, h_u_cta * launch_e)?;
                         let silu_off = moff + 2 * SLOT_STRIDE;
-                        set_slot_grid_x(&msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
+                        set_slot_grid_x(msys, silu_off, (launch_e * bt_u * 16).div_ceil(4))?;
                         msys.write_u32(silu_off + 256 + 0x160 + 48, launch_e)?;
                         let dn_off = moff + 3 * SLOT_STRIDE;
-                        set_slot_grid_x(&msys, dn_off, h_d_cta * launch_e)?;
+                        set_slot_grid_x(msys, dn_off, h_d_cta * launch_e)?;
                         msys.write_u32(dn_off + QMD_REL0_PAYLOAD_OFF, sh_targets[i - lo])?;
                         msys.flush(moff, 4 * SLOT_STRIDE);
                     }
@@ -4908,16 +4788,13 @@ pub fn step_forward_batch(
                     }
                     let n_elem = b_tok * dim;
                     g.cur_sys.read_f32_slice(0, &mut g.cur_host[..n_elem])?;
+                    let miss_eids = g.moe_dispatch.miss_eids(miss_cnt);
                     if b_tok == 1 {
-                        let mut mw1 = [0.0f32; 8];
-                        for m_i in 0..miss_cnt {
-                            mw1[m_i] = miss_w[m_i][0];
-                        }
                         model.eval_routed_experts(
                             h_layer_idx,
                             &g.cur_host[..dim],
-                            &miss_eids[..miss_cnt],
-                            &mw1[..miss_cnt],
+                            miss_eids,
+                            g.moe_dispatch.miss_weights_b1(miss_cnt),
                             &mut g.moe_host[..dim],
                             runner,
                             &mut g.moe_scratch,
@@ -4928,9 +4805,9 @@ pub fn step_forward_batch(
                             h_layer_idx,
                             &g.cur_host[..n_elem],
                             b_tok,
-                            &miss_eids[..miss_cnt],
-                            &miss_masks[..miss_cnt],
-                            &miss_w[..miss_cnt],
+                            miss_eids,
+                            g.moe_dispatch.miss_masks(miss_cnt),
+                            g.moe_dispatch.miss_weights(miss_cnt),
                             &mut g.moe_host[..n_elem],
                             runner,
                             &mut g.grouped_scratch,
@@ -4938,8 +4815,7 @@ pub fn step_forward_batch(
                     }
                     g.moe_out_sys.write_f32_slice(0, &g.moe_host[..n_elem])?;
                     g.moe_out_sys.flush(0, n_elem * 4);
-                    g.cache
-                        .maybe_promote_missed(st, h_layer_idx, &miss_eids[..miss_cnt], b_tok);
+                    g.cache.maybe_promote_missed(st, h_layer_idx, miss_eids, b_tok);
                     job.prev_had_cpu_miss = true;
                 } else {
                     g.prof.gpu_only_layers += 1;

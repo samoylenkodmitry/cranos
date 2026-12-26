@@ -8,7 +8,9 @@
 //! The document exists under its real name at every moment. The guest can delete or rename it. The
 //! old content then stays in place until the guest gives a new complete content.
 
-use alloc::{format, string::String, vec::Vec};
+#![forbid(unsafe_code)]
+
+use alloc::{string::String, vec::Vec};
 
 use sha2::{Digest, Sha256};
 
@@ -43,6 +45,12 @@ enum Place {
     Document,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceRef<'a> {
+    Hidden(&'a str),
+    Document,
+}
+
 #[derive(Clone, Debug)]
 struct File {
     name: String,
@@ -61,7 +69,10 @@ pub enum Step {
     Remove(String),
     /// The hidden file becomes the document in one step. `keep_old` gives the old content the
     /// hidden name.
-    Replace { hidden: String, keep_old: bool },
+    Replace {
+        hidden: String,
+        keep_old: bool,
+    },
 }
 
 /// The change of the names after a successful step.
@@ -69,9 +80,15 @@ pub enum Step {
 pub enum Change {
     None,
     DocumentIs(NewName),
-    Add { name: String, hidden: String },
+    Add {
+        name: String,
+        hidden: String,
+    },
     Drop(String),
-    Replaced { hidden: String, helper: Option<String> },
+    Replaced {
+        hidden: String,
+        helper: Option<String>,
+    },
 }
 
 /// The document name gets a new file or no file.
@@ -89,7 +106,10 @@ pub struct Plan {
 
 impl Plan {
     fn only(step: Step) -> Self {
-        Self { step, change: Change::None }
+        Self {
+            step,
+            change: Change::None,
+        }
     }
 }
 
@@ -117,10 +137,14 @@ pub struct Document {
 impl Document {
     /// `session` is a number that no other session used for this document.
     pub fn new(shown: &str, real: &str, session: u64) -> Self {
+        let mut mark = String::with_capacity(HIDDEN.len() + 34);
+        hidden_start_into(real, &mut mark);
+        push_hex_u64(&mut mark, session);
+        mark.push('-');
         Self {
             shown: String::from(shown),
             real: String::from(real),
-            mark: format!("{}{session:016x}-", hidden_start(real)),
+            mark,
             next: 1,
             name: Name::Document,
             files: Vec::new(),
@@ -189,8 +213,59 @@ impl Document {
 
     /// The names that the guest sees in the folder of the document.
     pub fn list(&self) -> Vec<&str> {
-        let document = (self.name != Name::Gone).then_some(self.shown.as_str());
-        document.into_iter().chain(self.files.iter().map(|f| f.name.as_str())).collect()
+        let mut out = Vec::with_capacity(usize::from(self.name != Name::Gone) + self.files.len());
+        self.list_into(&mut out);
+        out
+    }
+
+    /// Appends the names visible to the guest into `out` after clearing it, reusing capacity with zero heap allocations.
+    pub fn list_into<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.clear();
+        if self.name != Name::Gone {
+            out.push(self.shown.as_str());
+        }
+        for f in &self.files {
+            out.push(f.name.as_str());
+        }
+    }
+
+    /// Resolves `name` to its real backing name on the volume without cloning.
+    #[inline]
+    pub fn resolve_same(&self, name: &str) -> Result<&str, i16> {
+        match self.place_ref(name).ok_or(STATUS_ENOENT)? {
+            PlaceRef::Hidden(hidden) => Ok(hidden),
+            PlaceRef::Document => Ok(self.real.as_str()),
+        }
+    }
+
+    /// Plans a non-mutating request (`Read`, `Write` to a writable target, `Truncate`, `Chmod`, etc.) without allocating;
+    /// returns `None` when the request mutates document name state (`Create`, `Unlink`, or `Fsync` replacing the document).
+    pub fn plan_readonly_or_same(
+        &self,
+        name: &str,
+        request: &Vfs2Request,
+    ) -> Option<Result<&str, i16>> {
+        match request {
+            Vfs2Request::Create { .. } | Vfs2Request::Unlink { .. } => None,
+            Vfs2Request::Fsync { .. }
+                if name == self.shown && matches!(self.name, Name::New(_)) =>
+            {
+                None
+            }
+            Vfs2Request::Write { .. }
+            | Vfs2Request::Truncate { .. }
+            | Vfs2Request::Fallocate { .. }
+            | Vfs2Request::Chmod { .. }
+            | Vfs2Request::Utimens { .. }
+                if self.is_old_document(name) =>
+            {
+                Some(Err(STATUS_EACCES))
+            }
+            Vfs2Request::Mkdir { .. } | Vfs2Request::Rmdir { .. } | Vfs2Request::Symlink { .. } => {
+                Some(Err(STATUS_EACCES))
+            }
+            _ => Some(self.resolve_same(name)),
+        }
     }
 
     /// Plans a request for the file `name`. `Err` holds the status for the guest.
@@ -205,19 +280,11 @@ impl Document {
                 }
                 _ => self.same(name),
             },
-            Vfs2Request::Write { .. }
-            | Vfs2Request::Truncate { .. }
-            | Vfs2Request::Fallocate { .. }
-            | Vfs2Request::Chmod { .. }
-            | Vfs2Request::Utimens { .. }
-                if self.is_old_document(name) =>
-            {
-                Err(STATUS_EACCES)
-            }
-            Vfs2Request::Mkdir { .. } | Vfs2Request::Rmdir { .. } | Vfs2Request::Symlink { .. } => {
-                Err(STATUS_EACCES)
-            }
-            _ => self.same(name),
+            _ => match self.plan_readonly_or_same(name, request) {
+                Some(Ok(real_name)) => Ok(Plan::only(Step::Same(String::from(real_name)))),
+                Some(Err(status)) => Err(status),
+                None => self.same(name),
+            },
         }
     }
 
@@ -226,18 +293,21 @@ impl Document {
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(STATUS_EINVAL);
         }
-        let place = self.place(from).ok_or(STATUS_ENOENT)?;
-        if flags & RENAME_NOREPLACE != 0 && self.place(to).is_some() {
+        let place_from = self.place_ref(from).ok_or(STATUS_ENOENT)?;
+        if flags & RENAME_NOREPLACE != 0 && self.place_ref(to).is_some() {
             return Err(STATUS_EEXIST);
         }
         if from == to {
             return Ok(Plan::only(Step::Nothing));
         }
         if to == self.shown {
-            return Ok(match place {
-                Place::Hidden(hidden) => self.replace(hidden, Some(String::from(from))),
+            return Ok(match place_from {
+                PlaceRef::Hidden(hidden) => {
+                    let hidden = String::from(hidden);
+                    self.replace(hidden, Some(String::from(from)))
+                }
                 // The program takes its rename back.
-                Place::Document => {
+                PlaceRef::Document => {
                     self.show_again();
                     Plan::only(Step::Nothing)
                 }
@@ -246,10 +316,17 @@ impl Document {
         check_name(to)?;
         self.forget(to);
         if from == self.shown {
-            self.name = Name::Gone;
-            self.files.push(File { name: String::from(to), place });
+            let moved_place = match core::mem::replace(&mut self.name, Name::Gone) {
+                Name::New(hidden) => Place::Hidden(hidden),
+                Name::Document | Name::Gone => Place::Document,
+            };
+            self.files.push(File {
+                name: String::from(to),
+                place: moved_place,
+            });
         } else if let Some(file) = self.files.iter_mut().find(|f| f.name == from) {
-            file.name = String::from(to);
+            file.name.clear();
+            file.name.push_str(to);
         }
         Ok(Plan::only(Step::Nothing))
     }
@@ -265,14 +342,17 @@ impl Document {
             }
             Change::Add { name, hidden } => {
                 self.unconfirmed = None;
-                self.files.push(File { name, place: Place::Hidden(hidden) });
+                self.files.push(File {
+                    name,
+                    place: Place::Hidden(hidden),
+                });
             }
             Change::Drop(name) => self.files.retain(|f| f.name != name),
             Change::Replaced { hidden, helper } => {
                 if let Some(helper) = helper {
                     self.files.retain(|f| f.name != helper);
                 }
-                if self.name == Name::New(hidden.clone()) {
+                if matches!(&self.name, Name::New(cur) if cur == &hidden) {
                     self.name = Name::Document;
                 } else {
                     self.set_name(Name::Document);
@@ -293,43 +373,56 @@ impl Document {
 
     /// Notes that the volume refused the step of a plan. A new file does not exist then.
     pub fn refused(&mut self, change: &Change) {
-        let (Change::Add { hidden, .. } | Change::DocumentIs(NewName::File(hidden))) = change else { return };
+        let (Change::Add { hidden, .. } | Change::DocumentIs(NewName::File(hidden))) = change
+        else {
+            return;
+        };
         if self.unconfirmed.as_ref() == Some(hidden) {
             self.unconfirmed = None;
         }
     }
 
     fn create(&mut self, name: &str, flags: u32) -> Result<Plan, i16> {
-        match self.place(name) {
+        match self.place_ref(name) {
             Some(_) if flags & O_EXCL != 0 => Err(STATUS_EEXIST),
-            Some(Place::Document) if name != self.shown => Err(STATUS_EACCES),
-            Some(_) => self.same(name),
+            Some(PlaceRef::Document) if name != self.shown => Err(STATUS_EACCES),
+            Some(PlaceRef::Hidden(hidden)) => Ok(Plan::only(Step::Same(String::from(hidden)))),
+            Some(PlaceRef::Document) => Ok(Plan::only(Step::Same(self.real.clone()))),
             None => {
                 check_name(name)?;
                 let hidden = self.new_hidden()?;
                 let change = if name == self.shown {
                     Change::DocumentIs(NewName::File(hidden.clone()))
                 } else if self.files.len() < MAX_FILES {
-                    Change::Add { name: String::from(name), hidden: hidden.clone() }
+                    Change::Add {
+                        name: String::from(name),
+                        hidden: hidden.clone(),
+                    }
                 } else {
                     return Err(STATUS_ENOSPC);
                 };
                 self.unconfirmed = Some(hidden.clone());
-                Ok(Plan { step: Step::Create(hidden), change })
+                Ok(Plan {
+                    step: Step::Create(hidden),
+                    change,
+                })
             }
         }
     }
 
     fn remove(&mut self, name: &str) -> Result<Plan, i16> {
-        let place = self.place(name).ok_or(STATUS_ENOENT)?;
+        let place = self.place_ref(name).ok_or(STATUS_ENOENT)?;
         let change = if name == self.shown {
             Change::DocumentIs(NewName::Gone)
         } else {
             Change::Drop(String::from(name))
         };
         match place {
-            Place::Hidden(hidden) => Ok(Plan { step: Step::Remove(hidden), change }),
-            Place::Document => {
+            PlaceRef::Hidden(hidden) => Ok(Plan {
+                step: Step::Remove(String::from(hidden)),
+                change,
+            }),
+            PlaceRef::Document => {
                 self.done(change, false);
                 Ok(Plan::only(Step::Nothing))
             }
@@ -339,32 +432,39 @@ impl Document {
     fn replace(&mut self, hidden: String, helper: Option<String>) -> Plan {
         let keep_old = self.files.iter().any(|f| f.place == Place::Document);
         Plan {
-            step: Step::Replace { hidden: hidden.clone(), keep_old },
+            step: Step::Replace {
+                hidden: hidden.clone(),
+                keep_old,
+            },
             change: Change::Replaced { hidden, helper },
         }
     }
 
     fn same(&self, name: &str) -> Result<Plan, i16> {
-        let place = self.place(name).ok_or(STATUS_ENOENT)?;
-        Ok(Plan::only(Step::Same(match place {
-            Place::Hidden(hidden) => hidden,
-            Place::Document => self.real.clone(),
-        })))
+        self.resolve_same(name)
+            .map(|real| Plan::only(Step::Same(String::from(real))))
     }
 
-    fn place(&self, name: &str) -> Option<Place> {
+    #[inline]
+    fn place_ref(&self, name: &str) -> Option<PlaceRef<'_>> {
         if name == self.shown {
             return match &self.name {
-                Name::Document => Some(Place::Document),
+                Name::Document => Some(PlaceRef::Document),
                 Name::Gone => None,
-                Name::New(hidden) => Some(Place::Hidden(hidden.clone())),
+                Name::New(hidden) => Some(PlaceRef::Hidden(hidden.as_str())),
             };
         }
-        self.files.iter().find(|f| f.name == name).map(|f| f.place.clone())
+        self.files
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| match &f.place {
+                Place::Hidden(hidden) => PlaceRef::Hidden(hidden.as_str()),
+                Place::Document => PlaceRef::Document,
+            })
     }
 
     fn is_old_document(&self, name: &str) -> bool {
-        name != self.shown && self.place(name) == Some(Place::Document)
+        name != self.shown && self.place_ref(name) == Some(PlaceRef::Document)
     }
 
     fn set_name(&mut self, name: Name) {
@@ -387,29 +487,95 @@ impl Document {
         if self.waste.len() >= MAX_WASTE {
             return Err(STATUS_ENOSPC);
         }
-        let name = format!("{}{}", self.mark, self.next);
+        let mut digits = [0u8; 10];
+        let mut n = self.next;
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let tail = &digits[pos..];
+        let mut name = String::with_capacity(self.mark.len() + tail.len());
+        name.push_str(&self.mark);
+        if let Ok(s) = core::str::from_utf8(tail) {
+            name.push_str(s);
+        }
         self.next += 1;
         Ok(name)
+    }
+}
+
+#[inline]
+fn fnv1a_64(real: &str) -> u64 {
+    real.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[inline]
+fn push_hex_u64(out: &mut String, val: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    let mut v = val;
+    for slot in buf.iter_mut().rev() {
+        *slot = HEX[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
     }
 }
 
 /// The place of a new file beside `file`, with a hidden name. The number is the length of the folder.
 /// `session` is a number that no other session used for this file.
 pub fn beside(file: &str, session: u64) -> Option<(usize, String)> {
+    let mut out = String::new();
+    let folder_len = beside_into(file, session, &mut out)?;
+    Some((folder_len, out))
+}
+
+/// Writes the hidden draft path beside `file` into `out` after clearing it, returning the folder prefix length.
+pub fn beside_into(file: &str, session: u64, out: &mut String) -> Option<usize> {
     let (folder, name) = file.rsplit_once('/')?;
     if folder.is_empty() || matches!(name, "" | "." | "..") {
         return None;
     }
-    Some((folder.len(), format!("{folder}/{}{session:016x}", hidden_start(name))))
+    out.clear();
+    let want = folder.len() + 1 + HIDDEN.len() + 33;
+    if out.capacity() < want {
+        out.reserve(want);
+    }
+    out.push_str(folder);
+    out.push('/');
+    out.push_str(HIDDEN);
+    push_hex_u64(out, fnv1a_64(name));
+    out.push('-');
+    push_hex_u64(out, session);
+    Some(folder.len())
+}
+
+/// Appends [`hidden_start`] for `real` into `out` after clearing it.
+pub fn hidden_start_into(real: &str, out: &mut String) {
+    out.clear();
+    let want = HIDDEN.len() + 17;
+    if out.capacity() < want {
+        out.reserve(want);
+    }
+    out.push_str(HIDDEN);
+    push_hex_u64(out, fnv1a_64(real));
+    out.push('-');
 }
 
 /// The start of the hidden names for one document, in all sessions. A later session uses it to find
 /// the files that a power loss left.
 pub fn hidden_start(real: &str) -> String {
-    let hash = real.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    format!("{HIDDEN}{hash:016x}-")
+    let mut out = String::new();
+    hidden_start_into(real, &mut out);
+    out
 }
 
 /// CranOS makes this file once. No program can read it.
@@ -438,7 +604,10 @@ pub fn grant_place(path: &str) -> Option<(u64, &str)> {
 }
 
 fn check_name(name: &str) -> Result<(), i16> {
-    let valid = !name.is_empty() && name.len() <= 255 && name != "." && name != ".."
+    let valid = !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
         && !name.bytes().any(|b| b == b'/' || b == 0);
     if valid { Ok(()) } else { Err(STATUS_EINVAL) }
 }

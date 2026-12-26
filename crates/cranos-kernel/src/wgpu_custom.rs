@@ -1050,27 +1050,42 @@ pub fn composite_texture_over(
     }
 
     // CPU shadow reference fallback (headless / QEMU without RTX GPU attached).
-    let src_px = sct
-        .inner
-        .shadow
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if let Ok(mut dst_px) = dct.inner.shadow.lock() {
+    let clip = cranos_runtime::compositor::PixelRect::new(x0 as u32, y0 as u32, vis_w, vis_h);
+    let src_crop =
+        cranos_runtime::compositor::PixelRect::new(0, 0, sct.inner.width, sct.inner.height);
+    let composite = |src_px: &[u8], dst_px: &mut [u8]| {
         cranos_runtime::compositor::composite_layer_rgba(
-            &mut dst_px,
+            dst_px,
             dct.inner.width,
             dct.inner.height,
-            cranos_runtime::compositor::PixelRect::new(x0 as u32, y0 as u32, vis_w, vis_h),
-            &src_px,
+            clip,
+            src_px,
             sct.inner.width,
             sct.inner.height,
-            cranos_runtime::compositor::PixelRect::new(0, 0, sct.inner.width, sct.inner.height),
+            src_crop,
             dst_x,
             dst_y,
             255,
             transparent,
         );
+    };
+    if Arc::ptr_eq(&sct.inner, &dct.inner) {
+        let src_px = sct
+            .inner
+            .shadow
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(mut dst_px) = dct.inner.shadow.lock() {
+            composite(&src_px, &mut dst_px);
+        }
+    } else if (Arc::as_ptr(&sct.inner) as usize) < (Arc::as_ptr(&dct.inner) as usize) {
+        if let (Ok(src_px), Ok(mut dst_px)) = (sct.inner.shadow.lock(), dct.inner.shadow.lock()) {
+            composite(&src_px, &mut dst_px);
+        }
+    } else if let (Ok(mut dst_px), Ok(src_px)) = (dct.inner.shadow.lock(), sct.inner.shadow.lock())
+    {
+        composite(&src_px, &mut dst_px);
     }
     Ok(())
 }
@@ -2366,30 +2381,55 @@ impl QueueInterface for CranosQueue {
         let src_bpr = layout.bytes_per_row.map_or(copy_w, |v| v as usize);
         let base = layout.offset as usize;
         let span_len = rows * pitch;
-        let mut span = vec![0u8; span_len];
-        if let Ok(mut sh) = t.inner.shadow.lock() {
-            let start_row = oy * pitch;
-            if start_row + span_len <= sh.len() {
-                span.copy_from_slice(&sh[start_row..start_row + span_len]);
-            }
+        let start_row = oy * pitch;
+        let dst_x = ox * bpp;
+        let mut uploaded_from_shadow = false;
+        if let Ok(mut sh) = t.inner.shadow.lock()
+            && start_row + span_len <= sh.len()
+        {
+            let span = &mut sh[start_row..start_row + span_len];
             for y in 0..rows {
                 let so = base + y * src_bpr;
-                let dst_x = ox * bpp;
-                let n = copy_w.min(data.len().saturating_sub(so)).min(pitch.saturating_sub(dst_x));
+                let n = copy_w
+                    .min(data.len().saturating_sub(so))
+                    .min(pitch.saturating_sub(dst_x));
                 if n > 0 {
-                    span[y * pitch + dst_x..y * pitch + dst_x + n].copy_from_slice(&data[so..so + n]);
+                    span[y * pitch + dst_x..y * pitch + dst_x + n]
+                        .copy_from_slice(&data[so..so + n]);
                 }
             }
-            if start_row + span_len <= sh.len() {
-                sh[start_row..start_row + span_len].copy_from_slice(&span);
+            t.inner.active_bl.store(false, Ordering::Release);
+            if let Some(v) = t.inner.vram
+                && vram_arbiter::can_submit_ui_gpu()
+            {
+                let voff = start_row as u64;
+                let _ = nvgpu_exec::with_compute(|st| {
+                    st.upload_bytes_to_vram(v.gpu_va + voff, &sh[start_row..start_row + span_len])
+                });
             }
+            uploaded_from_shadow = true;
         }
-        t.inner.active_bl.store(false, Ordering::Release);
-        if let Some(v) = t.inner.vram
-            && vram_arbiter::can_submit_ui_gpu()
-        {
-            let voff = (oy * pitch) as u64;
-            let _ = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(v.gpu_va + voff, &span));
+        if !uploaded_from_shadow {
+            let mut span = vec![0u8; span_len];
+            for y in 0..rows {
+                let so = base + y * src_bpr;
+                let n = copy_w
+                    .min(data.len().saturating_sub(so))
+                    .min(pitch.saturating_sub(dst_x));
+                if n > 0 {
+                    span[y * pitch + dst_x..y * pitch + dst_x + n]
+                        .copy_from_slice(&data[so..so + n]);
+                }
+            }
+            t.inner.active_bl.store(false, Ordering::Release);
+            if let Some(v) = t.inner.vram
+                && vram_arbiter::can_submit_ui_gpu()
+            {
+                let voff = start_row as u64;
+                let _ = nvgpu_exec::with_compute(|st| {
+                    st.upload_bytes_to_vram(v.gpu_va + voff, &span)
+                });
+            }
         }
     }
     fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> Option<u64> {
@@ -2418,17 +2458,31 @@ impl QueueInterface for CranosQueue {
                             }
                         }
                         // Mirror into shadow RAM so CPU readback works even when yielded or in QEMU.
-                        let bytes = src.shadow.lock().ok().map(|s| {
-                            let a = (src_off as usize).min(s.len());
-                            let b = (a + len).min(s.len());
-                            s[a..b].to_vec()
-                        });
-                        if let Some(bytes) = bytes
-                            && let Ok(mut d) = dst.shadow.lock()
-                        {
-                            let a = (dst_off as usize).min(d.len());
-                            let b = (a + bytes.len()).min(d.len());
-                            d[a..b].copy_from_slice(&bytes[..b - a]);
+                        if Arc::ptr_eq(&src, &dst) {
+                            if let Ok(mut buf) = src.shadow.lock() {
+                                let sa = (src_off as usize).min(buf.len());
+                                let da = (dst_off as usize).min(buf.len());
+                                let copy_len = len
+                                    .min(buf.len().saturating_sub(sa))
+                                    .min(buf.len().saturating_sub(da));
+                                buf.copy_within(sa..sa + copy_len, da);
+                            }
+                        } else if (Arc::as_ptr(&src) as usize) < (Arc::as_ptr(&dst) as usize) {
+                            if let (Ok(s), Ok(mut d)) = (src.shadow.lock(), dst.shadow.lock()) {
+                                let sa = (src_off as usize).min(s.len());
+                                let da = (dst_off as usize).min(d.len());
+                                let copy_len = len
+                                    .min(s.len().saturating_sub(sa))
+                                    .min(d.len().saturating_sub(da));
+                                d[da..da + copy_len].copy_from_slice(&s[sa..sa + copy_len]);
+                            }
+                        } else if let (Ok(mut d), Ok(s)) = (dst.shadow.lock(), src.shadow.lock()) {
+                            let sa = (src_off as usize).min(s.len());
+                            let da = (dst_off as usize).min(d.len());
+                            let copy_len = len
+                                .min(s.len().saturating_sub(sa))
+                                .min(d.len().saturating_sub(da));
+                            d[da..da + copy_len].copy_from_slice(&s[sa..sa + copy_len]);
                         }
                         if !used_dma {
                             GLOBAL_STATS.cpu_copies.fetch_add(1, Ordering::Relaxed);

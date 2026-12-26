@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Resolution-sized non-overlapping GPU VRAM layout and free-list persistent UI surface pool.
 //!
 //! Computes one single non-overlapping physical VRAM map from live scanout geometry BEFORE
@@ -15,6 +16,7 @@
 //! and allocations are retired only after both the last GPU submission fence completes and
 //! every capture reader pin on that slot is released.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -944,26 +946,31 @@ pub struct PartClass {
     pub part_bytes: usize,
 }
 
-/// Divides `budget` bytes between the classes and returns the number of parts for each one. A class gets the
-/// share that it has in the memory for all parts. The first classes get the rest.
-pub fn divide_parts(budget: u64, classes: &[PartClass]) -> Vec<usize> {
+/// Zero-allocation variant of [`divide_parts`] that writes per-class counts into `out`.
+pub fn divide_parts_into(budget: u64, classes: &[PartClass], out: &mut Vec<usize>) {
+    out.clear();
+    out.reserve(classes.len());
     let all = |class: &PartClass| class.parts as u128 * class.part_bytes as u128;
     let total = classes.iter().map(all).sum::<u128>().max(1);
     let mut rest = budget;
-    let mut counts: Vec<usize> = classes
-        .iter()
-        .map(|class| {
-            let share = u128::from(budget) * all(class) / total;
-            let count = (share / class.part_bytes.max(1) as u128).min(class.parts as u128) as usize;
-            rest -= count as u64 * class.part_bytes as u64;
-            count
-        })
-        .collect();
-    for (count, class) in counts.iter_mut().zip(classes) {
+    for class in classes {
+        let share = u128::from(budget) * all(class) / total;
+        let count = (share / class.part_bytes.max(1) as u128).min(class.parts as u128) as usize;
+        rest -= count as u64 * class.part_bytes as u64;
+        out.push(count);
+    }
+    for (count, class) in out.iter_mut().zip(classes) {
         let more = (rest / class.part_bytes.max(1) as u64).min((class.parts - *count) as u64);
         *count += more as usize;
         rest -= more * class.part_bytes as u64;
     }
+}
+
+/// Divides `budget` bytes between the classes and returns the number of parts for each one. A class gets the
+/// share that it has in the memory for all parts. The first classes get the rest.
+pub fn divide_parts(budget: u64, classes: &[PartClass]) -> Vec<usize> {
+    let mut counts = Vec::with_capacity(classes.len());
+    divide_parts_into(budget, classes, &mut counts);
     counts
 }
 
@@ -1179,9 +1186,15 @@ struct FreeSpan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RetiredSpan {
-    alloc: VramAllocation,
+    start: u64,
+    size: u64,
     retire_after_gpu_fence: u64,
     pinned_slot: Option<usize>,
+}
+
+#[inline]
+fn live_hash_slot(id: u64, mask: usize) -> usize {
+    ((id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 32) as usize & mask
 }
 
 /// Coalescing free-list VRAM allocator for persistent UI swapchain targets and window textures.
@@ -1196,8 +1209,14 @@ pub struct UiVramPool {
     base: u64,
     capacity: u64,
     next_id: u64,
+    free_bytes: u64,
+    live_bytes: u64,
+    pending_retire_bytes: u64,
+    min_retire_fence: u64,
     free: Vec<FreeSpan>,
-    live: Vec<VramAllocation>,
+    live_ids: Vec<u64>,
+    live_spans: Vec<FreeSpan>,
+    live_hash: Vec<u32>,
     retired: Vec<RetiredSpan>,
 }
 
@@ -1215,10 +1234,112 @@ impl UiVramPool {
             base,
             capacity,
             next_id: 1,
+            free_bytes: capacity,
+            live_bytes: 0,
+            pending_retire_bytes: 0,
+            min_retire_fence: u64::MAX,
             free,
-            live: Vec::new(),
+            live_ids: Vec::new(),
+            live_spans: Vec::new(),
+            live_hash: Vec::new(),
             retired: Vec::new(),
         }
+    }
+
+    /// Pre-allocates internal tracking vectors so steady-state alloc/retire/reclaim traffic
+    /// performs zero heap allocations.
+    pub fn reserve_capacity(&mut self, max_live: usize, max_retired: usize, max_free_spans: usize) {
+        self.live_ids
+            .reserve(max_live.saturating_sub(self.live_ids.len()));
+        self.live_spans
+            .reserve(max_live.saturating_sub(self.live_spans.len()));
+        let want_hash = (max_live.max(16).saturating_mul(2)).next_power_of_two();
+        if want_hash > self.live_hash.len() {
+            self.rebuild_live_hash(want_hash);
+        }
+        self.retired
+            .reserve(max_retired.saturating_sub(self.retired.len()));
+        self.free
+            .reserve(max_free_spans.saturating_sub(self.free.len()));
+    }
+
+    fn rebuild_live_hash(&mut self, table_len: usize) {
+        self.live_hash.clear();
+        self.live_hash.resize(table_len, 0);
+        let mask = table_len - 1;
+        for (pos, &id) in self.live_ids.iter().enumerate() {
+            let mut slot = live_hash_slot(id, mask);
+            while self.live_hash[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.live_hash[slot] = (pos + 1) as u32;
+        }
+    }
+
+    fn push_live(&mut self, id: u64, span: FreeSpan) {
+        let pos = self.live_ids.len();
+        self.live_ids.push(id);
+        self.live_spans.push(span);
+        if self.live_ids.len().saturating_mul(2) >= self.live_hash.len() {
+            let new_len = (self.live_ids.len().max(16).saturating_mul(2)).next_power_of_two();
+            self.rebuild_live_hash(new_len);
+        } else {
+            let mask = self.live_hash.len() - 1;
+            let mut slot = live_hash_slot(id, mask);
+            while self.live_hash[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.live_hash[slot] = (pos + 1) as u32;
+        }
+    }
+
+    fn remove_live(&mut self, alloc_id: u64) -> Option<FreeSpan> {
+        if self.live_hash.is_empty() {
+            return None;
+        }
+        let mask = self.live_hash.len() - 1;
+        let mut slot = live_hash_slot(alloc_id, mask);
+        let pos = loop {
+            let entry = self.live_hash[slot];
+            if entry == 0 {
+                return None;
+            }
+            let idx = (entry - 1) as usize;
+            if self.live_ids[idx] == alloc_id {
+                break idx;
+            }
+            slot = (slot + 1) & mask;
+        };
+
+        // Backward-shift delete (tombstone-free) before mutating `live_ids`.
+        let mut hole = slot;
+        let mut cur = (slot + 1) & mask;
+        loop {
+            let entry = self.live_hash[cur];
+            if entry == 0 {
+                self.live_hash[hole] = 0;
+                break;
+            }
+            let ideal = live_hash_slot(self.live_ids[(entry - 1) as usize], mask);
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                self.live_hash[hole] = entry;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        self.live_ids.swap_remove(pos);
+        let span = self.live_spans.swap_remove(pos);
+        if pos < self.live_ids.len() {
+            let moved_id = self.live_ids[pos];
+            let old_entry = (self.live_ids.len() + 1) as u32;
+            let mut s = live_hash_slot(moved_id, mask);
+            while self.live_hash[s] != old_entry {
+                s = (s + 1) & mask;
+            }
+            self.live_hash[s] = (pos + 1) as u32;
+        }
+        Some(span)
     }
 
     pub const fn generation(&self) -> u64 {
@@ -1242,17 +1363,29 @@ impl UiVramPool {
         backing_gen: u64,
     ) -> Result<VramAllocation, VramAllocError> {
         let align = align.max(VRAM_PAGE_ALIGN);
-        if size == 0 || (align & (align - 1)) != 0 {
+        if size == 0 || !align.is_power_of_two() {
             return Err(VramAllocError::InvalidRequest);
         }
         let need = align_up_checked(size, VRAM_PAGE_ALIGN).ok_or(VramAllocError::InvalidRequest)?;
+        if need > self.free_bytes {
+            return Err(VramAllocError::OutOfSpace);
+        }
+        let mask = align - 1;
 
         // First-fit scan over address-sorted coalesced free spans.
         for idx in 0..self.free.len() {
             let span = self.free[idx];
-            let span_end = span.start.saturating_add(span.size);
-            let Some(aligned_start) = align_up_checked(span.start, align) else {
+            if span.size < need {
                 continue;
+            }
+            let span_end = span.start.saturating_add(span.size);
+            let aligned_start = if (span.start & mask) == 0 {
+                span.start
+            } else {
+                let Some(bumped) = span.start.checked_add(mask) else {
+                    continue;
+                };
+                bumped & !mask
             };
             let Some(alloc_end) = aligned_start.checked_add(need) else {
                 continue;
@@ -1260,26 +1393,29 @@ impl UiVramPool {
             if alloc_end <= span_end {
                 let prefix = aligned_start - span.start;
                 let suffix = span_end - alloc_end;
-                self.free.remove(idx);
-                let mut insert_at = idx;
-                if prefix > 0 {
-                    self.free.insert(
-                        insert_at,
-                        FreeSpan {
-                            start: span.start,
-                            size: prefix,
-                        },
-                    );
-                    insert_at += 1;
-                }
-                if suffix > 0 {
-                    self.free.insert(
-                        insert_at,
-                        FreeSpan {
+                match (prefix > 0, suffix > 0) {
+                    (false, false) => {
+                        self.free.remove(idx);
+                    }
+                    (false, true) => {
+                        self.free[idx] = FreeSpan {
                             start: alloc_end,
                             size: suffix,
-                        },
-                    );
+                        };
+                    }
+                    (true, false) => {
+                        self.free[idx].size = prefix;
+                    }
+                    (true, true) => {
+                        self.free[idx].size = prefix;
+                        self.free.insert(
+                            idx + 1,
+                            FreeSpan {
+                                start: alloc_end,
+                                size: suffix,
+                            },
+                        );
+                    }
                 }
                 let alloc = VramAllocation {
                     id: self.next_id,
@@ -1289,11 +1425,43 @@ impl UiVramPool {
                     backing_gen,
                 };
                 self.next_id = self.next_id.wrapping_add(1).max(1);
-                self.live.push(alloc);
+                self.push_live(
+                    alloc.id,
+                    FreeSpan {
+                        start: aligned_start,
+                        size: need,
+                    },
+                );
+                self.free_bytes -= need;
+                self.live_bytes += need;
                 return Ok(alloc);
             }
         }
         Err(VramAllocError::OutOfSpace)
+    }
+
+    /// Zero-allocation variant of [`Self::alloc_bundle`] that reuses `out`.
+    /// On failure, every earlier slice acquired in this call is rolled back and `out` is cleared.
+    pub fn alloc_bundle_into(
+        &mut self,
+        requests: &[(u64, u64)],
+        backing_gen: u64,
+        out: &mut Vec<VramAllocation>,
+    ) -> Result<(), VramAllocError> {
+        out.clear();
+        out.reserve(requests.len());
+        for &(size, align) in requests {
+            match self.alloc(size, align, backing_gen) {
+                Ok(a) => out.push(a),
+                Err(e) => {
+                    while let Some(rollback) = out.pop() {
+                        self.free_immediate_lifo(rollback.id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Atomically allocates a full multi-slice bundle (e.g. a new display mode's swapchain or
@@ -1305,17 +1473,7 @@ impl UiVramPool {
         backing_gen: u64,
     ) -> Result<Vec<VramAllocation>, VramAllocError> {
         let mut acquired = Vec::with_capacity(requests.len());
-        for &(size, align) in requests {
-            match self.alloc(size, align, backing_gen) {
-                Ok(a) => acquired.push(a),
-                Err(e) => {
-                    for rollback in acquired.drain(..) {
-                        self.free_immediate(rollback.id);
-                    }
-                    return Err(e);
-                }
-            }
-        }
+        self.alloc_bundle_into(requests, backing_gen, &mut acquired)?;
         Ok(acquired)
     }
 
@@ -1328,12 +1486,17 @@ impl UiVramPool {
         retire_after_gpu_fence: u64,
         pinned_slot: Option<usize>,
     ) -> bool {
-        let Some(pos) = self.live.iter().position(|a| a.id == alloc_id) else {
+        let Some(span) = self.remove_live(alloc_id) else {
             return false;
         };
-        let alloc = self.live.swap_remove(pos);
+        self.live_bytes -= span.size;
+        self.pending_retire_bytes += span.size;
+        if retire_after_gpu_fence < self.min_retire_fence {
+            self.min_retire_fence = retire_after_gpu_fence;
+        }
         self.retired.push(RetiredSpan {
-            alloc,
+            start: span.start,
+            size: span.size,
             retire_after_gpu_fence,
             pinned_slot,
         });
@@ -1358,11 +1521,11 @@ impl UiVramPool {
     /// mapping failure) WITHOUT touching or reclaiming any unrelated retired spans waiting on
     /// in-flight GPU fences or capture pins.
     pub fn cancel_unsubmitted(&mut self, alloc_id: u64) -> bool {
-        let Some(pos) = self.live.iter().position(|a| a.id == alloc_id) else {
+        let Some(span) = self.remove_live(alloc_id) else {
             return false;
         };
-        let alloc = self.live.swap_remove(pos);
-        self.return_span(alloc.phys_offset, alloc.size);
+        self.live_bytes -= span.size;
+        self.return_span(span.start, span.size);
         true
     }
 
@@ -1383,7 +1546,11 @@ impl UiVramPool {
     /// Fail-closed: if `pinned_slot` is out of bounds for `slot_capture_pins`, the span
     /// remains retired rather than treating a missing slot entry as unpinned.
     pub fn reclaim(&mut self, gpu_completed_fence: u64, slot_capture_pins: &[u32]) -> usize {
+        if self.retired.is_empty() || gpu_completed_fence < self.min_retire_fence {
+            return 0;
+        }
         let mut reclaimed = 0usize;
+        let mut next_min_fence = u64::MAX;
         let mut i = 0;
         while i < self.retired.len() {
             let r = self.retired[i];
@@ -1394,73 +1561,630 @@ impl UiVramPool {
             };
             if fence_done && unpinned {
                 let removed = self.retired.swap_remove(i);
-                self.return_span(removed.alloc.phys_offset, removed.alloc.size);
+                self.pending_retire_bytes -= removed.size;
+                self.return_span(removed.start, removed.size);
                 reclaimed += 1;
             } else {
+                if r.retire_after_gpu_fence < next_min_fence {
+                    next_min_fence = r.retire_after_gpu_fence;
+                }
                 i += 1;
             }
         }
+        self.min_retire_fence = next_min_fence;
         reclaimed
     }
 
     /// Clamps any retired spans waiting on an aborted (never-queued) GPU fence down to
     /// `fallback_fence` so cancelled frames never wedge VRAM reclamation.
     pub fn clamp_aborted_fence(&mut self, aborted_fence: u64, fallback_fence: u64) {
+        let mut next_min = u64::MAX;
         for r in &mut self.retired {
             if r.retire_after_gpu_fence == aborted_fence {
                 r.retire_after_gpu_fence = fallback_fence;
             }
+            if r.retire_after_gpu_fence < next_min {
+                next_min = r.retire_after_gpu_fence;
+            }
         }
+        self.min_retire_fence = next_min;
     }
 
-    fn free_immediate(&mut self, alloc_id: u64) {
-        if let Some(pos) = self.live.iter().position(|a| a.id == alloc_id) {
-            let alloc = self.live.swap_remove(pos);
-            self.return_span(alloc.phys_offset, alloc.size);
-        }
+    fn free_immediate_lifo(&mut self, alloc_id: u64) {
+        let _ = self.cancel_unsubmitted(alloc_id);
     }
 
     fn return_span(&mut self, start: u64, size: u64) {
         if size == 0 {
             return;
         }
+        self.free_bytes += size;
         let pos = self.free.partition_point(|s| s.start < start);
-        self.free.insert(pos, FreeSpan { start, size });
-        // Coalesce with next neighbor if contiguous.
-        if pos + 1 < self.free.len()
-            && self.free[pos].start + self.free[pos].size == self.free[pos + 1].start
-        {
-            self.free[pos].size += self.free[pos + 1].size;
-            self.free.remove(pos + 1);
+        let end = start + size;
+        let merge_prev = pos > 0 && self.free[pos - 1].start + self.free[pos - 1].size == start;
+        let merge_next = pos < self.free.len() && end == self.free[pos].start;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_size = self.free[pos].size;
+                self.free[pos - 1].size += size + next_size;
+                self.free.remove(pos);
+            }
+            (true, false) => {
+                self.free[pos - 1].size += size;
+            }
+            (false, true) => {
+                self.free[pos].start = start;
+                self.free[pos].size += size;
+            }
+            (false, false) => {
+                self.free.insert(pos, FreeSpan { start, size });
+            }
         }
-        // Coalesce with previous neighbor if contiguous.
-        if pos > 0 && self.free[pos - 1].start + self.free[pos - 1].size == self.free[pos].start {
-            self.free[pos - 1].size += self.free[pos].size;
-            self.free.remove(pos);
-        }
     }
 
-    pub fn live_bytes(&self) -> u64 {
-        self.live.iter().map(|a| a.size).sum()
+    #[inline]
+    pub const fn live_bytes(&self) -> u64 {
+        self.live_bytes
     }
 
-    pub fn pending_retire_bytes(&self) -> u64 {
-        self.retired.iter().map(|r| r.alloc.size).sum()
+    #[inline]
+    pub const fn pending_retire_bytes(&self) -> u64 {
+        self.pending_retire_bytes
     }
 
-    pub fn free_bytes(&self) -> u64 {
-        self.free.iter().map(|s| s.size).sum()
+    #[inline]
+    pub const fn free_bytes(&self) -> u64 {
+        self.free_bytes
     }
 
+    #[inline]
     pub fn live_count(&self) -> usize {
-        self.live.len()
+        self.live_ids.len()
     }
 
+    #[inline]
     pub fn pending_retire_count(&self) -> usize {
         self.retired.len()
     }
 
+    #[inline]
     pub fn free_fragment_count(&self) -> usize {
         self.free.len()
+    }
+}
+
+/// Compacts a strided `stride_px * height` pixel buffer in place into contiguous `width * height`
+/// pixels with zero heap allocations. Uses non-overlapping `memcpy` (`split_at_mut`) on all rows
+/// where destination and source do not overlap. Returns `Some(width * height)` on success or
+/// `None` when `width > stride_px`, dimensions overflow, or `buf.len() < stride_px * height`.
+#[inline]
+pub fn compact_strided_pixels_in_place(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> Option<usize> {
+    if width > stride_px {
+        return None;
+    }
+    let strided_len = stride_px.checked_mul(height)?;
+    if buf.len() < strided_len {
+        return None;
+    }
+    let packed_len = width.checked_mul(height)?;
+    if stride_px == width || height <= 1 || width == 0 {
+        return Some(packed_len);
+    }
+    for row in 1..height {
+        let src_start = row * stride_px;
+        let dst_start = row * width;
+        if dst_start + width <= src_start {
+            let (dst_half, src_half) = buf.split_at_mut(src_start);
+            dst_half[dst_start..dst_start + width].copy_from_slice(&src_half[..width]);
+        } else {
+            buf.copy_within(src_start..src_start + width, dst_start);
+        }
+    }
+    Some(packed_len)
+}
+
+/// Copies a strided `stride_px * height` pixel buffer directly into a packed `width * height`
+/// destination slice in a single non-overlapping pass with zero heap allocations.
+/// Returns `Some(width * height)` on success or `None` when geometry is invalid or slices are short.
+#[inline]
+pub fn copy_strided_pixels_into(
+    dst: &mut [u32],
+    src: &[u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> Option<usize> {
+    if width > stride_px {
+        return None;
+    }
+    let strided_len = stride_px.checked_mul(height)?;
+    let packed_len = width.checked_mul(height)?;
+    if src.len() < strided_len || dst.len() < packed_len {
+        return None;
+    }
+    if packed_len == 0 {
+        return Some(0);
+    }
+    if stride_px == width {
+        dst[..packed_len].copy_from_slice(&src[..packed_len]);
+        return Some(packed_len);
+    }
+    for (dst_row, src_row) in dst[..packed_len]
+        .chunks_exact_mut(width)
+        .zip(src[..strided_len].chunks_exact(stride_px))
+    {
+        dst_row.copy_from_slice(&src_row[..width]);
+    }
+    Some(packed_len)
+}
+
+/// Packs a `0x00RR_GGBB` glass tint color into framebuffer native channel order (`BGRX` or `RGBX`).
+#[inline]
+pub const fn pack_rgb_tint(tint_rgb: u32, is_bgrx: bool) -> u32 {
+    let r = (tint_rgb >> 16) & 0xFF;
+    let g = (tint_rgb >> 8) & 0xFF;
+    let b = tint_rgb & 0xFF;
+    if is_bgrx {
+        b | (g << 8) | (r << 16)
+    } else {
+        r | (g << 8) | (b << 16)
+    }
+}
+
+/// Tail QMD mutation required before launching one dense GPU LLM forward token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseTailPatchKind {
+    /// Tail already chains into `output_norm -> lm_head -> argmax`; only write 4-byte `release0` payload.
+    PatchArgmaxSemOnly,
+    /// Re-arm `last_layer_down -> output_norm`, clear `down.release0`, and write `argmax` 4-byte payload.
+    WireLogitsAndArgmaxSem,
+    /// Clear `last_layer_down.dependent`, arm `down.release0(sem_va, target)` for prefill mode.
+    WireNoLogitsDownSem,
+    /// Tail already terminates at `last_layer_down`; only write 4-byte `down.release0` payload.
+    PatchDownSemOnly,
+}
+
+/// Pure layout descriptor for incremental dense GPU QMD patching (`nvgpu_llm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseQmdPatchArgs<'a> {
+    /// Base GPU virtual address of the QMD pipeline resident in VRAM.
+    pub graph_vram_va: u64,
+    /// Base GPU virtual address of the CPU-writable coherent sysmem QMD shadow.
+    pub graph_sys_va: u64,
+    /// Byte offset of the `tok` parameter word in the embedding QMD cbuf0.
+    pub tok_patch_off: usize,
+    /// Per-layer byte offsets of the `pos` parameter word in RoPE QMDs.
+    pub rope_pos_offs: &'a [usize],
+    /// Per-layer byte offsets of the `seq_len` parameter word in GQA attention QMDs.
+    pub attn_seq_offs: &'a [usize],
+    /// Byte offset of the final transformer layer's `ffn_down` QMD slot.
+    pub down_off: usize,
+    /// Byte offset of the `argmax` QMD slot.
+    pub argmax_off: usize,
+    /// Byte offset of `RELEASE0_PAYLOAD` within a 256-byte `QMDV02_03`.
+    pub rel0_payload_off: usize,
+}
+
+/// Result of planning minimal dense GPU QMD DMA patches for one forward token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseTailPatchPlan {
+    /// Tail QMD mutation that must be applied to the sysmem QMD shadow before DMA.
+    pub kind: DenseTailPatchKind,
+    /// Next value of `tail_with_logits` to commit only after patch + DMA succeed.
+    pub next_tail_with_logits: bool,
+    /// Next value of `down_release_armed` to commit only after patch + DMA succeed.
+    pub next_down_release_armed: bool,
+}
+
+/// Populates `patch_copies` with the exact minimal `(dst_vram_va, src_sys_va, byte_len)` DMA spans
+/// for one dense GPU LLM token and returns the fail-closed next tail state to commit after DMA.
+pub fn plan_dense_qmd_patches(
+    args: &DenseQmdPatchArgs<'_>,
+    compute_logits: bool,
+    tail_with_logits: bool,
+    down_release_armed: bool,
+    patch_copies: &mut Vec<(u64, u64, usize)>,
+) -> DenseTailPatchPlan {
+    patch_copies.clear();
+    let gv = args.graph_vram_va;
+    let sv = args.graph_sys_va;
+    let mut push_span = |off: usize, len: usize| {
+        let o = off as u64;
+        patch_copies.push((gv + o, sv + o, len));
+    };
+
+    push_span(args.tok_patch_off, 4);
+    for &off in args.rope_pos_offs {
+        push_span(off, 4);
+    }
+    for &off in args.attn_seq_offs {
+        push_span(off, 4);
+    }
+
+    if compute_logits {
+        let (kind, next_tail, next_down) = if !tail_with_logits {
+            push_span(args.down_off, 256);
+            (DenseTailPatchKind::WireLogitsAndArgmaxSem, true, false)
+        } else {
+            (
+                DenseTailPatchKind::PatchArgmaxSemOnly,
+                tail_with_logits,
+                down_release_armed,
+            )
+        };
+        push_span(args.argmax_off + args.rel0_payload_off, 4);
+        DenseTailPatchPlan {
+            kind,
+            next_tail_with_logits: next_tail,
+            next_down_release_armed: next_down,
+        }
+    } else if tail_with_logits || !down_release_armed {
+        push_span(args.down_off, 256);
+        DenseTailPatchPlan {
+            kind: DenseTailPatchKind::WireNoLogitsDownSem,
+            next_tail_with_logits: false,
+            next_down_release_armed: true,
+        }
+    } else {
+        push_span(args.down_off + args.rel0_payload_off, 4);
+        DenseTailPatchPlan {
+            kind: DenseTailPatchKind::PatchDownSemOnly,
+            next_tail_with_logits: false,
+            next_down_release_armed: true,
+        }
+    }
+}
+
+/// Number of 32-bit pushbuffer words for one `TURING_DMA_COPY_A (0xC5B5)` linear DMA transfer.
+pub const C5B5_COPY_WORDS: usize = 9;
+/// Number of 32-bit pushbuffer words for one `TURING_DMA_COPY_A (0xC5B5)` semaphore release.
+pub const C5B5_SEM_WORDS: usize = 6;
+/// Maximum byte length of one linear `TURING_DMA_COPY_A (0xC5B5)` copy command (1 GiB).
+pub const C5B5_MAX_COPY_CHUNK: usize = 1 << 30;
+/// GSP r570 command/message queue page size in bytes.
+pub const GSP_PAGE_BYTES: usize = 4096;
+/// GSP r570 message envelope header size in bytes (`0x30`).
+pub const GSP_MSG_HDR_BYTES: usize = 0x30;
+/// GSP r570 `rpc_message_header_v03_00` size in bytes (`0x20`).
+pub const GSP_RPC_HDR_BYTES: usize = 0x20;
+/// Maximum page count of a single GSP r570 command queue record.
+pub const GSP_MSG_MAX_PAGES_LIMIT: usize = 16;
+
+const C5B5_HDR_OFFSET_IN_4: u32 = (2u32 << 28) | (4u32 << 16) | (4u32 << 13) | (0x0400 >> 2);
+const C5B5_HDR_LINE_LEN_1: u32 = (2u32 << 28) | (1u32 << 16) | (4u32 << 13) | (0x0418 >> 2);
+const C5B5_HDR_LAUNCH_1: u32 = (2u32 << 28) | (1u32 << 16) | (4u32 << 13) | (0x0300 >> 2);
+const C5B5_HDR_SEM_A_3: u32 = (2u32 << 28) | (3u32 << 16) | (4u32 << 13) | (0x0240 >> 2);
+const C5B5_LAUNCH_PITCH_LINEAR: u32 = 2 | (1 << 2) | (1 << 7) | (1 << 8);
+const C5B5_LAUNCH_SEM_RELEASE: u32 = (1 << 2) | (1 << 3);
+
+/// Appends one `TURING_DMA_COPY_A (0xC5B5)` linear DMA copy command (9 words) into `pb` at `*len`
+/// with zero heap allocations. Returns `false` if `pb` lacks space for 9 words.
+#[inline]
+pub fn push_c5b5_copy_cmd(
+    pb: &mut [u32],
+    len: &mut usize,
+    dst_va: u64,
+    src_va: u64,
+    bytes: u32,
+) -> bool {
+    let end = match len.checked_add(C5B5_COPY_WORDS) {
+        Some(e) if e <= pb.len() => e,
+        _ => return false,
+    };
+    let s = &mut pb[*len..end];
+    s[0] = C5B5_HDR_OFFSET_IN_4;
+    s[1] = (src_va >> 32) as u32;
+    s[2] = src_va as u32;
+    s[3] = (dst_va >> 32) as u32;
+    s[4] = dst_va as u32;
+    s[5] = C5B5_HDR_LINE_LEN_1;
+    s[6] = bytes;
+    s[7] = C5B5_HDR_LAUNCH_1;
+    s[8] = C5B5_LAUNCH_PITCH_LINEAR;
+    *len = end;
+    true
+}
+
+/// Appends one `TURING_DMA_COPY_A (0xC5B5)` semaphore release command (6 words) into `pb` at
+/// `*len` with zero heap allocations. Returns `false` if `pb` lacks space for 6 words.
+#[inline]
+pub fn push_c5b5_sem_release(pb: &mut [u32], len: &mut usize, sem_va: u64, target: u32) -> bool {
+    let end = match len.checked_add(C5B5_SEM_WORDS) {
+        Some(e) if e <= pb.len() => e,
+        _ => return false,
+    };
+    let s = &mut pb[*len..end];
+    s[0] = C5B5_HDR_SEM_A_3;
+    s[1] = (sem_va >> 32) as u32;
+    s[2] = sem_va as u32;
+    s[3] = target;
+    s[4] = C5B5_HDR_LAUNCH_1;
+    s[5] = C5B5_LAUNCH_SEM_RELEASE;
+    *len = end;
+    true
+}
+
+/// Encodes a contiguous run of `count` Turing `NV_MMU_VER2_PTE` entries into `out` with zero heap
+/// allocations. `base_pte` is the encoded first entry (bit 0 set), `page_step` is the 4 KiB-aligned
+/// physical stride (`0x1000` for 4 KiB pages or `2 MiB` for huge pages), and `entry_stride` is `8`
+/// (4 KiB SPT) or `16` (2 MiB PD0 with zeroed upper 8 bytes). Returns `Some(count * entry_stride)`
+/// on success or `None` on invalid stride/alignment/buffer/PA-limit overflow.
+pub fn encode_turing_pte_run(
+    out: &mut [u8],
+    base_pte: u64,
+    count: usize,
+    page_step: u64,
+    entry_stride: usize,
+) -> Option<usize> {
+    if (entry_stride != 8 && entry_stride != 16)
+        || (page_step & (VRAM_PAGE_ALIGN - 1)) != 0
+        || (base_pte & 1) == 0
+    {
+        return None;
+    }
+    let byte_len = count.checked_mul(entry_stride)?;
+    if out.len() < byte_len {
+        return None;
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    // Physical address bits live at [42:8] for Turing's 47-bit PA space (`pa >> 4 < 1 << 43`).
+    const PA_FIELD_MASK: u64 = 0x00FF_FFFF_FFFF_FF00;
+    const TURING_PA_SHIFTED_LIMIT: u64 = 1u64 << 43;
+    let base_pa_shifted = base_pte & PA_FIELD_MASK;
+    let step_shifted = page_step >> 4;
+    let last_delta = ((count - 1) as u64).checked_mul(step_shifted)?;
+    let end_pa_shifted = base_pa_shifted.checked_add(last_delta)?;
+    if end_pa_shifted >= TURING_PA_SHIFTED_LIMIT {
+        return None;
+    }
+
+    let mut cur_pte = base_pte;
+    if entry_stride == 16 {
+        let (slots, _) = out[..byte_len].as_chunks_mut::<16>();
+        for slot in slots {
+            let le = cur_pte.to_le_bytes();
+            slot[..8].copy_from_slice(&le);
+            slot[8..16].fill(0);
+            cur_pte += step_shifted;
+        }
+    } else {
+        let (slots, _) = out[..byte_len].as_chunks_mut::<8>();
+        for slot in slots {
+            *slot = cur_pte.to_le_bytes();
+            cur_pte += step_shifted;
+        }
+    }
+    Some(byte_len)
+}
+
+/// Computes the folded 32-bit XOR checksum used by NVIDIA GSP r570 command/message queue records.
+#[inline]
+pub fn gsp_rpc_checksum(buf: &[u8]) -> u32 {
+    let mut acc = 0u64;
+    let (chunks, _) = buf.as_chunks::<8>();
+    for &chunk in chunks {
+        acc ^= u64::from_le_bytes(chunk);
+    }
+    ((acc >> 32) as u32) ^ (acc as u32)
+}
+
+/// Encodes one 4 KiB-aligned NVIDIA GSP r570 command queue RPC record (`prefix || body`) into `out`,
+/// reusing its backing capacity across calls (zero steady-state heap allocations). Returns
+/// `Some(total_len)` on success or `None` if the combined payload exceeds [`GSP_MSG_MAX_PAGES_LIMIT`].
+pub fn encode_gsp_rpc_record(
+    out: &mut Vec<u8>,
+    seq: u32,
+    func: u32,
+    prefix: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    const NV_VGPU_MSG_SIGNATURE_VALID: u32 = 0x4350_5256;
+    const NV_VGPU_MSG_RESULT_RPC_PENDING: u32 = 0xFFFF_FFFF;
+
+    let payload_len = prefix.len().checked_add(body.len())?;
+    let rpc_len = GSP_RPC_HDR_BYTES.checked_add(payload_len)?;
+    let raw_len = GSP_MSG_HDR_BYTES.checked_add(rpc_len)?;
+    let total_len = raw_len.checked_add(GSP_PAGE_BYTES - 1)? & !(GSP_PAGE_BYTES - 1);
+    let elem_count = total_len / GSP_PAGE_BYTES;
+    if elem_count == 0 || elem_count > GSP_MSG_MAX_PAGES_LIMIT {
+        return None;
+    }
+
+    if out.len() < total_len {
+        out.resize(total_len, 0);
+    }
+    let msg = &mut out[..total_len];
+    let hdr_end = GSP_MSG_HDR_BYTES + GSP_RPC_HDR_BYTES;
+    msg[..hdr_end].fill(0);
+    msg[36..40].copy_from_slice(&seq.to_le_bytes());
+    msg[40..44].copy_from_slice(&(elem_count as u32).to_le_bytes());
+    msg[0x30..0x34].copy_from_slice(&(3u32 << 24).to_le_bytes());
+    msg[0x34..0x38].copy_from_slice(&NV_VGPU_MSG_SIGNATURE_VALID.to_le_bytes());
+    msg[0x38..0x3C].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+    msg[0x3C..0x40].copy_from_slice(&func.to_le_bytes());
+    msg[0x40..0x44].copy_from_slice(&NV_VGPU_MSG_RESULT_RPC_PENDING.to_le_bytes());
+    msg[0x44..0x48].copy_from_slice(&NV_VGPU_MSG_RESULT_RPC_PENDING.to_le_bytes());
+
+    let p_end = hdr_end + prefix.len();
+    if !prefix.is_empty() {
+        msg[hdr_end..p_end].copy_from_slice(prefix);
+    }
+    let b_end = p_end + body.len();
+    if !body.is_empty() {
+        msg[p_end..b_end].copy_from_slice(body);
+    }
+    if b_end < total_len {
+        msg[b_end..total_len].fill(0);
+    }
+    let csum = gsp_rpc_checksum(msg);
+    msg[32..36].copy_from_slice(&csum.to_le_bytes());
+    Some(total_len)
+}
+
+/// Decodes streamed UTF-8 token bytes directly into `out`, preserving incomplete trailing multi-byte
+/// sequences in `pending` and replacing invalid sequences with `U+FFFD`. Fast-paths valid UTF-8 when
+/// `pending` is empty without copying through `pending` or allocating an intermediate `String`.
+pub fn push_utf8_stream_into(pending: &mut Vec<u8>, bytes: &[u8], out: &mut String) {
+    if pending.is_empty() {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(valid) = core::str::from_utf8(bytes) {
+            out.push_str(valid);
+            return;
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    return;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(s) = core::str::from_utf8(&rest[..valid_len]) {
+                            out.push_str(s);
+                        }
+                        rest = &rest[valid_len..];
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        rest = &rest[err_len..];
+                    } else {
+                        pending.extend_from_slice(rest);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    pending.extend_from_slice(bytes);
+    let mut pos = 0usize;
+    while pos < pending.len() {
+        match core::str::from_utf8(&pending[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                return;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(s) = core::str::from_utf8(&pending[pos..pos + valid_len]) {
+                        out.push_str(s);
+                    }
+                    pos += valid_len;
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    pos += err_len;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if pos >= pending.len() {
+        pending.clear();
+    } else if pos > 0 {
+        let rem = pending.len() - pos;
+        pending.copy_within(pos.., 0);
+        pending.truncate(rem);
+    }
+}
+
+/// Advances the streamed UTF-8 decoder state for discarded tokens (such as suppressed thinking
+/// streams) with zero allocations and zero output writes.
+pub fn discard_utf8_stream(pending: &mut Vec<u8>, bytes: &[u8]) {
+    if pending.is_empty() {
+        if bytes.is_empty() || core::str::from_utf8(bytes).is_ok() {
+            return;
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(_) => return,
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        rest = &rest[valid_len..];
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        rest = &rest[err_len..];
+                    } else {
+                        pending.extend_from_slice(rest);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    pending.extend_from_slice(bytes);
+    let mut pos = 0usize;
+    while pos < pending.len() {
+        match core::str::from_utf8(&pending[pos..]) {
+            Ok(_) => {
+                pending.clear();
+                return;
+            }
+            Err(e) => {
+                pos += e.valid_up_to();
+                if let Some(err_len) = e.error_len() {
+                    pos += err_len;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if pos >= pending.len() {
+        pending.clear();
+    } else if pos > 0 {
+        let rem = pending.len() - pos;
+        pending.copy_within(pos.., 0);
+        pending.truncate(rem);
+    }
+}
+
+/// Appends `s` with JSON string escaping directly into `out` in contiguous safe-span chunks
+/// (zero temporary `String` allocations; matches CranOS tool JSON escaping byte-for-byte).
+pub fn push_json_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1F => Some(" "),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str(rep);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
 }

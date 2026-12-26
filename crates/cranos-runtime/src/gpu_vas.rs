@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Per-client GPU Virtual Address Space (VAS) isolation, physical VRAM/sysmem confinement,
 //! two-phase TLB invalidation fencing, and Turing 5-level `MMU VER2` PDE/PTE bitfield codecs.
 //!
@@ -13,11 +14,9 @@
 //!   `confirm_tlb_invalidate`) before unmapped VA ranges or physical backing pages can be reused
 //!   by any client, plus atomic client-death reclamation (`destroy_vas`) with zero leaks.
 
-use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write};
 
 /// Turing `MMU VER2` supports 49-bit virtual addresses (`[0 .. 1 << 49)`).
 pub const TURING_VA_BITS: u32 = 49;
@@ -889,21 +888,234 @@ pub struct GpuVasSummary {
     pub clients: Vec<ClientVasSummary>,
 }
 
+const NONE_U32: u32 = u32::MAX;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseState {
     Mapped,
     PendingTlbInvalidate { ticket: TlbInvalidateTicket },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PhysicalLeaseRecord {
+#[derive(Clone, Copy, Debug)]
+struct AvlLinks {
+    left: u32,
+    right: u32,
+    parent: u32,
+    height: u8,
+}
+
+impl AvlLinks {
+    const EMPTY: Self = Self {
+        left: NONE_U32,
+        right: NONE_U32,
+        parent: NONE_U32,
+        height: 1,
+    };
+}
+
+trait AvlNode: Sized {
+    fn links(&self) -> &AvlLinks;
+    fn links_mut(&mut self) -> &mut AvlLinks;
+    fn recompute_aug(nodes: &mut [Self], idx: u32);
+}
+
+#[inline]
+fn avl_height<T: AvlNode>(nodes: &[T], idx: u32) -> i32 {
+    if idx == NONE_U32 {
+        0
+    } else {
+        nodes[idx as usize].links().height as i32
+    }
+}
+
+#[inline]
+fn avl_recompute<T: AvlNode>(nodes: &mut [T], idx: u32) {
+    let left = nodes[idx as usize].links().left;
+    let right = nodes[idx as usize].links().right;
+    let lh = avl_height(nodes, left);
+    let rh = avl_height(nodes, right);
+    nodes[idx as usize].links_mut().height = (1 + lh.max(rh)) as u8;
+    T::recompute_aug(nodes, idx);
+}
+
+#[inline]
+fn avl_replace_child<T: AvlNode>(
+    nodes: &mut [T],
+    root: &mut u32,
+    parent: u32,
+    old_child: u32,
+    new_child: u32,
+) {
+    if parent == NONE_U32 {
+        *root = new_child;
+    } else if nodes[parent as usize].links().left == old_child {
+        nodes[parent as usize].links_mut().left = new_child;
+    } else {
+        nodes[parent as usize].links_mut().right = new_child;
+    }
+}
+
+fn avl_rotate_left<T: AvlNode>(nodes: &mut [T], root: &mut u32, x: u32) -> u32 {
+    let y = nodes[x as usize].links().right;
+    let t2 = nodes[y as usize].links().left;
+    let parent = nodes[x as usize].links().parent;
+
+    nodes[y as usize].links_mut().left = x;
+    nodes[x as usize].links_mut().parent = y;
+    nodes[x as usize].links_mut().right = t2;
+    if t2 != NONE_U32 {
+        nodes[t2 as usize].links_mut().parent = x;
+    }
+    nodes[y as usize].links_mut().parent = parent;
+    avl_replace_child(nodes, root, parent, x, y);
+
+    avl_recompute(nodes, x);
+    avl_recompute(nodes, y);
+    y
+}
+
+fn avl_rotate_right<T: AvlNode>(nodes: &mut [T], root: &mut u32, x: u32) -> u32 {
+    let y = nodes[x as usize].links().left;
+    let t2 = nodes[y as usize].links().right;
+    let parent = nodes[x as usize].links().parent;
+
+    nodes[y as usize].links_mut().right = x;
+    nodes[x as usize].links_mut().parent = y;
+    nodes[x as usize].links_mut().left = t2;
+    if t2 != NONE_U32 {
+        nodes[t2 as usize].links_mut().parent = x;
+    }
+    nodes[y as usize].links_mut().parent = parent;
+    avl_replace_child(nodes, root, parent, x, y);
+
+    avl_recompute(nodes, x);
+    avl_recompute(nodes, y);
+    y
+}
+
+fn avl_rebalance<T: AvlNode>(nodes: &mut [T], root: &mut u32, mut cur: u32) {
+    while cur != NONE_U32 {
+        avl_recompute(nodes, cur);
+        let left = nodes[cur as usize].links().left;
+        let right = nodes[cur as usize].links().right;
+        let bf = avl_height(nodes, left) - avl_height(nodes, right);
+        if bf > 1 {
+            let ll = nodes[left as usize].links().left;
+            let lr = nodes[left as usize].links().right;
+            if avl_height(nodes, ll) < avl_height(nodes, lr) {
+                avl_rotate_left(nodes, root, left);
+            }
+            cur = avl_rotate_right(nodes, root, cur);
+        } else if bf < -1 {
+            let rl = nodes[right as usize].links().left;
+            let rr = nodes[right as usize].links().right;
+            if avl_height(nodes, rl) > avl_height(nodes, rr) {
+                avl_rotate_right(nodes, root, right);
+            }
+            cur = avl_rotate_left(nodes, root, cur);
+        }
+        cur = nodes[cur as usize].links().parent;
+    }
+}
+
+fn avl_detach<T: AvlNode>(nodes: &mut [T], root: &mut u32, target: u32) {
+    let left = nodes[target as usize].links().left;
+    let right = nodes[target as usize].links().right;
+    let parent = nodes[target as usize].links().parent;
+
+    let rebalance_start = if left == NONE_U32 || right == NONE_U32 {
+        let child = if left != NONE_U32 { left } else { right };
+        avl_replace_child(nodes, root, parent, target, child);
+        if child != NONE_U32 {
+            nodes[child as usize].links_mut().parent = parent;
+        }
+        parent
+    } else {
+        let mut succ = right;
+        while nodes[succ as usize].links().left != NONE_U32 {
+            succ = nodes[succ as usize].links().left;
+        }
+        let succ_right = nodes[succ as usize].links().right;
+        let succ_parent = nodes[succ as usize].links().parent;
+        if succ_parent == target {
+            nodes[succ as usize].links_mut().left = left;
+            nodes[left as usize].links_mut().parent = succ;
+            nodes[succ as usize].links_mut().parent = parent;
+            avl_replace_child(nodes, root, parent, target, succ);
+            succ
+        } else {
+            avl_replace_child(nodes, root, succ_parent, succ, succ_right);
+            if succ_right != NONE_U32 {
+                nodes[succ_right as usize].links_mut().parent = succ_parent;
+            }
+            nodes[succ as usize].links_mut().left = left;
+            nodes[left as usize].links_mut().parent = succ;
+            nodes[succ as usize].links_mut().right = right;
+            nodes[right as usize].links_mut().parent = succ;
+            nodes[succ as usize].links_mut().parent = parent;
+            avl_replace_child(nodes, root, parent, target, succ);
+            succ_parent
+        }
+    };
+
+    *nodes[target as usize].links_mut() = AvlLinks::EMPTY;
+    avl_rebalance(nodes, root, rebalance_start);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MappingNode {
+    active: bool,
+    mapping: GpuVaMapping,
+    lease_slot: u32,
+    next_free: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LeaseSlot {
+    avl: AvlLinks,
+    max_end: u64,
+    active: bool,
     span: GpuPhysSpan,
     owner_vas: GpuVasId,
-    owner_client: GpuClientId,
-    gpu_va: u64,
     writable: bool,
     allow_shared_ro: bool,
     state: LeaseState,
+    vas_prev: u32,
+    vas_next: u32,
+    ticket_prev: u32,
+    ticket_next: u32,
+}
+
+impl AvlNode for LeaseSlot {
+    #[inline]
+    fn links(&self) -> &AvlLinks {
+        &self.avl
+    }
+    #[inline]
+    fn links_mut(&mut self) -> &mut AvlLinks {
+        &mut self.avl
+    }
+    #[inline]
+    fn recompute_aug(nodes: &mut [Self], idx: u32) {
+        let mut me = nodes[idx as usize].span.phys_end();
+        let left = nodes[idx as usize].avl.left;
+        let right = nodes[idx as usize].avl.right;
+        if left != NONE_U32 {
+            me = me.max(nodes[left as usize].max_end);
+        }
+        if right != NONE_U32 {
+            me = me.max(nodes[right as usize].max_end);
+        }
+        nodes[idx as usize].max_end = me;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -912,12 +1124,16 @@ enum PendingTlbKind {
     DestroyVas { pdb_from_pool: bool, va_bytes: u64 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingTlbOp {
+#[derive(Clone, Copy, Debug)]
+struct PendingTlbSlot {
+    active: bool,
     ticket: TlbInvalidateTicket,
     vas_id: GpuVasId,
     pdb_phys: u64,
     kind: PendingTlbKind,
+    lease_head: u32,
+    vas_ticket_prev: u32,
+    vas_ticket_next: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -983,8 +1199,12 @@ struct ClientVas {
     label: String,
     pdb_phys: u64,
     pdb_from_pool: bool,
-    mappings: BTreeMap<u64, GpuVaMapping>,
+    sorted_vas: Vec<u64>,
+    sorted_nodes: Vec<u32>,
     quarantined_va: Vec<(TlbInvalidateTicket, u64, u64)>,
+    lease_head: u32,
+    ticket_head: u32,
+    dense_skip_before: u64,
     mapped_va_bytes: u64,
     mapped_phys_bytes: u64,
     validations_ok: u64,
@@ -992,30 +1212,64 @@ struct ClientVas {
 }
 
 impl ClientVas {
-    fn occupied_va_intervals(&self) -> Vec<(u64, u64)> {
-        let mut out = Vec::with_capacity(self.mappings.len() + self.quarantined_va.len());
-        for m in self.mappings.values() {
-            out.push((m.gpu_va, m.gpu_va_end()));
-        }
-        for &(_, start, size) in &self.quarantined_va {
-            out.push((start, start + size));
-        }
-        out.sort_unstable_by_key(|&(s, _)| s);
-        out
+    fn reuse(
+        &mut self,
+        id: GpuVasId,
+        client_id: GpuClientId,
+        label: String,
+        pdb_phys: u64,
+        pdb_from_pool: bool,
+        va_base: u64,
+    ) {
+        self.id = id;
+        self.client_id = client_id;
+        self.label = label;
+        self.pdb_phys = pdb_phys;
+        self.pdb_from_pool = pdb_from_pool;
+        self.sorted_vas.clear();
+        self.sorted_nodes.clear();
+        self.quarantined_va.clear();
+        self.lease_head = NONE_U32;
+        self.ticket_head = NONE_U32;
+        self.dense_skip_before = va_base;
+        self.mapped_va_bytes = 0;
+        self.mapped_phys_bytes = 0;
+        self.validations_ok = 0;
+        self.validations_denied = 0;
     }
 
-    fn va_overlaps_any(&self, start: u64, end: u64) -> bool {
-        if let Some((_, prev)) = self.mappings.range(..=start).next_back()
-            && prev.gpu_va_end() > start
+    #[inline]
+    fn map_floor(&self, gpu_va: u64) -> Option<u32> {
+        let pos = self.sorted_vas.partition_point(|&v| v <= gpu_va);
+        (pos > 0).then(|| self.sorted_nodes[pos - 1])
+    }
+
+    #[inline]
+    fn map_ceil(&self, gpu_va: u64) -> Option<u32> {
+        let pos = self.sorted_vas.partition_point(|&v| v < gpu_va);
+        self.sorted_nodes.get(pos).copied()
+    }
+
+    #[inline]
+    fn map_find_pos(&self, gpu_va: u64) -> Option<usize> {
+        self.sorted_vas.binary_search(&gpu_va).ok()
+    }
+
+    fn va_overlaps_any(&self, map_slots: &[MappingNode], start: u64, end: u64) -> bool {
+        if let Some(prev_idx) = self.map_floor(start)
+            && map_slots[prev_idx as usize].mapping.gpu_va_end() > start
         {
             return true;
         }
-        if let Some((&next_start, _)) = self.mappings.range(start..).next()
-            && next_start < end
+        if let Some(next_idx) = self.map_ceil(start)
+            && map_slots[next_idx as usize].mapping.gpu_va < end
         {
             return true;
         }
-        for &(_, q_start, q_size) in &self.quarantined_va {
+        // `quarantined_va` is sorted ascending by start address.
+        let pos = self.quarantined_va.partition_point(|&(_, qs, _)| qs < end);
+        if pos > 0 {
+            let &(_, q_start, q_size) = &self.quarantined_va[pos - 1];
             if q_start < end && start < q_start + q_size {
                 return true;
             }
@@ -1025,33 +1279,98 @@ impl ClientVas {
 
     fn alloc_va_range(
         &self,
+        map_slots: &[MappingNode],
         va_base: u64,
         va_limit: u64,
         guard_gap: u64,
         size: u64,
         align: u64,
-    ) -> Result<u64, GpuVasError> {
-        let mut intervals = self.occupied_va_intervals();
-        // Reserve the GSP PDE window if it falls inside [va_base .. va_limit).
+    ) -> Result<(u64, u64), GpuVasError> {
+        let start_from = self.dense_skip_before.max(va_base);
+        let mut map_pos = self.sorted_vas.partition_point(|&v| v <= start_from);
+        if map_pos > 0 {
+            let prev_idx = self.sorted_nodes[map_pos - 1];
+            if map_slots[prev_idx as usize]
+                .mapping
+                .gpu_va_end()
+                .saturating_add(guard_gap)
+                > start_from
+            {
+                map_pos -= 1;
+            }
+        }
+        let mut q_idx = self
+            .quarantined_va
+            .partition_point(|&(_, qs, qsz)| qs.saturating_add(qsz).saturating_add(guard_gap) <= start_from);
         let res_start = GPU_VA_RESERVED_PDES;
         let res_end = GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE;
-        if res_start < va_limit && res_end > va_base {
-            intervals.push((res_start, res_end));
-            intervals.sort_unstable_by_key(|&(s, _)| s);
-        }
+        let res_in_window = res_start < va_limit && res_end > va_base;
+        let mut res_pending =
+            res_in_window && res_end.saturating_add(guard_gap) > start_from;
 
-        let mut cand = align_up_checked(va_base, align).ok_or(GpuVasError::AddressOverflow)?;
-        for (occ_start, occ_end) in intervals {
+        let mut cand = align_up_checked(start_from, align).ok_or(GpuVasError::AddressOverflow)?;
+        let mut floor_4k = start_from;
+        let mut no_4k_gap = true;
+
+        loop {
+            let map_start = self
+                .sorted_vas
+                .get(map_pos)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let q_start = self
+                .quarantined_va
+                .get(q_idx)
+                .map_or(u64::MAX, |&(_, qs, _)| qs);
+            let res_cand = if res_pending { res_start } else { u64::MAX };
+
+            let occ_start = map_start.min(q_start).min(res_cand);
+            if occ_start == u64::MAX {
+                break;
+            }
+            let occ_end = if occ_start == map_start {
+                let node_idx = self.sorted_nodes[map_pos];
+                map_pos += 1;
+                map_slots[node_idx as usize].mapping.gpu_va_end()
+            } else if occ_start == q_start {
+                let end = q_start + self.quarantined_va[q_idx].2;
+                q_idx += 1;
+                end
+            } else {
+                res_pending = false;
+                res_end
+            };
+
             let need_end = cand
                 .checked_add(size)
                 .and_then(|e| e.checked_add(guard_gap))
                 .ok_or(GpuVasError::VaSpaceExhausted { vas_id: self.id })?;
             if need_end <= occ_start {
-                return Ok(cand);
+                let had_4k_hole = floor_4k
+                    .checked_add(PAGE_4K)
+                    .and_then(|x| x.checked_add(guard_gap))
+                    .is_some_and(|need| need <= cand);
+                let new_dense = if no_4k_gap && !had_4k_hole {
+                    self.dense_skip_before
+                        .max(cand.saturating_add(size).saturating_add(guard_gap))
+                } else {
+                    self.dense_skip_before
+                };
+                return Ok((cand, new_dense));
+            }
+            if floor_4k
+                .checked_add(PAGE_4K)
+                .and_then(|x| x.checked_add(guard_gap))
+                .is_some_and(|need| need <= occ_start)
+            {
+                no_4k_gap = false;
             }
             let min_after = occ_end
                 .checked_add(guard_gap)
                 .ok_or(GpuVasError::VaSpaceExhausted { vas_id: self.id })?;
+            if floor_4k < min_after {
+                floor_4k = min_after;
+            }
             if cand < min_after {
                 cand = align_up_checked(min_after, align)
                     .ok_or(GpuVasError::VaSpaceExhausted { vas_id: self.id })?;
@@ -1062,10 +1381,46 @@ impl ClientVas {
             .checked_add(size)
             .ok_or(GpuVasError::VaSpaceExhausted { vas_id: self.id })?;
         if cand_end <= va_limit {
-            Ok(cand)
+            let had_4k_hole = floor_4k
+                .checked_add(PAGE_4K)
+                .and_then(|x| x.checked_add(guard_gap))
+                .is_some_and(|need| need <= cand);
+            let new_dense = if no_4k_gap && !had_4k_hole {
+                self.dense_skip_before
+                    .max(cand_end.saturating_add(guard_gap))
+            } else {
+                self.dense_skip_before
+            };
+            Ok((cand, new_dense))
         } else {
             Err(GpuVasError::VaSpaceExhausted { vas_id: self.id })
         }
+    }
+
+    fn prev_interval_end_before(
+        &self,
+        map_slots: &[MappingNode],
+        gpu_va: u64,
+        va_base: u64,
+        va_limit: u64,
+    ) -> u64 {
+        let mut best_end = 0u64;
+        if gpu_va > 0
+            && let Some(prev) = self.map_floor(gpu_va - 1)
+        {
+            best_end = best_end.max(map_slots[prev as usize].mapping.gpu_va_end());
+        }
+        let q_pos = self.quarantined_va.partition_point(|&(_, qs, _)| qs < gpu_va);
+        if q_pos > 0 {
+            let &(_, qs, qsz) = &self.quarantined_va[q_pos - 1];
+            best_end = best_end.max(qs + qsz);
+        }
+        let res_start = GPU_VA_RESERVED_PDES;
+        let res_end = GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE;
+        if res_start < va_limit && res_end > va_base && res_start < gpu_va {
+            best_end = best_end.max(res_end);
+        }
+        best_end
     }
 }
 
@@ -1076,9 +1431,21 @@ pub struct GpuVasManager {
     pdb_pool: Option<PdbPool>,
     next_vas_id: u64,
     next_ticket_id: u64,
-    vases: BTreeMap<GpuVasId, ClientVas>,
-    leases: Vec<PhysicalLeaseRecord>,
-    pending_tlb: BTreeMap<TlbInvalidateTicket, PendingTlbOp>,
+    vas_slots: Vec<ClientVas>,
+    free_vas_slots: Vec<usize>,
+    vas_lookup: Vec<(u64, usize)>,
+    map_slots: Vec<MappingNode>,
+    free_map_head: u32,
+    lease_slots: Vec<LeaseSlot>,
+    free_lease_head: u32,
+    aperture_roots: [u32; 3],
+    active_lease_count: usize,
+    quarantined_lease_count: usize,
+    quarantined_phys_bytes_total: u64,
+    pending_slots: Vec<PendingTlbSlot>,
+    free_pending_head: u32,
+    pending_buckets: Vec<u32>,
+    pending_count: usize,
     total_vases_created: u64,
     total_vases_destroyed: u64,
     total_validations_ok: u64,
@@ -1124,9 +1491,21 @@ impl GpuVasManager {
             pdb_pool: None,
             next_vas_id: 1,
             next_ticket_id: 1,
-            vases: BTreeMap::new(),
-            leases: Vec::new(),
-            pending_tlb: BTreeMap::new(),
+            vas_slots: Vec::with_capacity(config.max_vases.min(64)),
+            free_vas_slots: Vec::new(),
+            vas_lookup: Vec::with_capacity(config.max_vases.min(64)),
+            map_slots: Vec::new(),
+            free_map_head: NONE_U32,
+            lease_slots: Vec::new(),
+            free_lease_head: NONE_U32,
+            aperture_roots: [NONE_U32; 3],
+            active_lease_count: 0,
+            quarantined_lease_count: 0,
+            quarantined_phys_bytes_total: 0,
+            pending_slots: Vec::new(),
+            free_pending_head: NONE_U32,
+            pending_buckets: alloc::vec![NONE_U32; 64],
+            pending_count: 0,
             total_vases_created: 0,
             total_vases_destroyed: 0,
             total_validations_ok: 0,
@@ -1134,6 +1513,15 @@ impl GpuVasManager {
             total_alias_conflicts: 0,
             total_quarantine_rejections: 0,
         })
+    }
+
+    #[inline]
+    fn vas_slot_of(&self, vas_id: GpuVasId) -> Option<usize> {
+        let pos = self
+            .vas_lookup
+            .binary_search_by_key(&vas_id.0, |&(id, _)| id)
+            .ok()?;
+        Some(self.vas_lookup[pos].1)
     }
 
     /// Attaches a physical VRAM page pool for automatic per-client root PDB allocation and reuse.
@@ -1166,7 +1554,7 @@ impl GpuVasManager {
         if client_id.0 == 0 {
             return Err(GpuVasError::InvalidClientId);
         }
-        if self.vases.len() >= self.config.max_vases {
+        if self.vas_lookup.len() >= self.config.max_vases {
             return Err(GpuVasError::MaxVasesReached {
                 limit: self.config.max_vases,
             });
@@ -1197,7 +1585,7 @@ impl GpuVasManager {
         if client_id.0 == 0 {
             return Err(GpuVasError::InvalidClientId);
         }
-        if self.vases.len() >= self.config.max_vases {
+        if self.vas_lookup.len() >= self.config.max_vases {
             return Err(GpuVasError::MaxVasesReached {
                 limit: self.config.max_vases,
             });
@@ -1208,40 +1596,63 @@ impl GpuVasManager {
         if pdb_phys >= TURING_PA_LIMIT {
             return Err(GpuVasError::AddressOverflow);
         }
-        let pdb_in_use = self.vases.values().any(|v| v.pdb_phys == pdb_phys)
-            || self.pending_tlb.values().any(|op| op.pdb_phys == pdb_phys);
+        let pdb_in_use = self
+            .vas_lookup
+            .iter()
+            .any(|&(_, idx)| self.vas_slots[idx].pdb_phys == pdb_phys)
+            || (self.pending_count > 0
+                && self
+                    .pending_slots
+                    .iter()
+                    .any(|op| op.active && op.pdb_phys == pdb_phys));
         if pdb_in_use {
             return Err(GpuVasError::DuplicatePdb(pdb_phys));
         }
 
         let vas_id = GpuVasId(self.next_vas_id);
         self.next_vas_id = self.next_vas_id.saturating_add(1);
-        self.vases.insert(
-            vas_id,
-            ClientVas {
+        let slot_idx = if let Some(idx) = self.free_vas_slots.pop() {
+            self.vas_slots[idx].reuse(
+                vas_id,
+                client_id,
+                label,
+                pdb_phys,
+                pdb_from_pool,
+                self.config.va_base,
+            );
+            idx
+        } else {
+            let idx = self.vas_slots.len();
+            self.vas_slots.push(ClientVas {
                 id: vas_id,
                 client_id,
                 label,
                 pdb_phys,
                 pdb_from_pool,
-                mappings: BTreeMap::new(),
+                sorted_vas: Vec::new(),
+                sorted_nodes: Vec::new(),
                 quarantined_va: Vec::new(),
+                lease_head: NONE_U32,
+                ticket_head: NONE_U32,
+                dense_skip_before: self.config.va_base,
                 mapped_va_bytes: 0,
                 mapped_phys_bytes: 0,
                 validations_ok: 0,
                 validations_denied: 0,
-            },
-        );
+            });
+            idx
+        };
+        self.vas_lookup.push((vas_id.0, slot_idx));
         self.total_vases_created = self.total_vases_created.saturating_add(1);
         Ok(vas_id)
     }
 
     /// Returns the distinct root PDB physical address of an active VAS.
     pub fn pdb_phys(&self, vas_id: GpuVasId) -> Result<u64, GpuVasError> {
-        self.vases
-            .get(&vas_id)
-            .map(|v| v.pdb_phys)
-            .ok_or(GpuVasError::UnknownVas(vas_id))
+        let idx = self
+            .vas_slot_of(vas_id)
+            .ok_or(GpuVasError::UnknownVas(vas_id))?;
+        Ok(self.vas_slots[idx].pdb_phys)
     }
 
     /// Allocates a non-overlapping aligned GPU VA range with guard gaps in `req.vas_id` and maps
@@ -1249,27 +1660,31 @@ impl GpuVasManager {
     pub fn map_auto(&mut self, req: &GpuMapRequest) -> Result<GpuVasHandle, GpuVasError> {
         self.validate_map_request(req)?;
         let align = req.page_size.bytes();
-        let gpu_va = {
-            let vas = self
-                .vases
-                .get(&req.vas_id)
+        let (vas_slot, gpu_va, new_dense) = {
+            let vas_slot = self
+                .vas_slot_of(req.vas_id)
                 .ok_or(GpuVasError::UnknownVas(req.vas_id))?;
-            if vas.mappings.len() >= self.config.max_mappings_per_vas {
+            let vas = &self.vas_slots[vas_slot];
+            if vas.sorted_vas.len() >= self.config.max_mappings_per_vas {
                 return Err(GpuVasError::MaxMappingsReached {
                     vas_id: req.vas_id,
                     limit: self.config.max_mappings_per_vas,
                 });
             }
-            vas.alloc_va_range(
+            let (gpu_va, new_dense) = vas.alloc_va_range(
+                &self.map_slots,
                 self.config.va_base,
                 self.config.va_limit,
                 self.config.guard_gap,
                 req.phys.size,
                 align,
-            )?
+            )?;
+            (vas_slot, gpu_va, new_dense)
         };
         self.check_physical_confinement(req)?;
-        self.insert_mapping(gpu_va, req)
+        let handle = self.insert_mapping_in_slot(vas_slot, gpu_va, req);
+        self.vas_slots[vas_slot].dense_skip_before = new_dense;
+        Ok(handle)
     }
 
     /// Maps `req.phys` at an explicit page-aligned `gpu_va` inside `req.vas_id`, failing closed on
@@ -1304,23 +1719,23 @@ impl GpuVasManager {
                 size: req.phys.size,
             });
         }
+        let vas_slot = self
+            .vas_slot_of(req.vas_id)
+            .ok_or(GpuVasError::UnknownVas(req.vas_id))?;
         {
-            let vas = self
-                .vases
-                .get(&req.vas_id)
-                .ok_or(GpuVasError::UnknownVas(req.vas_id))?;
-            if vas.mappings.len() >= self.config.max_mappings_per_vas {
+            let vas = &self.vas_slots[vas_slot];
+            if vas.sorted_vas.len() >= self.config.max_mappings_per_vas {
                 return Err(GpuVasError::MaxMappingsReached {
                     vas_id: req.vas_id,
                     limit: self.config.max_mappings_per_vas,
                 });
             }
-            if vas.va_overlaps_any(gpu_va, end) {
+            if vas.va_overlaps_any(&self.map_slots, gpu_va, end) {
                 return Err(GpuVasError::VaOverlap { gpu_va });
             }
         }
         self.check_physical_confinement(req)?;
-        self.insert_mapping(gpu_va, req)
+        Ok(self.insert_mapping_in_slot(vas_slot, gpu_va, req))
     }
 
     fn validate_map_request(&self, req: &GpuMapRequest) -> Result<(), GpuVasError> {
@@ -1353,43 +1768,194 @@ impl GpuVasManager {
     }
 
     fn check_physical_confinement(&mut self, req: &GpuMapRequest) -> Result<(), GpuVasError> {
-        for rec in &self.leases {
-            if !rec.span.overlaps(req.phys) {
-                continue;
-            }
-            match rec.state {
-                LeaseState::PendingTlbInvalidate { ticket } => {
-                    self.total_quarantine_rejections =
-                        self.total_quarantine_rejections.saturating_add(1);
-                    return Err(GpuVasError::PhysicalRangeQuarantined { ticket });
+        let root = self.aperture_roots[req.phys.aperture as usize];
+        if root == NONE_U32 {
+            return Ok(());
+        }
+        let req_start = req.phys.phys_base;
+        let req_end = req.phys.phys_end();
+        let mut stack = [NONE_U32; 64];
+        let mut sp = 0usize;
+        let mut cur = root;
+        while cur != NONE_U32 || sp > 0 {
+            while cur != NONE_U32 {
+                if self.lease_slots[cur as usize].max_end <= req_start {
+                    break;
                 }
-                LeaseState::Mapped => {
-                    let shared_ro_allowed = !rec.writable
-                        && !req.flags.writable
-                        && rec.allow_shared_ro
-                        && req.allow_shared_ro;
-                    if !shared_ro_allowed {
-                        self.total_alias_conflicts = self.total_alias_conflicts.saturating_add(1);
-                        return Err(GpuVasError::PhysicalAliasConflict {
-                            existing_vas: rec.owner_vas,
-                        });
+                stack[sp] = cur;
+                sp += 1;
+                cur = self.lease_slots[cur as usize].avl.left;
+            }
+            if sp == 0 {
+                break;
+            }
+            sp -= 1;
+            let node_idx = stack[sp];
+            let slot = &self.lease_slots[node_idx as usize];
+            if slot.span.phys_base < req_end && req_start < slot.span.phys_end() {
+                match slot.state {
+                    LeaseState::PendingTlbInvalidate { ticket } => {
+                        self.total_quarantine_rejections =
+                            self.total_quarantine_rejections.saturating_add(1);
+                        return Err(GpuVasError::PhysicalRangeQuarantined { ticket });
                     }
+                    LeaseState::Mapped => {
+                        let shared_ro_allowed = !slot.writable
+                            && !req.flags.writable
+                            && slot.allow_shared_ro
+                            && req.allow_shared_ro;
+                        if !shared_ro_allowed {
+                            self.total_alias_conflicts =
+                                self.total_alias_conflicts.saturating_add(1);
+                            return Err(GpuVasError::PhysicalAliasConflict {
+                                existing_vas: slot.owner_vas,
+                            });
+                        }
+                    }
+                }
+            }
+            if slot.span.phys_base < req_end {
+                let right = slot.avl.right;
+                if right != NONE_U32 && self.lease_slots[right as usize].max_end > req_start {
+                    cur = right;
                 }
             }
         }
         Ok(())
     }
 
-    fn insert_mapping(
+    fn alloc_lease_slot(&mut self, mut rec: LeaseSlot) -> u32 {
+        rec.active = true;
+        rec.max_end = rec.span.phys_end();
+        if self.free_lease_head != NONE_U32 {
+            let idx = self.free_lease_head;
+            self.free_lease_head = self.lease_slots[idx as usize].avl.left;
+            self.lease_slots[idx as usize] = rec;
+            idx
+        } else {
+            let idx = self.lease_slots.len() as u32;
+            self.lease_slots.push(rec);
+            idx
+        }
+    }
+
+    #[inline]
+    fn free_lease_slot(&mut self, idx: u32) {
+        let next = self.free_lease_head;
+        let slot = &mut self.lease_slots[idx as usize];
+        slot.active = false;
+        slot.avl = AvlLinks::EMPTY;
+        slot.avl.left = next;
+        slot.vas_prev = NONE_U32;
+        slot.vas_next = NONE_U32;
+        slot.ticket_prev = NONE_U32;
+        slot.ticket_next = NONE_U32;
+        self.free_lease_head = idx;
+    }
+
+    fn insert_lease_into_tree(&mut self, aperture: GpuMemAperture, slot_idx: u32) {
+        let root = &mut self.aperture_roots[aperture as usize];
+        if *root == NONE_U32 {
+            *root = slot_idx;
+            return;
+        }
+        let key_base = self.lease_slots[slot_idx as usize].span.phys_base;
+        let mut cur = *root;
+        let mut parent = NONE_U32;
+        let mut go_left = false;
+        while cur != NONE_U32 {
+            parent = cur;
+            let c_base = self.lease_slots[cur as usize].span.phys_base;
+            if (key_base, slot_idx) < (c_base, cur) {
+                go_left = true;
+                cur = self.lease_slots[cur as usize].avl.left;
+            } else {
+                go_left = false;
+                cur = self.lease_slots[cur as usize].avl.right;
+            }
+        }
+        self.lease_slots[slot_idx as usize].avl.parent = parent;
+        if go_left {
+            self.lease_slots[parent as usize].avl.left = slot_idx;
+        } else {
+            self.lease_slots[parent as usize].avl.right = slot_idx;
+        }
+        avl_rebalance(&mut self.lease_slots, root, parent);
+    }
+
+    fn remove_lease_from_tree(&mut self, aperture: GpuMemAperture, slot_idx: u32) {
+        let root = &mut self.aperture_roots[aperture as usize];
+        avl_detach(&mut self.lease_slots, root, slot_idx);
+    }
+
+    fn alloc_map_node(&mut self, mapping: GpuVaMapping, lease_slot: u32) -> u32 {
+        let node = MappingNode {
+            active: true,
+            mapping,
+            lease_slot,
+            next_free: NONE_U32,
+        };
+        if self.free_map_head != NONE_U32 {
+            let idx = self.free_map_head;
+            self.free_map_head = self.map_slots[idx as usize].next_free;
+            self.map_slots[idx as usize] = node;
+            idx
+        } else {
+            let idx = self.map_slots.len() as u32;
+            self.map_slots.push(node);
+            idx
+        }
+    }
+
+    #[inline]
+    fn free_map_node(&mut self, idx: u32) {
+        let next = self.free_map_head;
+        let slot = &mut self.map_slots[idx as usize];
+        slot.active = false;
+        slot.next_free = next;
+        self.free_map_head = idx;
+    }
+
+    fn insert_mapping_node(&mut self, vas_slot: usize, node_idx: u32, gpu_va: u64) {
+        let vas = &mut self.vas_slots[vas_slot];
+        if vas.sorted_vas.last().is_none_or(|&last| last < gpu_va) {
+            vas.sorted_vas.push(gpu_va);
+            vas.sorted_nodes.push(node_idx);
+        } else {
+            let pos = vas.sorted_vas.partition_point(|&v| v < gpu_va);
+            vas.sorted_vas.insert(pos, gpu_va);
+            vas.sorted_nodes.insert(pos, node_idx);
+        }
+    }
+
+    fn insert_mapping_in_slot(
         &mut self,
+        vas_slot: usize,
         gpu_va: u64,
         req: &GpuMapRequest,
-    ) -> Result<GpuVasHandle, GpuVasError> {
-        let vas = self
-            .vases
-            .get_mut(&req.vas_id)
-            .ok_or(GpuVasError::UnknownVas(req.vas_id))?;
-        let client_id = vas.client_id;
+    ) -> GpuVasHandle {
+        let old_vas_head = self.vas_slots[vas_slot].lease_head;
+        let lease_slot = self.alloc_lease_slot(LeaseSlot {
+            avl: AvlLinks::EMPTY,
+            max_end: req.phys.phys_end(),
+            active: true,
+            span: req.phys,
+            owner_vas: req.vas_id,
+            writable: req.flags.writable,
+            allow_shared_ro: req.allow_shared_ro,
+            state: LeaseState::Mapped,
+            vas_prev: NONE_U32,
+            vas_next: old_vas_head,
+            ticket_prev: NONE_U32,
+            ticket_next: NONE_U32,
+        });
+        if old_vas_head != NONE_U32 {
+            self.lease_slots[old_vas_head as usize].vas_prev = lease_slot;
+        }
+        self.vas_slots[vas_slot].lease_head = lease_slot;
+        self.insert_lease_into_tree(req.phys.aperture, lease_slot);
+        self.active_lease_count += 1;
+
         let mapping = GpuVaMapping {
             gpu_va,
             phys: req.phys,
@@ -1397,25 +1963,140 @@ impl GpuVasManager {
             flags: req.flags,
             allow_shared_ro: req.allow_shared_ro,
         };
-        vas.mappings.insert(gpu_va, mapping);
+        let node_idx = self.alloc_map_node(mapping, lease_slot);
+        self.insert_mapping_node(vas_slot, node_idx, gpu_va);
+
+        let vas = &mut self.vas_slots[vas_slot];
         vas.mapped_va_bytes = vas.mapped_va_bytes.saturating_add(req.phys.size);
         vas.mapped_phys_bytes = vas.mapped_phys_bytes.saturating_add(req.phys.size);
 
-        self.leases.push(PhysicalLeaseRecord {
-            span: req.phys,
-            owner_vas: req.vas_id,
-            owner_client: client_id,
-            gpu_va,
-            writable: req.flags.writable,
-            allow_shared_ro: req.allow_shared_ro,
-            state: LeaseState::Mapped,
-        });
-
-        Ok(GpuVasHandle {
+        GpuVasHandle {
             vas_id: req.vas_id,
             gpu_va,
             size: req.phys.size,
-        })
+        }
+    }
+
+    fn unlink_lease_from_vas(&mut self, vas_slot: usize, lease_slot: u32) {
+        let prev = self.lease_slots[lease_slot as usize].vas_prev;
+        let next = self.lease_slots[lease_slot as usize].vas_next;
+        if prev != NONE_U32 {
+            self.lease_slots[prev as usize].vas_next = next;
+        } else {
+            self.vas_slots[vas_slot].lease_head = next;
+        }
+        if next != NONE_U32 {
+            self.lease_slots[next as usize].vas_prev = prev;
+        }
+        self.lease_slots[lease_slot as usize].vas_prev = NONE_U32;
+        self.lease_slots[lease_slot as usize].vas_next = NONE_U32;
+    }
+
+    fn insert_pending_op(&mut self, mut op: PendingTlbSlot) -> u32 {
+        op.active = true;
+        let slot_idx = if self.free_pending_head != NONE_U32 {
+            let idx = self.free_pending_head;
+            self.free_pending_head = self.pending_slots[idx as usize].lease_head;
+            self.pending_slots[idx as usize] = op;
+            idx
+        } else {
+            let idx = self.pending_slots.len() as u32;
+            self.pending_slots.push(op);
+            idx
+        };
+
+        if (self.pending_count + 1) * 4 > self.pending_buckets.len() * 3 {
+            let new_cap = (self.pending_buckets.len() * 2).max(64);
+            let mut new_buckets = alloc::vec![NONE_U32; new_cap];
+            let mask = new_cap - 1;
+            for (idx, p) in self.pending_slots.iter().enumerate() {
+                if p.active {
+                    let mut pos = (mix64(p.ticket.0) as usize) & mask;
+                    while new_buckets[pos] != NONE_U32 {
+                        pos = (pos + 1) & mask;
+                    }
+                    new_buckets[pos] = idx as u32;
+                }
+            }
+            self.pending_buckets = new_buckets;
+        }
+        let mask = self.pending_buckets.len() - 1;
+        let mut pos = (mix64(op.ticket.0) as usize) & mask;
+        while self.pending_buckets[pos] != NONE_U32 {
+            pos = (pos + 1) & mask;
+        }
+        self.pending_buckets[pos] = slot_idx;
+        self.pending_count += 1;
+        slot_idx
+    }
+
+    fn remove_pending_slot(&mut self, ticket: TlbInvalidateTicket) -> Option<PendingTlbSlot> {
+        let mask = self.pending_buckets.len() - 1;
+        let mut hole = (mix64(ticket.0) as usize) & mask;
+        let slot_idx = loop {
+            let slot = self.pending_buckets[hole];
+            if slot == NONE_U32 {
+                return None;
+            }
+            if self.pending_slots[slot as usize].ticket == ticket {
+                break slot;
+            }
+            hole = (hole + 1) & mask;
+        };
+
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let slot = self.pending_buckets[cur];
+            if slot == NONE_U32 {
+                self.pending_buckets[hole] = NONE_U32;
+                break;
+            }
+            let home = (mix64(self.pending_slots[slot as usize].ticket.0) as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.pending_buckets[hole] = slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        let copy = self.pending_slots[slot_idx as usize];
+        let next_free = self.free_pending_head;
+        let slot = &mut self.pending_slots[slot_idx as usize];
+        slot.active = false;
+        slot.lease_head = next_free;
+        slot.vas_ticket_prev = NONE_U32;
+        slot.vas_ticket_next = NONE_U32;
+        self.free_pending_head = slot_idx;
+        self.pending_count = self.pending_count.saturating_sub(1);
+        Some(copy)
+    }
+
+    fn link_pending_to_vas(&mut self, vas_slot: usize, op_slot: u32) {
+        let old_head = self.vas_slots[vas_slot].ticket_head;
+        self.pending_slots[op_slot as usize].vas_ticket_prev = NONE_U32;
+        self.pending_slots[op_slot as usize].vas_ticket_next = old_head;
+        if old_head != NONE_U32 {
+            self.pending_slots[old_head as usize].vas_ticket_prev = op_slot;
+        }
+        self.vas_slots[vas_slot].ticket_head = op_slot;
+    }
+
+    fn unlink_pending_from_vas(&mut self, vas_slot: usize, op: &PendingTlbSlot) {
+        if op.vas_ticket_prev != NONE_U32 {
+            self.pending_slots[op.vas_ticket_prev as usize].vas_ticket_next = op.vas_ticket_next;
+        } else {
+            self.vas_slots[vas_slot].ticket_head = op.vas_ticket_next;
+        }
+        if op.vas_ticket_next != NONE_U32 {
+            self.pending_slots[op.vas_ticket_next as usize].vas_ticket_prev = op.vas_ticket_prev;
+        }
+    }
+
+    fn clear_vas_mappings(&mut self, vas_slot: usize) {
+        self.vas_slots[vas_slot].sorted_vas.clear();
+        while let Some(idx) = self.vas_slots[vas_slot].sorted_nodes.pop() {
+            self.free_map_node(idx);
+        }
     }
 
     /// Phase 1 of two-phase unmap: immediately removes `gpu_va` from `vas_id` so subsequent GPU
@@ -1426,43 +2107,61 @@ impl GpuVasManager {
         vas_id: GpuVasId,
         gpu_va: u64,
     ) -> Result<TlbInvalidateTicket, GpuVasError> {
-        let (pdb_phys, mapping) = {
-            let vas = self
-                .vases
-                .get_mut(&vas_id)
-                .ok_or(GpuVasError::UnknownVas(vas_id))?;
-            let mapping = vas
-                .mappings
-                .remove(&gpu_va)
-                .ok_or(GpuVasError::UnmappedAddress { vas_id, gpu_va })?;
-            vas.mapped_va_bytes = vas.mapped_va_bytes.saturating_sub(mapping.phys.size);
-            vas.mapped_phys_bytes = vas.mapped_phys_bytes.saturating_sub(mapping.phys.size);
-            (vas.pdb_phys, mapping)
-        };
+        let vas_slot = self
+            .vas_slot_of(vas_id)
+            .ok_or(GpuVasError::UnknownVas(vas_id))?;
+        let map_pos = self.vas_slots[vas_slot]
+            .map_find_pos(gpu_va)
+            .ok_or(GpuVasError::UnmappedAddress { vas_id, gpu_va })?;
+        let node_idx = self.vas_slots[vas_slot].sorted_nodes[map_pos];
+        let mapping = self.map_slots[node_idx as usize].mapping;
+        let lease_slot = self.map_slots[node_idx as usize].lease_slot;
+
+        if map_pos + 1 == self.vas_slots[vas_slot].sorted_vas.len() {
+            self.vas_slots[vas_slot].sorted_vas.pop();
+            self.vas_slots[vas_slot].sorted_nodes.pop();
+        } else {
+            self.vas_slots[vas_slot].sorted_vas.remove(map_pos);
+            self.vas_slots[vas_slot].sorted_nodes.remove(map_pos);
+        }
+        self.free_map_node(node_idx);
 
         let ticket = TlbInvalidateTicket(self.next_ticket_id);
         self.next_ticket_id = self.next_ticket_id.saturating_add(1);
 
-        if let Some(vas) = self.vases.get_mut(&vas_id) {
-            vas.quarantined_va.push((ticket, gpu_va, mapping.phys.size));
+        {
+            let vas = &mut self.vas_slots[vas_slot];
+            vas.mapped_va_bytes = vas.mapped_va_bytes.saturating_sub(mapping.phys.size);
+            vas.mapped_phys_bytes = vas.mapped_phys_bytes.saturating_sub(mapping.phys.size);
+            let q_pos = vas.quarantined_va.partition_point(|&(_, qs, _)| qs < gpu_va);
+            vas.quarantined_va
+                .insert(q_pos, (ticket, gpu_va, mapping.phys.size));
         }
-        for rec in &mut self.leases {
-            if rec.owner_vas == vas_id && rec.gpu_va == gpu_va && rec.state == LeaseState::Mapped {
-                rec.state = LeaseState::PendingTlbInvalidate { ticket };
-            }
-        }
-        self.pending_tlb.insert(
+
+        let pdb_phys = self.vas_slots[vas_slot].pdb_phys;
+        let lease = &mut self.lease_slots[lease_slot as usize];
+        lease.state = LeaseState::PendingTlbInvalidate { ticket };
+        lease.ticket_prev = NONE_U32;
+        lease.ticket_next = NONE_U32;
+        self.active_lease_count = self.active_lease_count.saturating_sub(1);
+        self.quarantined_lease_count += 1;
+        self.quarantined_phys_bytes_total =
+            self.quarantined_phys_bytes_total.saturating_add(mapping.phys.size);
+
+        let op_slot = self.insert_pending_op(PendingTlbSlot {
+            active: true,
             ticket,
-            PendingTlbOp {
-                ticket,
-                vas_id,
-                pdb_phys,
-                kind: PendingTlbKind::Unmap {
-                    gpu_va,
-                    va_bytes: mapping.phys.size,
-                },
+            vas_id,
+            pdb_phys,
+            kind: PendingTlbKind::Unmap {
+                gpu_va,
+                va_bytes: mapping.phys.size,
             },
-        );
+            lease_head: lease_slot,
+            vas_ticket_prev: NONE_U32,
+            vas_ticket_next: NONE_U32,
+        });
+        self.link_pending_to_vas(vas_slot, op_slot);
         Ok(ticket)
     }
 
@@ -1473,46 +2172,75 @@ impl GpuVasManager {
         &mut self,
         vas_id: GpuVasId,
     ) -> Result<TlbInvalidateTicket, GpuVasError> {
-        let vas = self
-            .vases
-            .remove(&vas_id)
-            .ok_or(GpuVasError::UnknownVas(vas_id))?;
+        let lookup_pos = self
+            .vas_lookup
+            .binary_search_by_key(&vas_id.0, |&(id, _)| id)
+            .map_err(|_| GpuVasError::UnknownVas(vas_id))?;
+        let vas_slot = self.vas_lookup.remove(lookup_pos).1;
+
         let ticket = TlbInvalidateTicket(self.next_ticket_id);
         self.next_ticket_id = self.next_ticket_id.saturating_add(1);
 
-        let mut va_bytes = vas.mapped_va_bytes;
-        for &(_, _, q_sz) in &vas.quarantined_va {
+        let mut va_bytes = self.vas_slots[vas_slot].mapped_va_bytes;
+        for &(_, _, q_sz) in &self.vas_slots[vas_slot].quarantined_va {
             va_bytes = va_bytes.saturating_add(q_sz);
         }
+        let pdb_phys = self.vas_slots[vas_slot].pdb_phys;
+        let pdb_from_pool = self.vas_slots[vas_slot].pdb_from_pool;
+        let mut ticket_cur = self.vas_slots[vas_slot].ticket_head;
+        let mut lease_cur = self.vas_slots[vas_slot].lease_head;
+
+        self.clear_vas_mappings(vas_slot);
+        self.vas_slots[vas_slot].quarantined_va.clear();
+        self.vas_slots[vas_slot].label.clear();
+        self.vas_slots[vas_slot].lease_head = NONE_U32;
+        self.vas_slots[vas_slot].ticket_head = NONE_U32;
+        self.free_vas_slots.push(vas_slot);
 
         // Supersede any earlier single-mapping pending tickets for this VAS under the full-PDB flush.
-        let old_tickets: Vec<TlbInvalidateTicket> = self
-            .pending_tlb
-            .values()
-            .filter(|op| op.vas_id == vas_id)
-            .map(|op| op.ticket)
-            .collect();
-        for old in old_tickets {
-            self.pending_tlb.remove(&old);
+        while ticket_cur != NONE_U32 {
+            let next_ticket = self.pending_slots[ticket_cur as usize].vas_ticket_next;
+            let old_t = self.pending_slots[ticket_cur as usize].ticket;
+            let _ = self.remove_pending_slot(old_t);
+            ticket_cur = next_ticket;
         }
 
-        for rec in &mut self.leases {
-            if rec.owner_vas == vas_id {
-                rec.state = LeaseState::PendingTlbInvalidate { ticket };
+        let mut new_lease_head = NONE_U32;
+        while lease_cur != NONE_U32 {
+            let next_lease = self.lease_slots[lease_cur as usize].vas_next;
+            let lease = &mut self.lease_slots[lease_cur as usize];
+            if lease.state == LeaseState::Mapped {
+                self.active_lease_count = self.active_lease_count.saturating_sub(1);
+                self.quarantined_lease_count += 1;
+                self.quarantined_phys_bytes_total = self
+                    .quarantined_phys_bytes_total
+                    .saturating_add(lease.span.size);
             }
+            lease.state = LeaseState::PendingTlbInvalidate { ticket };
+            lease.vas_prev = NONE_U32;
+            lease.vas_next = NONE_U32;
+            lease.ticket_prev = NONE_U32;
+            lease.ticket_next = new_lease_head;
+            if new_lease_head != NONE_U32 {
+                self.lease_slots[new_lease_head as usize].ticket_prev = lease_cur;
+            }
+            new_lease_head = lease_cur;
+            lease_cur = next_lease;
         }
-        self.pending_tlb.insert(
+
+        let _ = self.insert_pending_op(PendingTlbSlot {
+            active: true,
             ticket,
-            PendingTlbOp {
-                ticket,
-                vas_id,
-                pdb_phys: vas.pdb_phys,
-                kind: PendingTlbKind::DestroyVas {
-                    pdb_from_pool: vas.pdb_from_pool,
-                    va_bytes,
-                },
+            vas_id,
+            pdb_phys,
+            kind: PendingTlbKind::DestroyVas {
+                pdb_from_pool,
+                va_bytes,
             },
-        );
+            lease_head: new_lease_head,
+            vas_ticket_prev: NONE_U32,
+            vas_ticket_next: NONE_U32,
+        });
         self.total_vases_destroyed = self.total_vases_destroyed.saturating_add(1);
         Ok(ticket)
     }
@@ -1525,29 +2253,57 @@ impl GpuVasManager {
         ticket: TlbInvalidateTicket,
     ) -> Result<TlbFlushReclaim, GpuVasError> {
         let op = self
-            .pending_tlb
-            .remove(&ticket)
+            .remove_pending_slot(ticket)
             .ok_or(GpuVasError::UnknownTlbTicket(ticket))?;
+
+        let vas_slot = match op.kind {
+            PendingTlbKind::Unmap { gpu_va, .. } => {
+                if let Some(vs) = self.vas_slot_of(op.vas_id) {
+                    self.unlink_pending_from_vas(vs, &op);
+                    let vas = &mut self.vas_slots[vs];
+                    if let Ok(q_pos) =
+                        vas.quarantined_va.binary_search_by_key(&gpu_va, |&(_, qs, _)| qs)
+                    {
+                        vas.quarantined_va.remove(q_pos);
+                    }
+                    let prev_end = vas.prev_interval_end_before(
+                        &self.map_slots,
+                        gpu_va,
+                        self.config.va_base,
+                        self.config.va_limit,
+                    );
+                    vas.dense_skip_before =
+                        vas.dense_skip_before.min(prev_end.max(self.config.va_base));
+                    Some(vs)
+                } else {
+                    None
+                }
+            }
+            PendingTlbKind::DestroyVas { .. } => None,
+        };
 
         let mut reclaimed_entries = 0usize;
         let mut reclaimed_phys_bytes = 0u64;
-        self.leases.retain(|rec| {
-            if rec.state == (LeaseState::PendingTlbInvalidate { ticket }) {
-                reclaimed_entries += 1;
-                reclaimed_phys_bytes = reclaimed_phys_bytes.saturating_add(rec.span.size);
-                false
-            } else {
-                true
+        let mut cur = op.lease_head;
+        while cur != NONE_U32 {
+            let next = self.lease_slots[cur as usize].ticket_next;
+            let ap = self.lease_slots[cur as usize].span.aperture;
+            let sz = self.lease_slots[cur as usize].span.size;
+            if let Some(vs) = vas_slot {
+                self.unlink_lease_from_vas(vs, cur);
             }
-        });
+            self.remove_lease_from_tree(ap, cur);
+            self.free_lease_slot(cur);
+            reclaimed_entries += 1;
+            reclaimed_phys_bytes = reclaimed_phys_bytes.saturating_add(sz);
+            self.quarantined_lease_count = self.quarantined_lease_count.saturating_sub(1);
+            self.quarantined_phys_bytes_total =
+                self.quarantined_phys_bytes_total.saturating_sub(sz);
+            cur = next;
+        }
 
         let (reclaimed_va_bytes, reclaimed_pdb) = match op.kind {
-            PendingTlbKind::Unmap { va_bytes, .. } => {
-                if let Some(vas) = self.vases.get_mut(&op.vas_id) {
-                    vas.quarantined_va.retain(|&(t, _, _)| t != ticket);
-                }
-                (va_bytes, false)
-            }
+            PendingTlbKind::Unmap { va_bytes, .. } => (va_bytes, false),
             PendingTlbKind::DestroyVas {
                 pdb_from_pool,
                 va_bytes,
@@ -1573,49 +2329,72 @@ impl GpuVasManager {
     /// flush, unconditionally reclaiming 100% of active mappings, pending unmaps, physical leases,
     /// and its root PDB page with zero leaks.
     pub fn destroy_vas(&mut self, vas_id: GpuVasId) -> Result<VasTeardownReport, GpuVasError> {
-        let vas = self
-            .vases
-            .remove(&vas_id)
-            .ok_or(GpuVasError::UnknownVas(vas_id))?;
+        let lookup_pos = self
+            .vas_lookup
+            .binary_search_by_key(&vas_id.0, |&(id, _)| id)
+            .map_err(|_| GpuVasError::UnknownVas(vas_id))?;
+        let vas_slot = self.vas_lookup.remove(lookup_pos).1;
 
-        let reclaimed_mappings = vas.mappings.len();
-        let mut reclaimed_va_bytes = vas.mapped_va_bytes;
-        for &(_, _, q_sz) in &vas.quarantined_va {
+        let client_id = self.vas_slots[vas_slot].client_id;
+        let pdb_phys = self.vas_slots[vas_slot].pdb_phys;
+        let pdb_from_pool = self.vas_slots[vas_slot].pdb_from_pool;
+        let reclaimed_mappings = self.vas_slots[vas_slot].sorted_vas.len();
+        let mut reclaimed_va_bytes = self.vas_slots[vas_slot].mapped_va_bytes;
+        for &(_, _, q_sz) in &self.vas_slots[vas_slot].quarantined_va {
             reclaimed_va_bytes = reclaimed_va_bytes.saturating_add(q_sz);
         }
+        let mut ticket_cur = self.vas_slots[vas_slot].ticket_head;
+        let mut lease_cur = self.vas_slots[vas_slot].lease_head;
+
+        self.clear_vas_mappings(vas_slot);
+        self.vas_slots[vas_slot].quarantined_va.clear();
+        self.vas_slots[vas_slot].label.clear();
+        self.vas_slots[vas_slot].lease_head = NONE_U32;
+        self.vas_slots[vas_slot].ticket_head = NONE_U32;
+        self.free_vas_slots.push(vas_slot);
 
         let mut reclaimed_phys_bytes = 0u64;
-        self.leases.retain(|rec| {
-            if rec.owner_vas == vas_id {
-                reclaimed_phys_bytes = reclaimed_phys_bytes.saturating_add(rec.span.size);
-                false
-            } else {
-                true
+        while lease_cur != NONE_U32 {
+            let next = self.lease_slots[lease_cur as usize].vas_next;
+            let ap = self.lease_slots[lease_cur as usize].span.aperture;
+            let sz = self.lease_slots[lease_cur as usize].span.size;
+            match self.lease_slots[lease_cur as usize].state {
+                LeaseState::Mapped => {
+                    self.active_lease_count = self.active_lease_count.saturating_sub(1);
+                }
+                LeaseState::PendingTlbInvalidate { .. } => {
+                    self.quarantined_lease_count = self.quarantined_lease_count.saturating_sub(1);
+                    self.quarantined_phys_bytes_total =
+                        self.quarantined_phys_bytes_total.saturating_sub(sz);
+                }
             }
-        });
-
-        let pending_keys: Vec<TlbInvalidateTicket> = self
-            .pending_tlb
-            .values()
-            .filter(|op| op.vas_id == vas_id)
-            .map(|op| op.ticket)
-            .collect();
-        let reclaimed_pending_tickets = pending_keys.len();
-        for key in pending_keys {
-            self.pending_tlb.remove(&key);
+            reclaimed_phys_bytes = reclaimed_phys_bytes.saturating_add(sz);
+            self.remove_lease_from_tree(ap, lease_cur);
+            self.free_lease_slot(lease_cur);
+            lease_cur = next;
         }
 
-        if vas.pdb_from_pool
+        let mut reclaimed_pending_tickets = 0usize;
+        while ticket_cur != NONE_U32 {
+            let next = self.pending_slots[ticket_cur as usize].vas_ticket_next;
+            let t = self.pending_slots[ticket_cur as usize].ticket;
+            if self.remove_pending_slot(t).is_some() {
+                reclaimed_pending_tickets += 1;
+            }
+            ticket_cur = next;
+        }
+
+        if pdb_from_pool
             && let Some(pool) = self.pdb_pool.as_mut()
         {
-            pool.free(vas.pdb_phys);
+            pool.free(pdb_phys);
         }
         self.total_vases_destroyed = self.total_vases_destroyed.saturating_add(1);
 
         Ok(VasTeardownReport {
             vas_id,
-            client_id: vas.client_id,
-            pdb_phys: vas.pdb_phys,
+            client_id,
+            pdb_phys,
             reclaimed_mappings,
             reclaimed_va_bytes,
             reclaimed_phys_bytes,
@@ -1636,12 +2415,14 @@ impl GpuVasManager {
         len: u64,
         access: GpuAccessKind,
     ) -> Result<ValidatedGpuAccess, GpuVasError> {
-        let Some(vas) = self.vases.get_mut(&vas_id) else {
+        let Some(vas_slot) = self.vas_slot_of(vas_id) else {
             self.total_validations_denied = self.total_validations_denied.saturating_add(1);
             return Err(GpuVasError::UnknownVas(vas_id));
         };
 
-        let result = Self::validate_in_vas(vas, gpu_va, len, access);
+        let result =
+            Self::validate_in_vas(&self.vas_slots[vas_slot], &self.map_slots, gpu_va, len, access);
+        let vas = &mut self.vas_slots[vas_slot];
         match result {
             Ok(valid) => {
                 vas.validations_ok = vas.validations_ok.saturating_add(1);
@@ -1658,6 +2439,7 @@ impl GpuVasManager {
 
     fn validate_in_vas(
         vas: &ClientVas,
+        map_slots: &[MappingNode],
         gpu_va: u64,
         len: u64,
         access: GpuAccessKind,
@@ -1675,12 +2457,13 @@ impl GpuVasManager {
             return Err(GpuVasError::AddressOverflow);
         }
 
-        let Some((_, mapping)) = vas.mappings.range(..=gpu_va).next_back() else {
+        let Some(node_idx) = vas.map_floor(gpu_va) else {
             return Err(GpuVasError::UnmappedAddress {
                 vas_id: vas.id,
                 gpu_va,
             });
         };
+        let mapping = &map_slots[node_idx as usize].mapping;
         let mapping_end = mapping.gpu_va_end();
         if gpu_va >= mapping_end {
             return Err(GpuVasError::UnmappedAddress {
@@ -1735,8 +2518,9 @@ impl GpuVasManager {
     ) -> Result<ValidatedGpuAccess, GpuVasError> {
         if handle.vas_id != submitting_vas {
             self.total_validations_denied = self.total_validations_denied.saturating_add(1);
-            if let Some(vas) = self.vases.get_mut(&submitting_vas) {
-                vas.validations_denied = vas.validations_denied.saturating_add(1);
+            if let Some(vs) = self.vas_slot_of(submitting_vas) {
+                self.vas_slots[vs].validations_denied =
+                    self.vas_slots[vs].validations_denied.saturating_add(1);
             }
             return Err(GpuVasError::ForeignVasHandle {
                 expected: submitting_vas,
@@ -1749,8 +2533,9 @@ impl GpuVasManager {
         })?;
         if end_off > handle.size {
             self.total_validations_denied = self.total_validations_denied.saturating_add(1);
-            if let Some(vas) = self.vases.get_mut(&submitting_vas) {
-                vas.validations_denied = vas.validations_denied.saturating_add(1);
+            if let Some(vs) = self.vas_slot_of(submitting_vas) {
+                self.vas_slots[vs].validations_denied =
+                    self.vas_slots[vs].validations_denied.saturating_add(1);
             }
             return Err(GpuVasError::OutOfBounds {
                 gpu_va: handle.gpu_va.saturating_add(offset),
@@ -1784,45 +2569,56 @@ impl GpuVasManager {
         Ok(pdb)
     }
 
+    /// Materializes every `(page_va, encoded_turing_pte)` pair for an active mapping into `out`
+    /// without allocating when `out` has capacity.
+    pub fn build_mapping_ptes_into(
+        &self,
+        vas_id: GpuVasId,
+        gpu_va: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuVasError> {
+        let vas_slot = self
+            .vas_slot_of(vas_id)
+            .ok_or(GpuVasError::UnknownVas(vas_id))?;
+        let vas = &self.vas_slots[vas_slot];
+        let map_pos = vas
+            .map_find_pos(gpu_va)
+            .ok_or(GpuVasError::UnmappedAddress { vas_id, gpu_va })?;
+        let node_idx = vas.sorted_nodes[map_pos];
+        let mapping = self.map_slots[node_idx as usize].mapping;
+        let step = mapping.page_size.bytes();
+        let count = (mapping.phys.size / step) as usize;
+        out.clear();
+        out.reserve(count);
+        for idx in 0..count {
+            let off = (idx as u64) * step;
+            let pte = mapping.pte_at_offset(off)?.encode()?;
+            out.push((mapping.gpu_va + off, pte));
+        }
+        Ok(())
+    }
+
     /// Materializes every `(page_va, encoded_turing_pte)` pair for an active mapping in `vas_id`.
     pub fn build_mapping_ptes(
         &self,
         vas_id: GpuVasId,
         gpu_va: u64,
     ) -> Result<Vec<(u64, u64)>, GpuVasError> {
-        let vas = self
-            .vases
-            .get(&vas_id)
-            .ok_or(GpuVasError::UnknownVas(vas_id))?;
-        let mapping = vas
-            .mappings
-            .get(&gpu_va)
-            .ok_or(GpuVasError::UnmappedAddress { vas_id, gpu_va })?;
-        let step = mapping.page_size.bytes();
-        let count = (mapping.phys.size / step) as usize;
-        let mut out = Vec::with_capacity(count);
-        for idx in 0..count {
-            let off = (idx as u64) * step;
-            let pte = mapping.pte_at_offset(off)?.encode()?;
-            out.push((mapping.gpu_va + off, pte));
-        }
+        let mut out = Vec::new();
+        self.build_mapping_ptes_into(vas_id, gpu_va, &mut out)?;
         Ok(out)
     }
 
     /// Returns the number of active physical backing leases currently tracked across all VASes.
+    #[inline]
     pub fn active_phys_lease_count(&self) -> usize {
-        self.leases
-            .iter()
-            .filter(|r| r.state == LeaseState::Mapped)
-            .count()
+        self.active_lease_count
     }
 
     /// Returns the number of quarantined physical backing leases awaiting TLB invalidation.
+    #[inline]
     pub fn quarantined_phys_lease_count(&self) -> usize {
-        self.leases
-            .iter()
-            .filter(|r| matches!(r.state, LeaseState::PendingTlbInvalidate { .. }))
-            .count()
+        self.quarantined_lease_count
     }
 
     /// Returns a deterministic read-only diagnostic snapshot of all isolated client VASes.
@@ -1830,10 +2626,12 @@ impl GpuVasManager {
         let mut total_active_mappings = 0usize;
         let mut total_mapped_va_bytes = 0u64;
         let mut total_mapped_phys_bytes = 0u64;
-        let mut clients = Vec::with_capacity(self.vases.len());
+        let mut clients = Vec::with_capacity(self.vas_lookup.len());
 
-        for vas in self.vases.values() {
-            total_active_mappings += vas.mappings.len();
+        for &(_, vas_slot) in &self.vas_lookup {
+            let vas = &self.vas_slots[vas_slot];
+            let active_mappings = vas.sorted_vas.len();
+            total_active_mappings += active_mappings;
             total_mapped_va_bytes = total_mapped_va_bytes.saturating_add(vas.mapped_va_bytes);
             total_mapped_phys_bytes = total_mapped_phys_bytes.saturating_add(vas.mapped_phys_bytes);
             clients.push(ClientVasSummary {
@@ -1841,7 +2639,7 @@ impl GpuVasManager {
                 client_id: vas.client_id,
                 label: vas.label.clone(),
                 pdb_phys: vas.pdb_phys,
-                active_mappings: vas.mappings.len(),
+                active_mappings,
                 mapped_va_bytes: vas.mapped_va_bytes,
                 mapped_phys_bytes: vas.mapped_phys_bytes,
                 quarantined_va_ranges: vas.quarantined_va.len(),
@@ -1850,32 +2648,19 @@ impl GpuVasManager {
             });
         }
 
-        let mut total_active_phys_leases = 0usize;
-        let mut total_quarantined_phys_leases = 0usize;
-        let mut quarantined_phys_bytes = 0u64;
-        for rec in &self.leases {
-            match rec.state {
-                LeaseState::Mapped => total_active_phys_leases += 1,
-                LeaseState::PendingTlbInvalidate { .. } => {
-                    total_quarantined_phys_leases += 1;
-                    quarantined_phys_bytes = quarantined_phys_bytes.saturating_add(rec.span.size);
-                }
-            }
-        }
-
         GpuVasSummary {
-            active_vases: self.vases.len(),
+            active_vases: self.vas_lookup.len(),
             max_vases: self.config.max_vases,
             va_base: self.config.va_base,
             va_limit: self.config.va_limit,
             guard_gap: self.config.guard_gap,
             total_active_mappings,
-            total_active_phys_leases,
-            total_quarantined_phys_leases,
+            total_active_phys_leases: self.active_lease_count,
+            total_quarantined_phys_leases: self.quarantined_lease_count,
             total_mapped_va_bytes,
             total_mapped_phys_bytes,
-            quarantined_phys_bytes,
-            pending_tlb_tickets: self.pending_tlb.len(),
+            quarantined_phys_bytes: self.quarantined_phys_bytes_total,
+            pending_tlb_tickets: self.pending_count,
             total_vases_created: self.total_vases_created,
             total_vases_destroyed: self.total_vases_destroyed,
             total_validations_ok: self.total_validations_ok,
@@ -1888,48 +2673,63 @@ impl GpuVasManager {
 
     /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
     pub fn status_json(&self, native_compute_active: bool, shared_card_active: bool) -> String {
-        let s = self.summary();
-        let mut out = format!(
+        let mut total_active_mappings = 0usize;
+        let mut total_mapped_va_bytes = 0u64;
+        let mut total_mapped_phys_bytes = 0u64;
+        for &(_, vas_slot) in &self.vas_lookup {
+            let vas = &self.vas_slots[vas_slot];
+            total_active_mappings += vas.sorted_vas.len();
+            total_mapped_va_bytes = total_mapped_va_bytes.saturating_add(vas.mapped_va_bytes);
+            total_mapped_phys_bytes = total_mapped_phys_bytes.saturating_add(vas.mapped_phys_bytes);
+        }
+        let mut out = String::with_capacity(512 + self.vas_lookup.len() * 200);
+        let _ = write!(
+            out,
             "{{\"ok\":true,\"native_compute_active\":{},\"shared_card_active\":{},\"turing_va_bits\":{},\"va_base\":\"{:#x}\",\"va_limit\":\"{:#x}\",\"guard_gap_bytes\":{},\"active_vases\":{},\"max_vases\":{},\"total_active_mappings\":{},\"total_active_phys_leases\":{},\"total_quarantined_phys_leases\":{},\"total_mapped_va_bytes\":{},\"total_mapped_phys_bytes\":{},\"quarantined_phys_bytes\":{},\"pending_tlb_tickets\":{},\"total_vases_created\":{},\"total_vases_destroyed\":{},\"total_validations_ok\":{},\"total_validations_denied\":{},\"total_alias_conflicts\":{},\"total_quarantine_rejections\":{},\"vases\":[",
             native_compute_active,
             shared_card_active,
             TURING_VA_BITS,
-            s.va_base,
-            s.va_limit,
-            s.guard_gap,
-            s.active_vases,
-            s.max_vases,
-            s.total_active_mappings,
-            s.total_active_phys_leases,
-            s.total_quarantined_phys_leases,
-            s.total_mapped_va_bytes,
-            s.total_mapped_phys_bytes,
-            s.quarantined_phys_bytes,
-            s.pending_tlb_tickets,
-            s.total_vases_created,
-            s.total_vases_destroyed,
-            s.total_validations_ok,
-            s.total_validations_denied,
-            s.total_alias_conflicts,
-            s.total_quarantine_rejections,
+            self.config.va_base,
+            self.config.va_limit,
+            self.config.guard_gap,
+            self.vas_lookup.len(),
+            self.config.max_vases,
+            total_active_mappings,
+            self.active_lease_count,
+            self.quarantined_lease_count,
+            total_mapped_va_bytes,
+            total_mapped_phys_bytes,
+            self.quarantined_phys_bytes_total,
+            self.pending_count,
+            self.total_vases_created,
+            self.total_vases_destroyed,
+            self.total_validations_ok,
+            self.total_validations_denied,
+            self.total_alias_conflicts,
+            self.total_quarantine_rejections,
         );
-        for (idx, c) in s.clients.iter().enumerate() {
+        for (idx, &(_, vas_slot)) in self.vas_lookup.iter().enumerate() {
+            let vas = &self.vas_slots[vas_slot];
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str(&format!(
-                "{{\"vas_id\":{},\"client_id\":{},\"label\":\"{}\",\"pdb_phys\":\"{:#x}\",\"active_mappings\":{},\"mapped_va_bytes\":{},\"mapped_phys_bytes\":{},\"quarantined_va_ranges\":{},\"validations_ok\":{},\"validations_denied\":{}}}",
-                c.vas_id.0,
-                c.client_id.0,
-                json_escape_simple(&c.label),
-                c.pdb_phys,
-                c.active_mappings,
-                c.mapped_va_bytes,
-                c.mapped_phys_bytes,
-                c.quarantined_va_ranges,
-                c.validations_ok,
-                c.validations_denied,
-            ));
+            let _ = write!(
+                out,
+                "{{\"vas_id\":{},\"client_id\":{},\"label\":\"",
+                vas.id.0, vas.client_id.0
+            );
+            push_json_escaped(&mut out, &vas.label);
+            let _ = write!(
+                out,
+                "\",\"pdb_phys\":\"{:#x}\",\"active_mappings\":{},\"mapped_va_bytes\":{},\"mapped_phys_bytes\":{},\"quarantined_va_ranges\":{},\"validations_ok\":{},\"validations_denied\":{}}}",
+                vas.pdb_phys,
+                vas.sorted_vas.len(),
+                vas.mapped_va_bytes,
+                vas.mapped_phys_bytes,
+                vas.quarantined_va.len(),
+                vas.validations_ok,
+                vas.validations_denied,
+            );
         }
         out.push_str("]}\n");
         out
@@ -1943,8 +2743,7 @@ fn align_up_checked(v: u64, align: u64) -> Option<u64> {
     v.checked_add(mask).map(|x| x & !mask)
 }
 
-fn json_escape_simple(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn push_json_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -1956,5 +2755,4 @@ fn json_escape_simple(input: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }

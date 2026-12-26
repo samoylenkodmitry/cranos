@@ -5,10 +5,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_llm::{
     CANCELLED_ERR, INKLING2_MAX_BATCH, InferenceState, LogitsMode, LoopCdMode, Model,
-    ParallelRunner, RouteCrackEngine, Sampler, Utf8StreamDecoder,
+    ParallelRunner, RouteCrackEngine, Sampler,
 };
 
 use cranos_runtime::model_load::UploadPriority;
+use cranos_runtime::vram_layout::{discard_utf8_stream, push_json_escaped, push_utf8_stream_into};
 
 use crate::cpu;
 use crate::kprintln;
@@ -210,9 +211,9 @@ fn parse_xml_function_call(raw: &str) -> Option<(String, String)> {
                     }
                     first = false;
                     json.push('"');
-                    json.push_str(&tools::json_escape(pname));
+                    push_json_escaped(&mut json, pname);
                     json.push_str("\":\"");
-                    json.push_str(&tools::json_escape(val));
+                    push_json_escaped(&mut json, val);
                     json.push('"');
                 }
             }
@@ -355,6 +356,7 @@ pub struct LlmSession {
     inflight_kind: Option<InflightCpuKind>,
     inflight_gpu: Option<InflightGpuKind>,
     cpu_reclaim: Option<CpuApReclaim>,
+    compute_pool_claim: Option<crate::svm_smp::LlmComputePoolClaim>,
     cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
     shared_gpu_faulted: bool,
@@ -394,7 +396,8 @@ pub struct LlmSession {
     df2_cooldown: u8,
     df2_dyn_draft: u8,
     sampler: Sampler,
-    decoder: Utf8StreamDecoder,
+    decode_byte_buf: Vec<u8>,
+    utf8_pending: Vec<u8>,
     phase: SessionPhase,
     prompt: Prompt,
     profile: cranos_runtime::boot_profile::BootProfile,
@@ -515,6 +518,7 @@ impl LlmSession {
             inflight_kind: None,
             inflight_gpu: None,
             cpu_reclaim: None,
+            compute_pool_claim: None,
             cancelling: None,
             bg_gpu_reupload: None,
             shared_gpu_faulted: false,
@@ -554,7 +558,8 @@ impl LlmSession {
             df2_cooldown: 0,
             df2_dyn_draft: 0,
             sampler: Sampler::chat(cpu::now_nanos()),
-            decoder: Utf8StreamDecoder::default(),
+            decode_byte_buf: Vec::with_capacity(64),
+            utf8_pending: Vec::with_capacity(16),
             phase: SessionPhase::Idle,
             prompt: Prompt::default(),
             profile,
@@ -1023,9 +1028,43 @@ impl LlmSession {
         }
     }
 
+    fn desired_hybrid_parallel_aps(&self) -> usize {
+        if self.use_cpu_backend()
+            || !self.inference.gpu_attached()
+            || (!crate::nvgpu_qwen4::is_active() && !self.is_moe())
+        {
+            return 0;
+        }
+        let workers = if crate::nvgpu_qwen4::is_active() {
+            crate::nvgpu_qwen4::desired_cpu_workers()
+        } else {
+            self.prefill_runner
+                .worker_count()
+                .max(self.decode_runner.worker_count())
+        };
+        workers.saturating_sub(1)
+    }
+
+    fn ensure_hybrid_compute_claim_ready(&mut self) -> bool {
+        let desired_aps = self.desired_hybrid_parallel_aps();
+        if desired_aps == 0 {
+            self.compute_pool_claim = None;
+            return true;
+        }
+        let claim = self
+            .compute_pool_claim
+            .get_or_insert_with(|| crate::svm_smp::reclaim_idle_pool_aps_nonblocking(desired_aps));
+        if !claim.is_ready_nonblocking() {
+            return false;
+        }
+        claim.refresh_nonblocking();
+        true
+    }
+
     fn reclaim_any_job(&mut self) {
         self.abort_inflight_gpu();
         self.cpu_reclaim = None;
+        self.compute_pool_claim = None;
         self.inflight_kind = None;
         if let Some(team) = self.cpu_team.take()
             && let Some(state) = team.shutdown_and_join()
@@ -1104,6 +1143,7 @@ impl LlmSession {
         self.prompt.cancel(&mut self.kv_tokens);
         self.cancel_pending_build();
         self.retire_cpu_team_nonblocking();
+        self.compute_pool_claim = None;
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
@@ -1125,7 +1165,7 @@ impl LlmSession {
         }
         self.prompt = Prompt::default();
         self.generated_tokens.clear();
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.header_buf.clear();
         self.tool_name.clear();
         self.tool_json_buf.clear();
@@ -1177,7 +1217,7 @@ impl LlmSession {
     ) -> (usize, usize) {
         self.reclaim_any_job();
         self.waiting_busy_cores = false;
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.generated_tokens.clear();
         self.header_buf.clear();
         self.tool_name.clear();
@@ -1208,44 +1248,53 @@ impl LlmSession {
         };
 
         let enable_thinking = req.enable_thinking.unwrap_or(default_thinking);
-        let (use_builtin, external, tools_owned) = match &req.tool_mode {
-            crate::openai::ToolMode::None => (false, false, None),
+        let (use_builtin, external, builtin_tools_owned, tools_opt) = match &req.tool_mode {
+            crate::openai::ToolMode::None => (false, false, None, None),
             crate::openai::ToolMode::Builtin => {
                 if self.supports_tools() {
-                    (true, false, Some(tools::build_core_tools_declare_json()))
+                    (
+                        true,
+                        false,
+                        Some(tools::build_core_tools_declare_json()),
+                        None,
+                    )
                 } else {
-                    (false, false, None)
+                    (false, false, None, None)
                 }
             }
             crate::openai::ToolMode::External {
                 tools_json,
                 forced_name: _,
-            } => (false, true, Some(tools_json.clone())),
+            } => (false, true, None, Some(tools_json.as_str())),
         };
+        let tools_opt = tools_opt.or(builtin_tools_owned.as_deref());
         self.external_tools = external;
 
-        let mut msgs = req.messages.clone();
-        if let crate::openai::ToolMode::External {
+        let forced_msgs;
+        let msgs_slice: &[cranos_llm::ChatMessage] = if let crate::openai::ToolMode::External {
             forced_name: Some(fname),
             ..
         } = &req.tool_mode
         {
-            msgs.insert(
-                0,
-                cranos_llm::ChatMessage {
-                    role: cranos_llm::ChatRole::System,
-                    content: alloc::format!("You must call the function `{}`.", fname),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
-            );
-        }
+            let mut v = Vec::with_capacity(req.messages.len() + 1);
+            v.push(cranos_llm::ChatMessage {
+                role: cranos_llm::ChatRole::System,
+                content: alloc::format!("You must call the function `{}`.", fname),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            });
+            v.extend(req.messages.iter().cloned());
+            forced_msgs = v;
+            &forced_msgs
+        } else {
+            &req.messages
+        };
 
         let max_ctx = self.model.config.max_seq_len;
-        let full_tokens = self.model.tokenizer.encode_openai_messages(
-            &msgs,
-            tools_owned.as_deref(),
+        let mut full_tokens = self.model.tokenizer.encode_openai_messages(
+            msgs_slice,
+            tools_opt,
             enable_thinking,
             req.reasoning_effort.as_deref(),
         );
@@ -1290,25 +1339,29 @@ impl LlmSession {
             && full_tokens.len() < max_ctx;
 
         let (cached_tokens, tokens) = if can_exact_extend {
-            let delta = full_tokens[lcp..].to_vec();
+            let rem = full_tokens.len() - lcp;
+            full_tokens.copy_within(lcp.., 0);
+            full_tokens.truncate(rem);
             kprintln!(
                 "[llm] OpenAI KV prefix hit: reused {}/{} tokens, prefilling {} new tokens",
                 lcp,
                 total_prompt_tokens,
-                delta.len()
+                full_tokens.len()
             );
-            (lcp, delta)
+            (lcp, full_tokens)
         } else if can_pure_attn_rewind {
             self.state_mut().set_pos(lcp);
             self.kv_tokens.truncate(lcp);
-            let delta = full_tokens[lcp..].to_vec();
+            let rem = full_tokens.len() - lcp;
+            full_tokens.copy_within(lcp.., 0);
+            full_tokens.truncate(rem);
             kprintln!(
                 "[llm] OpenAI KV rewind hit: reused {}/{} tokens, prefilling {} new tokens",
                 lcp,
                 total_prompt_tokens,
-                delta.len()
+                full_tokens.len()
             );
-            (lcp, delta)
+            (lcp, full_tokens)
         } else {
             if !state_cleared {
                 self.state_mut().reset();
@@ -1321,12 +1374,12 @@ impl LlmSession {
                 }
             }
             let keep = full_tokens.len().min(max_ctx.saturating_sub(1));
-            let slice = if full_tokens.len() > keep {
-                full_tokens[full_tokens.len() - keep..].to_vec()
-            } else {
-                full_tokens
-            };
-            (0, slice)
+            if full_tokens.len() > keep {
+                let drop_n = full_tokens.len() - keep;
+                full_tokens.copy_within(drop_n.., 0);
+                full_tokens.truncate(keep);
+            }
+            (0, full_tokens)
         };
 
         self.active_thinking = enable_thinking;
@@ -1395,7 +1448,7 @@ impl LlmSession {
         greedy: bool,
         max_tokens: usize,
     ) {
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.generated_tokens.clear();
         self.header_buf.clear();
         self.tool_name.clear();
@@ -1544,19 +1597,19 @@ impl LlmSession {
         let tz = &self.model.tokenizer;
         if tz.inkling2_user_id.is_some() {
             if tz.inkling2_model_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Header;
                 return false;
             }
             if tz.inkling2_content_text_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Text;
                 return false;
             }
             if tz.inkling2_content_thinking_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Thinking;
                 if self.active_thinking {
@@ -1565,7 +1618,7 @@ impl LlmSession {
                 return false;
             }
             if tz.inkling2_invoke_tool_json_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_name = String::from(self.header_buf.trim());
                 self.header_buf.clear();
                 self.tool_json_buf.clear();
@@ -1573,7 +1626,7 @@ impl LlmSession {
                 return false;
             }
             if tz.inkling2_end_message_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 match self.stream_mode {
                     InklingStreamMode::ToolJson => {
                         let name = core::mem::take(&mut self.tool_name);
@@ -1599,14 +1652,14 @@ impl LlmSession {
 
         if (self.active_tools || self.external_tools) && tz.tool_call_open_id.is_some() {
             if tz.tool_call_open_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_json_buf.clear();
                 self.stream_mode = InklingStreamMode::QwenTool;
                 return false;
             }
             if tz.tool_call_close_id == Some(tok) && self.stream_mode == InklingStreamMode::QwenTool
             {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 let raw = core::mem::take(&mut self.tool_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
                 if let Some((name, json)) = crate::openai::parse_single_tool_call_body(&raw) {
@@ -1626,14 +1679,18 @@ impl LlmSession {
                 return false;
             }
             if self.stream_mode == InklingStreamMode::QwenTool {
-                let bytes = tz.decode_token_bytes(tok);
-                if bytes.is_empty() {
+                self.decode_byte_buf.clear();
+                tz.decode_token_bytes_into(tok, &mut self.decode_byte_buf);
+                if self.decode_byte_buf.is_empty() {
                     if !tz.is_stop_token(tok) {
                         self.tool_json_buf.push_str(tz.token_str_raw(tok));
                     }
                 } else {
-                    let decoded = self.decoder.push_bytes(&bytes);
-                    self.tool_json_buf.push_str(&decoded);
+                    push_utf8_stream_into(
+                        &mut self.utf8_pending,
+                        &self.decode_byte_buf,
+                        &mut self.tool_json_buf,
+                    );
                 }
                 return false;
             }
@@ -1641,13 +1698,13 @@ impl LlmSession {
 
         if tz.supports_xml_tools() && !self.external_tools {
             if tz.xml_func_open_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_json_buf.clear();
                 self.stream_mode = InklingStreamMode::XmlTool;
                 return false;
             }
             if tz.xml_func_close_id == Some(tok) && self.stream_mode == InklingStreamMode::XmlTool {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 let raw = core::mem::take(&mut self.tool_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
                 if let Some((name, json)) = parse_xml_function_call(&raw) {
@@ -1669,7 +1726,7 @@ impl LlmSession {
         }
 
         if tz.is_qwen4 && self.stream_mode == InklingStreamMode::Thinking && tz.think_end_id == Some(tok) {
-            self.decoder.clear();
+            self.utf8_pending.clear();
             if self.active_thinking {
                 piece.push_str("\n\n");
             }
@@ -1677,22 +1734,38 @@ impl LlmSession {
             return false;
         }
 
-        let bytes = tz.decode_token_bytes(tok);
-        let decoded = self.decoder.push_bytes(&bytes);
-        if !decoded.is_empty() {
+        self.decode_byte_buf.clear();
+        tz.decode_token_bytes_into(tok, &mut self.decode_byte_buf);
+        if !self.decode_byte_buf.is_empty() || !self.utf8_pending.is_empty() {
             match self.stream_mode {
-                InklingStreamMode::Header => self.header_buf.push_str(&decoded),
+                InklingStreamMode::Header => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    &mut self.header_buf,
+                ),
                 InklingStreamMode::ToolJson
                 | InklingStreamMode::XmlTool
-                | InklingStreamMode::QwenTool => {
-                    self.tool_json_buf.push_str(&decoded);
-                }
+                | InklingStreamMode::QwenTool => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    &mut self.tool_json_buf,
+                ),
                 InklingStreamMode::Thinking => {
                     if self.active_thinking {
-                        piece.push_str(&decoded);
+                        push_utf8_stream_into(
+                            &mut self.utf8_pending,
+                            &self.decode_byte_buf,
+                            piece,
+                        );
+                    } else {
+                        discard_utf8_stream(&mut self.utf8_pending, &self.decode_byte_buf);
                     }
                 }
-                InklingStreamMode::Text => piece.push_str(&decoded),
+                InklingStreamMode::Text => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    piece,
+                ),
             }
         }
         false
@@ -1955,6 +2028,7 @@ impl LlmSession {
         from_prefill: bool,
     ) -> StepResult {
         self.inflight_gpu = None;
+        self.compute_pool_claim = None;
         crate::nvgpu_llm::detach_active_for_async_unload();
         if let Some(leave_job) = crate::nvgpu_exec::begin_teardown_shared() {
             self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(leave_job));
@@ -1996,6 +2070,9 @@ impl LlmSession {
         if self.cancelling.is_some() {
             return StepResult::empty();
         }
+        if !self.is_busy() {
+            self.compute_pool_claim = None;
+        }
         if self.is_busy() {
             if crate::nvgpu_exec::is_compute_paused()
                 && !crate::nvgpu_exec::is_shared_compute_lost()
@@ -2003,6 +2080,7 @@ impl LlmSession {
                     || self.bg_gpu_reupload.is_some()
                     || self.can_proactively_attach_gpu())
             {
+                self.compute_pool_claim = None;
                 return StepResult::empty();
             }
             self.advance_bg_gpu_reupload(UploadPriority::Foreground);
@@ -2033,6 +2111,10 @@ impl LlmSession {
             };
         }
         if let Some(kind) = self.inflight_gpu.take() {
+            if !self.ensure_hybrid_compute_claim_ready() {
+                self.inflight_gpu = Some(kind);
+                return StepResult::empty();
+            }
             return self.advance_inflight_gpu(kind, String::new());
         }
         if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
@@ -2045,6 +2127,7 @@ impl LlmSession {
             return StepResult::empty();
         }
         if self.pending_build.is_some() {
+            self.compute_pool_claim = None;
             return StepResult::empty();
         }
         if self.is_busy() && self.reconcile_compute().is_err() {
@@ -2058,6 +2141,7 @@ impl LlmSession {
         // An upload or recovery can attach a GPU during this step. Check again before
         // submitting a batch. A pause keeps the channel, weights and KV cache intact.
         if self.is_busy() && self.inference.gpu_paused() {
+            self.compute_pool_claim = None;
             return StepResult::empty();
         }
         if self.is_busy()
@@ -2081,7 +2165,11 @@ impl LlmSession {
                 if self.cpu_team.is_some() || self.cpu_reclaim.is_some() {
                     self.retire_cpu_team_nonblocking();
                 }
+                if !self.ensure_hybrid_compute_claim_ready() {
+                    return StepResult::empty();
+                }
             } else {
+                self.compute_pool_claim = None;
                 let desired = match self.phase {
                     SessionPhase::Prefilling { .. } => self.prefill_runner.worker_count(),
                     SessionPhase::Generating => self.decode_runner.worker_count(),
@@ -2178,26 +2266,9 @@ impl LlmSession {
                     return self.advance_inflight_gpu(kind, String::new());
                 }
 
-                if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
-                    let mut res = Ok(());
-                    for i in self.prompt.cursor..slice_end {
-                        let tok = self.prompt.tokens[i];
-                        let need_logits = is_final_slice && i + 1 == slice_end;
-                        if let Err(e) = self.forward_one_token_sync(tok, need_logits) {
-                            if crate::nvgpu_exec::is_shared_compute_lost() {
-                                self.waiting_busy_cores = false;
-                                return self.recover_lost_shared_gpu(String::new(), None, true);
-                            }
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                    self.waiting_busy_cores = false;
-                    return self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res);
-                }
-
                 // CPU backend: run the prefill slice off Core 0 on the turn-scoped AP team.
-                if let Some(team) = self.cpu_team.as_mut() {
+                let dense_gpu = self.inference.gpu_attached() && crate::nvgpu_llm::is_active();
+                if !dense_gpu && let Some(team) = self.cpu_team.as_mut() {
                     let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
                     let state = self.state.take().expect("llm state missing");
                     team.dispatch(state, CpuJobOp::PrefillBatch { tokens, mode });
@@ -2210,19 +2281,25 @@ impl LlmSession {
                     });
                     return StepResult::empty();
                 }
-                // Zero off-BSP APs available: never stall Core 0 for a multi-token batch.
-                // Run 1 token at a time with per-layer input/HTTP/cancel polling.
-                self.waiting_busy_cores = true;
-                let single_end = (self.prompt.cursor + 1).min(total);
-                let single_mode = if single_end >= total {
-                    LogitsMode::Last
+                // Each dense GPU token waits for its compute fence. Return to
+                // the desktop between tokens so it can draw and check for cancellation.
+                let (slice, single_mode) = self.prompt.desktop_slice();
+                let single_end = self.prompt.cursor + slice.len();
+                self.waiting_busy_cores = !dense_gpu;
+                let res = if dense_gpu {
+                    let res = match slice.first() {
+                        Some(&tok) => self.forward_one_token_sync(tok, single_mode == LogitsMode::Last),
+                        None => Ok(()),
+                    };
+                    if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
+                        return self.recover_lost_shared_gpu(String::new(), None, true);
+                    }
+                    res
                 } else {
-                    LogitsMode::None
+                    let runner = BspFallbackRunner::new(self.active_api_conn);
+                    let st = self.state.as_deref_mut().expect("llm state missing");
+                    self.model.forward_batch(slice, st, &runner, single_mode, false)
                 };
-                let runner = BspFallbackRunner::new(self.active_api_conn);
-                let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
-                let st = self.state.as_deref_mut().expect("llm state missing");
-                let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
                 self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
             }
             SessionPhase::Generating => {
@@ -3075,6 +3152,7 @@ impl LlmSession {
 
     fn finish_generation(&mut self) {
         self.retire_cpu_team_nonblocking();
+        self.compute_pool_claim = None;
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();

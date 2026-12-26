@@ -11,6 +11,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::disk_look::DiskPartition;
+use cranos_runtime::fs_hotpath::{
+    EXT4_EXT_MAGIC, ext4_range_start_index, ext4_upper_bound, find_ext4_dir_entry_in_block,
+    parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf,
+    push_coalesced_disk_extent,
+};
 use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
 use cranos_runtime::storage_service::Ext4Part;
@@ -21,8 +26,8 @@ use crate::kprintln;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
-const EXT4_EXT_MAGIC: u16 = 0xF30A;
 const ROOT_INO: u32 = 2;
+const MAX_EXT4_EXTENT_DEPTH: usize = 6;
 
 #[derive(Clone, Copy)]
 struct Ext4Super {
@@ -37,10 +42,8 @@ struct Ext4Super {
 pub struct Ext4Volume {
     pub vol_idx: usize,
     pub disk_idx: usize,
-    pub part_num: usize,
     pub part_byte_start: u64,
     pub part_bytes: u64,
-    pub label: String,
     sb: Ext4Super,
 }
 
@@ -201,6 +204,7 @@ impl Ext4Volume {
         Ok(Inode::parse(&raw))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_extent_node_range(
         &self,
         node: &[u8],
@@ -209,34 +213,30 @@ impl Ext4Volume {
         dst_phys: u64,
         done: &mut u64,
         total: u64,
+        level: usize,
+        depth_bufs: &mut [Vec<u8>; MAX_EXT4_EXTENT_DEPTH],
         on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
-            return Err("bad ext4 extent header");
-        }
-        let entries = le16(node, 2) as usize;
-        if entries > (node.len() - 12) / 12 {
-            return Err("truncated ext4 extent node");
-        }
-        let depth = le16(node, 6);
+        let hdr = parse_ext4_extent_header(node)?;
         let bs = self.sb.block_size;
+        let start_blk = range_start / bs;
 
-        if depth == 0 {
-            for i in 0..entries {
-                let off = 12 + i * 12;
-                if off + 12 > node.len() {
+        if hdr.depth == 0 {
+            let start_idx = ext4_range_start_index(node, hdr.entries, start_blk);
+            let max_step = if total <= 4 * 1024 * 1024 {
+                64 * 1024
+            } else {
+                512 * 1024
+            };
+            for i in start_idx..hdr.entries {
+                let Some(leaf) = parse_ext4_extent_leaf(node, i) else {
+                    break;
+                };
+                let ext_start = leaf.logical_block.saturating_mul(bs);
+                if ext_start >= range_end {
                     break;
                 }
-                let ee_block = le32(node, off) as u64;
-                let raw_len = le16(node, off + 4);
-                let is_unwritten = raw_len > 32768;
-                let ee_len = if is_unwritten { raw_len - 32768 } else { raw_len } as u64;
-                let start_hi = le16(node, off + 6) as u64;
-                let start_lo = le32(node, off + 8) as u64;
-                let phys_blk = start_lo | (start_hi << 32);
-
-                let ext_start = ee_block * bs;
-                let ext_end = ext_start.saturating_add(ee_len * bs);
+                let ext_end = ext_start.saturating_add(leaf.block_count.saturating_mul(bs));
                 let ov_start = ext_start.max(range_start);
                 let ov_end = ext_end.min(range_end);
                 if ov_start >= ov_end {
@@ -245,21 +245,16 @@ impl Ext4Volume {
 
                 zero_gap(dst_phys, done, ov_start - range_start, total, on_progress)?;
                 let mut cur = ov_start;
-                let max_step = if total <= 4 * 1024 * 1024 {
-                    64 * 1024
-                } else {
-                    512 * 1024
-                };
                 while cur < ov_end {
                     let step = (ov_end - cur).min(max_step) as usize;
-                    let dst_off = (cur - range_start) as u64;
+                    let dst_off = cur - range_start;
                     let target_phys = dst_phys + dst_off;
-                    if is_unwritten {
+                    if leaf.unwritten {
                         unsafe {
                             core::ptr::write_bytes(target_phys as *mut u8, 0, step);
                         }
                     } else {
-                        let disk_rel = phys_blk * bs + (cur - ext_start);
+                        let disk_rel = leaf.phys_block * bs + (cur - ext_start);
                         self.read_bytes_phys(disk_rel, target_phys, step)?;
                     }
                     cur += step as u64;
@@ -270,37 +265,43 @@ impl Ext4Volume {
             return Ok(());
         }
 
-        let mut child_buf = vec![0u8; bs as usize];
-        for i in 0..entries {
-            let off = 12 + i * 12;
-            if off + 12 > node.len() {
+        if level >= MAX_EXT4_EXTENT_DEPTH {
+            return Err("ext4 extent tree too deep");
+        }
+        let start_idx = ext4_range_start_index(node, hdr.entries, start_blk);
+        for i in start_idx..hdr.entries {
+            let Some(idx_entry) = parse_ext4_extent_idx(node, i) else {
                 break;
-            }
-            let ei_block = le32(node, off) as u64;
-            let next_ei_block = if i + 1 < entries && off + 24 <= node.len() {
-                le32(node, off + 12) as u64
-            } else {
-                u64::MAX
             };
-            if ei_block * bs >= range_end {
+            if idx_entry.logical_block.saturating_mul(bs) >= range_end {
                 break;
             }
-            if next_ei_block != u64::MAX && next_ei_block * bs <= range_start {
+            if let Some(next_entry) = (i + 1 < hdr.entries)
+                .then(|| parse_ext4_extent_idx(node, i + 1))
+                .flatten()
+                && next_entry.logical_block.saturating_mul(bs) <= range_start
+            {
                 continue;
             }
-            let leaf_lo = le32(node, off + 4) as u64;
-            let leaf_hi = le16(node, off + 8) as u64;
-            let child_blk = leaf_lo | (leaf_hi << 32);
-            self.read_bytes(child_blk * bs, &mut child_buf)?;
-            self.read_extent_node_range(
-                &child_buf,
+            let bs_usize = bs as usize;
+            if depth_bufs[level].len() != bs_usize {
+                depth_bufs[level].resize(bs_usize, 0);
+            }
+            self.read_bytes(idx_entry.child_block * bs, &mut depth_bufs[level])?;
+            let child = core::mem::take(&mut depth_bufs[level]);
+            let res = self.read_extent_node_range(
+                &child,
                 range_start,
                 range_end,
                 dst_phys,
                 done,
                 total,
+                level + 1,
+                depth_bufs,
                 on_progress,
-            )?;
+            );
+            depth_bufs[level] = child;
+            res?;
         }
         Ok(())
     }
@@ -309,68 +310,62 @@ impl Ext4Volume {
         &self,
         node: &[u8],
         total: u64,
+        level: usize,
+        depth_bufs: &mut [Vec<u8>; MAX_EXT4_EXTENT_DEPTH],
         out: &mut Vec<cranos_runtime::model_load::DiskExtent>,
     ) -> Result<(), &'static str> {
-        if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
-            return Err("bad ext4 extent header");
-        }
-        let entries = le16(node, 2) as usize;
-        if entries > (node.len() - 12) / 12 {
-            return Err("truncated ext4 extent node");
-        }
-        let depth = le16(node, 6);
+        let hdr = parse_ext4_extent_header(node)?;
         let bs = self.sb.block_size;
-        if depth == 0 {
-            for i in 0..entries {
-                let off = 12 + i * 12;
-                if off + 12 > node.len() {
+        if hdr.depth == 0 {
+            for i in 0..hdr.entries {
+                let Some(leaf) = parse_ext4_extent_leaf(node, i) else {
                     break;
-                }
-                let ee_block = le32(node, off) as u64;
-                let raw_len = le16(node, off + 4);
-                let is_unwritten = raw_len > 32768;
-                let ee_len = if is_unwritten { raw_len - 32768 } else { raw_len } as u64;
-                let start_hi = le16(node, off + 6) as u64;
-                let start_lo = le32(node, off + 8) as u64;
-                let phys_blk = start_lo | (start_hi << 32);
-
-                let file_off = ee_block.saturating_mul(bs);
+                };
+                let file_off = leaf.logical_block.saturating_mul(bs);
                 if file_off >= total {
                     break;
                 }
-                let len = ee_len.saturating_mul(bs).min(total - file_off);
+                let len = leaf.block_count.saturating_mul(bs).min(total - file_off);
                 if len == 0 {
                     continue;
                 }
-                out.push(cranos_runtime::model_load::DiskExtent {
-                    file_off,
-                    disk_off: if is_unwritten {
-                        0
-                    } else {
-                        self.part_byte_start.saturating_add(phys_blk.saturating_mul(bs))
+                push_coalesced_disk_extent(
+                    out,
+                    cranos_runtime::model_load::DiskExtent {
+                        file_off,
+                        disk_off: if leaf.unwritten {
+                            0
+                        } else {
+                            self.part_byte_start
+                                .saturating_add(leaf.phys_block.saturating_mul(bs))
+                        },
+                        len,
+                        zero: leaf.unwritten,
                     },
-                    len,
-                    zero: is_unwritten,
-                });
+                );
             }
             return Ok(());
         }
 
-        let mut child_buf = vec![0u8; bs as usize];
-        for i in 0..entries {
-            let off = 12 + i * 12;
-            if off + 12 > node.len() {
+        if level >= MAX_EXT4_EXTENT_DEPTH {
+            return Err("ext4 extent tree too deep");
+        }
+        for i in 0..hdr.entries {
+            let Some(idx_entry) = parse_ext4_extent_idx(node, i) else {
+                break;
+            };
+            if idx_entry.logical_block.saturating_mul(bs) >= total {
                 break;
             }
-            let ei_block = le32(node, off) as u64;
-            if ei_block.saturating_mul(bs) >= total {
-                break;
+            let bs_usize = bs as usize;
+            if depth_bufs[level].len() != bs_usize {
+                depth_bufs[level].resize(bs_usize, 0);
             }
-            let leaf_lo = le32(node, off + 4) as u64;
-            let leaf_hi = le16(node, off + 8) as u64;
-            let child_blk = leaf_lo | (leaf_hi << 32);
-            self.read_bytes(child_blk * bs, &mut child_buf)?;
-            self.collect_extent_node(&child_buf, total, out)?;
+            self.read_bytes(idx_entry.child_block * bs, &mut depth_bufs[level])?;
+            let child = core::mem::take(&mut depth_bufs[level]);
+            let res = self.collect_extent_node(&child, total, level + 1, depth_bufs, out);
+            depth_bufs[level] = child;
+            res?;
         }
         Ok(())
     }
@@ -393,22 +388,27 @@ impl Ext4Volume {
                 }
                 let phys_blk = le32(&inode.block_data, blk_idx * 4) as u64;
                 let len = bs.min(inode.size - file_off);
-                out.push(cranos_runtime::model_load::DiskExtent {
-                    file_off,
-                    disk_off: if phys_blk == 0 {
-                        0
-                    } else {
-                        self.part_byte_start.saturating_add(phys_blk.saturating_mul(bs))
+                push_coalesced_disk_extent(
+                    &mut out,
+                    cranos_runtime::model_load::DiskExtent {
+                        file_off,
+                        disk_off: if phys_blk == 0 {
+                            0
+                        } else {
+                            self.part_byte_start
+                                .saturating_add(phys_blk.saturating_mul(bs))
+                        },
+                        len,
+                        zero: phys_blk == 0,
                     },
-                    len,
-                    zero: phys_blk == 0,
-                });
+                );
                 file_off += len;
                 blk_idx += 1;
             }
             return Ok(out);
         }
-        self.collect_extent_node(&inode.block_data, inode.size, &mut out)?;
+        let mut depth_bufs: [Vec<u8>; MAX_EXT4_EXTENT_DEPTH] = Default::default();
+        self.collect_extent_node(&inode.block_data, inode.size, 0, &mut depth_bufs, &mut out)?;
         Ok(out)
     }
 
@@ -451,6 +451,7 @@ impl Ext4Volume {
 
         // Track logical progress across leaves, including sparse ranges.
         let mut done = 0u64;
+        let mut depth_bufs: [Vec<u8>; MAX_EXT4_EXTENT_DEPTH] = Default::default();
         self.read_extent_node_range(
             &inode.block_data,
             offset,
@@ -458,6 +459,8 @@ impl Ext4Volume {
             dst_phys,
             &mut done,
             actual_len as u64,
+            0,
+            &mut depth_bufs,
             on_progress,
         )?;
         zero_gap(dst_phys, &mut done, actual_len as u64, actual_len as u64, on_progress)?;
@@ -542,28 +545,38 @@ impl Ext4Volume {
         if !inode.is_dir() {
             return Err("not a directory");
         }
-        let size = (inode.size as usize).min(4 * 1024 * 1024);
-        let data = self.read_inode_prefix(&inode, size)?;
+        let total = (inode.size as usize).min(4 * 1024 * 1024);
         let bs = (self.sb.block_size as usize).max(1024);
-        let mut pos = 0usize;
-        while pos + 8 <= data.len() {
-            let entry_ino = le32(&data, pos);
-            let rec_len = le16(&data, pos + 4) as usize;
-            let name_len = data[pos + 6] as usize;
-            if rec_len < 8 || pos + rec_len > data.len() {
-                let next_blk = (pos / bs + 1) * bs;
-                if next_blk >= data.len() {
-                    break;
-                }
-                pos = next_blk;
-                continue;
+        let target_bytes = target.as_bytes();
+        let mut noop = |_, _| Ok(());
+        let mut stack_blk = [0u8; 4096];
+        let mut heap_blk = if bs > stack_blk.len() {
+            vec![0u8; bs]
+        } else {
+            Vec::new()
+        };
+        let mut off = 0usize;
+        while off < total {
+            let chunk = bs.min(total - off);
+            let buf = if bs <= stack_blk.len() {
+                &mut stack_blk[..chunk]
+            } else {
+                &mut heap_blk[..chunk]
+            };
+            let got = self.read_inode_range_phys(
+                &inode,
+                off as u64,
+                chunk,
+                buf.as_mut_ptr() as u64,
+                &mut noop,
+            )?;
+            if got == 0 {
+                break;
             }
-            if entry_ino != 0 && name_len == target.len() && pos + 8 + name_len <= data.len() {
-                if &data[pos + 8..pos + 8 + name_len] == target.as_bytes() {
-                    return Ok(entry_ino);
-                }
+            if let Some(found) = find_ext4_dir_entry_in_block(&buf[..got], target_bytes) {
+                return Ok(found);
             }
-            pos += rec_len;
+            off += bs;
         }
         Err("path not found")
     }
@@ -584,12 +597,33 @@ impl Ext4Volume {
         Ok(String::from(s))
     }
 
+    fn rebuild_symlink_path(walked: &[&str], target: &str, rem: &[&str]) -> String {
+        let mut rebuilt = if target.starts_with('/') {
+            String::from(target)
+        } else {
+            let mut prefix = String::from("/");
+            for w in walked {
+                prefix.push_str(w);
+                prefix.push('/');
+            }
+            prefix.push_str(target);
+            prefix
+        };
+        for part in rem {
+            if !rebuilt.ends_with('/') {
+                rebuilt.push('/');
+            }
+            rebuilt.push_str(part);
+        }
+        rebuilt
+    }
+
     /// Returns the inode and the path without links.
     fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<(u32, Vec<String>), &'static str> {
         if depth > 8 {
             return Err("symlink loop");
         }
-        let mut stack: Vec<String> = Vec::new();
+        let mut stack: Vec<&str> = Vec::new();
         for part in path.split('/') {
             if part.is_empty() || part == "." {
                 continue;
@@ -597,46 +631,54 @@ impl Ext4Volume {
             if part == ".." {
                 stack.pop();
             } else {
-                stack.push(String::from(part));
+                stack.push(part);
             }
         }
         let mut cur_ino = ROOT_INO;
-        let mut walked: Vec<String> = Vec::new();
-        let mut idx = 0usize;
-        while idx < stack.len() {
-            let part = &stack[idx];
+        for (idx, &part) in stack.iter().enumerate() {
             let next_ino = self.find_child_inode(cur_ino, part)?;
             let inode = self.read_inode(next_ino)?;
             if inode.is_symlink() {
                 let target = self.read_symlink_target(&inode)?;
-                let mut rebuilt = if target.starts_with('/') {
-                    target
-                } else {
-                    let mut prefix = String::from("/");
-                    for w in &walked {
-                        prefix.push_str(w);
-                        prefix.push('/');
-                    }
-                    prefix.push_str(&target);
-                    prefix
-                };
-                for rem in &stack[idx + 1..] {
-                    if !rebuilt.ends_with('/') {
-                        rebuilt.push('/');
-                    }
-                    rebuilt.push_str(rem);
-                }
+                let rebuilt = Self::rebuild_symlink_path(&stack[..idx], &target, &stack[idx + 1..]);
                 return self.resolve_path_depth(&rebuilt, depth + 1);
             }
-            walked.push(part.clone());
             cur_ino = next_ino;
-            idx += 1;
         }
-        Ok((cur_ino, walked))
+        Ok((cur_ino, stack.into_iter().map(String::from).collect()))
+    }
+
+    fn resolve_path_only(&self, path: &str, depth: usize) -> Result<u32, &'static str> {
+        if depth > 8 {
+            return Err("symlink loop");
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                stack.pop();
+            } else {
+                stack.push(part);
+            }
+        }
+        let mut cur_ino = ROOT_INO;
+        for (idx, &part) in stack.iter().enumerate() {
+            let next_ino = self.find_child_inode(cur_ino, part)?;
+            let inode = self.read_inode(next_ino)?;
+            if inode.is_symlink() {
+                let target = self.read_symlink_target(&inode)?;
+                let rebuilt = Self::rebuild_symlink_path(&stack[..idx], &target, &stack[idx + 1..]);
+                return self.resolve_path_only(&rebuilt, depth + 1);
+            }
+            cur_ino = next_ino;
+        }
+        Ok(cur_ino)
     }
 
     fn resolve_path(&self, path: &str) -> Result<u32, &'static str> {
-        Ok(self.resolve_path_depth(path, 0)?.0)
+        self.resolve_path_only(path, 0)
     }
 }
 
@@ -721,10 +763,8 @@ fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
     Some(Ext4Volume {
         vol_idx: number,
         disk_idx: disk,
-        part_num: part.part_num,
         part_byte_start: part.byte_start,
         part_bytes: part.byte_len,
-        label,
         sb,
     })
 }
@@ -969,7 +1009,7 @@ pub fn discovered_drafters() -> Vec<DiscoveredModel> {
 }
 
 /// Parses optional `volN:/path` prefix or searches mounted ext4 volumes for `path`.
-fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, String), &'static str> {
+fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &'static str> {
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     if vols.is_empty() {
         return Err("no ext4 NVMe volumes mounted");
@@ -980,12 +1020,37 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, String),
         && let Ok(idx) = num_s.parse::<usize>()
         && let Ok(v) = volume(idx)
     {
-        return Ok((v, String::from(if p.is_empty() { "/" } else { p })));
+        return Ok((v, if p.is_empty() { "/" } else { p }));
     }
     let norm = if trimmed.is_empty() { "/" } else { trimmed };
     for v in vols {
         if v.resolve_path(norm).is_ok() {
-            return Ok((v, String::from(norm)));
+            return Ok((v, norm));
+        }
+    }
+    Err("path not found on any mounted ext4 volume")
+}
+
+/// Resolves `(vol, rel, inode_number)` in a single directory walk even for unprefixed paths.
+fn resolve_vol_and_inode(raw_path: &str) -> Result<(&'static Ext4Volume, &str, u32), &'static str> {
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    if vols.is_empty() {
+        return Err("no ext4 NVMe volumes mounted");
+    }
+    let trimmed = raw_path.trim();
+    if let Some(rest) = trimmed.strip_prefix("vol")
+        && let Some((num_s, p)) = rest.split_once(':')
+        && let Ok(idx) = num_s.parse::<usize>()
+        && let Ok(v) = volume(idx)
+    {
+        let rel = if p.is_empty() { "/" } else { p };
+        let ino = v.resolve_path(rel)?;
+        return Ok((v, rel, ino));
+    }
+    let norm = if trimmed.is_empty() { "/" } else { trimmed };
+    for v in vols {
+        if let Ok(ino) = v.resolve_path(norm) {
+            return Ok((v, norm, ino));
         }
     }
     Err("path not found on any mounted ext4 volume")
@@ -995,7 +1060,7 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, String),
 pub fn leaves(path: &str, folder: &str) -> bool {
     let real = |path| {
         let (vol, rel) = resolve_vol_and_path(path).ok()?;
-        Some(vol.resolve_path_depth(&rel, 0).ok()?.1)
+        Some(vol.resolve_path_depth(rel, 0).ok()?.1)
     };
     // A missing file leaves no folder. The caller reports it.
     real(path).is_some_and(|path| !real(folder).is_some_and(|folder| path.starts_with(&folder)))
@@ -1010,8 +1075,7 @@ pub fn link_target(path: &str) -> Option<String> {
 }
 
 pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {
-    let (vol, rel) = resolve_vol_and_path(path)?;
-    let ino = vol.resolve_path(&rel)?;
+    let (vol, _, ino) = resolve_vol_and_inode(path)?;
     let mut entries = vol.list_dir_inode(ino)?;
     entries.sort_by(|a, b| {
         b.is_dir
@@ -1035,8 +1099,7 @@ pub fn read_text_file(
     max_lines: usize,
     max_bytes: usize,
 ) -> Result<String, &'static str> {
-    let (vol, rel) = resolve_vol_and_path(path)?;
-    let ino = vol.resolve_path(&rel)?;
+    let (vol, _, ino) = resolve_vol_and_inode(path)?;
     let inode = vol.read_inode(ino)?;
     if !inode.is_regular() {
         return Err("not a regular file");
@@ -1068,8 +1131,7 @@ pub fn read_file_range(
     offset: u64,
     max_len: usize,
 ) -> Result<(Vec<u8>, u64), &'static str> {
-    let (vol, rel) = resolve_vol_and_path(path)?;
-    let ino = vol.resolve_path(&rel)?;
+    let (vol, _, ino) = resolve_vol_and_inode(path)?;
     let inode = vol.read_inode(ino)?;
     if !inode.is_regular() {
         return Err("not a regular file");
@@ -1086,40 +1148,43 @@ pub fn read_file_range(
     Ok((buf, inode.size))
 }
 
-/// Reads an entire regular ext4 file up to `max_bytes` using 4 MiB chunks.
+/// Reads an entire regular ext4 file up to `max_bytes` directly into one destination buffer.
 pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        let (chunk, total) =
-            read_file_range(path, offset, 4 * 1024 * 1024).map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
-        if total as usize > max_bytes {
-            return Err(alloc::format!("{path} exceeds {max_bytes} byte limit ({total} bytes)"));
-        }
-        if out.is_empty() {
-            out.reserve(total as usize);
-        }
-        if chunk.is_empty() {
-            break;
-        }
-        offset += chunk.len() as u64;
-        out.extend_from_slice(&chunk);
-        if offset >= total {
-            break;
-        }
+    let (vol, _, ino) =
+        resolve_vol_and_inode(path).map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+    let inode = vol
+        .read_inode(ino)
+        .map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+    if !inode.is_regular() {
+        return Err(alloc::format!("ext4 read {path}: not a regular file"));
     }
+    if inode.size > max_bytes as u64 {
+        return Err(alloc::format!(
+            "{path} exceeds {max_bytes} byte limit ({} bytes)",
+            inode.size
+        ));
+    }
+    let total = inode.size as usize;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u8; total];
+    let mut noop = |_, _| Ok(());
+    let got = vol
+        .read_inode_range_phys(&inode, 0, total, out.as_mut_ptr() as u64, &mut noop)
+        .map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+    out.truncate(got);
     Ok(out)
 }
 
 pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
-    let (vol, rel) = resolve_vol_and_path(dir)?;
-    let start_ino = vol.resolve_path(&rel)?;
+    let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
     let q_lower = query.to_ascii_lowercase();
     if q_lower.is_empty() {
         return Err("empty search query");
     }
     let mut results = Vec::new();
-    let mut stack: Vec<(String, u32, usize)> = vec![(rel, start_ino, 0)];
+    let mut stack: Vec<(String, u32, usize)> = vec![(String::from(rel), start_ino, 0)];
     let mut visited_dirs = 0usize;
 
     while let Some((cur_path, ino, depth)) = stack.pop() {
@@ -1160,8 +1225,7 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
 /// Recursive case-insensitive full-text grep across UTF-8 config/log files on ext4 SSDs
 /// (designed for offline rescue inspection of `/etc`, `/var/log`, `/boot`, or user projects).
 pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'static str> {
-    let (vol, rel) = resolve_vol_and_path(dir)?;
-    let start_ino = vol.resolve_path(&rel)?;
+    let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
     let pat = pattern.trim().to_ascii_lowercase();
     if pat.is_empty() {
         return Err("empty grep pattern");
@@ -1171,7 +1235,7 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
     let mut hits = 0usize;
     let mut files_scanned = 0usize;
     let mut dirs_visited = 0usize;
-    let mut stack: Vec<(String, u32, usize)> = vec![(rel, start_ino, 0)];
+    let mut stack: Vec<(String, u32, usize)> = vec![(String::from(rel), start_ino, 0)];
 
     while let Some((cur_path, ino, depth)) = stack.pop() {
         if hits >= limit || dirs_visited >= 64 || files_scanned >= 256 {
@@ -1270,8 +1334,7 @@ pub struct OpenFile {
 
 impl OpenFile {
     pub fn open(path: &str) -> Result<Self, &'static str> {
-        let (vol, rel) = resolve_vol_and_path(path)?;
-        let ino = vol.resolve_path(&rel)?;
+        let (vol, _, ino) = resolve_vol_and_inode(path)?;
         let inode = vol.read_inode(ino)?;
         if !inode.is_regular() {
             return Err("not a regular file");
@@ -1315,11 +1378,17 @@ impl OpenFile {
             return Ok(cache[cache.len() - 1].1.as_slice());
         }
         let bs = vol.sb.block_size as usize;
-        let mut buf = vec![0u8; bs];
+        // Reuse the evicted LRU block buffer when full to avoid steady-state heap churn.
+        let mut buf = if cache.len() >= 32 {
+            let mut reused = cache.remove(0).1;
+            if reused.len() != bs {
+                reused.resize(bs, 0);
+            }
+            reused
+        } else {
+            vec![0u8; bs]
+        };
         vol.read_bytes(blk * vol.sb.block_size, &mut buf)?;
-        if cache.len() >= 32 {
-            cache.remove(0);
-        }
         cache.push((blk, buf));
         Ok(cache[cache.len() - 1].1.as_slice())
     }
@@ -1341,46 +1410,26 @@ impl OpenFile {
                 None => &self.inode.block_data,
                 Some(b) => Self::load_ext_block(vol, &mut self.ext_cache, b)?,
             };
-            if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
-                return Err("bad ext4 extent header");
-            }
-            let entries = (le16(node, 2) as usize).min((node.len() - 12) / 12);
-            let depth = le16(node, 6);
-            if entries == 0 {
+            let hdr = parse_ext4_extent_header(node)?;
+            if hdr.entries == 0 {
                 return Ok((pos, self.inode.size, 0, true));
             }
-            // Binary search for greatest entry with ee_block / ei_block <= lblk.
-            let mut lo = 0usize;
-            let mut hi = entries;
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                let mb = le32(node, 12 + mid * 12) as u64;
-                if mb <= lblk {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if depth == 0 {
+            let lo = ext4_upper_bound(node, hdr.entries, lblk);
+            if hdr.depth == 0 {
                 if lo == 0 {
                     let first_b = le32(node, 12) as u64;
                     return Ok((lblk * bs, (first_b * bs).min(self.inode.size), 0, true));
                 }
                 let idx = lo - 1;
-                let off = 12 + idx * 12;
-                let ee_block = le32(node, off) as u64;
-                let raw_len = le16(node, off + 4);
-                let unwritten = raw_len > 32768;
-                let ee_len = if unwritten { raw_len - 32768 } else { raw_len } as u64;
-                let ext_start = ee_block * bs;
-                let ext_end = ext_start.saturating_add(ee_len * bs);
+                let leaf = parse_ext4_extent_leaf(node, idx).ok_or("truncated ext4 extent node")?;
+                let ext_start = leaf.logical_block * bs;
+                let ext_end = ext_start.saturating_add(leaf.block_count * bs);
                 if pos < ext_end {
-                    let phys_blk = (le32(node, off + 8) as u64) | ((le16(node, off + 6) as u64) << 32);
-                    let res = (ext_start, ext_end, phys_blk * bs, unwritten);
+                    let res = (ext_start, ext_end, leaf.phys_block * bs, leaf.unwritten);
                     self.last_ext = Some(res);
                     return Ok(res);
                 }
-                let hole_end = if idx + 1 < entries {
+                let hole_end = if idx + 1 < hdr.entries {
                     (le32(node, 12 + (idx + 1) * 12) as u64) * bs
                 } else {
                     (lblk + 1) * bs
@@ -1391,9 +1440,9 @@ impl OpenFile {
                 let first_b = le32(node, 12) as u64;
                 return Ok((lblk * bs, (first_b * bs).min(self.inode.size), 0, true));
             }
-            let off = 12 + (lo - 1) * 12;
-            let leaf = (le32(node, off + 4) as u64) | ((le16(node, off + 8) as u64) << 32);
-            cur_blk = Some(leaf);
+            let idx_entry =
+                parse_ext4_extent_idx(node, lo - 1).ok_or("truncated ext4 extent node")?;
+            cur_blk = Some(idx_entry.child_block);
         }
         Err("ext4 extent tree too deep")
     }
@@ -1534,7 +1583,7 @@ impl OpenFile {
 /// `/cranos/snapshots.img`.
 pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
-    let names = vol.resolve_path_depth(&rel, 0)?.1;
+    let names = vol.resolve_path_depth(rel, 0)?.1;
     Ok((vol.disk_idx, vol.part_byte_start, format!("/{}", names.join("/"))))
 }
 

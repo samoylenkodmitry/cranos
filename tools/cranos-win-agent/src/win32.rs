@@ -70,7 +70,11 @@ const UOI_NAME: i32 = 2;
 const TOKEN_QUERY: DWORD = 0x0008;
 const TOKEN_USER_CLASS: DWORD = 1;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+const PROCESS_SET_INFORMATION: DWORD = 0x0200;
 const CREATE_SUSPENDED: DWORD = 0x0000_0004;
+const NORMAL_PRIORITY_CLASS: DWORD = 0x20;
+const ABOVE_NORMAL_PRIORITY_CLASS: DWORD = 0x8000;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const STILL_ACTIVE: DWORD = 259;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: DWORD = 3;
 const SWP_NOSIZE: UINT = 0x0001;
@@ -248,6 +252,10 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> HANDLE;
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
+    fn GetCurrentThread() -> HANDLE;
+    fn SetThreadPriority(hThread: HANDLE, nPriority: i32) -> BOOL;
+    fn GetPriorityClass(hProcess: HANDLE) -> DWORD;
+    fn SetPriorityClass(hProcess: HANDLE, dwPriorityClass: DWORD) -> BOOL;
     fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetProcessTimes(
@@ -609,13 +617,25 @@ impl Drop for TrackedJob {
     }
 }
 
+/// Windows has much work of its own after the clock of a container moved forward by hours, and it has one
+/// processor. So a program comes before this work. The agent takes its pictures with the priority of the
+/// program, and the thread that serves CranOS comes before both. The clock comes first, see `clock::serve`.
+pub fn come_before_programs() {
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 pub struct RunTracker {
     jobs: Vec<TrackedJob>,
+    /// The processes of the programs that [`RunTracker::raise`] has seen.
+    raised: HashSet<u32>,
 }
 
 impl RunTracker {
     pub fn new() -> Self {
-        Self { jobs: Vec::new() }
+        Self { jobs: Vec::new(), raised: HashSet::new() }
     }
 
     pub fn launch_app(
@@ -661,7 +681,7 @@ impl RunTracker {
                 null_mut(),
                 null_mut(),
                 FALSE,
-                CREATE_SUSPENDED,
+                CREATE_SUSPENDED | ABOVE_NORMAL_PRIORITY_CLASS,
                 null_mut(),
                 cwd_w.as_ref().map_or(null(), |v| v.as_ptr()),
                 &mut si,
@@ -722,6 +742,27 @@ impl RunTracker {
             }
         }
         out
+    }
+
+    /// Windows gives a new process of a program the normal priority again. The agent raises each one once, so a
+    /// program can choose another priority for its processes.
+    pub fn raise(&mut self, pid_to_run: &HashMap<u32, u64>) {
+        self.raised.retain(|pid| pid_to_run.contains_key(pid));
+        for &pid in pid_to_run.keys() {
+            if !self.raised.insert(pid) {
+                continue;
+            }
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+                if process.is_null() {
+                    continue;
+                }
+                if GetPriorityClass(process) == NORMAL_PRIORITY_CLASS {
+                    let _ = SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
+                }
+                let _ = CloseHandle(process);
+            }
+        }
     }
 
     /// Reaps exited runs whose root process & Job Object have zero live processes left.

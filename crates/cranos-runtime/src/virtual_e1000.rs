@@ -12,10 +12,11 @@
 //! - Legacy TX + Extended Context/Data TX with IPv4/TCP/UDP checksum offload and TCP Segmentation
 //!   Offload (TSO), plus Legacy RX with `RCTL.BSIZE/BSEX/SECRC` and `RXCSUM` offload reporting.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::guest_eth::{GUEST_MAC, ipv4_checksum, ipv4_transport_checksum};
 use crate::virtual_nvme::NvmeGuestMem;
 use crate::win_snapshot::bin::{BinReader, BinWriter};
 
@@ -40,7 +41,7 @@ pub const E1000_REVISION_ID: u8 = 0x03;
 /// EEPROM checksum target defined by Intel 8254x SDM §5.6.
 pub const E1000_EEPROM_CHECKSUM: u16 = 0xBABA;
 
-// Core register offsets
+use crate::guest_eth::GUEST_MAC;
 const REG_CTRL: u64 = 0x0000;
 const REG_CTRL_DUP: u64 = 0x0004;
 const REG_STATUS: u64 = 0x0008;
@@ -260,9 +261,12 @@ struct TxOffloadCtx {
     tse: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct TxAssembler {
     buf: Vec<u8>,
+    buf_len: usize,
+    seg_buf: Vec<u8>,
+    emit_buf: Vec<u8>,
     ctx: TxOffloadCtx,
     tso_ctx: TxOffloadCtx,
     use_tso: bool,
@@ -274,9 +278,33 @@ struct TxAssembler {
     legacy_cso: usize,
 }
 
+impl Clone for TxAssembler {
+    fn clone(&self) -> Self {
+        let mut buf = Vec::new();
+        if self.buf_len > 0 {
+            buf.extend_from_slice(&self.buf[..self.buf_len]);
+        }
+        Self {
+            buf,
+            buf_len: self.buf_len,
+            seg_buf: Vec::new(),
+            emit_buf: Vec::new(),
+            ctx: self.ctx,
+            tso_ctx: self.tso_ctx,
+            use_tso: self.use_tso,
+            popts: self.popts,
+            vlan_needed: self.vlan_needed,
+            vlan_tag: self.vlan_tag,
+            legacy_ic: self.legacy_ic,
+            legacy_css: self.legacy_css,
+            legacy_cso: self.legacy_cso,
+        }
+    }
+}
+
 impl TxAssembler {
     fn reset_packet(&mut self) {
-        self.buf.clear();
+        self.buf_len = 0;
         self.use_tso = false;
         self.popts = 0;
         self.vlan_needed = false;
@@ -287,9 +315,42 @@ impl TxAssembler {
     }
 
     fn reset_all(&mut self) {
+        self.buf.fill(0);
+        self.seg_buf.fill(0);
+        self.emit_buf.fill(0);
         self.reset_packet();
         self.ctx = TxOffloadCtx::default();
         self.tso_ctx = TxOffloadCtx::default();
+    }
+
+    fn append_dma<M: NvmeGuestMem>(&mut self, mem: &M, addr: u64, len: usize) {
+        if len == 0 || self.buf_len >= MAX_TX_PACKET_BYTES {
+            return;
+        }
+        let take = len.min(MAX_TX_PACKET_BYTES - self.buf_len);
+        let old = self.buf_len;
+        let new_end = old + take;
+        ensure_scratch_len(&mut self.buf, new_end);
+        if mem.read_gpa(addr, &mut self.buf[old..new_end]) {
+            self.buf_len = new_end;
+        }
+    }
+}
+
+fn ensure_scratch_len(buf: &mut Vec<u8>, len: usize) {
+    let min_cap = len.max(2048);
+    if buf.capacity() < min_cap {
+        buf.reserve_exact(min_cap - buf.len());
+    }
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+}
+
+fn ensure_scratch_cap(buf: &mut Vec<u8>, cap: usize) {
+    let min_cap = cap.max(2048);
+    if buf.capacity() < min_cap {
+        buf.reserve_exact(min_cap - buf.len());
     }
 }
 
@@ -514,7 +575,8 @@ impl VirtualE1000 {
         if !self.irq_asserted() {
             if self.line {
                 self.line = false;
-                self.line_free_ns = now_ns.saturating_add(u64::from(self.itr.max(ITR_LEAST)) * ITR_STEP_NS);
+                self.line_free_ns =
+                    now_ns.saturating_add(u64::from(self.itr.max(ITR_LEAST)) * ITR_STEP_NS);
             }
         } else if !self.line && now_ns >= self.line_free_ns {
             self.line = true;
@@ -1138,14 +1200,22 @@ impl VirtualE1000 {
             {
                 let crc_off = (offset + wrote) - frame.len();
                 let take = (4 - crc_off).min(chunk_len - wrote);
-                if !mem.write_gpa(buf_gpa.wrapping_add(wrote as u64), &crc[crc_off..crc_off + take]) {
+                if !mem.write_gpa(
+                    buf_gpa.wrapping_add(wrote as u64),
+                    &crc[crc_off..crc_off + take],
+                ) {
                     return false;
                 }
             }
             offset += chunk_len;
 
             let is_last = step + 1 == needed;
-            let status = RXD_STAT_DD | if is_last { RXD_STAT_EOP | rx_csum_flags } else { 0 };
+            let status = RXD_STAT_DD
+                | if is_last {
+                    RXD_STAT_EOP | rx_csum_flags
+                } else {
+                    0
+                };
             desc[8..10].copy_from_slice(&(chunk_len as u16).to_le_bytes());
             desc[10..12].copy_from_slice(&0u16.to_le_bytes());
             desc[12] = status;
@@ -1193,20 +1263,20 @@ impl VirtualE1000 {
             return RXD_STAT_IXSM;
         }
         let mut flags = 0u8;
-        if (self.rxcsum & RXCSUM_IPOFLD) != 0 && ipv4_checksum(&ip[..ihl]) == 0 {
+        if (self.rxcsum & RXCSUM_IPOFLD) != 0
+            && fold_ones_complement(ones_complement_sum(&ip[..ihl])) == 0
+        {
             flags |= RXD_STAT_IPCS;
         }
         let frag = u16::from_be_bytes([ip[6], ip[7]]) & 0x3FFF;
         if (self.rxcsum & RXCSUM_TUOFLD) != 0 && frag == 0 {
             let proto = ip[9];
-            let src = [ip[12], ip[13], ip[14], ip[15]];
-            let dst = [ip[16], ip[17], ip[18], ip[19]];
             let payload = &ip[ihl..total_len];
             let valid = match proto {
-                6 if payload.len() >= 20 => ipv4_transport_checksum(src, dst, 6, payload) == 0,
+                6 if payload.len() >= 20 => ipv4_pseudo_transport_checksum(ip, 6, payload) == 0,
                 17 if payload.len() >= 8 => {
                     let udp_ck = u16::from_be_bytes([payload[6], payload[7]]);
-                    udp_ck == 0 || ipv4_transport_checksum(src, dst, 17, payload) == 0
+                    udp_ck == 0 || ipv4_pseudo_transport_checksum(ip, 17, payload) == 0
                 }
                 _ => false,
             };
@@ -1314,19 +1384,11 @@ impl VirtualE1000 {
     }
 
     fn append_tx_dma<M: NvmeGuestMem>(&mut self, mem: &mut M, addr: u64, len: usize) {
-        if len == 0 || self.tx.buf.len() >= MAX_TX_PACKET_BYTES {
-            return;
-        }
-        let take = len.min(MAX_TX_PACKET_BYTES - self.tx.buf.len());
-        let old = self.tx.buf.len();
-        self.tx.buf.resize(old + take, 0);
-        if !mem.read_gpa(addr, &mut self.tx.buf[old..old + take]) {
-            self.tx.buf.truncate(old);
-        }
+        self.tx.append_dma(mem, addr, len);
     }
 
     fn flush_tx_packet<F: FnMut(&[u8])>(&mut self, on_tx: &mut F) {
-        let raw = core::mem::take(&mut self.tx.buf);
+        let raw_len = self.tx.buf_len;
         let use_tso = self.tx.use_tso;
         let popts = self.tx.popts;
         let vlan_needed = self.tx.vlan_needed;
@@ -1336,15 +1398,34 @@ impl VirtualE1000 {
         let legacy_cso = self.tx.legacy_cso;
         let ctx = self.tx.ctx;
         let tso_ctx = self.tx.tso_ctx;
-        self.tx.reset_packet();
+        let Self {
+            tx,
+            tctl,
+            vet,
+            phy,
+            stats,
+            total_tx_frames,
+            loopback_rx,
+            ..
+        } = self;
 
-        if raw.len() < 14 {
+        if raw_len < 14 {
+            tx.reset_packet();
             return;
         }
 
-        if use_tso && tso_ctx.tse && tso_ctx.mss > 0 && tso_ctx.hdrlen >= 34 && raw.len() >= tso_ctx.hdrlen {
+        let psp = (*tctl & TCTL_PSP) != 0;
+        let loopback = (phy[PHY_BMCR] & BMCR_LOOPBACK) != 0;
+        let vet_u16 = *vet as u16;
+
+        if use_tso
+            && tso_ctx.tse
+            && tso_ctx.mss > 0
+            && tso_ctx.hdrlen >= 34
+            && raw_len >= tso_ctx.hdrlen
+        {
             let hdrlen = tso_ctx.hdrlen;
-            let avail_payload = raw.len() - hdrlen;
+            let avail_payload = raw_len - hdrlen;
             let total_payload = if tso_ctx.paylen > 0 && tso_ctx.paylen <= avail_payload {
                 tso_ctx.paylen
             } else {
@@ -1353,26 +1434,28 @@ impl VirtualE1000 {
             let mss = tso_ctx.mss.max(1);
             let mut offset = 0usize;
             let mut seg_idx = 0usize;
-            let mut seg = Vec::with_capacity(hdrlen + mss + 4);
+            ensure_scratch_cap(&mut tx.seg_buf, hdrlen + mss + 4);
+            let raw = &tx.buf[..raw_len];
             while offset < total_payload || (total_payload == 0 && seg_idx == 0) {
                 let chunk_len = (total_payload - offset).min(mss);
                 let is_last = offset + chunk_len >= total_payload;
-                seg.clear();
-                seg.extend_from_slice(&raw[..hdrlen]);
-                seg.extend_from_slice(&raw[hdrlen + offset..hdrlen + offset + chunk_len]);
+                tx.seg_buf.clear();
+                tx.seg_buf.extend_from_slice(&raw[..hdrlen]);
+                tx.seg_buf
+                    .extend_from_slice(&raw[hdrlen + offset..hdrlen + offset + chunk_len]);
 
+                let seg = &mut tx.seg_buf;
                 if tso_ctx.ip && tso_ctx.ipcss + 20 <= seg.len() {
                     let ip_len = (seg.len() - tso_ctx.ipcss) as u16;
-                    seg[tso_ctx.ipcss + 2..tso_ctx.ipcss + 4].copy_from_slice(&ip_len.to_be_bytes());
-                    let id = u16::from_be_bytes([
-                        seg[tso_ctx.ipcss + 4],
-                        seg[tso_ctx.ipcss + 5],
-                    ])
-                    .wrapping_add(seg_idx as u16);
+                    seg[tso_ctx.ipcss + 2..tso_ctx.ipcss + 4]
+                        .copy_from_slice(&ip_len.to_be_bytes());
+                    let id = u16::from_be_bytes([seg[tso_ctx.ipcss + 4], seg[tso_ctx.ipcss + 5]])
+                        .wrapping_add(seg_idx as u16);
                     seg[tso_ctx.ipcss + 4..tso_ctx.ipcss + 6].copy_from_slice(&id.to_be_bytes());
                 } else if !tso_ctx.ip && tso_ctx.ipcss + 40 <= seg.len() {
                     let pay_len = (seg.len() - tso_ctx.ipcss - 40) as u16;
-                    seg[tso_ctx.ipcss + 4..tso_ctx.ipcss + 6].copy_from_slice(&pay_len.to_be_bytes());
+                    seg[tso_ctx.ipcss + 4..tso_ctx.ipcss + 6]
+                        .copy_from_slice(&pay_len.to_be_bytes());
                 }
 
                 let l4_len = seg.len().saturating_sub(tso_ctx.tucss) as u16;
@@ -1392,7 +1475,8 @@ impl VirtualE1000 {
                         seg[tso_ctx.tucss + 13] &= !0x80; // Clear CWR after first segment
                     }
                 } else if !tso_ctx.tcp && tso_ctx.tucss + 8 <= seg.len() {
-                    seg[tso_ctx.tucss + 4..tso_ctx.tucss + 6].copy_from_slice(&l4_len.to_be_bytes());
+                    seg[tso_ctx.tucss + 4..tso_ctx.tucss + 6]
+                        .copy_from_slice(&l4_len.to_be_bytes());
                 }
 
                 if (popts & TXD_POPTS_TXSM) != 0 && tso_ctx.tucso + 2 <= seg.len() {
@@ -1405,13 +1489,28 @@ impl VirtualE1000 {
                     }
                     seg[tso_ctx.tucso..tso_ctx.tucso + 2]
                         .copy_from_slice(&(ph as u16).to_be_bytes());
-                    put_checksum(&mut seg, tso_ctx.tucso, tso_ctx.tucss, tso_ctx.tucse);
+                    put_checksum(seg, tso_ctx.tucso, tso_ctx.tucss, tso_ctx.tucse);
                 }
                 if (popts & TXD_POPTS_IXSM) != 0 {
-                    put_checksum(&mut seg, tso_ctx.ipcso, tso_ctx.ipcss, tso_ctx.ipcse);
+                    put_checksum(seg, tso_ctx.ipcso, tso_ctx.ipcss, tso_ctx.ipcse);
                 }
 
-                self.emit_tx_frame(&seg, vlan_needed, vlan_tag, on_tx);
+                let frame_slice = if vlan_needed {
+                    build_vlan_frame(&mut tx.emit_buf, seg, vet_u16, vlan_tag, psp)
+                } else {
+                    if psp && seg.len() < 60 {
+                        seg.resize(60, 0);
+                    }
+                    seg.as_slice()
+                };
+                emit_tx_slice(
+                    frame_slice,
+                    stats,
+                    total_tx_frames,
+                    loopback,
+                    loopback_rx,
+                    on_tx,
+                );
                 offset += chunk_len;
                 seg_idx += 1;
                 if total_payload == 0 {
@@ -1419,91 +1518,161 @@ impl VirtualE1000 {
                 }
             }
             if seg_idx > 1 {
-                self.stats[STAT_TSCTC] = self.stats[STAT_TSCTC].saturating_add(1);
+                stats[STAT_TSCTC] = stats[STAT_TSCTC].saturating_add(1);
             }
+            tx.reset_packet();
             return;
         }
 
-        let mut pkt = raw;
-        if legacy_ic {
-            put_checksum(&mut pkt, legacy_cso, legacy_css, 0);
-        } else {
-            if (popts & TXD_POPTS_TXSM) != 0 {
-                put_checksum(&mut pkt, ctx.tucso, ctx.tucss, ctx.tucse);
+        let pkt_len = {
+            let pkt = &mut tx.buf[..raw_len];
+            if legacy_ic {
+                put_checksum(pkt, legacy_cso, legacy_css, 0);
+            } else {
+                if (popts & TXD_POPTS_TXSM) != 0 {
+                    put_checksum(pkt, ctx.tucso, ctx.tucss, ctx.tucse);
+                }
+                if (popts & TXD_POPTS_IXSM) != 0 {
+                    put_checksum(pkt, ctx.ipcso, ctx.ipcss, ctx.ipcse);
+                }
             }
-            if (popts & TXD_POPTS_IXSM) != 0 {
-                put_checksum(&mut pkt, ctx.ipcso, ctx.ipcss, ctx.ipcse);
-            }
-        }
-        self.emit_tx_frame(&pkt, vlan_needed, vlan_tag, on_tx);
-    }
-
-    fn emit_tx_frame<F: FnMut(&[u8])>(
-        &mut self,
-        pkt: &[u8],
-        vlan_needed: bool,
-        vlan_tag: u16,
-        on_tx: &mut F,
-    ) {
-        let mut frame = if vlan_needed && pkt.len() >= 12 {
-            let mut v = Vec::with_capacity(pkt.len() + 4);
-            v.extend_from_slice(&pkt[..12]);
-            v.extend_from_slice(&(self.vet as u16).to_be_bytes());
-            v.extend_from_slice(&vlan_tag.to_be_bytes());
-            v.extend_from_slice(&pkt[12..]);
-            v
-        } else {
-            pkt.to_vec()
+            raw_len
         };
-        if (self.tctl & TCTL_PSP) != 0 && frame.len() < 60 {
-            frame.resize(60, 0);
-        }
-        self.total_tx_frames = self.total_tx_frames.saturating_add(1);
-        self.record_tx_stats(&frame);
-        if (self.phy[PHY_BMCR] & BMCR_LOOPBACK) != 0 {
-            if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
-                self.loopback_rx.pop_front();
-            }
-            self.loopback_rx.push_back(frame);
+        let frame_slice = if vlan_needed {
+            build_vlan_frame(&mut tx.emit_buf, &tx.buf[..pkt_len], vet_u16, vlan_tag, psp)
+        } else if psp && pkt_len < 60 {
+            ensure_scratch_len(&mut tx.buf, 60);
+            tx.buf[pkt_len..60].fill(0);
+            &tx.buf[..60]
         } else {
-            on_tx(&frame);
-        }
-    }
-
-    fn add_stat64(&mut self, lo_idx: usize, hi_idx: usize, add: u64) {
-        let cur = u64::from(self.stats[lo_idx]) | (u64::from(self.stats[hi_idx]) << 32);
-        let next = cur.saturating_add(add);
-        self.stats[lo_idx] = next as u32;
-        self.stats[hi_idx] = (next >> 32) as u32;
-    }
-
-    fn record_tx_stats(&mut self, frame: &[u8]) {
-        self.stats[STAT_TPT] = self.stats[STAT_TPT].saturating_add(1);
-        self.stats[STAT_GPTC] = self.stats[STAT_GPTC].saturating_add(1);
-        let wire_bytes = (frame.len() + 4) as u64;
-        self.add_stat64(STAT_TOTL, STAT_TOTH, wire_bytes);
-        self.add_stat64(STAT_GOTCL, STAT_GOTCH, wire_bytes);
-        if frame.len() >= 6 {
-            if frame[..6] == [0xFF; 6] {
-                self.stats[STAT_BPTC] = self.stats[STAT_BPTC].saturating_add(1);
-            } else if (frame[0] & 1) != 0 {
-                self.stats[STAT_MPTC] = self.stats[STAT_MPTC].saturating_add(1);
-            }
-        }
+            &tx.buf[..pkt_len]
+        };
+        emit_tx_slice(
+            frame_slice,
+            stats,
+            total_tx_frames,
+            loopback,
+            loopback_rx,
+            on_tx,
+        );
+        tx.reset_packet();
     }
 
     fn record_rx_stats(&mut self, dst: &[u8; 6], wire_bytes: usize) {
         self.stats[STAT_TPR] = self.stats[STAT_TPR].saturating_add(1);
         self.stats[STAT_GPRC] = self.stats[STAT_GPRC].saturating_add(1);
         let b = wire_bytes as u64;
-        self.add_stat64(STAT_TORL, STAT_TORH, b);
-        self.add_stat64(STAT_GORCL, STAT_GORCH, b);
+        add_stat64(&mut self.stats, STAT_TORL, STAT_TORH, b);
+        add_stat64(&mut self.stats, STAT_GORCL, STAT_GORCH, b);
         if *dst == [0xFF; 6] {
             self.stats[STAT_BPRC] = self.stats[STAT_BPRC].saturating_add(1);
         } else if (dst[0] & 1) != 0 {
             self.stats[STAT_MPRC] = self.stats[STAT_MPRC].saturating_add(1);
         }
     }
+}
+
+fn build_vlan_frame<'a>(
+    emit_buf: &'a mut Vec<u8>,
+    pkt: &[u8],
+    vet: u16,
+    vlan_tag: u16,
+    psp: bool,
+) -> &'a [u8] {
+    let target_len = (pkt.len() + 4).max(if psp { 60 } else { 0 });
+    ensure_scratch_cap(emit_buf, target_len);
+    emit_buf.clear();
+    emit_buf.extend_from_slice(&pkt[..12]);
+    emit_buf.extend_from_slice(&vet.to_be_bytes());
+    emit_buf.extend_from_slice(&vlan_tag.to_be_bytes());
+    emit_buf.extend_from_slice(&pkt[12..]);
+    if psp && emit_buf.len() < 60 {
+        emit_buf.resize(60, 0);
+    }
+    emit_buf.as_slice()
+}
+
+fn emit_tx_slice<F: FnMut(&[u8])>(
+    frame: &[u8],
+    stats: &mut [u32; 64],
+    total_tx_frames: &mut u64,
+    loopback: bool,
+    loopback_rx: &mut VecDeque<Vec<u8>>,
+    on_tx: &mut F,
+) {
+    *total_tx_frames = total_tx_frames.saturating_add(1);
+    record_tx_stats(stats, frame);
+    if loopback {
+        let mut owned = if loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
+            loopback_rx.pop_front().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        owned.clear();
+        owned.extend_from_slice(frame);
+        loopback_rx.push_back(owned);
+    } else {
+        on_tx(frame);
+    }
+}
+
+fn add_stat64(stats: &mut [u32; 64], lo_idx: usize, hi_idx: usize, add: u64) {
+    let cur = u64::from(stats[lo_idx]) | (u64::from(stats[hi_idx]) << 32);
+    let next = cur.saturating_add(add);
+    stats[lo_idx] = next as u32;
+    stats[hi_idx] = (next >> 32) as u32;
+}
+
+fn record_tx_stats(stats: &mut [u32; 64], frame: &[u8]) {
+    stats[STAT_TPT] = stats[STAT_TPT].saturating_add(1);
+    stats[STAT_GPTC] = stats[STAT_GPTC].saturating_add(1);
+    let wire_bytes = (frame.len() + 4) as u64;
+    add_stat64(stats, STAT_TOTL, STAT_TOTH, wire_bytes);
+    add_stat64(stats, STAT_GOTCL, STAT_GOTCH, wire_bytes);
+    if frame.len() >= 6 {
+        if frame[..6] == [0xFF; 6] {
+            stats[STAT_BPTC] = stats[STAT_BPTC].saturating_add(1);
+        } else if (frame[0] & 1) != 0 {
+            stats[STAT_MPTC] = stats[STAT_MPTC].saturating_add(1);
+        }
+    }
+}
+
+fn ones_complement_sum(data: &[u8]) -> u64 {
+    let mut sum = 0u128;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for c in chunks {
+        sum += u128::from(u64::from_be_bytes(*c));
+    }
+    let (pairs, tail) = rem.as_chunks::<2>();
+    for p in pairs {
+        sum += u128::from(u16::from_be_bytes(*p));
+    }
+    if let [b] = tail {
+        sum += u128::from(u16::from_be_bytes([*b, 0]));
+    }
+    while sum > 0xFFFF_FFFF_FFFF_FFFF {
+        sum = (sum & 0xFFFF_FFFF_FFFF_FFFF) + (sum >> 64);
+    }
+    sum as u64
+}
+
+fn fold_ones_complement(mut sum: u64) -> u16 {
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn ipv4_pseudo_transport_checksum(ip: &[u8], proto: u8, payload: &[u8]) -> u16 {
+    let mut sum = ones_complement_sum(payload);
+    sum += u64::from(u16::from_be_bytes([ip[12], ip[13]]));
+    sum += u64::from(u16::from_be_bytes([ip[14], ip[15]]));
+    sum += u64::from(u16::from_be_bytes([ip[16], ip[17]]));
+    sum += u64::from(u16::from_be_bytes([ip[18], ip[19]]));
+    sum += u64::from(proto);
+    sum += payload.len() as u64;
+    fold_ones_complement(sum)
 }
 
 /// Computes the Intel 8254x hardware checksum insertion over `data[css..end]` (inclusive of `cse`
@@ -1517,15 +1686,7 @@ fn put_checksum(data: &mut [u8], cso: usize, css: usize, cse: usize) {
     if css >= end || cso + 2 > end {
         return;
     }
-    let mut sum = 0u32;
-    for chunk in data[css..end].chunks(2) {
-        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
-        sum += u32::from(word);
-    }
-    while sum > 0xFFFF {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    let mut ck = !(sum as u16);
+    let mut ck = fold_ones_complement(ones_complement_sum(&data[css..end]));
     if ck == 0 {
         ck = 0xFFFF;
     }
@@ -1536,15 +1697,70 @@ fn put_checksum(data: &mut [u8], cso: usize, css: usize, cse: usize) {
 /// `IOSup=1`), Subsys `8086:001E`, Device `8086:100E`, `mac`, and exact `0xBABA` checksum.
 fn build_eeprom(mac: [u8; 6]) -> [u16; 64] {
     let mut e = [
-        0x0000, 0x0000, 0x0000, 0x0000, 0xFFFF, 0x0000, 0x0000, 0x0000,
-        0x3000, 0x1000, 0x6403, E1000_SUBSYS_DEVICE_ID, E1000_SUBSYS_VENDOR_ID,
-        E1000_DEVICE_ID, E1000_VENDOR_ID, 0x3040,
-        0x0008, 0x2000, 0x7E14, 0x0048, 0x1000, 0x00D8, 0x0000, 0x2700,
-        0x6CC9, 0x3150, 0x0722, 0x040B, 0x0984, 0x0000, 0xC000, 0x0706,
-        0x1008, 0x0000, 0x0F04, 0x7FFF, 0x4D01, 0xFFFF, 0xFFFF, 0xFFFF,
-        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
-        0x0100, 0x4000, 0x121C, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
-        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0x0000,
+        0x0000,
+        0x0000,
+        0x0000,
+        0x0000,
+        0xFFFF,
+        0x0000,
+        0x0000,
+        0x0000,
+        0x3000,
+        0x1000,
+        0x6403,
+        E1000_SUBSYS_DEVICE_ID,
+        E1000_SUBSYS_VENDOR_ID,
+        E1000_DEVICE_ID,
+        E1000_VENDOR_ID,
+        0x3040,
+        0x0008,
+        0x2000,
+        0x7E14,
+        0x0048,
+        0x1000,
+        0x00D8,
+        0x0000,
+        0x2700,
+        0x6CC9,
+        0x3150,
+        0x0722,
+        0x040B,
+        0x0984,
+        0x0000,
+        0xC000,
+        0x0706,
+        0x1008,
+        0x0000,
+        0x0F04,
+        0x7FFF,
+        0x4D01,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0x0100,
+        0x4000,
+        0x121C,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0x0000,
     ];
     e[0] = u16::from_le_bytes([mac[0], mac[1]]);
     e[1] = u16::from_le_bytes([mac[2], mac[3]]);
@@ -1556,15 +1772,7 @@ fn build_eeprom(mac: [u8; 6]) -> [u16; 64] {
 
 /// Computes standard IEEE 802.3 Ethernet CRC-32 (FCS).
 pub fn ethernet_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crate::block_volume::crc32_ieee(data)
 }
 
 impl VirtualE1000 {
@@ -1593,12 +1801,49 @@ impl VirtualE1000 {
         w.put_bool(self.bus_master_enabled);
         w.put_u32(self.ioaddr);
         for &reg in &[
-            self.ctrl, self.ctrl_ext, self.eecd, self.eerd, self.mdic, self.fcal, self.fcah,
-            self.fct, self.fcttv, self.vet, self.fcrtl, self.fcrth, self.ledctl, self.pba,
-            self.wuc, self.wufc, self.wus, self.manc, self.swsm, self.icr, self.itr, self.ims,
-            self.rctl, self.rdbal, self.rdbah, self.rdlen, self.rdh, self.rdt, self.rdtr,
-            self.rxdctl, self.radv, self.rsrpd, self.rxcsum, self.tctl, self.tipg, self.tdbal,
-            self.tdbah, self.tdlen, self.tdh, self.tdt, self.tidv, self.txdctl, self.tadv,
+            self.ctrl,
+            self.ctrl_ext,
+            self.eecd,
+            self.eerd,
+            self.mdic,
+            self.fcal,
+            self.fcah,
+            self.fct,
+            self.fcttv,
+            self.vet,
+            self.fcrtl,
+            self.fcrth,
+            self.ledctl,
+            self.pba,
+            self.wuc,
+            self.wufc,
+            self.wus,
+            self.manc,
+            self.swsm,
+            self.icr,
+            self.itr,
+            self.ims,
+            self.rctl,
+            self.rdbal,
+            self.rdbah,
+            self.rdlen,
+            self.rdh,
+            self.rdt,
+            self.rdtr,
+            self.rxdctl,
+            self.radv,
+            self.rsrpd,
+            self.rxcsum,
+            self.tctl,
+            self.tipg,
+            self.tdbal,
+            self.tdbah,
+            self.tdlen,
+            self.tdh,
+            self.tdt,
+            self.tidv,
+            self.txdctl,
+            self.tadv,
         ] {
             w.put_u32(reg);
         }
@@ -1713,8 +1958,14 @@ impl VirtualE1000 {
         let tadv = r.take_u32()?;
         let eecd_phase = match r.take_u8()? {
             0 => EecdPhase::Idle,
-            1 => EecdPhase::Cmd { bits: r.take_u8()?, val: r.take_u16()? },
-            2 => EecdPhase::ReadOut { word: r.take_u16()?, bit_idx: r.take_u8()? },
+            1 => EecdPhase::Cmd {
+                bits: r.take_u8()?,
+                val: r.take_u16()?,
+            },
+            2 => EecdPhase::ReadOut {
+                word: r.take_u16()?,
+                bit_idx: r.take_u8()?,
+            },
             _ => return Err("invalid e1000 eecd_phase in snapshot"),
         };
         let eecd_do = r.take_bool()?;

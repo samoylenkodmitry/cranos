@@ -13,6 +13,34 @@ use crate::wifi::profile::{MAX_WIFI_STORE_BYTES, WifiProfile, WifiProfileStore};
 pub const WIFI_STORE_DIR: &str = "/esp/EFI/cranos";
 pub const WIFI_STORE_FILE_NAME: &str = "WIFI.KEY";
 pub const WIFI_STORE_PATH: &str = "/esp/EFI/cranos/WIFI.KEY";
+const WIFI_BACKUP_FILE_NAME: &str = "WIFI.BAK";
+const MAX_INLINE_ESP_PARTS: usize = 32;
+
+fn backup_name_buf(file_name: &str) -> ([u8; 12], usize) {
+    let stem = match file_name.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => file_name,
+    };
+    let mut out = [0u8; 12];
+    let mut len = 0usize;
+    for b in stem.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out[len] = b.to_ascii_uppercase();
+            len += 1;
+            if len == 8 {
+                break;
+            }
+        }
+    }
+    if len == 0 {
+        let rescue = b"RESCUE.BAK";
+        out[..rescue.len()].copy_from_slice(rescue);
+        (out, rescue.len())
+    } else {
+        out[len..len + 4].copy_from_slice(b".BAK");
+        (out, len + 4)
+    }
+}
 
 /// Canonical `<STEM>.BAK` backup name rule shared by FAT32 safe writes and Wi-Fi store checks.
 ///
@@ -20,80 +48,110 @@ pub const WIFI_STORE_PATH: &str = "/esp/EFI/cranos/WIFI.KEY";
 /// 8 ASCII alphanumeric / `_` / `-` characters uppercased, and appends `.BAK` (or `RESCUE.BAK`
 /// if the sanitized stem is empty).
 pub fn backup_file_name(file_name: &str) -> String {
-    let stem = match file_name.rsplit_once('.') {
-        Some((s, _)) if !s.is_empty() => s,
-        _ => file_name,
-    };
-    let clean: String = stem
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(8)
-        .collect();
-    if clean.is_empty() {
-        String::from("RESCUE.BAK")
-    } else {
-        format!("{}.BAK", clean.to_ascii_uppercase())
-    }
+    let (buf, len) = backup_name_buf(file_name);
+    let s = core::str::from_utf8(&buf[..len]).unwrap_or("RESCUE.BAK");
+    String::from(s)
 }
 
 /// Canonical backup filename for the private Wi-Fi credential store (`WIFI.BAK`).
 pub fn wifi_backup_file_name() -> String {
-    backup_file_name(WIFI_STORE_FILE_NAME)
+    String::from(WIFI_BACKUP_FILE_NAME)
 }
 
 /// Canonical full ESP path for the private Wi-Fi credential backup (`/esp/EFI/cranos/WIFI.BAK`).
 pub fn wifi_backup_path() -> String {
-    format!("{WIFI_STORE_DIR}/{}", wifi_backup_file_name())
+    format!("{WIFI_STORE_DIR}/{WIFI_BACKUP_FILE_NAME}")
 }
 
-fn is_real_credential_segment(seg: &str, canonical_bak: &str) -> bool {
-    let upper = seg.to_ascii_uppercase();
-    upper == WIFI_STORE_FILE_NAME
-        || upper == canonical_bak
-        || upper.starts_with("WIFI.KEY.")
-        || upper == "WIFI.DAT"
-        || upper.starts_with("WIFI.DAT.")
+fn starts_with_ascii_ignore_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_esp_mount_name(name: &str) -> bool {
+    starts_with_ascii_ignore_case(name, b"esp") && name.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_real_credential_segment(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case(WIFI_STORE_FILE_NAME)
+        || seg.eq_ignore_ascii_case(WIFI_BACKUP_FILE_NAME)
+        || starts_with_ascii_ignore_case(seg, b"WIFI.KEY.")
+        || seg.eq_ignore_ascii_case("WIFI.DAT")
+        || starts_with_ascii_ignore_case(seg, b"WIFI.DAT.")
+}
+
+struct EspComponents<'a> {
+    inline: [&'a str; MAX_INLINE_ESP_PARTS],
+    len: usize,
+    heap: Vec<&'a str>,
+}
+
+impl<'a> EspComponents<'a> {
+    const fn new() -> Self {
+        Self {
+            inline: [""; MAX_INLINE_ESP_PARTS],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        if self.heap.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    fn push(&mut self, seg: &'a str) {
+        if self.heap.is_empty() && self.len < MAX_INLINE_ESP_PARTS {
+            self.inline[self.len] = seg;
+            self.len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(self.len + 4);
+                self.heap.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.heap.push(seg);
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.heap.is_empty() {
+            self.len = self.len.saturating_sub(1);
+        } else {
+            self.heap.pop();
+        }
+    }
 }
 
 /// Normalizes an ESP-relative or `/esp*`-prefixed path into canonical path components,
 /// matching `fat32::resolve_esp` prefix stripping and `.` / `..` resolution.
-fn normalize_esp_components(path: &str) -> Vec<&str> {
+fn normalize_esp_components(path: &str) -> EspComponents<'_> {
     let mut trimmed = path.trim().trim_end_matches(['/', '\\']);
     let mut stripped_colon_prefix = false;
     // Strip `esp:` / `esp<digits>:` prefix (case-insensitive), matching `fat32::resolve_esp`.
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
-        let lower = prefix.to_ascii_lowercase();
-        if let Some(digits) = lower.strip_prefix("esp")
-            && (digits.is_empty() || digits.bytes().all(|b| b.is_ascii_digit()))
-        {
-            trimmed = rest;
-            stripped_colon_prefix = true;
-        }
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && is_esp_mount_name(prefix)
+    {
+        trimmed = rest;
+        stripped_colon_prefix = true;
     }
     let had_leading_sep = trimmed.starts_with(['/', '\\']);
-    let mut raw_parts: Vec<&str> = trimmed
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    // Strip leading `/esp` or `/esp<digits>` mount prefix only when no `esp*:` prefix was stripped.
-    if !stripped_colon_prefix
-        && had_leading_sep
-        && let Some(first) = raw_parts.first()
-    {
-        let lower = first.to_ascii_lowercase();
-        if let Some(digits) = lower.strip_prefix("esp")
-            && (digits.is_empty() || digits.bytes().all(|b| b.is_ascii_digit()))
-        {
-            raw_parts.remove(0);
+    let mut stack = EspComponents::new();
+    let mut first = true;
+    for seg in trimmed.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        // Strip leading `/esp` or `/esp<digits>` mount prefix only when no `esp*:` prefix was stripped.
+        if first {
+            first = false;
+            if !stripped_colon_prefix && had_leading_sep && is_esp_mount_name(seg) {
+                continue;
+            }
         }
-    }
-    let mut stack: Vec<&str> = Vec::with_capacity(raw_parts.len());
-    for seg in raw_parts {
         match seg {
             "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
+            ".." => stack.pop(),
             other => stack.push(other),
         }
     }
@@ -107,16 +165,53 @@ fn normalize_esp_components(path: &str) -> Vec<&str> {
 /// Used on reads, directory listings, and writes across all public file surfaces.
 pub fn is_restricted_secret_path(path: &str) -> bool {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    let canonical_bak = wifi_backup_file_name();
     for seg in trimmed.split(['/', '\\']) {
         if seg.is_empty() || seg == "." || seg == ".." {
             continue;
         }
-        if is_real_credential_segment(seg, &canonical_bak) {
+        if is_real_credential_segment(seg) {
             return true;
         }
     }
     is_secret_of_boot_volume(path)
+}
+
+pub(crate) fn is_restricted_secret_segments(segs: &[&str]) -> bool {
+    if segs.iter().any(|seg| is_restricted_secret_path(seg)) {
+        return true;
+    }
+    if segs.is_empty() {
+        return false;
+    }
+    let clean = segs.iter().all(|seg| {
+        !seg.is_empty()
+            && *seg != "."
+            && *seg != ".."
+            && !seg.contains(['/', '\\', ':'])
+            && seg.trim() == *seg
+    });
+    if clean {
+        return boot_secret_matches(segs);
+    }
+    let joined_len: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1);
+    if joined_len <= 512 {
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        for (i, seg) in segs.iter().enumerate() {
+            if i > 0 {
+                buf[pos] = b'/';
+                pos += 1;
+            }
+            let bytes = seg.as_bytes();
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            pos += bytes.len();
+        }
+        if let Ok(joined) = core::str::from_utf8(&buf[..pos]) {
+            return is_restricted_secret_path(joined);
+        }
+    }
+    let joined = segs.join("/");
+    !joined.is_empty() && is_restricted_secret_path(&joined)
 }
 
 /// Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
@@ -127,17 +222,21 @@ const BOOT_VOLUME_SECRETS: [&str; 10] = [
     crate::document::SECRET_FILE_NAME, "OPENED.BAK",
 ];
 
-/// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
-/// and spaces at the end of a FAT name.
-fn is_secret_of_boot_volume(path: &str) -> bool {
-    let parts = normalize_esp_components(path);
-    let [.., efi, cranos, name] = parts.as_slice() else {
+fn boot_secret_matches(parts: &[&str]) -> bool {
+    let [.., efi, cranos, name] = parts else {
         return false;
     };
     let name = name.trim_end_matches(['.', ' ']);
     efi.eq_ignore_ascii_case("EFI")
         && cranos.eq_ignore_ascii_case("cranos")
         && BOOT_VOLUME_SECRETS.iter().any(|secret| name.eq_ignore_ascii_case(secret))
+}
+
+/// Another file with the name `token` stays open, so this test needs the folder. Linux removes dots
+/// and spaces at the end of a FAT name.
+fn is_secret_of_boot_volume(path: &str) -> bool {
+    let parts = normalize_esp_components(path);
+    boot_secret_matches(parts.as_slice())
 }
 
 /// Returns `true` if writing to `path` would touch a private credential file directly OR create
@@ -149,12 +248,19 @@ pub fn is_restricted_secret_write_path(path: &str) -> bool {
         return true;
     }
     let parts = normalize_esp_components(path);
-    if parts.len() == 3
-        && parts[0].eq_ignore_ascii_case("EFI")
-        && parts[1].eq_ignore_ascii_case("cranos")
-        && [wifi_backup_file_name().as_str(), "LOCK.BAK", "LOCKTRY.BAK", "STORE.BAK"].contains(&backup_file_name(parts[2]).as_str())
+    if let [efi, cranos, file] = parts.as_slice()
+        && efi.eq_ignore_ascii_case("EFI")
+        && cranos.eq_ignore_ascii_case("cranos")
     {
-        return true;
+        let (buf, len) = backup_name_buf(file);
+        let bak = &buf[..len];
+        if bak == WIFI_BACKUP_FILE_NAME.as_bytes()
+            || bak == b"LOCK.BAK"
+            || bak == b"LOCKTRY.BAK"
+            || bak == b"STORE.BAK"
+        {
+            return true;
+        }
     }
     false
 }

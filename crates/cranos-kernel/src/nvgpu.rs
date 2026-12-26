@@ -19,6 +19,7 @@ use crate::ext4;
 use crate::kprintln;
 use crate::mem;
 use crate::ring0::{self, GpuDeviceInfo};
+use cranos_runtime::vram_layout::encode_gsp_rpc_record;
 
 const NVIDIA_VENDOR_ID: u16 = 0x10DE;
 const TU106M_DEVICE_ID: u16 = 0x1F14;
@@ -94,9 +95,6 @@ const QUEUE_SIZE: usize = 0x40000; // 256 KiB per queue (63 x 4 KiB slots)
 const GSP_MSG_HDR_SIZE: usize = 0x30;
 const GSP_RPC_HDR_SIZE: usize = 0x20;
 const GSP_MSG_MAX_PAGES: usize = 16;
-
-const NV_VGPU_MSG_SIGNATURE_VALID: u32 = 0x4350_5256; // "VRPC"
-const NV_VGPU_MSG_RESULT_RPC_PENDING: u32 = 0xFFFF_FFFF;
 
 // r570 RPC function IDs.
 const RPC_FN_FREE: u32 = 10;
@@ -240,6 +238,8 @@ struct NvGpuState {
     init_ms: u64,
     gsp_running: bool,
     last_errors: Vec<String>,
+    // Reusable GSP RPC transmit staging buffer (eliminates per-RPC 4-64 KiB heap allocs).
+    rpc_tx_buf: Vec<u8>,
 }
 
 #[repr(C, packed)]
@@ -1417,16 +1417,6 @@ fn fill_libos_log_ptes(phys: u64, size: usize) {
     flush_dma_range(phys, GSP_PAGE_SIZE);
 }
 
-fn rpc_checksum(buf: &[u8]) -> u32 {
-    let mut acc = 0u64;
-    for chunk in buf.chunks_exact(8) {
-        acc ^= u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-    }
-    ((acc >> 32) as u32) ^ (acc as u32)
-}
-
 impl NvGpuState {
     fn cmdq_wptr(&self) -> u32 {
         unsafe { read_volatile((self.cmdq_phys + 16) as *const u32) }
@@ -1454,29 +1444,25 @@ impl NvGpuState {
         unsafe { write_volatile((self.cmdq_phys + 32) as *mut u32, v) }
     }
 
-    fn send_rpc_record(&mut self, func: u32, payload: &[u8]) -> Result<(), String> {
-        let rpc_len = GSP_RPC_HDR_SIZE + payload.len();
-        let total_len = align_up_usize(GSP_MSG_HDR_SIZE + rpc_len, GSP_PAGE_SIZE);
-        let elem_count = (total_len / GSP_PAGE_SIZE) as u32;
-        if elem_count == 0 || elem_count as usize > GSP_MSG_MAX_PAGES {
-            return Err(format!("RPC record too large: {} pages", elem_count));
-        }
-
-        let mut msg = vec![0u8; total_len];
-        wr_u32_le(&mut msg, 36, self.cmdq_seq);
-        wr_u32_le(&mut msg, 40, elem_count);
-        // rpc_message_header_v03_00 starts at +0x30
-        wr_u32_le(&mut msg, 0x30 + 0, 3u32 << 24);
-        wr_u32_le(&mut msg, 0x30 + 4, NV_VGPU_MSG_SIGNATURE_VALID);
-        wr_u32_le(&mut msg, 0x30 + 8, rpc_len as u32);
-        wr_u32_le(&mut msg, 0x30 + 12, func);
-        wr_u32_le(&mut msg, 0x30 + 16, NV_VGPU_MSG_RESULT_RPC_PENDING);
-        wr_u32_le(&mut msg, 0x30 + 20, NV_VGPU_MSG_RESULT_RPC_PENDING);
-        wr_u32_le(&mut msg, 0x30 + 24, 0);
-        wr_u32_le(&mut msg, 0x30 + 28, 0);
-        msg[0x50..0x50 + payload.len()].copy_from_slice(payload);
-        let csum = rpc_checksum(&msg);
-        wr_u32_le(&mut msg, 32, csum);
+    fn send_rpc_record_parts(
+        &mut self,
+        func: u32,
+        prefix: &[u8],
+        body: &[u8],
+    ) -> Result<(), String> {
+        let total_len = encode_gsp_rpc_record(
+            &mut self.rpc_tx_buf,
+            self.cmdq_seq,
+            func,
+            prefix,
+            body,
+        )
+        .ok_or_else(|| {
+            format!(
+                "RPC record too large: payload={} bytes",
+                prefix.len() + body.len()
+            )
+        })?;
 
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
 
@@ -1504,7 +1490,7 @@ impl NvGpuState {
             let dst_phys = self.cmdq_phys + GSP_PAGE_SIZE as u64 + (wptr as u64) * GSP_PAGE_SIZE as u64;
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    msg.as_ptr().add(src_off),
+                    self.rpc_tx_buf.as_ptr().add(src_off),
                     dst_phys as *mut u8,
                     bytes,
                 );
@@ -1521,17 +1507,34 @@ impl NvGpuState {
         Ok(())
     }
 
-    fn send_rpc(&mut self, func: u32, payload: &[u8]) -> Result<(), String> {
+    fn send_rpc_with_prefix(
+        &mut self,
+        func: u32,
+        prefix: &[u8],
+        body: &[u8],
+    ) -> Result<(), String> {
         let max_chunk = GSP_MSG_MAX_PAGES * GSP_PAGE_SIZE - GSP_MSG_HDR_SIZE - GSP_RPC_HDR_SIZE;
-        let first = payload.len().min(max_chunk);
-        self.send_rpc_record(func, &payload[..first])?;
-        let mut off = first;
-        while off < payload.len() {
-            let take = (payload.len() - off).min(max_chunk);
-            self.send_rpc_record(RPC_FN_CONTINUATION_RECORD, &payload[off..off + take])?;
-            off += take;
+        let first_prefix = prefix.len().min(max_chunk);
+        let first_body = body.len().min(max_chunk - first_prefix);
+        self.send_rpc_record_parts(func, &prefix[..first_prefix], &body[..first_body])?;
+        let mut p_off = first_prefix;
+        let mut b_off = first_body;
+        while p_off < prefix.len() || b_off < body.len() {
+            let p_take = (prefix.len() - p_off).min(max_chunk);
+            let b_take = (body.len() - b_off).min(max_chunk - p_take);
+            self.send_rpc_record_parts(
+                RPC_FN_CONTINUATION_RECORD,
+                &prefix[p_off..p_off + p_take],
+                &body[b_off..b_off + b_take],
+            )?;
+            p_off += p_take;
+            b_off += b_take;
         }
         Ok(())
+    }
+
+    fn send_rpc(&mut self, func: u32, payload: &[u8]) -> Result<(), String> {
+        self.send_rpc_with_prefix(func, &[], payload)
     }
 
     fn recv_one_elem(&self, timeout_ms: u64) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1597,22 +1600,26 @@ impl NvGpuState {
             cpu::busy_wait_us(20);
         }
 
-        let mut rpc_bytes = vec![0u8; rpc_len];
-        let tail_avail = ((cnt - rptr) as usize) * GSP_PAGE_SIZE - GSP_MSG_HDR_SIZE;
-        let first_copy = rpc_len.min(tail_avail);
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (first_phys + GSP_MSG_HDR_SIZE as u64) as *const u8,
-                rpc_bytes.as_mut_ptr(),
-                first_copy,
-            );
-            if first_copy < rpc_len {
-                let wrap_phys = self.msgq_phys + GSP_PAGE_SIZE as u64;
+        let payload_len = rpc_len - GSP_RPC_HDR_SIZE;
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            let hdr_total = GSP_MSG_HDR_SIZE + GSP_RPC_HDR_SIZE;
+            let tail_avail = ((cnt - rptr) as usize) * GSP_PAGE_SIZE - hdr_total;
+            let first_copy = payload_len.min(tail_avail);
+            unsafe {
                 core::ptr::copy_nonoverlapping(
-                    wrap_phys as *const u8,
-                    rpc_bytes.as_mut_ptr().add(first_copy),
-                    rpc_len - first_copy,
+                    (first_phys + hdr_total as u64) as *const u8,
+                    payload.as_mut_ptr(),
+                    first_copy,
                 );
+                if first_copy < payload_len {
+                    let wrap_phys = self.msgq_phys + GSP_PAGE_SIZE as u64;
+                    core::ptr::copy_nonoverlapping(
+                        wrap_phys as *const u8,
+                        payload.as_mut_ptr().add(first_copy),
+                        payload_len - first_copy,
+                    );
+                }
             }
         }
 
@@ -1621,7 +1628,7 @@ impl NvGpuState {
         self.set_msgq_rptr(next_rptr);
         flush_dma_range(self.cmdq_phys, 64);
 
-        Ok((rpc_fn, rpc_res, rpc_bytes[GSP_RPC_HDR_SIZE..].to_vec()))
+        Ok((rpc_fn, rpc_res, payload))
     }
 
     fn wait_rpc(&mut self, want_fn: u32, expected_payload_min: usize, timeout_ms: u64) -> Result<Vec<u8>, String> {
@@ -1966,28 +1973,26 @@ pub(crate) fn gpu_temp_c() -> i32 {
     gpu_bar0().map(read_gpu_temp_c).unwrap_or(0)
 }
 
-pub(crate) fn rpc_rm_alloc_resp(
+fn rpc_rm_alloc_inner(
     client: u32,
     parent: u32,
     obj: u32,
     h_class: u32,
     params: &[u8],
+    keep_resp: bool,
 ) -> Result<Vec<u8>, String> {
     let st = unsafe { (*core::ptr::addr_of_mut!(GPU_STATE)).as_mut() }
         .ok_or_else(|| String::from("GSP not initialized"))?;
-    let mut payload = vec![0u8; 32 + params.len()];
-    wr_u32_le(&mut payload, 0, client);
-    wr_u32_le(&mut payload, 4, parent);
-    wr_u32_le(&mut payload, 8, obj);
-    wr_u32_le(&mut payload, 12, h_class);
-    wr_u32_le(&mut payload, 16, 0); // status
-    wr_u32_le(&mut payload, 20, params.len() as u32);
-    wr_u32_le(&mut payload, 24, 0); // flags
-    if !params.is_empty() {
-        payload[32..].copy_from_slice(params);
-    }
-    st.send_rpc(RPC_FN_GSP_RM_ALLOC, &payload)?;
-    let resp = st.wait_rpc(RPC_FN_GSP_RM_ALLOC, 32, 8000)?;
+    let mut hdr = [0u8; 32];
+    wr_u32_le(&mut hdr, 0, client);
+    wr_u32_le(&mut hdr, 4, parent);
+    wr_u32_le(&mut hdr, 8, obj);
+    wr_u32_le(&mut hdr, 12, h_class);
+    wr_u32_le(&mut hdr, 16, 0); // status
+    wr_u32_le(&mut hdr, 20, params.len() as u32);
+    wr_u32_le(&mut hdr, 24, 0); // flags
+    st.send_rpc_with_prefix(RPC_FN_GSP_RM_ALLOC, &hdr, params)?;
+    let mut resp = st.wait_rpc(RPC_FN_GSP_RM_ALLOC, 32, 8000)?;
     let status = rd_u32_le(&resp, 16)?;
     if status != 0 {
         return Err(format!(
@@ -1995,7 +2000,24 @@ pub(crate) fn rpc_rm_alloc_resp(
             client, parent, obj, h_class, status
         ));
     }
-    Ok(resp[32..].to_vec())
+    if keep_resp && resp.len() > 32 {
+        let keep = resp.len() - 32;
+        resp.copy_within(32.., 0);
+        resp.truncate(keep);
+        Ok(resp)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub(crate) fn rpc_rm_alloc_resp(
+    client: u32,
+    parent: u32,
+    obj: u32,
+    h_class: u32,
+    params: &[u8],
+) -> Result<Vec<u8>, String> {
+    rpc_rm_alloc_inner(client, parent, obj, h_class, params, true)
 }
 
 pub(crate) fn rpc_rm_alloc(
@@ -2005,7 +2027,7 @@ pub(crate) fn rpc_rm_alloc(
     h_class: u32,
     params: &[u8],
 ) -> Result<(), String> {
-    rpc_rm_alloc_resp(client, parent, obj, h_class, params).map(|_| ())
+    rpc_rm_alloc_inner(client, parent, obj, h_class, params, false).map(|_| ())
 }
 
 pub(crate) fn rpc_rm_control(
@@ -2016,18 +2038,15 @@ pub(crate) fn rpc_rm_control(
 ) -> Result<Vec<u8>, String> {
     let st = unsafe { (*core::ptr::addr_of_mut!(GPU_STATE)).as_mut() }
         .ok_or_else(|| String::from("GSP not initialized"))?;
-    let mut payload = vec![0u8; 24 + params.len()];
-    wr_u32_le(&mut payload, 0, client);
-    wr_u32_le(&mut payload, 4, obj);
-    wr_u32_le(&mut payload, 8, cmd);
-    wr_u32_le(&mut payload, 12, 0); // status
-    wr_u32_le(&mut payload, 16, params.len() as u32);
-    wr_u32_le(&mut payload, 20, 0); // flags
-    if !params.is_empty() {
-        payload[24..].copy_from_slice(params);
-    }
-    st.send_rpc(RPC_FN_GSP_RM_CONTROL, &payload)?;
-    let resp = st.wait_rpc(RPC_FN_GSP_RM_CONTROL, 24 + params.len(), 8000)?;
+    let mut hdr = [0u8; 24];
+    wr_u32_le(&mut hdr, 0, client);
+    wr_u32_le(&mut hdr, 4, obj);
+    wr_u32_le(&mut hdr, 8, cmd);
+    wr_u32_le(&mut hdr, 12, 0); // status
+    wr_u32_le(&mut hdr, 16, params.len() as u32);
+    wr_u32_le(&mut hdr, 20, 0); // flags
+    st.send_rpc_with_prefix(RPC_FN_GSP_RM_CONTROL, &hdr, params)?;
+    let mut resp = st.wait_rpc(RPC_FN_GSP_RM_CONTROL, 24 + params.len(), 8000)?;
     let status = rd_u32_le(&resp, 12)?;
     if status != 0 {
         return Err(format!(
@@ -2035,7 +2054,14 @@ pub(crate) fn rpc_rm_control(
             client, obj, cmd, status
         ));
     }
-    Ok(resp[24..].to_vec())
+    if resp.len() > 24 {
+        let keep = resp.len() - 24;
+        resp.copy_within(24.., 0);
+        resp.truncate(keep);
+        Ok(resp)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) fn rpc_set_page_directory(
@@ -2964,6 +2990,7 @@ fn init_gsp_hw_from_blobs(pci: GpuDeviceInfo, blobs: GspFirmwareBlobs) -> Result
         init_ms: 0,
         gsp_running: false,
         last_errors: Vec::new(),
+        rpc_tx_buf: Vec::new(),
     };
 
     // 11. Pre-enqueue GSP_SET_SYSTEM_INFO and SET_REGISTRY before starting GSP.

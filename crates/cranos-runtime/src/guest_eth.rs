@@ -11,6 +11,8 @@
 //!   before handing complete IPv4 datagrams to `guest_net::Router`.
 //! - Restoration of the 14-byte Ethernet II header (and >= 60-byte minimum frame padding) on RX.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -97,6 +99,11 @@ impl GuestNetRecovery {
             self.last_attempt_ns = Some(now_ns);
         }
         due
+    }
+
+    /// The time from which [`Self::should_retry`] is true for a guest without a lease.
+    pub fn next_retry_ns(&self) -> u64 {
+        self.last_attempt_ns.map_or(0, |prev| prev.saturating_add(self.interval_ns))
     }
 
     /// Records a successful lease recovery on the existing guest binding.
@@ -631,35 +638,76 @@ impl GuestEthBridge {
 
 /// Computes an RFC 1071 one's-complement checksum over `data`.
 pub fn ipv4_checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in data.chunks(2) {
-        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
-        sum += u32::from(word);
-    }
-    fold_ones_complement(sum)
+    fold_ones_complement(sum_ones_complement(data))
 }
 
 /// Computes an IPv4 pseudo-header + transport payload checksum (TCP or UDP).
 pub fn ipv4_transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
-    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
-    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
-    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
-    sum += u32::from(proto);
-    sum += payload.len() as u32;
-    for chunk in payload.chunks(2) {
-        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
-        sum += u32::from(word);
-    }
+    let sum = u64::from(u32::from_be_bytes(src))
+        + u64::from(u32::from_be_bytes(dst))
+        + u64::from(proto)
+        + payload.len() as u64
+        + sum_ones_complement(payload);
     fold_ones_complement(sum)
 }
 
-fn fold_ones_complement(mut sum: u32) -> u16 {
-    while sum > 0xFFFF {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+#[inline]
+pub(crate) fn sum_ones_complement(mut data: &[u8]) -> u64 {
+    // Up to 2^30 bytes fits inside 64-bit u32-pair accumulation with zero intermediate carry checks.
+    const MAX_CHUNK: usize = 1usize << 30;
+    if data.len() > MAX_CHUNK {
+        let mut total = 0u64;
+        while data.len() > MAX_CHUNK {
+            let (head, tail) = data.split_at(MAX_CHUNK);
+            total += u64::from(fold_raw_u64(sum_ones_complement(head)));
+            data = tail;
+        }
+        return total + sum_ones_complement(data);
     }
-    !(sum as u16)
+
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+    let (chunks16, mut rem) = data.as_chunks::<16>();
+    for c in chunks16 {
+        s0 += u64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        s1 += u64::from(u32::from_be_bytes([c[4], c[5], c[6], c[7]]));
+        s2 += u64::from(u32::from_be_bytes([c[8], c[9], c[10], c[11]]));
+        s3 += u64::from(u32::from_be_bytes([c[12], c[13], c[14], c[15]]));
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    if rem.len() >= 8 {
+        sum += u64::from(u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]));
+        sum += u64::from(u32::from_be_bytes([rem[4], rem[5], rem[6], rem[7]]));
+        rem = &rem[8..];
+    }
+    if rem.len() >= 4 {
+        sum += u64::from(u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]));
+        rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+        sum += u64::from(u16::from_be_bytes([rem[0], rem[1]]));
+        rem = &rem[2..];
+    }
+    if let Some(&odd) = rem.first() {
+        sum += u64::from(odd) << 8;
+    }
+    sum
+}
+
+#[inline]
+pub(crate) fn fold_raw_u64(mut sum: u64) -> u32 {
+    sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
+    sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
+    let mut s = ((sum as u32) & 0xFFFF) + ((sum as u32) >> 16);
+    s = (s & 0xFFFF) + (s >> 16);
+    s
+}
+
+#[inline]
+pub(crate) fn fold_ones_complement(sum: u64) -> u16 {
+    !(fold_raw_u64(sum) as u16)
 }
 
 impl GuestEthBridge {
@@ -695,6 +743,11 @@ impl GuestEthBridge {
             l3_dropped: r.take_u64()?,
         };
         r.finish()?;
-        Ok(Self { guest_mac, local_rx: VecDeque::new(), stats, ip_ident })
+        Ok(Self {
+            guest_mac,
+            local_rx: VecDeque::new(),
+            stats,
+            ip_ident,
+        })
     }
 }

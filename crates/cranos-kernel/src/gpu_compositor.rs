@@ -18,7 +18,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -39,6 +38,10 @@ use cranos_runtime::compositor::{
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::vram_layout::TextureFootprint;
+use cranos_runtime::wgpu_batch::{
+    MAX_SCRATCH_RETAIN_BYTES, pack_pitched_bgra_to_u32, stage_rgba_pitched_into,
+    trim_scratch_if_oversized,
+};
 
 /// One visible desktop layer supplied by `CranposeHost` in authoritative back-to-front z-order.
 pub struct DesktopLayerInput<'a> {
@@ -84,6 +87,108 @@ struct RetainedWindowTexture {
     pitch_bytes: u32,
     slice: UiVramSlice,
     last_seen_content_rev: u64,
+}
+
+struct PreparedLayerBacking {
+    host_id: HostWindowId,
+    width: u32,
+    height: u32,
+    pitch_bytes: u32,
+    slice: UiVramSlice,
+    content_rev: u64,
+    uploaded_bytes: u64,
+}
+
+#[inline]
+fn find_window_tex_idx(
+    textures: &[RetainedWindowTexture],
+    host_id: HostWindowId,
+    backing_gen: u64,
+) -> Option<usize> {
+    textures
+        .binary_search_by_key(&(host_id.0, backing_gen), |wt| {
+            (wt.host_id.0, wt.backing_gen)
+        })
+        .ok()
+}
+
+fn insert_window_tex_sorted(textures: &mut Vec<RetainedWindowTexture>, wt: RetainedWindowTexture) {
+    match textures.binary_search_by_key(&(wt.host_id.0, wt.backing_gen), |e| {
+        (e.host_id.0, e.backing_gen)
+    }) {
+        Ok(idx) => textures[idx] = wt,
+        Err(idx) => textures.insert(idx, wt),
+    }
+}
+
+fn retire_window_tex_for(
+    textures: &mut Vec<RetainedWindowTexture>,
+    retire_out: &mut Vec<(UiVramSlice, u64)>,
+    host_id: HostWindowId,
+    keep_gen: Option<u64>,
+    retire_fence: u64,
+) {
+    let start = textures.partition_point(|wt| wt.host_id.0 < host_id.0);
+    let mut end = start;
+    while end < textures.len() && textures[end].host_id == host_id {
+        end += 1;
+    }
+    if start == end {
+        return;
+    }
+    let mut kept: Option<RetainedWindowTexture> = None;
+    for wt in textures.drain(start..end) {
+        if keep_gen == Some(wt.backing_gen) {
+            kept = Some(wt);
+        } else {
+            retire_out.push((wt.slice, retire_fence));
+        }
+    }
+    if let Some(wt) = kept {
+        textures.insert(start, wt);
+    }
+}
+
+struct CaptureScratch {
+    raw: Vec<u8>,
+    packed: Vec<u32>,
+}
+
+impl CaptureScratch {
+    const fn new() -> Self {
+        Self {
+            raw: Vec::new(),
+            packed: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> (Vec<u8>, Vec<u32>) {
+        (
+            core::mem::take(&mut self.raw),
+            core::mem::take(&mut self.packed),
+        )
+    }
+
+    fn put(&mut self, mut raw: Vec<u8>, mut packed: Vec<u32>) {
+        if raw.capacity() > MAX_SCRATCH_RETAIN_BYTES {
+            trim_scratch_if_oversized(&mut raw, MAX_SCRATCH_RETAIN_BYTES);
+        }
+        if raw.capacity() > self.raw.capacity() {
+            self.raw = raw;
+        }
+        let max_packed = MAX_SCRATCH_RETAIN_BYTES / 4;
+        if packed.capacity() > max_packed {
+            trim_scratch_if_oversized(&mut packed, max_packed);
+        }
+        if packed.capacity() > self.packed.capacity() {
+            self.packed = packed;
+        }
+    }
+
+    fn release(&mut self) {
+        self.raw = Vec::new();
+        self.packed = Vec::new();
+    }
 }
 
 struct FrameTimingRing {
@@ -203,6 +308,8 @@ struct GpuCompositorState {
     planned_scratch: Vec<PlannedLayer>,
     ordered_ids_scratch: Vec<HostWindowId>,
     stale_ids_scratch: Vec<HostWindowId>,
+    prepared_backings_scratch: Vec<PreparedLayerBacking>,
+    retire_slices_scratch: Vec<(UiVramSlice, u64)>,
     upload_stage_scratch: Vec<u8>,
 }
 
@@ -240,6 +347,8 @@ impl GpuCompositorState {
             planned_scratch: Vec::new(),
             ordered_ids_scratch: Vec::new(),
             stale_ids_scratch: Vec::new(),
+            prepared_backings_scratch: Vec::new(),
+            retire_slices_scratch: Vec::new(),
             upload_stage_scratch: Vec::new(),
         }
     }
@@ -300,6 +409,10 @@ impl GpuCompositorState {
         self.ordered_ids_scratch.shrink_to_fit();
         self.stale_ids_scratch.clear();
         self.stale_ids_scratch.shrink_to_fit();
+        self.prepared_backings_scratch.clear();
+        self.prepared_backings_scratch.shrink_to_fit();
+        self.retire_slices_scratch.clear();
+        self.retire_slices_scratch.shrink_to_fit();
         self.upload_stage_scratch.clear();
         self.upload_stage_scratch.shrink_to_fit();
         self.active_scene_gen = self.active_scene_gen.wrapping_add(1);
@@ -355,6 +468,7 @@ impl GpuCompositorState {
 }
 
 static STATE: SpinMutex<GpuCompositorState> = SpinMutex::new(GpuCompositorState::new());
+static CAPTURE_SCRATCH: SpinMutex<CaptureScratch> = SpinMutex::new(CaptureScratch::new());
 static GPU_VISIBLE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHADOW_SYNCED_SEQ: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_READS: AtomicU64 = AtomicU64::new(0);
@@ -369,9 +483,12 @@ pub fn on_gpu_detach() {
     while CAPTURE_IN_FLIGHT.load(Ordering::Acquire) > 0 && cpu::now_nanos() < deadline {
         core::hint::spin_loop();
     }
-    let mut st = STATE.lock();
-    st.force_detach_all();
-    st.logged_gpu_active = false;
+    {
+        let mut st = STATE.lock();
+        st.force_detach_all();
+        st.logged_gpu_active = false;
+    }
+    CAPTURE_SCRATCH.lock().release();
 }
 
 /// Returns `true` when the GPU compositor is actively presenting the daily desktop.
@@ -583,7 +700,7 @@ fn abort_to_cpu_fallback(
 
 // Uploads tightly packed RGBA8/BGRA8 rows into a Turing 256-byte-pitched VRAM texture,
 // reusing `stage_scratch` when row pitch padding is required so steady-state uploads allocate
-// zero kernel heap buffers.
+// zero kernel heap buffers and cap retained staging capacity.
 fn upload_rgba_pitched(
     dst_va: u64,
     pitch_bytes: u32,
@@ -592,31 +709,15 @@ fn upload_rgba_pitched(
     rgba: &[u8],
     stage_scratch: &mut Vec<u8>,
 ) -> Result<u64, String> {
-    let row_bytes = (width as usize).saturating_mul(4);
-    let pitch = pitch_bytes as usize;
-    let total_src = row_bytes.saturating_mul(height as usize);
-    if rgba.len() < total_src || pitch < row_bytes {
-        return Err(String::from("source surface buffer smaller than geometry"));
+    let staged = stage_rgba_pitched_into(rgba, width, height, pitch_bytes, stage_scratch)
+        .map_err(String::from)?;
+    let upload_len = staged.len() as u64;
+    let res = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, staged));
+    if stage_scratch.capacity() > MAX_SCRATCH_RETAIN_BYTES {
+        trim_scratch_if_oversized(stage_scratch, MAX_SCRATCH_RETAIN_BYTES);
     }
-    if pitch == row_bytes {
-        nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, &rgba[..total_src]))?;
-        return Ok(total_src as u64);
-    }
-    let staged_len = pitch.saturating_mul(height as usize);
-    if stage_scratch.len() < staged_len {
-        stage_scratch.resize(staged_len, 0);
-    }
-    let staged = &mut stage_scratch[..staged_len];
-    for y in 0..height as usize {
-        let s = y * row_bytes;
-        let d = y * pitch;
-        staged[d..d + row_bytes].copy_from_slice(&rgba[s..s + row_bytes]);
-        if pitch > row_bytes {
-            staged[d + row_bytes..d + pitch].fill(0);
-        }
-    }
-    nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(dst_va, staged))?;
-    Ok(staged_len as u64)
+    res?;
+    Ok(upload_len)
 }
 
 /// Executes one incremental daily-desktop frame on the RTX 2070 GPU compositor.
@@ -661,16 +762,7 @@ pub fn compose_and_present(
     // BEFORE mutating `CompositorScene` or retiring any existing backing! If allocation or
     // upload fails (including forced alloc failure on resize), the previous backing and scene
     // stay 100% intact and the following repaint retries cleanly.
-    struct PreparedLayerBacking {
-        host_id: HostWindowId,
-        width: u32,
-        height: u32,
-        pitch_bytes: u32,
-        slice: UiVramSlice,
-        content_rev: u64,
-        uploaded_bytes: u64,
-    }
-    let mut prepared_backings: Vec<PreparedLayerBacking> = Vec::new();
+    st.prepared_backings_scratch.clear();
     let mut next_gen_hint = st.scene.as_ref().unwrap().next_backing_gen();
     for layer in layers {
         let needs_new_slice = match st.scene.as_ref().unwrap().window(layer.host_id) {
@@ -678,17 +770,15 @@ pub fn compose_and_present(
             Some(ex) => {
                 ex.surface_w != layer.width
                     || ex.surface_h != layer.height
-                    || !st
-                        .window_textures
-                        .iter()
-                        .any(|wt| wt.host_id == layer.host_id && wt.backing_gen == ex.backing_gen)
+                    || find_window_tex_idx(&st.window_textures, layer.host_id, ex.backing_gen)
+                        .is_none()
             }
         };
         if !needs_new_slice {
             continue;
         }
         if INJECT_ALLOC_FAIL.swap(false, Ordering::AcqRel) {
-            for p in prepared_backings.drain(..) {
+            for p in st.prepared_backings_scratch.drain(..) {
                 vram_arbiter::free_persistent_ui_slice(p.slice);
             }
             if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
@@ -710,7 +800,7 @@ pub fn compose_and_present(
         ) {
             Ok(s) => s,
             Err(e) => {
-                for p in prepared_backings.drain(..) {
+                for p in st.prepared_backings_scratch.drain(..) {
                     vram_arbiter::free_persistent_ui_slice(p.slice);
                 }
                 if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
@@ -735,7 +825,7 @@ pub fn compose_and_present(
             &mut st.upload_stage_scratch,
         ) {
             Ok(bytes) => {
-                prepared_backings.push(PreparedLayerBacking {
+                st.prepared_backings_scratch.push(PreparedLayerBacking {
                     host_id: layer.host_id,
                     width: layer.width,
                     height: layer.height,
@@ -747,7 +837,7 @@ pub fn compose_and_present(
             }
             Err(_) => {
                 vram_arbiter::free_persistent_ui_slice(slice);
-                for p in prepared_backings.drain(..) {
+                for p in st.prepared_backings_scratch.drain(..) {
                     vram_arbiter::free_persistent_ui_slice(p.slice);
                 }
                 if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
@@ -761,7 +851,7 @@ pub fn compose_and_present(
 
     // 1b. Commit authoritative window list, geometry, and content revisions into CompositorScene.
     let mut frame_uploads = 0u64;
-    let mut retire_slices: Vec<(UiVramSlice, u64)> = Vec::new();
+    st.retire_slices_scratch.clear();
     st.ordered_ids_scratch.clear();
     st.ordered_ids_scratch.extend(layers.iter().map(|l| l.host_id));
     {
@@ -776,12 +866,13 @@ pub fn compose_and_present(
         for &sid in &st.stale_ids_scratch {
             let rf = scene.active_retire_fence();
             scene.unmap_window(sid);
-            for wt in &st.window_textures {
-                if wt.host_id == sid {
-                    retire_slices.push((wt.slice, rf));
-                }
-            }
-            st.window_textures.retain(|wt| wt.host_id != sid);
+            retire_window_tex_for(
+                &mut st.window_textures,
+                &mut st.retire_slices_scratch,
+                sid,
+                None,
+                rf,
+            );
         }
 
         // Map, show/hide, move, resize, or mark content dirty for every live router window.
@@ -798,60 +889,65 @@ pub fn compose_and_present(
                         scene.resize_window(layer.host_id, layer.width, layer.height)
                     {
                         cur_gen = new_gen;
-                        for wt in &st.window_textures {
-                            if wt.host_id == layer.host_id && wt.backing_gen != new_gen {
-                                retire_slices.push((wt.slice, rf));
-                            }
-                        }
-                        st.window_textures
-                            .retain(|wt| wt.host_id != layer.host_id || wt.backing_gen == new_gen);
-                        if let Some(pos) = prepared_backings
+                        retire_window_tex_for(
+                            &mut st.window_textures,
+                            &mut st.retire_slices_scratch,
+                            layer.host_id,
+                            Some(new_gen),
+                            rf,
+                        );
+                        if let Some(pos) = st
+                            .prepared_backings_scratch
                             .iter()
                             .position(|p| p.host_id == layer.host_id)
                         {
-                            let prep = prepared_backings.swap_remove(pos);
+                            let prep = st.prepared_backings_scratch.swap_remove(pos);
                             let rev = scene.window(layer.host_id).map_or(1, |w| w.content_rev);
                             let _ = scene.mark_layer_uploaded(layer.host_id, new_gen, rev);
                             frame_uploads += 1;
                             st.uploads += 1;
                             st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
-                            st.window_textures.push(RetainedWindowTexture {
-                                host_id: layer.host_id,
-                                backing_gen: new_gen,
-                                width: prep.width,
-                                height: prep.height,
-                                pitch_bytes: prep.pitch_bytes,
-                                slice: prep.slice,
-                                last_seen_content_rev: prep.content_rev,
-                            });
+                            insert_window_tex_sorted(
+                                &mut st.window_textures,
+                                RetainedWindowTexture {
+                                    host_id: layer.host_id,
+                                    backing_gen: new_gen,
+                                    width: prep.width,
+                                    height: prep.height,
+                                    pitch_bytes: prep.pitch_bytes,
+                                    slice: prep.slice,
+                                    last_seen_content_rev: prep.content_rev,
+                                },
+                            );
                         }
                     }
-                } else if let Some(pos) = prepared_backings
+                } else if let Some(pos) = st
+                    .prepared_backings_scratch
                     .iter()
                     .position(|p| p.host_id == layer.host_id)
                 {
-                    let prep = prepared_backings.swap_remove(pos);
+                    let prep = st.prepared_backings_scratch.swap_remove(pos);
                     let rev = scene.window(layer.host_id).map_or(1, |w| w.content_rev);
                     let _ = scene.mark_layer_uploaded(layer.host_id, cur_gen, rev);
                     frame_uploads += 1;
                     st.uploads += 1;
                     st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
-                    st.window_textures.push(RetainedWindowTexture {
-                        host_id: layer.host_id,
-                        backing_gen: cur_gen,
-                        width: prep.width,
-                        height: prep.height,
-                        pitch_bytes: prep.pitch_bytes,
-                        slice: prep.slice,
-                        last_seen_content_rev: prep.content_rev,
-                    });
+                    insert_window_tex_sorted(
+                        &mut st.window_textures,
+                        RetainedWindowTexture {
+                            host_id: layer.host_id,
+                            backing_gen: cur_gen,
+                            width: prep.width,
+                            height: prep.height,
+                            pitch_bytes: prep.pitch_bytes,
+                            slice: prep.slice,
+                            last_seen_content_rev: prep.content_rev,
+                        },
+                    );
                 }
                 let _ = scene.move_window(layer.host_id, layer.dst_x, layer.dst_y);
-                let seen_rev = st
-                    .window_textures
-                    .iter()
-                    .find(|wt| wt.host_id == layer.host_id && wt.backing_gen == cur_gen)
-                    .map_or(0, |wt| wt.last_seen_content_rev);
+                let seen_rev = find_window_tex_idx(&st.window_textures, layer.host_id, cur_gen)
+                    .map_or(0, |idx| st.window_textures[idx].last_seen_content_rev);
                 if seen_rev != layer.content_rev {
                     let _ = scene.mark_content_dirty(layer.host_id, cur_gen, None);
                 }
@@ -872,25 +968,29 @@ pub fn compose_and_present(
                     opacity: layer.opacity,
                     backdrop_blur_radius: layer.backdrop_blur_radius,
                 });
-                if let Some(pos) = prepared_backings
+                if let Some(pos) = st
+                    .prepared_backings_scratch
                     .iter()
                     .position(|p| p.host_id == layer.host_id)
                     && let Some(mapped) = scene.window(layer.host_id).map(|w| (w.backing_gen, w.content_rev))
                 {
-                    let prep = prepared_backings.swap_remove(pos);
+                    let prep = st.prepared_backings_scratch.swap_remove(pos);
                     let _ = scene.mark_layer_uploaded(layer.host_id, mapped.0, mapped.1);
                     frame_uploads += 1;
                     st.uploads += 1;
                     st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
-                    st.window_textures.push(RetainedWindowTexture {
-                        host_id: layer.host_id,
-                        backing_gen: mapped.0,
-                        width: prep.width,
-                        height: prep.height,
-                        pitch_bytes: prep.pitch_bytes,
-                        slice: prep.slice,
-                        last_seen_content_rev: prep.content_rev,
-                    });
+                    insert_window_tex_sorted(
+                        &mut st.window_textures,
+                        RetainedWindowTexture {
+                            host_id: layer.host_id,
+                            backing_gen: mapped.0,
+                            width: prep.width,
+                            height: prep.height,
+                            pitch_bytes: prep.pitch_bytes,
+                            slice: prep.slice,
+                            last_seen_content_rev: prep.content_rev,
+                        },
+                    );
                 }
                 if !layer.visible {
                     let _ = scene.set_visible(layer.host_id, false);
@@ -912,10 +1012,10 @@ pub fn compose_and_present(
             scene.mark_background_dirty(PixelRect::new(0, 0, width, height));
         }
     }
-    for p in prepared_backings.drain(..) {
+    for p in st.prepared_backings_scratch.drain(..) {
         vram_arbiter::free_persistent_ui_slice(p.slice);
     }
-    for (slice, rf) in retire_slices {
+    for (slice, rf) in st.retire_slices_scratch.drain(..) {
         vram_arbiter::retire_persistent_ui(slice, rf, None);
     }
 
@@ -984,11 +1084,10 @@ pub fn compose_and_present(
         let Some(input) = layers.iter().find(|l| l.host_id == pl.window_id) else {
             continue;
         };
-        if let Some(wt) = st
-            .window_textures
-            .iter_mut()
-            .find(|wt| wt.host_id == pl.window_id && wt.backing_gen == pl.backing_gen)
+        if let Some(wt_idx) =
+            find_window_tex_idx(&st.window_textures, pl.window_id, pl.backing_gen)
         {
+            let wt = &mut st.window_textures[wt_idx];
             match upload_rgba_pitched(
                 wt.slice.gpu_va,
                 wt.pitch_bytes,
@@ -1063,13 +1162,11 @@ pub fn compose_and_present(
 
     for i in 0..st.planned_scratch.len() {
         let pl = st.planned_scratch[i];
-        let Some(wt) = st
-            .window_textures
-            .iter()
-            .find(|wt| wt.host_id == pl.window_id && wt.backing_gen == pl.backing_gen)
+        let Some(wt_idx) = find_window_tex_idx(&st.window_textures, pl.window_id, pl.backing_gen)
         else {
             continue;
         };
+        let wt = &st.window_textures[wt_idx];
         let Some(dst_bounds) = PixelRect::clip_signed(
             pl.dst_x,
             pl.dst_y,
@@ -1294,23 +1391,13 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
     let pitch = pitch_bytes as usize;
     let w = width as usize;
     let h = height as usize;
-    let mut raw = vec![0u8; pitch.saturating_mul(h)];
+    let (mut raw, mut packed_buf) = CAPTURE_SCRATCH.lock().take();
+    let raw_len = pitch.saturating_mul(h);
+    if raw.len() != raw_len {
+        raw.resize(raw_len, 0);
+    }
     let dl_ok = nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(slot_va, &mut raw)).is_ok();
-    let packed = if dl_ok {
-        let mut pbuf = vec![0u32; w.saturating_mul(h)];
-        let row_bytes = w * 4;
-        for y in 0..h {
-            let row_off = y * pitch;
-            let src_px = raw[row_off..row_off + row_bytes].as_chunks::<4>().0;
-            let dst_row = &mut pbuf[y * w..(y + 1) * w];
-            for (s, d) in src_px.iter().zip(dst_row.iter_mut()) {
-                *d = u32::from_le_bytes(*s);
-            }
-        }
-        Some(pbuf)
-    } else {
-        None
-    };
+    let packed_ok = dl_ok && pack_pitched_bgra_to_u32(&raw, pitch, w, h, &mut packed_buf).is_ok();
 
     let lease_seq = lease.visible_seq();
     let up_to_date = {
@@ -1319,12 +1406,12 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
         let mut published = false;
         // Validate scene generation & sequence BEFORE publishing into `fb.shadow` so a stale
         // read from a superseded scene or CPU takeover can NEVER overwrite newer shadow bytes!
-        if let Some(ref pbuf) = packed
+        if packed_ok
             && st.active_scene_gen == scene_gen
             && st.active_backend == CompositorBackendKind::GpuTexturedQuad
             && SHADOW_SYNCED_SEQ.load(Ordering::Acquire) < lease_seq
         {
-            fb::write_shadow_pixels_no_seq(pbuf);
+            fb::write_shadow_pixels_no_seq(&packed_buf);
             SHADOW_SYNCED_SEQ.store(lease_seq, Ordering::Release);
             CAPTURE_READS.fetch_add(1, Ordering::Relaxed);
             published = true;
@@ -1361,6 +1448,7 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
                 && st.active_backend == CompositorBackendKind::GpuTexturedQuad
                 && SHADOW_SYNCED_SEQ.load(Ordering::Acquire) >= lease_seq)
     };
+    CAPTURE_SCRATCH.lock().put(raw, packed_buf);
     CAPTURE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     up_to_date
 }

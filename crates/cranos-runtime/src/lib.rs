@@ -273,6 +273,7 @@ pub mod vcpu_sched;
 pub mod vlapic;
 pub mod vm_snapshot;
 pub mod vulkan;
+pub mod wgpu_batch;
 pub mod wgsl_pipeline;
 pub mod wifi;
 pub mod win_agent_proto;

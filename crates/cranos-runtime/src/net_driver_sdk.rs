@@ -17,10 +17,12 @@ use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 
 use crate::driver_sdk::{
     DeviceMatch, DriverCapability, DriverLaunchMode, DriverManifest, DriverPolicyError,
-    DriverRegistry, GrantHandle, GrantTable, IrqGrantTarget, MAX_DRIVER_DMA_BYTES, PciMmioReq,
+    DriverRegistry, GRANT_INFO_WIRE_LEN, GrantHandle, GrantTable, IrqGrantTarget,
+    MAX_DRIVER_DMA_BYTES, MAX_DRIVER_GRANTS, PciMmioReq,
 };
 use crate::driver_service::{RestartDecision, ServiceRestartPolicy, ServiceRunState};
 use crate::iommu_domain::{DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, PAGE_SIZE_4K};
+use crate::openai_sse::push_u64_dec;
 use crate::worker::{EACCES, EAGAIN, EINVAL, ENODEV, ENOSPC};
 
 /// Contract revision exported in kernel status and capability summaries.
@@ -438,7 +440,7 @@ pub struct ReceivedPacket {
 }
 
 /// Bounded outcome of one mediated NAPI poll invocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NapiPollOutcome {
     pub rx_packets: Vec<ReceivedPacket>,
     pub tx_completed: usize,
@@ -496,6 +498,55 @@ pub struct NicHostTelemetry {
     pub resets: u64,
 }
 
+impl NicHostTelemetry {
+    /// Formats telemetry counters as compact JSON into caller-owned `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"active_grants\":");
+        push_u64_dec(out, self.active_grants as u64);
+        out.push_str(",\"active_ring_leases\":");
+        push_u64_dec(out, self.active_ring_leases as u64);
+        out.push_str(",\"allocated_dma_bytes\":");
+        push_u64_dec(out, self.allocated_dma_bytes as u64);
+        out.push_str(",\"allocated_dma_pages\":");
+        push_u64_dec(out, self.allocated_dma_pages as u64);
+        out.push_str(",\"iommu_active\":");
+        out.push_str(if self.iommu_active { "true" } else { "false" });
+        out.push_str(",\"iommu_faulted\":");
+        out.push_str(if self.iommu_faulted { "true" } else { "false" });
+        out.push_str(",\"quarantined\":");
+        out.push_str(if self.quarantined { "true" } else { "false" });
+        out.push_str(",\"tx_packets\":");
+        push_u64_dec(out, self.tx_packets);
+        out.push_str(",\"tx_bytes\":");
+        push_u64_dec(out, self.tx_bytes);
+        out.push_str(",\"rx_packets\":");
+        push_u64_dec(out, self.rx_packets);
+        out.push_str(",\"rx_bytes\":");
+        push_u64_dec(out, self.rx_bytes);
+        out.push_str(",\"dropped_tx\":");
+        push_u64_dec(out, self.dropped_tx);
+        out.push_str(",\"dropped_rx\":");
+        push_u64_dec(out, self.dropped_rx);
+        out.push_str(",\"irqs_delivered\":");
+        push_u64_dec(out, self.irqs_delivered);
+        out.push_str(",\"irqs_coalesced\":");
+        push_u64_dec(out, self.irqs_coalesced);
+        out.push_str(",\"napi_polls\":");
+        push_u64_dec(out, self.napi_polls);
+        out.push_str(",\"blocked_invalid_requests\":");
+        push_u64_dec(out, self.blocked_invalid_requests);
+        out.push_str(",\"unauthorized_memory_accesses\":");
+        push_u64_dec(out, self.unauthorized_memory_accesses);
+        out.push_str(",\"unauthorized_device_accesses\":");
+        push_u64_dec(out, self.unauthorized_device_accesses);
+        out.push_str(",\"resets\":");
+        push_u64_dec(out, self.resets);
+        out.push('}');
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PostedRxSlot {
     desc_index: usize,
@@ -537,12 +588,12 @@ impl<T> RingRuntime<T> {
 
     fn advance_tail(&mut self) -> usize {
         let idx = self.tail;
-        self.tail = (self.tail + 1) % self.info.desc_count;
+        self.tail = (self.tail + 1) & (self.info.desc_count - 1);
         idx
     }
 
     fn advance_head(&mut self) {
-        self.head = (self.head + 1) % self.info.desc_count;
+        self.head = (self.head + 1) & (self.info.desc_count - 1);
     }
 
     #[inline]
@@ -804,21 +855,9 @@ impl MediatedNicHost {
             }
         }
 
-        let Some(mmio_handle) = find_grant_by_kind(&self.grants, &manifest.capabilities, |c| {
-            matches!(c, DriverCapability::PciMmio { .. })
-        }) else {
-            let _ = self.grants.revoke_all();
-            return Err(NetDriverError::Unauthorized);
-        };
-        let Some(dma_handle) = find_grant_by_kind(&self.grants, &manifest.capabilities, |c| {
-            matches!(c, DriverCapability::PciDma { .. })
-        }) else {
-            let _ = self.grants.revoke_all();
-            return Err(NetDriverError::IommuRequired);
-        };
-        let Some(irq_handle) = find_grant_by_kind(&self.grants, &manifest.capabilities, |c| {
-            matches!(c, DriverCapability::PciIrq { .. })
-        }) else {
+        let Some((mmio_handle, dma_handle, irq_handle)) =
+            resolve_nic_grant_handles(&self.grants, &manifest.capabilities)
+        else {
             let _ = self.grants.revoke_all();
             return Err(NetDriverError::Unauthorized);
         };
@@ -973,6 +1012,9 @@ impl MediatedNicHost {
         self.dma_backing = vec![0u8; total_dma_bytes];
         self.dma_iova_base = iova_base;
         self.allocated_dma_bytes = total_dma_bytes;
+        self.wire_rx_queue
+            .reserve(desc_count.min(MAX_WIRE_RX_QUEUE));
+        self.wire_rx_pool.reserve(desc_count.min(MAX_WIRE_RX_QUEUE));
         self.rx_ring = Some(RingRuntime::new(rx_info));
         self.tx_ring = Some(RingRuntime::new(tx_info));
         self.grants.record_granted();
@@ -1421,6 +1463,60 @@ impl MediatedNicHost {
         (irq_acknowledged, self.irq_masked, work_remaining)
     }
 
+    fn pop_rx_slot_into_dma(&mut self) -> Result<RxSlotDelivery, NetDriverError> {
+        let Some(rx_cap) = self
+            .rx_ring
+            .as_ref()
+            .and_then(|r| r.inflight.front())
+            .map(|s| s.capacity)
+        else {
+            return Ok(RxSlotDelivery::NoPostedRx);
+        };
+        let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
+        if pkt.len() > rx_cap {
+            self.dropped_rx = self.dropped_rx.saturating_add(1);
+            self.recycle_wire_buf(pkt);
+            return Ok(RxSlotDelivery::DroppedOversized);
+        }
+        let rx = self.rx_ring.as_mut().expect("checked");
+        let slot = rx.inflight.pop_front().expect("checked front");
+        rx.unmark_occupied(slot.buf_iova, slot.capacity);
+        let rel = match usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)) {
+            Ok(r) => r,
+            Err(_) => {
+                let len = pkt.len();
+                self.recycle_wire_buf(pkt);
+                return Err(NetDriverError::OutOfBoundsIova {
+                    iova: slot.buf_iova,
+                    len,
+                });
+            }
+        };
+        let Some(end) = rel
+            .checked_add(pkt.len())
+            .filter(|&e| e <= self.dma_backing.len())
+        else {
+            let len = pkt.len();
+            self.recycle_wire_buf(pkt);
+            return Err(NetDriverError::OutOfBoundsIova {
+                iova: slot.buf_iova,
+                len,
+            });
+        };
+        self.dma_backing[rel..end].copy_from_slice(&pkt);
+        rx.advance_head();
+        self.rx_packets = self.rx_packets.saturating_add(1);
+        self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
+        Ok(RxSlotDelivery::Delivered {
+            desc_index: slot.desc_index,
+            status_flags: RX_STATUS_DD
+                | RX_STATUS_EOP
+                | RX_STATUS_CSUM_IPV4_OK
+                | RX_STATUS_CSUM_L4_OK,
+            bytes: pkt,
+        })
+    }
+
     /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX
     /// delivery, streaming each RX packet to `on_rx(desc_index, status_flags, frame_bytes)` and
     /// recycling wire buffers for zero steady-state heap allocations.
@@ -1448,54 +1544,19 @@ impl MediatedNicHost {
         )?;
         let mut rx_completed = 0usize;
         while rx_completed < budget && !self.wire_rx_queue.is_empty() {
-            let Some(rx_cap) = self
-                .rx_ring
-                .as_ref()
-                .and_then(|r| r.inflight.front())
-                .map(|s| s.capacity)
-            else {
-                break;
-            };
-            let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
-            if pkt.len() > rx_cap {
-                self.dropped_rx = self.dropped_rx.saturating_add(1);
-                self.recycle_wire_buf(pkt);
-                continue;
-            }
-            let rx = self.rx_ring.as_mut().expect("checked");
-            let slot = rx.inflight.pop_front().expect("checked front");
-            rx.unmark_occupied(slot.buf_iova, slot.capacity);
-            let rel = match usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)) {
-                Ok(r) => r,
-                Err(_) => {
-                    let len = pkt.len();
-                    self.recycle_wire_buf(pkt);
-                    return Err(NetDriverError::OutOfBoundsIova {
-                        iova: slot.buf_iova,
-                        len,
-                    });
+            match self.pop_rx_slot_into_dma()? {
+                RxSlotDelivery::NoPostedRx => break,
+                RxSlotDelivery::DroppedOversized => continue,
+                RxSlotDelivery::Delivered {
+                    desc_index,
+                    status_flags,
+                    bytes,
+                } => {
+                    on_rx(desc_index, status_flags, &bytes);
+                    self.recycle_wire_buf(bytes);
+                    rx_completed += 1;
                 }
-            };
-            let Some(end) = rel
-                .checked_add(pkt.len())
-                .filter(|&e| e <= self.dma_backing.len())
-            else {
-                let len = pkt.len();
-                self.recycle_wire_buf(pkt);
-                return Err(NetDriverError::OutOfBoundsIova {
-                    iova: slot.buf_iova,
-                    len,
-                });
-            };
-            self.dma_backing[rel..end].copy_from_slice(&pkt);
-            rx.advance_head();
-            self.rx_packets = self.rx_packets.saturating_add(1);
-            self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
-            let status_flags =
-                RX_STATUS_DD | RX_STATUS_EOP | RX_STATUS_CSUM_IPV4_OK | RX_STATUS_CSUM_L4_OK;
-            on_rx(slot.desc_index, status_flags, &pkt);
-            self.recycle_wire_buf(pkt);
-            rx_completed += 1;
+            }
         }
         let (irq_acknowledged, irq_masked, work_remaining) = self.finish_napi_irq();
         Ok(NapiPollSummary {
@@ -1505,6 +1566,56 @@ impl MediatedNicHost {
             irq_masked,
             work_remaining,
         })
+    }
+
+    /// Buffer-reusing variant of [`Self::poll_napi`] writing RX packets into `out` and recycling
+    /// prior `out.rx_packets` buffers back into the wire RX pool for zero steady-state heap
+    /// allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_napi_into(
+        &mut self,
+        driver_id: u64,
+        irq_grant: GrantHandle,
+        rx_lease_id: RingLeaseId,
+        tx_lease_id: RingLeaseId,
+        budget: usize,
+        now_ns: u64,
+        out: &mut NapiPollOutcome,
+    ) -> Result<(), NetDriverError> {
+        for prev in out.rx_packets.drain(..) {
+            self.recycle_wire_buf(prev.bytes);
+        }
+        let tx_completed = self.poll_napi_prepare_and_retire_tx(
+            driver_id,
+            irq_grant,
+            rx_lease_id,
+            tx_lease_id,
+            budget,
+            now_ns,
+        )?;
+        while out.rx_packets.len() < budget && !self.wire_rx_queue.is_empty() {
+            match self.pop_rx_slot_into_dma()? {
+                RxSlotDelivery::NoPostedRx => break,
+                RxSlotDelivery::DroppedOversized => continue,
+                RxSlotDelivery::Delivered {
+                    desc_index,
+                    status_flags,
+                    bytes,
+                } => {
+                    out.rx_packets.push(ReceivedPacket {
+                        desc_index,
+                        status_flags,
+                        bytes,
+                    });
+                }
+            }
+        }
+        let (irq_acknowledged, irq_masked, work_remaining) = self.finish_napi_irq();
+        out.tx_completed = tx_completed;
+        out.irq_acknowledged = irq_acknowledged;
+        out.irq_masked = irq_masked;
+        out.work_remaining = work_remaining;
+        Ok(())
     }
 
     /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX delivery.
@@ -1517,72 +1628,17 @@ impl MediatedNicHost {
         budget: usize,
         now_ns: u64,
     ) -> Result<NapiPollOutcome, NetDriverError> {
-        let tx_completed = self.poll_napi_prepare_and_retire_tx(
+        let mut out = NapiPollOutcome::default();
+        self.poll_napi_into(
             driver_id,
             irq_grant,
             rx_lease_id,
             tx_lease_id,
             budget,
             now_ns,
+            &mut out,
         )?;
-        let rx_est = self
-            .wire_rx_queue
-            .len()
-            .min(self.rx_ring.as_ref().map_or(0, |r| r.inflight.len()))
-            .min(budget);
-        let mut rx_packets = Vec::with_capacity(rx_est);
-        while rx_packets.len() < budget && !self.wire_rx_queue.is_empty() {
-            let Some(rx_cap) = self
-                .rx_ring
-                .as_ref()
-                .and_then(|r| r.inflight.front())
-                .map(|s| s.capacity)
-            else {
-                break;
-            };
-            let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
-            if pkt.len() > rx_cap {
-                self.dropped_rx = self.dropped_rx.saturating_add(1);
-                self.recycle_wire_buf(pkt);
-                continue;
-            }
-            let rx = self.rx_ring.as_mut().expect("checked");
-            let slot = rx.inflight.pop_front().expect("checked front");
-            rx.unmark_occupied(slot.buf_iova, slot.capacity);
-            let rel = usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)).map_err(
-                |_| NetDriverError::OutOfBoundsIova {
-                    iova: slot.buf_iova,
-                    len: pkt.len(),
-                },
-            )?;
-            let end = rel
-                .checked_add(pkt.len())
-                .filter(|&e| e <= self.dma_backing.len())
-                .ok_or(NetDriverError::OutOfBoundsIova {
-                    iova: slot.buf_iova,
-                    len: pkt.len(),
-                })?;
-            self.dma_backing[rel..end].copy_from_slice(&pkt);
-            rx.advance_head();
-            self.rx_packets = self.rx_packets.saturating_add(1);
-            self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
-            rx_packets.push(ReceivedPacket {
-                desc_index: slot.desc_index,
-                status_flags: RX_STATUS_DD
-                    | RX_STATUS_EOP
-                    | RX_STATUS_CSUM_IPV4_OK
-                    | RX_STATUS_CSUM_L4_OK,
-                bytes: pkt,
-            });
-        }
-        let (irq_acknowledged, irq_masked, work_remaining) = self.finish_napi_irq();
-        Ok(NapiPollOutcome {
-            rx_packets,
-            tx_completed,
-            irq_acknowledged,
-            irq_masked,
-            work_remaining,
-        })
+        Ok(out)
     }
 
     fn raise_irq(&mut self, now_ns: u64) {
@@ -1878,13 +1934,15 @@ impl NicDriverSupervisor {
     }
 }
 
-/// Builds a standard IEEE 802.3 loopback/test Ethernet frame (`>= 60` bytes) with deterministic bytes.
-pub fn build_test_ethernet_frame(
+/// Zero-allocation variant of [`build_test_ethernet_frame`] writing the frame directly into
+/// caller-owned `out`.
+pub fn build_test_ethernet_frame_into(
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
     ethertype: u16,
     payload: &[u8],
-) -> Result<Vec<u8>, NetDriverError> {
+    out: &mut Vec<u8>,
+) -> Result<(), NetDriverError> {
     let _ = validate_unicast_mac(src_mac)?;
     let frame_len = ETH_HEADER_LEN
         .saturating_add(payload.len())
@@ -1896,11 +1954,24 @@ pub fn build_test_ethernet_frame(
             max: MAX_ETH_FRAME_BYTES,
         });
     }
-    let mut out = vec![0u8; frame_len];
+    out.clear();
+    out.resize(frame_len, 0);
     out[0..6].copy_from_slice(&dst_mac);
     out[6..12].copy_from_slice(&src_mac);
     out[12..14].copy_from_slice(&ethertype.to_be_bytes());
     out[ETH_HEADER_LEN..ETH_HEADER_LEN + payload.len()].copy_from_slice(payload);
+    Ok(())
+}
+
+/// Builds a standard IEEE 802.3 loopback/test Ethernet frame (`>= 60` bytes) with deterministic bytes.
+pub fn build_test_ethernet_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    ethertype: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetDriverError> {
+    let mut out = Vec::new();
+    build_test_ethernet_frame_into(dst_mac, src_mac, ethertype, payload, &mut out)?;
     Ok(out)
 }
 
@@ -1973,6 +2044,29 @@ pub struct NetDriverSelftestSummary {
     pub leaked_dma_bytes: usize,
     pub active_grants_after: usize,
     pub active_leases_after: usize,
+}
+
+impl NetDriverSelftestSummary {
+    /// Formats the selftest summary as compact JSON into caller-owned `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"tx_packets\":");
+        push_u64_dec(out, self.tx_packets);
+        out.push_str(",\"rx_packets\":");
+        push_u64_dec(out, self.rx_packets);
+        out.push_str(",\"blocked_invalid_requests\":");
+        push_u64_dec(out, self.blocked_invalid_requests);
+        out.push_str(",\"fault_recovery_cycles\":");
+        push_u64_dec(out, self.fault_recovery_cycles);
+        out.push_str(",\"leaked_dma_bytes\":");
+        push_u64_dec(out, self.leaked_dma_bytes as u64);
+        out.push_str(",\"active_grants_after\":");
+        push_u64_dec(out, self.active_grants_after as u64);
+        out.push_str(",\"active_leases_after\":");
+        push_u64_dec(out, self.active_leases_after as u64);
+        out.push('}');
+    }
 }
 
 /// Runs a deterministic in-kernel verification of mandatory IOMMU denial, bounded RX/TX ring
@@ -2185,25 +2279,40 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
     })
 }
 
-fn find_grant_by_kind(
+enum RxSlotDelivery {
+    NoPostedRx,
+    DroppedOversized,
+    Delivered {
+        desc_index: usize,
+        status_flags: u16,
+        bytes: Vec<u8>,
+    },
+}
+
+fn resolve_nic_grant_handles(
     table: &GrantTable,
     caps: &[DriverCapability],
-    pred: impl Fn(&DriverCapability) -> bool,
-) -> Option<GrantHandle> {
-    let raw = table.encode_active_grants();
-    for entry_bytes in raw
-        .as_chunks::<{ crate::driver_sdk::GRANT_INFO_WIRE_LEN }>()
-        .0
-    {
+) -> Option<(GrantHandle, GrantHandle, GrantHandle)> {
+    let mut raw = [0u8; MAX_DRIVER_GRANTS * GRANT_INFO_WIRE_LEN];
+    let written = table.encode_active_grants_into(&mut raw)?;
+    let mut mmio = None;
+    let mut dma = None;
+    let mut irq = None;
+    for entry_bytes in raw[..written].as_chunks::<GRANT_INFO_WIRE_LEN>().0 {
         let info = crate::driver_sdk::GrantInfoEntry::decode(entry_bytes)?;
-        if caps.iter().any(|cap| {
-            pred(cap)
-                && crate::driver_sdk::GrantInfoEntry::from_capability(info.handle, *cap) == info
-        }) {
-            return Some(info.handle);
+        for &cap in caps {
+            if crate::driver_sdk::GrantInfoEntry::from_capability(info.handle, cap) != info {
+                continue;
+            }
+            match cap {
+                DriverCapability::PciMmio { .. } if mmio.is_none() => mmio = Some(info.handle),
+                DriverCapability::PciDma { .. } if dma.is_none() => dma = Some(info.handle),
+                DriverCapability::PciIrq { .. } if irq.is_none() => irq = Some(info.handle),
+                _ => {}
+            }
         }
     }
-    None
+    Some((mmio?, dma?, irq?))
 }
 
 fn validate_buffer_span(

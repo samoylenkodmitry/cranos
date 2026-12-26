@@ -9,9 +9,10 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::{push_i32_dec, push_u64_dec};
 
 const _: () = assert!(MAX_WINDOWS <= 256);
 const _: () = assert!(MAX_MONITORS <= 8);
@@ -718,8 +719,11 @@ impl AppLayoutStore {
         Ok(out)
     }
 
-    /// Decodes and verifies a `CRNWSP01` binary blob, failing closed on any tamper or corruption.
-    pub fn decode(bytes: &[u8]) -> Result<Self, WorkspacePolicyError> {
+    fn decode_inner(
+        &mut self,
+        bytes: &[u8],
+        atomic_prevalidate: bool,
+    ) -> Result<(), WorkspacePolicyError> {
         const HEADER_BYTES: usize = 24;
         const ENTRY_BYTES: usize = 38;
         if bytes.len() < HEADER_BYTES + 4 || bytes.len() > MAX_LAYOUT_STORE_BYTES {
@@ -764,67 +768,84 @@ impl AppLayoutStore {
             ));
         }
 
-        let mut entries: Vec<RememberedAppLayout> = Vec::with_capacity(count);
-        let mut max_seq = 0u64;
-        for idx in 0..count {
-            let off = HEADER_BYTES + idx * ENTRY_BYTES;
-            let app_key_hash = AppKeyHash::new(
-                read_u64_le(payload, off)
-                    .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated hash"))?,
-            )?;
-            let preferred_monitor_id = MonitorId::new(read_u32_le(payload, off + 8).ok_or(
-                WorkspacePolicyError::CorruptLayoutStore("truncated monitor_id"),
-            )?)?;
-            let workspace_id = WorkspaceId::new(payload[off + 12])?;
-            let snap_zone = SnapZone::from_u8(payload[off + 13]).ok_or(
-                WorkspacePolicyError::CorruptLayoutStore("invalid snap_zone"),
-            )?;
-            let x = read_i32_le(payload, off + 14)
-                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated x"))?;
-            let y = read_i32_le(payload, off + 18)
-                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated y"))?;
-            let width = read_u32_le(payload, off + 22)
-                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated width"))?;
-            let height = read_u32_le(payload, off + 26)
-                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated height"))?;
-            let last_updated_seq = read_u64_le(payload, off + 30)
-                .ok_or(WorkspacePolicyError::CorruptLayoutStore("truncated seq"))?;
-            max_seq = max_seq.max(last_updated_seq);
-            let rec = RememberedAppLayout {
-                app_key_hash,
-                preferred_monitor_id,
-                workspace_id,
-                snap_zone,
-                floating_rect: LogicalRect::new(x, y, width, height),
-                last_updated_seq,
-            };
-            if entries
-                .last()
-                .is_none_or(|prev| prev.app_key_hash < app_key_hash)
-            {
-                entries.push(rec);
-            } else {
-                match entries.binary_search_by_key(&app_key_hash, |e| e.app_key_hash) {
-                    Ok(pos) => entries[pos] = rec,
-                    Err(pos) => entries.insert(pos, rec),
-                }
+        let body = &payload[HEADER_BYTES..];
+        let (chunks, _) = body.as_chunks::<ENTRY_BYTES>();
+        if atomic_prevalidate {
+            for chunk in chunks {
+                validate_remembered_app_chunk(chunk)?;
             }
         }
 
-        Ok(Self {
-            generation,
-            next_seq: max_seq.saturating_add(1),
-            entries,
-        })
+        self.entries.clear();
+        if self.entries.capacity() < count {
+            self.entries.reserve(count - self.entries.capacity());
+        }
+        let mut max_seq = 0u64;
+        for chunk in chunks {
+            let rec = if atomic_prevalidate {
+                decode_validated_app_chunk(chunk)
+            } else {
+                parse_remembered_app_chunk(chunk)?
+            };
+            max_seq = max_seq.max(rec.last_updated_seq);
+            if self
+                .entries
+                .last()
+                .is_none_or(|prev| prev.app_key_hash < rec.app_key_hash)
+            {
+                self.entries.push(rec);
+            } else {
+                match self
+                    .entries
+                    .binary_search_by_key(&rec.app_key_hash, |e| e.app_key_hash)
+                {
+                    Ok(pos) => self.entries[pos] = rec,
+                    Err(pos) => self.entries.insert(pos, rec),
+                }
+            }
+        }
+        self.generation = generation;
+        self.next_seq = max_seq.saturating_add(1);
+        Ok(())
+    }
+
+    /// Zero-allocation atomic decoder that validates and loads a `CRNWSP01` binary blob directly
+    /// into `self`, reusing existing `Vec` capacity. On any error, leaves `self` unchanged.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), WorkspacePolicyError> {
+        let atomic = !self.entries.is_empty();
+        let res = self.decode_inner(bytes, atomic);
+        if res.is_err() && !atomic {
+            self.entries.clear();
+        }
+        res
+    }
+
+    /// Decodes and verifies a `CRNWSP01` binary blob, failing closed on any tamper or corruption.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WorkspacePolicyError> {
+        let mut store = Self::new();
+        store.decode_inner(bytes, false)?;
+        Ok(store)
+    }
+
+    /// Reuses existing capacity to decode `bytes`, resetting `self` cleanly to empty on
+    /// corruption. Returns `true` on valid decode and `false` on corruption.
+    pub fn decode_or_default_into(&mut self, bytes: &[u8]) -> bool {
+        if self.decode_into(bytes).is_ok() {
+            true
+        } else {
+            self.entries.clear();
+            self.generation = 0;
+            self.next_seq = 1;
+            false
+        }
     }
 
     /// Decodes a `CRNWSP01` blob or falls back cleanly to an empty default store if corrupt.
     /// Returns `(store, true)` on valid decode and `(AppLayoutStore::new(), false)` on corruption.
     pub fn decode_or_default(bytes: &[u8]) -> (Self, bool) {
-        match Self::decode(bytes) {
-            Ok(store) => (store, true),
-            Err(_) => (Self::new(), false),
-        }
+        let mut store = Self::new();
+        let valid = store.decode_or_default_into(bytes);
+        (store, valid)
     }
 }
 
@@ -919,17 +940,21 @@ pub struct WorkspaceSelftestReport {
 impl WorkspaceSelftestReport {
     /// Writes this report as a compact JSON object without trailing newline directly into `out`.
     pub fn write_json_object(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "{{\"ok\":{},\"checks_passed\":{},\"tiling_insets_verified\":{},\"z_order_security_verified\":{},\"hotplug_rescue_verified\":{},\"mru_focus_verified\":{},\"layout_codec_verified\":{},\"error\":",
-            self.ok,
-            self.checks_passed,
-            self.tiling_insets_verified,
-            self.z_order_security_verified,
-            self.hotplug_rescue_verified,
-            self.mru_focus_verified,
-            self.layout_codec_verified,
-        );
+        out.push_str("{\"ok\":");
+        push_bool_str(out, self.ok);
+        out.push_str(",\"checks_passed\":");
+        push_u64_dec(out, u64::from(self.checks_passed));
+        out.push_str(",\"tiling_insets_verified\":");
+        push_bool_str(out, self.tiling_insets_verified);
+        out.push_str(",\"z_order_security_verified\":");
+        push_bool_str(out, self.z_order_security_verified);
+        out.push_str(",\"hotplug_rescue_verified\":");
+        push_bool_str(out, self.hotplug_rescue_verified);
+        out.push_str(",\"mru_focus_verified\":");
+        push_bool_str(out, self.mru_focus_verified);
+        out.push_str(",\"layout_codec_verified\":");
+        push_bool_str(out, self.layout_codec_verified);
+        out.push_str(",\"error\":");
         match &self.error {
             Some(e) => {
                 out.push('"');
@@ -1011,9 +1036,7 @@ impl WorkspaceWindowPolicy {
 
     /// Loads a persisted `CRNWSP01` layout store (falling back cleanly to empty if corrupt).
     pub fn load_layout_store_bytes(&mut self, bytes: &[u8]) -> bool {
-        let (store, valid) = AppLayoutStore::decode_or_default(bytes);
-        self.layout_store = store;
-        valid
+        self.layout_store.decode_or_default_into(bytes)
     }
 
     /// Returns a read-only reference to the per-app `CRNWSP01` layout store.
@@ -1638,6 +1661,19 @@ impl WorkspaceWindowPolicy {
         let mon = self
             .find_monitor(monitor_id)
             .ok_or(WorkspacePolicyError::UnknownMonitor(monitor_id))?;
+        if self.windows.len() <= 32 {
+            self.fill_z_order::<32>(monitor_id, mon, out)
+        } else {
+            self.fill_z_order::<MAX_WINDOWS>(monitor_id, mon, out)
+        }
+    }
+
+    fn fill_z_order<const CAP: usize>(
+        &self,
+        monitor_id: MonitorId,
+        mon: &MonitorState,
+        out: &mut [ZOrderEntry],
+    ) -> Result<usize, WorkspacePolicyError> {
         let active_ws = mon.active_workspace;
         let lock_active = self.lock_screen_active;
 
@@ -1646,7 +1682,7 @@ impl WorkspaceWindowPolicy {
         let mut occluder_first: Option<WindowId> = None;
         let mut occluder_count = 0usize;
 
-        let mut order = [(WindowLayer::Background, 0u64, WindowId(0), 0u16); MAX_WINDOWS];
+        let mut order = [(WindowLayer::Background, 0u64, WindowId(0), 0u16); CAP];
         let mut needed = 0usize;
 
         for (idx, win) in self.windows.iter().enumerate() {
@@ -1805,46 +1841,53 @@ impl WorkspaceWindowPolicy {
             .filter(|&&e| e)
             .count();
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":{},\"monitor_count\":{},\"primary_monitor_id\":",
-            WORKSPACE_LAYOUT_VERSION,
-            self.monitors.len(),
-        );
+        out.push_str("{\"ok\":true,\"format_magic\":\"CRNWSP01\",\"format_version\":");
+        push_u64_dec(out, u64::from(WORKSPACE_LAYOUT_VERSION));
+        out.push_str(",\"monitor_count\":");
+        push_u64_dec(out, self.monitors.len() as u64);
+        out.push_str(",\"primary_monitor_id\":");
         match self.primary_monitor_id() {
-            Some(id) => {
-                let _ = write!(out, "{}", id.0);
-            }
+            Some(id) => push_u64_dec(out, u64::from(id.0)),
             None => out.push_str("null"),
         }
-        let _ = write!(
-            out,
-            ",\"window_count\":{},\"lock_screen_active\":{},\"direct_scanout_monitors\":{},\"total_hotplug_rescues\":{},\"total_hotplug_restores\":{},\"remembered_app_layouts\":{},\"selftest_runs\":{},\"monitors\":[",
-            self.windows.len(),
-            self.lock_screen_active,
-            direct_scanout_monitors,
-            self.total_hotplug_rescues,
-            self.total_hotplug_restores,
-            self.layout_store.len(),
-            selftest_runs,
-        );
+        out.push_str(",\"window_count\":");
+        push_u64_dec(out, self.windows.len() as u64);
+        out.push_str(",\"lock_screen_active\":");
+        push_bool_str(out, self.lock_screen_active);
+        out.push_str(",\"direct_scanout_monitors\":");
+        push_u64_dec(out, direct_scanout_monitors as u64);
+        out.push_str(",\"total_hotplug_rescues\":");
+        push_u64_dec(out, self.total_hotplug_rescues);
+        out.push_str(",\"total_hotplug_restores\":");
+        push_u64_dec(out, self.total_hotplug_restores);
+        out.push_str(",\"remembered_app_layouts\":");
+        push_u64_dec(out, self.layout_store.len() as u64);
+        out.push_str(",\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"monitors\":[");
         for (idx, mon) in self.monitors.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"monitor_id\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"scale_pct\":{},\"primary\":{},\"active_workspace\":{},\"direct_scanout_eligible\":{}}}",
-                mon.area.id.0,
-                mon.area.bounds.x,
-                mon.area.bounds.y,
-                mon.area.bounds.width,
-                mon.area.bounds.height,
-                mon.area.scale_pct,
-                mon.area.is_primary,
-                mon.active_workspace.index(),
-                scanout_masks[idx],
-            );
+            out.push_str("{\"monitor_id\":");
+            push_u64_dec(out, u64::from(mon.area.id.0));
+            out.push_str(",\"x\":");
+            push_i32_dec(out, mon.area.bounds.x);
+            out.push_str(",\"y\":");
+            push_i32_dec(out, mon.area.bounds.y);
+            out.push_str(",\"width\":");
+            push_u64_dec(out, u64::from(mon.area.bounds.width));
+            out.push_str(",\"height\":");
+            push_u64_dec(out, u64::from(mon.area.bounds.height));
+            out.push_str(",\"scale_pct\":");
+            push_u64_dec(out, u64::from(mon.area.scale_pct));
+            out.push_str(",\"primary\":");
+            push_bool_str(out, mon.area.is_primary);
+            out.push_str(",\"active_workspace\":");
+            push_u64_dec(out, u64::from(mon.active_workspace.index()));
+            out.push_str(",\"direct_scanout_eligible\":");
+            push_bool_str(out, scanout_masks[idx]);
+            out.push('}');
         }
         out.push_str("],\"last_selftest\":");
         match last_selftest {
@@ -2152,8 +2195,60 @@ fn run_selftest_inner() -> Result<WorkspaceSelftestReport, String> {
     })
 }
 
-fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
-    Some(i32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+fn validate_remembered_app_chunk(chunk: &[u8; 38]) -> Result<(), WorkspacePolicyError> {
+    let app_key_hash = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    if app_key_hash == 0 {
+        return Err(WorkspacePolicyError::InvalidIdentifier("app_key_hash"));
+    }
+    let mon_id = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+    if mon_id == 0 {
+        return Err(WorkspacePolicyError::InvalidIdentifier("monitor_id"));
+    }
+    if !(MIN_WORKSPACE_INDEX..=MAX_WORKSPACE_INDEX).contains(&chunk[12]) {
+        return Err(WorkspacePolicyError::InvalidWorkspace(chunk[12]));
+    }
+    if SnapZone::from_u8(chunk[13]).is_none() {
+        return Err(WorkspacePolicyError::CorruptLayoutStore(
+            "invalid snap_zone",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_validated_app_chunk(chunk: &[u8; 38]) -> RememberedAppLayout {
+    let app_key_hash = AppKeyHash(u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]));
+    let preferred_monitor_id = MonitorId(u32::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11],
+    ]));
+    let workspace_id = WorkspaceId(chunk[12]);
+    let snap_zone = SnapZone::from_u8(chunk[13]).unwrap_or(SnapZone::Floating);
+    let x = i32::from_le_bytes([chunk[14], chunk[15], chunk[16], chunk[17]]);
+    let y = i32::from_le_bytes([chunk[18], chunk[19], chunk[20], chunk[21]]);
+    let width = u32::from_le_bytes([chunk[22], chunk[23], chunk[24], chunk[25]]);
+    let height = u32::from_le_bytes([chunk[26], chunk[27], chunk[28], chunk[29]]);
+    let last_updated_seq = u64::from_le_bytes([
+        chunk[30], chunk[31], chunk[32], chunk[33], chunk[34], chunk[35], chunk[36], chunk[37],
+    ]);
+    RememberedAppLayout {
+        app_key_hash,
+        preferred_monitor_id,
+        workspace_id,
+        snap_zone,
+        floating_rect: LogicalRect::new(x, y, width, height),
+        last_updated_seq,
+    }
+}
+
+fn parse_remembered_app_chunk(
+    chunk: &[u8; 38],
+) -> Result<RememberedAppLayout, WorkspacePolicyError> {
+    validate_remembered_app_chunk(chunk)?;
+    Ok(decode_validated_app_chunk(chunk))
 }
 
 fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
@@ -2164,16 +2259,31 @@ fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
+#[inline]
+fn push_bool_str(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
+}
+
 fn write_json_escaped(out: &mut String, input: &str) {
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {}
-            c => out.push(c),
+    let bytes = input.as_bytes();
+    let mut chunk_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if chunk_start < i {
+                out.push_str(&input[chunk_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {}
+            }
+            chunk_start = i + 1;
         }
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&input[chunk_start..]);
     }
 }

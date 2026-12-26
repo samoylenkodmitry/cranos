@@ -19,6 +19,7 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Transactional package update policy ABI version (`"CRPK"` v1.0).
 pub const PACKAGE_UPDATE_POLICY_ABI_VERSION: u64 = 0x4352_504B_0001_0000;
@@ -833,23 +834,56 @@ pub struct PackageUpdateSelftestReport {
     pub ledger_roundtrip_verified: bool,
 }
 
+const ABI_VERSION_HEX: &str = "0x4352504b00010000";
+
 impl PackageUpdateSelftestReport {
     /// Writes this self-test report as a compact JSON object without intermediate allocations.
     pub fn write_json_object(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        write!(
-            out,
-            "{{\"passed\":{},\"atomic_tx_verified\":{},\"offline_cache_verified\":{},\"layer_ref_guard_verified\":{},\"adversarial_probes_tested\":{},\"adversarial_probes_denied\":{},\"unauthorized_mutations\":{},\"churn_cycles_completed\":{},\"leaked_staging_slots\":{},\"ledger_roundtrip_verified\":{}}}",
-            self.passed,
-            self.atomic_tx_verified,
-            self.offline_cache_verified,
-            self.layer_ref_guard_verified,
-            self.adversarial_probes_tested,
-            self.adversarial_probes_denied,
-            self.unauthorized_mutations,
-            self.churn_cycles_completed,
-            self.leaked_staging_slots,
-            self.ledger_roundtrip_verified,
-        )
+        out.write_str("{\"passed\":")?;
+        write_bool_fmt(out, self.passed)?;
+        out.write_str(",\"atomic_tx_verified\":")?;
+        write_bool_fmt(out, self.atomic_tx_verified)?;
+        out.write_str(",\"offline_cache_verified\":")?;
+        write_bool_fmt(out, self.offline_cache_verified)?;
+        out.write_str(",\"layer_ref_guard_verified\":")?;
+        write_bool_fmt(out, self.layer_ref_guard_verified)?;
+        out.write_str(",\"adversarial_probes_tested\":")?;
+        write_u64_fmt(out, u64::from(self.adversarial_probes_tested))?;
+        out.write_str(",\"adversarial_probes_denied\":")?;
+        write_u64_fmt(out, u64::from(self.adversarial_probes_denied))?;
+        out.write_str(",\"unauthorized_mutations\":")?;
+        write_u64_fmt(out, self.unauthorized_mutations)?;
+        out.write_str(",\"churn_cycles_completed\":")?;
+        write_u64_fmt(out, u64::from(self.churn_cycles_completed))?;
+        out.write_str(",\"leaked_staging_slots\":")?;
+        write_u64_fmt(out, self.leaked_staging_slots as u64)?;
+        out.write_str(",\"ledger_roundtrip_verified\":")?;
+        write_bool_fmt(out, self.ledger_roundtrip_verified)?;
+        out.write_str("}")
+    }
+
+    fn write_json_object_str(&self, out: &mut String) {
+        out.push_str("{\"passed\":");
+        push_bool_str(out, self.passed);
+        out.push_str(",\"atomic_tx_verified\":");
+        push_bool_str(out, self.atomic_tx_verified);
+        out.push_str(",\"offline_cache_verified\":");
+        push_bool_str(out, self.offline_cache_verified);
+        out.push_str(",\"layer_ref_guard_verified\":");
+        push_bool_str(out, self.layer_ref_guard_verified);
+        out.push_str(",\"adversarial_probes_tested\":");
+        push_u64_dec(out, u64::from(self.adversarial_probes_tested));
+        out.push_str(",\"adversarial_probes_denied\":");
+        push_u64_dec(out, u64::from(self.adversarial_probes_denied));
+        out.push_str(",\"unauthorized_mutations\":");
+        push_u64_dec(out, self.unauthorized_mutations);
+        out.push_str(",\"churn_cycles_completed\":");
+        push_u64_dec(out, u64::from(self.churn_cycles_completed));
+        out.push_str(",\"leaked_staging_slots\":");
+        push_u64_dec(out, self.leaked_staging_slots as u64);
+        out.push_str(",\"ledger_roundtrip_verified\":");
+        push_bool_str(out, self.ledger_roundtrip_verified);
+        out.push('}');
     }
 }
 
@@ -872,6 +906,7 @@ struct ActiveTransaction {
 pub struct PackageTxManager {
     installed: Vec<InstalledPackage>,
     installed_index: Vec<(u64, u16)>,
+    installed_layer_index: Vec<(u64, u16)>,
     active_txs: Vec<ActiveTransaction>,
     cache: OfflineArtifactCache,
     layers: LayerRegistry,
@@ -891,6 +926,7 @@ impl PackageTxManager {
         Self {
             installed: Vec::new(),
             installed_index: Vec::new(),
+            installed_layer_index: Vec::new(),
             active_txs: Vec::new(),
             cache: OfflineArtifactCache::new(cache_quota_bytes),
             layers: LayerRegistry::new(),
@@ -902,6 +938,30 @@ impl PackageTxManager {
             offline_cache_hits: 0,
             network_fetches: 0,
             policy_denials: 0,
+        }
+    }
+
+    fn rebuild_installed_layer_index(&mut self) {
+        self.installed_layer_index.clear();
+        for (slot, pkg) in self.installed.iter().enumerate() {
+            let slot_u16 = slot as u16;
+            if let Some(layer) = pkg.active.layer_digest {
+                index_insert_sorted(
+                    &mut self.installed_layer_index,
+                    digest_key(&layer.0),
+                    slot_u16,
+                );
+            }
+            if let Some(prev) = pkg.previous_good
+                && let Some(layer) = prev.layer_digest
+                && Some(layer) != pkg.active.layer_digest
+            {
+                index_insert_sorted(
+                    &mut self.installed_layer_index,
+                    digest_key(&layer.0),
+                    slot_u16,
+                );
+            }
         }
     }
 
@@ -923,6 +983,7 @@ impl PackageTxManager {
             mgr.installed.push(pkg);
             index_insert_sorted(&mut mgr.installed_index, key, slot as u16);
         }
+        mgr.rebuild_installed_layer_index();
         let Self {
             installed,
             active_txs,
@@ -961,16 +1022,35 @@ impl PackageTxManager {
         last_selftest: Option<&PackageUpdateSelftestReport>,
         out: &mut impl fmt::Write,
     ) -> fmt::Result {
-        write!(
-            out,
-            "{{\"ok\":true,\"abi_version\":\"{PACKAGE_UPDATE_POLICY_ABI_VERSION:#018x}\",\"ledger_magic\":\"CRNPKG01\",\"atomic_staging\":true,\"anti_downgrade_default\":true,\"layer_ref_guard\":true,\"airgap_mode\":{airgap_mode},\"installed_packages\":{},\"active_transactions\":{},\"active_staging_slots\":{},\"cached_artifacts\":{},\"cache_used_bytes\":{},\"tracked_layers\":{},\"limits\":{{\"max_installed_packages\":{MAX_INSTALLED_PACKAGES},\"max_concurrent_txs\":{MAX_CONCURRENT_TXS},\"max_offline_cache_entries\":{MAX_OFFLINE_CACHE_ENTRIES},\"default_cache_quota_bytes\":{DEFAULT_CACHE_QUOTA_BYTES},\"max_layers\":{MAX_LAYERS}}},\"selftest_runs\":{selftest_runs},\"last_selftest\":",
-            self.installed.len(),
-            self.active_txs.len(),
-            self.active_staging_slots,
-            self.cache.entries().len(),
-            self.cache.used_bytes(),
-            self.layers.layers().len(),
-        )?;
+        out.write_str("{\"ok\":true,\"abi_version\":\"")?;
+        out.write_str(ABI_VERSION_HEX)?;
+        out.write_str("\",\"ledger_magic\":\"CRNPKG01\",\"atomic_staging\":true,\"anti_downgrade_default\":true,\"layer_ref_guard\":true,\"airgap_mode\":")?;
+        write_bool_fmt(out, airgap_mode)?;
+        out.write_str(",\"installed_packages\":")?;
+        write_u64_fmt(out, self.installed.len() as u64)?;
+        out.write_str(",\"active_transactions\":")?;
+        write_u64_fmt(out, self.active_txs.len() as u64)?;
+        out.write_str(",\"active_staging_slots\":")?;
+        write_u64_fmt(out, self.active_staging_slots as u64)?;
+        out.write_str(",\"cached_artifacts\":")?;
+        write_u64_fmt(out, self.cache.entries().len() as u64)?;
+        out.write_str(",\"cache_used_bytes\":")?;
+        write_u64_fmt(out, self.cache.used_bytes())?;
+        out.write_str(",\"tracked_layers\":")?;
+        write_u64_fmt(out, self.layers.layers().len() as u64)?;
+        out.write_str(",\"limits\":{\"max_installed_packages\":")?;
+        write_u64_fmt(out, MAX_INSTALLED_PACKAGES as u64)?;
+        out.write_str(",\"max_concurrent_txs\":")?;
+        write_u64_fmt(out, MAX_CONCURRENT_TXS as u64)?;
+        out.write_str(",\"max_offline_cache_entries\":")?;
+        write_u64_fmt(out, MAX_OFFLINE_CACHE_ENTRIES as u64)?;
+        out.write_str(",\"default_cache_quota_bytes\":")?;
+        write_u64_fmt(out, DEFAULT_CACHE_QUOTA_BYTES)?;
+        out.write_str(",\"max_layers\":")?;
+        write_u64_fmt(out, MAX_LAYERS as u64)?;
+        out.write_str("},\"selftest_runs\":")?;
+        write_u64_fmt(out, selftest_runs)?;
+        out.write_str(",\"last_selftest\":")?;
         match last_selftest {
             Some(report) => report.write_json_object(out)?,
             None => out.write_str("null")?,
@@ -987,17 +1067,56 @@ impl PackageTxManager {
         out: &mut String,
     ) {
         out.clear();
-        let _ = self.write_status_json(airgap_mode, selftest_runs, last_selftest, out);
+        out.push_str("{\"ok\":true,\"abi_version\":\"");
+        out.push_str(ABI_VERSION_HEX);
+        out.push_str("\",\"ledger_magic\":\"CRNPKG01\",\"atomic_staging\":true,\"anti_downgrade_default\":true,\"layer_ref_guard\":true,\"airgap_mode\":");
+        push_bool_str(out, airgap_mode);
+        out.push_str(",\"installed_packages\":");
+        push_u64_dec(out, self.installed.len() as u64);
+        out.push_str(",\"active_transactions\":");
+        push_u64_dec(out, self.active_txs.len() as u64);
+        out.push_str(",\"active_staging_slots\":");
+        push_u64_dec(out, self.active_staging_slots as u64);
+        out.push_str(",\"cached_artifacts\":");
+        push_u64_dec(out, self.cache.entries().len() as u64);
+        out.push_str(",\"cache_used_bytes\":");
+        push_u64_dec(out, self.cache.used_bytes());
+        out.push_str(",\"tracked_layers\":");
+        push_u64_dec(out, self.layers.layers().len() as u64);
+        out.push_str(",\"limits\":{\"max_installed_packages\":");
+        push_u64_dec(out, MAX_INSTALLED_PACKAGES as u64);
+        out.push_str(",\"max_concurrent_txs\":");
+        push_u64_dec(out, MAX_CONCURRENT_TXS as u64);
+        out.push_str(",\"max_offline_cache_entries\":");
+        push_u64_dec(out, MAX_OFFLINE_CACHE_ENTRIES as u64);
+        out.push_str(",\"default_cache_quota_bytes\":");
+        push_u64_dec(out, DEFAULT_CACHE_QUOTA_BYTES);
+        out.push_str(",\"max_layers\":");
+        push_u64_dec(out, MAX_LAYERS as u64);
+        out.push_str("},\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(report) => report.write_json_object_str(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::snapshot`] copying persistent state into
+    /// caller-owned `out` while reusing outer `Vec` and inner `String`/`Vec` capacities.
+    pub fn snapshot_into(&self, out: &mut PackageLedgerSnapshot) {
+        out.cache_quota_bytes = self.cache.quota_bytes();
+        copy_installed_slice_into(&self.installed, &mut out.installed);
+        copy_cached_slice_into(self.cache.entries(), &mut out.cached_artifacts);
+        copy_layers_slice_into(self.layers.layers(), &mut out.layers);
     }
 
     /// Snapshot all persistent state for `CRNPKG01` encoding.
     pub fn snapshot(&self) -> PackageLedgerSnapshot {
-        PackageLedgerSnapshot {
-            cache_quota_bytes: self.cache.quota_bytes(),
-            installed: self.installed.clone(),
-            cached_artifacts: self.cache.entries().to_vec(),
-            layers: self.layers.layers().to_vec(),
-        }
+        let mut snap = PackageLedgerSnapshot::default();
+        self.snapshot_into(&mut snap);
+        snap
     }
 
     /// Return live accounting and zero-leak staging statistics.
@@ -1310,6 +1429,8 @@ impl PackageTxManager {
             cached
         };
 
+        self.rebuild_installed_layer_index();
+
         let Self {
             installed,
             active_txs,
@@ -1340,7 +1461,8 @@ impl PackageTxManager {
     pub fn recover_all_after_power_loss(&mut self) -> usize {
         let count = self.active_txs.len();
         while !self.active_txs.is_empty() {
-            self.rollback_tx_by_index(0, RollbackReason::PowerLossRecovery);
+            let last = self.active_txs.len() - 1;
+            self.rollback_tx_by_index(last, RollbackReason::PowerLossRecovery);
         }
         count
     }
@@ -1377,14 +1499,15 @@ impl PackageTxManager {
     pub fn delete_layer(&mut self, digest: LayerDigest) -> Result<u64, PackageError> {
         let Self {
             installed,
+            installed_layer_index,
             active_txs,
             layers,
             policy_denials,
             ..
         } = self;
-        match layers
-            .delete_layer_with_guard(digest, |d| is_layer_protected(installed, active_txs, d))
-        {
+        match layers.delete_layer_with_guard(digest, |d| {
+            is_layer_protected_indexed(installed, installed_layer_index, active_txs, d)
+        }) {
             Ok(bytes) => Ok(bytes),
             Err(err) => {
                 *policy_denials += 1;
@@ -1397,11 +1520,14 @@ impl PackageTxManager {
     pub fn gc_unreferenced_layers(&mut self) -> GcReport {
         let Self {
             installed,
+            installed_layer_index,
             active_txs,
             layers,
             ..
         } = self;
-        layers.gc_unreferenced_with_guard(|d| is_layer_protected(installed, active_txs, d))
+        layers.gc_unreferenced_with_guard(|d| {
+            is_layer_protected_indexed(installed, installed_layer_index, active_txs, d)
+        })
     }
 
     fn find_tx_index(&self, tx_id: TxId) -> Result<usize, PackageError> {
@@ -1421,15 +1547,42 @@ impl PackageTxManager {
         {
             let Self {
                 installed,
+                installed_layer_index,
                 active_txs,
                 layers,
                 ..
             } = self;
-            let _ = layers
-                .delete_layer_with_guard(layer, |d| is_layer_protected(installed, active_txs, d));
+            let _ = layers.delete_layer_with_guard(layer, |d| {
+                is_layer_protected_indexed(installed, installed_layer_index, active_txs, d)
+            });
         }
         self.rolled_back_txs = self.rolled_back_txs.saturating_add(1);
     }
+}
+
+fn is_layer_protected_indexed(
+    installed: &[InstalledPackage],
+    layer_index: &[(u64, u16)],
+    active_txs: &[ActiveTransaction],
+    layer: LayerDigest,
+) -> bool {
+    let key = digest_key(&layer.0);
+    let mut pos = layer_index.partition_point(|&(k, _)| k < key);
+    while let Some(&(k, slot)) = layer_index.get(pos) {
+        if k != key {
+            break;
+        }
+        let pkg = &installed[usize::from(slot)];
+        if pkg.active.layer_digest == Some(layer)
+            || pkg
+                .previous_good
+                .is_some_and(|prev| prev.layer_digest == Some(layer))
+        {
+            return true;
+        }
+        pos += 1;
+    }
+    active_txs.iter().any(|tx| tx.target_layer == Some(layer))
 }
 
 fn is_artifact_protected(
@@ -1447,23 +1600,6 @@ fn is_artifact_protected(
         }
     }
     active_txs.iter().any(|tx| tx.expected_sha256 == *digest)
-}
-
-fn is_layer_protected(
-    installed: &[InstalledPackage],
-    active_txs: &[ActiveTransaction],
-    layer: LayerDigest,
-) -> bool {
-    for pkg in installed {
-        if pkg.active.layer_digest == Some(layer)
-            || pkg
-                .previous_good
-                .is_some_and(|prev| prev.layer_digest == Some(layer))
-        {
-            return true;
-        }
-    }
-    active_txs.iter().any(|tx| tx.target_layer == Some(layer))
 }
 
 fn ledger_encoded_len(
@@ -1581,8 +1717,11 @@ pub fn encode_ledger(snap: &PackageLedgerSnapshot) -> Result<Vec<u8>, PackageErr
     Ok(out)
 }
 
-/// Decode and authenticate a `CRNPKG01` binary ledger fail-closed.
-pub fn decode_ledger(bytes: &[u8]) -> Result<PackageLedgerSnapshot, PackageLedgerError> {
+fn decode_ledger_inner(
+    bytes: &[u8],
+    out: &mut PackageLedgerSnapshot,
+    atomic_prevalidate: bool,
+) -> Result<(), PackageLedgerError> {
     if bytes.len() < LEDGER_HEADER_BYTES + LEDGER_CRC_BYTES {
         return Err(PackageLedgerError::Truncated);
     }
@@ -1611,137 +1750,164 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<PackageLedgerSnapshot, PackageLedge
         return Err(PackageLedgerError::MalformedLayout);
     }
 
-    let mut pos = LEDGER_HEADER_BYTES;
-    let mut installed = Vec::with_capacity(installed_count);
-    for _ in 0..installed_count {
-        if pos + 2 > payload_end {
-            return Err(PackageLedgerError::Truncated);
+    if atomic_prevalidate {
+        let mut pos = LEDGER_HEADER_BYTES;
+        for _ in 0..installed_count {
+            validate_installed_slice(bytes, &mut pos, payload_end)?;
         }
-        let name_len = usize::from(bytes[pos]);
-        let has_prev = match bytes[pos + 1] {
-            0 => false,
-            1 => true,
-            _ => return Err(PackageLedgerError::InvalidDiscriminant),
-        };
-        pos += 2;
-        if pos + name_len > payload_end {
-            return Err(PackageLedgerError::Truncated);
+        for _ in 0..cache_count {
+            validate_cached_slice(bytes, &mut pos, payload_end)?;
         }
-        let name = core::str::from_utf8(&bytes[pos..pos + name_len])
-            .map_err(|_| PackageLedgerError::InvalidUtf8)?;
-        validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
-        pos += name_len;
-        let active = decode_revision(bytes, &mut pos, payload_end)?;
-        let previous_good = if has_prev {
-            Some(decode_revision(bytes, &mut pos, payload_end)?)
-        } else {
-            None
-        };
-        installed.push(InstalledPackage {
-            canonical_id: String::from(name),
-            active,
-            previous_good,
-        });
-    }
-
-    let mut cached_artifacts = Vec::with_capacity(cache_count);
-    for _ in 0..cache_count {
-        if pos + 4 > payload_end {
-            return Err(PackageLedgerError::Truncated);
+        for _ in 0..layer_count {
+            validate_layer_slice(bytes, &mut pos, payload_end)?;
         }
-        let name_len = usize::from(bytes[pos]);
-        let source = PackageSource::from_u8(bytes[pos + 1])
-            .ok_or(PackageLedgerError::InvalidDiscriminant)?;
-        let pinned = match bytes[pos + 2] {
-            0 => false,
-            1 => true,
-            _ => return Err(PackageLedgerError::InvalidDiscriminant),
-        };
-        pos += 4;
-        if pos + name_len + 60 > payload_end {
-            return Err(PackageLedgerError::Truncated);
-        }
-        let name = core::str::from_utf8(&bytes[pos..pos + name_len])
-            .map_err(|_| PackageLedgerError::InvalidUtf8)?;
-        validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
-        pos += name_len;
-        let version = SemVer::new(
-            read_u32(bytes, pos),
-            read_u32(bytes, pos + 4),
-            read_u32(bytes, pos + 8),
-        );
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(&bytes[pos + 12..pos + 44]);
-        if is_zero_digest(&sha256) {
-            return Err(PackageLedgerError::PolicyViolation(
-                PackageError::InvalidDigest,
-            ));
-        }
-        let size_bytes = read_u64(bytes, pos + 44);
-        let last_used_ms = read_u64(bytes, pos + 52);
-        pos += 60;
-        cached_artifacts.push(CachedArtifact {
-            canonical_id: String::from(name),
-            version,
-            sha256,
-            source,
-            size_bytes,
-            pinned,
-            last_used_ms,
-        });
-    }
-
-    let mut layers = Vec::with_capacity(layer_count);
-    for _ in 0..layer_count {
-        if pos + 42 > payload_end {
-            return Err(PackageLedgerError::Truncated);
-        }
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(&bytes[pos..pos + 32]);
-        let digest = LayerDigest(raw);
-        if !digest.is_valid() {
-            return Err(PackageLedgerError::PolicyViolation(
-                PackageError::InvalidDigest,
-            ));
-        }
-        let size_bytes = read_u64(bytes, pos + 32);
-        let ref_count = usize::from(u16::from_le_bytes([bytes[pos + 40], bytes[pos + 41]]));
-        pos += 42;
-        if ref_count > MAX_CONTAINERS_PER_LAYER || pos + ref_count * 8 > payload_end {
+        if pos != payload_end {
             return Err(PackageLedgerError::MalformedLayout);
         }
-        let mut pinned_containers = Vec::with_capacity(ref_count);
-        for _ in 0..ref_count {
-            pinned_containers.push(ContainerId(read_u64(bytes, pos)));
-            pos += 8;
-        }
-        layers.push(LayerRecord {
-            digest,
-            size_bytes,
-            pinned_containers,
-        });
     }
 
-    if pos != payload_end {
+    let mut pos = LEDGER_HEADER_BYTES;
+    let validate_fields = !atomic_prevalidate;
+    if out.installed.capacity() < installed_count {
+        out.installed
+            .reserve(installed_count - out.installed.capacity());
+    }
+    for idx in 0..installed_count {
+        let (name, active, previous_good) =
+            parse_installed_record(bytes, &mut pos, payload_end, validate_fields)?;
+        if idx < out.installed.len() {
+            let slot = &mut out.installed[idx];
+            slot.canonical_id.clear();
+            slot.canonical_id.push_str(name);
+            slot.active = active;
+            slot.previous_good = previous_good;
+        } else {
+            out.installed.push(InstalledPackage {
+                canonical_id: String::from(name),
+                active,
+                previous_good,
+            });
+        }
+    }
+    out.installed.truncate(installed_count);
+
+    if out.cached_artifacts.capacity() < cache_count {
+        out.cached_artifacts
+            .reserve(cache_count - out.cached_artifacts.capacity());
+    }
+    for idx in 0..cache_count {
+        let rec = parse_cached_record(bytes, &mut pos, payload_end, validate_fields)?;
+        if idx < out.cached_artifacts.len() {
+            let slot = &mut out.cached_artifacts[idx];
+            slot.canonical_id.clear();
+            slot.canonical_id.push_str(rec.name);
+            slot.version = rec.version;
+            slot.sha256 = rec.sha256;
+            slot.source = rec.source;
+            slot.size_bytes = rec.size_bytes;
+            slot.pinned = rec.pinned;
+            slot.last_used_ms = rec.last_used_ms;
+        } else {
+            out.cached_artifacts.push(CachedArtifact {
+                canonical_id: String::from(rec.name),
+                version: rec.version,
+                sha256: rec.sha256,
+                source: rec.source,
+                size_bytes: rec.size_bytes,
+                pinned: rec.pinned,
+                last_used_ms: rec.last_used_ms,
+            });
+        }
+    }
+    out.cached_artifacts.truncate(cache_count);
+
+    if out.layers.capacity() < layer_count {
+        out.layers.reserve(layer_count - out.layers.capacity());
+    }
+    for idx in 0..layer_count {
+        let (digest, size_bytes, ref_count, container_pos) =
+            parse_layer_record_meta(bytes, &mut pos, payload_end, validate_fields)?;
+        if idx < out.layers.len() {
+            let slot = &mut out.layers[idx];
+            slot.digest = digest;
+            slot.size_bytes = size_bytes;
+            slot.pinned_containers.clear();
+            if slot.pinned_containers.capacity() < ref_count {
+                slot.pinned_containers
+                    .reserve(ref_count - slot.pinned_containers.capacity());
+            }
+            for c_idx in 0..ref_count {
+                slot.pinned_containers
+                    .push(ContainerId(read_u64(bytes, container_pos + c_idx * 8)));
+            }
+        } else {
+            let mut pinned_containers = Vec::with_capacity(ref_count);
+            for c_idx in 0..ref_count {
+                pinned_containers.push(ContainerId(read_u64(bytes, container_pos + c_idx * 8)));
+            }
+            out.layers.push(LayerRecord {
+                digest,
+                size_bytes,
+                pinned_containers,
+            });
+        }
+    }
+    out.layers.truncate(layer_count);
+
+    if !atomic_prevalidate && pos != payload_end {
         return Err(PackageLedgerError::MalformedLayout);
     }
 
-    Ok(PackageLedgerSnapshot {
-        cache_quota_bytes,
-        installed,
-        cached_artifacts,
-        layers,
-    })
+    out.cache_quota_bytes = cache_quota_bytes;
+    Ok(())
+}
+
+/// Zero-allocation atomic decoder for `CRNPKG01` binary ledgers populating `out` in-place while
+/// reusing existing `Vec` and inner `String`/`Vec<ContainerId>` capacities. Leaves `out` intact
+/// on any validation failure.
+pub fn decode_ledger_into(
+    bytes: &[u8],
+    out: &mut PackageLedgerSnapshot,
+) -> Result<(), PackageLedgerError> {
+    let atomic =
+        !out.installed.is_empty() || !out.cached_artifacts.is_empty() || !out.layers.is_empty();
+    let res = decode_ledger_inner(bytes, out, atomic);
+    if res.is_err() && !atomic {
+        out.installed.clear();
+        out.cached_artifacts.clear();
+        out.layers.clear();
+    }
+    res
+}
+
+/// Decode and authenticate a `CRNPKG01` binary ledger fail-closed.
+pub fn decode_ledger(bytes: &[u8]) -> Result<PackageLedgerSnapshot, PackageLedgerError> {
+    let mut snap = PackageLedgerSnapshot::default();
+    decode_ledger_inner(bytes, &mut snap, false)?;
+    Ok(snap)
+}
+
+/// Reuses `out`'s allocated buffers to decode `bytes`, resetting cleanly to default on corruption.
+/// Returns `true` when fallback to default occurred.
+pub fn decode_ledger_or_default_into(bytes: &[u8], out: &mut PackageLedgerSnapshot) -> bool {
+    if decode_ledger_into(bytes, out).is_ok() {
+        false
+    } else {
+        out.cache_quota_bytes = DEFAULT_CACHE_QUOTA_BYTES;
+        out.installed.clear();
+        out.cached_artifacts.clear();
+        out.layers.clear();
+        true
+    }
 }
 
 /// Decode a `CRNPKG01` ledger or return a clean default snapshot fail-closed on corruption.
 ///
 /// Returns `(snapshot, fell_back_to_default)`.
 pub fn decode_ledger_or_default(bytes: &[u8]) -> (PackageLedgerSnapshot, bool) {
-    match decode_ledger(bytes) {
-        Ok(snap) => (snap, false),
-        Err(_) => (PackageLedgerSnapshot::default(), true),
-    }
+    let mut snap = PackageLedgerSnapshot::default();
+    let fell_back = decode_ledger_or_default_into(bytes, &mut snap);
+    (snap, fell_back)
 }
 
 /// Run the deterministic self-test covering atomic install/upgrade/rollback, offline cache
@@ -2042,6 +2208,7 @@ fn decode_revision(
     bytes: &[u8],
     pos: &mut usize,
     payload_end: usize,
+    validate: bool,
 ) -> Result<InstalledRevision, PackageLedgerError> {
     const REV_BYTES: usize = 94;
     if *pos + REV_BYTES > payload_end {
@@ -2062,7 +2229,7 @@ fn decode_revision(
     };
     let mut artifact_sha256 = [0u8; 32];
     artifact_sha256.copy_from_slice(&bytes[p + 14..p + 46]);
-    if is_zero_digest(&artifact_sha256) {
+    if validate && is_zero_digest(&artifact_sha256) {
         return Err(PackageLedgerError::PolicyViolation(
             PackageError::InvalidDigest,
         ));
@@ -2071,7 +2238,7 @@ fn decode_revision(
     layer_raw.copy_from_slice(&bytes[p + 46..p + 78]);
     let layer_digest = if has_layer {
         let d = LayerDigest(layer_raw);
-        if !d.is_valid() {
+        if validate && !d.is_valid() {
             return Err(PackageLedgerError::PolicyViolation(
                 PackageError::InvalidDigest,
             ));
@@ -2151,4 +2318,335 @@ fn read_u64(buf: &[u8], off: usize) -> u64 {
         buf[off + 6],
         buf[off + 7],
     ])
+}
+
+#[inline]
+fn push_bool_str(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+#[inline]
+fn write_bool_fmt(out: &mut impl fmt::Write, v: bool) -> fmt::Result {
+    out.write_str(if v { "true" } else { "false" })
+}
+
+#[inline]
+fn write_u64_fmt(out: &mut impl fmt::Write, mut val: u64) -> fmt::Result {
+    if val == 0 {
+        return out.write_str("0");
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while val > 0 {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    let s = core::str::from_utf8(&buf[i..]).map_err(|_| fmt::Error)?;
+    out.write_str(s)
+}
+
+fn copy_installed_slice_into(src: &[InstalledPackage], dst: &mut Vec<InstalledPackage>) {
+    if dst.capacity() < src.len() {
+        dst.reserve(src.len() - dst.capacity());
+    }
+    for (idx, item) in src.iter().enumerate() {
+        if idx < dst.len() {
+            let slot = &mut dst[idx];
+            slot.canonical_id.clear();
+            slot.canonical_id.push_str(&item.canonical_id);
+            slot.active = item.active;
+            slot.previous_good = item.previous_good;
+        } else {
+            dst.push(item.clone());
+        }
+    }
+    dst.truncate(src.len());
+}
+
+fn copy_cached_slice_into(src: &[CachedArtifact], dst: &mut Vec<CachedArtifact>) {
+    if dst.capacity() < src.len() {
+        dst.reserve(src.len() - dst.capacity());
+    }
+    for (idx, item) in src.iter().enumerate() {
+        if idx < dst.len() {
+            let slot = &mut dst[idx];
+            slot.canonical_id.clear();
+            slot.canonical_id.push_str(&item.canonical_id);
+            slot.version = item.version;
+            slot.sha256 = item.sha256;
+            slot.source = item.source;
+            slot.size_bytes = item.size_bytes;
+            slot.pinned = item.pinned;
+            slot.last_used_ms = item.last_used_ms;
+        } else {
+            dst.push(item.clone());
+        }
+    }
+    dst.truncate(src.len());
+}
+
+fn copy_layers_slice_into(src: &[LayerRecord], dst: &mut Vec<LayerRecord>) {
+    if dst.capacity() < src.len() {
+        dst.reserve(src.len() - dst.capacity());
+    }
+    for (idx, item) in src.iter().enumerate() {
+        if idx < dst.len() {
+            let slot = &mut dst[idx];
+            slot.digest = item.digest;
+            slot.size_bytes = item.size_bytes;
+            slot.pinned_containers.clear();
+            if slot.pinned_containers.capacity() < item.pinned_containers.len() {
+                slot.pinned_containers
+                    .reserve(item.pinned_containers.len() - slot.pinned_containers.capacity());
+            }
+            slot.pinned_containers
+                .extend_from_slice(&item.pinned_containers);
+        } else {
+            dst.push(item.clone());
+        }
+    }
+    dst.truncate(src.len());
+}
+
+fn parse_installed_record<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    payload_end: usize,
+    validate: bool,
+) -> Result<(&'a str, InstalledRevision, Option<InstalledRevision>), PackageLedgerError> {
+    if *pos + 2 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name_len = usize::from(bytes[*pos]);
+    let has_prev = match bytes[*pos + 1] {
+        0 => false,
+        1 => true,
+        _ => return Err(PackageLedgerError::InvalidDiscriminant),
+    };
+    *pos += 2;
+    if *pos + name_len > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name = core::str::from_utf8(&bytes[*pos..*pos + name_len])
+        .map_err(|_| PackageLedgerError::InvalidUtf8)?;
+    if validate {
+        validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
+    }
+    *pos += name_len;
+    let active = decode_revision(bytes, pos, payload_end, validate)?;
+    let previous_good = if has_prev {
+        Some(decode_revision(bytes, pos, payload_end, validate)?)
+    } else {
+        None
+    };
+    Ok((name, active, previous_good))
+}
+
+struct ParsedCachedRecord<'a> {
+    name: &'a str,
+    version: SemVer,
+    sha256: [u8; 32],
+    source: PackageSource,
+    size_bytes: u64,
+    pinned: bool,
+    last_used_ms: u64,
+}
+
+fn parse_cached_record<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    payload_end: usize,
+    validate: bool,
+) -> Result<ParsedCachedRecord<'a>, PackageLedgerError> {
+    if *pos + 4 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name_len = usize::from(bytes[*pos]);
+    let source =
+        PackageSource::from_u8(bytes[*pos + 1]).ok_or(PackageLedgerError::InvalidDiscriminant)?;
+    let pinned = match bytes[*pos + 2] {
+        0 => false,
+        1 => true,
+        _ => return Err(PackageLedgerError::InvalidDiscriminant),
+    };
+    *pos += 4;
+    if *pos + name_len + 60 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name = core::str::from_utf8(&bytes[*pos..*pos + name_len])
+        .map_err(|_| PackageLedgerError::InvalidUtf8)?;
+    if validate {
+        validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
+    }
+    *pos += name_len;
+    let version = SemVer::new(
+        read_u32(bytes, *pos),
+        read_u32(bytes, *pos + 4),
+        read_u32(bytes, *pos + 8),
+    );
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(&bytes[*pos + 12..*pos + 44]);
+    if validate && is_zero_digest(&sha256) {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    let size_bytes = read_u64(bytes, *pos + 44);
+    let last_used_ms = read_u64(bytes, *pos + 52);
+    *pos += 60;
+    Ok(ParsedCachedRecord {
+        name,
+        version,
+        sha256,
+        source,
+        size_bytes,
+        pinned,
+        last_used_ms,
+    })
+}
+
+fn parse_layer_record_meta(
+    bytes: &[u8],
+    pos: &mut usize,
+    payload_end: usize,
+    validate: bool,
+) -> Result<(LayerDigest, u64, usize, usize), PackageLedgerError> {
+    if *pos + 42 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&bytes[*pos..*pos + 32]);
+    let digest = LayerDigest(raw);
+    if validate && !digest.is_valid() {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    let size_bytes = read_u64(bytes, *pos + 32);
+    let ref_count = usize::from(u16::from_le_bytes([bytes[*pos + 40], bytes[*pos + 41]]));
+    *pos += 42;
+    if ref_count > MAX_CONTAINERS_PER_LAYER || *pos + ref_count * 8 > payload_end {
+        return Err(PackageLedgerError::MalformedLayout);
+    }
+    let container_pos = *pos;
+    *pos += ref_count * 8;
+    Ok((digest, size_bytes, ref_count, container_pos))
+}
+
+#[inline]
+fn is_zero_slice(slice: &[u8]) -> bool {
+    !slice.iter().any(|&b| b != 0)
+}
+
+fn validate_revision_slice(
+    bytes: &[u8],
+    pos: &mut usize,
+    payload_end: usize,
+) -> Result<(), PackageLedgerError> {
+    const REV_BYTES: usize = 94;
+    if *pos + REV_BYTES > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let p = *pos;
+    if PackageSource::from_u8(bytes[p + 12]).is_none() {
+        return Err(PackageLedgerError::InvalidDiscriminant);
+    }
+    let has_layer = match bytes[p + 13] {
+        0 => false,
+        1 => true,
+        _ => return Err(PackageLedgerError::InvalidDiscriminant),
+    };
+    if is_zero_slice(&bytes[p + 14..p + 46]) {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    if has_layer && is_zero_slice(&bytes[p + 46..p + 78]) {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    *pos += REV_BYTES;
+    Ok(())
+}
+
+fn validate_installed_slice(
+    bytes: &[u8],
+    pos: &mut usize,
+    payload_end: usize,
+) -> Result<(), PackageLedgerError> {
+    if *pos + 2 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name_len = usize::from(bytes[*pos]);
+    let has_prev = match bytes[*pos + 1] {
+        0 => false,
+        1 => true,
+        _ => return Err(PackageLedgerError::InvalidDiscriminant),
+    };
+    *pos += 2;
+    if *pos + name_len > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name = core::str::from_utf8(&bytes[*pos..*pos + name_len])
+        .map_err(|_| PackageLedgerError::InvalidUtf8)?;
+    validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
+    *pos += name_len;
+    validate_revision_slice(bytes, pos, payload_end)?;
+    if has_prev {
+        validate_revision_slice(bytes, pos, payload_end)?;
+    }
+    Ok(())
+}
+
+fn validate_cached_slice(
+    bytes: &[u8],
+    pos: &mut usize,
+    payload_end: usize,
+) -> Result<(), PackageLedgerError> {
+    if *pos + 4 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name_len = usize::from(bytes[*pos]);
+    if PackageSource::from_u8(bytes[*pos + 1]).is_none() || bytes[*pos + 2] > 1 {
+        return Err(PackageLedgerError::InvalidDiscriminant);
+    }
+    *pos += 4;
+    if *pos + name_len + 60 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    let name = core::str::from_utf8(&bytes[*pos..*pos + name_len])
+        .map_err(|_| PackageLedgerError::InvalidUtf8)?;
+    validate_package_name(name).map_err(PackageLedgerError::PolicyViolation)?;
+    *pos += name_len;
+    if is_zero_slice(&bytes[*pos + 12..*pos + 44]) {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    *pos += 60;
+    Ok(())
+}
+
+fn validate_layer_slice(
+    bytes: &[u8],
+    pos: &mut usize,
+    payload_end: usize,
+) -> Result<(), PackageLedgerError> {
+    if *pos + 42 > payload_end {
+        return Err(PackageLedgerError::Truncated);
+    }
+    if is_zero_slice(&bytes[*pos..*pos + 32]) {
+        return Err(PackageLedgerError::PolicyViolation(
+            PackageError::InvalidDigest,
+        ));
+    }
+    let ref_count = usize::from(u16::from_le_bytes([bytes[*pos + 40], bytes[*pos + 41]]));
+    *pos += 42;
+    if ref_count > MAX_CONTAINERS_PER_LAYER || *pos + ref_count * 8 > payload_end {
+        return Err(PackageLedgerError::MalformedLayout);
+    }
+    *pos += ref_count * 8;
+    Ok(())
 }

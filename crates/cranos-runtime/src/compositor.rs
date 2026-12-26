@@ -29,6 +29,7 @@ use crate::backdrop_effect::{
     MAX_CUMULATIVE_MARGIN_PX, ValidatedBackdropEffect,
 };
 use crate::focus_contract::{HostWindowId, MenuOwnerId, RunId};
+use crate::openai_sse::push_u64_dec;
 
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -487,6 +488,7 @@ pub struct CompositorScene {
     backdrop_denied_requests: u64,
     protected_substitutions: u64,
     protected_rects_scratch: Vec<PixelRect>,
+    z_order_scratch: Vec<usize>,
 }
 
 impl CompositorScene {
@@ -536,6 +538,7 @@ impl CompositorScene {
             backdrop_denied_requests: 0,
             protected_substitutions: 0,
             protected_rects_scratch: Vec::new(),
+            z_order_scratch: Vec::new(),
         }
     }
 
@@ -702,18 +705,55 @@ impl CompositorScene {
     pub fn on_client_died(&mut self, client_id: BackdropClientId) -> u64 {
         let run_id = RunId(client_id.0);
         let mut reclaimed = self.backdrop_scratch.reclaim_client(client_id);
-        let owned_ids: Vec<HostWindowId> = self
-            .windows
-            .iter()
-            .filter(|w| w.run_id == run_id)
-            .map(|w| w.id)
-            .collect();
-        for wid in owned_ids {
+        while let Some(pos) = self.windows.iter().position(|w| w.run_id == run_id) {
+            let wid = self.windows[pos].id;
             let _ = self.unmap_window(wid);
         }
         let _ = self.backdrop_grants.revoke(client_id);
         reclaimed = reclaimed.saturating_add(self.backdrop_scratch.reclaim_client(client_id));
         reclaimed
+    }
+
+    /// Formats compact compositor scene diagnostics as JSON into `out` with zero allocations
+    /// once `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"scene_id\":");
+        push_u64_dec(out, self.scene_id);
+        out.push_str(",\"screen_w\":");
+        push_u64_dec(out, u64::from(self.screen_w));
+        out.push_str(",\"screen_h\":");
+        push_u64_dec(out, u64::from(self.screen_h));
+        out.push_str(",\"windows\":");
+        push_u64_dec(out, self.windows.len() as u64);
+        out.push_str(",\"focused_window\":");
+        match self.focused_window {
+            Some(id) => push_u64_dec(out, id.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"front_slot\":");
+        push_u64_dec(out, self.front_slot as u64);
+        out.push_str(",\"visible_seq\":");
+        push_u64_dec(out, self.visible_seq);
+        out.push_str(",\"last_queued_fence\":");
+        push_u64_dec(out, self.last_queued_fence);
+        out.push_str(",\"gpu_completed_fence\":");
+        push_u64_dec(out, self.gpu_completed_fence);
+        out.push_str(",\"has_unpresented_damage\":");
+        out.push_str(if self.has_unpresented_damage() {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"aborted_frames\":");
+        push_u64_dec(out, self.aborted_frames);
+        out.push_str(",\"skipped_presents\":");
+        push_u64_dec(out, self.skipped_presents);
+        out.push_str(",\"stale_completions_rejected\":");
+        push_u64_dec(out, self.stale_completions_rejected);
+        out.push_str(",\"protected_substitutions\":");
+        push_u64_dec(out, self.protected_substitutions);
+        out.push('}');
     }
 
     /// Returns `true` when scene mutations exist that have not yet been committed to the live
@@ -808,57 +848,86 @@ impl CompositorScene {
     /// (including modal and popup policy), damaging only windows whose stacking position changed
     /// without bumping `content_rev`.
     pub fn sync_z_order(&mut self, ordered_ids: &[HostWindowId], focused: Option<HostWindowId>) {
-        // Fast check: when ordered_ids already matches the suffix (or full list) in exact order,
-        // skip allocating and moving windows altogether.
-        let mut order_unchanged = true;
-        let mut expected_pos = 0usize;
-        for w in &self.windows {
-            if !ordered_ids.contains(&w.id) {
-                expected_pos += 1;
-            }
-        }
-        let mut listed_seen = 0usize;
-        for &id in ordered_ids {
-            if let Some(old_idx) = self.windows.iter().position(|w| w.id == id) {
-                if old_idx != expected_pos + listed_seen {
-                    order_unchanged = false;
-                    break;
-                }
-                listed_seen += 1;
-            }
-        }
-        if expected_pos + listed_seen != self.windows.len() {
-            order_unchanged = false;
-        }
+        let n = self.windows.len();
+        let exact_match = ordered_ids.len() == n
+            && self
+                .windows
+                .iter()
+                .zip(ordered_ids.iter())
+                .all(|(w, &id)| w.id == id);
 
-        if !order_unchanged {
-            let mut old_indices = Vec::with_capacity(self.windows.len());
-            // Preserve any mapped windows not listed first, then apply explicit ordered_ids on top.
-            for (old_idx, w) in self.windows.iter().enumerate() {
-                if !ordered_ids.contains(&w.id) {
-                    old_indices.push((w.id, old_idx));
-                }
-            }
-            for &id in ordered_ids {
-                if let Some(old_idx) = self.windows.iter().position(|w| w.id == id)
-                    && !old_indices.iter().any(|(eid, _)| *eid == id)
-                {
-                    old_indices.push((id, old_idx));
-                }
-            }
-            let mut slots: Vec<Option<WindowSurfaceEntry>> =
-                self.windows.drain(..).map(Some).collect();
-            let mut damage = None;
-            for (new_idx, &(_id, old_idx)) in old_indices.iter().enumerate() {
-                if let Some(win) = slots[old_idx].take() {
-                    if new_idx != old_idx {
-                        damage =
-                            union_opt_rect(damage, win.screen_bounds(self.screen_w, self.screen_h));
+        if !exact_match {
+            self.z_order_scratch.clear();
+            if n <= 64 {
+                let mut listed_mask: u64 = 0;
+                let mut listed_indices = [0usize; 64];
+                let mut listed_len = 0usize;
+                for &id in ordered_ids {
+                    if let Some(old_idx) = self.windows.iter().position(|w| w.id == id) {
+                        let bit = 1u64 << old_idx;
+                        if (listed_mask & bit) == 0 {
+                            listed_mask |= bit;
+                            listed_indices[listed_len] = old_idx;
+                            listed_len += 1;
+                        }
                     }
-                    self.windows.push(win);
+                }
+                let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                let mut unlisted_mask = (!listed_mask) & full_mask;
+                while unlisted_mask != 0 {
+                    let old_idx = unlisted_mask.trailing_zeros() as usize;
+                    unlisted_mask &= unlisted_mask - 1;
+                    self.z_order_scratch.push(old_idx);
+                }
+                self.z_order_scratch
+                    .extend_from_slice(&listed_indices[..listed_len]);
+            } else {
+                for (old_idx, w) in self.windows.iter().enumerate() {
+                    if !ordered_ids.contains(&w.id) {
+                        self.z_order_scratch.push(old_idx);
+                    }
+                }
+                for &id in ordered_ids {
+                    if let Some(old_idx) = self.windows.iter().position(|w| w.id == id)
+                        && !self.z_order_scratch.contains(&old_idx)
+                    {
+                        self.z_order_scratch.push(old_idx);
+                    }
                 }
             }
-            self.add_damage(damage);
+
+            let mut damage = None;
+            let mut moved = false;
+            if self.z_order_scratch.len() == n {
+                for (new_idx, &old_idx) in self.z_order_scratch.iter().enumerate() {
+                    if new_idx != old_idx {
+                        moved = true;
+                        damage = union_opt_rect(
+                            damage,
+                            self.windows[old_idx].screen_bounds(self.screen_w, self.screen_h),
+                        );
+                    }
+                }
+            }
+            if moved {
+                for i in 0..n {
+                    let target0 = self.z_order_scratch[i];
+                    if target0 == usize::MAX || target0 == i {
+                        continue;
+                    }
+                    let mut cur = i;
+                    loop {
+                        let target = self.z_order_scratch[cur];
+                        self.z_order_scratch[cur] = usize::MAX;
+                        if target == i || target >= n {
+                            break;
+                        }
+                        self.windows.swap(cur, target);
+                        cur = target;
+                    }
+                }
+                self.add_damage(damage);
+            }
         }
 
         if let Some(fid) = focused
@@ -1272,59 +1341,16 @@ impl CompositorScene {
         self.slots[back_slot].post_submit_damage = None;
         self.unflushed_damage = None;
 
-        self.protected_rects_scratch.clear();
-        for win in &mut self.windows {
-            if !win.visible {
-                win.prev_screen_bounds = None;
-                continue;
-            }
-            let bounds = win.screen_bounds(self.screen_w, self.screen_h);
-            win.prev_screen_bounds = bounds;
-            if let Some(wb) = bounds
-                && wb.intersect(read_bounds).is_some()
-            {
-                let needs_upload = win.uploaded_rev != win.content_rev;
-                let has_backdrop = win.has_backdrop_effect();
-                let margin = win.effective_backdrop_margin_px();
-                let substitutes_protected =
-                    if has_backdrop && !self.protected_rects_scratch.is_empty() {
-                        let scope = if margin > 0 {
-                            wb.expand_clamped(margin, self.screen_w, self.screen_h)
-                                .unwrap_or(wb)
-                        } else {
-                            wb
-                        };
-                        self.protected_rects_scratch
-                            .iter()
-                            .any(|pr| pr.intersect(scope).is_some())
-                    } else {
-                        false
-                    };
-                if substitutes_protected {
-                    self.protected_substitutions += 1;
-                }
-                layers_out.push(PlannedLayer {
-                    window_id: win.id,
-                    backing_gen: win.backing_gen,
-                    content_rev: win.content_rev,
-                    needs_upload,
-                    dst_x: win.dst_x,
-                    dst_y: win.dst_y,
-                    src_crop: win.src_crop,
-                    opacity: win.opacity,
-                    translucent: win.translucent,
-                    backdrop_blur_radius: margin.min(MAX_CUMULATIVE_MARGIN_PX) as u8,
-                    protected: win.protected,
-                    has_backdrop_effect: has_backdrop,
-                    backdrop_margin_px: margin,
-                    protected_fallback_rgba: win.protected_fallback_rgba(),
-                    substitutes_protected,
-                });
-                if win.protected {
-                    self.protected_rects_scratch.push(wb);
-                }
-            }
-        }
+        let subs = collect_planned_layers_into(
+            &mut self.windows,
+            self.screen_w,
+            self.screen_h,
+            read_bounds,
+            &mut self.protected_rects_scratch,
+            layers_out,
+            true,
+        );
+        self.protected_substitutions += subs;
 
         let plan_serial = self.next_plan_serial;
         self.next_plan_serial = self.next_plan_serial.wrapping_add(1).max(1);
@@ -1344,16 +1370,14 @@ impl CompositorScene {
         Some(submission)
     }
 
-    /// Upgrades an unqueued in-flight partial frame plan to full-screen damage and all visible
-    /// layers (e.g. when a large partial frost `read_bounds` cannot fit two work buffers inside
-    /// transient `gop_scratch`, avoiding clamped halo corruption outside `damage`).
-    ///
-    /// Invalidates the old partial `submission` serial so only the returned full-screen
-    /// [`FrameSubmission`] can be queued, aborted, or committed.
-    pub fn replan_full_screen(
+    /// Zero-allocation steady-state variant of [`Self::replan_full_screen`] writing planned layers
+    /// into caller-owned `layers_out`.
+    pub fn replan_full_screen_into(
         &mut self,
         submission: FrameSubmission,
-    ) -> Option<(FrameSubmission, Vec<PlannedLayer>)> {
+        layers_out: &mut Vec<PlannedLayer>,
+    ) -> Option<FrameSubmission> {
+        layers_out.clear();
         if submission.scene_id != self.scene_id {
             return None;
         }
@@ -1362,54 +1386,15 @@ impl CompositorScene {
             return None;
         }
         let full = PixelRect::new(0, 0, self.screen_w, self.screen_h);
-        let mut layers = Vec::with_capacity(self.windows.len());
-        self.protected_rects_scratch.clear();
-        for win in &self.windows {
-            if !win.visible {
-                continue;
-            }
-            if let Some(wb) = win.screen_bounds(self.screen_w, self.screen_h)
-                && wb.intersect(full).is_some()
-            {
-                let needs_upload = win.uploaded_rev != win.content_rev;
-                let has_backdrop = win.has_backdrop_effect();
-                let margin = win.effective_backdrop_margin_px();
-                let substitutes_protected =
-                    if has_backdrop && !self.protected_rects_scratch.is_empty() {
-                        let scope = if margin > 0 {
-                            wb.expand_clamped(margin, self.screen_w, self.screen_h)
-                                .unwrap_or(wb)
-                        } else {
-                            wb
-                        };
-                        self.protected_rects_scratch
-                            .iter()
-                            .any(|pr| pr.intersect(scope).is_some())
-                    } else {
-                        false
-                    };
-                layers.push(PlannedLayer {
-                    window_id: win.id,
-                    backing_gen: win.backing_gen,
-                    content_rev: win.content_rev,
-                    needs_upload,
-                    dst_x: win.dst_x,
-                    dst_y: win.dst_y,
-                    src_crop: win.src_crop,
-                    opacity: win.opacity,
-                    translucent: win.translucent,
-                    backdrop_blur_radius: margin.min(MAX_CUMULATIVE_MARGIN_PX) as u8,
-                    protected: win.protected,
-                    has_backdrop_effect: has_backdrop,
-                    backdrop_margin_px: margin,
-                    protected_fallback_rgba: win.protected_fallback_rgba(),
-                    substitutes_protected,
-                });
-                if win.protected {
-                    self.protected_rects_scratch.push(wb);
-                }
-            }
-        }
+        let _ = collect_planned_layers_into(
+            &mut self.windows,
+            self.screen_w,
+            self.screen_h,
+            full,
+            &mut self.protected_rects_scratch,
+            layers_out,
+            false,
+        );
         let plan_serial = self.next_plan_serial;
         self.next_plan_serial = self.next_plan_serial.wrapping_add(1).max(1);
         let upgraded = FrameSubmission {
@@ -1425,6 +1410,21 @@ impl CompositorScene {
             submission: upgraded,
             queued: false,
         });
+        Some(upgraded)
+    }
+
+    /// Upgrades an unqueued in-flight partial frame plan to full-screen damage and all visible
+    /// layers (e.g. when a large partial frost `read_bounds` cannot fit two work buffers inside
+    /// transient `gop_scratch`, avoiding clamped halo corruption outside `damage`).
+    ///
+    /// Invalidates the old partial `submission` serial so only the returned full-screen
+    /// [`FrameSubmission`] can be queued, aborted, or committed.
+    pub fn replan_full_screen(
+        &mut self,
+        submission: FrameSubmission,
+    ) -> Option<(FrameSubmission, Vec<PlannedLayer>)> {
+        let mut layers = Vec::with_capacity(self.windows.len());
+        let upgraded = self.replan_full_screen_into(submission, &mut layers)?;
         Some((upgraded, layers))
     }
 
@@ -1507,19 +1507,27 @@ impl CompositorScene {
         true
     }
 
-    /// Signals GPU command completion up to `gpu_fence` (clamped to `last_queued_fence` so
-    /// unsubmitted fences cannot falsely advance completion), freeing eligible retired backings
-    /// and making completed swapchain slots eligible for reuse even if their present was dropped.
-    pub fn on_gpu_fence_complete(&mut self, gpu_fence: u64) -> Vec<RetiredBacking> {
+    /// Zero-allocation variant of [`Self::on_gpu_fence_complete`] appending completed retired
+    /// backings into caller-owned `out` (after clearing `out`).
+    pub fn on_gpu_fence_complete_into(&mut self, gpu_fence: u64, out: &mut Vec<RetiredBacking>) {
         let effective = gpu_fence.min(self.last_queued_fence);
         if effective > self.gpu_completed_fence {
             self.gpu_completed_fence = effective;
         }
-        self.drain_completed_retirements()
+        self.drain_completed_retirements_into(out);
     }
 
-    fn drain_completed_retirements(&mut self) -> Vec<RetiredBacking> {
+    /// Signals GPU command completion up to `gpu_fence` (clamped to `last_queued_fence` so
+    /// unsubmitted fences cannot falsely advance completion), freeing eligible retired backings
+    /// and making completed swapchain slots eligible for reuse even if their present was dropped.
+    pub fn on_gpu_fence_complete(&mut self, gpu_fence: u64) -> Vec<RetiredBacking> {
         let mut freed = Vec::new();
+        self.on_gpu_fence_complete_into(gpu_fence, &mut freed);
+        freed
+    }
+
+    fn drain_completed_retirements_into(&mut self, freed: &mut Vec<RetiredBacking>) {
+        freed.clear();
         let mut i = 0;
         while i < self.retired_backings.len() {
             if self.gpu_completed_fence >= self.retired_backings[i].retire_after_gpu_fence {
@@ -1528,6 +1536,11 @@ impl CompositorScene {
                 i += 1;
             }
         }
+    }
+
+    fn drain_completed_retirements(&mut self) -> Vec<RetiredBacking> {
+        let mut freed = Vec::new();
+        self.drain_completed_retirements_into(&mut freed);
         freed
     }
 
@@ -2887,7 +2900,7 @@ pub struct SurfaceCompositeLayer {
 }
 
 /// Damage-clipped backbuffer composition plan for one swapchain slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceCompositePlan {
     pub back_slot: usize,
     /// Screen-space region that must be rebuilt on `back_slot`.
@@ -3100,26 +3113,26 @@ impl SurfaceDamageTracker {
         frame_damage
     }
 
-    /// Computes the minimal damage-clipped composition plan for `back_slot`, or `None` when
-    /// zero damage requires compositing (the live front buffer or `back_slot` is already current).
-    ///
-    /// When `expand_transparent` is `true`, expands `damage` to cover any intersecting translucent
-    /// layer above the highest full opaque occluder so backends that blend whole translucent
-    /// surfaces never double-blend outside `damage`.
-    pub fn plan_slot(
+    /// Allocation-free steady-state variant of [`Self::plan_slot`] populating caller-owned `out`.
+    /// Returns `true` when damage requires compositing and `false` when the frame can be skipped.
+    pub fn plan_slot_into(
         &self,
         back_slot: usize,
         expand_transparent: bool,
-    ) -> Option<SurfaceCompositePlan> {
+        out: &mut SurfaceCompositePlan,
+    ) -> bool {
+        out.layers.clear();
         if back_slot >= SWAPCHAIN_SLOTS || self.presented_epoch >= self.damage_epoch {
-            return None;
+            return false;
         }
         if self.slot_rendered_epoch[back_slot] >= self.damage_epoch
             && self.slot_damage[back_slot].is_none()
         {
-            return None;
+            return false;
         }
-        let mut damage = self.slot_damage[back_slot]?;
+        let Some(mut damage) = self.slot_damage[back_slot] else {
+            return false;
+        };
         let mut occ: Option<usize>;
         loop {
             occ = None;
@@ -3156,7 +3169,6 @@ impl SurfaceDamageTracker {
         }
 
         let start = occ.unwrap_or(0);
-        let mut layers = Vec::with_capacity(self.surfaces.len().saturating_sub(start));
         for s in &self.surfaces[start..] {
             let Some(sb) = s.screen_bounds(self.screen_w, self.screen_h) else {
                 continue;
@@ -3166,7 +3178,7 @@ impl SurfaceDamageTracker {
             };
             let src_x = (clip.x as i32 - s.dst_x) as u32;
             let src_y = (clip.y as i32 - s.dst_y) as u32;
-            layers.push(SurfaceCompositeLayer {
+            out.layers.push(SurfaceCompositeLayer {
                 id: s.id,
                 dst_x: s.dst_x,
                 dst_y: s.dst_y,
@@ -3179,13 +3191,30 @@ impl SurfaceDamageTracker {
             });
         }
 
-        Some(SurfaceCompositePlan {
-            back_slot,
-            damage,
-            needs_primary: occ.is_none(),
-            layers,
-            damage_epoch: self.damage_epoch,
-        })
+        out.back_slot = back_slot;
+        out.damage = damage;
+        out.needs_primary = occ.is_none();
+        out.damage_epoch = self.damage_epoch;
+        true
+    }
+
+    /// Computes the minimal damage-clipped composition plan for `back_slot`, or `None` when
+    /// zero damage requires compositing (the live front buffer or `back_slot` is already current).
+    ///
+    /// When `expand_transparent` is `true`, expands `damage` to cover any intersecting translucent
+    /// layer above the highest full opaque occluder so backends that blend whole translucent
+    /// surfaces never double-blend outside `damage`.
+    pub fn plan_slot(
+        &self,
+        back_slot: usize,
+        expand_transparent: bool,
+    ) -> Option<SurfaceCompositePlan> {
+        let mut plan = SurfaceCompositePlan::default();
+        if self.plan_slot_into(back_slot, expand_transparent, &mut plan) {
+            Some(plan)
+        } else {
+            None
+        }
     }
 
     /// Marks `back_slot` as composited through `damage_epoch`, clearing its pending damage when
@@ -3264,4 +3293,72 @@ pub fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         *px = rgba;
     }
     buf
+}
+
+fn collect_planned_layers_into(
+    windows: &mut [WindowSurfaceEntry],
+    screen_w: u32,
+    screen_h: u32,
+    filter_bounds: PixelRect,
+    protected_rects_scratch: &mut Vec<PixelRect>,
+    layers_out: &mut Vec<PlannedLayer>,
+    update_prev_and_stats: bool,
+) -> u64 {
+    protected_rects_scratch.clear();
+    let mut substitutions = 0u64;
+    for win in windows {
+        if !win.visible {
+            if update_prev_and_stats {
+                win.prev_screen_bounds = None;
+            }
+            continue;
+        }
+        let bounds = win.screen_bounds(screen_w, screen_h);
+        if update_prev_and_stats {
+            win.prev_screen_bounds = bounds;
+        }
+        if let Some(wb) = bounds
+            && wb.intersect(filter_bounds).is_some()
+        {
+            let needs_upload = win.uploaded_rev != win.content_rev;
+            let has_backdrop = win.has_backdrop_effect();
+            let margin = win.effective_backdrop_margin_px();
+            let substitutes_protected = if has_backdrop && !protected_rects_scratch.is_empty() {
+                let scope = if margin > 0 {
+                    wb.expand_clamped(margin, screen_w, screen_h).unwrap_or(wb)
+                } else {
+                    wb
+                };
+                protected_rects_scratch
+                    .iter()
+                    .any(|pr| pr.intersect(scope).is_some())
+            } else {
+                false
+            };
+            if update_prev_and_stats && substitutes_protected {
+                substitutions += 1;
+            }
+            layers_out.push(PlannedLayer {
+                window_id: win.id,
+                backing_gen: win.backing_gen,
+                content_rev: win.content_rev,
+                needs_upload,
+                dst_x: win.dst_x,
+                dst_y: win.dst_y,
+                src_crop: win.src_crop,
+                opacity: win.opacity,
+                translucent: win.translucent,
+                backdrop_blur_radius: margin.min(MAX_CUMULATIVE_MARGIN_PX) as u8,
+                protected: win.protected,
+                has_backdrop_effect: has_backdrop,
+                backdrop_margin_px: margin,
+                protected_fallback_rgba: win.protected_fallback_rgba(),
+                substitutes_protected,
+            });
+            if win.protected {
+                protected_rects_scratch.push(wb);
+            }
+        }
+    }
+    substitutions
 }

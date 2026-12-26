@@ -3318,13 +3318,6 @@ impl Guest<'_> {
             apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
         }
 
-        let timers_late = p.overslept.then(|| {
-            let late = |due_ns: Option<u64>| due_ns.map(|due_ns| (now_ns as i64 - due_ns as i64) / 1000);
-            let own = apics[me].lapic.next_timer_deadline().map(|tsc| {
-                (unsafe { _rdtsc() } as i64 - tsc as i64) / (cpu::tsc_hz() / 1_000_000).max(1) as i64
-            });
-            (own, late(exec.hpet.next_irq_ns()), late(exec.e1000.irq_due_ns()))
-        });
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
@@ -3428,7 +3421,7 @@ impl Guest<'_> {
                 if s.rests_until_ns.is_some_and(|known_ns| work_ns < known_ns) {
                     until_ns = until_ns.min(work_ns);
                 }
-                p.long_rest = (until_ns > now_ns + LONGEST_REST_NS).then_some((now_ns, until_ns));
+                p.long_rest = Some(now_ns + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
                 p.overslept = false;
                 return Ok(Some(Slice::Rest { until_ns }));
             }
@@ -3439,7 +3432,7 @@ impl Guest<'_> {
                 s.yielded_ns = Some(yield_t0);
                 s.rests_empty = !s.has_event();
                 let until_ns = s.next_work_ns(b, p, yield_t0);
-                p.long_rest = (until_ns > yield_t0 + LONGEST_REST_NS).then_some((yield_t0, until_ns));
+                p.long_rest = Some(yield_t0 + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
                 p.overslept = false;
                 s.rests_until_ns = Some(until_ns);
                 return Ok(Some(Slice::Rest { until_ns }));
@@ -3453,14 +3446,7 @@ impl Guest<'_> {
                 {
                     s.unseen_events += 1;
                     if s.unseen_events <= MOST_UNSEEN_LINES {
-                        let us = |since_ns: u64| cpu::now_nanos().saturating_sub(since_ns) / 1000;
-                        let (from_ns, until_ns) = p.long_rest.unwrap_or_default();
-                        kprintln!(
-                            "[uefi] processor {me} slept over the interrupt {vector:#x}, {} us of {} us, timers late: {timers_late:?} us, the first processor: {:?}",
-                            us(from_ns),
-                            until_ns.saturating_sub(from_ns) / 1000,
-                            s.rests_until_ns.map(|until_ns| until_ns as i64 - now_ns as i64)
-                        );
+                        kprintln!("[uefi] processor {me} slept over the interrupt {vector:#x}");
                     }
                 }
                 p.long_rest = None;
@@ -5298,7 +5284,8 @@ impl Guest<'_> {
         (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
         let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
         let has_event = p.id == 0 && self.has_event();
-        p.overslept = p.long_rest.is_some_and(|(_, until_ns)| now_ns < until_ns) && !woken && !has_event;
+        // Many wakes come for an interrupt that the processor found itself before. Such a rest ends early.
+        p.overslept = p.long_rest.is_some_and(|ends_ns| now_ns >= ends_ns) && !woken && !has_event;
         if p.id != 0 {
             return;
         }

@@ -78,9 +78,9 @@ pub(super) struct Processor {
     pub(super) gives_way: bool,
     /// All wakes before the last look at the events.
     pub(super) wakes: u64,
-    /// The begin of the last rest and its own end, when this end comes later than [`LONGEST_REST_NS`].
-    pub(super) long_rest: Option<(u64, u64)>,
-    /// Such a rest ended without a wake. An interrupt in the next step is then an unseen event.
+    /// The time at which [`LONGEST_REST_NS`] ends the last rest, when the rest has no earlier end of its own.
+    pub(super) long_rest: Option<u64>,
+    /// Such a rest took the whole time without a wake. An interrupt in the next step is then an unseen event.
     pub(super) overslept: bool,
 }
 

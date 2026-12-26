@@ -116,6 +116,7 @@ pub mod vtx_gpu_snap;
 pub mod vtx_input;
 pub mod vtx_mmio;
 pub mod vtx_net_fb;
+pub mod vtx_ovmf_platform;
 pub mod vtx_pci_smp_linux;
 pub mod vtx_smp;
 pub mod vtx_smp_huge;

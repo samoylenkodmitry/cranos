@@ -789,6 +789,44 @@ fn hpet_fires_promptly_on_both_64bit_and_32bit_oneshot_and_periodic_writes() {
 }
 
 #[test]
+fn hpet_names_the_time_of_its_next_interrupt() {
+    const IRQ: u64 = 1 << 2;
+    let fires = |hpet: &mut VirtualHpet, from: u64| {
+        let due = hpet.next_irq_ns().expect("a timer runs");
+        assert!(due > from, "{due} is not after {from}");
+        assert_eq!(hpet.poll_irqs(due - 1), [None; 3]);
+        assert_ne!(hpet.poll_irqs(due), [None; 3]);
+        due
+    };
+    let mut hpet = VirtualHpet::new(5_000);
+    hpet.write64(0x100, IRQ, 5_000);
+    hpet.write64(0x108, 1_000, 5_000);
+    assert_eq!(hpet.next_irq_ns(), None, "the counter stands still");
+    hpet.write64(0x010, 1, 7_000);
+    assert_eq!(fires(&mut hpet, 7_000), 107_000);
+    assert_eq!(hpet.next_irq_ns(), None, "the timer fires once");
+
+    // The periodic timer comes again and again. A second one is earlier only one time.
+    hpet.write64(0x100, IRQ | (1 << 3) | (1 << 6), 110_000);
+    hpet.write64(0x108, 3_030, 110_000);
+    hpet.write64(0x108, 1_000, 110_000);
+    hpet.write64(0x120, IRQ | (1 << 8), 110_000);
+    hpet.write64(0x128, 3_500, 110_000);
+    let mut last = 110_000;
+    for due in [310_000, 357_000, 410_000, 510_000] {
+        last = fires(&mut hpet, last);
+        assert_eq!(last, due);
+    }
+    // The guest writes the counter.
+    hpet.write64(0x0F0, 4_900, 520_000);
+    assert_eq!(fires(&mut hpet, 520_000), 520_000 + (6_030 - 4_900) * 100);
+
+    // A timer without an interrupt wakes nobody.
+    hpet.write64(0x100, 1 << 3, 600_000);
+    assert_eq!(hpet.next_irq_ns(), None);
+}
+
+#[test]
 fn on_vm_stopped_clears_transient_state_and_recovery_desktop_roundtrip_restores_agent_input() {
     let mut ctrl = WindowsEnvController::new(EnvId(99));
     let sg = SessionGen(1);

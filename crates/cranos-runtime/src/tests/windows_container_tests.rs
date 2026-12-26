@@ -103,6 +103,17 @@ fn a_started_windows_is_stored_when_its_work_ends() {
 }
 
 #[test]
+fn a_preparation_names_the_time_of_its_next_look() {
+    let mut preparation = Preparation::new(3 * SECOND);
+    for second in 4..100 {
+        assert_eq!(preparation.next_look_ns(), second * SECOND);
+        let _ = preparation.look(second * SECOND - 1, true, second * SECOND, false, 0, 0);
+        assert_eq!(preparation.next_look_ns(), second * SECOND, "a look before this time changes nothing");
+        let _ = preparation.look(second * SECOND, true, second * SECOND, false, 0, 0);
+    }
+}
+
+#[test]
 fn a_waiting_program_gets_its_windows_after_the_sign_in() {
     let mut preparation = Preparation::new(0);
     assert_eq!(

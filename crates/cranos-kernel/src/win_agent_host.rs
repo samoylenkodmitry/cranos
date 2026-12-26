@@ -422,6 +422,12 @@ impl WinAgentHost {
                 || self.decoder.buffered_bytes() > 0)
     }
 
+    /// The time of the next work of [`Self::poll`] that no event brings.
+    pub fn next_work_ns(&self) -> Option<u64> {
+        let heartbeat = self.is_ready().then(|| self.last_heartbeat_tx_ns.saturating_add(HEARTBEAT_INTERVAL_NS));
+        self.tcp.next_timer_ns().into_iter().chain(heartbeat).min().filter(|_| self.enabled)
+    }
+
     /// Returns `true` when multi-window agent currently owns keyboard/pointer input (so direct
     /// GOP/HID desktop input must not duplicate events into Windows).
     pub fn agent_owns_input(&self) -> bool {

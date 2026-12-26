@@ -775,10 +775,12 @@ fn guest_net_recovery_bounds_retries_and_raises_lsc_on_link_return() {
     let t0 = 10_000_000_000u64;
     rec.note_initial(t0, false);
     assert_eq!(rec.recoveries(), 0);
+    assert_eq!(rec.next_retry_ns(), t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS);
     assert!(!rec.should_retry(t0 + 500_000_000, false));
     assert!(rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS, false));
     // Immediately after a probe attempt, wait another interval before probing again.
     assert!(!rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS + 1, false));
+    assert_eq!(rec.next_retry_ns(), t0 + 2 * DEFAULT_NET_RECOVERY_INTERVAL_NS, "a try moves the next one");
 
     // Late host network startup succeeds -> recovers lease and raises ICR_LSC!
     rec.note_recovered();

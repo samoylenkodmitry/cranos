@@ -1051,6 +1051,11 @@ pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32
         .is_some_and(|w| w.v2.retire_resize_request(host_id, request))
 }
 
+/// An event waits for this guest.
+pub fn has_events(id: Binding) -> bool {
+    windows().find(id).is_some_and(|w| w.channel.queued() > 0 || w.v2.has_pending_events())
+}
+
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
 /// Returns `None` if the session has been retired so the guest exits cleanly.
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {

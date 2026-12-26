@@ -114,8 +114,13 @@ const INTERCEPT_VINTR: u32 = 1 << 4;
 const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
-/// A key or a packet for the guest wakes no core, so the guest looks for them after this time.
-const LONGEST_REST_NS: u64 = 1_000_000;
+/// Each event for a sleeping guest comes with [`wake`], so this is only a limit for a mistake. The status counts
+/// the mistakes (`unseen_events`).
+const LONGEST_REST_NS: u64 = 100_000_000;
+/// The guest cannot take a waiting event yet, for example because its network card has no free buffer.
+const LOOK_AGAIN_NS: u64 = 1_000_000;
+/// A guest that stands still for memory looks for free memory so often.
+const LOOK_FOR_MEMORY_NS: u64 = 10_000_000;
 const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
 /// The guest waits long for a lock. The answer needs no work.
 const HV_CALL_NOTIFY_LONG_SPIN_WAIT: u16 = 0x0008;
@@ -144,6 +149,8 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 /// The session of the guest that the cores of the pool run. Without one it is 0.
 static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
+/// All calls of [`wake`].
+static UEFI_WAKES: AtomicU64 = AtomicU64::new(0);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -531,6 +538,7 @@ struct UefiStatus {
     nvme_pci_summary: String,
     nvme_trace_tail: Vec<String>,
     hypercalls: Vec<(u16, u64)>,
+    unseen_events: u64,
     trace_tail: String,
     debug_tail: String,
     serial_tail: String,
@@ -636,6 +644,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     nvme_pci_summary: String::new(),
     nvme_trace_tail: Vec::new(),
     hypercalls: Vec::new(),
+    unseen_events: 0,
     trace_tail: String::new(),
     debug_tail: String::new(),
     serial_tail: String::new(),
@@ -645,6 +654,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
 /// call. Outside of the pool the guest looks at each turn of the desktop.
 pub fn wake() {
     if UEFI_IN_POOL.load(Ordering::Acquire) != 0 {
+        UEFI_WAKES.fetch_add(1, Ordering::AcqRel);
         svm_smp::wake_sleeper(UEFI_SLOT, 0);
     }
 }
@@ -886,6 +896,7 @@ pub fn status_json() -> String {
             String::from("hypercalls"),
             serde_json::json!(st.hypercalls),
         );
+        obj.insert(String::from("unseen_events"), serde_json::json!(st.unseen_events));
         obj.insert(String::from("trace_tail"), serde_json::json!(st.trace_tail));
         obj.insert(String::from("debug_tail"), serde_json::json!(st.debug_tail));
         obj.insert(String::from("serial_tail"), serde_json::json!(st.serial_tail));
@@ -995,6 +1006,8 @@ struct Boot {
     boot_start_ns: u64,
     fb_buf: BochsFbBuffer,
     last_fb_present_ns: u64,
+    /// The guest ran after the last picture, so its screen can be a different one.
+    draws: bool,
     last_net_rx_poll_ns: u64,
     logged_vbe: bool,
     logged_nvme: bool,
@@ -1054,6 +1067,16 @@ struct Guest<'a> {
     nvme_trace: Vec<String>,
     /// The numbers of the calls to Hyper-V and how often the guest made each of them.
     hypercalls: Vec<(u16, u64)>,
+    /// The number of all calls of [`wake`] at the last look for events.
+    wakes: u64,
+    /// The last rest began without a waiting event.
+    rests_empty: bool,
+    /// The last rest had no end of its own before [`LONGEST_REST_NS`].
+    rests_long: bool,
+    /// Such a rest ended without a [`wake`]. An interrupt in the next step is then an unseen event.
+    overslept: bool,
+    /// The guest found an event after a rest, but nobody called [`wake`] for it.
+    unseen_events: u64,
     frames_presented: u64,
     fb_blits_skipped: u64,
     exits: u64,
@@ -2784,6 +2807,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         trace_log: Vec::new(),
         nvme_trace: Vec::new(),
         hypercalls: Vec::new(),
+        wakes: 0,
+        rests_empty: false,
+        rests_long: false,
+        overslept: false,
+        unseen_events: 0,
         frames_presented: 0,
         fb_blits_skipped: 0,
         exits: 0,
@@ -2951,7 +2979,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
     let cfg = s.cfg;
     let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
     let base_int_ctl = s.base_int_ctl;
-    let (host_xsave, host_ucode_rev, tsc_hz) = (s.host_xsave, s.host_ucode_rev, s.tsc_hz);
+    let (host_xsave, host_ucode_rev) = (s.host_xsave, s.host_ucode_rev);
     let (flash_gpa, fw_start_off, fw_varstore_len) = (s.flash_gpa, s.fw_start_off, s.fw_varstore_len);
     let (net_binding, win_binding, agent_mode) = (s.net_binding, s.win_binding, cfg.agent_mode);
     let (overlay_id, ram_bytes, deadline_ns) = (s.overlay_id, s.ram_bytes, s.deadline_ns);
@@ -2959,6 +2987,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
     s.go_on();
     loop {
         let exits = s.exits;
+        s.wakes = UEFI_WAKES.load(Ordering::Acquire);
         // Each part has a name of its own, so the code can use several of them at a time.
         let Guest {
             ref mut agent_host,
@@ -3186,6 +3215,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     FbBlitOutcome::Disabled | FbBlitOutcome::Rejected => {}
                 }
                 b.last_fb_present_ns = now_ns;
+                b.draws = false;
             }
         }
 
@@ -3330,18 +3360,17 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 p.hlt.on_yield();
                 let yield_t0 = cpu::now_nanos();
                 s.yielded_ns = Some(yield_t0);
-                let timer = p.lapic.next_timer_deadline().map_or(u64::MAX, |tsc| {
-                    let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
-                    yield_t0.saturating_add((ticks * 1_000_000_000 / u128::from(tsc_hz)) as u64)
-                });
-                let packet = s.net_lease.as_ref().and_then(|lease| crate::net::guest::next_look_ns(lease.binding(), yield_t0));
-                let until_ns = timer.min(b.exec.e1000.irq_due_ns().unwrap_or(u64::MAX)).min(packet.unwrap_or(u64::MAX));
+                s.rests_empty = !s.has_event();
+                let until_ns = s.next_work_ns(b, p, yield_t0);
+                s.rests_long = until_ns > yield_t0 + LONGEST_REST_NS;
+                s.overslept = false;
                 return Ok(Slice::Rest { until_ns });
             }
             VcpuEntryAction::Run {
                 inject_vector,
                 arm_vintr,
             } => {
+                s.unseen_events += u64::from(core::mem::take(&mut s.overslept) && (inject_vector.is_some() || arm_vintr.is_some()));
                 if let Some(vec) = inject_vector {
                     unsafe {
                         wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
@@ -3395,6 +3424,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             );
             wr_u8(vmcb, VMCB_TLB_CONTROL, 0);
         }
+        b.draws = true;
 
         s.exits = s.exits.saturating_add(1);
         let exits = s.exits;
@@ -3424,7 +3454,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 UEFI_STATUS.lock().waits_for_memory = true;
             }
             p.hlt.on_yield();
-            return Ok(Slice::Rest { until_ns: u64::MAX });
+            return Ok(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS });
         }
         if takes_memory && memory_question.take().is_some() {
             kprintln!("[uefi] the guest has memory and goes on");
@@ -5163,6 +5193,7 @@ impl Guest<'_> {
             boot_start_ns,
             fb_buf: BochsFbBuffer::new(),
             last_fb_present_ns: 0,
+            draws: false,
             last_net_rx_poll_ns: 0,
             logged_vbe: false,
             logged_nvme: false,
@@ -5189,8 +5220,48 @@ impl Guest<'_> {
         if let Some(since) = self.stood_ns.take() {
             self.preparation.stood_still(now_ns.saturating_sub(since));
         }
+        let (empty, long) = (core::mem::take(&mut self.rests_empty), core::mem::take(&mut self.rests_long));
+        let has_event = self.has_event();
+        if UEFI_WAKES.load(Ordering::Acquire) == self.wakes {
+            self.unseen_events += u64::from(empty && has_event);
+            self.overslept = long && !has_event;
+        }
         self.slice_start_ns = now_ns;
         self.slice_exits = 0;
+    }
+
+    fn has_event(&self) -> bool {
+        self.window_sess.as_ref().is_some_and(|sess| live_window::has_events(sess.0))
+            || self.net_lease.as_ref().is_some_and(|lease| crate::net::guest::readable(lease.binding()))
+    }
+
+    /// The time at which a halted guest or one of its devices has work without a [`wake`].
+    fn next_work_ns(&self, b: &Boot, p: &Processor, now_ns: u64) -> u64 {
+        let timer = p.lapic.next_timer_deadline().map(|tsc| {
+            let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
+            now_ns.saturating_add((ticks * 1_000_000_000 / u128::from(self.tsc_hz)) as u64)
+        });
+        let waits = b.exec.eth_bridge.has_local_rx() || self.agent_host.has_pending_work() || !self.rests_empty;
+        let shows_screen = self.window_sess.is_some()
+            && (b.exec.vbe.enable & 1) != 0
+            && (self.cfg.role != Role::Programs || self.agent_host.shows_desktop());
+        let network = match &self.net_lease {
+            Some(lease) => crate::net::guest::next_look_ns(lease.binding(), now_ns),
+            None => self.may_leave.then(|| self.net_recovery.next_retry_ns()),
+        };
+        let times = [
+            timer,
+            b.exec.hpet.next_irq_ns(),
+            b.exec.e1000.irq_due_ns(),
+            network,
+            self.agent_host.next_work_ns(),
+            self.deadline_ns,
+            waits.then(|| now_ns + LOOK_AGAIN_NS),
+            (shows_screen && b.draws).then(|| b.last_fb_present_ns + FB_PRESENT_INTERVAL_NS),
+            b.looks_at_start.then(|| b.boot_start_ns + StartPages::LOOK_NS),
+            (self.cfg.role == Role::Preparation).then(|| self.preparation.next_look_ns()),
+        ];
+        times.into_iter().flatten().min().unwrap_or(u64::MAX)
     }
 
     /// Writes the state of the guest for `/vm/uefi/status`. The parts from the memory of the guest take
@@ -5237,6 +5308,7 @@ impl Guest<'_> {
             if all || now_ns.saturating_sub(self.last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS {
                 view.apply_debug(&mut st, self.last_rip);
                 st.hypercalls.clone_from(&self.hypercalls);
+                st.unseen_events = self.unseen_events;
                 self.last_debug_snap_ns = now_ns;
             }
         }

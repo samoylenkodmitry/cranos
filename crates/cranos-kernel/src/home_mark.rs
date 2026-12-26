@@ -1,12 +1,13 @@
 //! Connects the programs with a home folder to the storage service. See
 //! [`cranos_runtime::home_mark`] for the order of the steps.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::close_wait::{Order, SaveOrder, cannot_save_text};
 use cranos_runtime::home_mark::{
-    ASK_AGAIN_NS, Folder, Homes, Kept, Question, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS,
-    Watch, compared,
+    ASK_AGAIN_NS, Folder, Homes, Kept, Question, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save,
+    Start, WATCH_NS, Watch, compared_into,
 };
 use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 use cranos_runtime::storage_service::FsKind;
@@ -179,9 +180,17 @@ pub fn poll(now_ns: u64) -> Vec<u64> {
     if !HOMES.lock().is_waiting() {
         return Vec::new();
     }
-    let ends = HOMES.lock().poll(now_ns, |ticket| {
-        Some(storage_bridge::poll_vfs2_rpc(ticket)?.map_or_else(|status| status, |reply| reply.status))
-    });
+    let mut ends = Vec::new();
+    HOMES.lock().poll_into(
+        now_ns,
+        |ticket| {
+            Some(
+                storage_bridge::poll_vfs2_rpc(ticket)?
+                    .map_or_else(|status| status, |reply| reply.status),
+            )
+        },
+        &mut ends,
+    );
     let mut stuck = Vec::new();
     for end in ends {
         let (save, ok) = (end.save, end.ok());
@@ -224,9 +233,12 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
     };
     let start = Start::decide(number, answer);
     // Nothing of the person is in a prepared copy.
-    if let Some(notice) = start.notice(label).filter(|_| !crate::vm_snapshot_host::is_prepared(slot)) {
-        crate::kprintln!("[home-mark] {notice}");
-        crate::zygote_bridge::set_notice(notice);
+    if !crate::vm_snapshot_host::is_prepared(slot) {
+        let mut notice = String::new();
+        if start.notice_into(label, &mut notice) {
+            crate::kprintln!("[home-mark] {notice}");
+            crate::zygote_bridge::set_notice(notice);
+        }
     }
     match start {
         Start::Continue(number) => number,
@@ -239,13 +251,18 @@ pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
 pub async fn may_continue(number: u64, home: Option<&str>) -> bool {
     let path = home.and_then(|path| cranos_runtime::vfs_bridge::parse_host_path(path).ok());
     let Some((vol, rel)) = path.and_then(|path| path.service_path()) else { return true };
-    let folder = Folder { path: alloc::format!("/{vol}{rel}"), vol };
+    let mut full_path = String::with_capacity(1 + vol.len() + rel.len());
+    full_path.push('/');
+    full_path.push_str(&vol);
+    full_path.push_str(&rel);
+    let folder = Folder { path: full_path, vol };
     number != 0 && Start::decide(Some(number), Some(ask(number, &folder, None).await)) != Start::Changed
 }
 
 /// `label`: the program of a person who waits. CranOS tells them about a long check.
 async fn ask(number: u64, folder: &Folder, label: Option<&str>) -> i16 {
     let mut question = Question::new(crate::cpu::now_nanos());
+    let mut msg = String::new();
     loop {
         let ticket = match submit(request(STEP_ASK, number, folder)) {
             Ok(ticket) => ticket,
@@ -256,15 +273,17 @@ async fn ask(number: u64, folder: &Folder, label: Option<&str>) -> i16 {
             Err(status) => return status,
         };
         if !Question::goes_on(reply.status) {
-            if let Some(line) = compared(label.unwrap_or("A prepared program"), &reply) {
-                crate::kprintln!("[home-mark] {line}");
+            if compared_into(label.unwrap_or("A prepared program"), &reply, &mut msg) {
+                crate::kprintln!("[home-mark] {msg}");
             }
             return reply.status;
         }
         let now = crate::cpu::now_nanos();
-        if let Some(notice) = label.and_then(|label| question.notice(label, now)) {
-            crate::kprintln!("[home-mark] {notice}");
-            crate::zygote_bridge::set_notice(notice);
+        if let Some(label) = label
+            && question.notice_into(label, now, &mut msg)
+        {
+            crate::kprintln!("[home-mark] {msg}");
+            crate::zygote_bridge::set_notice(core::mem::take(&mut msg));
         }
         while crate::cpu::now_nanos() < now + ASK_AGAIN_NS {
             cranos_runtime::checkpoint().await;

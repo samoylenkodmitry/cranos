@@ -2,12 +2,12 @@
 //! privacy kill-switch, and container passthrough lease policy (`GET /usb/policy/status` and
 //! `POST /usb/policy/selftest`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 
-use cranos_runtime::usb_device_policy::{
-    MAX_ACTIVE_LEASES, MAX_TRUSTED_DEVICES, MAX_USB_DEVICES, UsbDeviceClass,
-    UsbPolicySelftestSummary, run_selftest,
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    write_usb_policy_selftest_json, write_usb_policy_status_json,
 };
+use cranos_runtime::usb_device_policy::{UsbPolicySelftestSummary, run_selftest};
 
 use crate::sync::SpinMutex;
 
@@ -26,40 +26,10 @@ static USB_POLICY_REPORT: SpinMutex<UsbPolicyKernelReport> =
 // Returns read-only JSON summary of USB policy classes, bounds, lock/privacy enforcement,
 // and the latest recorded `POST /usb/policy/selftest` telemetry.
 pub(crate) fn status_json() -> String {
-    let classes: Vec<String> = UsbDeviceClass::ALL
-        .iter()
-        .map(|c| {
-            format!(
-                "{{\"class\":\"{}\",\"host_exclusive\":{},\"revocable_on_lock\":{}}}",
-                c.as_str(),
-                c.is_host_exclusive(),
-                c.revocable_on_lock(),
-            )
-        })
-        .collect();
     let report = *USB_POLICY_REPORT.lock();
-    let selftest_json = match report.last_summary {
-        Some(s) => format!(
-            "{{\"runs\":{},\"badusb_quarantined_count\":{},\"prelock_preserved_count\":{},\"lease_contention_blocked\":{},\"host_exclusive_blocked\":{},\"privacy_revocations\":{},\"ledger_checks\":{}}}",
-            report.selftest_runs,
-            s.badusb_quarantined_count,
-            s.prelock_preserved_count,
-            s.lease_contention_blocked,
-            s.host_exclusive_blocked,
-            s.privacy_revocations,
-            s.ledger_checks,
-        ),
-        None => format!("{{\"runs\":{},\"last\":null}}", report.selftest_runs),
-    };
-
-    format!(
-        "{{\"ok\":true,\"ledger_format\":\"CRNUSB01\",\"lock_guard\":\"block_all_new\",\"zero_hotpath_allocations\":true,\"bounds\":{{\"max_usb_devices\":{},\"max_trusted_devices\":{},\"max_active_leases\":{}}},\"classes\":[{}],\"selftest\":{}}}\n",
-        MAX_USB_DEVICES,
-        MAX_TRUSTED_DEVICES,
-        MAX_ACTIVE_LEASES,
-        classes.join(","),
-        selftest_json,
-    )
+    let mut out = String::new();
+    write_usb_policy_status_json(&mut out, report.selftest_runs, report.last_summary);
+    out
 }
 
 // Runs [`cranos_runtime::usb_device_policy::run_selftest`] inside kernel space and returns
@@ -72,14 +42,7 @@ pub(crate) fn selftest_json() -> Result<String, String> {
         guard.last_summary = Some(summary);
         guard.selftest_runs
     };
-    Ok(format!(
-        "{{\"ok\":true,\"selftest_runs\":{},\"badusb_quarantined_count\":{},\"prelock_preserved_count\":{},\"lease_contention_blocked\":{},\"host_exclusive_blocked\":{},\"privacy_revocations\":{},\"ledger_checks\":{}}}\n",
-        runs,
-        summary.badusb_quarantined_count,
-        summary.prelock_preserved_count,
-        summary.lease_contention_blocked,
-        summary.host_exclusive_blocked,
-        summary.privacy_revocations,
-        summary.ledger_checks,
-    ))
+    let mut out = String::new();
+    write_usb_policy_selftest_json(&mut out, runs, summary);
+    Ok(out)
 }

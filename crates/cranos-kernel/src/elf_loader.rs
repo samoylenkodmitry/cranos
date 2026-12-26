@@ -12,6 +12,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_policy_tail_hotpath::{DecodeHexError, decode_hex_into};
+
 use crate::sandbox::{
     SANDBOX_CODE_ENTRY_VA, SANDBOX_CODE_SIZE, SANDBOX_DATA_SIZE, SANDBOX_DATA_VA,
     SANDBOX_EXIT_STUB_VA, SandboxError, SandboxRun,
@@ -29,8 +31,9 @@ pub struct LoadedElfPlan {
 pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
     let image = cranos_runtime::elf::parse(elf)?;
     let raw_entry = image.entry;
-    let mut code_segs = Vec::new();
-    let mut data_segs = Vec::new();
+    let seg_cap = image.segments.len().min(4);
+    let mut code_segs = Vec::with_capacity(seg_cap);
+    let mut data_segs = Vec::with_capacity(seg_cap);
     let mut total_code_bytes = 0usize;
     let mut entry_va: Option<u64> = None;
     let pie_code_base = SANDBOX_CODE_ENTRY_VA;
@@ -111,24 +114,10 @@ pub fn exec_elf64(
 
 /// Decodes a hex string (ignoring whitespace) into raw bytes for `POST /elf/exec`.
 pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = hex
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.len() % 2 != 0 {
-        return Err(String::from("odd hex length"));
-    }
-    let val = |c: u8| -> Result<u8, String> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err(format!("invalid hex byte '{:#x}'", c)),
-        }
-    };
-    let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.chunks_exact(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
+    let mut out = Vec::new();
+    decode_hex_into(hex, &mut out).map_err(|err| match err {
+        DecodeHexError::OddLength => String::from("odd hex length"),
+        DecodeHexError::InvalidByte(c) => format!("invalid hex byte '{:#x}'", c),
+    })?;
     Ok(out)
 }

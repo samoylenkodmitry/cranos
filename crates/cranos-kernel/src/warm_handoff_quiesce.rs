@@ -2,14 +2,16 @@
 //! readiness snapshots (SMP cores, IOMMU, hardware watchdog, PCI bus-master inventory) and
 //! deterministic HTTP diagnostics (`/boot/warm-handoff/quiesce` and `.../selftest`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::warm_handoff_quiesce::{
-    QuiescePhase, WarmHandoffLedger, WarmQuiesceSelftestReport, run_selftest,
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    PciMasterEntry, WarmQuiesceReadinessView, write_warm_handoff_quiesce_readiness_json,
+    write_warm_handoff_quiesce_selftest_json,
 };
-use cranos_runtime::wgsl_pipeline::json_escape;
+use cranos_runtime::warm_handoff_quiesce::{
+    WarmHandoffLedger, WarmQuiesceSelftestReport, run_selftest,
+};
 
 use crate::sync::SpinMutex;
 use crate::{hw_watchdog, iommu, pci, smp, warm_handoff};
@@ -32,13 +34,6 @@ impl WarmQuiesceState {
 
 static STATE: SpinMutex<WarmQuiesceState> = SpinMutex::new(WarmQuiesceState::new());
 
-struct PciMasterSnapshot {
-    bdf: String,
-    class_name: &'static str,
-    bus_master: bool,
-    int_disabled: bool,
-}
-
 fn is_dma_capable_class(class: u8, subclass: u8, prog_if: u8) -> bool {
     matches!(
         (class, subclass, prog_if),
@@ -53,15 +48,17 @@ fn is_dma_capable_class(class: u8, subclass: u8, prog_if: u8) -> bool {
     )
 }
 
-fn read_only_pci_dma_snapshot() -> Vec<PciMasterSnapshot> {
-    let mut out = Vec::new();
+fn read_only_pci_dma_snapshot() -> Vec<PciMasterEntry> {
+    let mut out = Vec::with_capacity(16);
     for dev in pci::devices() {
         if !is_dma_capable_class(dev.class, dev.subclass, dev.prog_if) {
             continue;
         }
         let cmd = pci::pci_read16(dev.bus, dev.dev, dev.func, 0x04);
-        out.push(PciMasterSnapshot {
-            bdf: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
+        out.push(PciMasterEntry {
+            bus: dev.bus,
+            dev: dev.dev,
+            func: dev.func,
             class_name: dev.class_name(),
             bus_master: (cmd & 0x0004) != 0,
             int_disabled: (cmd & 0x0400) != 0,
@@ -85,88 +82,52 @@ pub fn readiness_json() -> String {
     let handoff_pending = warm_handoff::has_pending();
     let pci_dma = read_only_pci_dma_snapshot();
     let active_bus_masters = pci_dma.iter().filter(|d| d.bus_master).count();
+    let ready = !iommu_busy && !iommu_quarantined && !dedicated_aps_busy && !handoff_pending;
 
-    let (queries, ledger_json, last_selftest_json) = {
+    let mut out = String::new();
+    {
         let mut st = STATE.lock();
         st.queries = st.queries.saturating_add(1);
-        let q = st.queries;
-        let l = st.ledger.to_status_json();
-        let s = st
-            .last_selftest
-            .as_ref()
-            .map_or_else(|| String::from("null"), WarmQuiesceSelftestReport::to_json);
-        (q, l, s)
-    };
-
-    let ready = !iommu_busy && !iommu_quarantined && !dedicated_aps_busy && !handoff_pending;
-    let wdt_bdf = wdt.bdf.map_or_else(
-        || String::from("null"),
-        |(b, d, f)| format!("\"{b:02x}:{d:02x}.{f}\""),
-    );
-    let phases: Vec<String> = QuiescePhase::ALL
-        .iter()
-        .map(|p| format!("\"{}\"", p.as_str()))
-        .collect();
-    let devs_json: Vec<String> = pci_dma
-        .iter()
-        .map(|d| {
-            format!(
-                "{{\"bdf\":\"{}\",\"class\":\"{}\",\"bus_master\":{},\"int_disabled\":{}}}",
-                json_escape(&d.bdf),
-                json_escape(d.class_name),
-                d.bus_master,
-                d.int_disabled
-            )
-        })
-        .collect();
-
-    format!(
-        concat!(
-            "{{\"ok\":true,\"ready_for_quiesce\":{},\"queries\":{},",
-            "\"online_cores\":{},\"physical_cores\":{},\"expected_aps_to_park\":{},",
-            "\"dedicated_aps_busy\":{},\"handoff_pending\":{},",
-            "\"iommu\":{{\"hw_present\":{},\"busy\":{},\"quarantined\":{},",
-            "\"msi_active_slots\":{},\"msi_quarantined_slots\":{}}},",
-            "\"watchdog\":{{\"present\":{},\"kind\":\"{}\",\"bdf\":{},\"armed\":{},",
-            "\"fired_prev\":{},\"active_timeout_secs\":{}}},",
-            "\"pci_dma_devices_total\":{},\"pci_bus_masters_active\":{},\"pci_dma_devices\":[{}],",
-            "\"quiesce_order\":[{}],\"ledger\":{},\"last_selftest\":{}}}\n"
-        ),
-        ready,
-        queries,
-        online_cores,
-        physical_cores,
-        expected_aps_to_park,
-        dedicated_aps_busy,
-        handoff_pending,
-        iommu_hw_present,
-        iommu_busy,
-        iommu_quarantined,
-        msi_active,
-        msi_quarantined,
-        wdt.kind != "none",
-        json_escape(wdt.kind),
-        wdt_bdf,
-        wdt.armed,
-        wdt.fired_prev,
-        wdt.active_timeout_secs,
-        pci_dma.len(),
-        active_bus_masters,
-        devs_json.join(","),
-        phases.join(","),
-        ledger_json,
-        last_selftest_json,
-    )
+        write_warm_handoff_quiesce_readiness_json(
+            &mut out,
+            &WarmQuiesceReadinessView {
+                ready,
+                queries: st.queries,
+                online_cores,
+                physical_cores,
+                expected_aps_to_park,
+                dedicated_aps_busy,
+                handoff_pending,
+                iommu_hw_present,
+                iommu_busy,
+                iommu_quarantined,
+                msi_active_slots: msi_active,
+                msi_quarantined_slots: msi_quarantined,
+                watchdog_kind: wdt.kind,
+                watchdog_bdf: wdt.bdf,
+                watchdog_armed: wdt.armed,
+                watchdog_fired_prev: wdt.fired_prev,
+                watchdog_timeout_secs: u64::from(wdt.active_timeout_secs),
+                pci_dma_devices: &pci_dma,
+                active_bus_masters,
+                ledger: &st.ledger,
+                last_selftest: st.last_selftest.as_ref(),
+            },
+        );
+    }
+    out
 }
 
 /// Runs the built-in 32-core DMA quiesce / AP park / `CRNWRM01` / rollback self-test and stores
 /// the latest result for subsequent readiness inspection.
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
-    let body = format!("{}\n", report.to_json());
+    let passed = report.passed;
+    let mut body = String::new();
+    write_warm_handoff_quiesce_selftest_json(&mut body, &report);
     {
         let mut st = STATE.lock();
-        st.last_selftest = Some(report.clone());
+        st.last_selftest = Some(report);
     }
-    if report.passed { Ok(body) } else { Err(body) }
+    if passed { Ok(body) } else { Err(body) }
 }

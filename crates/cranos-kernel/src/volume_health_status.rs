@@ -1,12 +1,15 @@
 //! Kernel status and self-test diagnostics wrapper for
 //! [`cranos_runtime::volume_health_policy`].
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    StickRowView, VolumeHealthKernelView, write_volume_health_selftest_json,
+    write_volume_health_status_json,
+};
 use cranos_runtime::volume_health_policy::{
-    VOLUME_POLICY_VERSION, VolumeHealthSelftestReport, VolumePolicyTable, run_selftest,
+    VolumeHealthSelftestReport, VolumePolicyTable, run_selftest,
 };
 
 use crate::sync::SpinMutex;
@@ -42,72 +45,46 @@ pub fn health_json() -> String {
     let ntfs_summary = ntfs::summary_line();
     let sticks_busy = sticks::is_busy();
     let open_sticks = sticks::open_volumes();
-    let stick_rows: Vec<serde_json::Value> = sticks::rows()
-        .into_iter()
-        .map(|row| {
-            let ro_reason = sticks::read_only(&row.vol);
-            serde_json::json!({
-                "vol": row.vol,
-                "title": row.title,
-                "open": row.open,
-                "ends": row.ends,
-                "read_only_reason": ro_reason,
-            })
-        })
-        .collect();
+    let raw_rows = sticks::rows();
+    let mut ro_reasons: Vec<Option<String>> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        ro_reasons.push(sticks::read_only(&row.vol));
+    }
+    let mut stick_views: Vec<StickRowView<'_>> = Vec::with_capacity(raw_rows.len());
+    for (row, ro) in raw_rows.iter().zip(ro_reasons.iter()) {
+        stick_views.push(StickRowView {
+            vol: &row.vol,
+            title: &row.title,
+            open: row.open,
+            ends: row.ends,
+            read_only_reason: ro.as_deref(),
+        });
+    }
 
-    let (queries, policy_gen, policy_rules, last_selftest) = {
+    let mut out = String::new();
+    {
         let mut st = VOLUME_HEALTH_STATE.lock();
         st.queries = st.queries.saturating_add(1);
-        (
-            st.queries,
-            st.policy_table.generation,
-            st.policy_table.rules.len(),
-            st.last_selftest.as_ref().map(|r| {
-                serde_json::json!({
-                    "passed": r.passed,
-                    "ntfs_hibernated_downgraded": r.ntfs_hibernated_downgraded,
-                    "esp_privilege_enforced": r.esp_privilege_enforced,
-                    "safe_eject_verified": r.safe_eject_verified,
-                    "surprise_removal_dirty_verified": r.surprise_removal_dirty_verified,
-                    "io_degrade_verified": r.io_degrade_verified,
-                    "codec_crc_verified": r.codec_crc_verified,
-                    "probes_denied": r.probes_denied,
-                    "detail": r.detail,
-                })
-            }),
-        )
-    };
-
-    let out = serde_json::json!({
-        "ok": true,
-        "queries": queries,
-        "policy": {
-            "magic": "CRNVHL01",
-            "version": VOLUME_POLICY_VERSION,
-            "generation": policy_gen,
-            "rules": policy_rules,
-        },
-        "esp": {
-            "mounted": esp_mounted,
-            "active_slot": active_slot,
-            "total_bytes": esp_total_bytes,
-            "requires_system_update_for_rw": true,
-        },
-        "fat32_data_mounts": fat32_data_mounts,
-        "ntfs": {
-            "volume_count": ntfs_count,
-            "summary": ntfs_summary,
-        },
-        "removable_sticks": {
-            "busy": sticks_busy,
-            "open_volumes": open_sticks,
-            "rows": stick_rows,
-        },
-        "last_selftest": last_selftest,
-    })
-    .to_string();
-    format!("{out}\n")
+        write_volume_health_status_json(
+            &mut out,
+            &VolumeHealthKernelView {
+                queries: st.queries,
+                policy_generation: st.policy_table.generation,
+                policy_rules: st.policy_table.rules.len(),
+                esp_mounted,
+                active_slot,
+                esp_total_bytes,
+                fat32_data_mounts: &fat32_data_mounts,
+                ntfs_volume_count: ntfs_count,
+                ntfs_summary: &ntfs_summary,
+                sticks_busy,
+                open_volumes: &open_sticks,
+                stick_rows: &stick_views,
+                last_selftest: st.last_selftest.as_ref(),
+            },
+        );
+    }
+    out
 }
 
 /// Runs the built-in multi-filesystem volume health, safe-eject, I/O-degrade, and `CRNVHL01`
@@ -115,7 +92,8 @@ pub fn health_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let body = format!("{}\n", report.to_json());
+    let mut body = String::new();
+    write_volume_health_selftest_json(&mut body, &report);
     {
         let mut st = VOLUME_HEALTH_STATE.lock();
         st.last_selftest = Some(report);

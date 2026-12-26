@@ -5,11 +5,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
 use cranos_runtime::display_topology::{
     ConnectedOutput, ConnectorMode, DisplayProfileStore, DisplayTopology, LayoutArrangement,
     MonitorConfigPatch, TopologyUpdate,
+};
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    DisplayTopologyStatusView, json_extract_i32, query_param, query_param_bool, query_param_i32,
+    query_param_u32, write_display_topology_status_json,
 };
 
 use crate::fb;
@@ -52,8 +55,21 @@ impl KernelDisplayTopologyState {
         self.source = source;
         self.outputs = outputs;
         let vram_bytes = vram_arbiter::current_ui_vram_budget().total_vram_bytes;
-        self.topology =
-            DisplayTopology::reconcile(&self.outputs, &self.store, Some(vram_bytes)).ok();
+        if let Some(topo) = self.topology.as_mut() {
+            if DisplayTopology::reconcile_into(
+                &self.outputs,
+                &self.store,
+                Some(vram_bytes),
+                topo,
+            )
+            .is_err()
+            {
+                self.topology = None;
+            }
+        } else {
+            self.topology =
+                DisplayTopology::reconcile(&self.outputs, &self.store, Some(vram_bytes)).ok();
+        }
     }
 }
 
@@ -109,7 +125,7 @@ pub fn status_json() -> String {
 /// or an explicit validation error message (for HTTP 422).
 pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String> {
     let trimmed = body.trim();
-    if query_bool(query_path, "refresh")
+    if query_param_bool(query_path, "refresh")
         .or_else(|| tools::extract_json_bool(trimmed, "refresh"))
         .unwrap_or(false)
     {
@@ -117,26 +133,34 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
     }
 
     let mut update = TopologyUpdate {
-        reset_auto: query_bool(query_path, "reset")
+        reset_auto: query_param_bool(query_path, "reset")
             .or_else(|| tools::extract_json_bool(trimmed, "reset"))
             .unwrap_or(false),
         ..Default::default()
     };
 
-    if let Some(arr_raw) = query_str(query_path, "arrangement")
-        .or_else(|| tools::extract_json_str(trimmed, "arrangement"))
-    {
-        let Some(arr) = LayoutArrangement::parse(&arr_raw) else {
+    let arr_body;
+    let arr_opt = match query_param(query_path, "arrangement") {
+        Some(v) => Some(v),
+        None => {
+            arr_body = tools::extract_json_str(trimmed, "arrangement");
+            arr_body.as_deref()
+        }
+    };
+    if let Some(arr_raw) = arr_opt {
+        let Some(arr) = LayoutArrangement::parse(arr_raw) else {
             return Err(format!("invalid display arrangement '{arr_raw}'"));
         };
         update.arrangement = Some(arr);
     }
 
-    update.primary =
-        query_str(query_path, "primary").or_else(|| tools::extract_json_str(trimmed, "primary"));
+    update.primary = query_param(query_path, "primary")
+        .map(String::from)
+        .or_else(|| tools::extract_json_str(trimmed, "primary"));
 
-    if let Some(name) = query_str(query_path, "connector")
-        .or_else(|| query_str(query_path, "name"))
+    if let Some(name) = query_param(query_path, "connector")
+        .or_else(|| query_param(query_path, "name"))
+        .map(String::from)
         .or_else(|| tools::extract_json_str(trimmed, "connector"))
         .or_else(|| tools::extract_json_str(trimmed, "name"))
     {
@@ -162,123 +186,41 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
 }
 
 fn format_state_json(state: &KernelDisplayTopologyState) -> String {
-    let mut out = String::with_capacity(1024);
-    let crc = state.store.config_crc32();
-    let Some(topo) = state.topology.as_ref() else {
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"source\":\"{}\",\"inventory_epoch\":{},\"active_displays\":0,\"monitors\":[],\"saved_profiles\":{},\"config_crc32\":\"{crc:08x}\"}}\n",
-            state.source,
-            state.last_epoch,
-            state.store.profiles.len(),
-        );
-        return out;
-    };
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"source\":\"{}\",\"inventory_epoch\":{},\"arrangement\":\"{}\",\"primary_connector\":\"{}\",\"active_displays\":{},\"virtual_physical\":[{},{}],\"virtual_logical\":[{},{}],\"min_scanout_vram_mib\":{},\"saved_profiles\":{},\"config_crc32\":\"{crc:08x}\",\"monitors\":[",
-        state.source,
-        state.last_epoch,
-        topo.arrangement.kind_str(),
-        tools::json_escape(&topo.primary_connector),
-        topo.active_display_count(),
-        topo.virtual_physical_width,
-        topo.virtual_physical_height,
-        topo.virtual_logical_width,
-        topo.virtual_logical_height,
-        topo.min_scanout_vram_bytes >> 20,
-        state.store.profiles.len(),
+    let mut out = String::new();
+    write_display_topology_status_json(
+        &mut out,
+        &DisplayTopologyStatusView {
+            source: state.source,
+            inventory_epoch: state.last_epoch,
+            saved_profiles: state.store.profiles.len(),
+            config_crc32: state.store.config_crc32(),
+            outputs: &state.outputs,
+            topology: state.topology.as_ref(),
+        },
     );
-    for (i, p) in topo.placements.iter().enumerate() {
-        if i != 0 {
-            out.push(',');
-        }
-        let supported_count = state
-            .outputs
-            .iter()
-            .find(|o| o.name == p.name)
-            .map_or(0, |o| o.modes.iter().filter(|m| m.is_valid()).count());
-        let _ = write!(
-            out,
-            "{{\"connector_id\":{},\"name\":\"{}\",\"enabled\":{},\"primary\":{},\"scale_pct\":{},\"mode\":{{\"width\":{},\"height\":{},\"refresh_mhz\":{},\"hz\":{},\"preferred\":{}}},\"physical_rect\":[{},{},{},{}],\"logical_rect\":[{},{},{},{}],\"mode_fingerprint\":\"{:08x}\",\"supported_mode_count\":{}}}",
-            p.connector_id,
-            tools::json_escape(&p.name),
-            p.enabled,
-            p.primary,
-            p.scale_pct,
-            p.mode.width,
-            p.mode.height,
-            p.mode.refresh_mhz,
-            p.mode.hz_rounded(),
-            p.mode.preferred,
-            p.physical_rect.x,
-            p.physical_rect.y,
-            p.physical_rect.width,
-            p.physical_rect.height,
-            p.logical_rect.x,
-            p.logical_rect.y,
-            p.logical_rect.width,
-            p.logical_rect.height,
-            p.mode_fingerprint,
-            supported_count,
-        );
-    }
-    out.push_str("]}\n");
     out
 }
 
-fn query_str(path: &str, key: &str) -> Option<String> {
-    let (_, query) = path.split_once('?')?;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if k == key {
-            return Some(String::from(v));
-        }
-    }
-    None
-}
-
-fn query_u32(path: &str, key: &str) -> Option<u32> {
-    query_str(path, key)?.parse().ok()
-}
-
-fn query_i32(path: &str, key: &str) -> Option<i32> {
-    query_str(path, key)?.parse().ok()
-}
-
-fn query_bool(path: &str, key: &str) -> Option<bool> {
-    let val = query_str(path, key)?;
-    if val == "1" || val.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if val == "0" || val.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn parse_monitor_patch(query_path: &str, obj: &str, name: String) -> MonitorConfigPatch {
-    let width = query_u32(query_path, "width")
+    let width = query_param_u32(query_path, "width")
         .or_else(|| tools::extract_json_u64(obj, "width").map(|v| v as u32));
-    let height = query_u32(query_path, "height")
+    let height = query_param_u32(query_path, "height")
         .or_else(|| tools::extract_json_u64(obj, "height").map(|v| v as u32));
-    let refresh_mhz = query_u32(query_path, "refresh_mhz")
+    let refresh_mhz = query_param_u32(query_path, "refresh_mhz")
         .or_else(|| tools::extract_json_u64(obj, "refresh_mhz").map(|v| v as u32))
         .or_else(|| {
-            query_u32(query_path, "hz")
+            query_param_u32(query_path, "hz")
                 .or_else(|| tools::extract_json_u64(obj, "hz").map(|v| v as u32))
                 .map(|hz| hz.saturating_mul(1000))
         });
-    let scale_pct = query_u32(query_path, "scale_pct")
+    let scale_pct = query_param_u32(query_path, "scale_pct")
         .or_else(|| tools::extract_json_u64(obj, "scale_pct").map(|v| v as u32))
         .map(|v| v.min(u16::MAX as u32) as u16);
-    let x = query_i32(query_path, "x").or_else(|| extract_json_i32(obj, "x"));
-    let y = query_i32(query_path, "y").or_else(|| extract_json_i32(obj, "y"));
-    let enabled =
-        query_bool(query_path, "enabled").or_else(|| tools::extract_json_bool(obj, "enabled"));
-    let primary = query_bool(query_path, "make_primary")
+    let x = query_param_i32(query_path, "x").or_else(|| json_extract_i32(obj, "x"));
+    let y = query_param_i32(query_path, "y").or_else(|| json_extract_i32(obj, "y"));
+    let enabled = query_param_bool(query_path, "enabled")
+        .or_else(|| tools::extract_json_bool(obj, "enabled"));
+    let primary = query_param_bool(query_path, "make_primary")
         .or_else(|| tools::extract_json_bool(obj, "make_primary"))
         .or_else(|| tools::extract_json_bool(obj, "primary"));
     MonitorConfigPatch {
@@ -323,14 +265,4 @@ fn extract_json_monitor_patches(json: &str) -> Vec<MonitorConfigPatch> {
         slice = &body[obj_end + 1..];
     }
     patches
-}
-
-fn extract_json_i32(json: &str, key: &str) -> Option<i32> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(rest.len());
-    rest[..end].parse::<i32>().ok()
 }

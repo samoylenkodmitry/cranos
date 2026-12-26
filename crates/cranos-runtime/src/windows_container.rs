@@ -18,8 +18,9 @@ pub const CHANGES: &str = "In a container CranOS opens its own agent in place of
 
 /// The most processors of a Windows container.
 pub const MOST_PROCESSORS: usize = 2;
-/// The number of processors when nobody chose one.
-pub const DEFAULT_PROCESSORS: usize = 1;
+/// The number of processors when nobody chose one. On the hardware a later start of a small program took 1.0 s with
+/// two processors and 1.4 s with one.
+pub const DEFAULT_PROCESSORS: usize = 2;
 
 /// A computer with fewer cores for guests gives Windows one processor. In the emulator a second one gave no gain
 /// beside the model when the guests had two cores.
@@ -38,8 +39,8 @@ pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
 }
 
 /// What the person reads about the number of processors, on the same page.
-pub const PROCESSORS: &str = "The number counts for all Windows programs. In the emulator two busy threads of a program did \
-    about twice the work with two processors. Windows at rest also used more of the computer there.";
+pub const PROCESSORS: &str = "The number counts for all Windows programs. On a laptop a small program opened after 1.0 seconds \
+    with two processors and after 1.4 seconds with one. In the emulator Windows at rest used more of the computer with two.";
 
 // The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";

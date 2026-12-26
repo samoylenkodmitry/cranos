@@ -22,6 +22,7 @@ The script leaves out a part without its argument. `--need` makes a part that di
 | A Windows program | A start did not come from the stored copy. An interrupt woke no processor. The program draws nothing after a key. |
 | The model | It does not run on the chosen device. It gives no answer after a stopped one. |
 | A program starts beside the model | The model stops, or the desktop stands still for 100 ms. |
+| A Windows program beside the model | The model stops. |
 | The model starts beside a program | The same, or the program shows no typed text any more. |
 | Everything ends | A program, memory or a new error in the log stays. |
 
@@ -53,4 +54,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with twenty faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 22 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

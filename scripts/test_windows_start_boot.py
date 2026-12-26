@@ -466,6 +466,7 @@ def processors(guest: Guest) -> dict:
 
 
 def quiet_copy_with_one(guest: Guest, disk: int, seconds: int) -> None:
+    guest.call("/config", {"windows_processors": 1})
     click(guest, disk, seconds)
     close_program(guest)
     if not stored(guest)["quiet"]:
@@ -540,6 +541,7 @@ def without_the_other_number(guest: Guest, disk: int, seconds: int, cpus: int) -
     """The person chooses two processors, and this computer cannot prepare such a Windows. The old copy goes on."""
     has_cores = cpus > 4
     if has_cores:
+        guest.call("/config", {"windows_processors": 1})
         click(guest, disk, seconds)
         close_program(guest)
     else:

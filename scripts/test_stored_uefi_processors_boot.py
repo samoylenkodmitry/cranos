@@ -252,15 +252,16 @@ def choose_two(cranos: Cranos, is_told: bool) -> None:
     desktop = Desktop(CranosClient("127.0.0.1", cranos.port), None)
     desktop.post("/desktop", {"action": "open", "app": "triage"})
     desktop.press(tag="settings:apps")
-    assert "One" in desktop.control(tag="windows:processors")["label"]
-    desktop.press(tag="windows:processors")
-    desktop.press(label="Two")
-    end = time.monotonic() + 10
-    while cranos.call("/config")["windows"]["processors"] != 2:
-        assert time.monotonic() < end, "the choice does not count"
-        time.sleep(0.1)
-    time.sleep(0.5)
-    assert "Two" in desktop.control(tag="windows:processors")["label"]
+    assert "Two" in desktop.control(tag="windows:processors")["label"], "Windows has another number without a choice"
+    for name, count in (("One", 1), ("Two", 2)):
+        desktop.press(tag="windows:processors")
+        desktop.press(label=name)
+        end = time.monotonic() + 10
+        while cranos.call("/config")["windows"]["processors"] != count:
+            assert time.monotonic() < end, "the choice does not count"
+            time.sleep(0.1)
+        time.sleep(0.5)
+        assert name in desktop.control(tag="windows:processors")["label"]
     told = any("too few cores for two processors" in one["label"] for one in desktop.controls())
     assert told == is_told, "the settings do not say what this computer does"
     desktop.post("/desktop", {"action": "close", "app": "triage"})
@@ -278,15 +279,15 @@ def with_the_setting(cranos: Cranos, image: str, cores: int) -> None:
             raise AssertionError(f"CranOS took {wrong!r} processors")
     cranos.call("/config", {"time_zone": "UTC"})
     choose_two(cranos, count == 1)
-    for setting, expected in ((2, count), (None, 1), (1, 1)):
+    for setting, expected in ((2, count), (1, 1), (None, count)):
         cranos.call("/config", {"windows_processors": setting})
-        assert cranos.call("/config")["windows"]["processors"] == (setting or 1)
+        assert cranos.call("/config")["windows"]["processors"] == (setting or 2)
         run = Run(cranos, image=image)
         state = run.until(lambda seen: seen[-1]["n"] >= 9)
-        check_steps(run.seen, f"guest with {expected} of {setting or 1} wanted processors")
-        few = too_few(cores) if setting == 2 else ""
+        check_steps(run.seen, f"guest with {expected} of {setting or 2} wanted processors")
+        few = "" if setting == 1 else too_few(cores)
         found = {name: state["processors"][name] for name in ("count", "stored", "setting", "next", "too_few_cores")}
-        assert found == {"count": expected, "stored": None, "setting": setting or 1, "next": expected, "too_few_cores": few}, found
+        assert found == {"count": expected, "stored": None, "setting": setting or 2, "next": expected, "too_few_cores": few}, found
         cranos.stop()
         assert cranos.status()["processors"]["count"] is None, "a stopped guest has processors"
 

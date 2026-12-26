@@ -19,14 +19,15 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
+
+const _: () = assert!(MAX_SERVICES <= 64);
 
 /// Binary magic header for persisted service supervisor policy overlays.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNSVC01";
@@ -460,43 +461,48 @@ impl ServiceDag {
         }
 
         let n = specs.len();
-        let mut deps_by_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut id_to_input: Vec<(ServiceId, usize)> =
+            specs.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        id_to_input.sort_unstable_by_key(|&(id, _)| id);
+
         let mut dependents_by_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree: Vec<usize> = vec![0; n];
+        let mut dep_scratch: Vec<usize> = Vec::with_capacity(MAX_DEPS_PER_SERVICE);
 
         for (i, spec) in specs.iter().enumerate() {
-            let mut dep_indices = Vec::with_capacity(spec.dependencies.len());
+            dep_scratch.clear();
             for edge in &spec.dependencies {
                 if edge.target == spec.id {
                     return Err(SupervisorError::SelfDependency(spec.id));
                 }
-                let Some(target_idx) = specs.iter().position(|s| s.id == edge.target) else {
+                let Ok(pos) = id_to_input.binary_search_by_key(&edge.target, |&(id, _)| id) else {
                     return Err(SupervisorError::MissingDependency {
                         service: spec.id,
                         dependency: edge.target,
                     });
                 };
-                if dep_indices.contains(&target_idx) {
+                let target_idx = id_to_input[pos].1;
+                if dep_scratch.contains(&target_idx) {
                     return Err(SupervisorError::DuplicateDependency {
                         service: spec.id,
                         dependency: edge.target,
                     });
                 }
-                dep_indices.push(target_idx);
+                dep_scratch.push(target_idx);
                 dependents_by_idx[target_idx].push(i);
                 indegree[i] += 1;
             }
-            deps_by_idx.push(dep_indices);
         }
 
         let mut wave_of_input = vec![0usize; n];
         let mut ordered_indices: Vec<usize> = Vec::with_capacity(n);
         let mut current_wave: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+        let mut next_wave: Vec<usize> = Vec::with_capacity(n);
         let mut wave_idx = 0usize;
 
         while !current_wave.is_empty() {
             current_wave.sort_by_key(|&i| (specs[i].tier, specs[i].id));
-            let mut next_wave = Vec::new();
+            next_wave.clear();
             for &idx in &current_wave {
                 wave_of_input[idx] = wave_idx;
                 ordered_indices.push(idx);
@@ -507,7 +513,7 @@ impl ServiceDag {
                     }
                 }
             }
-            current_wave = next_wave;
+            core::mem::swap(&mut current_wave, &mut next_wave);
             wave_idx += 1;
         }
 
@@ -550,17 +556,33 @@ impl ServiceDag {
         waves
     }
 
+    /// Writes exact reverse topological shutdown order into caller-owned `out` with zero
+    /// steady-state heap allocations once `out` has capacity.
+    pub fn compute_shutdown_order_into(&self, out: &mut Vec<ServiceId>) {
+        let n = self.ordered_specs.len();
+        out.clear();
+        if n == 0 {
+            return;
+        }
+        let mut scratch = [(0usize, ServiceTier::BootCritical, ServiceId(0)); MAX_SERVICES];
+        for (i, spec) in self.ordered_specs.iter().enumerate() {
+            scratch[i] = (self.wave_of_slot[i], spec.tier, spec.id);
+        }
+        let active = &mut scratch[..n];
+        active
+            .sort_unstable_by_key(|&(wave, tier, id)| (Reverse(wave), Reverse(tier), Reverse(id)));
+        out.reserve(n);
+        for &(_, _, id) in active.iter() {
+            out.push(id);
+        }
+    }
+
     /// Computes exact reverse topological shutdown order: every dependent appears strictly
     /// before every dependency it requires or wants.
     pub fn compute_shutdown_order(&self) -> Vec<ServiceId> {
-        let mut pairs: Vec<(usize, ServiceTier, ServiceId)> = self
-            .ordered_specs
-            .iter()
-            .enumerate()
-            .map(|(i, spec)| (self.wave_of_slot[i], spec.tier, spec.id))
-            .collect();
-        pairs.sort_by_key(|&(wave, tier, id)| (Reverse(wave), Reverse(tier), Reverse(id)));
-        pairs.into_iter().map(|(_, _, id)| id).collect()
+        let mut out = Vec::with_capacity(self.ordered_specs.len());
+        self.compute_shutdown_order_into(&mut out);
+        out
     }
 }
 
@@ -656,47 +678,29 @@ pub struct SupervisorPolicyOverlay {
 }
 
 impl SupervisorPolicyOverlay {
-    /// Encodes the policy overlay into a deterministic CRC32-authenticated `CRNSVC01` blob.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Zero-allocation steady-state variant of [`Self::encode`] that clears and writes the
+    /// CRC32-authenticated `CRNSVC01` blob into caller-owned `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        const OVERRIDE_WIRE_BYTES: usize = 54;
+        out.clear();
+        out.reserve(14 + self.overrides.len() * OVERRIDE_WIRE_BYTES + 4);
         out.extend_from_slice(&POLICY_CODEC_MAGIC);
         out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(self.overrides.len() as u16).to_le_bytes());
 
-        for item in &self.overrides {
-            out.extend_from_slice(&item.service_id.0.to_le_bytes());
-            let mut flags = 0u8;
-            if item.enabled {
-                flags |= OVERRIDE_FLAG_ENABLED;
-            }
-            if item.quarantined {
-                flags |= OVERRIDE_FLAG_QUARANTINED;
-            }
-            out.push(flags);
-            match item.watchdog {
-                Some(wd) => {
-                    out.push(1);
-                    out.extend_from_slice(&wd.interval_ms.to_le_bytes());
-                    out.push(wd.max_missed_heartbeats);
-                    out.extend_from_slice(&wd.startup_timeout_ms.to_le_bytes());
-                }
-                None => {
-                    out.push(0);
-                    out.extend_from_slice(&0u64.to_le_bytes());
-                    out.push(0);
-                    out.extend_from_slice(&0u64.to_le_bytes());
-                }
-            }
-            out.extend_from_slice(&item.restart.base_backoff_ms.to_le_bytes());
-            out.extend_from_slice(&item.restart.max_backoff_ms.to_le_bytes());
-            out.extend_from_slice(&item.restart.crash_window_ms.to_le_bytes());
-            out.push(item.restart.max_restarts_in_window);
-            out.extend_from_slice(&item.restart.healthy_reset_ms.to_le_bytes());
+        for &item in &self.overrides {
+            out.extend_from_slice(&encode_override_record(item));
         }
 
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes the policy overlay into a deterministic CRC32-authenticated `CRNSVC01` blob.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14 + self.overrides.len() * 54 + 4);
+        self.encode_into(&mut out);
         out
     }
 
@@ -815,12 +819,16 @@ impl SupervisorPolicyOverlay {
     }
 }
 
+const ID_LUT_LIMIT: usize = 128;
+
 /// Bare-metal native service supervisor operating over a pre-validated topological DAG with
 /// zero heap allocations on steady-state `tick_into` evaluation.
 #[derive(Clone, Debug)]
 pub struct ServiceSupervisor {
     dag: ServiceDag,
     slots: Vec<ServiceSlot>,
+    id_lut: [u8; ID_LUT_LIMIT],
+    id_index: Vec<(ServiceId, u8)>,
     shutting_down: bool,
     total_ticks: u64,
 }
@@ -831,17 +839,40 @@ impl ServiceSupervisor {
     pub fn from_specs(specs: &[ServiceSpec]) -> Result<Self, SupervisorError> {
         let dag = ServiceDag::build(specs)?;
         let ordered = dag.ordered_specs();
+        let mut id_lut = [u8::MAX; ID_LUT_LIMIT];
+        let mut id_index = Vec::with_capacity(ordered.len());
+        for (slot_idx, spec) in ordered.iter().enumerate() {
+            let slot_u8 = slot_idx as u8;
+            if usize::from(spec.id.0) < id_lut.len() {
+                id_lut[usize::from(spec.id.0)] = slot_u8;
+            }
+            id_index.push((spec.id, slot_u8));
+        }
+        id_index.sort_unstable_by_key(|&(id, _)| id);
+
         let mut slots = Vec::with_capacity(ordered.len());
 
         for spec in ordered {
             let mut deps = [None; MAX_DEPS_PER_SERVICE];
             for (idx, edge) in spec.dependencies.iter().enumerate() {
-                let target_slot = ordered.iter().position(|s| s.id == edge.target).ok_or(
-                    SupervisorError::MissingDependency {
-                        service: spec.id,
-                        dependency: edge.target,
-                    },
-                )?;
+                let target_slot = if usize::from(edge.target.0) < id_lut.len() {
+                    let s = id_lut[usize::from(edge.target.0)];
+                    if s == u8::MAX {
+                        return Err(SupervisorError::MissingDependency {
+                            service: spec.id,
+                            dependency: edge.target,
+                        });
+                    }
+                    usize::from(s)
+                } else {
+                    let pos = id_index
+                        .binary_search_by_key(&edge.target, |&(id, _)| id)
+                        .map_err(|_| SupervisorError::MissingDependency {
+                            service: spec.id,
+                            dependency: edge.target,
+                        })?;
+                    usize::from(id_index[pos].1)
+                };
                 deps[idx] = Some(ResolvedDep {
                     slot_idx: target_slot,
                     id: edge.target,
@@ -873,6 +904,8 @@ impl ServiceSupervisor {
         Ok(Self {
             dag,
             slots,
+            id_lut,
+            id_index,
             shutting_down: false,
             total_ticks: 0,
         })
@@ -1222,26 +1255,47 @@ impl ServiceSupervisor {
         self.shutting_down = true;
     }
 
+    fn slot_override(&self, slot: &ServiceSlot) -> ServicePolicyOverride {
+        ServicePolicyOverride {
+            service_id: slot.spec.id,
+            enabled: slot.enabled,
+            quarantined: slot.quarantined,
+            watchdog: slot.spec.watchdog,
+            restart: slot.spec.restart,
+        }
+    }
+
     /// Exports all current per-service policy overrides into a [`SupervisorPolicyOverlay`].
     pub fn export_policy_overlay(&self) -> SupervisorPolicyOverlay {
-        let mut overrides: Vec<ServicePolicyOverride> = self
-            .slots
-            .iter()
-            .map(|slot| ServicePolicyOverride {
-                service_id: slot.spec.id,
-                enabled: slot.enabled,
-                quarantined: slot.quarantined,
-                watchdog: slot.spec.watchdog,
-                restart: slot.spec.restart,
-            })
-            .collect();
-        overrides.sort_by_key(|o| o.service_id);
+        let mut overrides = Vec::with_capacity(self.slots.len());
+        for &(_, slot_idx) in &self.id_index {
+            overrides.push(self.slot_override(&self.slots[usize::from(slot_idx)]));
+        }
         SupervisorPolicyOverlay { overrides }
+    }
+
+    /// Zero-allocation steady-state encoder that writes the live `CRNSVC01` policy payload directly
+    /// into caller-owned `out` without allocating an intermediate [`SupervisorPolicyOverlay`].
+    pub fn encode_policy_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(14 + self.slots.len() * 54 + 4);
+        out.extend_from_slice(&POLICY_CODEC_MAGIC);
+        out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(self.slots.len() as u16).to_le_bytes());
+        for &(_, slot_idx) in &self.id_index {
+            let item = self.slot_override(&self.slots[usize::from(slot_idx)]);
+            out.extend_from_slice(&encode_override_record(item));
+        }
+        let crc = crc32_ieee(out);
+        out.extend_from_slice(&crc.to_le_bytes());
     }
 
     /// Encodes the current supervisor policy overrides directly into a `CRNSVC01` payload.
     pub fn encode_policy(&self) -> Vec<u8> {
-        self.export_policy_overlay().encode()
+        let mut out = Vec::with_capacity(14 + self.slots.len() * 54 + 4);
+        self.encode_policy_into(&mut out);
+        out
     }
 
     /// Validates and atomically applies a [`SupervisorPolicyOverlay`], refusing any attempt to
@@ -1290,12 +1344,14 @@ impl ServiceSupervisor {
         Ok(())
     }
 
-    /// Formats read-only JSON status for kernel diagnostics endpoints.
-    pub fn status_json(
+    /// Zero-allocation steady-state variant of [`Self::status_json`] writing directly into
+    /// caller-owned `out`.
+    pub fn status_json_into(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&SupervisorSelftestReport>,
-    ) -> String {
+        out: &mut String,
+    ) {
         let mut ready_count = 0usize;
         let mut degraded_count = 0usize;
         let mut quarantined_count = 0usize;
@@ -1317,13 +1373,10 @@ impl ServiceSupervisor {
                 total_critical_escalations.saturating_add(slot.critical_escalations);
         }
 
-        let selftest_json = match last_selftest {
-            Some(rep) => rep.to_json_object(),
-            None => String::from("null"),
-        };
-
-        format!(
-            "{{\"ok\":true,\"codec_magic\":\"CRNSVC01\",\"codec_version\":{},\"service_count\":{},\"startup_waves\":{},\"shutting_down\":{},\"ready_count\":{},\"degraded_count\":{},\"quarantined_count\":{},\"total_ticks\":{},\"total_faults\":{},\"watchdog_timeouts\":{},\"critical_escalations\":{},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"codec_magic\":\"CRNSVC01\",\"codec_version\":{},\"service_count\":{},\"startup_waves\":{},\"shutting_down\":{},\"ready_count\":{},\"degraded_count\":{},\"quarantined_count\":{},\"total_ticks\":{},\"total_faults\":{},\"watchdog_timeouts\":{},\"critical_escalations\":{},\"selftest_runs\":{},\"last_selftest\":",
             POLICY_CODEC_VERSION,
             self.slots.len(),
             self.dag.wave_count(),
@@ -1336,12 +1389,35 @@ impl ServiceSupervisor {
             total_watchdog_timeouts,
             total_critical_escalations,
             selftest_runs,
-            selftest_json,
-        )
+        );
+        match last_selftest {
+            Some(rep) => rep.write_json_object(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
+    /// Formats read-only JSON status for kernel diagnostics endpoints.
+    pub fn status_json(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&SupervisorSelftestReport>,
+    ) -> String {
+        let mut out = String::with_capacity(384);
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        out
     }
 
     fn find_slot(&self, service_id: ServiceId) -> Option<usize> {
-        self.slots.iter().position(|s| s.spec.id == service_id)
+        let raw = usize::from(service_id.0);
+        if raw < self.id_lut.len() {
+            let idx = self.id_lut[raw];
+            return (idx != u8::MAX).then_some(usize::from(idx));
+        }
+        self.id_index
+            .binary_search_by_key(&service_id, |&(id, _)| id)
+            .ok()
+            .map(|pos| usize::from(self.id_index[pos].1))
     }
 
     fn handle_fault_slot(
@@ -1562,6 +1638,21 @@ impl ServiceSupervisor {
         emitted: &mut usize,
     ) {
         let len = self.slots.len();
+        let mut has_active_dependent = 0u64;
+        for dep_slot in &self.slots {
+            if matches!(
+                dep_slot.state,
+                ServiceState::Stopped
+                    | ServiceState::QuarantinedCircuitOpen
+                    | ServiceState::BackoffWaiting { .. }
+            ) {
+                continue;
+            }
+            for dep in dep_slot.deps[..dep_slot.dep_len].iter().flatten() {
+                has_active_dependent |= 1u64 << dep.slot_idx;
+            }
+        }
+
         for idx in (0..len).rev() {
             match self.slots[idx].state {
                 ServiceState::BackoffWaiting { .. } => {
@@ -1573,26 +1664,7 @@ impl ServiceSupervisor {
                 _ => continue,
             }
 
-            let mut dependent_still_active = false;
-            for dep_slot in &self.slots[(idx + 1)..] {
-                if matches!(
-                    dep_slot.state,
-                    ServiceState::Stopped | ServiceState::QuarantinedCircuitOpen
-                ) {
-                    continue;
-                }
-                for dep in dep_slot.deps[..dep_slot.dep_len].iter().flatten() {
-                    if dep.slot_idx == idx {
-                        dependent_still_active = true;
-                        break;
-                    }
-                }
-                if dependent_still_active {
-                    break;
-                }
-            }
-
-            if !dependent_still_active {
+            if (has_active_dependent & (1u64 << idx)) == 0 {
                 let sid = self.slots[idx].spec.id;
                 self.slots[idx].state = ServiceState::Stopping;
                 self.slots[idx].state_entered_ms = now_ms;
@@ -1607,6 +1679,31 @@ impl ServiceSupervisor {
             }
         }
     }
+}
+
+fn encode_override_record(item: ServicePolicyOverride) -> [u8; 54] {
+    let mut rec = [0u8; 54];
+    rec[0..2].copy_from_slice(&item.service_id.0.to_le_bytes());
+    let mut flags = 0u8;
+    if item.enabled {
+        flags |= OVERRIDE_FLAG_ENABLED;
+    }
+    if item.quarantined {
+        flags |= OVERRIDE_FLAG_QUARANTINED;
+    }
+    rec[2] = flags;
+    if let Some(wd) = item.watchdog {
+        rec[3] = 1;
+        rec[4..12].copy_from_slice(&wd.interval_ms.to_le_bytes());
+        rec[12] = wd.max_missed_heartbeats;
+        rec[13..21].copy_from_slice(&wd.startup_timeout_ms.to_le_bytes());
+    }
+    rec[21..29].copy_from_slice(&item.restart.base_backoff_ms.to_le_bytes());
+    rec[29..37].copy_from_slice(&item.restart.max_backoff_ms.to_le_bytes());
+    rec[37..45].copy_from_slice(&item.restart.crash_window_ms.to_le_bytes());
+    rec[45] = item.restart.max_restarts_in_window;
+    rec[46..54].copy_from_slice(&item.restart.healthy_reset_ms.to_le_bytes());
+    rec
 }
 
 fn push_action(out: &mut [SupervisorAction], emitted: &mut usize, action: SupervisorAction) {
@@ -1833,16 +1930,29 @@ pub struct SupervisorSelftestReport {
 }
 
 impl SupervisorSelftestReport {
-    /// Renders the self-test report as a JSON object string without trailing newline.
+    /// Writes this self-test report as a JSON object without trailing newline into `out`.
+    pub fn write_json_object(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":",
+            self.passed, self.checks_passed, self.checks_total
+        );
+        match self.failed_check {
+            Some(name) => {
+                out.push('"');
+                out.push_str(name);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    /// Renders this report as a compact JSON object string without trailing newline.
     pub fn to_json_object(&self) -> String {
-        let failed = match self.failed_check {
-            Some(name) => format!("\"{name}\""),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":{}}}",
-            self.passed, self.checks_passed, self.checks_total, failed
-        )
+        let mut out = String::with_capacity(96);
+        self.write_json_object(&mut out);
+        out
     }
 }
 

@@ -22,6 +22,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
+use crate::block_volume::crc32_ieee;
+
 /// Binary magic header for persisted ELF loader policy blobs.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNELF01";
 /// Binary schema version for persisted ELF loader policy blobs.
@@ -1197,18 +1199,6 @@ impl<'a> CodecReader<'a> {
     fn read_u32(&mut self) -> Result<u32, ElfLoaderPolicyError> {
         Ok(u32::from_le_bytes(self.read_bytes::<4>()?))
     }
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
 }
 
 /// Summary report returned by [`run_selftest`].

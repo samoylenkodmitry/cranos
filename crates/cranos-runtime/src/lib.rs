@@ -87,6 +87,7 @@ pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;
 pub mod nvenc_bridge;
+pub mod openai_sse;
 pub mod uefi_mmio;
 pub mod venus_bridge;
 pub mod vfs_bridge;

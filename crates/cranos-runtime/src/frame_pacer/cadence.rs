@@ -93,6 +93,28 @@ impl DisplaySpec {
     }
 }
 
+/// Borrowed zero-allocation scheduled frame present slot emitted by
+/// [`FramePacer::poll_due_presents_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentGrantRef<'a> {
+    /// Target display identifier.
+    pub display_id: DisplayId,
+    /// Connector name of the target display.
+    pub connector: &'a str,
+    /// Sequential vblank counter for this display.
+    pub vblank_seq: u64,
+    /// Target hardware vblank timestamp in microseconds.
+    pub target_vblank_us: u64,
+    /// Latest compositor submit deadline (`target_vblank_us - margin`) in microseconds.
+    pub present_deadline_us: u64,
+    /// Nominal frame budget in microseconds for this display's active refresh mode.
+    pub frame_budget_us: u64,
+    /// Whether this frame already overran the target vblank.
+    pub missed_deadline: bool,
+    /// Earliest pending input timestamp driving this dirty frame, if any.
+    pub input_ts_us: Option<u64>,
+}
+
 /// Scheduled frame present slot emitted for one specific display without blocking sibling heads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentGrant {
@@ -210,12 +232,12 @@ impl DisplayCadence {
         now_us >= self.next_present_deadline_us(margin_us)
     }
 
-    fn take_due_grant(
+    fn take_due_grant_meta(
         &mut self,
         now_us: u64,
         margin_us: u64,
         only_when_dirty: bool,
-    ) -> Option<PresentGrant> {
+    ) -> Option<DueGrantMeta> {
         if only_when_dirty && !self.pending_dirty {
             return None;
         }
@@ -238,8 +260,13 @@ impl DisplayCadence {
         if self.spec.vrr_range_mhz.is_some() {
             self.vblank_index = self.vblank_index.saturating_add(1);
         } else {
-            // Advance past any missed vblank intervals cleanly without queuing backlog bursts.
+            // Jump directly past long idle/S3 gaps in O(1) before fine-stepping at most 1-2 vblanks.
             let mut next_k = self.vblank_index.saturating_add(1);
+            if now_us > self.spec.vblank_phase_us {
+                let elapsed = (now_us - self.spec.vblank_phase_us) as u128;
+                let est_k = ((elapsed * self.spec.refresh_mhz as u128) / 1_000_000_000u128) as u64;
+                next_k = next_k.max(est_k);
+            }
             while self.vblank_at_index_us(next_k) <= now_us {
                 next_k = next_k.saturating_add(1);
             }
@@ -251,9 +278,8 @@ impl DisplayCadence {
         self.pending_dirty = false;
         let input_ts_us = self.oldest_dirty_input_us.take();
 
-        Some(PresentGrant {
+        Some(DueGrantMeta {
             display_id: self.spec.id,
-            connector: self.spec.connector.clone(),
             vblank_seq,
             target_vblank_us,
             present_deadline_us: deadline_us,
@@ -262,6 +288,59 @@ impl DisplayCadence {
             input_ts_us,
         })
     }
+
+    fn take_due_grant_ref(
+        &mut self,
+        now_us: u64,
+        margin_us: u64,
+        only_when_dirty: bool,
+    ) -> Option<PresentGrantRef<'_>> {
+        let meta = self.take_due_grant_meta(now_us, margin_us, only_when_dirty)?;
+        Some(PresentGrantRef {
+            display_id: meta.display_id,
+            connector: &self.spec.connector,
+            vblank_seq: meta.vblank_seq,
+            target_vblank_us: meta.target_vblank_us,
+            present_deadline_us: meta.present_deadline_us,
+            frame_budget_us: meta.frame_budget_us,
+            missed_deadline: meta.missed_deadline,
+            input_ts_us: meta.input_ts_us,
+        })
+    }
+
+    fn take_due_grant_into(
+        &mut self,
+        now_us: u64,
+        margin_us: u64,
+        only_when_dirty: bool,
+        slot: &mut PresentGrant,
+    ) -> bool {
+        let Some(meta) = self.take_due_grant_meta(now_us, margin_us, only_when_dirty) else {
+            return false;
+        };
+        slot.display_id = meta.display_id;
+        if slot.connector != self.spec.connector {
+            slot.connector.clear();
+            slot.connector.push_str(&self.spec.connector);
+        }
+        slot.vblank_seq = meta.vblank_seq;
+        slot.target_vblank_us = meta.target_vblank_us;
+        slot.present_deadline_us = meta.present_deadline_us;
+        slot.frame_budget_us = meta.frame_budget_us;
+        slot.missed_deadline = meta.missed_deadline;
+        slot.input_ts_us = meta.input_ts_us;
+        true
+    }
+}
+
+struct DueGrantMeta {
+    display_id: DisplayId,
+    vblank_seq: u64,
+    target_vblank_us: u64,
+    present_deadline_us: u64,
+    frame_budget_us: u64,
+    missed_deadline: bool,
+    input_ts_us: Option<u64>,
 }
 
 /// Coordinates independent mixed-refresh present schedules across all active displays.
@@ -335,16 +414,58 @@ impl FramePacer {
         Ok(())
     }
 
+    /// Evaluates every display independently at `now_us` and streams due [`PresentGrantRef`]s
+    /// straight to `on_grant` with zero heap allocations.
+    pub fn poll_due_presents_with(
+        &mut self,
+        now_us: u64,
+        only_when_dirty: bool,
+        mut on_grant: impl FnMut(PresentGrantRef<'_>),
+    ) {
+        for d in &mut self.displays {
+            if let Some(grant) = d.take_due_grant_ref(now_us, self.margin_us, only_when_dirty) {
+                on_grant(grant);
+            }
+        }
+    }
+
+    /// Evaluates every display independently at `now_us` and updates `out` in place, reusing outer
+    /// vector and connector `String` capacities across calls (`0` steady-state heap allocations).
+    pub fn poll_due_presents_into(
+        &mut self,
+        now_us: u64,
+        only_when_dirty: bool,
+        out: &mut Vec<PresentGrant>,
+    ) {
+        let mut count = 0usize;
+        for d in &mut self.displays {
+            if count < out.len() {
+                if d.take_due_grant_into(now_us, self.margin_us, only_when_dirty, &mut out[count]) {
+                    count += 1;
+                }
+            } else if let Some(g) = d.take_due_grant_ref(now_us, self.margin_us, only_when_dirty) {
+                out.push(PresentGrant {
+                    display_id: g.display_id,
+                    connector: String::from(g.connector),
+                    vblank_seq: g.vblank_seq,
+                    target_vblank_us: g.target_vblank_us,
+                    present_deadline_us: g.present_deadline_us,
+                    frame_budget_us: g.frame_budget_us,
+                    missed_deadline: g.missed_deadline,
+                    input_ts_us: g.input_ts_us,
+                });
+                count += 1;
+            }
+        }
+        out.truncate(count);
+    }
+
     /// Evaluates every display independently at `now_us` and emits due [`PresentGrant`]s.
     ///
     /// Slow external displays (e.g. `60 Hz`) never delay or throttle fast displays (`144 Hz`).
     pub fn poll_due_presents(&mut self, now_us: u64, only_when_dirty: bool) -> Vec<PresentGrant> {
-        let mut grants = Vec::new();
-        for d in &mut self.displays {
-            if let Some(grant) = d.take_due_grant(now_us, self.margin_us, only_when_dirty) {
-                grants.push(grant);
-            }
-        }
+        let mut grants = Vec::with_capacity(self.displays.len());
+        self.poll_due_presents_into(now_us, only_when_dirty, &mut grants);
         grants
     }
 

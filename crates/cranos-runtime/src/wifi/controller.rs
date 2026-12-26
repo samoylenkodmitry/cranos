@@ -80,6 +80,7 @@ pub struct WifiController<H: WifiHardware> {
     hw: H,
     mlme: WifiMlme,
     rx_eth_queue: VecDeque<Vec<u8>>,
+    rx_poll_scratch: Vec<WifiRxEvent>,
     last_hw_error: Option<String>,
     rx_unprotected_drops: u64,
 }
@@ -91,9 +92,16 @@ impl<H: WifiHardware> WifiController<H> {
             hw,
             mlme: WifiMlme::new(mac),
             rx_eth_queue: VecDeque::new(),
+            rx_poll_scratch: Vec::with_capacity(16),
             last_hw_error: None,
             rx_unprotected_drops: 0,
         }
+    }
+
+    /// Ensures the internal hardware-RX poll scratch vector holds at least `cap` slots.
+    pub fn reserve_poll_scratch(&mut self, cap: usize) {
+        self.rx_poll_scratch
+            .reserve(cap.saturating_sub(self.rx_poll_scratch.len()));
     }
 
     pub fn hw(&self) -> &H {
@@ -149,6 +157,19 @@ impl<H: WifiHardware> WifiController<H> {
         self.rx_eth_queue.clear();
     }
 
+    /// Pops the next queued RX Ethernet frame into caller-owned `out` by swapping buffers cleanly.
+    pub fn pop_rx_eth_into(&mut self, out: &mut Vec<u8>) -> bool {
+        if !self.is_data_port_open() {
+            self.rx_eth_queue.clear();
+            return false;
+        }
+        let Some(mut frame) = self.rx_eth_queue.pop_front() else {
+            return false;
+        };
+        core::mem::swap(out, &mut frame);
+        true
+    }
+
     pub fn pop_rx_eth(&mut self) -> Option<Vec<u8>> {
         if !self.is_data_port_open() {
             self.rx_eth_queue.clear();
@@ -194,13 +215,13 @@ impl<H: WifiHardware> WifiController<H> {
     }
 
     fn abort_on_hw_failure(&mut self, err: String, now_ns: u64) {
-        self.last_hw_error = Some(err.clone());
         self.rx_eth_queue.clear();
         self.hw.clear_keys();
         if self.hw.has_active_bss() {
             self.hw.teardown_bss();
         }
         self.mlme.on_hardware_failure(&err, now_ns);
+        self.last_hw_error = Some(err);
     }
 
     pub fn execute_actions(&mut self, actions: Vec<MlmeAction>, now_ns: u64) {
@@ -213,19 +234,21 @@ impl<H: WifiHardware> WifiController<H> {
                     }
                 }
                 MlmeAction::TuneChannel { channel, freq_mhz } => {
-                    let Some(bss) = self.mlme.active_bss().cloned() else {
+                    let Some((bssid, beacon_interval)) = self
+                        .mlme
+                        .active_bss()
+                        .map(|bss| (bss.bssid, bss.beacon_interval))
+                    else {
                         self.abort_on_hw_failure(
                             String::from("TuneChannel without active BSS"),
                             now_ns,
                         );
                         return;
                     };
-                    if let Err(err) = self.hw.tune_and_prepare_bss(
-                        bss.bssid,
-                        channel,
-                        freq_mhz,
-                        bss.beacon_interval,
-                    ) {
+                    if let Err(err) =
+                        self.hw
+                            .tune_and_prepare_bss(bssid, channel, freq_mhz, beacon_interval)
+                    {
                         self.abort_on_hw_failure(err, now_ns);
                         return;
                     }
@@ -308,9 +331,10 @@ impl<H: WifiHardware> WifiController<H> {
         F: FnMut() -> Result<[u8; 32], String>,
     {
         let mut scan_completed_idle = false;
-        let mut events = Vec::new();
+        let mut events = core::mem::take(&mut self.rx_poll_scratch);
+        events.clear();
         self.hw.poll_events(&mut events);
-        for ev in events {
+        for ev in events.drain(..) {
             match ev {
                 WifiRxEvent::BeaconOrProbe {
                     frame,
@@ -370,6 +394,7 @@ impl<H: WifiHardware> WifiController<H> {
                 }
             }
         }
+        self.rx_poll_scratch = events;
 
         let snonce_opt = if self.mlme.backoff_retry_due(now_ns) {
             if self.mlme.requires_encryption() {

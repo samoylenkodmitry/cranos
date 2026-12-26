@@ -8,7 +8,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::work_state::{DocumentWork, SaveOutcome, SaveToken, WorkState};
 
@@ -75,16 +74,36 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 
 /// Returns `true` when `name` is a safe single-segment capture filename.
 pub fn is_safe_capture_filename(name: &str) -> bool {
-    let trimmed = name.trim();
-    !trimmed.is_empty()
-        && trimmed == name
-        && trimmed.len() <= 120
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.contains("..")
-        && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 120
+        || bytes[0] <= b' '
+        || bytes[bytes.len() - 1] <= b' '
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in bytes {
+        if b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' {
+            return false;
+        }
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+    trimmed_ws_only_check(name)
+}
+
+fn trimmed_ws_only_check(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == s.len()
 }
 
 /// Maps a capture kind (`"video"`, `"recording"`, `"screenshot"`, `"cutout"`) to its user-visible
@@ -98,7 +117,10 @@ pub fn capture_subdir(kind: &str) -> &'static str {
 }
 
 /// Returns `(kind, content_type)` for a persisted file discovered during storage hydration.
-pub fn classify_capture_file(name: &str, from_recordings_dir: bool) -> Option<(&'static str, &'static str)> {
+pub fn classify_capture_file(
+    name: &str,
+    from_recordings_dir: bool,
+) -> Option<(&'static str, &'static str)> {
     if !is_safe_capture_filename(name) {
         return None;
     }
@@ -150,17 +172,22 @@ pub fn choose_capture_target_into(
     let subdir = capture_subdir(kind);
     let data_need = payload_bytes.saturating_add(DATA_VOLUME_HEADROOM_BYTES);
 
-    let preferred = data_volumes
-        .iter()
-        .filter(|v| !v.is_esp && is_preferred_cranos_label(&v.label) && v.free_bytes >= data_need)
-        .max_by_key(|v| v.free_bytes);
-
-    let chosen_data = preferred.or_else(|| {
-        data_volumes
-            .iter()
-            .filter(|v| !v.is_esp && v.free_bytes >= data_need)
-            .max_by_key(|v| v.free_bytes)
-    });
+    let mut preferred: Option<&WritableVolumeInfo> = None;
+    let mut fallback: Option<&WritableVolumeInfo> = None;
+    for v in data_volumes {
+        if v.is_esp || v.free_bytes < data_need {
+            continue;
+        }
+        if is_preferred_cranos_label(&v.label)
+            && preferred.is_none_or(|best| v.free_bytes > best.free_bytes)
+        {
+            preferred = Some(v);
+        }
+        if fallback.is_none_or(|best| v.free_bytes > best.free_bytes) {
+            fallback = Some(v);
+        }
+    }
+    let chosen_data = preferred.or(fallback);
 
     if let Some(vol) = chosen_data {
         let mount = vol.mount.trim_end_matches('/');
@@ -259,32 +286,38 @@ pub fn make_unique_short_name(name: &str, existing_short_names: &[[u8; 11]]) -> 
         Some((s, e)) => (s, e),
         None => (name, ""),
     };
-    let mut clean_stem = [b' '; 8];
-    let mut stem_len = 0usize;
-    for b in stem.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-            if stem_len < 8 {
-                clean_stem[stem_len] = b.to_ascii_uppercase();
+    let (strict_83, clean_stem, stem_len, ext3) = {
+        let mut strict = !name.is_empty()
+            && !stem.is_empty()
+            && stem.len() <= 8
+            && ext.len() <= 3
+            && !stem.contains('.');
+        let mut clean = [b' '; 8];
+        let mut sl = 0usize;
+        for b in stem.bytes() {
+            let ok = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            strict &= ok;
+            if ok {
+                if sl < 8 {
+                    clean[sl] = b.to_ascii_uppercase();
+                }
+                sl += 1;
             }
-            stem_len += 1;
-            if stem_len > 8 {
-                break;
+        }
+        let mut e3 = [b' '; 3];
+        let mut ei = 0usize;
+        for b in ext.bytes() {
+            let ok = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            strict &= ok;
+            if ok && ei < 3 {
+                e3[ei] = b.to_ascii_uppercase();
+                ei += 1;
             }
         }
-    }
-    let mut ext3 = [b' '; 3];
-    let mut ei = 0usize;
-    for b in ext.bytes() {
-        if ei >= 3 {
-            break;
-        }
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-            ext3[ei] = b.to_ascii_uppercase();
-            ei += 1;
-        }
-    }
+        (strict, clean, sl, e3)
+    };
 
-    if is_strict_83(name) && stem_len > 0 && stem_len <= 8 {
+    if strict_83 && stem_len > 0 && stem_len <= 8 {
         let mut exact = [b' '; 11];
         exact[..stem_len].copy_from_slice(&clean_stem[..stem_len]);
         exact[8..11].copy_from_slice(&ext3);
@@ -305,7 +338,11 @@ pub fn make_unique_short_name(name: &str, existing_short_names: &[[u8; 11]]) -> 
         } else if max_prefix > 0 {
             cand[0] = b'F';
         }
-        let start = if prefix_len > 0 { prefix_len } else { max_prefix.min(1) };
+        let start = if prefix_len > 0 {
+            prefix_len
+        } else {
+            max_prefix.min(1)
+        };
         let copy_len = suffix.len().min(8 - start);
         cand[start..start + copy_len].copy_from_slice(&suffix[..copy_len]);
         cand[8..11].copy_from_slice(&ext3);
@@ -382,6 +419,17 @@ impl SavedCaptureNote {
         self.write_user_note(verb, &mut out);
         out
     }
+}
+
+/// Borrowed completion result returned by storage backends for zero-allocation confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureSaveOutcomeRef<'a> {
+    /// Confirmed durable write and readback verification at `path`.
+    Durable(&'a str),
+    /// No writable persistent destination met required headroom (`reason` explains why).
+    Volatile(&'a str),
+    /// Persistent write or verification failed (`reason` explains why).
+    Failed(&'a str),
 }
 
 /// Completion result returned by the storage backend for one staged capture write attempt.
@@ -609,44 +657,128 @@ impl CaptureStore {
         })
     }
 
-    /// Renames `current_name` after an on-disk collision (`fat32::EXISTS`), keeping the filename
-    /// within the 120-character safety limit and invalidating hydration so the pre-existing on-disk
-    /// file will be discovered on the next listing.
-    pub fn rename_on_collision(&mut self, current_name: &str) -> Result<String, &'static str> {
-        if !self.entries.iter().any(|e| e.name == current_name) {
+    /// Renames `current_name` after an on-disk collision (`fat32::EXISTS`) into `out`, reusing
+    /// `out` capacity with zero intermediate heap allocations (`out` is untouched on error).
+    pub fn rename_on_collision_into(
+        &mut self,
+        current_name: &str,
+        out: &mut String,
+    ) -> Result<(), &'static str> {
+        let Some(target_idx) = self.entries.iter().position(|e| e.name == current_name) else {
             return Err("capture entry not found");
-        }
-        let (stem, ext) = current_name.rsplit_once('.').unwrap_or((current_name, "png"));
+        };
+        let (stem, ext) = current_name
+            .rsplit_once('.')
+            .unwrap_or((current_name, "png"));
         let raw_base = strip_collision_seq_suffix(stem);
         // Reserve space for `-{seq}.{ext}` within the 120-char filename budget.
         let max_base = 120usize.saturating_sub(ext.len() + 12);
         let base = truncate_ascii_prefix(raw_base, max_base.max(1));
 
-        let mut cand = String::with_capacity(base.len() + ext.len() + 12);
+        out.clear();
+        out.reserve(base.len() + ext.len() + 12);
         let mut found = false;
         for _ in 0..1024 {
             self.seq = self.seq.wrapping_add(1);
-            cand.clear();
-            let _ = write!(cand, "{base}-{:03}.{ext}", self.seq);
-            if is_safe_capture_filename(&cand)
+            out.clear();
+            out.push_str(base);
+            out.push('-');
+            push_u32_min3(out, self.seq);
+            out.push('.');
+            out.push_str(ext);
+            if is_safe_capture_filename(out)
                 && !self
                     .entries
                     .iter()
-                    .any(|e| e.name.eq_ignore_ascii_case(&cand))
+                    .any(|e| e.name.eq_ignore_ascii_case(out))
             {
                 found = true;
                 break;
             }
         }
         if !found {
+            out.clear();
             return Err("could not allocate unique capture name");
         }
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == current_name) {
+        if let Some(entry) = self.entries.get_mut(target_idx) {
             entry.name.clear();
-            entry.name.push_str(&cand);
+            entry.name.push_str(out);
         }
         self.hydrated = false;
-        Ok(cand)
+        Ok(())
+    }
+
+    /// Renames `current_name` after an on-disk collision (`fat32::EXISTS`), keeping the filename
+    /// within the 120-character safety limit and invalidating hydration so the pre-existing on-disk
+    /// file will be discovered on the next listing.
+    pub fn rename_on_collision(&mut self, current_name: &str) -> Result<String, &'static str> {
+        let mut out = String::new();
+        self.rename_on_collision_into(current_name, &mut out)?;
+        Ok(out)
+    }
+
+    fn finish_save_common(
+        &mut self,
+        name: &str,
+        token: SaveToken,
+        work_outcome: SaveOutcome,
+        out: &mut SavedCaptureNote,
+        apply: impl FnOnce(&mut Option<String>, &mut Option<String>),
+    ) {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.work.instance_id() == token.instance_id)
+            .or_else(|| self.entries.iter().position(|e| e.name == name));
+        let Some(entry) = idx.and_then(|i| self.entries.get_mut(i)) else {
+            out.name.clear();
+            out.name.push_str(name);
+            out.bytes = 0;
+            apply(&mut out.persisted_path, &mut out.persist_error);
+            return;
+        };
+
+        if !entry.work.finish_save(token, work_outcome) {
+            set_note_from_entry(out, entry);
+            return;
+        }
+
+        entry.in_flight = false;
+        apply(&mut entry.persisted_path, &mut entry.persist_error);
+        set_note_from_entry(out, entry);
+    }
+
+    /// Applies one borrowed save attempt outcome to the matching entry ONLY if `token` is still
+    /// active, reusing string capacities inside both the entry and `out` (zero heap allocations
+    /// in steady state).
+    pub fn complete_save_ref_into(
+        &mut self,
+        name: &str,
+        token: SaveToken,
+        outcome: CaptureSaveOutcomeRef<'_>,
+        out: &mut SavedCaptureNote,
+    ) {
+        let work_outcome = match outcome {
+            CaptureSaveOutcomeRef::Durable(_) => SaveOutcome::Durable,
+            CaptureSaveOutcomeRef::Volatile(_) => SaveOutcome::Volatile,
+            CaptureSaveOutcomeRef::Failed(_) => SaveOutcome::Failed,
+        };
+        self.finish_save_common(
+            name,
+            token,
+            work_outcome,
+            out,
+            |persisted, err| match outcome {
+                CaptureSaveOutcomeRef::Durable(path) => {
+                    set_note_str(persisted, Some(path));
+                    *err = None;
+                }
+                CaptureSaveOutcomeRef::Volatile(reason) | CaptureSaveOutcomeRef::Failed(reason) => {
+                    *persisted = None;
+                    set_note_str(err, Some(reason));
+                }
+            },
+        );
     }
 
     /// Applies one save attempt outcome to the matching entry ONLY if `token` is still active,
@@ -658,50 +790,27 @@ impl CaptureStore {
         outcome: CaptureSaveOutcome,
         out: &mut SavedCaptureNote,
     ) {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.work.instance_id() == token.instance_id)
-            .or_else(|| self.entries.iter().position(|e| e.name == name));
-        let Some(entry) = idx.and_then(|i| self.entries.get_mut(i)) else {
-            out.name.clear();
-            out.name.push_str(name);
-            out.bytes = 0;
-            match outcome {
-                CaptureSaveOutcome::Durable(path) => {
-                    out.persisted_path = Some(path);
-                    out.persist_error = None;
-                }
-                CaptureSaveOutcome::Volatile(err) | CaptureSaveOutcome::Failed(err) => {
-                    out.persisted_path = None;
-                    out.persist_error = Some(err);
-                }
-            }
-            return;
-        };
-
         let work_outcome = match &outcome {
             CaptureSaveOutcome::Durable(_) => SaveOutcome::Durable,
             CaptureSaveOutcome::Volatile(_) => SaveOutcome::Volatile,
             CaptureSaveOutcome::Failed(_) => SaveOutcome::Failed,
         };
-        if !entry.work.finish_save(token, work_outcome) {
-            set_note_from_entry(out, entry);
-            return;
-        }
-
-        entry.in_flight = false;
-        match outcome {
-            CaptureSaveOutcome::Durable(path) => {
-                entry.persisted_path = Some(path);
-                entry.persist_error = None;
-            }
-            CaptureSaveOutcome::Volatile(reason) | CaptureSaveOutcome::Failed(reason) => {
-                entry.persisted_path = None;
-                entry.persist_error = Some(reason);
-            }
-        }
-        set_note_from_entry(out, entry);
+        self.finish_save_common(
+            name,
+            token,
+            work_outcome,
+            out,
+            |persisted, err| match outcome {
+                CaptureSaveOutcome::Durable(path) => {
+                    *persisted = Some(path);
+                    *err = None;
+                }
+                CaptureSaveOutcome::Volatile(reason) | CaptureSaveOutcome::Failed(reason) => {
+                    *persisted = None;
+                    *err = Some(reason);
+                }
+            },
+        );
     }
 
     /// Applies one save attempt outcome to the matching entry ONLY if `token` is still active.
@@ -849,6 +958,28 @@ fn strip_collision_seq_suffix(stem: &str) -> &str {
         prefix
     } else {
         stem
+    }
+}
+
+fn push_u32_min3(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            digits[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    let pad = 3usize.saturating_sub(len);
+    for _ in 0..pad {
+        out.push('0');
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i] as char);
     }
 }
 

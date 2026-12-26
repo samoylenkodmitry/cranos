@@ -22,7 +22,7 @@ use super::protocol::{
     CP210X_REQ_IFC_ENABLE, CP210X_REQ_SET_BAUDRATE, CP210X_REQ_SET_LINE_CTL, CP210X_REQ_SET_MHS,
     FTDI_REQ_RESET, FTDI_REQ_SET_BAUD_RATE, FTDI_REQ_SET_DATA, FTDI_REQ_SET_MODEM_CTRL, LineCoding,
     ModemLines, Parity, StopBits, cdc_decode_line_coding, cp210x_decode_line_ctl,
-    ftdi_decode_baud_rate, ftdi_encode_rx_packet,
+    ftdi_decode_baud_rate,
 };
 
 /// One deterministic event in a recorded USB serial transfer replay script.
@@ -68,6 +68,7 @@ pub struct SerialReplayDevice {
     pub control_line_state: u16,
     steps_in: VecDeque<SerialReplayStep>,
     steps_out: VecDeque<SerialReplayStep>,
+    spare_rx: Vec<Vec<u8>>,
     control_stall_next: bool,
     pub recorded_controls: Vec<SerialControlRecord>,
     pub recorded_tx: Vec<u8>,
@@ -174,6 +175,7 @@ impl SerialReplayDevice {
             control_line_state: 0,
             steps_in: VecDeque::new(),
             steps_out: VecDeque::new(),
+            spare_rx: Vec::new(),
             control_stall_next: false,
             recorded_controls: Vec::new(),
             recorded_tx: Vec::new(),
@@ -252,6 +254,31 @@ impl SerialReplayDevice {
         self.control_stall_next = true;
     }
 
+    /// Pre-allocates recorded replay logs and RX scratch buffers so steady-state I/O cycles
+    /// perform zero heap allocations.
+    pub fn reserve_replay_capacity(
+        &mut self,
+        controls: usize,
+        tx_bytes: usize,
+        rx_bytes: usize,
+        rx_chunks: usize,
+        chunk_bytes: usize,
+    ) {
+        self.recorded_controls
+            .reserve(controls.saturating_sub(self.recorded_controls.len()));
+        self.recorded_tx
+            .reserve(tx_bytes.saturating_sub(self.recorded_tx.len()));
+        self.recorded_rx
+            .reserve(rx_bytes.saturating_sub(self.recorded_rx.len()));
+        self.steps_in
+            .reserve(rx_chunks.saturating_sub(self.steps_in.len()));
+        self.steps_out
+            .reserve(rx_chunks.saturating_sub(self.steps_out.len()));
+        while self.spare_rx.len() < rx_chunks {
+            self.spare_rx.push(Vec::with_capacity(chunk_bytes));
+        }
+    }
+
     pub fn inject_disconnect(&mut self) {
         self.connected = false;
         self.disconnects = self.disconnects.saturating_add(1);
@@ -289,11 +316,38 @@ impl SerialReplayDevice {
         eps
     }
 
-    fn owned_ep_addrs(&self, iface_num: u8) -> Vec<u8> {
-        self.iface_endpoints(iface_num)
-            .into_iter()
-            .map(|e| e.ep_addr)
-            .collect()
+    fn owned_ep_addrs_buf(&self, iface_num: u8) -> ([u8; 4], usize) {
+        let mut eps = [0u8; 4];
+        let mut count = 0usize;
+        if iface_num == self.port.control_interface
+            && let Some(ep) = self.port.interrupt_in
+        {
+            eps[count] = ep.ep_addr;
+            count += 1;
+        }
+        if iface_num == self.port.data_interface {
+            eps[count] = self.port.bulk_in.ep_addr;
+            eps[count + 1] = self.port.bulk_out.ep_addr;
+            count += 2;
+        }
+        (eps, count)
+    }
+
+    fn take_rx_buf(&mut self, min_cap: usize) -> Vec<u8> {
+        if let Some(pos) = self.spare_rx.iter().position(|b| b.capacity() >= min_cap) {
+            let mut b = self.spare_rx.swap_remove(pos);
+            b.clear();
+            b
+        } else {
+            self.spare_rx.pop().unwrap_or_default()
+        }
+    }
+
+    fn recycle_rx_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && self.spare_rx.len() < 32 {
+            buf.clear();
+            self.spare_rx.push(buf);
+        }
     }
 }
 
@@ -377,16 +431,20 @@ impl MediatedSerialHost for SerialReplayDevice {
         {
             return Err(ENODEV);
         }
-        let eps = self.owned_ep_addrs(iface);
-        let validated =
-            match validate_usb_control_setup(setup, iface, &eps, self.parsed.total_interfaces) {
-                Ok(v) => v,
-                Err(EACCES) => {
-                    self.grants.record_unauthorized();
-                    return Err(EACCES);
-                }
-                Err(e) => return Err(e),
-            };
+        let (eps_buf, eps_len) = self.owned_ep_addrs_buf(iface);
+        let validated = match validate_usb_control_setup(
+            setup,
+            iface,
+            &eps_buf[..eps_len],
+            self.parsed.total_interfaces,
+        ) {
+            Ok(v) => v,
+            Err(EACCES) => {
+                self.grants.record_unauthorized();
+                return Err(EACCES);
+            }
+            Err(e) => return Err(e),
+        };
         if validated.dir_in {
             if data_in.len() < validated.w_length {
                 return Err(EINVAL);
@@ -562,8 +620,9 @@ impl MediatedSerialHost for SerialReplayDevice {
                         .saturating_sub(self.port.chipset.rx_status_prefix_bytes())
                         .max(1);
                     for chunk in data.chunks(max_uart) {
-                        self.steps_in
-                            .push_back(SerialReplayStep::RxPayload(chunk.to_vec()));
+                        let mut buf = self.take_rx_buf(chunk.len());
+                        buf.extend_from_slice(chunk);
+                        self.steps_in.push_back(SerialReplayStep::RxPayload(buf));
                     }
                 }
                 self.grants.record_granted();
@@ -600,21 +659,32 @@ impl MediatedSerialHost for SerialReplayDevice {
         self.bulk_in_transfers = self.bulk_in_transfers.saturating_add(1);
         match self.steps_in.pop_front() {
             Some(SerialReplayStep::RxPayload(payload)) => {
-                let wire = match self.port.chipset {
-                    SerialChipset::Ftdi(_) => ftdi_encode_rx_packet(
-                        self.ftdi_modem_status,
-                        self.ftdi_line_status,
-                        &payload,
-                    ),
-                    SerialChipset::CdcAcm | SerialChipset::Cp210x => payload,
+                let wire_len = match self.port.chipset {
+                    SerialChipset::Ftdi(_) => {
+                        let needed = payload.len() + 2;
+                        if needed > dst.len() {
+                            self.recycle_rx_buf(payload);
+                            return Err(EIO);
+                        }
+                        dst[0] = self.ftdi_modem_status;
+                        dst[1] = self.ftdi_line_status;
+                        dst[2..needed].copy_from_slice(&payload);
+                        needed
+                    }
+                    SerialChipset::CdcAcm | SerialChipset::Cp210x => {
+                        let needed = payload.len();
+                        if needed > dst.len() {
+                            self.recycle_rx_buf(payload);
+                            return Err(EIO);
+                        }
+                        dst[..needed].copy_from_slice(&payload);
+                        needed
+                    }
                 };
-                if wire.len() > dst.len() {
-                    return Err(EIO);
-                }
-                dst[..wire.len()].copy_from_slice(&wire);
-                self.recorded_rx.extend_from_slice(&wire);
+                self.recorded_rx.extend_from_slice(&dst[..wire_len]);
+                self.recycle_rx_buf(payload);
                 self.grants.record_granted();
-                Ok(wire.len())
+                Ok(wire_len)
             }
             Some(SerialReplayStep::RxRawWire(wire)) => {
                 if wire.len() > dst.len() {
@@ -719,13 +789,20 @@ pub fn run_serial_selftest(
         )?;
         pool.write_tx_exact(lid, instance_id + 1, payload)?;
         let io = drv.pump_io(&mut dev, pool, lid, 4, 4)?;
-        let mut rx = vec![0u8; payload.len()];
-        let got = pool.read_rx(lid, instance_id + 1, &mut rx)?;
+        let mut rx_stack = [0u8; 64];
+        let (got, rx_match) = if payload.len() <= rx_stack.len() {
+            let got = pool.read_rx(lid, instance_id + 1, &mut rx_stack[..payload.len()])?;
+            (got, &rx_stack[..payload.len()] == payload)
+        } else {
+            let mut rx = vec![0u8; payload.len()];
+            let got = pool.read_rx(lid, instance_id + 1, &mut rx)?;
+            (got, rx.as_slice() == payload)
+        };
         pool.release(lid, instance_id + 1)?;
         let ok = io.tx_sent == payload.len()
             && io.rx_received == payload.len()
             && got == payload.len()
-            && rx == payload;
+            && rx_match;
         Ok(ok)
     };
 

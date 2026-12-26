@@ -132,6 +132,139 @@ pub enum GuestEvent {
     TrackingWish(u32),
 }
 
+/// Borrowed zero-copy event decoded from a guest CVRB frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GuestEventRef<'a> {
+    Hello,
+    GameAttach {
+        name: &'a str,
+        eye_w: u32,
+        eye_h: u32,
+        fps: u32,
+        codec: Codec,
+    },
+    GameDetach,
+    DecoderConfig(&'a [u8]),
+    GameAudio {
+        format: AudioFormat,
+        sequence: u32,
+        data: &'a [u8],
+    },
+    Haptic {
+        hand: u8,
+        duration_s: f32,
+        freq: f32,
+        amplitude: f32,
+    },
+    GameScreen(&'a [u8]),
+    MicWanted(bool),
+    TrackingWish(u32),
+}
+
+impl<'a> GuestEventRef<'a> {
+    /// Materializes an owned [`GuestEvent`] from this borrowed event.
+    pub fn to_owned(self) -> GuestEvent {
+        match self {
+            Self::Hello => GuestEvent::Hello,
+            Self::GameAttach {
+                name,
+                eye_w,
+                eye_h,
+                fps,
+                codec,
+            } => GuestEvent::GameAttach(GameAttach {
+                name: name.into(),
+                eye_w,
+                eye_h,
+                fps,
+                codec,
+            }),
+            Self::GameDetach => GuestEvent::GameDetach,
+            Self::DecoderConfig(b) => GuestEvent::DecoderConfig(b.to_vec()),
+            Self::GameAudio {
+                format,
+                sequence,
+                data,
+            } => GuestEvent::GameAudio {
+                format,
+                sequence,
+                data: data.to_vec(),
+            },
+            Self::Haptic {
+                hand,
+                duration_s,
+                freq,
+                amplitude,
+            } => GuestEvent::Haptic {
+                hand,
+                duration_s,
+                freq,
+                amplitude,
+            },
+            Self::GameScreen(b) => GuestEvent::GameScreen(b.to_vec()),
+            Self::MicWanted(v) => GuestEvent::MicWanted(v),
+            Self::TrackingWish(v) => GuestEvent::TrackingWish(v),
+        }
+    }
+
+    fn decode_payload(k: u16, b: &'a [u8]) -> Result<Self, BusError> {
+        let is = |kind: Kind| k == kind as u16;
+        match b.len() {
+            0 if is(Kind::Hello) => Ok(Self::Hello),
+            0 if is(Kind::GameDetach) => Ok(Self::GameDetach),
+            n if is(Kind::GameAttach) && (14..=141).contains(&n) => {
+                let name = core::str::from_utf8(&b[13..]).map_err(|_| BusError::InvalidFrame)?;
+                let (eye_w, eye_h, fps) = (word(b), word(&b[4..]), word(&b[8..]));
+                if !valid_name(name) || !valid_video(eye_w, eye_h, fps) {
+                    return Err(BusError::InvalidFrame);
+                }
+                Ok(Self::GameAttach {
+                    name,
+                    eye_w,
+                    eye_h,
+                    fps,
+                    codec: codec(b[12])?,
+                })
+            }
+            n if is(Kind::DecoderConfig) && n > 0 => Ok(Self::DecoderConfig(b)),
+            _ if is(Kind::GameScreen) => Ok(Self::GameScreen(b)),
+            n if is(Kind::GameAudio) && n >= 5 => {
+                let format = match b[4] {
+                    0 => AudioFormat::Pcm16,
+                    1 => AudioFormat::Opus,
+                    _ => return Err(BusError::InvalidFrame),
+                };
+                if !valid_audio(format, &b[5..]) {
+                    return Err(BusError::InvalidFrame);
+                }
+                Ok(Self::GameAudio {
+                    format,
+                    sequence: word(b),
+                    data: &b[5..],
+                })
+            }
+            13 if is(Kind::Haptic) => {
+                let hand = b[0];
+                let duration_s = f32::from_bits(word(&b[1..]));
+                let freq = f32::from_bits(word(&b[5..]));
+                let amplitude = f32::from_bits(word(&b[9..]));
+                if !valid_haptic(hand, duration_s, freq, amplitude) {
+                    return Err(BusError::InvalidFrame);
+                }
+                Ok(Self::Haptic {
+                    hand,
+                    duration_s,
+                    freq,
+                    amplitude,
+                })
+            }
+            1 if is(Kind::MicWanted) && b[0] <= 1 => Ok(Self::MicWanted(b[0] != 0)),
+            4 if is(Kind::TrackingWish) => Ok(Self::TrackingWish(word(b))),
+            _ => Err(BusError::InvalidFrame),
+        }
+    }
+}
+
 /// Tracking, InputHold, Views and Recenter carry the corresponding CranVR
 /// postcard payload. MicAudio carries mono 48 kHz PCM16.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -485,60 +618,7 @@ impl<'a> Message<'a> {
 
 impl GuestEvent {
     fn decode_payload(k: u16, b: &[u8]) -> Result<Self, BusError> {
-        let is = |kind: Kind| k == kind as u16;
-        match b.len() {
-            0 if is(Kind::Hello) => Ok(Self::Hello),
-            0 if is(Kind::GameDetach) => Ok(Self::GameDetach),
-            n if is(Kind::GameAttach) && (14..=141).contains(&n) => {
-                let name = core::str::from_utf8(&b[13..]).map_err(|_| BusError::InvalidFrame)?;
-                let (eye_w, eye_h, fps) = (word(b), word(&b[4..]), word(&b[8..]));
-                if !valid_name(name) || !valid_video(eye_w, eye_h, fps) {
-                    return Err(BusError::InvalidFrame);
-                }
-                Ok(Self::GameAttach(GameAttach {
-                    name: name.into(),
-                    eye_w,
-                    eye_h,
-                    fps,
-                    codec: codec(b[12])?,
-                }))
-            }
-            n if is(Kind::DecoderConfig) && n > 0 => Ok(Self::DecoderConfig(b.to_vec())),
-            _ if is(Kind::GameScreen) => Ok(Self::GameScreen(b.to_vec())),
-            n if is(Kind::GameAudio) && n >= 5 => {
-                let format = match b[4] {
-                    0 => AudioFormat::Pcm16,
-                    1 => AudioFormat::Opus,
-                    _ => return Err(BusError::InvalidFrame),
-                };
-                if !valid_audio(format, &b[5..]) {
-                    return Err(BusError::InvalidFrame);
-                }
-                Ok(Self::GameAudio {
-                    format,
-                    sequence: word(b),
-                    data: b[5..].to_vec(),
-                })
-            }
-            13 if is(Kind::Haptic) => {
-                let hand = b[0];
-                let duration_s = f32::from_bits(word(&b[1..]));
-                let freq = f32::from_bits(word(&b[5..]));
-                let amplitude = f32::from_bits(word(&b[9..]));
-                if !valid_haptic(hand, duration_s, freq, amplitude) {
-                    return Err(BusError::InvalidFrame);
-                }
-                Ok(Self::Haptic {
-                    hand,
-                    duration_s,
-                    freq,
-                    amplitude,
-                })
-            }
-            1 if is(Kind::MicWanted) && b[0] <= 1 => Ok(Self::MicWanted(b[0] != 0)),
-            4 if is(Kind::TrackingWish) => Ok(Self::TrackingWish(word(b))),
-            _ => Err(BusError::InvalidFrame),
-        }
+        GuestEventRef::decode_payload(k, b).map(GuestEventRef::to_owned)
     }
 }
 
@@ -667,18 +747,22 @@ impl Peer {
         Ok(())
     }
 
-    fn receive(&mut self, event: GuestEvent) -> Result<(), BusError> {
-        match event {
-            GuestEvent::Hello => {
+    fn apply_event_transition(&mut self, ev: GuestEventRef<'_>) -> Result<bool, BusError> {
+        match ev {
+            GuestEventRef::Hello => {
                 self.reset();
                 self.queue(Message::HelloAck)?;
                 self.ready = true;
+                return Ok(true);
             }
             _ if !self.ready => return Err(BusError::InvalidState),
-            GuestEvent::GameAttach(_) if !self.attached => self.attached = true,
-            GuestEvent::GameAttach(_) => return Err(BusError::InvalidState),
+            GuestEventRef::GameAttach { .. } if !self.attached => {
+                self.attached = true;
+                return Ok(true);
+            }
+            GuestEventRef::GameAttach { .. } => return Err(BusError::InvalidState),
             _ if !self.attached => return Err(BusError::InvalidState),
-            GuestEvent::GameDetach => {
+            GuestEventRef::GameDetach => {
                 self.events.retain(|e| {
                     matches!(
                         e,
@@ -688,9 +772,51 @@ impl Peer {
                 self.retain_tx(|p| {
                     p.sent != 0 || matches!(p.kind, Kind::SessionState | Kind::HelloAck)
                 });
+                self.attached = false;
+                return Ok(true);
             }
             _ => {}
         }
+        Ok(false)
+    }
+
+    fn receive(&mut self, event: GuestEvent) -> Result<(), BusError> {
+        let ev_ref = match &event {
+            GuestEvent::Hello => GuestEventRef::Hello,
+            GuestEvent::GameAttach(g) => GuestEventRef::GameAttach {
+                name: &g.name,
+                eye_w: g.eye_w,
+                eye_h: g.eye_h,
+                fps: g.fps,
+                codec: g.codec,
+            },
+            GuestEvent::GameDetach => GuestEventRef::GameDetach,
+            GuestEvent::DecoderConfig(b) => GuestEventRef::DecoderConfig(b),
+            GuestEvent::GameAudio {
+                format,
+                sequence,
+                data,
+            } => GuestEventRef::GameAudio {
+                format: *format,
+                sequence: *sequence,
+                data,
+            },
+            GuestEvent::Haptic {
+                hand,
+                duration_s,
+                freq,
+                amplitude,
+            } => GuestEventRef::Haptic {
+                hand: *hand,
+                duration_s: *duration_s,
+                freq: *freq,
+                amplitude: *amplitude,
+            },
+            GuestEvent::GameScreen(b) => GuestEventRef::GameScreen(b),
+            GuestEvent::MicWanted(v) => GuestEventRef::MicWanted(*v),
+            GuestEvent::TrackingWish(v) => GuestEventRef::TrackingWish(*v),
+        };
+        let _ = self.apply_event_transition(ev_ref)?;
         if self.events.len() == MAX_MESSAGES {
             if let Some(i) = self
                 .events
@@ -703,9 +829,6 @@ impl Peer {
             } else {
                 return Err(BusError::Capacity);
             }
-        }
-        if matches!(event, GuestEvent::GameDetach) {
-            self.attached = false;
         }
         self.events.push_back(event);
         Ok(())
@@ -747,6 +870,57 @@ impl Peer {
         }
         Ok(())
     }
+
+    fn push_with(
+        &mut self,
+        mut input: &[u8],
+        on_event: &mut impl FnMut(GuestEventRef<'_>),
+    ) -> Result<(), BusError> {
+        if self.rx.is_empty() {
+            while input.len() >= HEADER_BYTES {
+                let flen = frame_len(input)?;
+                if input.len() < flen {
+                    break;
+                }
+                let kind = u16::from_le_bytes([input[6], input[7]]);
+                let ev = GuestEventRef::decode_payload(kind, &input[HEADER_BYTES..flen])?;
+                input = &input[flen..];
+                let _ = self.apply_event_transition(ev)?;
+                on_event(ev);
+            }
+            if input.is_empty() {
+                return Ok(());
+            }
+        }
+        while !input.is_empty() {
+            let need = if self.rx.len() < HEADER_BYTES {
+                HEADER_BYTES
+            } else {
+                frame_len(&self.rx)?
+            };
+            let n = (need - self.rx.len()).min(input.len());
+            self.rx.extend_from_slice(&input[..n]);
+            input = &input[n..];
+            if self.rx.len() >= HEADER_BYTES && self.rx.len() == frame_len(&self.rx)? {
+                let mut rx_buf = core::mem::take(&mut self.rx);
+                let kind = u16::from_le_bytes([rx_buf[6], rx_buf[7]]);
+                let res = match GuestEventRef::decode_payload(kind, &rx_buf[HEADER_BYTES..]) {
+                    Ok(ev) => match self.apply_event_transition(ev) {
+                        Ok(_) => {
+                            on_event(ev);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                rx_buf.clear();
+                self.rx = rx_buf;
+                res?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The host registers grants from its GPU service. No frame chooses a grant.
@@ -757,6 +931,11 @@ pub struct VrBus {
 impl VrBus {
     pub const fn new() -> Self {
         Self { peers: Vec::new() }
+    }
+    /// Pre-allocates peer table capacity so client registration avoids reallocating in hot paths.
+    pub fn reserve_clients(&mut self, cap: usize) {
+        self.peers
+            .reserve(cap.min(MAX_CLIENTS).saturating_sub(self.peers.len()));
     }
     fn peer(&mut self, grant: ClientGrant) -> Result<&mut Peer, BusError> {
         self.peers
@@ -801,6 +980,17 @@ impl VrBus {
     pub fn push_guest_rx(&mut self, grant: ClientGrant, bytes: &[u8]) -> Result<(), BusError> {
         let c = self.peer(grant)?;
         c.push(bytes).inspect_err(|_| c.reset())
+    }
+    /// Decodes incoming guest VR bus frames straight into `on_event` as zero-copy
+    /// [`GuestEventRef`] values without queuing heap-allocated payload copies.
+    pub fn push_guest_rx_with(
+        &mut self,
+        grant: ClientGrant,
+        bytes: &[u8],
+        mut on_event: impl FnMut(GuestEventRef<'_>),
+    ) -> Result<(), BusError> {
+        let c = self.peer(grant)?;
+        c.push_with(bytes, &mut on_event).inspect_err(|_| c.reset())
     }
     pub fn pop_event(&mut self, grant: ClientGrant) -> Option<GuestEvent> {
         self.peer(grant).ok()?.events.pop_front()

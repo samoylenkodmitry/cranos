@@ -3,6 +3,7 @@
 //! The owner of a field keeps its text as a string. [`TextEdit`] has only two places in it, so each field
 //! and the editor use the same rules for the keys.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -59,9 +60,9 @@ const DOT: char = '\u{2022}';
 pub struct TextEdit {
     cursor: usize,
     mark: usize,
-    /// Length of the text after the last key.
+    // Length of the text after the last key.
     len: usize,
-    /// Characters before the cursor in its line, while Up and Down cross shorter lines.
+    // Characters before the cursor in its line, while Up and Down cross shorter lines.
     column: Option<usize>,
 }
 
@@ -74,31 +75,90 @@ impl TextEdit {
     /// The cursor stands at a byte, or at the start of the character there.
     pub fn at(text: &str, byte: usize) -> Self {
         let cursor = start_of_character(text, byte);
-        Self { cursor, mark: cursor, len: text.len(), column: None }
+        Self {
+            cursor,
+            mark: cursor,
+            len: text.len(),
+            column: None,
+        }
     }
 
     /// The range is selected, and the cursor stands at its end. The end can come before the start.
     pub fn selecting(text: &str, range: Range<usize>) -> Self {
-        Self { mark: start_of_character(text, range.start), ..Self::at(text, range.end) }
+        Self {
+            mark: start_of_character(text, range.start),
+            ..Self::at(text, range.end)
+        }
     }
 
     /// The same places, or the end of a text that changed somewhere else.
     pub fn within(self, text: &str) -> Self {
-        let same = self.len == text.len() && text.is_char_boundary(self.cursor) && text.is_char_boundary(self.mark);
+        let same = self.len == text.len()
+            && text.is_char_boundary(self.cursor)
+            && text.is_char_boundary(self.mark);
         if same { self } else { Self::at_end(text) }
+    }
+
+    /// Dots in the place of the characters written directly into `out`, reusing its capacity
+    /// with zero heap allocations once sized.
+    pub fn hidden_into(self, text: &str, out: &mut String) -> Self {
+        let dot_len = DOT.len_utf8();
+        let own = self.within(text);
+        let (total_chars, cursor_chars, mark_chars) = if text.is_ascii() {
+            (text.len(), own.cursor, own.mark)
+        } else {
+            let mut total = 0usize;
+            let mut cursor = 0usize;
+            let mut mark = 0usize;
+            for (byte_idx, _) in text.char_indices() {
+                if byte_idx < own.cursor {
+                    cursor += 1;
+                }
+                if byte_idx < own.mark {
+                    mark += 1;
+                }
+                total += 1;
+            }
+            (total, cursor, mark)
+        };
+        let hidden_len = total_chars * dot_len;
+        let hidden = Self {
+            cursor: cursor_chars * dot_len,
+            mark: mark_chars * dot_len,
+            len: hidden_len,
+            column: None,
+        };
+        out.clear();
+        out.reserve(hidden_len);
+        const DOTS32: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\
+                              \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\
+                              \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\
+                              \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+        let mut rem = total_chars;
+        while rem >= 32 {
+            out.push_str(DOTS32);
+            rem -= 32;
+        }
+        if rem > 0 {
+            out.push_str(&DOTS32[..rem * dot_len]);
+        }
+        hidden
     }
 
     /// Dots in the place of the characters, and the same cursor between them.
     pub fn hidden(self, text: &str) -> (String, Self) {
-        let dots = |end| text[..end].chars().count() * DOT.len_utf8();
-        let own = self.within(text);
-        let hidden = Self { cursor: dots(own.cursor), mark: dots(own.mark), len: dots(text.len()), column: None };
-        (text.chars().map(|_| DOT).collect(), hidden)
+        let mut out = String::new();
+        let hidden = self.hidden_into(text, &mut out);
+        (out, hidden)
     }
 
     /// The places in `text` for the ones between its dots.
     pub fn revealed(self, text: &str) -> Self {
-        let place = |dots: usize| text.char_indices().nth(dots / DOT.len_utf8()).map_or(text.len(), |(at, _)| at);
+        let place = |dots: usize| {
+            text.char_indices()
+                .nth(dots / DOT.len_utf8())
+                .map_or(text.len(), |(at, _)| at)
+        };
         Self::selecting(text, place(self.mark)..place(self.cursor))
     }
 
@@ -117,7 +177,14 @@ impl TextEdit {
     }
 
     /// Handles a key. A letter of a shortcut comes as the Latin letter.
-    pub fn key(&mut self, text: &mut String, key: EditKey, shift: bool, ctrl: bool, rules: Rules) -> Reply {
+    pub fn key(
+        &mut self,
+        text: &mut String,
+        key: EditKey,
+        shift: bool,
+        ctrl: bool,
+        rules: Rules,
+    ) -> Reply {
         *self = self.within(text);
         let column = self.column.take();
         match key {
@@ -154,7 +221,8 @@ impl TextEdit {
             EditKey::Home => line.start,
             EditKey::End => line.end,
             _ => {
-                let wanted = column.unwrap_or_else(|| text[line.start..self.cursor].chars().count());
+                let wanted =
+                    column.unwrap_or_else(|| text[line.start..self.cursor].chars().count());
                 self.column = Some(wanted);
                 let other = match key {
                     EditKey::Up if line.start > 0 => Some(line_of(text, line.start - 1)),
@@ -177,22 +245,100 @@ impl TextEdit {
         Reply::Used
     }
 
-    /// Puts text from the clipboard in the place of the selection.
-    pub fn paste(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
+    /// Puts text from the clipboard in the place of the selection, reusing `scratch` when
+    /// control-character normalization is required (`0` allocations on clean or repeated pastes).
+    pub fn paste_with_scratch(
+        &mut self,
+        text: &mut String,
+        new: &str,
+        rules: Rules,
+        scratch: &mut String,
+    ) -> Reply {
         *self = self.within(text);
         self.column = None;
         let page = rules.lines > 1;
-        let new = if page { new } else { new.trim_end_matches(['\r', '\n']) };
-        let mut clean = String::new();
-        for c in new.replace("\r\n", "\n").chars() {
-            match c {
-                '\n' if page => clean.push(c),
-                '\n' | '\r' | '\t' => clean.push(' '),
-                c if c.is_control() => {}
-                c => clean.push(c),
+        let new = if page {
+            new
+        } else {
+            new.trim_end_matches(['\r', '\n'])
+        };
+        let is_ascii = new.is_ascii();
+        let needs_clean = if is_ascii {
+            new.bytes().any(|b| {
+                if b == b'\n' {
+                    !page
+                } else {
+                    b < 0x20 || b == 0x7F
+                }
+            })
+        } else {
+            new.chars().any(|c| match c {
+                '\n' => !page,
+                '\r' | '\t' => true,
+                c => c.is_control(),
+            })
+        };
+        if !needs_clean {
+            return self.insert(text, new, rules);
+        }
+        scratch.clear();
+        scratch.reserve(new.len());
+        if is_ascii {
+            let bytes = new.as_bytes();
+            let mut i = 0usize;
+            let mut clean_start = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                let keep = if b == b'\n' {
+                    page
+                } else {
+                    b >= 0x20 && b != 0x7F
+                };
+                if keep {
+                    i += 1;
+                    continue;
+                }
+                if clean_start < i {
+                    scratch.push_str(&new[clean_start..i]);
+                }
+                if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    scratch.push(if page { '\n' } else { ' ' });
+                    i += 2;
+                } else if b == b'\n' || b == b'\r' || b == b'\t' {
+                    scratch.push(' ');
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                clean_start = i;
+            }
+            if clean_start < bytes.len() {
+                scratch.push_str(&new[clean_start..]);
+            }
+        } else {
+            let mut chars = new.chars().peekable();
+            while let Some(c) = chars.next() {
+                let mapped = if c == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                    '\n'
+                } else {
+                    c
+                };
+                match mapped {
+                    '\n' if page => scratch.push('\n'),
+                    '\n' | '\r' | '\t' => scratch.push(' '),
+                    c if c.is_control() => {}
+                    c => scratch.push(c),
+                }
             }
         }
-        self.insert(text, &clean, rules)
+        self.insert(text, scratch, rules)
+    }
+
+    /// Puts text from the clipboard in the place of the selection.
+    pub fn paste(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
+        let mut scratch = String::new();
+        self.paste_with_scratch(text, new, rules, &mut scratch)
     }
 
     fn shortcut(&mut self, text: &mut String, letter: char, rules: Rules) -> Reply {
@@ -216,13 +362,15 @@ impl TextEdit {
         }
     }
 
-    /// Puts the part of `new` that has room in the place of the selection.
+    // Puts the part of `new` that has room in the place of the selection.
     fn insert(&mut self, text: &mut String, new: &str, rules: Rules) -> Reply {
         let range = self.selection();
         let room = rules.max.saturating_sub(text.len() - range.len());
         let mut part = &new[..start_of_character(new, room)];
         let ends = |text: &str| text.matches('\n').count();
-        let more = rules.lines.saturating_sub(1 + ends(text) - ends(&text[range.clone()]));
+        let more = rules
+            .lines
+            .saturating_sub(1 + ends(text) - ends(&text[range.clone()]));
         if let Some((end, _)) = part.match_indices('\n').nth(more) {
             part = &part[..end];
         }
@@ -244,7 +392,7 @@ impl TextEdit {
     }
 }
 
-/// One step for Ctrl+Z: `new` took the place of `old`.
+// One step for Ctrl+Z: `new` took the place of `old`.
 #[derive(Clone, Debug)]
 struct Change {
     at: usize,
@@ -252,33 +400,42 @@ struct Change {
     new: String,
     before: TextEdit,
     after: TextEdit,
-    /// Single keys made it, so the next key can join it.
+    // Single keys made it, so the next key can join it.
     typed: bool,
 }
 
 impl Change {
-    /// Takes the next key into this step. A step has one word with the spaces after it, or a row of
-    /// deleted characters.
-    fn join(&mut self, next: &Self) -> bool {
-        if !(self.typed && next.typed && next.before == self.after) {
+    // Takes the next key into this step in place without allocating a temporary `Change`. A step
+    // holds one word with trailing spaces, or a sequence of deleted characters.
+    fn join_parts(
+        &mut self,
+        typed: bool,
+        at: usize,
+        old_slice: &str,
+        new_slice: &str,
+        before: TextEdit,
+        after: TextEdit,
+    ) -> bool {
+        if !(self.typed && typed && before == self.after) {
             return false;
         }
-        let word = next.old.is_empty()
+        let word = old_slice.is_empty()
             && !self.new.is_empty()
-            && !next.new.contains('\n')
-            && (!self.new.ends_with(char::is_whitespace) || next.new.starts_with(char::is_whitespace));
-        let deletes = self.new.is_empty() && next.new.is_empty();
+            && !new_slice.contains('\n')
+            && (!self.new.ends_with(char::is_whitespace)
+                || new_slice.starts_with(char::is_whitespace));
+        let deletes = self.new.is_empty() && new_slice.is_empty();
         if word {
-            self.new.push_str(&next.new);
-        } else if deletes && next.at == self.at {
-            self.old.push_str(&next.old);
+            self.new.push_str(new_slice);
+        } else if deletes && at == self.at {
+            self.old.push_str(old_slice);
         } else if deletes {
-            self.old.insert_str(0, &next.old);
-            self.at = next.at;
+            self.old.insert_str(0, old_slice);
+            self.at = at;
         } else {
             return false;
         }
-        self.after = next.after;
+        self.after = after;
         true
     }
 }
@@ -286,9 +443,9 @@ impl Change {
 /// The changes of one text for Ctrl+Z, and the ones that Ctrl+Z took back.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    /// The text after the last change. Another text here means that somebody else wrote it.
+    // The text after the last change. Another text here means that somebody else wrote it.
     text: String,
-    past: Vec<Change>,
+    past: VecDeque<Change>,
     next: Vec<Change>,
 }
 
@@ -296,24 +453,60 @@ impl History {
     const STEPS: usize = 200;
 
     /// Handles a key like [`TextEdit::key`]. It also knows Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y.
-    pub fn key(&mut self, edit: &mut TextEdit, text: &mut String, key: EditKey, shift: bool, ctrl: bool, rules: Rules) -> Reply {
+    pub fn key(
+        &mut self,
+        edit: &mut TextEdit,
+        text: &mut String,
+        key: EditKey,
+        shift: bool,
+        ctrl: bool,
+        rules: Rules,
+    ) -> Reply {
         match key {
             // The memory keeps no second copy of a password.
             EditKey::Char('z' | 'Z' | 'y' | 'Y') if ctrl && rules.secret => Reply::Used,
             EditKey::Char('z' | 'Z') if ctrl => self.step(edit, text, shift),
             EditKey::Char('y' | 'Y') if ctrl => self.step(edit, text, true),
-            _ => self.record(edit, text, true, rules, |edit, text| edit.key(text, key, shift, ctrl, rules)),
+            _ => self.record(edit, text, true, rules, |edit, text| {
+                edit.key(text, key, shift, ctrl, rules)
+            }),
         }
     }
 
     /// Puts text from the clipboard in the place of the selection.
-    pub fn paste(&mut self, edit: &mut TextEdit, text: &mut String, new: &str, rules: Rules) -> Reply {
-        self.record(edit, text, false, rules, |edit, text| edit.paste(text, new, rules))
+    pub fn paste(
+        &mut self,
+        edit: &mut TextEdit,
+        text: &mut String,
+        new: &str,
+        rules: Rules,
+    ) -> Reply {
+        self.record(edit, text, false, rules, |edit, text| {
+            edit.paste(text, new, rules)
+        })
+    }
+
+    /// Puts text from the clipboard in the place of the selection while reusing caller-provided
+    /// `paste_scratch` for control-character normalization.
+    pub fn paste_with_scratch(
+        &mut self,
+        edit: &mut TextEdit,
+        text: &mut String,
+        new: &str,
+        rules: Rules,
+        paste_scratch: &mut String,
+    ) -> Reply {
+        self.record(edit, text, false, rules, |edit, text| {
+            edit.paste_with_scratch(text, new, rules, paste_scratch)
+        })
     }
 
     fn follow(&mut self, text: &str) {
         if self.text != text {
-            *self = Self { text: text.into(), ..Self::default() };
+            self.text.clear();
+            self.text.push_str(text);
+            self.past.clear();
+            self.next.clear();
         }
     }
 
@@ -330,52 +523,79 @@ impl History {
         }
         self.follow(text);
         *edit = edit.within(text);
-        let before = TextEdit { column: None, ..*edit };
+        let before = TextEdit {
+            column: None,
+            ..*edit
+        };
         let reply = run(edit, text);
         if self.text == *text {
             return reply;
         }
         let at = before.selection().start.min(edit.cursor);
         let old_end = self.text.len() + edit.cursor - text.len();
-        let change = Change {
-            at,
-            old: self.text[at..old_end].into(),
-            new: text[at..edit.cursor].into(),
-            before,
-            after: TextEdit { column: None, ..*edit },
-            typed,
+        let old_slice = &self.text[at..old_end];
+        let new_slice = &text[at..edit.cursor];
+        let after = TextEdit {
+            column: None,
+            ..*edit
         };
         self.next.clear();
-        self.text.clone_from(text);
-        if !self.past.last_mut().is_some_and(|last| last.join(&change)) {
+        let joined = self
+            .past
+            .back_mut()
+            .is_some_and(|last| last.join_parts(typed, at, old_slice, new_slice, before, after));
+        if !joined {
+            let change = Change {
+                at,
+                old: old_slice.into(),
+                new: new_slice.into(),
+                before,
+                after,
+                typed,
+            };
             if self.past.len() == Self::STEPS {
-                self.past.remove(0);
+                let _ = self.past.pop_front();
             }
-            self.past.push(change);
+            self.past.push_back(change);
         }
+        self.text.clear();
+        self.text.push_str(text);
         reply
     }
 
-    /// Takes the last change back, or makes it again.
+    // Takes the last change back, or makes it again.
     fn step(&mut self, edit: &mut TextEdit, text: &mut String, again: bool) -> Reply {
         self.follow(text);
         *edit = edit.within(text);
-        let (from, to) = if again { (&mut self.next, &mut self.past) } else { (&mut self.past, &mut self.next) };
-        let Some(mut change) = from.pop() else {
+        let change = if again {
+            self.next.pop()
+        } else {
+            self.past.pop_back()
+        };
+        let Some(mut change) = change else {
             return Reply::Used;
         };
         // No key joins a step that came back.
         change.typed = false;
-        let (gone, new, place) = if again { (&change.old, &change.new, change.after) } else { (&change.new, &change.old, change.before) };
+        let (gone, new, place) = if again {
+            (&change.old, &change.new, change.after)
+        } else {
+            (&change.new, &change.old, change.before)
+        };
         text.replace_range(change.at..change.at + gone.len(), new);
         *edit = place;
-        self.text.clone_from(text);
-        to.push(change);
+        self.text.clear();
+        self.text.push_str(text);
+        if again {
+            self.past.push_back(change);
+        } else {
+            self.next.push(change);
+        }
         Reply::Changed
     }
 }
 
-/// Largest start of a character that is not after `byte`.
+// Largest start of a character that is not after `byte`.
 fn start_of_character(text: &str, byte: usize) -> usize {
     let mut at = byte.min(text.len());
     while !text.is_char_boundary(at) {
@@ -385,14 +605,17 @@ fn start_of_character(text: &str, byte: usize) -> usize {
 }
 
 fn before(text: &str, at: usize) -> usize {
-    text[..at].char_indices().next_back().map_or(0, |(start, _)| start)
+    text[..at]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(start, _)| start)
 }
 
 fn after(text: &str, at: usize) -> usize {
     text[at..].chars().next().map_or(at, |c| at + c.len_utf8())
 }
 
-/// Bytes of the line around `at`, without its line end.
+// Bytes of the line around `at`, without its line end.
 fn line_of(text: &str, at: usize) -> Range<usize> {
     let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
     let end = text[at..].find('\n').map_or(text.len(), |end| at + end);

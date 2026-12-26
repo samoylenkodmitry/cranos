@@ -5,12 +5,16 @@
 //! Activated when `cranos-kernel` is built with `--features desktop-demo`.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(feature = "wgpu-custom")]
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    WgpuDemoProbeView, summarize_bgra_frame, write_wgpu_demo_probe_json_into,
+};
 
 use crate::cranpose_host::{CranposeHost, KeyEventType, Modifiers, PointerButton};
 #[cfg(feature = "wgpu-custom")]
@@ -37,10 +41,9 @@ impl HttpClient for CranosHttpClient {
             if control.is_cancelled() {
                 return Err(HttpError::Cancelled);
             }
-            let url = request.url.clone();
-            let fetched = crate::web::fetch_url(&url, MAX_HTTP_BYTES, HTTP_TIMEOUT_MS)
+            let fetched = crate::web::fetch_url(&request.url, MAX_HTTP_BYTES, HTTP_TIMEOUT_MS)
                 .map_err(|message| HttpError::RequestFailed {
-                    url: url.clone(),
+                    url: request.url.clone(),
                     message,
                 })?;
             let total = fetched.body.len() as u64;
@@ -403,52 +406,36 @@ pub fn run_wgpu_demo_probe(
     present_gop: bool,
 ) -> Result<String, String> {
     let cap = capture_wgpu_demo(tab_slug, width, height, present_gop)?;
-    let mut non_zero_px = 0u64;
-    for chunk in cap.bgra.chunks_exact(4) {
-        if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 || chunk[3] != 0 {
-            non_zero_px += 1;
-        }
-    }
-    let corner = cap.bgra.get(0..4).unwrap_or(&[0; 4]);
-    let center_off = ((cap.h as usize / 2) * cap.w as usize + (cap.w as usize / 2)) * 4;
-    let center = cap.bgra.get(center_off..center_off + 4).unwrap_or(&[0; 4]);
+    let frame = summarize_bgra_frame(&cap.bgra, cap.w, cap.h);
     let hash = crate::nvgpu_3d::fnv1a64(&cap.bgra);
-    let misses_json = cap
-        .misses
-        .iter()
-        .map(|m| format!("\"{}\"", m.replace('"', "'")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let err_esc = cap.render_err.replace('\\', "\\\\").replace('"', "'");
     let ok = cap.drew_frames > 0 && cap.render_err.is_empty();
-    Ok(format!(
-        "{{\"ok\":{},\"hw_0xc597\":{},\"tab\":\"{}\",\"size\":\"{}x{}\",\"drew_frames\":{},\"flips\":{},\"present_gop\":{},\"present_us\":{},\"present_seq\":{},\"skipped_busy\":{},\"elapsed_ms\":{},\"pack_entries\":{},\"pack_source\":\"{}\",\"shaders\":{},\"naga_shaders\":{},\"pipelines\":{},\"render_passes\":{},\"draws\":{},\"pack_hits\":{},\"pack_misses\":{},\"misses\":[{}],\"non_zero_px\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"err\":\"{}\"}}\n",
+    let view = WgpuDemoProbeView {
         ok,
-        cap.hw,
-        tab_slug.unwrap_or("default").replace('"', ""),
-        cap.w,
-        cap.h,
-        cap.drew_frames,
-        cap.flips,
+        hw: cap.hw,
+        tab_slug,
+        w: cap.w,
+        h: cap.h,
+        drew_frames: cap.drew_frames,
+        flips: cap.flips,
         present_gop,
-        cap.present_us,
-        cap.present_seq,
-        cap.skipped_busy,
-        cap.elapsed_ms,
-        cap.pack_entries,
-        cap.pack_source,
-        cap.shaders,
-        cap.naga_shaders,
-        cap.pipelines,
-        cap.render_passes,
-        cap.draws,
-        cap.pack_hits,
-        cap.pack_misses,
-        misses_json,
-        non_zero_px,
-        corner[0], corner[1], corner[2], corner[3],
-        center[0], center[1], center[2], center[3],
-        hash,
-        err_esc,
-    ))
+        present_us: cap.present_us,
+        present_seq: cap.present_seq,
+        skipped_busy: cap.skipped_busy,
+        elapsed_ms: cap.elapsed_ms,
+        pack_entries: cap.pack_entries,
+        pack_source: cap.pack_source,
+        shaders: cap.shaders,
+        naga_shaders: cap.naga_shaders,
+        pipelines: cap.pipelines,
+        render_passes: cap.render_passes,
+        draws: cap.draws,
+        pack_hits: cap.pack_hits,
+        pack_misses: cap.pack_misses,
+        frame,
+        fnv1a64: hash,
+        render_err: &cap.render_err,
+    };
+    let mut out = String::with_capacity(512 + cap.render_err.len() + cap.misses.len() * 32);
+    write_wgpu_demo_probe_json_into(&mut out, &view, &cap.misses);
+    Ok(out)
 }

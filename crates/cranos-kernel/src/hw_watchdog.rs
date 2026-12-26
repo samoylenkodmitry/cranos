@@ -12,6 +12,9 @@ use cranos_boot_info::watchdog::{
     WatchdogPolicy, arm_i6300esb, clear_i6300esb_fired_flag, disarm_i6300esb,
     i6300esb_bar0_mmio_base, pet_i6300esb, probe_i6300esb,
 };
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    HwWatchdogStateSnapshot, project_hw_watchdog_status, should_rearm_watchdog_after_s3,
+};
 
 use crate::sync::SpinMutex;
 use crate::{kprintln, net, pci, ring0};
@@ -247,13 +250,10 @@ pub fn suspend_for_s3() {
 /// Re-arms and pets the hardware watchdog after ACPI S3 resume if it was armed before sleep.
 pub fn resume_after_s3() {
     let mut st = STATE.lock();
-    let should_arm = st.suspended_armed || st.armed;
-    st.suspended_armed = false;
     let secs = st.policy.effective_secs();
-    if should_arm
-        && secs > 0
-        && let Some(mut io) = st.dev
-    {
+    let should_arm = should_rearm_watchdog_after_s3(st.suspended_armed, st.armed, secs);
+    st.suspended_armed = false;
+    if should_arm && let Some(mut io) = st.dev {
         let _ = arm_i6300esb(&mut io, secs);
         pet_i6300esb(&mut io, true);
         st.armed = true;
@@ -379,35 +379,29 @@ pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
 
 pub fn status() -> HwWatchdogStatus {
     let st = STATE.lock();
-    let active_timeout_secs = st.policy.effective_secs();
-    let explicit_timeout_secs = st.policy.explicit_secs;
-    let trial_timeout_secs = if st.policy.trial_active {
-        st.policy.trial_secs
-    } else {
-        0
-    };
-    match st.dev {
-        Some(d) => HwWatchdogStatus {
-            kind: "i6300esb",
-            bdf: Some((d.bus, d.dev, d.func)),
-            armed: st.armed,
-            fired_prev: st.fired_prev,
-            hw_timeout_secs: st.hw_timeout_secs,
-            active_timeout_secs,
-            explicit_timeout_secs,
-            trial_timeout_secs,
-            pets: st.pets,
+    let view = project_hw_watchdog_status(&HwWatchdogStateSnapshot {
+        bdf: st.dev.map(|d| (d.bus, d.dev, d.func)),
+        armed: st.armed,
+        fired_prev: st.fired_prev,
+        hw_timeout_secs: st.hw_timeout_secs,
+        active_timeout_secs: st.policy.effective_secs(),
+        explicit_timeout_secs: st.policy.explicit_secs,
+        trial_timeout_secs: if st.policy.trial_active {
+            st.policy.trial_secs
+        } else {
+            0
         },
-        None => HwWatchdogStatus {
-            kind: "none",
-            bdf: None,
-            armed: false,
-            fired_prev: false,
-            hw_timeout_secs: 0,
-            active_timeout_secs,
-            explicit_timeout_secs,
-            trial_timeout_secs,
-            pets: 0,
-        },
+        pets: st.pets,
+    });
+    HwWatchdogStatus {
+        kind: view.kind,
+        bdf: view.bdf,
+        armed: view.armed,
+        fired_prev: view.fired_prev,
+        hw_timeout_secs: view.hw_timeout_secs,
+        active_timeout_secs: view.active_timeout_secs,
+        explicit_timeout_secs: view.explicit_timeout_secs,
+        trial_timeout_secs: view.trial_timeout_secs,
+        pets: view.pets,
     }
 }

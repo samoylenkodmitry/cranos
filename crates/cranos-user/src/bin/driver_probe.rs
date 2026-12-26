@@ -25,15 +25,20 @@ use cranos_runtime::driver_sdk::{
     DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN,
     GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM,
     GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
-    HidReport, MAX_DRIVER_GRANTS, PCI_DMA_BUF_HDR_LEN, PCI_DMA_INFO_WIRE_LEN,
-    PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciMmioReq,
-    SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
-    SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, USB_BULK_HDR_LEN,
-    USB_CONTROL_HDR_LEN, USB_EP_DESC_WIRE_LEN, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL,
-    USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader,
-    UsbInterfaceDesc,
+    HidReport, MAX_DRIVER_GRANTS, MAX_PCI_DMA_COPY_LEN, PCI_DMA_BUF_HDR_LEN,
+    PCI_DMA_INFO_WIRE_LEN, PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader,
+    PciDmaInfo, PciMmioReq, SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL,
+    SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY,
+    SIM_VENDOR_ID, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN, USB_EP_DESC_WIRE_LEN,
+    USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS,
+    UsbBulkReqHeader, UsbControlReqHeader, UsbInterfaceDesc,
 };
-use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceIpcHeader};
+use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
+use cranos_runtime::ld_userdrv_zygote_hotpath::{
+    encode_usb_bulk_frame_into, encode_usb_control_frame_into, write_drv_delay_ok_into,
+    write_pci_dma_ok_into, write_pci_svc_pong_into, write_sim_xor_reply_into,
+    write_usb_echo_err_into, write_usb_echo_ok_into, write_usb_svc_pong_into,
+};
 
 fn read_arg(index: usize) -> Option<String> {
     let mut buf = [0u8; 256];
@@ -51,7 +56,7 @@ fn load_grants() -> Result<Vec<GrantInfoEntry>, i32> {
         eprintln!("drv_info failed: {n}");
         return Err(10);
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((n as usize) / GRANT_INFO_WIRE_LEN);
     for chunk in buf[..n as usize].chunks_exact(GRANT_INFO_WIRE_LEN) {
         let Some(entry) = GrantInfoEntry::decode(chunk) else {
             eprintln!("bad GrantInfoEntry wire bytes");
@@ -273,11 +278,18 @@ fn usb_control_req(
     timeout_ms: u32,
 ) -> i64 {
     let hdr = UsbControlReqHeader::new(bm_req, b_req, w_val, w_idx, data.len() as u16, timeout_ms);
-    let mut buf = vec![0u8; USB_CONTROL_HDR_LEN + data.len()];
-    buf[..USB_CONTROL_HDR_LEN].copy_from_slice(&hdr.encode());
-    if (bm_req & 0x80) == 0 && !data.is_empty() {
-        buf[USB_CONTROL_HDR_LEN..].copy_from_slice(data);
+    if data.len() <= 512 {
+        let mut buf = [0u8; USB_CONTROL_HDR_LEN + 512];
+        let total = encode_usb_control_frame_into(hdr, data, &mut buf).unwrap_or(USB_CONTROL_HDR_LEN);
+        let ret = sys::drv_usb_control(handle, &mut buf[..total]);
+        if ret > 0 && (bm_req & 0x80) != 0 {
+            let n = (ret as usize).min(data.len());
+            data[..n].copy_from_slice(&buf[USB_CONTROL_HDR_LEN..USB_CONTROL_HDR_LEN + n]);
+        }
+        return ret;
     }
+    let mut buf = vec![0u8; USB_CONTROL_HDR_LEN + data.len()];
+    let _ = encode_usb_control_frame_into(hdr, data, &mut buf);
     let ret = sys::drv_usb_control(handle, &mut buf);
     if ret > 0 && (bm_req & 0x80) != 0 {
         let n = (ret as usize).min(data.len());
@@ -291,9 +303,13 @@ fn usb_bulk_out_req(handle: u64, ep_addr: u8, payload: &[u8], timeout_ms: u32) -
         ep_addr,
         timeout_ms,
     };
+    if payload.len() <= 512 {
+        let mut buf = [0u8; USB_BULK_HDR_LEN + 512];
+        let total = encode_usb_bulk_frame_into(hdr, payload, true, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+        return sys::drv_usb_bulk_out(handle, &buf[..total]);
+    }
     let mut buf = vec![0u8; USB_BULK_HDR_LEN + payload.len()];
-    buf[..USB_BULK_HDR_LEN].copy_from_slice(&hdr.encode());
-    buf[USB_BULK_HDR_LEN..].copy_from_slice(payload);
+    let _ = encode_usb_bulk_frame_into(hdr, payload, true, &mut buf);
     sys::drv_usb_bulk_out(handle, &buf)
 }
 
@@ -302,8 +318,18 @@ fn usb_bulk_in_req(handle: u64, ep_addr: u8, dst: &mut [u8], timeout_ms: u32) ->
         ep_addr,
         timeout_ms,
     };
+    if dst.len() <= 512 {
+        let mut buf = [0u8; USB_BULK_HDR_LEN + 512];
+        let total = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf).unwrap_or(USB_BULK_HDR_LEN);
+        let ret = sys::drv_usb_bulk_in(handle, &mut buf[..total]);
+        if ret > 0 {
+            let n = (ret as usize).min(dst.len());
+            dst[..n].copy_from_slice(&buf[USB_BULK_HDR_LEN..USB_BULK_HDR_LEN + n]);
+        }
+        return ret;
+    }
     let mut buf = vec![0u8; USB_BULK_HDR_LEN + dst.len()];
-    buf[..USB_BULK_HDR_LEN].copy_from_slice(&hdr.encode());
+    let _ = encode_usb_bulk_frame_into(hdr, dst, false, &mut buf);
     let ret = sys::drv_usb_bulk_in(handle, &mut buf);
     if ret > 0 {
         let n = (ret as usize).min(dst.len());
@@ -675,6 +701,9 @@ fn pci_dma_info(handle: u64) -> Result<PciDmaInfo, i64> {
 }
 
 fn pci_dma_write(handle: u64, offset: u32, payload: &[u8]) -> i64 {
+    if !payload.is_empty() && payload.len() <= MAX_PCI_DMA_COPY_LEN {
+        return virtio_pci::dma_write_inline(handle, offset, payload);
+    }
     let hdr = PciDmaBufHeader {
         offset,
         len: payload.len() as u32,
@@ -686,6 +715,9 @@ fn pci_dma_write(handle: u64, offset: u32, payload: &[u8]) -> i64 {
 }
 
 fn pci_dma_read(handle: u64, offset: u32, out: &mut [u8]) -> i64 {
+    if !out.is_empty() && out.len() <= MAX_PCI_DMA_COPY_LEN {
+        return virtio_pci::dma_read_inline(handle, offset, out);
+    }
     let hdr = PciDmaBufHeader {
         offset,
         len: out.len() as u32,
@@ -1112,48 +1144,7 @@ fn run_pci_edu_irq() -> i32 {
 }
 
 fn svc_send_reply(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
-    let hdr = ServiceIpcHeader {
-        req_id,
-        status,
-        payload_len: payload.len() as u32,
-    }
-    .encode();
-    let mut frame = Vec::with_capacity(SVC_IPC_HDR_LEN + payload.len());
-    frame.extend_from_slice(&hdr);
-    frame.extend_from_slice(payload);
-    let rc = sys::drv_svc_reply(&frame);
-    if rc != 0 {
-        eprintln!("drv_svc_reply failed: {rc}");
-        return Err(150);
-    }
-    Ok(())
-}
-
-fn svc_poll_next_bytes(buf: &mut [u8]) -> Result<(u64, Vec<u8>), i32> {
-    loop {
-        let got = sys::drv_svc_poll_req(buf);
-        if got == sys::EAGAIN {
-            continue;
-        }
-        if got < SVC_IPC_HDR_LEN as i64 {
-            eprintln!("drv_svc_poll_req failed: {got}");
-            return Err(151);
-        }
-        let n = got as usize;
-        let Some(hdr) = ServiceIpcHeader::decode(&buf[..SVC_IPC_HDR_LEN]) else {
-            return Err(152);
-        };
-        let end = SVC_IPC_HDR_LEN + hdr.payload_len as usize;
-        if end != n {
-            return Err(153);
-        }
-        return Ok((hdr.req_id, buf[SVC_IPC_HDR_LEN..end].to_vec()));
-    }
-}
-
-fn svc_poll_next(buf: &mut [u8]) -> Result<(u64, String), i32> {
-    let (req_id, raw) = svc_poll_next_bytes(buf)?;
-    Ok((req_id, String::from_utf8_lossy(&raw).into_owned()))
+    virtio_pci::svc_reply_inline(req_id, status, payload)
 }
 
 fn run_service_denied_trial() -> i32 {
@@ -1173,12 +1164,14 @@ fn run_service_sim(sim: GrantInfoEntry) -> i32 {
     if sys::drv_reg_read(h, SIM_REG_VENDOR) != i64::from(SIM_VENDOR_ID) {
         return 155;
     }
-    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut reply_buf = String::with_capacity(128);
     loop {
-        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+        let (req_id, payload_len) = match virtio_pci::svc_poll_into(&mut buf) {
             Ok(v) => v,
             Err(rc) => return rc,
         };
+        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
         if cmd == "ping" {
             if let Err(rc) = svc_send_reply(req_id, 0, b"SIM_SVC_PONG") {
                 return rc;
@@ -1194,13 +1187,9 @@ fn run_service_sim(sim: GrantInfoEntry) -> i32 {
             let data0 = sys::drv_reg_read(h, SIM_REG_DATA0);
             let irq = sys::drv_irq_poll(h);
             let expected = i64::from(val ^ SIM_CMD_XOR_MASK);
-            let reply = if data0 == expected && irq == 1 {
-                format!("SIM_XOR_OK data0={data0:#010x} irq={irq}")
-            } else {
-                format!("SIM_XOR_ERR data0={data0:#010x} expected={expected:#010x} irq={irq}")
-            };
-            let st = if data0 == expected && irq == 1 { 0 } else { -2 };
-            if let Err(rc) = svc_send_reply(req_id, st, reply.as_bytes()) {
+            let ok = write_sim_xor_reply_into(&mut reply_buf, data0, expected, irq);
+            let st = if ok { 0 } else { -2 };
+            if let Err(rc) = svc_send_reply(req_id, st, reply_buf.as_bytes()) {
                 return rc;
             }
         } else if let Some(ms_str) = cmd.strip_prefix("delay:") {
@@ -1209,8 +1198,8 @@ fn run_service_sim(sim: GrantInfoEntry) -> i32 {
             while sys::clock_nanos() < deadline {
                 core::hint::spin_loop();
             }
-            let reply = format!("SIM_DELAY_OK ms={ms}");
-            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+            write_drv_delay_ok_into(&mut reply_buf, "SIM_DELAY_OK", ms);
+            if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
         } else if cmd == "crash" {
@@ -1262,38 +1251,36 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
         eprintln!("FTDI service init control transfers failed");
         return 157;
     }
-    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut reply_buf = String::with_capacity(256);
+    let mut wire_buf = Vec::with_capacity(256);
     loop {
-        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+        let (req_id, payload_len) = match virtio_pci::svc_poll_into(&mut buf) {
             Ok(v) => v,
             Err(rc) => return rc,
         };
+        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
         if cmd == "ping" {
-            let msg = format!(
-                "USB_SVC_PONG vid={:04x} pid={:04x} in={in_ep:#04x} out={out_ep:#04x}",
-                desc.vendor_id, desc.product_id
-            );
-            if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+            write_usb_svc_pong_into(&mut reply_buf, desc.vendor_id, desc.product_id, in_ep, out_ep);
+            if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
         } else if let Some(body) = cmd.strip_prefix("echo:") {
-            let mut wire = body.as_bytes().to_vec();
-            wire.push(b'\n');
+            wire_buf.clear();
+            wire_buf.extend_from_slice(body.as_bytes());
+            wire_buf.push(b'\n');
             let start = sys::clock_nanos();
-            match ftdi_echo_roundtrip(h, in_ep, out_ep, in_mps, &wire) {
+            match ftdi_echo_roundtrip(h, in_ep, out_ep, in_mps, &wire_buf) {
                 Ok(n) => {
-                    let msg = format!("USB_ECHO_OK bytes={n} text={body}");
-                    if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                    write_usb_echo_ok_into(&mut reply_buf, n, body);
+                    if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                         return rc;
                     }
                 }
                 Err((rc, received)) => {
                     let elapsed_ms = sys::clock_nanos().saturating_sub(start) / 1_000_000;
-                    let msg = format!(
-                        "USB_ECHO_ERR rc={rc} received={received} expected={} elapsed_ms={elapsed_ms}",
-                        wire.len()
-                    );
-                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    write_usb_echo_err_into(&mut reply_buf, rc, received, wire_buf.len(), elapsed_ms);
+                    if let Err(r) = svc_send_reply(req_id, -1, reply_buf.as_bytes()) {
                         return r;
                     }
                 }
@@ -1304,8 +1291,8 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
             while sys::clock_nanos() < deadline {
                 core::hint::spin_loop();
             }
-            let reply = format!("USB_DELAY_OK ms={ms}");
-            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+            write_drv_delay_ok_into(&mut reply_buf, "USB_DELAY_OK", ms);
+            if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
         } else if cmd == "crash" {
@@ -1337,18 +1324,17 @@ fn run_service_pci_edu(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfo
     let _ = pci_mmio_write(mmio_h, 0x64, 4, 0xFFFF_FFFF);
     let _ = sys::drv_irq_poll(irq_h);
 
-    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut reply_buf = String::with_capacity(128);
     loop {
-        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+        let (req_id, payload_len) = match virtio_pci::svc_poll_into(&mut buf) {
             Ok(v) => v,
             Err(rc) => return rc,
         };
+        let cmd = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]);
         if cmd == "ping" {
-            let msg = format!(
-                "PCI_SVC_PONG devid={:#06x} iova={:#x} max={}",
-                info.bdf_devid, info.iova_base, info.mapped_bytes
-            );
-            if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+            write_pci_svc_pong_into(&mut reply_buf, info.bdf_devid, info.iova_base, info.mapped_bytes);
+            if let Err(rc) = svc_send_reply(req_id, 0, reply_buf.as_bytes()) {
                 return rc;
             }
         } else if let Some(seed_hex) = cmd.strip_prefix("dma:") {
@@ -1379,15 +1365,13 @@ fn run_service_pci_edu(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfo
                 && pci_dma_read(dma_h, 128, &mut rx) == rx.len() as i64
                 && rx == payload;
             let irqs = irq1.unwrap_or(0).saturating_add(irq2.unwrap_or(0));
-            let msg = if matched {
-                format!(
-                    "PCI_DMA_OK devid={:#06x} seed={seed:#04x} bytes=64 irqs={irqs}",
-                    info.bdf_devid
-                )
+            let reply_bytes = if matched {
+                write_pci_dma_ok_into(&mut reply_buf, info.bdf_devid, seed, 64, irqs);
+                reply_buf.as_bytes()
             } else {
-                String::from("PCI_DMA_ERR")
+                b"PCI_DMA_ERR"
             };
-            if let Err(rc) = svc_send_reply(req_id, if matched { 0 } else { -1 }, msg.as_bytes()) {
+            if let Err(rc) = svc_send_reply(req_id, if matched { 0 } else { -1 }, reply_bytes) {
                 return rc;
             }
         } else if cmd == "oob" {

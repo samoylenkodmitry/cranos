@@ -96,6 +96,7 @@ pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_io_drivers_hotpath;
 pub mod kernel_services_hotpath;
+pub mod ld_userdrv_zygote_hotpath;
 pub mod nvenc_bridge;
 pub mod nvgpu_host_hotpath;
 pub mod openai_sse;

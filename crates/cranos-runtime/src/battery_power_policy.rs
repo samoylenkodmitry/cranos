@@ -6,13 +6,16 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
-use crate::wgsl_pipeline::json_escape;
+use crate::wgsl_pipeline::json_escape_into;
+
+/// Fixed binary byte length of an encoded `CRNPWR01` envelope.
+pub const BATTERY_POLICY_ENCODED_LEN: usize = 52;
 
 /// Magic bytes identifying a persisted `CRNPWR01` battery and power policy blob.
 pub const BATTERY_POLICY_MAGIC: &[u8; 8] = b"CRNPWR01";
@@ -930,13 +933,13 @@ impl BatteryPowerPolicyConfig {
         self.critical_thresholds.validate()
     }
 
-    /// Encodes into a CRC32-authenticated `CRNPWR01` binary envelope.
-    pub fn encode(&self) -> Result<Vec<u8>, BatteryPolicyError> {
+    /// Encodes into a fixed 52-byte CRC32-authenticated `CRNPWR01` stack array (`0` heap allocations).
+    pub fn encode_array(&self) -> Result<[u8; BATTERY_POLICY_ENCODED_LEN], BatteryPolicyError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(64);
-        out.extend_from_slice(BATTERY_POLICY_MAGIC);
-        out.extend_from_slice(&BATTERY_POLICY_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
+        let mut out = [0u8; BATTERY_POLICY_ENCODED_LEN];
+        out[0..8].copy_from_slice(BATTERY_POLICY_MAGIC);
+        out[8..12].copy_from_slice(&BATTERY_POLICY_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&self.generation.to_le_bytes());
 
         let (profile_tag, thresholds) = match self.charge_profile {
             ChargeProfile::FullCapacity => (0u8, self.charge_profile.thresholds()),
@@ -947,31 +950,44 @@ impl BatteryPowerPolicyConfig {
                 return Err(BatteryPolicyError::BoostCannotBePersisted);
             }
         };
-        out.push(profile_tag);
-        out.push(thresholds.start_pct);
-        out.push(thresholds.stop_pct);
+        out[20] = profile_tag;
+        out[21] = thresholds.start_pct;
+        out[22] = thresholds.stop_pct;
 
-        out.extend_from_slice(&self.adaptation.battery_refresh_cap_hz.to_le_bytes());
-        out.push(self.adaptation.battery_brightness_clamp_pct);
-        out.push(u8::from(self.adaptation.battery_pause_background_jobs));
-        out.extend_from_slice(&self.adaptation.battery_gpu_power_cap_watts.to_le_bytes());
-        out.extend_from_slice(&self.adaptation.battery_llm_power_cap_watts.to_le_bytes());
-        out.extend_from_slice(&self.adaptation.ac_debounce_ms.to_le_bytes());
+        out[23..25].copy_from_slice(&self.adaptation.battery_refresh_cap_hz.to_le_bytes());
+        out[25] = self.adaptation.battery_brightness_clamp_pct;
+        out[26] = u8::from(self.adaptation.battery_pause_background_jobs);
+        out[27..29].copy_from_slice(&self.adaptation.battery_gpu_power_cap_watts.to_le_bytes());
+        out[29..31].copy_from_slice(&self.adaptation.battery_llm_power_cap_watts.to_le_bytes());
+        out[31..39].copy_from_slice(&self.adaptation.ac_debounce_ms.to_le_bytes());
 
-        out.push(self.lid_policy.on_battery as u8);
-        out.push(self.lid_policy.on_ac_no_external_display as u8);
-        out.push(self.lid_policy.on_ac_with_external_display as u8);
-        out.push(self.lid_policy.external_unplug_fallback as u8);
+        out[39] = self.lid_policy.on_battery as u8;
+        out[40] = self.lid_policy.on_ac_no_external_display as u8;
+        out[41] = self.lid_policy.on_ac_with_external_display as u8;
+        out[42] = self.lid_policy.external_unplug_fallback as u8;
 
-        out.push(self.critical_thresholds.warn_pct);
-        out.push(self.critical_thresholds.flush_snapshots_pct);
-        out.push(self.critical_thresholds.emergency_action_pct);
-        out.push(self.critical_thresholds.recovery_hysteresis_pct);
-        out.push(self.emergency_mode as u8);
+        out[43] = self.critical_thresholds.warn_pct;
+        out[44] = self.critical_thresholds.flush_snapshots_pct;
+        out[45] = self.critical_thresholds.emergency_action_pct;
+        out[46] = self.critical_thresholds.recovery_hysteresis_pct;
+        out[47] = self.emergency_mode as u8;
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..48]);
+        out[48..52].copy_from_slice(&crc.to_le_bytes());
         Ok(out)
+    }
+
+    /// Encodes into caller-owned `out` (`out.clear()` first) with `0` steady-state allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), BatteryPolicyError> {
+        let encoded = self.encode_array()?;
+        out.clear();
+        out.extend_from_slice(&encoded);
+        Ok(())
+    }
+
+    /// Encodes into a CRC32-authenticated `CRNPWR01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, BatteryPolicyError> {
+        Ok(self.encode_array()?.to_vec())
     }
 
     /// Strictly decodes and authenticates a `CRNPWR01` binary envelope.
@@ -1126,10 +1142,13 @@ pub struct BatteryPowerSelftestReport {
 }
 
 impl BatteryPowerSelftestReport {
-    /// Serializes this self-test report into compact JSON.
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"charge_hysteresis_verified\":{},\"boost_once_revert_verified\":{},\"ac_dc_adaptation_verified\":{},\"clamshell_unplug_suspend_verified\":{},\"critical_flush_ladder_verified\":{},\"codec_crc_verified\":{},\"detail\":\"{}\"}}",
+    /// Serializes this self-test report into caller-owned `out` (`out.clear()` first) with `0`
+    /// heap allocations when `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"passed\":{},\"charge_hysteresis_verified\":{},\"boost_once_revert_verified\":{},\"ac_dc_adaptation_verified\":{},\"clamshell_unplug_suspend_verified\":{},\"critical_flush_ladder_verified\":{},\"codec_crc_verified\":{},\"detail\":\"",
             self.passed,
             self.passed,
             self.charge_hysteresis_verified,
@@ -1138,8 +1157,16 @@ impl BatteryPowerSelftestReport {
             self.clamshell_unplug_suspend_verified,
             self.critical_flush_ladder_verified,
             self.codec_crc_verified,
-            json_escape(&self.detail)
-        )
+        );
+        json_escape_into(&self.detail, out);
+        out.push_str("\"}");
+    }
+
+    /// Serializes this self-test report into compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.detail.len());
+        self.write_json_into(&mut out);
+        out
     }
 }
 

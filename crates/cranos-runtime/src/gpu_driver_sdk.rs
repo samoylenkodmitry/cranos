@@ -5,7 +5,7 @@
 //! kernel-mediated capabilities with zero direct physical memory access and deterministic
 //! detach, IOMMU TLB flush, PCIe FLR reset, and restart fault recovery.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -15,6 +15,7 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::vulkan::FlatHandleMap;
 
 /// SDK protocol version reported in telemetry and HTTP status payloads.
 pub const GPU_DRIVER_SDK_VERSION: u32 = 1;
@@ -881,17 +882,18 @@ impl GpuDriverManifest {
                 format!("exceeds limit {MAX_FIRMWARE_ALLOWED_OPCODES}"),
             ));
         }
-        let mut seen_ops = BTreeSet::new();
-        for &op in &self.allowed_rpc_opcodes {
+        let mut seen_ops = [0u16; MAX_FIRMWARE_ALLOWED_OPCODES];
+        for (seen_len, &op) in self.allowed_rpc_opcodes.iter().enumerate() {
             if op == 0 || op >= RPC_OP_PRIVILEGED_BASE {
                 return Err(GpuSdkError::RpcOpcodeDenied(op));
             }
-            if !seen_ops.insert(op) {
+            if seen_ops[..seen_len].contains(&op) {
                 return Err(GpuSdkError::InvalidManifest(
                     "allowed_rpc_opcodes",
                     format!("duplicate opcode 0x{op:04x}"),
                 ));
             }
+            seen_ops[seen_len] = op;
             let Some(req_cap) = FirmwareCapFlags::required_for_opcode(op) else {
                 return Err(GpuSdkError::RpcOpcodeDenied(op));
             };
@@ -1293,8 +1295,10 @@ pub struct GpuDeviceGrant {
     next_gpu_va: u64,
     next_vram_offset: u64,
     next_iova: u64,
-    allocations: BTreeMap<GpuAllocId, GpuAllocation>,
-    doorbells: BTreeSet<GpuDoorbellId>,
+    allocations: FlatHandleMap<u64, GpuAllocation>,
+    va_ranges: Vec<(u64, u64, GpuAllocId, bool)>,
+    doorbell_mask: u64,
+    extra_doorbells: Vec<GpuDoorbellId>,
     revoked: bool,
 }
 
@@ -1318,8 +1322,10 @@ impl GpuDeviceGrant {
             next_gpu_va: GPU_DRIVER_VA_BASE,
             next_vram_offset: GPU_PAGE_SIZE,
             next_iova: GPU_DRIVER_IOVA_BASE,
-            allocations: BTreeMap::new(),
-            doorbells: BTreeSet::new(),
+            allocations: FlatHandleMap::new(),
+            va_ranges: Vec::new(),
+            doorbell_mask: 0,
+            extra_doorbells: Vec::new(),
             revoked: false,
         }
     }
@@ -1356,12 +1362,12 @@ impl GpuDeviceGrant {
 
     /// Number of active doorbell handles.
     pub fn active_doorbell_count(&self) -> usize {
-        self.doorbells.len()
+        self.doorbell_mask.count_ones() as usize + self.extra_doorbells.len()
     }
 
     /// Looks up an active allocation by handle.
     pub fn allocation(&self, id: GpuAllocId) -> Option<GpuAllocation> {
-        self.allocations.get(&id).copied()
+        self.allocations.get(&id.0).copied()
     }
 
     /// Verifies that `token` matches this grant and that the grant has not been revoked.
@@ -1449,7 +1455,9 @@ impl GpuDeviceGrant {
             readable: true,
             writable,
         };
-        self.allocations.insert(id, alloc);
+        self.allocations.insert(id.0, alloc);
+        self.va_ranges
+            .push((gpu_va, gpu_va + size, id, alloc.readable));
         Ok(alloc)
     }
 
@@ -1460,8 +1468,14 @@ impl GpuDeviceGrant {
         }
         let alloc = self
             .allocations
-            .remove(&id)
+            .remove(&id.0)
             .ok_or(GpuSdkError::InvalidAllocation("unknown allocation handle"))?;
+        if let Ok(pos) = self
+            .va_ranges
+            .binary_search_by_key(&alloc.gpu_va, |&(va, _, _, _)| va)
+        {
+            self.va_ranges.remove(pos);
+        }
         match alloc.kind {
             GpuMemRegionKind::Vram => self.used_vram = self.used_vram.saturating_sub(alloc.size),
             GpuMemRegionKind::IommuDma => self.used_dma = self.used_dma.saturating_sub(alloc.size),
@@ -1476,7 +1490,11 @@ impl GpuDeviceGrant {
         }
         let id = GpuDoorbellId(self.next_doorbell_id);
         self.next_doorbell_id = self.next_doorbell_id.saturating_add(1);
-        self.doorbells.insert(id);
+        if (1..=64).contains(&id.0) {
+            self.doorbell_mask |= 1u64 << (id.0 - 1);
+        } else {
+            self.extra_doorbells.push(id);
+        }
         Ok(id)
     }
 
@@ -1485,19 +1503,37 @@ impl GpuDeviceGrant {
         if self.revoked {
             return Err(GpuSdkError::GrantRevoked);
         }
-        if !self.doorbells.remove(&id) {
-            return Err(GpuSdkError::InvalidDoorbell(id));
+        if (1..=64).contains(&id.0) {
+            let bit = 1u64 << (id.0 - 1);
+            if (self.doorbell_mask & bit) == 0 {
+                return Err(GpuSdkError::InvalidDoorbell(id));
+            }
+            self.doorbell_mask &= !bit;
+            return Ok(());
         }
+        let Ok(pos) = self.extra_doorbells.binary_search(&id) else {
+            return Err(GpuSdkError::InvalidDoorbell(id));
+        };
+        self.extra_doorbells.remove(pos);
         Ok(())
     }
 
     /// Checks whether `id` is an active doorbell owned by this grant.
+    #[inline]
     pub fn has_doorbell(&self, id: GpuDoorbellId) -> bool {
-        !self.revoked && self.doorbells.contains(&id)
+        if self.revoked || id.0 == 0 {
+            return false;
+        }
+        if id.0 <= 64 {
+            (self.doorbell_mask & (1u64 << (id.0 - 1))) != 0
+        } else {
+            self.extra_doorbells.binary_search(&id).is_ok()
+        }
     }
 
     /// Validates that `[gpu_va .. gpu_va + len)` lies completely within an active readable
     /// allocation owned by this grant.
+    #[inline]
     pub fn validate_gpu_va_readable(
         &self,
         gpu_va: u64,
@@ -1509,11 +1545,16 @@ impl GpuDeviceGrant {
         let end = gpu_va
             .checked_add(len)
             .ok_or(GpuSdkError::UnmappedGpuVa { va: gpu_va, len })?;
-        for alloc in self.allocations.values() {
-            let alloc_end = alloc.gpu_va + alloc.size;
-            if gpu_va >= alloc.gpu_va && end <= alloc_end && alloc.readable {
-                return Ok(alloc.id);
-            }
+        let idx = self
+            .va_ranges
+            .partition_point(|&(va, _, _, _)| va <= gpu_va);
+        if let Some(&(alloc_va, alloc_end, id, readable)) =
+            idx.checked_sub(1).and_then(|i| self.va_ranges.get(i))
+            && gpu_va >= alloc_va
+            && end <= alloc_end
+            && readable
+        {
+            return Ok(id);
         }
         Err(GpuSdkError::UnmappedGpuVa { va: gpu_va, len })
     }
@@ -1524,10 +1565,12 @@ impl GpuDeviceGrant {
             reclaimed_vram_bytes: self.used_vram,
             unmapped_dma_bytes: self.used_dma,
             freed_allocations: self.allocations.len(),
-            revoked_doorbells: self.doorbells.len(),
+            revoked_doorbells: self.active_doorbell_count(),
         };
         self.allocations.clear();
-        self.doorbells.clear();
+        self.va_ranges.clear();
+        self.doorbell_mask = 0;
+        self.extra_doorbells.clear();
         self.used_vram = 0;
         self.used_dma = 0;
         self.revoked = true;
@@ -1576,12 +1619,13 @@ pub struct GpuCommandRing {
 impl GpuCommandRing {
     /// Creates a command ring with bounded depth and inflight submission cap.
     pub fn new(ring_capacity: usize, max_inflight: usize) -> Self {
+        let cap = max_inflight.min(ring_capacity);
         Self {
             ring_capacity,
-            max_inflight: max_inflight.min(ring_capacity),
+            max_inflight: cap,
             next_fence: 1,
             completed_fence: 0,
-            inflight: VecDeque::new(),
+            inflight: VecDeque::with_capacity(cap),
         }
     }
 
@@ -1590,6 +1634,10 @@ impl GpuCommandRing {
         self.ring_capacity = ring_capacity;
         self.max_inflight = max_inflight.min(ring_capacity);
         self.inflight.clear();
+        if self.inflight.capacity() < self.max_inflight {
+            self.inflight
+                .reserve(self.max_inflight - self.inflight.capacity());
+        }
     }
 
     /// Number of currently inflight uncompleted fences.
@@ -1691,28 +1739,58 @@ pub struct GpuFirmwareRpcResponse {
 #[derive(Clone, Debug)]
 pub struct GpuFirmwareMailbox {
     caps: FirmwareCapFlags,
-    allowed_opcodes: BTreeSet<u16>,
+    allowed_low_mask: u64,
+    allowed_extra: Vec<u16>,
     timeout_ms: u64,
     next_seq: u64,
-    pending: BTreeMap<GpuRpcSeq, GpuFirmwareRpcRequest>,
+    pending: VecDeque<(GpuRpcSeq, u64)>,
 }
 
 impl GpuFirmwareMailbox {
+    fn compile_opcodes(ops: &[u16]) -> (u64, Vec<u16>) {
+        let mut mask = 0u64;
+        let mut extra = Vec::new();
+        for &op in ops {
+            if op < 64 {
+                mask |= 1u64 << op;
+            } else {
+                extra.push(op);
+            }
+        }
+        extra.sort_unstable();
+        extra.dedup();
+        (mask, extra)
+    }
+
+    #[inline]
+    fn is_opcode_allowed(&self, opcode: u16) -> bool {
+        if opcode < 64 {
+            (self.allowed_low_mask & (1u64 << opcode)) != 0
+        } else {
+            self.allowed_extra.binary_search(&opcode).is_ok()
+        }
+    }
+
     /// Constructs a mailbox configured from a validated [`GpuDriverManifest`].
     pub fn from_manifest(manifest: &GpuDriverManifest, timeout_ms: u64) -> Self {
+        let (allowed_low_mask, allowed_extra) =
+            Self::compile_opcodes(&manifest.allowed_rpc_opcodes);
         Self {
             caps: manifest.firmware_caps,
-            allowed_opcodes: manifest.allowed_rpc_opcodes.iter().copied().collect(),
+            allowed_low_mask,
+            allowed_extra,
             timeout_ms: timeout_ms.max(1),
             next_seq: 1,
-            pending: BTreeMap::new(),
+            pending: VecDeque::with_capacity(8),
         }
     }
 
     /// Reconfigures allowed opcodes and capabilities on rebind while preserving monotonic seq IDs.
     pub fn reconfigure(&mut self, manifest: &GpuDriverManifest) {
         self.caps = manifest.firmware_caps;
-        self.allowed_opcodes = manifest.allowed_rpc_opcodes.iter().copied().collect();
+        let (mask, extra) = Self::compile_opcodes(&manifest.allowed_rpc_opcodes);
+        self.allowed_low_mask = mask;
+        self.allowed_extra = extra;
         self.pending.clear();
     }
 
@@ -1728,10 +1806,7 @@ impl GpuFirmwareMailbox {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<GpuFirmwareRpcRequest, GpuSdkError> {
-        if opcode == 0
-            || opcode >= RPC_OP_PRIVILEGED_BASE
-            || !self.allowed_opcodes.contains(&opcode)
-        {
+        if opcode == 0 || opcode >= RPC_OP_PRIVILEGED_BASE || !self.is_opcode_allowed(opcode) {
             return Err(GpuSdkError::RpcOpcodeDenied(opcode));
         }
         let Some(req_cap) = FirmwareCapFlags::required_for_opcode(opcode) else {
@@ -1745,14 +1820,25 @@ impl GpuFirmwareMailbox {
         }
         let seq = GpuRpcSeq(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);
-        let req = GpuFirmwareRpcRequest {
+        self.pending.push_back((seq, now_ms));
+        Ok(GpuFirmwareRpcRequest {
             seq,
             opcode,
             payload: payload.to_vec(),
             submitted_ms: now_ms,
-        };
-        self.pending.insert(seq, req.clone());
-        Ok(req)
+        })
+    }
+
+    fn remove_pending(&mut self, seq: GpuRpcSeq) -> bool {
+        if self.pending.front().is_some_and(|&(s, _)| s == seq) {
+            self.pending.pop_front();
+            return true;
+        }
+        if let Some(pos) = self.pending.iter().position(|&(s, _)| s == seq) {
+            self.pending.remove(pos);
+            return true;
+        }
+        false
     }
 
     /// Correlates and validates a firmware reply against pending requests.
@@ -1763,9 +1849,9 @@ impl GpuFirmwareMailbox {
     ) -> Result<GpuFirmwareRpcResponse, GpuSdkError> {
         if reply.seq != expected_seq
             || reply.payload.len() > MAX_FIRMWARE_RPC_PAYLOAD
-            || self.pending.remove(&expected_seq).is_none()
+            || !self.remove_pending(expected_seq)
         {
-            self.pending.remove(&expected_seq);
+            self.remove_pending(expected_seq);
             return Err(GpuSdkError::MalformedFirmwareReply(expected_seq));
         }
         Ok(reply)
@@ -1773,9 +1859,9 @@ impl GpuFirmwareMailbox {
 
     /// Evaluates the RPC watchdog at `now_ms`, returning the first timed-out sequence ID if any.
     pub fn check_timeouts(&self, now_ms: u64) -> Option<GpuRpcSeq> {
-        for req in self.pending.values() {
-            if now_ms.saturating_sub(req.submitted_ms) > self.timeout_ms {
-                return Some(req.seq);
+        for &(seq, submitted_ms) in &self.pending {
+            if now_ms.saturating_sub(submitted_ms) > self.timeout_ms {
+                return Some(seq);
             }
         }
         None
@@ -1803,9 +1889,10 @@ pub struct SimulatedGpuDevice {
     pub bar0_size: u64,
     /// Physical BAR1 aperture byte size.
     pub bar1_size: u64,
-    bar0_regs: BTreeMap<u64, u32>,
-    bar1_words: BTreeMap<u64, u32>,
-    dma_backing: BTreeMap<GpuAllocId, Vec<u8>>,
+    bar0_regs: FlatHandleMap<u64, u32>,
+    bar1_words: FlatHandleMap<u64, u32>,
+    dma_backing: FlatHandleMap<u64, Vec<u8>>,
+    dma_pool: Vec<Vec<u8>>,
     timer_ticks: u32,
     flr_count: u64,
     iommu_tlb_flushes: u64,
@@ -1826,7 +1913,7 @@ impl SimulatedGpuDevice {
         bar0_size: u64,
         bar1_size: u64,
     ) -> Self {
-        let mut bar0_regs = BTreeMap::new();
+        let mut bar0_regs = FlatHandleMap::new();
         bar0_regs.insert(BAR0_PMC_BOOT_0, sm_arch.boot0_id());
         Self {
             pci_vendor_id,
@@ -1835,8 +1922,9 @@ impl SimulatedGpuDevice {
             bar0_size,
             bar1_size,
             bar0_regs,
-            bar1_words: BTreeMap::new(),
-            dma_backing: BTreeMap::new(),
+            bar1_words: FlatHandleMap::new(),
+            dma_backing: FlatHandleMap::new(),
+            dma_pool: Vec::new(),
             timer_ticks: 1_000,
             flr_count: 0,
             iommu_tlb_flushes: 0,
@@ -1864,6 +1952,26 @@ impl SimulatedGpuDevice {
         self.dma_backing.len()
     }
 
+    fn alloc_dma_backing(&mut self, id: GpuAllocId, backing_len: usize) {
+        let buf = if let Some(pos) = self.dma_pool.iter().position(|b| b.len() == backing_len) {
+            let mut b = self.dma_pool.swap_remove(pos);
+            b.fill(0);
+            b
+        } else {
+            vec![0u8; backing_len]
+        };
+        self.dma_backing.insert(id.0, buf);
+    }
+
+    fn free_dma_backing(&mut self, id: GpuAllocId) {
+        if let Some(mut buf) = self.dma_backing.remove(&id.0)
+            && self.dma_pool.len() < 16
+        {
+            buf.fill(0);
+            self.dma_pool.push(buf);
+        }
+    }
+
     fn execute_flr_reset(&mut self) {
         self.flr_count = self.flr_count.saturating_add(1);
         self.bar0_regs.clear();
@@ -1871,12 +1979,14 @@ impl SimulatedGpuDevice {
             .insert(BAR0_PMC_BOOT_0, self.sm_arch.boot0_id());
         self.bar1_words.clear();
         self.dma_backing.clear();
+        self.dma_pool.clear();
         self.injection = GpuFaultInjection::None;
     }
 
     fn record_iommu_tlb_flush(&mut self) {
         self.iommu_tlb_flushes = self.iommu_tlb_flushes.saturating_add(1);
         self.dma_backing.clear();
+        self.dma_pool.clear();
     }
 
     fn read_bar(
@@ -2465,9 +2575,7 @@ impl GpuDriverHarness {
             Ok(alloc) => {
                 self.telemetry.dma_allocs += 1;
                 let backing_len = (size as usize).min(64 * 1024);
-                self.device
-                    .dma_backing
-                    .insert(alloc.id, vec![0u8; backing_len]);
+                self.device.alloc_dma_backing(alloc.id, backing_len);
                 Ok(alloc)
             }
             Err(err) => {
@@ -2491,7 +2599,7 @@ impl GpuDriverHarness {
             GpuMemRegionKind::Vram => self.telemetry.vram_frees += 1,
             GpuMemRegionKind::IommuDma => {
                 self.telemetry.dma_frees += 1;
-                self.device.dma_backing.remove(&id);
+                self.device.free_dma_backing(id);
             }
         }
         Ok(())
@@ -2541,7 +2649,7 @@ impl GpuDriverHarness {
             self.enter_faulted(fault);
             return Err(GpuSdkError::DeviceFaulted(fault));
         }
-        if let Some(buf) = self.device.dma_backing.get_mut(&alloc_id)
+        if let Some(buf) = self.device.dma_backing.get_mut(&alloc_id.0)
             && (end as usize) <= buf.len()
         {
             buf[offset as usize..end as usize].copy_from_slice(data);
@@ -2550,17 +2658,18 @@ impl GpuDriverHarness {
         Ok(())
     }
 
-    /// Reads bounded bytes from an owned IOMMU DMA allocation.
-    pub fn dma_read(
+    /// Reads bounded bytes from an owned IOMMU DMA allocation directly into `out` with zero
+    /// heap allocations.
+    pub fn dma_read_into(
         &mut self,
         token: GpuCapabilityToken,
         alloc_id: GpuAllocId,
         offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, GpuSdkError> {
+        out: &mut [u8],
+    ) -> Result<(), GpuSdkError> {
         self.verify_active_token(token)?;
         self.require_active_state()?;
-        let len_u64 = len as u64;
+        let len_u64 = out.len() as u64;
         let alloc = match self.grant.as_ref().unwrap().allocation(alloc_id) {
             Some(a) if a.kind == GpuMemRegionKind::IommuDma && a.readable => a,
             _ => {
@@ -2595,12 +2704,26 @@ impl GpuDriverHarness {
             return Err(GpuSdkError::DeviceFaulted(fault));
         }
         self.telemetry.dma_reads += 1;
-        let mut out = vec![0u8; len];
-        if let Some(buf) = self.device.dma_backing.get(&alloc_id)
+        if let Some(buf) = self.device.dma_backing.get(&alloc_id.0)
             && (end as usize) <= buf.len()
         {
             out.copy_from_slice(&buf[offset as usize..end as usize]);
+        } else {
+            out.fill(0);
         }
+        Ok(())
+    }
+
+    /// Reads bounded bytes from an owned IOMMU DMA allocation.
+    pub fn dma_read(
+        &mut self,
+        token: GpuCapabilityToken,
+        alloc_id: GpuAllocId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, GpuSdkError> {
+        let mut out = vec![0u8; len];
+        self.dma_read_into(token, alloc_id, offset, &mut out)?;
         Ok(out)
     }
 
@@ -2979,7 +3102,7 @@ struct ManagedGpuDriver {
 #[derive(Clone, Debug, Default)]
 pub struct GpuDriverRegistry {
     next_driver_id: u64,
-    drivers: BTreeMap<GpuDriverId, ManagedGpuDriver>,
+    drivers: FlatHandleMap<u64, ManagedGpuDriver>,
 }
 
 impl GpuDriverRegistry {
@@ -2987,7 +3110,7 @@ impl GpuDriverRegistry {
     pub const fn new() -> Self {
         Self {
             next_driver_id: 1,
-            drivers: BTreeMap::new(),
+            drivers: FlatHandleMap::new(),
         }
     }
 
@@ -3006,7 +3129,7 @@ impl GpuDriverRegistry {
         let mut harness = GpuDriverHarness::new(id, device);
         let (token, doorbell) = harness.start(manifest, now_ms)?;
         self.drivers.insert(
-            id,
+            id.0,
             ManagedGpuDriver {
                 harness,
                 active_revision: rev,
@@ -3028,7 +3151,7 @@ impl GpuDriverRegistry {
         next_manifest.validate()?;
         let slot = self
             .drivers
-            .get_mut(&id)
+            .get_mut(&id.0)
             .ok_or(GpuSdkError::DriverSlotUnavailable("unknown driver id"))?;
         if next_manifest.rollback_revision <= slot.active_revision {
             return Err(GpuSdkError::RevisionRollbackRejected {
@@ -3058,7 +3181,7 @@ impl GpuDriverRegistry {
     ) -> Result<(GpuCapabilityToken, GpuDoorbellId, u32), GpuSdkError> {
         let slot = self
             .drivers
-            .get_mut(&id)
+            .get_mut(&id.0)
             .ok_or(GpuSdkError::DriverSlotUnavailable("unknown driver id"))?;
         let prev_manifest =
             slot.previous_manifest
@@ -3080,12 +3203,12 @@ impl GpuDriverRegistry {
 
     /// Immutable reference to one registered driver harness.
     pub fn driver(&self, id: GpuDriverId) -> Option<&GpuDriverHarness> {
-        self.drivers.get(&id).map(|m| &m.harness)
+        self.drivers.get(&id.0).map(|m| &m.harness)
     }
 
     /// Mutable reference to one registered driver harness.
     pub fn driver_mut(&mut self, id: GpuDriverId) -> Option<&mut GpuDriverHarness> {
-        self.drivers.get_mut(&id).map(|m| &mut m.harness)
+        self.drivers.get_mut(&id.0).map(|m| &mut m.harness)
     }
 
     /// Number of registered isolated GPU drivers.

@@ -2176,7 +2176,7 @@ impl VtxVirtioPciGpu {
         }
     }
 
-    fn exec_gpu_cmd<R>(
+    pub(crate) fn exec_gpu_cmd<R>(
         &mut self,
         cmd: &[u8],
         resp: &mut [u8; 416],
@@ -2491,7 +2491,7 @@ impl VtxVirtioPciGpu {
         }
     }
 
-    fn decode(r: &mut BinReader<'_>) -> Result<Self, VtxVirtioModernError> {
+    pub(crate) fn decode(r: &mut BinReader<'_>) -> Result<Self, VtxVirtioModernError> {
         let transport =
             VtxVirtioPciTransport::decode(r, VIRTIO_PCI_DEV_GPU, 16, [0x03, 0x80, 0x00])?;
         let mut dev = Self::new(transport.bar4_base);

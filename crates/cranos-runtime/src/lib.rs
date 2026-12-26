@@ -136,6 +136,7 @@ pub mod vtx_smp;
 pub mod vtx_smp_huge;
 pub mod vtx_snd_mp;
 pub mod vtx_uefi_ovmf;
+pub mod vtx_venus_v2_nested;
 pub mod vtx_virtio;
 pub mod vtx_virtio_dual_os;
 pub mod vtx_zygote;

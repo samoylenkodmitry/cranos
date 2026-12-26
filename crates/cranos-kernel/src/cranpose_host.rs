@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::fmt::Write as _;
 use std::rc::Rc;
 
 use cranpose::window_host::{HostWindow, WindowHost};
@@ -31,6 +32,7 @@ use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
+use cranos_runtime::ui_frame_hotpath::clip_control_rect;
 use cranos_shell::edge;
 
 use crate::fb;
@@ -133,42 +135,46 @@ fn collect_controls(
         return;
     }
     let b = node.bounds;
-    let visible = (
+    let visible_box = (
         b.x.max(clip.0),
         b.y.max(clip.1),
         (b.x + b.width).min(clip.2),
         (b.y + b.height).min(clip.3),
     );
     let details = node.details();
-    let clickable = node.clickable;
-    let label = node.accessibility_label().map(|l| l.into_owned()).unwrap_or_default();
-    let tag = details.test_tag.clone().unwrap_or_default();
-    let named = clickable || !label.is_empty() || !tag.is_empty();
-    if named && visible.2 > visible.0 && visible.3 > visible.1 {
-        out.push((
-            node.node_id,
-            ScreenControl {
-                window: window.title.clone(),
-                window_id: window.id,
-                owner: window.owner.clone(),
-                label,
-                tag,
-                x: visible.0,
-                y: visible.1,
-                w: visible.2 - visible.0,
-                h: visible.3 - visible.1,
-                clickable,
-                enabled: node.enabled,
-                selected: node.selected,
-                toggled: node.toggled.map(|t| t == cranpose_ui::ToggleableState::On),
-                focused: node.focused,
-                reachable: false,
-            },
-        ));
+    if let Some(visible) = clip_control_rect(b.x, b.y, b.width, b.height, clip) {
+        let clickable = node.clickable;
+        let label_cow = node.accessibility_label();
+        let has_label = label_cow.as_deref().is_some_and(|l| !l.is_empty());
+        let has_tag = details.test_tag.as_deref().is_some_and(|t| !t.is_empty());
+        if clickable || has_label || has_tag {
+            let label = label_cow.map(|l| l.into_owned()).unwrap_or_default();
+            let tag = details.test_tag.clone().unwrap_or_default();
+            out.push((
+                node.node_id,
+                ScreenControl {
+                    window: window.title.clone(),
+                    window_id: window.id,
+                    owner: window.owner.clone(),
+                    label,
+                    tag,
+                    x: visible.0,
+                    y: visible.1,
+                    w: visible.2 - visible.0,
+                    h: visible.3 - visible.1,
+                    clickable,
+                    enabled: node.enabled,
+                    selected: node.selected,
+                    toggled: node.toggled.map(|t| t == cranpose_ui::ToggleableState::On),
+                    focused: node.focused,
+                    reachable: false,
+                },
+            ));
+        }
     }
     // A scroll container hides the rows outside its own box.
     let scrolls = details.vertical_scroll.is_some() || details.horizontal_scroll.is_some();
-    let child_clip = if scrolls { visible } else { clip };
+    let child_clip = if scrolls { visible_box } else { clip };
     for child in &node.children {
         collect_controls(child, window, child_clip, out);
     }
@@ -1214,7 +1220,11 @@ impl WindowRouter {
                 let win = &mut self.windows[idx];
                 win.window = req.clone();
                 win.revision = req.revision();
-                win.title = String::from(req.title());
+                let req_title = req.title();
+                if win.title != req_title {
+                    win.title.clear();
+                    win.title.push_str(req_title);
+                }
                 win.decorations = req.decorations();
                 win.transparent = req.transparent();
                 win.shadow = req.shadow();
@@ -1414,7 +1424,8 @@ impl WindowRouter {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{:?}@({:.0},{:.0},{:.0}x{:.0},d={},v={})",
                 w.title,
                 w.outer_x,
@@ -1423,7 +1434,7 @@ impl WindowRouter {
                 w.content_h,
                 w.decorations as u8,
                 w.visible as u8
-            ));
+            );
         }
         out.push(']');
         out
@@ -1753,10 +1764,14 @@ impl CranposeHost {
             let (ow_f, oh_f) = win.outer_size();
             let ow = libm::roundf(ow_f * scale) as i32;
             let oh = libm::roundf(oh_f * scale) as i32;
+            let cached_surface = self
+                .window_surfaces
+                .iter()
+                .find(|(id, _)| *id == win.id)
+                .map(|(_, cached)| cached);
             if win.shadow {
                 let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-                let cached = self.window_surfaces.iter().find(|(id, _)| *id == win.id);
-                let seen = cached.filter(|_| !win.decorations).map(|(_, cached)| cached.seen);
+                let seen = cached_surface.filter(|_| !win.decorations).map(|cached| cached.seen);
                 let (left, top, right, bottom) = seen.unwrap_or((0, 0, ow, oh));
                 let body = (ox + left, oy + top, ox + right, oy + bottom);
                 self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
@@ -1803,8 +1818,7 @@ impl CranposeHost {
             let (cx, cy) = win.content_origin();
             let cx_px = libm::roundf(cx * scale) as i32;
             let cy_px = libm::roundf(cy * scale) as i32;
-            let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
-            else {
+            let Some(cached) = cached_surface else {
                 continue;
             };
             let Some(crect) = clip_rect(
@@ -2040,6 +2054,7 @@ impl CranposeHost {
         });
 
         let mut out = Vec::new();
+        let mut found = Vec::new();
         self.shell.set_semantics_enabled(true);
         for window in windows {
             let shell = &mut self.shell;
@@ -2048,7 +2063,7 @@ impl CranposeHost {
                 let Some(mut surface) = shell.surface(window.root) else {
                     return;
                 };
-                let mut found = Vec::new();
+                found.clear();
                 surface.with_semantics_tree(|tree| {
                     if let Some(tree) = tree {
                         let (w, h) = window.size;
@@ -2056,7 +2071,7 @@ impl CranposeHost {
                     }
                 });
                 let origin = window.origin;
-                for (node, mut c) in found {
+                for (node, mut c) in found.drain(..) {
                     let (cx, cy) = (c.x + c.w * 0.5, c.y + c.h * 0.5);
                     let on_top = router.hit_test(origin.0 + cx, origin.1 + cy) == window.root;
                     let hits = surface.scene().hit_test(cx, cy);
@@ -2121,8 +2136,7 @@ impl CranposeHost {
         let active_root = self.router.active_root;
         let mut focused_host_id = None;
         self.gpu_shadows.sync(&self.router.windows, &self.window_surfaces, scale);
-        let mut layers: Vec<crate::gpu_compositor::DesktopLayerInput<'_>> =
-            Vec::with_capacity(self.router.windows.len() * 5);
+        let mut layers = LayerBuf::with_capacity(self.router.windows.len() * 5);
         for win in &self.router.windows {
             let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
             else {
@@ -2163,7 +2177,7 @@ impl CranposeHost {
             self.height_px,
             &self.primary.rgba,
             self.primary.content_rev,
-            &layers,
+            layers.as_slice(),
             focused_host_id,
             force_full,
             pace_vsync,
@@ -2421,7 +2435,7 @@ impl GpuShadows {
         win: &ManagedWindow,
         scale: f32,
         opacity: u8,
-        layers: &mut Vec<crate::gpu_compositor::DesktopLayerInput<'a>>,
+        layers: &mut LayerBuf<'a>,
     ) {
         let Some(item) = self.items.iter().find(|item| item.window == win.id) else {
             return;
@@ -2451,6 +2465,71 @@ impl GpuShadows {
 
 /// Bit of a layer ID that no window has.
 const SHADOW_LAYER: u64 = 1 << 62;
+
+const INLINE_GPU_LAYERS: usize = 64;
+
+enum LayerBuf<'a> {
+    Inline {
+        buf: [crate::gpu_compositor::DesktopLayerInput<'a>; INLINE_GPU_LAYERS],
+        len: usize,
+    },
+    Spill(Vec<crate::gpu_compositor::DesktopLayerInput<'a>>),
+}
+
+impl<'a> LayerBuf<'a> {
+    fn empty_layer() -> crate::gpu_compositor::DesktopLayerInput<'a> {
+        crate::gpu_compositor::DesktopLayerInput {
+            host_id: cranos_runtime::focus_contract::HostWindowId(0),
+            node_id: 0,
+            dst_x: 0,
+            dst_y: 0,
+            width: 0,
+            height: 0,
+            content_rev: 0,
+            visible: false,
+            translucent: false,
+            opacity: 0,
+            backdrop_blur_radius: 0,
+            rgba: &[],
+        }
+    }
+
+    fn with_capacity(needed: usize) -> Self {
+        if needed <= INLINE_GPU_LAYERS {
+            Self::Inline {
+                buf: core::array::from_fn(|_| Self::empty_layer()),
+                len: 0,
+            }
+        } else {
+            Self::Spill(Vec::with_capacity(needed))
+        }
+    }
+
+    fn push(&mut self, layer: crate::gpu_compositor::DesktopLayerInput<'a>) {
+        match self {
+            Self::Inline { buf, len } if *len < INLINE_GPU_LAYERS => {
+                buf[*len] = layer;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + 8);
+                for slot in buf.iter_mut().take(*len) {
+                    vec.push(core::mem::replace(slot, Self::empty_layer()));
+                }
+                vec.push(layer);
+                *self = Self::Spill(vec);
+            }
+            Self::Spill(vec) => vec.push(layer),
+        }
+    }
+
+    fn as_slice(&self) -> &[crate::gpu_compositor::DesktopLayerInput<'a>] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Spill(vec) => vec.as_slice(),
+        }
+    }
+}
 
 /// Paints window shadows. It keeps the two density rows between frames.
 #[derive(Default)]

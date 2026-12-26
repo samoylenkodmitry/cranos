@@ -149,6 +149,8 @@ def main() -> None:
     args.add_argument("--efi", required=True, type=Path)
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a built uefi_network_probe.efi")
+    args.add_argument("--card", default="e1000", choices=("e1000", "e1000e"),
+                      help="the network card of the emulator. Only the e1000e has an interrupt for CranOS")
     args = args.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-packet-") as folder:
         tmp = Path(folder)
@@ -164,7 +166,7 @@ def main() -> None:
         wire = Wire(tmp)
         probe(tmp, esp, model_disk=data, exercise=lambda port: exercise(port, wire), cpus=8, memory_mib=6144,
               # The closed network of QEMU names no DNS server, and CranOS passes a question on only to a known one.
-              allow_web=True, extra_devices=wire.devices())
+              allow_web=True, extra_devices=wire.devices(), card=args.card)
     print("PASS packets of a sleeping UEFI guest")
 
 

@@ -2538,6 +2538,13 @@ impl NetStack {
             if let Some(c) = crate::nvgpu::sensor_c() {
                 let _ = write!(body, ",\"gpu_sensor_c\":{c:.1}");
             }
+            let (share, rests) = &crate::power::MODEL_PACE;
+            let _ = write!(
+                body,
+                ",\"model_share_percent\":{},\"model_rests_ms\":{}",
+                share.load(core::sync::atomic::Ordering::Relaxed),
+                rests.load(core::sync::atomic::Ordering::Relaxed),
+            );
             let _ = write!(
                 body,
                 ",\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":",

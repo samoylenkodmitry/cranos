@@ -387,6 +387,9 @@ pub fn init(pml4_phys: u64, all_pci: &[Device], boot_partition: [u8; 16]) {
         // Each user of a disk keeps its place in memory. A late disk must not move the lists.
         NVME_CTRLS = Vec::with_capacity(pending.len());
         NVME_DISKS = Vec::with_capacity(pending.len() * MOST_NAMESPACES);
+        if pending.len() > 1 && boot_partition == [0; 16] {
+            kprintln!("[nvme] the loader named no boot partition, so the start waits for all {} disks", pending.len());
+        }
         STARTING = Starting { controllers: pending, added: 0, pci_devices: all_pci.len() };
     }
     let mut looked = 0;

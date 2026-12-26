@@ -39,7 +39,7 @@ const NV_PMC_ENABLE: u32 = 0x0000_0200;
 const NV_PBUS_SW_SCRATCH_BASE: u32 = 0x0000_1400;
 const NV_PBUS_BAR0_WINDOW: u32 = 0x0000_1700;
 const NV_PBUS_BAR1_BLOCK: u32 = 0x0000_1704;
-const NV_THERM_TEMP: u32 = 0x0002_0400;
+const NV_THERM_SENSOR: u32 = 0x0002_0460;
 const NV_XVE_PCI_MIRROR_BASE: u32 = 0x0008_8000;
 const NV_XVE_PCI_MIRROR_SIZE: u32 = 0x0000_1000;
 const NV_XVE_ROM_CTRL: u32 = 0x0008_8050;
@@ -493,10 +493,9 @@ fn vga_workspace_addr(bar0: u64, fb_size: u64) -> u64 {
     }
 }
 
-fn read_gpu_temp_c(bar0: u64) -> i32 {
-    let raw = rd32(bar0, NV_THERM_TEMP);
-    // NV_THERM_TEMP_FIXED_POINT is signed s9.8 in bits [13:0] (or bits [8:0] integer C).
-    ((raw >> 8) & 0x1FF) as i32
+/// The sensor inside the card. The controller of a laptop reports the temperature of the card later than this one.
+pub(crate) fn sensor_c() -> Option<f32> {
+    gpu_bar0().and_then(|bar0| cranos_runtime::power_policy::card_sensor_c(rd32(bar0, NV_THERM_SENSOR)))
 }
 
 /// Reads an arbitrary slice from VRAM through the 1 MiB BAR0 PRAMIN window (`0x700000`).
@@ -1955,7 +1954,7 @@ pub(crate) fn gpu_temp_c() -> i32 {
     if let Some(gt) = crate::power::snapshot().gpu_temp_c {
         return gt as i32;
     }
-    gpu_bar0().map(read_gpu_temp_c).unwrap_or(0)
+    sensor_c().map_or(0, |c| c as i32)
 }
 
 fn rpc_rm_alloc_inner(

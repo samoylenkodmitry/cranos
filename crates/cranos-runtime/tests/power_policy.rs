@@ -427,3 +427,14 @@ fn incomplete_auto_fan_restore_retries_until_all_channels_succeed() {
     assert!(clevo_restore_auto_fans_with(&manual_mask, &mut done_restore));
     assert!(done_restore.writes.is_empty());
 }
+
+#[test]
+fn the_sensor_of_the_card_needs_its_valid_bit() {
+    use cranos_runtime::power_policy::card_sensor_c;
+
+    assert_eq!(card_sensor_c(0x2000_0000 | 61 << 8), Some(61.0));
+    assert_eq!(card_sensor_c(0x6000_0000 | 87 << 8 | 0x80), Some(87.5));
+    for raw in [61 << 8, 0x2000_0000, 0xFFFF_FFFF, 0] {
+        assert_eq!(card_sensor_c(raw), None, "{raw:#x}");
+    }
+}

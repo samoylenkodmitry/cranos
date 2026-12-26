@@ -169,6 +169,7 @@ impl BootUpdate {
     pub fn can_promote(&self, health: Option<&Self>, raw: &[u8], image: Image) -> bool {
         health == Some(self)
             && self.trial_boot == 1
+            && self.generation > 0
             && self.active_kernel_sha256 == image.hash
             && self.trial_metadata_sha256 == sha256(raw)
             && Candidate::decode(raw).is_some_and(|m| !m.promoted && m.image == image)
@@ -271,6 +272,9 @@ impl Candidate {
         }
         let width = if self.mirrored { 3 } else { 1 };
         let count = raw.get_mut(self.digit..self.digit + width)?;
+        if self.mirrored && (count[1] != b'/' || count[2] != b'0' + self.tries) {
+            return None;
+        }
         count[0] -= 1;
         if self.mirrored {
             count[2] = count[0];

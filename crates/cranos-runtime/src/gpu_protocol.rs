@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Hardware-independent wire protocol codec, host-visible PFN-run validator, and per-queue
 //! `(grant, ctx_id, ring_idx, fence_id) -> (resource_id, mapping_generation)` submission ledger
 //! connecting CranOS's `virtio-gpu` Venus broker (`gpu_service.rs`, `npt_plan.rs`) to
@@ -217,8 +218,9 @@ impl FrameHeader {
         self
     }
 
-    pub fn encode(self) -> [u8; HEADER_BYTES] {
-        let mut out = [0u8; HEADER_BYTES];
+    /// Writes this 32-byte wire header directly into `out`.
+    #[inline]
+    pub fn write_to_slice(self, out: &mut [u8; HEADER_BYTES]) {
         out[0..4].copy_from_slice(&WIRE_MAGIC.to_le_bytes());
         out[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
         out[6..8].copy_from_slice(&(self.opcode as u16).to_le_bytes());
@@ -227,6 +229,12 @@ impl FrameHeader {
         out[16..20].copy_from_slice(&self.client_generation.to_le_bytes());
         out[20..24].copy_from_slice(&0u32.to_le_bytes());
         out[24..32].copy_from_slice(&self.seq.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn encode(self) -> [u8; HEADER_BYTES] {
+        let mut out = [0u8; HEADER_BYTES];
+        self.write_to_slice(&mut out);
         out
     }
 
@@ -236,36 +244,34 @@ impl FrameHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < HEADER_BYTES {
-            return Err(format!(
-                "truncated frame header ({} < {HEADER_BYTES})",
-                bytes.len()
-            ));
-        }
-        let magic = read_u32(bytes, 0);
+        let hdr: &[u8; HEADER_BYTES] = bytes
+            .get(..HEADER_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| format!("truncated frame header ({} < {HEADER_BYTES})", bytes.len()))?;
+        let magic = read_u32(hdr, 0);
         if magic != WIRE_MAGIC {
             return Err(format!("invalid GPU wire magic {magic:#010x}"));
         }
-        let version = read_u16(bytes, 4);
+        let version = read_u16(hdr, 4);
         if version != WIRE_VERSION {
             return Err(format!("unsupported GPU wire version {version}"));
         }
-        let raw_op = read_u16(bytes, 6);
+        let raw_op = read_u16(hdr, 6);
         let opcode = Opcode::from_u16(raw_op)
             .ok_or_else(|| format!("unknown GPU wire opcode {raw_op}"))?;
-        let status_or_flags = read_u32(bytes, 8);
-        let payload_len = read_u32(bytes, 12);
+        let status_or_flags = read_u32(hdr, 8);
+        let payload_len = read_u32(hdr, 12);
         if (payload_len as usize) > MAX_PAYLOAD {
             return Err(format!(
                 "GPU wire payload {payload_len} exceeds limit {MAX_PAYLOAD}"
             ));
         }
-        let client_generation = read_u32(bytes, 16);
-        let reserved = read_u32(bytes, 20);
+        let client_generation = read_u32(hdr, 16);
+        let reserved = read_u32(hdr, 20);
         if reserved != 0 {
             return Err(format!("non-zero GPU wire header reserved field {reserved:#x}"));
         }
-        let seq = read_u64(bytes, 24);
+        let seq = read_u64(hdr, 24);
         Ok(Self {
             opcode,
             status_or_flags,
@@ -1288,15 +1294,23 @@ impl Frame {
             .map(InlineWireFrame::into_frame)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
+    /// Encodes this frame into `dst`, reusing `dst`'s existing vector allocation.
+    pub fn encode_into_vec(&self, dst: &mut Vec<u8>) -> Result<(), String> {
         if self.payload.len() != self.header.payload_len as usize
             || self.payload.len() > MAX_PAYLOAD
         {
             return Err(String::from("frame header payload_len mismatch"));
         }
-        let mut out = Vec::with_capacity(HEADER_BYTES + self.payload.len());
-        out.extend_from_slice(&self.header.encode());
-        out.extend_from_slice(&self.payload);
+        dst.clear();
+        dst.reserve(HEADER_BYTES + self.payload.len());
+        dst.extend_from_slice(&self.header.encode());
+        dst.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.encode_into_vec(&mut out)?;
         Ok(out)
     }
 
@@ -1396,6 +1410,16 @@ impl FrameDecoder {
             self.reset();
         }
         res.map(Some)
+    }
+
+    /// Decodes the next complete frame into reusable `payload_out` without allocating in steady
+    /// state, returning `Ok(None)` when more bytes are needed.
+    pub fn next_frame_into(&mut self, payload_out: &mut Vec<u8>) -> Result<Option<FrameHeader>, String> {
+        payload_out.clear();
+        self.try_next_frame(|f| {
+            payload_out.extend_from_slice(f.payload);
+            Ok(f.header)
+        })
     }
 
     /// Decodes the next complete frame if buffered, returning `Ok(None)` when more bytes are needed.
@@ -1768,16 +1792,17 @@ pub struct PfnRun {
     pub page_count: u64,
 }
 
-/// Decoded `OP_MAP_BLOB` response payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapBlobResp {
+/// Zero-allocation borrowed view of `OP_MAP_BLOB` response payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapBlobRespRef<'a> {
     pub mapped_size: u64,
     pub cache_mode: BlobCacheMode,
-    pub pfn_runs: Vec<PfnRun>,
+    pub run_chunks: &'a [[u8; 16]],
 }
 
-impl MapBlobResp {
-    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+impl<'a> MapBlobRespRef<'a> {
+    /// Decodes `payload` without allocating `Vec<PfnRun>`.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 16 {
             return Err(format!("MAP_BLOB response too short ({})", payload.len()));
         }
@@ -1809,30 +1834,65 @@ impl MapBlobResp {
             3 => BlobCacheMode::WriteCombining,
             other => return Err(format!("invalid virgl map_info cache mode {other}")),
         };
-        let mut pfn_runs = Vec::with_capacity(count);
-        for chunk in payload[16..].as_chunks::<16>().0 {
+        let run_chunks = payload[16..].as_chunks::<16>().0;
+        Ok(Self {
+            mapped_size,
+            cache_mode,
+            run_chunks,
+        })
+    }
+
+    #[inline]
+    pub const fn run_count(self) -> usize {
+        self.run_chunks.len()
+    }
+
+    #[inline]
+    pub fn run(self, idx: usize) -> Option<PfnRun> {
+        let chunk = self.run_chunks.get(idx)?;
+        Some(PfnRun {
+            guest_pfn: read_u64(chunk, 0),
+            page_count: read_u64(chunk, 8),
+        })
+    }
+}
+
+/// Decoded `OP_MAP_BLOB` response payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapBlobResp {
+    pub mapped_size: u64,
+    pub cache_mode: BlobCacheMode,
+    pub pfn_runs: Vec<PfnRun>,
+}
+
+impl MapBlobResp {
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        let borrowed = MapBlobRespRef::decode(payload)?;
+        let mut pfn_runs = Vec::with_capacity(borrowed.run_chunks.len());
+        for chunk in borrowed.run_chunks {
             pfn_runs.push(PfnRun {
                 guest_pfn: read_u64(chunk, 0),
                 page_count: read_u64(chunk, 8),
             });
         }
         Ok(Self {
-            mapped_size,
-            cache_mode,
+            mapped_size: borrowed.mapped_size,
+            cache_mode: borrowed.cache_mode,
             pfn_runs,
         })
     }
 }
 
-/// Decoded `OP_ALLOC_HOST_SLOT` response payload (`u64 slot_generation` + WB `MapBlobResp`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllocHostSlotResp {
+/// Zero-allocation borrowed view of `OP_ALLOC_HOST_SLOT` response payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocHostSlotRespRef<'a> {
     pub slot_generation: u64,
-    pub map: MapBlobResp,
+    pub map: MapBlobRespRef<'a>,
 }
 
-impl AllocHostSlotResp {
-    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+impl<'a> AllocHostSlotRespRef<'a> {
+    /// Decodes `payload` without allocating intermediate `Vec<PfnRun>`.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, String> {
         if payload.len() < 24 {
             return Err(format!(
                 "ALLOC_HOST_SLOT response too short ({} < 24)",
@@ -1849,7 +1909,7 @@ impl AllocHostSlotResp {
                 "ALLOC_HOST_SLOT requires exact WB map_info=1, got {raw_map_info:#x}"
             ));
         }
-        let map = MapBlobResp::decode(&payload[8..])?;
+        let map = MapBlobRespRef::decode(&payload[8..])?;
         if map.cache_mode != BlobCacheMode::Cached {
             return Err(String::from("ALLOC_HOST_SLOT cache_mode must be WriteBack"));
         }
@@ -1862,6 +1922,34 @@ impl AllocHostSlotResp {
         Ok(Self {
             slot_generation,
             map,
+        })
+    }
+}
+
+/// Decoded `OP_ALLOC_HOST_SLOT` response payload (`u64 slot_generation` + WB `MapBlobResp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocHostSlotResp {
+    pub slot_generation: u64,
+    pub map: MapBlobResp,
+}
+
+impl AllocHostSlotResp {
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        let borrowed = AllocHostSlotRespRef::decode(payload)?;
+        let mut pfn_runs = Vec::with_capacity(borrowed.map.run_chunks.len());
+        for chunk in borrowed.map.run_chunks {
+            pfn_runs.push(PfnRun {
+                guest_pfn: read_u64(chunk, 0),
+                page_count: read_u64(chunk, 8),
+            });
+        }
+        Ok(Self {
+            slot_generation: borrowed.slot_generation,
+            map: MapBlobResp {
+                mapped_size: borrowed.map.mapped_size,
+                cache_mode: borrowed.map.cache_mode,
+                pfn_runs,
+            },
         })
     }
 }
@@ -1967,19 +2055,16 @@ fn validate_backing_regions(regions: &ServiceBackingRegions) -> Result<(), Strin
     Ok(())
 }
 
-/// Translates untrusted GPU-service `MAP_BLOB` [`PfnRun`] entries into validated app-guest
-/// [`NptSpan`] entries confined strictly to `regions`.
-///
-/// Fails closed on empty runs, zero page counts, `u64` overflows, duplicate/overlapping host
-/// physical pages within the blob, total byte mismatch against `expected_size`, or any single page
-/// outside `service_ram` or `gpu_bar1`.
-pub fn validate_pfn_runs_to_spans(
+fn validate_pfn_iter_into(
     regions: &ServiceBackingRegions,
     app_guest_gpa: u64,
     expected_size: u64,
     cache_mode: BlobCacheMode,
-    runs: &[PfnRun],
-) -> Result<Vec<NptSpan>, String> {
+    runs: impl ExactSizeIterator<Item = PfnRun>,
+    spans: &mut Vec<NptSpan>,
+    scratch: &mut Vec<(u64, u64)>,
+) -> Result<(), String> {
+    let run_count = runs.len();
     validate_backing_regions(regions)?;
     if expected_size == 0
         || !app_guest_gpa.is_multiple_of(PAGE_4K)
@@ -1995,8 +2080,8 @@ pub fn validate_pfn_runs_to_spans(
             "app guest blob range wraps or exceeds 52-bit physical limit",
         ));
     }
-    if runs.is_empty() || runs.len() > MAX_PFN_RUNS {
-        return Err(format!("invalid PFN run count {}", runs.len()));
+    if run_count == 0 || run_count > MAX_PFN_RUNS {
+        return Err(format!("invalid PFN run count {run_count}"));
     }
 
     let memory_type = match cache_mode {
@@ -2005,10 +2090,14 @@ pub fn validate_pfn_runs_to_spans(
         BlobCacheMode::WriteCombining => NptMemoryType::WriteCombining,
     };
 
-    let mut spans: Vec<NptSpan> = Vec::with_capacity(runs.len());
-    let mut host_ranges: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    spans.clear();
+    if spans.capacity() < run_count {
+        spans.reserve(run_count - spans.len());
+    }
     let mut cur_app_gpa = app_guest_gpa;
     let mut total_bytes = 0u64;
+    let mut prev_host_end = 0u64;
+    let mut in_order_disjoint = true;
 
     for run in runs {
         if run.page_count == 0 {
@@ -2058,7 +2147,10 @@ pub fn validate_pfn_runs_to_spans(
             ));
         }
 
-        host_ranges.push((host_hpa, host_end));
+        if host_hpa < prev_host_end {
+            in_order_disjoint = false;
+        }
+        prev_host_end = host_end;
 
         total_bytes = total_bytes
             .checked_add(run_bytes)
@@ -2100,18 +2192,232 @@ pub fn validate_pfn_runs_to_spans(
         ));
     }
 
-    // Reject duplicate/overlapping host physical backing pages within one blob in O(n log n).
-    host_ranges.sort_unstable_by_key(|&(start, _)| start);
-    for pair in host_ranges.windows(2) {
-        let (s0, e0) = pair[0];
-        let (s1, e1) = pair[1];
-        if s1 < e0 {
-            return Err(format!(
-                "PFN run aliases host physical pages {s1:#x}..{e1:#x} with {s0:#x}..{e0:#x}"
-            ));
+    if !in_order_disjoint {
+        scratch.clear();
+        if scratch.capacity() < spans.len() {
+            scratch.reserve(spans.len() - scratch.len());
+        }
+        for s in spans.iter() {
+            scratch.push((s.host_hpa, s.host_hpa + s.byte_len()));
+        }
+        scratch.sort_unstable_by_key(|&(start, _)| start);
+        for pair in scratch.windows(2) {
+            let (s0, e0) = pair[0];
+            let (s1, e1) = pair[1];
+            if s1 < e0 {
+                return Err(format!(
+                    "PFN run aliases host physical pages {s1:#x}..{e1:#x} with {s0:#x}..{e0:#x}"
+                ));
+            }
         }
     }
+    Ok(())
+}
+
+/// Translates untrusted GPU-service `MAP_BLOB` [`PfnRun`] entries into `spans_out`, reusing both
+/// `spans_out` and `scratch` to avoid heap allocations in steady state.
+pub fn validate_pfn_runs_into(
+    regions: &ServiceBackingRegions,
+    app_guest_gpa: u64,
+    expected_size: u64,
+    cache_mode: BlobCacheMode,
+    runs: &[PfnRun],
+    spans_out: &mut Vec<NptSpan>,
+    scratch: &mut Vec<(u64, u64)>,
+) -> Result<(), String> {
+    validate_pfn_iter_into(
+        regions,
+        app_guest_gpa,
+        expected_size,
+        cache_mode,
+        runs.iter().copied(),
+        spans_out,
+        scratch,
+    )
+}
+
+/// Translates borrowed `MAP_BLOB` PFN chunks directly into `spans_out` without allocating an
+/// intermediate `Vec<PfnRun>`.
+pub fn validate_pfn_chunks_into(
+    regions: &ServiceBackingRegions,
+    app_guest_gpa: u64,
+    expected_size: u64,
+    resp: &MapBlobRespRef<'_>,
+    spans_out: &mut Vec<NptSpan>,
+    scratch: &mut Vec<(u64, u64)>,
+) -> Result<(), String> {
+    validate_pfn_iter_into(
+        regions,
+        app_guest_gpa,
+        expected_size,
+        resp.cache_mode,
+        resp.run_chunks.iter().map(|chunk| PfnRun {
+            guest_pfn: read_u64(chunk, 0),
+            page_count: read_u64(chunk, 8),
+        }),
+        spans_out,
+        scratch,
+    )
+}
+
+/// Translates untrusted GPU-service `MAP_BLOB` [`PfnRun`] entries into validated app-guest
+/// [`NptSpan`] entries confined strictly to `regions`.
+///
+/// Fails closed on empty runs, zero page counts, `u64` overflows, duplicate/overlapping host
+/// physical pages within the blob, total byte mismatch against `expected_size`, or any single page
+/// outside `service_ram` or `gpu_bar1`.
+pub fn validate_pfn_runs_to_spans(
+    regions: &ServiceBackingRegions,
+    app_guest_gpa: u64,
+    expected_size: u64,
+    cache_mode: BlobCacheMode,
+    runs: &[PfnRun],
+) -> Result<Vec<NptSpan>, String> {
+    let mut spans = Vec::new();
+    let mut scratch = Vec::new();
+    validate_pfn_runs_into(
+        regions,
+        app_guest_gpa,
+        expected_size,
+        cache_mode,
+        runs,
+        &mut spans,
+        &mut scratch,
+    )?;
     Ok(spans)
+}
+
+/// Validates borrowed `ALLOC_HOST_SLOT` PFN chunks against GPU-service RAM ONLY (`gpu_bar1 = None`)
+/// without allocating intermediate `Vec<PfnRun>` or `Vec<NptSpan>`.
+pub fn validate_host_slot_pfn_chunks(
+    regions: &ServiceBackingRegions,
+    expected_size: u64,
+    resp: &AllocHostSlotRespRef<'_>,
+) -> Result<Vec<Range<u64>>, String> {
+    if expected_size == 0
+        || expected_size > MAX_HOST_NVENC_SLOT_BYTES
+        || !expected_size.is_multiple_of(PAGE_4K)
+    {
+        return Err(format!(
+            "invalid host slot expected size {expected_size:#x}"
+        ));
+    }
+    if resp.slot_generation == 0 {
+        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+    }
+    if resp.map.cache_mode != BlobCacheMode::Cached {
+        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
+    }
+    if resp.map.mapped_size != expected_size {
+        return Err(format!(
+            "host NVENC slot mapped_size {:#x} != expected {expected_size:#x}",
+            resp.map.mapped_size
+        ));
+    }
+    let ram_only = ServiceBackingRegions {
+        service_ram_hpa: regions.service_ram_hpa,
+        service_ram_bytes: regions.service_ram_bytes,
+        gpu_bar1: None,
+    };
+    let mut ranges = Vec::with_capacity(resp.map.run_chunks.len());
+    validate_host_slot_iter_into(
+        &ram_only,
+        expected_size,
+        resp.map.run_chunks.len(),
+        resp.map.run_chunks.iter().map(|chunk| PfnRun {
+            guest_pfn: read_u64(chunk, 0),
+            page_count: read_u64(chunk, 8),
+        }),
+        &mut ranges,
+    )?;
+    Ok(ranges)
+}
+
+fn validate_host_slot_iter_into(
+    ram_only: &ServiceBackingRegions,
+    expected_size: u64,
+    run_count: usize,
+    runs: impl Iterator<Item = PfnRun>,
+    ranges_out: &mut Vec<Range<u64>>,
+) -> Result<(), String> {
+    validate_backing_regions(ram_only)?;
+    if run_count == 0 || run_count > MAX_PFN_RUNS {
+        return Err(format!("invalid PFN run count {run_count}"));
+    }
+    ranges_out.clear();
+    if ranges_out.capacity() < run_count {
+        ranges_out.reserve(run_count - ranges_out.len());
+    }
+    let mut total_bytes = 0u64;
+    let mut prev_host_end = 0u64;
+    let mut in_order_disjoint = true;
+    for run in runs {
+        if run.page_count == 0 {
+            return Err(String::from("PFN run with zero page_count rejected"));
+        }
+        let svc_gpa = run
+            .guest_pfn
+            .checked_mul(PAGE_4K)
+            .ok_or_else(|| String::from("PFN * 4096 overflows u64"))?;
+        let run_bytes = run
+            .page_count
+            .checked_mul(PAGE_4K)
+            .ok_or_else(|| String::from("PFN run page_count * 4096 overflows u64"))?;
+        let svc_end = svc_gpa
+            .checked_add(run_bytes)
+            .ok_or_else(|| String::from("GPU-service GPA run wraps u64"))?;
+        if svc_end > ram_only.service_ram_bytes {
+            return Err(format!(
+                "PFN run service GPA {svc_gpa:#x}..{svc_end:#x} lies outside GPU-service RAM and BAR1"
+            ));
+        }
+        let host_hpa = ram_only
+            .service_ram_hpa
+            .checked_add(svc_gpa)
+            .ok_or_else(|| String::from("service RAM HPA translation wraps u64"))?;
+        let host_end = host_hpa
+            .checked_add(run_bytes)
+            .ok_or_else(|| String::from("translated host HPA range wraps u64"))?;
+        if host_end > MAX_PHYS_ADDR {
+            return Err(format!(
+                "translated host HPA {host_hpa:#x} + {run_bytes:#x} exceeds 52-bit limit"
+            ));
+        }
+        if host_hpa < prev_host_end {
+            in_order_disjoint = false;
+        }
+        prev_host_end = host_end;
+        total_bytes = total_bytes
+            .checked_add(run_bytes)
+            .ok_or_else(|| String::from("total PFN run bytes overflow u64"))?;
+        if total_bytes > expected_size {
+            return Err(format!(
+                "PFN runs total {total_bytes:#x} exceeds expected blob size {expected_size:#x}"
+            ));
+        }
+        ranges_out.push(host_hpa..host_end);
+    }
+    if total_bytes != expected_size {
+        return Err(format!(
+            "PFN runs covered {total_bytes:#x} bytes != expected {expected_size:#x}"
+        ));
+    }
+    if !in_order_disjoint {
+        let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(ranges_out.len());
+        for r in ranges_out.iter() {
+            sorted.push((r.start, r.end));
+        }
+        sorted.sort_unstable_by_key(|&(start, _)| start);
+        for pair in sorted.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(format!(
+                    "PFN run aliases host physical pages {:#x}..{:#x} with {:#x}..{:#x}",
+                    pair[1].0, pair[1].1, pair[0].0, pair[0].1
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates untrusted `ALLOC_HOST_SLOT` PFN runs against GPU-service RAM ONLY (`gpu_bar1 = None`)
@@ -2147,20 +2453,14 @@ pub fn validate_host_slot_pfn_runs(
         service_ram_bytes: regions.service_ram_bytes,
         gpu_bar1: None,
     };
-    let spans = validate_pfn_runs_to_spans(
+    let mut ranges = Vec::with_capacity(resp.map.pfn_runs.len());
+    validate_host_slot_iter_into(
         &ram_only,
-        0,
         expected_size,
-        BlobCacheMode::Cached,
-        &resp.map.pfn_runs,
+        resp.map.pfn_runs.len(),
+        resp.map.pfn_runs.iter().copied(),
+        &mut ranges,
     )?;
-    let mut ranges = Vec::with_capacity(spans.len());
-    for span in spans {
-        if span.memory_type != NptMemoryType::WriteBack {
-            return Err(String::from("host NVENC slot translated to non-WriteBack span"));
-        }
-        ranges.push(span.host_hpa..(span.host_hpa + span.byte_len()));
-    }
     Ok(ranges)
 }
 
@@ -2305,7 +2605,8 @@ impl GrantedBlobPageTable {
                 "granted host page span table limit ({MAX_GRANTED_PAGE_SPANS}) reached"
             ));
         }
-        let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(host_ranges.len());
+        let mut in_order_disjoint = true;
+        let mut prev_end = 0u64;
         for range in host_ranges {
             if range.start >= range.end
                 || !range.start.is_multiple_of(PAGE_4K)
@@ -2325,15 +2626,24 @@ impl GrantedBlobPageTable {
                     range.start, range.end, existing.host_range.start, existing.host_range.end
                 ));
             }
-            sorted.push((range.start, range.end));
+            if range.start < prev_end {
+                in_order_disjoint = false;
+            }
+            prev_end = range.end;
         }
-        sorted.sort_unstable_by_key(|&(start, _)| start);
-        for pair in sorted.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(format!(
-                    "host NVENC spans alias internally {:#x}..{:#x} and {:#x}..{:#x}",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                ));
+        if !in_order_disjoint {
+            let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(host_ranges.len());
+            for range in host_ranges {
+                sorted.push((range.start, range.end));
+            }
+            sorted.sort_unstable_by_key(|&(start, _)| start);
+            for pair in sorted.windows(2) {
+                if pair[1].0 < pair[0].1 {
+                    return Err(format!(
+                        "host NVENC spans alias internally {:#x}..{:#x} and {:#x}..{:#x}",
+                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                    ));
+                }
             }
         }
         let resource_id = slot_id.checked_add(1).ok_or_else(|| String::from("slot_id overflow"))?;
@@ -2580,14 +2890,19 @@ impl FenceSubmissionLedger {
         // Check existing queue monotonicity or queue capacity BEFORE allocating any context slot
         // so rejected new ctx_id submissions leave `contexts` unchanged.
         let existing_ctx_gen = self.active_ctx_generation(grant, ctx_id);
-        let existing_wm_idx = existing_ctx_gen.and_then(|cg| {
-            self.watermarks.iter().position(|w| {
-                w.grant == grant
+        let mut queue_count = 0usize;
+        let mut existing_wm_idx = None;
+        for (idx, w) in self.watermarks.iter().enumerate() {
+            if w.grant == grant {
+                queue_count += 1;
+                if existing_ctx_gen == Some(w.ctx_generation)
                     && w.ctx_id == ctx_id
-                    && w.ctx_generation == cg
                     && w.ring_idx == ring_idx
-            })
-        });
+                {
+                    existing_wm_idx = Some(idx);
+                }
+            }
+        }
         if let Some(idx) = existing_wm_idx {
             let last = self.watermarks[idx].last_submitted_fence;
             if guest_fence_id <= last {
@@ -2595,13 +2910,10 @@ impl FenceSubmissionLedger {
                     "non-monotonic fence {guest_fence_id} <= {last} on ctx={ctx_id} ring={ring_idx}"
                 ));
             }
-        } else {
-            let queue_count = self.watermarks.iter().filter(|w| w.grant == grant).count();
-            if queue_count >= MAX_QUEUES_PER_CLIENT {
-                return Err(format!(
-                    "client fence queue limit ({MAX_QUEUES_PER_CLIENT}) reached"
-                ));
-            }
+        } else if queue_count >= MAX_QUEUES_PER_CLIENT {
+            return Err(format!(
+                "client fence queue limit ({MAX_QUEUES_PER_CLIENT}) reached"
+            ));
         }
 
         let service_fence_id = self.next_service_fence_id.max(1);
@@ -2683,16 +2995,16 @@ impl FenceSubmissionLedger {
         }
 
         let mut retired = 0usize;
-        let mut idx = 0usize;
-        while idx < self.inflight.len() {
-            let item = self.inflight[idx];
+        let mut q_idx = self.completed.iter().position(|q| q.grant == grant);
+        let mut write = 0usize;
+        for read in 0..self.inflight.len() {
+            let item = self.inflight[read];
             if item.grant == grant
                 && item.ctx_id == ctx_id
                 && item.ctx_generation == ctx_generation
                 && item.ring_idx == ring_idx
                 && item.service_fence_id <= completed_service_fence_id
             {
-                self.inflight.remove(idx);
                 retired += 1;
                 let entry = CompletedFence {
                     ctx_id: item.ctx_id,
@@ -2702,23 +3014,27 @@ impl FenceSubmissionLedger {
                     resource_id: item.resource_id,
                     mapping_generation: item.mapping_generation,
                 };
-                if let Some(q) = self.completed.iter_mut().find(|q| q.grant == item.grant) {
+                if let Some(qi) = q_idx {
+                    let q = &mut self.completed[qi];
                     if q.entries.len() >= MAX_COMPLETED_FENCES_PER_CLIENT {
                         q.entries.pop_front();
                     }
                     q.entries.push_back(entry);
                 } else {
-                    let mut entries = VecDeque::with_capacity(16);
+                    let mut entries = VecDeque::with_capacity(MAX_COMPLETED_FENCES_PER_CLIENT);
                     entries.push_back(entry);
+                    q_idx = Some(self.completed.len());
                     self.completed.push(ClientCompletedQueue {
                         grant: item.grant,
                         entries,
                     });
                 }
             } else {
-                idx += 1;
+                self.inflight[write] = item;
+                write += 1;
             }
         }
+        self.inflight.truncate(write);
         retired
     }
 
@@ -2746,7 +3062,7 @@ impl FenceSubmissionLedger {
             .iter()
             .find(|q| q.grant == grant)
             .is_some_and(|q| {
-                q.entries.iter().any(|c| {
+                q.entries.iter().rev().any(|c| {
                     c.ctx_id == ctx_id
                         && c.ctx_generation == ctx_generation
                         && c.ring_idx == ring_idx

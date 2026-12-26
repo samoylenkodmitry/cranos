@@ -18,9 +18,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
-use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -262,6 +259,7 @@ impl<'a> Archive<'a> {
         let mut symtab_offset = 0u64;
         let mut long_names: Option<&'a [u8]> = None;
         let mut member_count = 0usize;
+        let mut stack_offsets = [0u64; 1024];
 
         while pos < bytes.len() {
             let parsed = parse_raw_entry(bytes, pos, long_names)?;
@@ -305,6 +303,9 @@ impl<'a> Archive<'a> {
                     long_names = Some(parsed.payload);
                 }
                 SpecialEntry::Regular => {
+                    if member_count < stack_offsets.len() {
+                        stack_offsets[member_count] = pos as u64;
+                    }
                     member_count += 1;
                     if member_count > MAX_ARCHIVE_MEMBERS {
                         return Err(ArchiveError::MemberCountTooLarge(member_count));
@@ -314,8 +315,19 @@ impl<'a> Archive<'a> {
             pos = parsed.next_pos;
         }
 
-        let symtab_count =
-            validate_symbol_table(bytes, long_names, symtab_format, symtab_data, symtab_offset)?;
+        let known_offsets = if member_count <= stack_offsets.len() {
+            Some(&stack_offsets[..member_count])
+        } else {
+            None
+        };
+        let symtab_count = validate_symbol_table(
+            bytes,
+            long_names,
+            symtab_format,
+            symtab_data,
+            symtab_offset,
+            known_offsets,
+        )?;
 
         Ok(Self {
             bytes,
@@ -524,7 +536,7 @@ impl<'a> Iterator for SymbolIter<'a> {
 /// Deterministic symbol-to-member lookup index supporting O(log N) binary search and
 /// Unix linker demand-driven extraction (duplicate symbols resolve deterministically to the
 /// lowest member offset, matching GNU `ld` and `lld`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ArchiveIndex<'a> {
     members: Vec<ArchiveMember<'a>>,
     symbols: Vec<(&'a str, usize)>,
@@ -532,33 +544,45 @@ pub struct ArchiveIndex<'a> {
 }
 
 impl<'a> ArchiveIndex<'a> {
-    /// Builds a deterministic symbol lookup index from a validated [`Archive`].
-    pub fn build(archive: &Archive<'a>) -> Result<Self, ArchiveError> {
-        let mut members = Vec::with_capacity(archive.member_count());
+    /// Rebuilds the symbol lookup index in-place from `archive`, reusing vector capacities.
+    pub fn build_into(&mut self, archive: &Archive<'a>) -> Result<(), ArchiveError> {
+        self.members.clear();
+        if self.members.capacity() < archive.member_count() {
+            self.members
+                .reserve(archive.member_count() - self.members.capacity());
+        }
         for member in archive.iter_members() {
-            members.push(member);
+            self.members.push(member);
         }
 
-        let mut raw_syms: Vec<(&'a str, usize)> = Vec::with_capacity(archive.symbol_count());
+        self.symbols.clear();
+        if self.symbols.capacity() < archive.symbol_count() {
+            self.symbols
+                .reserve(archive.symbol_count() - self.symbols.capacity());
+        }
         for (sym_idx, (name, target_offset)) in archive.iter_symbols().enumerate() {
-            let member_idx = members
+            let member_idx = self
+                .members
                 .binary_search_by_key(&target_offset, |m| m.header_offset)
                 .map_err(|_| ArchiveError::DanglingSymbolOffset {
                     symbol_index: sym_idx,
                     target_offset,
                 })?;
-            raw_syms.push((name, member_idx));
+            self.symbols.push((name, member_idx));
         }
 
-        let total_symbol_entries = raw_syms.len();
-        raw_syms.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-        raw_syms.dedup_by(|a, b| a.0 == b.0);
+        self.total_symbol_entries = self.symbols.len();
+        self.symbols
+            .sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        self.symbols.dedup_by(|a, b| a.0 == b.0);
+        Ok(())
+    }
 
-        Ok(Self {
-            members,
-            symbols: raw_syms,
-            total_symbol_entries,
-        })
+    /// Builds a deterministic symbol lookup index from a validated [`Archive`].
+    pub fn build(archive: &Archive<'a>) -> Result<Self, ArchiveError> {
+        let mut idx = Self::default();
+        idx.build_into(archive)?;
+        Ok(idx)
     }
 
     /// Returns all regular archive members ordered by ascending header offset.
@@ -626,12 +650,33 @@ pub struct ExtractedMemberRef {
 }
 
 /// Result of fixed-point demand-driven archive extraction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DemandResolution<'a> {
     /// Members extracted in deterministic resolution order (never duplicated, never unused).
     pub extracted: Vec<ExtractedMemberRef>,
     /// Any symbols that remained unresolved after reaching fixed point.
     pub unresolved: Vec<&'a str>,
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state fixed-point demand extraction.
+#[derive(Clone, Debug, Default)]
+pub struct DemandScratch<'a> {
+    defined: Vec<&'a str>,
+    unresolved: Vec<&'a str>,
+    extracted_flags: Vec<bool>,
+    archive_bases: Vec<usize>,
+}
+
+impl<'a> DemandScratch<'a> {
+    /// Creates empty reusable demand-resolution scratch buffers.
+    pub const fn new() -> Self {
+        Self {
+            defined: Vec::new(),
+            unresolved: Vec::new(),
+            extracted_flags: Vec::new(),
+            archive_bases: Vec::new(),
+        }
+    }
 }
 
 /// Multi-archive link traversal policy matching Unix `ld` / `lld`.
@@ -645,6 +690,151 @@ pub enum GroupMode {
     StartEndGroup,
 }
 
+#[inline]
+fn sorted_vec_contains(sorted: &[&str], sym: &str) -> bool {
+    sorted.binary_search(&sym).is_ok()
+}
+
+#[inline]
+fn sorted_vec_insert<'a>(sorted: &mut Vec<&'a str>, sym: &'a str) -> bool {
+    match sorted.binary_search(&sym) {
+        Ok(_) => false,
+        Err(pos) => {
+            sorted.insert(pos, sym);
+            true
+        }
+    }
+}
+
+#[inline]
+fn sorted_vec_remove(sorted: &mut Vec<&str>, sym: &str) {
+    if let Ok(pos) = sorted.binary_search(&sym) {
+        sorted.remove(pos);
+    }
+}
+
+/// Reuses `scratch` and `out` buffers to perform fixed-point demand extraction across `archives`
+/// with zero steady-state heap allocations once capacities fit.
+pub fn resolve_demand_across_archives_into<'a, F>(
+    archives: &[&ArchiveIndex<'a>],
+    initial_undefined: &[&'a str],
+    initial_defined: &[&'a str],
+    mode: GroupMode,
+    mut member_symbols_fn: F,
+    scratch: &mut DemandScratch<'a>,
+    out: &mut DemandResolution<'a>,
+) where
+    F: FnMut(usize, ArchiveMember<'a>) -> MemberSymbolSummary<'a>,
+{
+    scratch.defined.clear();
+    scratch.unresolved.clear();
+    scratch.archive_bases.clear();
+    out.extracted.clear();
+    out.unresolved.clear();
+
+    if scratch.defined.capacity() < initial_defined.len() {
+        scratch
+            .defined
+            .reserve(initial_defined.len() - scratch.defined.capacity());
+    }
+    scratch.defined.extend_from_slice(initial_defined);
+    scratch.defined.sort_unstable();
+    scratch.defined.dedup();
+
+    if scratch.unresolved.capacity() < initial_undefined.len() {
+        scratch
+            .unresolved
+            .reserve(initial_undefined.len() - scratch.unresolved.capacity());
+    }
+    for &sym in initial_undefined {
+        if !sorted_vec_contains(&scratch.defined, sym) {
+            scratch.unresolved.push(sym);
+        }
+    }
+    scratch.unresolved.sort_unstable();
+    scratch.unresolved.dedup();
+
+    let mut total_members = 0usize;
+    if scratch.archive_bases.capacity() < archives.len() {
+        scratch
+            .archive_bases
+            .reserve(archives.len() - scratch.archive_bases.capacity());
+    }
+    for idx in archives {
+        scratch.archive_bases.push(total_members);
+        total_members += idx.members().len();
+    }
+    scratch.extracted_flags.clear();
+    if scratch.extracted_flags.capacity() < total_members {
+        scratch
+            .extracted_flags
+            .reserve(total_members - scratch.extracted_flags.capacity());
+    }
+    scratch.extracted_flags.resize(total_members, false);
+
+    loop {
+        let mut group_progress = false;
+
+        for (archive_index, archive) in archives.iter().enumerate() {
+            let flag_base = scratch.archive_bases[archive_index];
+            let mut scan_floor: Option<&'a str> = None;
+
+            loop {
+                let start_idx = match scan_floor {
+                    Some(floor) => scratch.unresolved.partition_point(|&s| s < floor),
+                    None => 0,
+                };
+                let mut picked: Option<(usize, ArchiveMember<'a>, &'a str)> = None;
+                for &sym in &scratch.unresolved[start_idx..] {
+                    if let Some((member_index, member)) = archive.lookup_symbol(sym)
+                        && !scratch.extracted_flags[flag_base + member_index]
+                    {
+                        picked = Some((member_index, member, sym));
+                        break;
+                    }
+                }
+                let Some((member_index, member, picked_sym)) = picked else {
+                    break;
+                };
+
+                scratch.extracted_flags[flag_base + member_index] = true;
+                group_progress = true;
+                out.extracted.push(ExtractedMemberRef {
+                    archive_index,
+                    member_index,
+                    header_offset: member.header_offset,
+                });
+
+                let mut next_floor = picked_sym;
+                let summary = member_symbols_fn(archive_index, member);
+                for sym in summary.defined {
+                    sorted_vec_insert(&mut scratch.defined, sym);
+                    sorted_vec_remove(&mut scratch.unresolved, sym);
+                }
+                for sym in summary.undefined {
+                    if !sorted_vec_contains(&scratch.defined, sym)
+                        && sorted_vec_insert(&mut scratch.unresolved, sym)
+                        && sym < next_floor
+                    {
+                        next_floor = sym;
+                    }
+                }
+                scan_floor = Some(next_floor);
+            }
+        }
+
+        if mode == GroupMode::Ordered || !group_progress || scratch.unresolved.is_empty() {
+            break;
+        }
+    }
+
+    if out.unresolved.capacity() < scratch.unresolved.len() {
+        out.unresolved
+            .reserve(scratch.unresolved.len() - out.unresolved.capacity());
+    }
+    out.unresolved.extend_from_slice(&scratch.unresolved);
+}
+
 /// Performs deterministic Unix linker fixed-point demand extraction across one or more
 /// [`ArchiveIndex`] instances.
 pub fn resolve_demand_across_archives<'a, F>(
@@ -652,72 +842,53 @@ pub fn resolve_demand_across_archives<'a, F>(
     initial_undefined: &[&'a str],
     initial_defined: &[&'a str],
     mode: GroupMode,
-    mut member_symbols_fn: F,
+    member_symbols_fn: F,
 ) -> DemandResolution<'a>
 where
     F: FnMut(usize, ArchiveMember<'a>) -> MemberSymbolSummary<'a>,
 {
-    let mut defined: BTreeSet<&'a str> = initial_defined.iter().copied().collect();
-    let mut unresolved: BTreeSet<&'a str> = initial_undefined
-        .iter()
-        .copied()
-        .filter(|sym| !defined.contains(sym))
-        .collect();
+    let mut scratch = DemandScratch::new();
+    let mut out = DemandResolution::default();
+    resolve_demand_across_archives_into(
+        archives,
+        initial_undefined,
+        initial_defined,
+        mode,
+        member_symbols_fn,
+        &mut scratch,
+        &mut out,
+    );
+    out
+}
 
-    let mut extracted_flags: Vec<Vec<bool>> = archives
-        .iter()
-        .map(|idx| vec![false; idx.members().len()])
-        .collect();
-    let mut extracted = Vec::new();
+/// Reusable scratch buffers for zero-allocation steady-state GNU `ar` archive writing.
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveWriterScratch {
+    long_name_table: Vec<u8>,
+    member_name_refs: Vec<Option<usize>>,
+    member_offsets: Vec<u64>,
+}
 
-    loop {
-        let mut group_progress = false;
-
-        for (archive_index, archive) in archives.iter().enumerate() {
-            loop {
-                let mut picked: Option<(usize, ArchiveMember<'a>)> = None;
-                for &sym in &unresolved {
-                    if let Some((member_index, member)) = archive.lookup_symbol(sym)
-                        && !extracted_flags[archive_index][member_index]
-                    {
-                        picked = Some((member_index, member));
-                        break;
-                    }
-                }
-                let Some((member_index, member)) = picked else {
-                    break;
-                };
-
-                extracted_flags[archive_index][member_index] = true;
-                group_progress = true;
-                extracted.push(ExtractedMemberRef {
-                    archive_index,
-                    member_index,
-                    header_offset: member.header_offset,
-                });
-
-                let summary = member_symbols_fn(archive_index, member);
-                for sym in summary.defined {
-                    defined.insert(sym);
-                    unresolved.remove(sym);
-                }
-                for sym in summary.undefined {
-                    if !defined.contains(sym) {
-                        unresolved.insert(sym);
-                    }
-                }
-            }
-        }
-
-        if mode == GroupMode::Ordered || !group_progress || unresolved.is_empty() {
-            break;
+impl ArchiveWriterScratch {
+    /// Creates empty reusable archive writer scratch buffers.
+    pub const fn new() -> Self {
+        Self {
+            long_name_table: Vec::new(),
+            member_name_refs: Vec::new(),
+            member_offsets: Vec::new(),
         }
     }
+}
 
-    DemandResolution {
-        extracted,
-        unresolved: unresolved.into_iter().collect(),
-    }
+/// Writes a deterministic GNU/SVR4 `ar` archive into `out`, reusing `scratch` and `out`
+/// capacities without allocating in steady state.
+pub fn write_gnu_archive_into(
+    members: &[ArchiveWriteMember<'_>],
+    use_sym64: bool,
+    scratch: &mut ArchiveWriterScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), ArchiveError> {
+    write_gnu_archive_inner_into(members, use_sym64, scratch, out)
 }
 
 /// Input descriptor for [`write_gnu_archive`] and [`write_gnu_archive_64`].
@@ -734,25 +905,38 @@ pub struct ArchiveWriteMember<'a> {
 /// Writes a deterministic, reproducible GNU/SVR4 `ar` archive with a 32-bit `/` symbol table,
 /// GNU `//` long filename table when needed, zeroed timestamps/UID/GID, and 2-byte alignment.
 pub fn write_gnu_archive(members: &[ArchiveWriteMember<'_>]) -> Result<Vec<u8>, ArchiveError> {
-    write_gnu_archive_inner(members, false)
+    let mut scratch = ArchiveWriterScratch::new();
+    let mut out = Vec::new();
+    write_gnu_archive_inner_into(members, false, &mut scratch, &mut out)?;
+    Ok(out)
 }
 
 /// Writes a deterministic, reproducible GNU/LLVM `ar` archive using a 64-bit `/SYM64/` symbol
 /// table, GNU `//` long filename table when needed, zeroed timestamps/UID/GID, and 2-byte alignment.
 pub fn write_gnu_archive_64(members: &[ArchiveWriteMember<'_>]) -> Result<Vec<u8>, ArchiveError> {
-    write_gnu_archive_inner(members, true)
+    let mut scratch = ArchiveWriterScratch::new();
+    let mut out = Vec::new();
+    write_gnu_archive_inner_into(members, true, &mut scratch, &mut out)?;
+    Ok(out)
 }
 
-fn write_gnu_archive_inner(
+fn write_gnu_archive_inner_into(
     members: &[ArchiveWriteMember<'_>],
     use_sym64: bool,
-) -> Result<Vec<u8>, ArchiveError> {
+    scratch: &mut ArchiveWriterScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), ArchiveError> {
     if members.len() > MAX_ARCHIVE_MEMBERS {
         return Err(ArchiveError::MemberCountTooLarge(members.len()));
     }
 
-    let mut long_name_table = Vec::new();
-    let mut member_name_refs: Vec<Option<usize>> = Vec::with_capacity(members.len());
+    scratch.long_name_table.clear();
+    scratch.member_name_refs.clear();
+    if scratch.member_name_refs.capacity() < members.len() {
+        scratch
+            .member_name_refs
+            .reserve(members.len() - scratch.member_name_refs.capacity());
+    }
     let mut total_symbols = 0usize;
 
     for m in members {
@@ -777,12 +961,12 @@ fn write_gnu_archive_inner(
             }
         }
         if m.name.len() > 15 {
-            let off = long_name_table.len();
-            long_name_table.extend_from_slice(m.name.as_bytes());
-            long_name_table.extend_from_slice(b"/\n");
-            member_name_refs.push(Some(off));
+            let off = scratch.long_name_table.len();
+            scratch.long_name_table.extend_from_slice(m.name.as_bytes());
+            scratch.long_name_table.extend_from_slice(b"/\n");
+            scratch.member_name_refs.push(Some(off));
         } else {
-            member_name_refs.push(None);
+            scratch.member_name_refs.push(None);
         }
     }
 
@@ -814,17 +998,22 @@ fn write_gnu_archive_inner(
             .and_then(|v| v.checked_add(symtab_payload_len & 1))
             .ok_or(ArchiveError::ArithmeticOverflow)?;
     }
-    if !long_name_table.is_empty() {
+    if !scratch.long_name_table.is_empty() {
         offset = offset
             .checked_add(MEMBER_HEADER_SIZE)
-            .and_then(|v| v.checked_add(long_name_table.len()))
-            .and_then(|v| v.checked_add(long_name_table.len() & 1))
+            .and_then(|v| v.checked_add(scratch.long_name_table.len()))
+            .and_then(|v| v.checked_add(scratch.long_name_table.len() & 1))
             .ok_or(ArchiveError::ArithmeticOverflow)?;
     }
 
-    let mut member_offsets = Vec::with_capacity(members.len());
+    scratch.member_offsets.clear();
+    if scratch.member_offsets.capacity() < members.len() {
+        scratch
+            .member_offsets
+            .reserve(members.len() - scratch.member_offsets.capacity());
+    }
     for m in members {
-        member_offsets.push(offset as u64);
+        scratch.member_offsets.push(offset as u64);
         offset = offset
             .checked_add(MEMBER_HEADER_SIZE)
             .and_then(|v| v.checked_add(m.data.len()))
@@ -833,7 +1022,7 @@ fn write_gnu_archive_inner(
     }
 
     if !use_sym64
-        && let Some(&last_off) = member_offsets.last()
+        && let Some(&last_off) = scratch.member_offsets.last()
         && u32::try_from(last_off).is_err()
     {
         return Err(ArchiveError::InvalidWriterInput(
@@ -841,24 +1030,31 @@ fn write_gnu_archive_inner(
         ));
     }
 
-    let mut out = Vec::with_capacity(offset);
+    out.clear();
+    if out.capacity() < offset {
+        out.reserve(offset - out.capacity());
+    }
     out.extend_from_slice(ARCHIVE_MAGIC);
 
     if total_symbols > 0 {
-        let symtab_name = if use_sym64 { "/SYM64/" } else { "/" };
-        write_member_header(&mut out, symtab_name, 0, symtab_payload_len as u64)?;
+        let symtab_name = if use_sym64 {
+            b"/SYM64/" as &[u8]
+        } else {
+            b"/" as &[u8]
+        };
+        write_member_header(out, symtab_name, 0, symtab_payload_len as u64)?;
         if use_sym64 {
             out.extend_from_slice(&(total_symbols as u64).to_be_bytes());
             for (idx, m) in members.iter().enumerate() {
                 for _ in m.defined_symbols {
-                    out.extend_from_slice(&member_offsets[idx].to_be_bytes());
+                    out.extend_from_slice(&scratch.member_offsets[idx].to_be_bytes());
                 }
             }
         } else {
             out.extend_from_slice(&(total_symbols as u32).to_be_bytes());
             for (idx, m) in members.iter().enumerate() {
                 for _ in m.defined_symbols {
-                    out.extend_from_slice(&(member_offsets[idx] as u32).to_be_bytes());
+                    out.extend_from_slice(&(scratch.member_offsets[idx] as u32).to_be_bytes());
                 }
             }
         }
@@ -873,32 +1069,66 @@ fn write_gnu_archive_inner(
         }
     }
 
-    if !long_name_table.is_empty() {
-        write_member_header(&mut out, "//", 0, long_name_table.len() as u64)?;
-        out.extend_from_slice(&long_name_table);
-        if (long_name_table.len() & 1) != 0 {
+    if !scratch.long_name_table.is_empty() {
+        write_member_header(out, b"//", 0, scratch.long_name_table.len() as u64)?;
+        out.extend_from_slice(&scratch.long_name_table);
+        if (scratch.long_name_table.len() & 1) != 0 {
             out.push(b'\n');
         }
     }
 
     for (idx, m) in members.iter().enumerate() {
-        let header_name = match member_name_refs[idx] {
-            Some(off) => format!("/{off}"),
-            None => format!("{}/", m.name),
+        let mut name_buf = [0u8; 16];
+        let name_len = match scratch.member_name_refs[idx] {
+            Some(off) => {
+                name_buf[0] = b'/';
+                let digits = format_decimal_stack(&mut name_buf[1..], off as u64)?;
+                1 + digits
+            }
+            None => {
+                let nb = m.name.as_bytes();
+                name_buf[..nb.len()].copy_from_slice(nb);
+                name_buf[nb.len()] = b'/';
+                nb.len() + 1
+            }
         };
-        write_member_header(&mut out, &header_name, 0o100644, m.data.len() as u64)?;
+        write_member_header(out, &name_buf[..name_len], 0o100644, m.data.len() as u64)?;
         out.extend_from_slice(m.data);
         if (m.data.len() & 1) != 0 {
             out.push(b'\n');
         }
     }
 
-    Ok(out)
+    Ok(())
+}
+
+fn format_decimal_stack(dst: &mut [u8], mut value: u64) -> Result<usize, ArchiveError> {
+    let mut tmp = [0u8; 24];
+    let mut len = 0usize;
+    if value == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while value > 0 {
+            tmp[len] = b'0' + (value % 10) as u8;
+            value /= 10;
+            len += 1;
+        }
+    }
+    if len > dst.len() {
+        return Err(ArchiveError::InvalidWriterInput(
+            "formatted member header name exceeds 16 bytes",
+        ));
+    }
+    for i in 0..len {
+        dst[i] = tmp[len - 1 - i];
+    }
+    Ok(len)
 }
 
 fn write_member_header(
     out: &mut Vec<u8>,
-    name_field: &str,
+    name_field: &[u8],
     mode_octal: u32,
     size: u64,
 ) -> Result<(), ArchiveError> {
@@ -908,7 +1138,7 @@ fn write_member_header(
         ));
     }
     let mut hdr = [b' '; MEMBER_HEADER_SIZE];
-    hdr[..name_field.len()].copy_from_slice(name_field.as_bytes());
+    hdr[..name_field.len()].copy_from_slice(name_field);
     write_ascii_field(&mut hdr[16..28], 0u64, false)?;
     write_ascii_field(&mut hdr[28..34], 0u64, false)?;
     write_ascii_field(&mut hdr[34..40], 0u64, false)?;
@@ -1218,7 +1448,9 @@ fn validate_symbol_table(
     format: SymbolTableFormat,
     data: &[u8],
     symtab_offset: u64,
+    known_member_offsets: Option<&[u64]>,
 ) -> Result<usize, ArchiveError> {
+    let mut bsd_strtab: &[u8] = &[];
     let count = match format {
         SymbolTableFormat::None => return Ok(0),
         SymbolTableFormat::Gnu32 => {
@@ -1301,6 +1533,7 @@ fn validate_symbol_table(
                     "BSD __.SYMDEF string table truncated",
                 ));
             }
+            bsd_strtab = &data[strtab_start..strtab_end];
             c
         }
         SymbolTableFormat::Bsd64 => {
@@ -1343,6 +1576,7 @@ fn validate_symbol_table(
                     "BSD __.SYMDEF_64 string table truncated",
                 ));
             }
+            bsd_strtab = &data[strtab_start..strtab_end];
             c
         }
     };
@@ -1409,10 +1643,7 @@ fn validate_symbol_table(
                     let off = u64::from(read_u32_le(data, entry_off + 4).ok_or(
                         ArchiveError::MalformedSymbolTable("truncated BSD ranlib offset"),
                     )?);
-                    let strtab_start = 4 + count * 8 + 4;
-                    let strtab_len = read_u32_le(data, 4 + count * 8).unwrap_or(0) as usize;
-                    let strtab = &data[strtab_start..strtab_start + strtab_len];
-                    let rest = strtab
+                    let rest = bsd_strtab
                         .get(strx..)
                         .ok_or(ArchiveError::MalformedSymbolTable(
                             "BSD ranlib strx out of bounds",
@@ -1436,10 +1667,7 @@ fn validate_symbol_table(
                     let off = read_u64_le(data, entry_off + 8).ok_or(
                         ArchiveError::MalformedSymbolTable("truncated BSD64 ranlib offset"),
                     )?;
-                    let strtab_start = 8 + count * 16 + 8;
-                    let strtab_len = read_u64_le(data, 8 + count * 16).unwrap_or(0) as usize;
-                    let strtab = &data[strtab_start..strtab_start + strtab_len];
-                    let rest = strtab
+                    let rest = bsd_strtab
                         .get(strx..)
                         .ok_or(ArchiveError::MalformedSymbolTable(
                             "BSD64 ranlib strx out of bounds",
@@ -1456,7 +1684,11 @@ fn validate_symbol_table(
                 }
             };
 
-        if !verifier.is_valid_regular_member_offset(target_offset) {
+        let valid = match known_member_offsets {
+            Some(offsets) => offsets.binary_search(&target_offset).is_ok(),
+            None => verifier.is_valid_regular_member_offset(target_offset),
+        };
+        if !valid {
             return Err(ArchiveError::DanglingSymbolOffset {
                 symbol_index: sym_idx,
                 target_offset,

@@ -21,6 +21,8 @@ use core::fmt;
 
 use crate::block_volume::crc32_ieee;
 use crate::driver_sdk::{GrantHandle, MAX_DRIVER_DMA_BYTES, MAX_DRIVER_GRANTS};
+use crate::openai_sse::push_u64_dec;
+use crate::tool_json_hotpath::push_hex_u8;
 use crate::vulkan::FlatHandleMap;
 
 /// Mediated secondary storage driver ABI version (`"CRST"` v1.0).
@@ -881,9 +883,15 @@ pub struct StorageMediationHub {
     drivers: Vec<(StorageDriverId, DriverRecord)>,
     range_grants: Vec<RangeGrantSlot>,
     dma_leases: Vec<DmaLeaseSlot>,
+    dma_buffer_pool: Vec<Vec<u8>>,
+    free_grant_hint: usize,
+    free_dma_hint: usize,
+    affected_drivers_scratch: Vec<StorageDriverId>,
     next_request_id: u64,
     stats: StorageMediationStats,
 }
+
+const MAX_RECYCLED_DMA_BUFFERS: usize = 16;
 
 impl StorageMediationHub {
     /// Create an empty mediation hub with no registered devices, drivers, or IOMMU domains.
@@ -1190,10 +1198,11 @@ impl StorageMediationHub {
             return Err(StorageError::LbaOutOfBounds);
         }
 
-        let slot_idx = self
-            .range_grants
+        let start_hint = self.free_grant_hint.min(self.range_grants.len());
+        let slot_idx = self.range_grants[start_hint..]
             .iter()
             .position(|slot| slot.entry.is_none())
+            .map(|rel| start_hint + rel)
             .unwrap_or_else(|| {
                 self.range_grants.push(RangeGrantSlot {
                     generation: 1,
@@ -1201,6 +1210,7 @@ impl StorageMediationHub {
                 });
                 self.range_grants.len() - 1
             });
+        self.free_grant_hint = slot_idx + 1;
         let slot_u16 = u16::try_from(slot_idx).map_err(|_| {
             self.stats.denied_requests += 1;
             StorageError::GrantLimitExceeded
@@ -1236,6 +1246,9 @@ impl StorageMediationHub {
             Some(grant) if slot.generation == handle.generation() => {
                 slot.entry = None;
                 slot.generation = next_generation(slot.generation);
+                if idx < self.free_grant_hint {
+                    self.free_grant_hint = idx;
+                }
                 let mut aborted = 0usize;
                 if let Some(driver) = self.driver_mut(grant.driver_id) {
                     driver.active_grant_count = driver.active_grant_count.saturating_sub(1);
@@ -1323,10 +1336,11 @@ impl StorageMediationHub {
             }
         }
 
-        let slot_idx = self
-            .dma_leases
+        let start_hint = self.free_dma_hint.min(self.dma_leases.len());
+        let slot_idx = self.dma_leases[start_hint..]
             .iter()
             .position(|slot| slot.entry.is_none())
+            .map(|rel| start_hint + rel)
             .unwrap_or_else(|| {
                 self.dma_leases.push(DmaLeaseSlot {
                     generation: 1,
@@ -1334,6 +1348,7 @@ impl StorageMediationHub {
                 });
                 self.dma_leases.len() - 1
             });
+        self.free_dma_hint = slot_idx + 1;
         let slot_u16 = u16::try_from(slot_idx).map_err(|_| {
             self.stats.denied_requests += 1;
             StorageError::DmaLeaseLimitExceeded
@@ -1347,10 +1362,18 @@ impl StorageMediationHub {
             iova,
             len_bytes,
         };
-        self.dma_leases[slot_idx].entry = Some(DmaLeaseEntry {
-            lease,
-            buffer: vec![0u8; len_bytes],
-        });
+        let mut buffer = if let Some(pos) = self
+            .dma_buffer_pool
+            .iter()
+            .position(|b| b.capacity() >= len_bytes)
+        {
+            self.dma_buffer_pool.swap_remove(pos)
+        } else {
+            self.dma_buffer_pool.pop().unwrap_or_default()
+        };
+        buffer.clear();
+        buffer.resize(len_bytes, 0);
+        self.dma_leases[slot_idx].entry = Some(DmaLeaseEntry { lease, buffer });
         if let Some(driver) = self.driver_mut(driver_id) {
             driver.active_dma_lease_count += 1;
             driver.active_dma_bytes += len_bytes;
@@ -1761,7 +1784,7 @@ impl StorageMediationHub {
         domain_id: IommuDomainId,
         sector_size: usize,
         transfer: DmaTransferSpec,
-    ) -> Result<(), StorageError> {
+    ) -> Result<usize, StorageError> {
         let _ = grant.validate_range(transfer.lba, transfer.sector_count)?;
         let transfer_bytes = (transfer.sector_count as usize)
             .checked_mul(sector_size)
@@ -1774,7 +1797,7 @@ impl StorageMediationHub {
             .ok_or(StorageError::RevokedDmaLease)?
             .lease;
         let _ = lease.validate_transfer_window(transfer.dma_offset, transfer_bytes, sector_size)?;
-        Ok(())
+        Ok(idx)
     }
 
     fn validate_io_op(
@@ -1783,24 +1806,26 @@ impl StorageMediationHub {
         grant: &StorageRangeGrant,
         sector_size: usize,
         op: StorageIoOp,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<usize>, StorageError> {
         match op {
             StorageIoOp::Read {
                 lba,
                 sector_count,
                 dma_lease,
                 dma_offset,
-            } => self.validate_dma_transfer(
-                grant,
-                domain_id,
-                sector_size,
-                DmaTransferSpec {
-                    lba,
-                    sector_count,
-                    dma_lease,
-                    dma_offset,
-                },
-            ),
+            } => self
+                .validate_dma_transfer(
+                    grant,
+                    domain_id,
+                    sector_size,
+                    DmaTransferSpec {
+                        lba,
+                        sector_count,
+                        dma_lease,
+                        dma_offset,
+                    },
+                )
+                .map(Some),
             StorageIoOp::Write {
                 lba,
                 sector_count,
@@ -1821,19 +1846,20 @@ impl StorageMediationHub {
                         dma_offset,
                     },
                 )
+                .map(Some)
             }
             StorageIoOp::Flush => {
                 if !grant.writable {
                     return Err(StorageError::ReadOnlyGrant);
                 }
-                Ok(())
+                Ok(None)
             }
             StorageIoOp::Discard { lba, sector_count } => {
                 if !grant.writable {
                     return Err(StorageError::ReadOnlyGrant);
                 }
                 let _ = grant.validate_range(lba, sector_count)?;
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -1859,17 +1885,16 @@ impl StorageMediationHub {
         if !attached {
             return Err(StorageError::DeviceDetached);
         }
-        self.validate_io_op(domain_id, &grant, sector_size, req.op)?;
+        let validated_dma_idx = self.validate_io_op(domain_id, &grant, sector_size, req.op)?;
 
         match req.op {
             StorageIoOp::Read {
                 lba,
                 sector_count,
-                dma_lease,
                 dma_offset,
+                ..
             } => {
-                let dma_idx =
-                    self.validate_dma_lease_slot(driver_id, dma_lease, Some(domain_id))?;
+                let dma_idx = validated_dma_idx.ok_or(StorageError::InvalidDmaLease)?;
                 let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::ReadError) {
                     self.stats.media_errors_delivered += 1;
@@ -1905,11 +1930,10 @@ impl StorageMediationHub {
             StorageIoOp::Write {
                 lba,
                 sector_count,
-                dma_lease,
                 dma_offset,
+                ..
             } => {
-                let dma_idx =
-                    self.validate_dma_lease_slot(driver_id, dma_lease, Some(domain_id))?;
+                let dma_idx = validated_dma_idx.ok_or(StorageError::InvalidDmaLease)?;
                 let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::WriteError) {
                     self.stats.media_errors_delivered += 1;
@@ -1995,16 +2019,19 @@ impl StorageMediationHub {
             count
         };
 
-        let mut affected_drivers: Vec<StorageDriverId> = Vec::new();
+        self.affected_drivers_scratch.clear();
         let mut revoked_grants = 0usize;
-        for slot in &mut self.range_grants {
+        for (slot_idx, slot) in self.range_grants.iter_mut().enumerate() {
             if let Some(grant) = slot.entry
                 && grant.device_id == device_id
             {
                 slot.entry = None;
                 slot.generation = next_generation(slot.generation);
-                if !affected_drivers.contains(&grant.driver_id) {
-                    affected_drivers.push(grant.driver_id);
+                if slot_idx < self.free_grant_hint {
+                    self.free_grant_hint = slot_idx;
+                }
+                if !self.affected_drivers_scratch.contains(&grant.driver_id) {
+                    self.affected_drivers_scratch.push(grant.driver_id);
                 }
                 if let Some(&d_idx) = self.driver_index.get(&grant.driver_id.0) {
                     let driver = &mut self.drivers[d_idx].1;
@@ -2021,8 +2048,8 @@ impl StorageMediationHub {
             driver.in_flight.retain(|req| req.device_id != device_id);
             let aborted = before - driver.in_flight.len();
             if aborted > 0 {
-                if !affected_drivers.contains(driver_id) {
-                    affected_drivers.push(*driver_id);
+                if !self.affected_drivers_scratch.contains(driver_id) {
+                    self.affected_drivers_scratch.push(*driver_id);
                 }
                 aborted_requests += aborted;
                 self.stats.aborted_requests =
@@ -2032,7 +2059,8 @@ impl StorageMediationHub {
 
         let mut revoked_dma_leases = 0usize;
         let mut reclaimed_dma_bytes = 0usize;
-        for driver_id in affected_drivers {
+        for idx in 0..self.affected_drivers_scratch.len() {
+            let driver_id = self.affected_drivers_scratch[idx];
             let no_remaining_grants = self
                 .driver_ref(driver_id)
                 .is_some_and(|d| d.active_grant_count == 0);
@@ -2085,12 +2113,15 @@ impl StorageMediationHub {
         }
 
         let mut revoked_grants = 0usize;
-        for slot in &mut self.range_grants {
+        for (slot_idx, slot) in self.range_grants.iter_mut().enumerate() {
             if let Some(grant) = slot.entry
                 && grant.driver_id == driver_id
             {
                 slot.entry = None;
                 slot.generation = next_generation(slot.generation);
+                if slot_idx < self.free_grant_hint {
+                    self.free_grant_hint = slot_idx;
+                }
                 self.stats.revoked_grants = self.stats.revoked_grants.saturating_add(1);
                 revoked_grants += 1;
             }
@@ -2137,7 +2168,13 @@ impl StorageMediationHub {
         let len = entry.lease.len_bytes;
         let owner_id = entry.lease.driver_id;
         entry.buffer.fill(0);
+        if entry.buffer.capacity() > 0 && self.dma_buffer_pool.len() < MAX_RECYCLED_DMA_BUFFERS {
+            self.dma_buffer_pool.push(entry.buffer);
+        }
         slot.generation = next_generation(slot.generation);
+        if idx < self.free_dma_hint {
+            self.free_dma_hint = idx;
+        }
         if let Some(driver) = self.driver_mut(owner_id) {
             driver.active_dma_lease_count = driver.active_dma_lease_count.saturating_sub(1);
             driver.active_dma_bytes = driver.active_dma_bytes.saturating_sub(len);
@@ -2387,8 +2424,8 @@ pub fn run_selftest() -> StorageSelftestReport {
         let sector_lba = 8 + u64::from(cycle % 16);
         let committed_byte = ((cycle.wrapping_mul(29) ^ 0x5C) & 0xFF) as u8;
         let volatile_byte = committed_byte ^ 0xFF;
-        let committed_sector = vec![committed_byte; STORAGE_SECTOR_BYTES];
-        let volatile_sector = vec![volatile_byte; STORAGE_SECTOR_BYTES];
+        let committed_sector = [committed_byte; STORAGE_SECTOR_BYTES];
+        let volatile_sector = [volatile_byte; STORAGE_SECTOR_BYTES];
 
         if hub
             .write_dma_buffer(drv_main, cur_dma, 0, &committed_sector)
@@ -2581,6 +2618,89 @@ pub fn run_selftest() -> StorageSelftestReport {
         leaked_queue_slots: stats.in_flight_requests,
         final_barrier_seq,
         final_committed_crc32,
+    }
+}
+
+impl StorageMediationStats {
+    /// Formats a JSON status object directly into `out` without allocating once sized.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"registered_devices\":");
+        push_u64_dec(out, self.registered_devices as u64);
+        out.push_str(",\"active_drivers\":");
+        push_u64_dec(out, self.active_drivers as u64);
+        out.push_str(",\"active_range_grants\":");
+        push_u64_dec(out, self.active_range_grants as u64);
+        out.push_str(",\"active_dma_leases\":");
+        push_u64_dec(out, self.active_dma_leases as u64);
+        out.push_str(",\"active_dma_bytes\":");
+        push_u64_dec(out, self.active_dma_bytes as u64);
+        out.push_str(",\"in_flight_requests\":");
+        push_u64_dec(out, self.in_flight_requests as u64);
+        out.push_str(",\"completed_reads\":");
+        push_u64_dec(out, self.completed_reads);
+        out.push_str(",\"completed_writes\":");
+        push_u64_dec(out, self.completed_writes);
+        out.push_str(",\"completed_flushes\":");
+        push_u64_dec(out, self.completed_flushes);
+        out.push_str(",\"completed_discards\":");
+        push_u64_dec(out, self.completed_discards);
+        out.push_str(",\"denied_requests\":");
+        push_u64_dec(out, self.denied_requests);
+        out.push_str(",\"unauthorized_accesses\":");
+        push_u64_dec(out, self.unauthorized_accesses);
+        out.push_str(",\"revoked_grants\":");
+        push_u64_dec(out, self.revoked_grants);
+        out.push_str(",\"revoked_dma_leases\":");
+        push_u64_dec(out, self.revoked_dma_leases);
+        out.push_str(",\"aborted_requests\":");
+        push_u64_dec(out, self.aborted_requests);
+        out.push('}');
+    }
+}
+
+impl StorageSelftestReport {
+    /// Formats a JSON selftest summary directly into `out` without allocating once sized.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"iommu_denials_verified\":");
+        push_u64_dec(out, u64::from(self.iommu_denials_verified));
+        out.push_str(",\"boot_device_denials_verified\":");
+        push_u64_dec(out, u64::from(self.boot_device_denials_verified));
+        out.push_str(",\"adversarial_requests_tested\":");
+        push_u64_dec(out, u64::from(self.adversarial_requests_tested));
+        out.push_str(",\"adversarial_requests_denied\":");
+        push_u64_dec(out, u64::from(self.adversarial_requests_denied));
+        out.push_str(",\"unauthorized_accesses\":");
+        push_u64_dec(out, self.unauthorized_accesses);
+        out.push_str(",\"power_loss_cycles_completed\":");
+        push_u64_dec(out, u64::from(self.power_loss_cycles_completed));
+        out.push_str(",\"committed_flushes_verified\":");
+        push_u64_dec(out, u64::from(self.committed_flushes_verified));
+        out.push_str(",\"leaked_grants\":");
+        push_u64_dec(out, self.leaked_grants as u64);
+        out.push_str(",\"leaked_dma_leases\":");
+        push_u64_dec(out, self.leaked_dma_leases as u64);
+        out.push_str(",\"leaked_dma_bytes\":");
+        push_u64_dec(out, self.leaked_dma_bytes as u64);
+        out.push_str(",\"leaked_queue_slots\":");
+        push_u64_dec(out, self.leaked_queue_slots as u64);
+        out.push_str(",\"final_barrier_seq\":");
+        push_u64_dec(out, self.final_barrier_seq);
+        out.push_str(",\"final_committed_crc32\":\"0x");
+        for b in self.final_committed_crc32.to_be_bytes() {
+            push_hex_u8(out, b);
+        }
+        out.push_str("\"}");
+    }
+}
+
+impl StorageMediationHub {
+    /// Writes a compact JSON telemetry snapshot directly into `out` without allocating once sized.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        self.stats().write_json_into(out);
     }
 }
 

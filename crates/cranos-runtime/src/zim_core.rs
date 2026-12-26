@@ -154,42 +154,79 @@ pub fn split_ns_path(s: &str, default_ns: char) -> (char, &str) {
     }
 }
 
-/// Parses a borrowed [`DirEntryRef`] from a stack buffer without heap allocation.
-pub fn parse_dir_entry(raw: &[u8]) -> Result<DirEntryRef<'_>, &'static str> {
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    if haystack.len() >= 16 {
+        let splat = u64::from_ne_bytes([needle; 8]);
+        let (chunks, _) = haystack.as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let w = u64::from_ne_bytes(*chunk);
+            let x = w ^ splat;
+            let has_zero = (x.wrapping_sub(0x0101_0101_0101_0101)) & !x & 0x8080_8080_8080_8080;
+            if has_zero != 0 {
+                let base = chunk_idx * 8;
+                for (i, &b) in chunk.iter().enumerate() {
+                    if b == needle {
+                        return Some(base + i);
+                    }
+                }
+            }
+        }
+        let tail_start = chunks.len() * 8;
+        return haystack[tail_start..]
+            .iter()
+            .position(|&b| b == needle)
+            .map(|p| tail_start + p);
+    }
+    haystack.iter().position(|&b| b == needle)
+}
+
+#[inline]
+fn parse_dir_entry_header(raw: &[u8]) -> Result<(char, DirEntryKind, &[u8]), &'static str> {
     if raw.len() < 12 {
         return Err("directory entry past EOF");
     }
     let mime = le16(raw, 0);
     let ns = raw[3] as char;
-    let (kind, rest) = if mime == 0xFFFF {
+    if mime == 0xFFFF {
         let target_idx = le32(raw, 8);
-        (DirEntryKind::Redirect { target_idx }, &raw[12..])
+        Ok((ns, DirEntryKind::Redirect { target_idx }, &raw[12..]))
     } else {
         if raw.len() < 16 {
             return Err("short content directory entry");
         }
         let cluster = le32(raw, 8);
         let blob = le32(raw, 12);
-        (
+        Ok((
+            ns,
             DirEntryKind::Content {
                 mime,
                 cluster,
                 blob,
             },
             &raw[16..],
-        )
-    };
-    let u_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        ))
+    }
+}
+
+#[inline]
+fn parse_dir_entry_ns_url(raw: &[u8]) -> Result<(char, &[u8]), &'static str> {
+    let (ns, _, rest) = parse_dir_entry_header(raw)?;
+    let u_end = find_byte(rest, 0).unwrap_or(rest.len());
+    Ok((ns, &rest[..u_end]))
+}
+
+/// Parses a borrowed [`DirEntryRef`] from a stack buffer without heap allocation.
+pub fn parse_dir_entry(raw: &[u8]) -> Result<DirEntryRef<'_>, &'static str> {
+    let (ns, kind, rest) = parse_dir_entry_header(raw)?;
+    let u_end = find_byte(rest, 0).unwrap_or(rest.len());
     let url = &rest[..u_end];
     let after_u = if u_end < rest.len() {
         &rest[u_end + 1..]
     } else {
         &[]
     };
-    let t_end = after_u
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(after_u.len());
+    let t_end = find_byte(after_u, 0).unwrap_or(after_u.len());
     let title = &after_u[..t_end];
     Ok(DirEntryRef {
         ns,
@@ -387,12 +424,11 @@ pub fn replace_spaces_into(src: &str, out: &mut String) {
     let bytes = src.as_bytes();
     out.reserve(bytes.len());
     let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b' ' {
-            out.push_str(&src[start..i]);
-            out.push('_');
-            start = i + 1;
-        }
+    while let Some(rel) = find_byte(&bytes[start..], b' ') {
+        let pos = start + rel;
+        out.push_str(&src[start..pos]);
+        out.push('_');
+        start = pos + 1;
     }
     out.push_str(&src[start..]);
 }
@@ -410,8 +446,8 @@ pub fn find_url_exact_with<E>(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let len = read_entry(mid, scratch).ok()?;
-        let entry = parse_dir_entry(&scratch[..len]).ok()?;
-        match cmp_lossy_ns_bytes(entry.ns, entry.url, ns_want, url_want) {
+        let (ns, url) = parse_dir_entry_ns_url(&scratch[..len]).ok()?;
+        match cmp_lossy_ns_bytes(ns, url, ns_want, url_want) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return Some(mid),
@@ -457,13 +493,11 @@ pub fn title_lower_bound_with<E>(
 pub fn decode_html_entities_into(input: &str, out: &mut String) {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
-    while let Some(rel_amp) = bytes[pos..].iter().position(|&b| b == b'&') {
+    while let Some(rel_amp) = find_byte(&bytes[pos..], b'&') {
         let amp = pos + rel_amp;
         out.push_str(&input[pos..amp]);
         let after = amp + 1;
-        if let Some(semi) = bytes[after..].iter().position(|&b| b == b';')
-            && semi <= 10
-        {
+        if let Some(semi) = find_byte(&bytes[after..bytes.len().min(after + 11)], b';') {
             let ent = &input[after..after + semi];
             if ent == "hellip" {
                 out.push_str("...");
@@ -674,7 +708,7 @@ pub fn html_to_markdown_into(
                 };
                 continue;
             }
-            let Some(gt_rel) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
+            let Some(gt_rel) = find_byte(&bytes[i + 1..], b'>') else {
                 break;
             };
             let raw_tag = html[i + 1..i + 1 + gt_rel].trim();
@@ -776,15 +810,14 @@ pub fn html_to_markdown_into(
                         last_ws = false;
                         nl_run = 0;
                     }
-                    b"a" => {
-                        if find_attr_into(tag_body, b"href", &mut scratch.attr_buf)
-                            && (scratch.attr_buf.starts_with("http://")
-                                || scratch.attr_buf.starts_with("https://"))
-                        {
-                            core::mem::swap(&mut scratch.link_href, &mut scratch.attr_buf);
-                            has_link = true;
-                            scratch.link_text.clear();
-                        }
+                    b"a" if find_attr_into(tag_body, b"href", &mut scratch.attr_buf)
+                        && (scratch.attr_buf.starts_with("http://")
+                            || scratch.attr_buf.starts_with("https://")) =>
+                    {
+                        scratch.link_href.clear();
+                        scratch.link_href.push_str(&scratch.attr_buf);
+                        has_link = true;
+                        scratch.link_text.clear();
                     }
                     _ => {}
                 }
@@ -829,10 +862,7 @@ pub fn html_to_markdown_into(
             continue;
         }
 
-        let next_lt = bytes[i..]
-            .iter()
-            .position(|&b| b == b'<')
-            .map_or(bytes.len(), |p| i + p);
+        let next_lt = find_byte(&bytes[i..], b'<').map_or(bytes.len(), |p| i + p);
         if skip_tag.is_some() {
             i = next_lt;
             continue;
@@ -840,7 +870,7 @@ pub fn html_to_markdown_into(
         let raw_seg = &html[i..next_lt];
         i = next_lt;
 
-        let text = if raw_seg.as_bytes().contains(&b'&') {
+        let text = if find_byte(raw_seg.as_bytes(), b'&').is_some() {
             scratch.entity_buf.clear();
             decode_html_entities_into(raw_seg, &mut scratch.entity_buf);
             scratch.entity_buf.as_str()
@@ -875,15 +905,17 @@ pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
     out
 }
 
-/// Counts total characters in `text` and copies `[offset..offset + limit]` in one pass.
-pub fn slice_chars_window(text: &str, offset: usize, limit: usize) -> (usize, String) {
+/// Counts total characters in `text` and writes `[offset..offset + limit]` into `out` in one
+/// pass without allocating once `out` has capacity.
+pub fn slice_chars_window_into(text: &str, offset: usize, limit: usize, out: &mut String) -> usize {
+    out.clear();
     if text.is_ascii() {
         let total = text.len();
-        if offset >= total || limit == 0 {
-            return (total, String::new());
+        if offset < total && limit > 0 {
+            let end = offset.saturating_add(limit).min(total);
+            out.push_str(&text[offset..end]);
         }
-        let end = offset.saturating_add(limit).min(total);
-        return (total, String::from(&text[offset..end]));
+        return total;
     }
     let mut total = 0usize;
     let mut start_byte = None;
@@ -898,14 +930,20 @@ pub fn slice_chars_window(text: &str, offset: usize, limit: usize) -> (usize, St
         }
         total += 1;
     }
-    let page = match start_byte {
-        Some(s) if limit > 0 => {
-            let e = end_byte.unwrap_or(text.len());
-            String::from(&text[s..e])
-        }
-        _ => String::new(),
-    };
-    (total, page)
+    if let Some(s) = start_byte
+        && limit > 0
+    {
+        let e = end_byte.unwrap_or(text.len());
+        out.push_str(&text[s..e]);
+    }
+    total
+}
+
+/// Counts total characters in `text` and copies `[offset..offset + limit]` in one pass.
+pub fn slice_chars_window(text: &str, offset: usize, limit: usize) -> (usize, String) {
+    let mut out = String::new();
+    let total = slice_chars_window_into(text, offset, limit, &mut out);
+    (total, out)
 }
 
 /// Consumes `text`, counts total chars, and returns the requested char window without cloning if `offset == 0 && total <= limit`.
@@ -928,40 +966,85 @@ pub fn slice_chars_window_owned(text: String, offset: usize, limit: usize) -> (u
     (total, page)
 }
 
+#[inline]
+fn push_escaped_byte(out: &mut String, s: &str, clean_start: &mut usize, i: usize, b: u8) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let esc: Option<&str> = match b {
+        b'"' => Some("\\\""),
+        b'\\' => Some("\\\\"),
+        b'\n' => Some("\\n"),
+        b'\r' => Some("\\r"),
+        b'\t' => Some("\\t"),
+        0x08 => Some("\\b"),
+        0x0C => Some("\\f"),
+        0x00..=0x1F => None,
+        _ => return false,
+    };
+    if *clean_start < i {
+        out.push_str(&s[*clean_start..i]);
+    }
+    if let Some(seq) = esc {
+        out.push_str(seq);
+    } else {
+        let buf = [
+            b'\\',
+            b'u',
+            b'0',
+            b'0',
+            HEX[(b >> 4) as usize],
+            HEX[(b & 0x0F) as usize],
+        ];
+        if let Ok(seq) = core::str::from_utf8(&buf) {
+            out.push_str(seq);
+        }
+    }
+    *clean_start = i + 1;
+    true
+}
+
 /// Appends RFC 8259 strictly JSON-escaped `s` into `out` with zero intermediate allocations.
 pub fn write_json_escaped(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const CTL_LIM: u64 = 0x2020_2020_2020_2020;
+    const QUOTES: u64 = 0x2222_2222_2222_2222;
+    const SLASHES: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
     let bytes = s.as_bytes();
+    out.reserve(bytes.len());
     let mut clean_start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&str> = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x08 => Some("\\b"),
-            0x0C => Some("\\f"),
-            0x00..=0x1F => None,
-            _ => continue,
-        };
-        out.push_str(&s[clean_start..i]);
-        if let Some(seq) = esc {
-            out.push_str(seq);
-        } else {
-            let buf = [
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(b >> 4) as usize],
-                HEX[(b & 0x0F) as usize],
-            ];
-            if let Ok(seq) = core::str::from_utf8(&buf) {
-                out.push_str(seq);
-            }
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let has_ctl = w.wrapping_sub(CTL_LIM) & !w & HIGHS;
+        let qx = w ^ QUOTES;
+        let has_q = qx.wrapping_sub(ONES) & !qx & HIGHS;
+        let sx = w ^ SLASHES;
+        let has_s = sx.wrapping_sub(ONES) & !sx & HIGHS;
+        if (has_ctl | has_q | has_s) == 0 {
+            i += 8;
+            continue;
         }
-        clean_start = i + 1;
+        let end = i + 8;
+        while i < end {
+            let _ = push_escaped_byte(out, s, &mut clean_start, i, bytes[i]);
+            i += 1;
+        }
     }
-    out.push_str(&s[clean_start..]);
+    while i < bytes.len() {
+        let _ = push_escaped_byte(out, s, &mut clean_start, i, bytes[i]);
+        i += 1;
+    }
+    if clean_start < s.len() {
+        out.push_str(&s[clean_start..]);
+    }
 }

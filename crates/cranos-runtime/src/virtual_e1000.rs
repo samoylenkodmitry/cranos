@@ -18,7 +18,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::virtual_nvme::NvmeGuestMem;
-use crate::win_snapshot::bin::{BinReader, BinWriter};
+use crate::win_snapshot::bin::BinReader;
 
 /// Default 32-bit MMIO BAR0 base for `00:05.0` Intel 82540EM (inside `PCI0._CRS` 32-bit window,
 /// disjoint from Bochs `0xC100_0000`, NVMe `0xC101_0000`, xHCI `0xC102_0000`, ECAM `0xE000_0000`).
@@ -163,8 +163,8 @@ pub const ICR_RXT0: u32 = 1 << 7;
 pub const ICR_MDAC: u32 = 1 << 9;
 pub const ICR_INT_ASSERTED: u32 = 1 << 31;
 const ICR_VALID_MASK: u32 = 0x0001_FFFF;
-/// The shortest time between two interrupts, also with `ITR` = 0. The 82540EM gives at most 7813 of
-/// them each second. `ITR` and this number count in steps of 256 ns.
+// The shortest time between two interrupts, also with `ITR` = 0. The 82540EM gives at most 7813 of
+// them each second. `ITR` and this number count in steps of 256 ns.
 const ITR_LEAST: u32 = 500;
 const ITR_STEP_NS: u64 = 256;
 
@@ -415,16 +415,18 @@ pub struct VirtualE1000 {
 
     ral: [u32; 16],
     rah: [u32; 16],
+    ra_valid_mask: u16,
     mta: [u32; 128],
     vfta: [u32; 128],
     stats: [u32; 64],
 
     tx: TxAssembler,
     loopback_rx: VecDeque<Vec<u8>>,
+    loopback_pool: Vec<Vec<u8>>,
     total_tx_frames: u64,
     total_rx_frames: u64,
     rx_refilled: bool,
-    /// The interrupt line, see [`Self::irq_line`]. A stored card starts with a free line.
+    // The interrupt line, see [`Self::irq_line`]. A stored card starts with a free line.
     line: bool,
     line_free_ns: u64,
     total_irqs: u64,
@@ -493,11 +495,13 @@ impl VirtualE1000 {
             tadv: 0,
             ral: [0; 16],
             rah: [0; 16],
+            ra_valid_mask: 0,
             mta: [0; 128],
             vfta: [0; 128],
             stats: [0; 64],
             tx: TxAssembler::default(),
             loopback_rx: VecDeque::new(),
+            loopback_pool: Vec::new(),
             total_tx_frames: 0,
             total_rx_frames: 0,
             rx_refilled: false,
@@ -615,6 +619,20 @@ impl VirtualE1000 {
         self.loopback_rx.pop_front()
     }
 
+    /// Pops the next PHY-loopback frame directly into caller buffer `out` via zero-copy swap and
+    /// recycles the caller's previous buffer back into the pool for zero steady-state allocations.
+    pub fn pop_loopback_rx_into(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(mut frame) = self.loopback_rx.pop_front() else {
+            return false;
+        };
+        core::mem::swap(out, &mut frame);
+        frame.clear();
+        if frame.capacity() > 0 && self.loopback_pool.len() < MAX_LOOPBACK_FRAMES {
+            self.loopback_pool.push(frame);
+        }
+        true
+    }
+
     /// Returns the currently selected I/O BAR2 target MMIO register offset (`IOADDR`).
     pub const fn ioaddr(&self) -> u32 {
         self.ioaddr
@@ -685,11 +703,17 @@ impl VirtualE1000 {
         self.tadv = 0;
         self.ral = [0; 16];
         self.rah = [0; 16];
+        self.ra_valid_mask = 0;
         self.mta = [0; 128];
         self.vfta = [0; 128];
         self.stats = [0; 64];
         self.tx.reset_all();
-        self.loopback_rx.clear();
+        while let Some(mut buf) = self.loopback_rx.pop_front() {
+            buf.clear();
+            if self.loopback_pool.len() < MAX_LOOPBACK_FRAMES {
+                self.loopback_pool.push(buf);
+            }
+        }
         self.load_mac_from_eeprom();
         self.reset_phy();
     }
@@ -700,6 +724,7 @@ impl VirtualE1000 {
         let w2 = self.eeprom[2];
         self.ral[0] = u32::from(w0) | (u32::from(w1) << 16);
         self.rah[0] = u32::from(w2) | (1 << 31); // Address Valid (AV)
+        self.ra_valid_mask |= 1;
     }
 
     fn reset_phy(&mut self) {
@@ -924,6 +949,11 @@ impl VirtualE1000 {
                     self.ral[idx] = val;
                 } else {
                     self.rah[idx] = val;
+                    if (val & (1 << 31)) != 0 {
+                        self.ra_valid_mask |= 1u16 << idx;
+                    } else {
+                        self.ra_valid_mask &= !(1u16 << idx);
+                    }
                 }
             }
             REG_VFTA_START..=REG_VFTA_END => {
@@ -1113,10 +1143,10 @@ impl VirtualE1000 {
         if (self.rctl & RCTL_UPE) != 0 {
             return true;
         }
-        for i in 0..16 {
-            if (self.rah[i] & (1 << 31)) == 0 {
-                continue;
-            }
+        let mut mask = self.ra_valid_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let ral = self.ral[i].to_le_bytes();
             let rah = self.rah[i].to_le_bytes();
             let ra = [ral[0], ral[1], ral[2], ral[3], rah[0], rah[1]];
@@ -1159,7 +1189,8 @@ impl VirtualE1000 {
             frame.len() + 4
         };
         let buf_sz = self.rx_buf_size();
-        let needed = wire_len.div_ceil(buf_sz) as u32;
+        let shift = buf_sz.trailing_zeros();
+        let needed = ((wire_len + buf_sz - 1) >> shift) as u32;
         let count = self.rx_desc_count();
         let avail = self.rx_available_descs();
         if count == 0 || avail < needed {
@@ -1178,8 +1209,8 @@ impl VirtualE1000 {
         let ring_base = (u64::from(self.rdbah) << 32) | u64::from(self.rdbal);
 
         let mut offset = 0usize;
+        let mut idx = self.rdh;
         for step in 0..needed {
-            let idx = (self.rdh + step) % count;
             let desc_gpa = ring_base.wrapping_add(u64::from(idx) * 16);
             let mut desc = [0u8; 16];
             if !mem.read_gpa(desc_gpa, &mut desc) {
@@ -1224,9 +1255,13 @@ impl VirtualE1000 {
             if !mem.write_gpa(desc_gpa, &desc) {
                 return false;
             }
+            idx += 1;
+            if idx == count {
+                idx = 0;
+            }
         }
 
-        self.rdh = (self.rdh + needed) % count;
+        self.rdh = idx;
         self.total_rx_frames = self.total_rx_frames.saturating_add(1);
         self.record_rx_stats(&dst, frame.len() + 4);
 
@@ -1372,7 +1407,10 @@ impl VirtualE1000 {
                 let _ = mem.write_gpa(desc_gpa + 12, &desc[12..13]);
                 cause |= ICR_TXDW;
             }
-            self.tdh = (self.tdh + 1) % count;
+            self.tdh += 1;
+            if self.tdh == count {
+                self.tdh = 0;
+            }
         }
 
         if steps > 0 && self.tdh == self.tdt {
@@ -1406,6 +1444,7 @@ impl VirtualE1000 {
             stats,
             total_tx_frames,
             loopback_rx,
+            loopback_pool,
             ..
         } = self;
 
@@ -1509,6 +1548,7 @@ impl VirtualE1000 {
                     total_tx_frames,
                     loopback,
                     loopback_rx,
+                    loopback_pool,
                     on_tx,
                 );
                 offset += chunk_len;
@@ -1553,6 +1593,7 @@ impl VirtualE1000 {
             total_tx_frames,
             loopback,
             loopback_rx,
+            loopback_pool,
             on_tx,
         );
         tx.reset_packet();
@@ -1598,6 +1639,7 @@ fn emit_tx_slice<F: FnMut(&[u8])>(
     total_tx_frames: &mut u64,
     loopback: bool,
     loopback_rx: &mut VecDeque<Vec<u8>>,
+    loopback_pool: &mut Vec<Vec<u8>>,
     on_tx: &mut F,
 ) {
     *total_tx_frames = total_tx_frames.saturating_add(1);
@@ -1606,7 +1648,7 @@ fn emit_tx_slice<F: FnMut(&[u8])>(
         let mut owned = if loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
             loopback_rx.pop_front().unwrap_or_default()
         } else {
-            Vec::new()
+            loopback_pool.pop().unwrap_or_default()
         };
         owned.clear();
         owned.extend_from_slice(frame);
@@ -1675,8 +1717,8 @@ fn ipv4_pseudo_transport_checksum(ip: &[u8], proto: u8, payload: &[u8]) -> u16 {
     fold_ones_complement(sum)
 }
 
-/// Computes the Intel 8254x hardware checksum insertion over `data[css..end]` (inclusive of `cse`
-/// when `cse != 0`) and stores the inverted non-zero 16-bit result at `data[cso..cso + 2]`.
+// Computes the Intel 8254x hardware checksum insertion over `data[css..end]` (inclusive of `cse`
+// when `cse != 0`) and stores the inverted non-zero 16-bit result at `data[cso..cso + 2]`.
 fn put_checksum(data: &mut [u8], cso: usize, css: usize, cse: usize) {
     let end = if cse != 0 && cse < data.len() {
         cse + 1
@@ -1693,8 +1735,8 @@ fn put_checksum(data: &mut [u8], cso: usize, css: usize, cse: usize) {
     data[cso..cso + 2].copy_from_slice(&ck.to_be_bytes());
 }
 
-/// Builds a 64-word Intel 82540EM EEPROM image consistent with 32-bit PCI BARs (`BAR32=1`,
-/// `IOSup=1`), Subsys `8086:001E`, Device `8086:100E`, `mac`, and exact `0xBABA` checksum.
+// Builds a 64-word Intel 82540EM EEPROM image consistent with 32-bit PCI BARs (`BAR32=1`,
+// `IOSup=1`), Subsys `8086:001E`, Device `8086:100E`, `mac`, and exact `0xBABA` checksum.
 fn build_eeprom(mac: [u8; 6]) -> [u16; 64] {
     let mut e = [
         0x0000,
@@ -1776,30 +1818,35 @@ pub fn ethernet_crc32(data: &[u8]) -> u32 {
 }
 
 impl VirtualE1000 {
-    /// Serializes Intel 82540EM register, EEPROM, PHY, filter, and RX/TX descriptor-ring state.
-    pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(2048);
-        let put_ctx = |w: &mut BinWriter, c: &TxOffloadCtx| {
-            w.put_u32(c.ipcss as u32);
-            w.put_u32(c.ipcso as u32);
-            w.put_u32(c.ipcse as u32);
-            w.put_u32(c.tucss as u32);
-            w.put_u32(c.tucso as u32);
-            w.put_u32(c.tucse as u32);
-            w.put_u32(c.paylen as u32);
-            w.put_u32(c.hdrlen as u32);
-            w.put_u32(c.mss as u32);
-            w.put_bool(c.ip);
-            w.put_bool(c.tcp);
-            w.put_bool(c.tse);
-        };
-        w.put_raw(&self.mac);
-        for &word in &self.eeprom {
-            w.put_u16(word);
+    /// Serializes Intel 82540EM register, EEPROM, PHY, filter, and RX/TX descriptor-ring state
+    /// directly into caller buffer `out` with zero allocations once capacity fits.
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        let needed = 2048usize;
+        if out.capacity() < needed {
+            out.reserve(needed - out.capacity());
         }
-        w.put_bool(self.link_up);
-        w.put_bool(self.bus_master_enabled);
-        w.put_u32(self.ioaddr);
+        let put_ctx = |buf: &mut Vec<u8>, c: &TxOffloadCtx| {
+            buf.extend_from_slice(&(c.ipcss as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.ipcso as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.ipcse as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.tucss as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.tucso as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.tucse as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.paylen as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.hdrlen as u32).to_le_bytes());
+            buf.extend_from_slice(&(c.mss as u32).to_le_bytes());
+            buf.push(u8::from(c.ip));
+            buf.push(u8::from(c.tcp));
+            buf.push(u8::from(c.tse));
+        };
+        out.extend_from_slice(&self.mac);
+        for &word in &self.eeprom {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.push(u8::from(self.link_up));
+        out.push(u8::from(self.bus_master_enabled));
+        out.extend_from_slice(&self.ioaddr.to_le_bytes());
         for &reg in &[
             self.ctrl,
             self.ctrl_ext,
@@ -1845,45 +1892,51 @@ impl VirtualE1000 {
             self.txdctl,
             self.tadv,
         ] {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
         match self.eecd_phase {
-            EecdPhase::Idle => w.put_u8(0),
+            EecdPhase::Idle => out.push(0),
             EecdPhase::Cmd { bits, val } => {
-                w.put_u8(1);
-                w.put_u8(bits);
-                w.put_u16(val);
+                out.push(1);
+                out.push(bits);
+                out.extend_from_slice(&val.to_le_bytes());
             }
             EecdPhase::ReadOut { word, bit_idx } => {
-                w.put_u8(2);
-                w.put_u16(word);
-                w.put_u8(bit_idx);
+                out.push(2);
+                out.extend_from_slice(&word.to_le_bytes());
+                out.push(bit_idx);
             }
         }
-        w.put_bool(self.eecd_do);
+        out.push(u8::from(self.eecd_do));
         for &word in &self.phy {
-            w.put_u16(word);
+            out.extend_from_slice(&word.to_le_bytes());
         }
         for &reg in &self.ral {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
         for &reg in &self.rah {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
         for &reg in &self.mta {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
         for &reg in &self.vfta {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
         for &reg in &self.stats {
-            w.put_u32(reg);
+            out.extend_from_slice(&reg.to_le_bytes());
         }
-        put_ctx(&mut w, &self.tx.ctx);
-        put_ctx(&mut w, &self.tx.tso_ctx);
-        w.put_u64(self.total_tx_frames);
-        w.put_u64(self.total_rx_frames);
-        w.into_vec()
+        put_ctx(out, &self.tx.ctx);
+        put_ctx(out, &self.tx.tso_ctx);
+        out.extend_from_slice(&self.total_tx_frames.to_le_bytes());
+        out.extend_from_slice(&self.total_rx_frames.to_le_bytes());
+    }
+
+    /// Serializes Intel 82540EM register, EEPROM, PHY, filter, and RX/TX descriptor-ring state.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2048);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores a [`VirtualE1000`] NIC from bytes produced by [`Self::encode_snapshot`].
@@ -1978,8 +2031,13 @@ impl VirtualE1000 {
             *v = r.take_u32()?;
         }
         let mut rah = [0u32; 16];
-        for v in &mut rah {
-            *v = r.take_u32()?;
+        let mut ra_valid_mask = 0u16;
+        for (idx, v) in rah.iter_mut().enumerate() {
+            let val = r.take_u32()?;
+            *v = val;
+            if (val & (1 << 31)) != 0 {
+                ra_valid_mask |= 1u16 << idx;
+            }
         }
         let mut mta = [0u32; 128];
         for v in &mut mta {
@@ -2055,11 +2113,13 @@ impl VirtualE1000 {
             tadv,
             ral,
             rah,
+            ra_valid_mask,
             mta,
             vfta,
             stats,
             tx,
             loopback_rx: VecDeque::new(),
+            loopback_pool: Vec::new(),
             total_tx_frames,
             total_rx_frames,
             rx_refilled: false,

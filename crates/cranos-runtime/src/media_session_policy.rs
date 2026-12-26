@@ -6,12 +6,12 @@
 //! hardware key routing, audio-focus arbitration, and hardware-event pauses perform zero heap
 //! allocations on hot paths.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::notices::push_u64_dec;
 
 /// Magic header for serialized CranOS media session policy (`CRNMED01`).
 pub const MEDIA_POLICY_CODEC_MAGIC: &[u8; 8] = b"CRNMED01";
@@ -138,20 +138,34 @@ impl<const CAP: usize> SanitizedText<CAP> {
     pub fn from_raw(raw: &str) -> Self {
         let mut out = Self::empty();
         let trimmed = raw.trim();
-        let mut pos = 0usize;
         let max_len = CAP.min(u8::MAX as usize);
+        let src = trimmed.as_bytes();
+        let fast_len = src.len().min(max_len);
+        if src[..fast_len].iter().all(|&b| (0x20..0x7F).contains(&b))
+            && (src.len() <= max_len || trimmed.is_ascii())
+        {
+            out.bytes[..fast_len].copy_from_slice(&src[..fast_len]);
+            let mut pos = fast_len;
+            while pos > 0 && out.bytes[pos - 1] == b' ' {
+                pos -= 1;
+            }
+            out.len = pos as u8;
+            return out;
+        }
+        let mut pos = 0usize;
+        let mut byte_idx = 0usize;
         for ch in trimmed.chars() {
+            let need = ch.len_utf8();
+            let ch_bytes = &src[byte_idx..byte_idx + need];
+            byte_idx += need;
             if ch.is_control() || is_bidi_format_char(ch) {
                 continue;
             }
-            let need = ch.len_utf8();
             if pos + need > max_len {
                 break;
             }
-            let mut tmp = [0u8; 4];
-            let slice = ch.encode_utf8(&mut tmp).as_bytes();
-            out.bytes[pos..pos + slice.len()].copy_from_slice(slice);
-            pos += slice.len();
+            out.bytes[pos..pos + need].copy_from_slice(ch_bytes);
+            pos += need;
         }
         // Trim any trailing ASCII space left after removing trailing control chars inside a string.
         while pos > 0 && out.bytes[pos - 1] == b' ' {
@@ -402,6 +416,13 @@ impl MediaSessionPolicyConfig {
         out
     }
 
+    /// Encodes the 20-byte `CRNMED01` frame into caller-owned `out` (`0` allocs once sized).
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let encoded = self.encode();
+        out.clear();
+        out.extend_from_slice(&encoded);
+    }
+
     /// Convenience helper returning the 20-byte `CRNMED01` payload as a `Vec<u8>`.
     pub fn encode_vec(&self) -> Vec<u8> {
         self.encode().to_vec()
@@ -608,6 +629,48 @@ pub struct MediaBrokerSnapshot {
     pub policy: MediaSessionPolicyConfig,
 }
 
+impl MediaBrokerSnapshot {
+    /// Serializes this snapshot and optional selftest report as JSON into `out` (`0` allocs once sized).
+    pub fn write_status_json_into(
+        &self,
+        vr_attached: bool,
+        selftest_runs: u64,
+        last_selftest: Option<&MediaSessionSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(512);
+        out.push_str("{\"ok\":true,\"screen_locked\":");
+        push_bool_str(out, self.screen_locked);
+        out.push_str(",\"vr_attached\":");
+        push_bool_str(out, vr_attached);
+        out.push_str(",\"total_sessions\":");
+        push_u64_dec(out, self.total_sessions as u64);
+        out.push_str(",\"active_sessions\":");
+        push_u64_dec(out, self.active_sessions as u64);
+        out.push_str(",\"pause_on_output_unplug\":");
+        push_bool_str(out, self.policy.pause_on_output_unplug);
+        out.push_str(",\"pause_on_lock\":");
+        push_bool_str(out, self.policy.pause_on_lock);
+        out.push_str(",\"redact_metadata_on_lock\":");
+        push_bool_str(out, self.policy.redact_metadata_on_lock);
+        out.push_str(",\"auto_resume_after_transient_call\":");
+        push_bool_str(out, self.policy.auto_resume_after_transient_call);
+        out.push_str(",\"exclusive_media_focus\":");
+        push_bool_str(out, self.policy.exclusive_media_focus);
+        out.push_str(",\"transient_duck_pct\":");
+        push_u64_dec(out, u64::from(self.policy.transient_duck_pct));
+        out.push_str(",\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(rep) => rep.write_json_body_into(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+}
+
 /// App-agnostic system media session & audio-focus broker (`#274`, `#279`, `#1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaBroker {
@@ -757,21 +820,19 @@ impl MediaBroker {
 
     /// Deterministically selects the MRU `Playing`/`Buffering` session, or MRU `Paused` fallback.
     pub fn active_control_target(&self) -> Option<SessionId> {
-        let playing = self
-            .sessions
-            .iter()
-            .flatten()
-            .filter(|s| s.state.is_active())
-            .max_by_key(|s| (s.last_active_seq, s.id.0));
-        if let Some(s) = playing {
-            return Some(s.id);
+        let mut best_active: Option<(u64, SessionId)> = None;
+        let mut best_paused: Option<(u64, SessionId)> = None;
+        for s in self.sessions.iter().flatten() {
+            let key = (s.last_active_seq, s.id);
+            if s.state.is_active() {
+                if best_active.is_none_or(|b| key > b) {
+                    best_active = Some(key);
+                }
+            } else if s.state == PlaybackState::Paused && best_paused.is_none_or(|b| key > b) {
+                best_paused = Some(key);
+            }
         }
-        self.sessions
-            .iter()
-            .flatten()
-            .filter(|s| s.state == PlaybackState::Paused)
-            .max_by_key(|s| (s.last_active_seq, s.id.0))
-            .map(|s| s.id)
+        best_active.or(best_paused).map(|(_, id)| id)
     }
 
     /// Routes a hardware/UI media key to the deterministic MRU target with zero heap allocations.
@@ -1083,16 +1144,15 @@ impl MediaBroker {
 
     fn reconcile_after_transient_release(&mut self) -> TransportBatch {
         let mut batch = TransportBatch::empty();
-        let has_duck = self
-            .sessions
-            .iter()
-            .flatten()
-            .any(|s| s.focus == Some(AudioFocusMode::GainTransientDuck));
-        let has_call = self
-            .sessions
-            .iter()
-            .flatten()
-            .any(|s| s.focus == Some(AudioFocusMode::GainTransientMayPause));
+        let mut has_duck = false;
+        let mut has_call = false;
+        for s in self.sessions.iter().flatten() {
+            match s.focus {
+                Some(AudioFocusMode::GainTransientDuck) => has_duck = true,
+                Some(AudioFocusMode::GainTransientMayPause) => has_call = true,
+                _ => {}
+            }
+        }
 
         if !has_duck {
             for s in self.sessions.iter_mut().flatten() {
@@ -1208,17 +1268,39 @@ pub struct MediaSessionSelftestReport {
 }
 
 impl MediaSessionSelftestReport {
+    fn write_json_body_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":");
+        push_bool_str(out, self.ok);
+        out.push_str(",\"mru_key_routing_ok\":");
+        push_bool_str(out, self.mru_key_routing_ok);
+        out.push_str(",\"focus_arbiter_ok\":");
+        push_bool_str(out, self.focus_arbiter_ok);
+        out.push_str(",\"hardware_guards_ok\":");
+        push_bool_str(out, self.hardware_guards_ok);
+        out.push_str(",\"codec_ok\":");
+        push_bool_str(out, self.codec_ok);
+        out.push('}');
+    }
+
+    /// Serializes this report directly into caller-owned `out` (`0` allocs once sized).
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(160);
+        self.write_json_body_into(out);
+        out.push('\n');
+    }
+
     /// Serializes this report as compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"mru_key_routing_ok\":{},\"focus_arbiter_ok\":{},\"hardware_guards_ok\":{},\"codec_ok\":{}}}\n",
-            self.ok,
-            self.mru_key_routing_ok,
-            self.focus_arbiter_ok,
-            self.hardware_guards_ok,
-            self.codec_ok,
-        )
+        let mut out = String::with_capacity(160);
+        self.write_json_into(&mut out);
+        out
     }
+}
+
+#[inline]
+fn push_bool_str(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
 }
 
 /// Runs a deterministic offline verification suite over [`MediaBroker`] invariants.

@@ -1162,7 +1162,7 @@ impl DenseUploadJob {
         wr64_le(&mut amp, 8, argmax_sys_va);
         wr32_le(&mut amp, 16, vocab as u32);
         let argmax_slot = gb.push(&nvgpu_kernels::K_ARGMAX_F32, ks.argmax_f32, 1, 256, &amp);
-        let qmd_count = gb.finish(st.compute_sem_va())?;
+        let qmd_count = gb.finish(st.model_sem_va())?;
 
         graph_sys.flush(0, self.graph_bytes);
         st.dma_copy_sync(self.graph_vram_va, graph_sys.gpu_va(), self.graph_bytes)?;
@@ -1298,7 +1298,7 @@ pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String>
 
     let t0 = cpu::now_nanos();
     nvgpu_exec::with_compute(|st| {
-        let (sem_va, target) = st.next_compute_sem();
+        let (sem_va, target) = st.next_model_sem();
         let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
         let argmax_off = llm.argmax_slot * SLOT_STRIDE;
         let out_norm_va = llm.graph_vram_va + (llm.output_norm_slot * SLOT_STRIDE) as u64;
@@ -1378,7 +1378,7 @@ pub fn poll_token(logits: &mut [f32]) -> Result<Poll<Option<u32>>, String> {
         .filter(|llm| llm.forward.pending())
         .ok_or_else(|| String::from("no dense GPU token in flight"))?;
     let done = llm.forward.poll(
-        |target, deadline| nvgpu_exec::with_compute(|st| st.poll_compute_sem(target, deadline, "llm_token")),
+        |target, deadline| nvgpu_exec::with_compute(|st| st.poll_model_sem(target, deadline, "llm_token")),
         |output| {
             let greedy = llm.argmax_sys.read_u32(0)?;
             if output == Output::Logits {

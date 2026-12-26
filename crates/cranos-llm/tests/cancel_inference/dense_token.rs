@@ -105,3 +105,26 @@ fn failed_download_does_not_reuse_a_previous_sample() {
     );
     assert!(!queue.pending());
 }
+
+#[path = "../../../cranos-kernel/src/nvgpu_exec/model_fence.rs"]
+mod model_fence;
+
+#[test]
+fn desktop_release_cannot_complete_a_native_model_token() {
+    let mut page = [0u32; 1024];
+    let mut fence = model_fence::ModelFence::new(0x3000, 0x8000);
+    let (va, target) = fence.next();
+    assert_ne!(va, 0x3000);
+    assert!(fence.arm(target, 5000));
+    page[0] = target + 1;
+    assert!(!fence.complete(target, |pa| page[((pa - 0x8000) / 4) as usize]));
+    assert_eq!(fence.pending(), Some((target, 5000)));
+    assert!(!fence.arm(target + 1, 6000));
+    page[((va - 0x3000) / 4) as usize] = target;
+    assert!(fence.complete(target, |pa| page[((pa - 0x8000) / 4) as usize]));
+    assert_eq!(fence.pending(), None);
+    let (_, next) = fence.next();
+    assert_eq!(next, target + 1);
+    assert!(fence.arm(next, 7000));
+    assert!(!fence.complete(next, |pa| page[((pa - 0x8000) / 4) as usize]));
+}

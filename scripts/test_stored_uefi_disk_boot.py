@@ -49,8 +49,9 @@ from test_stored_uefi_processors_boot import check_both
 from test_uefi_vm_boot import build_ext4_with_files
 
 STORE_MIB = 1024
-# What the memory of a program leaves free in a small store. One copy takes 10 to 16 MiB.
-SMALL_MIB = 18
+# What the memory of a program leaves free in a small store. The copy with one processor takes 10 MiB and the other
+# one 138 MiB.
+SMALL_MIB = 144
 KEY_NAME = "CranosBoardKey\0".encode("utf-16le")
 # The start of the header of a variable in OVMF: the mark and the state "added".
 VALID_HEAD = b"\xaa\x55\x3f\x00"
@@ -297,7 +298,8 @@ def main() -> None:
         if older:
             build_image(str(args.older_efi), str(older), None)
         if args.small:
-            write_store(store, {"mine/program": 48}, spare_mib=SMALL_MIB)
+            # mkfs.ext4 gives a smaller volume blocks of 1024 bytes, and the store needs 4096.
+            write_store(store, {"mine/program": 480}, spare_mib=SMALL_MIB)
         else:
             store.write_bytes(b"\1" * (STORE_MIB << 20))
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image,

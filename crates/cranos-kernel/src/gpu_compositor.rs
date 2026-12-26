@@ -16,7 +16,6 @@
 //!   copying it once on demand into `fb.shadow` (cached by `visible_seq`). When capture is
 //!   inactive, **zero PCIe readbacks** occur per frame.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +37,9 @@ use cranos_runtime::compositor::{
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::vram_layout::TextureFootprint;
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    GpuCompositorStatusSnapshot, write_gpu_compositor_status_json_into,
+};
 use cranos_runtime::wgpu_batch::{
     MAX_SCRATCH_RETAIN_BYTES, pack_pitched_bgra_to_u32, stage_rgba_pitched_into,
     trim_scratch_if_oversized,
@@ -1513,61 +1515,63 @@ pub fn status_json() -> String {
     let backdrop_denied_requests = st.backdrop_denied_requests.max(scene_denied_reqs);
     let backdrop_client_reclaims = st.backdrop_client_reclaims.max(scene_client_reclaims);
     let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = vram_arbiter::persistent_pool_stats();
-    format!(
-        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"gpu_damaged_px\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"wgpu_gpu_composites\":{},\"wgpu_cpu_composites\":{},\"wgpu_layers_composited\":{},\"wgpu_damaged_px\":{},\"wgpu_zero_damage_skips\":{},\"backdrop_grants\":{},\"backdrop_scratch_bytes\":{},\"backdrop_scratch_cap_bytes\":{},\"backdrop_protected_substitutions\":{},\"backdrop_denied_requests\":{},\"backdrop_client_reclaims\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
-        st.active_backend.as_str(),
-        st.preferred_backend.as_str(),
-        nvgpu_ui::is_ready(),
-        st.width,
-        st.height,
-        SWAPCHAIN_SLOTS,
-        front_slot,
-        vseq,
-        fence,
-        win_count,
-        retired_backings,
-        skipped,
-        aborted,
-        st.alloc_failures,
-        st.fallback_frames,
-        st.gpu_timing.frames,
-        st.gpu_timing.last_us,
-        st.gpu_timing.avg_us(),
-        st.gpu_timing.p99_us(),
-        GPU_DAMAGED_PX.load(Ordering::Relaxed),
-        st.cpu_timing.frames,
-        st.cpu_timing.last_us,
-        st.cpu_timing.avg_us(),
-        st.cpu_timing.p99_us(),
-        CPU_REDRAWN_PX.load(Ordering::Relaxed),
-        WGPU_GPU_COMPOSITES.load(Ordering::Relaxed),
-        WGPU_CPU_COMPOSITES.load(Ordering::Relaxed),
-        WGPU_LAYERS_COMPOSITED.load(Ordering::Relaxed),
-        WGPU_DAMAGED_PX.load(Ordering::Relaxed),
-        WGPU_ZERO_DAMAGE_SKIPS.load(Ordering::Relaxed),
-        backdrop_grants,
-        backdrop_scratch_bytes,
-        backdrop_scratch_cap_bytes,
-        backdrop_protected_substitutions,
-        backdrop_denied_requests,
-        backdrop_client_reclaims,
-        st.ui_timing.frames,
-        st.ui_timing.last_us,
-        st.ui_timing.total_us,
-        st.ui_timing.p99_us(),
-        UI_COMPOSITIONS.load(Ordering::Relaxed),
-        st.uploads,
-        st.zero_upload_frames,
-        st.upload_bytes >> 10,
-        CAPTURE_READS.load(Ordering::Relaxed),
-        CAPTURE_CACHE_HITS.load(Ordering::Relaxed),
-        pins[0],
-        pins[1],
-        pins[2],
-        ui_cap >> 10,
-        ui_live >> 10,
-        ui_retire >> 10,
-        ui_free >> 10,
-        ui_frags,
-    )
+    let mut out = String::with_capacity(1536);
+    write_gpu_compositor_status_json_into(
+        &mut out,
+        &GpuCompositorStatusSnapshot {
+            backend: st.active_backend.as_str(),
+            preferred_backend: st.preferred_backend.as_str(),
+            gpu_attached: nvgpu_ui::is_ready(),
+            width: st.width,
+            height: st.height,
+            swap_slots: SWAPCHAIN_SLOTS,
+            front_slot,
+            visible_seq: vseq,
+            gpu_completed_fence: fence,
+            windows: win_count,
+            retired_backings,
+            skipped_presents: skipped,
+            aborted_frames: aborted,
+            alloc_failures: st.alloc_failures,
+            fallback_frames: st.fallback_frames,
+            gpu_frames: st.gpu_timing.frames,
+            gpu_last_us: st.gpu_timing.last_us,
+            gpu_avg_us: st.gpu_timing.avg_us(),
+            gpu_p99_us: st.gpu_timing.p99_us(),
+            gpu_damaged_px: GPU_DAMAGED_PX.load(Ordering::Relaxed),
+            cpu_frames: st.cpu_timing.frames,
+            cpu_last_us: st.cpu_timing.last_us,
+            cpu_avg_us: st.cpu_timing.avg_us(),
+            cpu_p99_us: st.cpu_timing.p99_us(),
+            cpu_redrawn_px: CPU_REDRAWN_PX.load(Ordering::Relaxed),
+            wgpu_gpu_composites: WGPU_GPU_COMPOSITES.load(Ordering::Relaxed),
+            wgpu_cpu_composites: WGPU_CPU_COMPOSITES.load(Ordering::Relaxed),
+            wgpu_layers_composited: WGPU_LAYERS_COMPOSITED.load(Ordering::Relaxed),
+            wgpu_damaged_px: WGPU_DAMAGED_PX.load(Ordering::Relaxed),
+            wgpu_zero_damage_skips: WGPU_ZERO_DAMAGE_SKIPS.load(Ordering::Relaxed),
+            backdrop_grants,
+            backdrop_scratch_bytes,
+            backdrop_scratch_cap_bytes,
+            backdrop_protected_substitutions,
+            backdrop_denied_requests,
+            backdrop_client_reclaims,
+            ui_frames: st.ui_timing.frames,
+            ui_last_us: st.ui_timing.last_us,
+            ui_total_us: st.ui_timing.total_us,
+            ui_p99_us: st.ui_timing.p99_us(),
+            ui_compositions: UI_COMPOSITIONS.load(Ordering::Relaxed),
+            uploads: st.uploads,
+            zero_upload_frames: st.zero_upload_frames,
+            upload_kib: st.upload_bytes >> 10,
+            capture_reads: CAPTURE_READS.load(Ordering::Relaxed),
+            capture_cache_hits: CAPTURE_CACHE_HITS.load(Ordering::Relaxed),
+            capture_pins: pins,
+            ui_pool_kib: ui_cap >> 10,
+            ui_pool_live_kib: ui_live >> 10,
+            ui_pool_pending_retire_kib: ui_retire >> 10,
+            ui_pool_free_kib: ui_free >> 10,
+            ui_pool_fragments: ui_frags,
+        },
+    );
+    out
 }

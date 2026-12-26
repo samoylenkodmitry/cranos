@@ -51,6 +51,10 @@ use cranos_runtime::vr_bus::{
     AudioFormat as BusAudioFormat, Codec as BusCodec, GameAttach as BusGameAttach,
     GuestEvent as BusGuestEvent, Message as BusMessage, VrBus,
 };
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    DisplayCancelJsonView, write_display_cancel_json_into, write_invalid_connector_err_into,
+    write_unmap_cancel_json_into,
+};
 
 use crate::npt::NptTable;
 use crate::sync::{SpinMutex, SpinMutexGuard};
@@ -3198,8 +3202,11 @@ pub fn request_display_mode(
     layout: cranos_runtime::system_config::DisplayLayout,
 ) -> Result<(), String> {
     let (conn_type, conn_index) =
-        cranos_runtime::gpu_protocol::displays::parse_connector_name(name)
-            .ok_or_else(|| format!("invalid display connector name '{name}'"))?;
+        cranos_runtime::gpu_protocol::displays::parse_connector_name(name).ok_or_else(|| {
+            let mut err = String::with_capacity(36 + name.len());
+            write_invalid_connector_err_into(&mut err, name);
+            err
+        })?;
     let (gw, gh) = crate::fb::screen_dims();
     let mut wake = false;
     let res = {
@@ -3511,21 +3518,15 @@ pub fn status_json() -> String {
                     }
                 }
                 out.push_str(r#"],"last_display_cancel":"#);
-                match svc.last_display_cancel {
-                    Some(hit) => {
-                        let _ = write!(
-                            out,
-                            r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
-                            hit.id.instance,
-                            hit.id.surface,
-                            hit.generation,
-                            hit.seq,
-                            hit.copies,
-                            hit.renderer_pending,
-                        );
-                    }
-                    None => out.push_str("null"),
-                }
+                let display_cancel = svc.last_display_cancel.map(|hit| DisplayCancelJsonView {
+                    instance: hit.id.instance,
+                    surface_id: hit.id.surface,
+                    generation: hit.generation,
+                    seq: hit.seq,
+                    copies: hit.copies,
+                    renderer_pending: hit.renderer_pending,
+                });
+                write_display_cancel_json_into(&mut out, display_cancel.as_ref());
                 out.push_str(r#","fence_clients":["#);
                 if let Some(bridge) = svc.bridge.as_ref() {
                     let mut first = true;
@@ -3561,16 +3562,11 @@ pub fn status_json() -> String {
                     out,
                     r#"],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":"#
                 );
-                match svc.last_unmap_cancel {
-                    Some((id, rev)) => {
-                        let _ = write!(
-                            out,
-                            r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
-                            id.instance, id.surface, rev.0,
-                        );
-                    }
-                    None => out.push_str("null"),
-                }
+                write_unmap_cancel_json_into(
+                    &mut out,
+                    svc.last_unmap_cancel
+                        .map(|(id, rev)| (id.instance, id.surface, rev.0)),
+                );
                 let _ = write!(out, r#","gpu_telemetry_state":"{telemetry_state}","gpu_telemetry":"#);
                 svc.telemetry.write_json(now, &mut out);
                 write_bar1_fields_json(&mut out, &bar1_fields);

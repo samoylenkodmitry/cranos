@@ -118,6 +118,7 @@ pub mod volume_health_policy;
 pub mod volume_path;
 pub mod vr_bus;
 pub mod vr_host_hotpath;
+pub mod vr_livewin_gpucomp_hotpath;
 pub mod vr_presentation;
 pub mod vr_spatial_workspace;
 pub mod vr_stream_policy;
